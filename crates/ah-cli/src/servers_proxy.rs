@@ -204,6 +204,35 @@ pub fn custody_lines(registration: &LlmProxyRegistration) -> Vec<String> {
             held.state_changed_at.to_rfc3339(),
         ));
     }
+    // Decisions Q75 and Q86: whether the custodian's unattended sync runs,
+    // and the limit view the proxy reads (`limit_view_stale`,
+    // `limit_view_missing`: its load reports are not counted).
+    if let Some(custodian) = &registration.custodian {
+        let since = |time: Option<&chrono::DateTime<chrono::Utc>>| {
+            time.map(|time| format!(" (last {})", time.to_rfc3339())).unwrap_or_default()
+        };
+        lines.push(format!(
+            "sync:         custodian sync {}{}",
+            custodian.custodian_sync,
+            since(custodian.custodian_sync_succeeded_at.as_ref())
+        ));
+        let code = match custodian.limit_view.as_str() {
+            "stale" => " limit_view_stale",
+            "missing" => " limit_view_missing",
+            _ => "",
+        };
+        let note = custodian
+            .limit_view_note
+            .as_deref()
+            .filter(|note| *note != "written")
+            .map(|note| format!(" [{note}]"))
+            .unwrap_or_default();
+        lines.push(format!(
+            "limits:       limit view {}{code}{}{note}",
+            custodian.limit_view,
+            since(custodian.limit_view_written_at.as_ref())
+        ));
+    }
     lines
 }
 

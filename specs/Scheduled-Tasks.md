@@ -1222,3 +1222,39 @@ and admission. Keep recurrence, timezone, misfire, occurrence identity, and
 scheduler concurrency semantics here. Existing inline launch fields normalize
 compatibly; profile updates do not reset run history or budgets. WebUI uses the
 same execution editor as webhook, persistent-agent, and conversation bindings.
+
+## Planned Changes: Visually Defined Graph Workflows and Executive / CEO Trajectory Reviews
+
+☐ A Scheduled Task's `workflow` target (§5 above) can point to a **visually defined
+[Graph Workflow](Graph-Workflows.md)** authored in the WebUI or checked into the
+workspace repository (`.ah/workflows/<name>.workflow.toml`). Because Graph Workflows
+compose `session`, `script`, `integration`, `workflow`, and `wait` operations over the
+shared durable operation API, a scheduled run can execute a multi-stage pipeline with
+**arbitrary gates** — including human approval gates (`wait` on a feedback request),
+CI/verification script gates (`script`), and metric/threshold gates.
+
+The flagship scheduled workflow pattern is the **CEO / Executive Trajectory Review**
+([Manager-Agent.md → Executive / CEO Scheduled Trajectory Reviews](Manager-Agent.md#executive-ceo-scheduled-trajectory-reviews-and-premise-invalidation-rewind)):
+
+1. **Ingest external signals (`script` / `integration` nodes)**: Collect new user
+   feedback, support and issue-tracker inflows, release/telemetry metrics, and curated
+   external/market news since the last run's Git-recorded checkpoint.
+2. **Evaluate external signals against internal trajectory (`session` node forking `@fleet-manager`)**:
+   Fork the canonical `@fleet-manager` session (which already holds the **Workspace
+   Index**, **Manager Behavior Files**, and **Manager Journal** in its warm cache,
+   `FM-AREQ22`..`FM-AREQ25`) with `ah-lib/agents/manager/Executive-Trajectory-Review.md`.
+   The fork reads the relevant specs, issues, and active milestone plans (`FM-AREQ26`)
+   to judge whether current development lines match external reality and strategic
+   priorities.
+3. **Gate high-blast-radius changes (`wait` / policy gate node)**: Guided by
+   `.ah/autonomy.md` (`FM-AREQ30`) and the workflow's configured gates, routine issue
+   triage and Manager Journal entries proceed immediately, while major strategic pivots
+   can either land with post-hoc **Undo / Request Changes** visibility (`FM-AREQ29`) or
+   pause at a human approval gate node.
+4. **Persist all state in Git (`VCS-first persistence`)**: Every artifact produced by
+   the scheduled workflow — strategic memos (`strategy/`), triaged issues (`issues/`),
+   proposed `AREQ`/spec changes (`specs/`), milestone priority updates
+   (`milestones/*.milestones.org`), premise-invalidated branch rewinds
+   (`ah session rewind`, `FM-AREQ31`), and the executive summary entry in
+   `.ah/manager-journal/` — is committed to Git so the entire company trajectory has an
+   auditable version-control trail.

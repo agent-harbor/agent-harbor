@@ -1,0 +1,215 @@
+#+TITLE: An ah <agent> launch on a host whose daemon is replaced hangs with a blank screen, after the replacement, and never starts its agent
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: high-mem-server, fleet pin 7611e7b6 (ah 0.6.16, without Live-Upgrades LU-M1), =ai --ah-lite claude --resume <native id>= in a tmux pane
+  :area: crates/ah-server/src/client.rs (daemon replacement), crates/ah-local-db/src/connection.rs (SQLite migration lock), crates/ah-tui/src/record.rs (recorder reaping its daemon child)
+  :related: [[file:2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon.org][2026-11-03-first-launch-after-a-hot-upgrade-replaces-the-upgraded-daemon]]
+  :END:
+
+* Observed
+
+  Reported by the fleet's main manager (rule C8) and read from the host's
+  logs (read-only; no other session was touched).
+
+  - Attempt 1, 21:07:41Z. The launch found the daemon (pid 3521735) under
+    another payload identity, sent it SIGTERM, and logged:
+
+    #+begin_example
+    WARN ah_server::client: live daemon PID file belongs to a different payload version; terminating and respawning daemon pid=3521735
+    WARN ah_server::client: unreachable daemon still alive after SIGTERM grace period pid=3521735
+    #+end_example
+
+    The daemon had in fact shut down within 121 ms (daemon.log: "daemon
+    shutdown sequence complete" at 21:07:42.116). It stays a *zombie*: its
+    parent is the recorder of another =ah claude= session (pid 3521117,
+    started 21:07:30, which spawned it) and that recorder never reaps it
+    (=ps=: =Zs [.ah-wrapped] <defunct>= 27 min later). =is_pid_alive=
+    counts the zombie, hence the warning. The replacement daemon (3730870)
+    started at 21:07:43 and published its PID file at 21:07:44.7.
+
+    The launch then logged nothing more and drew nothing for 9 minutes,
+    with its threads in futex waits and descriptors open on
+    =daemon.sqlite= and its WAL. A healthy launch at 20:53:33 on the same
+    host passed the same two warnings and went on, in under 10 s, to the
+    client's SQLite open (=ah_db_migrations::runner: applied SQLite schema
+    migration=), the repository scan and "Starting recording session". The
+    hung launches never reached the SQLite open's log lines.
+  - Attempt 2, 21:16:55Z, against the replacement daemon: only "Using Claude
+    Code binary ... source=EnvOverride" and the anti-halting line, then the
+    same hang.
+  - The same =--resume= launch of the same pin in an isolated lab (empty
+    =AH_HOME=, stub =claude=) starts the agent at once, so the hang depends
+    on the host's state at the time, not on =--resume=.
+  - Afterwards nothing holds =daemon.sqlite.migrate.lock= (=/proc/locks=),
+    and the hung processes are gone, so the holder at the time cannot be
+    named any more.
+
+* Expected
+
+  specs/Auto-Daemonization.md: a launch never fails on daemon state, and
+  local work does not depend on it. specs/Live-Upgrades.md § Daemon
+  replacement (LU-M2): a client never replaces the current daemon. No wait
+  in a launch is unbounded: a wait that cannot complete ends with an error
+  that names what it waited for.
+
+* Causes found, and what each fix is
+
+  1. *The replacement itself* is the LU-M1 defect (the replaced daemon was
+     an unstamped one its build's clients did not recognise), fixed on
+     =agents= by f54d688f2, and LU-M2's rule (a96e98985) that a client never replaces
+     the current daemon.
+  2. *The zombie* is fixed on =agents= by 7241cc749 (a launcher reaps the
+     daemon children it spawns); the fleet pin predates it.
+  3. *Where the launch then waited is not known.* The daemon discovery's
+     own waits are bounded (spawn lock and readiness 120 s, stop 10 s), and
+     so is SQLite (60 s busy timeout, pool acquire timeouts). The SQLite
+     migration lock is a blocking =flock= with no deadline
+     (=lock_exclusive=, =crates/ah-local-db/src/connection.rs=), but it is
+     taken before the database files are opened, and the hung client held
+     them open, so it is probably not that either. The hung processes were
+     gone before they could be inspected.
+
+* A third hang, 2026-11-04 04:03Z, and the version probe ruled out
+
+  Reported by the fleet's main manager. On high-mem-server, `ah claude
+  --resume` for the dev-infra window logged "Using Claude Code binary ...
+  source=EnvOverride" at 04:03:07Z, then "the agent's --version probe did
+  not answer in time; treating the version as unknown timeout_secs=5.0" at
+  04:03:15Z (target =ah_cli::agent::start=, the recorded launch's 5 s probe
+  in =agent_launchers::recorded_agent_version=), then nothing for 3+ minutes
+  and no agent child. A hand-run =claude --version= right after took 40.7 s
+  once with almost no CPU (a cold start on a loaded host), then 0.02 s; a
+  relaunch then started. The reproos window's log ended at the same line.
+  No daemon replacement was involved this time.
+
+  The probe is not what blocks. In that launch path it runs as a background
+  task (=tokio::spawn(recorded_agent_version(agent))=, pin 7611e7b6 and
+  =agents= alike) beside the rest of the setup, and a timeout only records
+  the version as unknown; abandoning the probe kills its process group
+  without waiting (=ah_proc_contain::bounded_output=). Reproduced with the
+  fleet pin's =ah= in an isolated lab, with a stand-in =claude= whose first
+  =--version= sleeps 40 s (and, in a second run, also leaves a =setsid= child
+  holding its output open): the probe was abandoned at 5 s and the agent
+  started 9 s after the launch both times. Regression test:
+  =launch_starts_the_agent_when_its_first_version_probe_is_slow=
+  (=crates/ah-cli/tests/launch_with_slow_agent_version_probe.rs=). The
+  healthy launches of that hour logged the anti-halting setup line ("stalls
+  in the session's commands are delivered per ...") about 0.5 s after
+  "Using Claude Code binary"; this one never did, so it stopped in the main
+  setup path between those two lines, which the probe timeout merely
+  coincided with. A slow cold start of the agent binary on a loaded host
+  remains the common factor of the two high-mem-server launches; the wait it
+  feeds is still unnamed.
+
+* The wait, named: the daemon database's migration lock (2026-11-04)
+
+  Reported by the fleet manager: between 18:03Z and 18:15Z,
+  =ai --ah-lite claude --resume <id>= hung for about two minutes, twice, in
+  four windows on three hosts. Free accounts existed, so it was not account
+  exhaustion. On nixos-ci-bare-003 the two attempts' log lines end at the
+  anti-halting setup line (18:03:40Z and 18:05:44Z). Their recording
+  directories were left empty, so neither launch reached its recorder.
+
+  None of these reproduced the hang on that host. With the same pin (rzz4…)
+  in a private tmux, each of the following started the agent in 2–5 s:
+  - an isolated =AH_HOME=;
+  - the real HOME and daemon;
+  - the real =ai --ah-lite= path, with =TMUX= set and unset.
+
+  Three failures forced on an isolated daemon do not match it either:
+  - *A frozen daemon (SIGSTOP)* logs a WARN at each step and is replaced;
+    the agent starts after 12 s.
+  - *A write-locked =daemon.sqlite=* logs "could not open the notification
+    store: database is locked" after 5 s, and a 60 s =run_sessions= wait
+    after that.
+  - *An unreachable hub* makes no difference: the agent starts in 5 s.
+
+  All of these log; the fleet's hangs logged nothing.
+
+  Holding =daemon.sqlite.migrate.lock= reproduces the symptom exactly. With
+  =flock -x <db>.migrate.lock sleep 150= on the isolated database:
+  - the launch's pane stays blank;
+  - its log ends at the anti-halting line;
+  - strace shows it blocked in =flock(fd, LOCK_EX)= on that file;
+  - it goes on the moment the lock is released.
+
+  The open that blocks is the best-effort workspace-feed open in
+  =ProgressChannel::open= (=crates/ah-cli/src/session_progress.rs=). It runs
+  right after the notification store has opened =daemon.sqlite= through its
+  own pool, which takes no =flock=. That corrects section 3 above: the hung
+  client holding the database files open is what this cause predicts, not
+  evidence against it. The session-row open in =RunSessions::open= is next
+  and waits the same way.
+
+  How a holder keeps the lock for minutes: every =ah_local_db= open holds it
+  for its whole migration. That covers the migration pool connect (acquire
+  timeout of at least 240 s), the legacy check, the WAL setup, the
+  migrations (=busy_timeout= of 60 s per statement) and the runtime pool.
+  So one process whose open is stuck behind a busy =daemon.sqlite= blocks
+  every later open of it, and the waiters say nothing. The holder of
+  18:03Z is not known: the lock was free when this was checked.
+
+  Fix (=ah-db-migrations=, =ah-local-db=, =ah-cli=; the rules are in
+  =docs/Database-Migrations.md= § Concurrent SQLite opens):
+  - *An open with nothing to do takes no lock.* An existing file in WAL mode
+    with no pending migration or checksum rewrite is recognised through one
+    read-only connection (=sqlite_migrations_are_current=). Such an open
+    skips the lock and the migration pool, so it never queues behind another
+    opener. That is nearly every open after the first.
+  - *A waiter names whom it waits for.* The lock is taken with non-blocking
+    attempts in a loop. A waiter logs the holder's pid and command line
+    (from =/proc/locks=) after 2 s and every 30 s after that.
+  - *A launch's optional opens are bounded.* =MigrationLockWait::AtMost=
+    bounds the whole open, the lock included, for callers that can go on
+    without the database. These opens wait at most 5 s each
+    (=LAUNCH_DATABASE_LOCK_WAIT=):
+    - the workspace-feed mirror and the session row, in the launcher;
+    - account affinity, the prompt snapshot and the limit check, in the
+      recorded =ah <agent> --no-record=.
+
+    When an open has real work under a held lock, the launch starts its
+    agent and logs what it went without.
+  - Opens that cannot do without the database (a daemon starting up) still
+    wait, but now say for whom.
+
+  Bounding the call sites alone did not suffice: with only the launcher's
+  two opens bounded, the recorded child still never started the agent. Its
+  own opens queued behind the lock in the same way, and it writes no log
+  file, so its stderr was lost in the pane. A trace of the child, run as the
+  tracer's descendant, showed its poll loop retrying the lock for 40 s.
+
+  Regression tests:
+  - =launch_starts_the_agent_while_the_database_migration_lock_is_held=
+    (=crates/ah-cli/tests/launch_with_held_database_migration_lock.rs=);
+  - =an_open_of_a_current_database_does_not_wait_for_the_migration_lock=,
+    =a_bounded_open_with_work_to_do_names_the_lock_holder= and
+    =a_holder_command_line_cut_inside_a_multibyte_character_is_described=
+    (=crates/ah-local-db/src/connection.rs=).
+
+  Still open:
+  - Why a holder stays stuck: the next occurrence's =/proc/locks= line
+    names it. No-op opens of this build no longer take the lock, so a holder
+    means one of three things: an open with real work (a first open, or an
+    upgrade's migrations), an open of an older build (those still lock on
+    every open), or an open whose read-only check failed.
+  - A daemon whose own startup is blocked on the lock still holds a launch
+    in daemon discovery, which logs and is bounded at 120 s.
+
+* To capture on the next occurrence
+
+  On the host, for the hung =ah= (read-only, before killing it):
+  =cat /proc/<pid>/task/*/wchan=, =ls -l /proc/<pid>/fd=,
+  =grep -E " $(stat -c %i ~/.local/share/agent-harbor/daemon.sqlite.migrate.lock) " /proc/locks=,
+  and a stack: =gdb -batch -ex "thread apply all bt" -p <pid>= (or
+  =eu-stack -p <pid>=). With those this issue can name the wait and get its
+  bound.
+
+* Related: account selection
+
+  Account selection with exhausted accounts (which account a launch picks,
+  and what it says about the choice) is tracked in
+  [[file:2026-11-04-a-launch-with-every-account-at-its-limit-hangs-blank-and-never-says-why.org][2026-11-04-a-launch-with-every-account-at-its-limit-hangs-blank-and-never-says-why]];
+  it is not the wait this issue is about.

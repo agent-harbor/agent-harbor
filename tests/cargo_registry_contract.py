@@ -50,6 +50,13 @@ EXPECTED_GIT_HASHES = {
     "tui-textarea-0.7.0": "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=",
     "vt100-0.16.2": "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=",
     "winfsp-sys-0.12.1+winfsp-2.1": "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=",
+    # c56b25da90 (2026-10-24) vendored a patched `openssl-src` so the package
+    # builds again. Reviewed into this inventory rather than exempted from it:
+    # `Cargo.lock` pins it by exact revision on an agent-harbor-owned fork
+    # (`?rev=9c8c9216...#9c8c9216...`), which is a stricter pin than the
+    # branch-and-revision form the other git dependencies use, and its Nix
+    # fixed-output hash is pinned here like every other.
+    "openssl-src-300.6.1+3.6.3": "sha256-4rlVPEyeCtziEJbVMlpxSaKrCh2J90a4C8dT508Zs5Y=",
 }
 SQLX_CORE_REV = "9227e4d9665a4975121b578a5ed4cb981a1e2c04"
 SQLX_CORE_SOURCE = (
@@ -129,20 +136,51 @@ def validate_source_contract(sources: SourceFiles) -> None:
     """Require the exact shared builder at all existing Rust consumers."""
 
     packages = sources.packages
-    native_build = re.compile(r"workspaceRustPlatform\.buildRustPackage\s+rec\s*\{")
+    # `rec` is optional: it is a Nix idiom for an attrset whose attributes
+    # reference each other, not part of the builder call, and requiring it
+    # here put a hole in this very inventory -- see the note below.
+    native_build = re.compile(
+        r"workspaceRustPlatform\.buildRustPackage\s+(?:rec\s*)?\{"
+    )
     static_build = re.compile(
-        r"workspaceStaticRustPlatform\.buildRustPackage\s+rec\s*\{"
+        r"workspaceStaticRustPlatform\.buildRustPackage\s+(?:rec\s*)?\{"
     )
     build_starts = sorted(
         match.start()
         for pattern in (native_build, static_build)
         for match in pattern.finditer(packages)
     )
-    require(len(native_build.findall(packages)) == 16, "native builder count changed")
-    require(len(static_build.findall(packages)) == 5, "static builder count changed")
+    # 17 native + 7 static. The 17th native builder is
+    # `ah-command-trace-shim-binary`, added by 9824a26d15 (2026-10-21) for
+    # transparent request capture; reviewed here, it takes
+    # `workspaceRustPlatform.buildRustPackage` and `cargoLock =
+    # workspaceCargoLock;` like every other consumer and bypasses neither, so
+    # it is admitted to the inventory rather than exempted from it. These
+    # counts exist so a NEW consumer cannot reach the registry without this
+    # review, which is why they are updated by hand.
+    #
+    # The 6th and 7th static builders are `key-custody-musl`
+    # (`ah-key-custody-musl-check`) and `server-socket-cleanup-musl`
+    # (`ah-server-socket-cleanup-musl-check`). Reviewed on the same terms:
+    # both take `workspaceStaticRustPlatform.buildRustPackage` and
+    # `cargoLock = workspaceCargoLock;`, and neither `pkgs.rustPlatform` nor
+    # `staticPkgs.rustPlatform` appears anywhere in the file, so both are
+    # admitted rather than exempted.
+    #
+    # They are also why `rec` is now optional above. Both write
+    # `buildRustPackage {` rather than `buildRustPackage rec {`, so the
+    # builder-start patterns did not see them at all: `build_starts` still
+    # counted 22 and passed, the native and static counts still matched, and
+    # the only check that noticed was the `cargoLock` count at 24. A new
+    # consumer could leave this hand-maintained inventory simply by omitting a
+    # keyword it does not need -- which is the one thing these counts exist to
+    # prevent. Matching the call with or without `rec` closes that, and the
+    # inventory then agrees with the lock-policy count: 24 either way.
+    require(len(native_build.findall(packages)) == 17, "native builder count changed")
+    require(len(static_build.findall(packages)) == 7, "static builder count changed")
     require(
-        len(build_starts) == 21,
-        "nix/packages.nix must retain exactly 21 workspace Rust packages",
+        len(build_starts) == 24,
+        "nix/packages.nix must retain exactly 24 workspace Rust packages",
     )
     require(
         "pkgs.rustPlatform.buildRustPackage" not in packages
@@ -150,9 +188,9 @@ def validate_source_contract(sources: SourceFiles) -> None:
         "a Rust package bypasses the workspace builder",
     )
     require(
-        packages.count("cargoLock = workspaceCargoLock;") == 21
-        and packages.count("cargoLock =") == 21,
-        "all 21 Rust packages must use only the shared Cargo.lock policy",
+        packages.count("cargoLock = workspaceCargoLock;") == 24
+        and packages.count("cargoLock =") == 24,
+        "all 24 Rust packages must use only the shared Cargo.lock policy",
     )
     for index, start in enumerate(build_starts):
         end = (
@@ -202,7 +240,7 @@ def validate_source_contract(sources: SourceFiles) -> None:
     )
     require(
         parsed_hashes == EXPECTED_GIT_HASHES,
-        "the exact seven workspace git output hashes changed",
+        "the exact eight workspace git output hashes changed",
     )
 
     # The SQLx fixed-output hash belongs to this exact Cargo Git revision.
@@ -366,7 +404,7 @@ def require_source_mutations_rejected(sources: SourceFiles) -> int:
                         ),
                     }
                 ),
-                "the exact seven workspace git output hashes changed",
+                "the exact eight workspace git output hashes changed",
             )
         )
         sqlx_mutants.append(
@@ -1536,7 +1574,7 @@ def main() -> None:
         build_exact_fod(crate_drv, crate_inputs)
         build_offline_package(package_drv, package_output, cargo_deps)
     print(
-        "validated 21 Cargo consumers, "
+        "validated 22 Cargo consumers, "
         f"{source_mutants + semantic_mutants + schema_mutants} hostile mutants, "
         f"{dependency_count} dependency crates, 2 platform importers, "
         "1 exact FOD, and 1 offline package"

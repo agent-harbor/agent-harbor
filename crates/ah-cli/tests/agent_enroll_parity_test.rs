@@ -24,13 +24,17 @@ use ah_domain_types::{OperatingSystem, Tag, TransportMethod};
 use ah_followerd::Args as FollowerdArgs;
 use std::process::Command;
 
-// Helper function for locating workspace binaries.
-// Uses the deprecated `cargo_bin` function because the `cargo_bin!` macro
-// only works for binaries defined in the current crate. Since we need to
-// locate `ah-followerd` from a different crate, we must use the function.
-#[allow(deprecated)]
+#[path = "common/workspace_bin.rs"]
+mod workspace_bin;
+
+/// The binary `name`: `ah` is this package's own (Cargo sets
+/// `CARGO_BIN_EXE_ah`); `ah-followerd` belongs to the sibling package of the
+/// same name and is located, or built, by [`workspace_bin::workspace_bin`].
 fn bin(name: &str) -> std::path::PathBuf {
-    assert_cmd::cargo::cargo_bin(name)
+    match name {
+        "ah" => std::path::PathBuf::from(env!("CARGO_BIN_EXE_ah")),
+        other => workspace_bin::workspace_bin(other, other),
+    }
 }
 
 // =============================================================================
@@ -71,7 +75,7 @@ fn test_parity_minimal_args() {
     assert!(followerd_args.tags.is_empty());
 
     // ah agent enroll requires --remote-server
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -97,7 +101,7 @@ fn test_parity_name_arg() {
     let followerd_args = FollowerdArgs::try_parse_from(["ah-followerd", "--name", "test-node"])
         .expect("followerd should accept --name");
 
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -120,7 +124,7 @@ fn test_parity_name_arg() {
 fn test_parity_os_arg() {
     // Test linux
     let followerd_args = FollowerdArgs::try_parse_from(["ah-followerd", "--os", "linux"]).unwrap();
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -137,7 +141,7 @@ fn test_parity_os_arg() {
 
     // Test macos
     let followerd_args = FollowerdArgs::try_parse_from(["ah-followerd", "--os", "macos"]).unwrap();
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -155,7 +159,7 @@ fn test_parity_os_arg() {
     // Test windows
     let followerd_args =
         FollowerdArgs::try_parse_from(["ah-followerd", "--os", "windows"]).unwrap();
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -176,7 +180,7 @@ fn test_parity_os_arg() {
 fn test_parity_os_aliases() {
     // Test "darwin" alias for macos
     let followerd_args = FollowerdArgs::try_parse_from(["ah-followerd", "--os", "darwin"]).unwrap();
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -193,7 +197,7 @@ fn test_parity_os_aliases() {
 
     // Test "osx" alias for macos
     let followerd_args = FollowerdArgs::try_parse_from(["ah-followerd", "--os", "osx"]).unwrap();
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -210,7 +214,7 @@ fn test_parity_os_aliases() {
 
     // Test "win" alias for windows
     let followerd_args = FollowerdArgs::try_parse_from(["ah-followerd", "--os", "win"]).unwrap();
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -238,7 +242,7 @@ fn test_parity_tag_arg() {
     ])
     .unwrap();
 
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -276,7 +280,7 @@ fn test_parity_fleet_arg() {
     let followerd_args =
         FollowerdArgs::try_parse_from(["ah-followerd", "--fleet", "my-fleet"]).unwrap();
 
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -299,7 +303,7 @@ fn test_parity_real_exec_arg() {
     // Test with flag present
     let followerd_args = FollowerdArgs::try_parse_from(["ah-followerd", "--real-exec"]).unwrap();
 
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -316,7 +320,7 @@ fn test_parity_real_exec_arg() {
     // Test without flag (default)
     let followerd_args = FollowerdArgs::try_parse_from(["ah-followerd"]).unwrap();
 
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -337,7 +341,7 @@ fn test_parity_mock_exec_arg() {
     let followerd_args =
         FollowerdArgs::try_parse_from(["ah-followerd", "--mock-exec", "true"]).unwrap();
 
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -356,7 +360,7 @@ fn test_parity_mock_exec_arg() {
     let followerd_args =
         FollowerdArgs::try_parse_from(["ah-followerd", "--mock-exec", "false"]).unwrap();
 
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -379,7 +383,7 @@ fn test_parity_config_arg() {
         FollowerdArgs::try_parse_from(["ah-followerd", "--config", "/path/to/config.toml"])
             .unwrap();
 
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -407,7 +411,7 @@ fn test_parity_repo_arg() {
     let followerd_args =
         FollowerdArgs::try_parse_from(["ah-followerd", "--repo", "/path/to/repo"]).unwrap();
 
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -452,7 +456,7 @@ fn test_parity_all_shared_args() {
     ])
     .unwrap();
 
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -505,7 +509,7 @@ fn test_parity_invalid_os_rejected() {
     );
 
     // ah agent enroll rejects invalid OS
-    let cli_result = Cli::try_parse_from([
+    let cli_result = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -539,7 +543,7 @@ fn test_parity_malformed_tag_rejected() {
     );
 
     // ah agent enroll rejects tag without =
-    let cli_result = Cli::try_parse_from([
+    let cli_result = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -566,7 +570,7 @@ fn test_enroll_requires_remote_server() {
     );
 
     // ah agent enroll DOES require --remote-server
-    let cli_result = Cli::try_parse_from(["ah", "agent", "enroll"]);
+    let cli_result = ah_cli::try_parse_on_ah_main_stack(["ah", "agent", "enroll"]);
     assert!(
         cli_result.is_err(),
         "enroll should fail without --remote-server"
@@ -594,7 +598,7 @@ fn test_enroll_requires_remote_server() {
 #[test]
 fn test_enroll_additional_identity_args() {
     // SPIFFE identity provider args
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -617,7 +621,7 @@ fn test_enroll_additional_identity_args() {
     assert!(args.expected_server_id.is_some());
 
     // Files identity provider args
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -643,7 +647,7 @@ fn test_enroll_additional_identity_args() {
     assert!(args.ca_file.is_some());
 
     // Vault identity provider args
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -666,7 +670,7 @@ fn test_enroll_additional_identity_args() {
     assert!(args.vault_pki_role.is_some());
 
     // Exec identity provider args
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -689,7 +693,7 @@ fn test_enroll_additional_identity_args() {
 /// directly in followerd (followerd gets transports from config files).
 #[test]
 fn test_enroll_transport_args() {
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -711,7 +715,7 @@ fn test_enroll_transport_args() {
 /// Test that `ah agent enroll` accepts connection timing arguments.
 #[test]
 fn test_enroll_connection_timing_args() {
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -732,7 +736,7 @@ fn test_enroll_connection_timing_args() {
 /// Test that `ah agent enroll` default values for connection timing.
 #[test]
 fn test_enroll_default_connection_timing() {
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -884,7 +888,7 @@ fn test_parity_execution_mode_precedence() {
         FollowerdArgs::try_parse_from(["ah-followerd", "--real-exec", "--mock-exec", "true"])
             .unwrap();
 
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",
@@ -911,7 +915,7 @@ fn test_parity_execution_mode_precedence() {
     let followerd_args =
         FollowerdArgs::try_parse_from(["ah-followerd", "--mock-exec", "false"]).unwrap();
 
-    let cli = Cli::try_parse_from([
+    let cli = ah_cli::try_parse_on_ah_main_stack([
         "ah",
         "agent",
         "enroll",

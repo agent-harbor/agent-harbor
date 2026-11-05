@@ -129,6 +129,31 @@ To bypass Claude Code's initial onboarding and authentication prompts (essential
 
 **Note:** The `--dangerously-skip-permissions` flag should only be used in controlled testing environments, as it allows Claude to execute file operations without user confirmation.
 
+**A launch with a tool allow-list does not bypass permissions.** When a task
+sets `allowedTools` ([REST-Service/API.md](../REST-Service/API.md), "Per-task
+tool allow-list"; `ah agent start --allowed-tools`), the launcher drops
+`--dangerously-skip-permissions` and starts Claude Code with `--tools <the
+built-ins the list names>` (an `Edit(...)` rule also makes `Write` exist, since
+Claude Code checks `Write` against `Edit` rules), every entry as an allow rule in
+the process `--settings` document with `"defaultMode": "dontAsk"`,
+`--permission-mode dontAsk`, `--setting-sources ""` and `--strict-mcp-config`.
+`--setting-sources ""` matters: allow rules from every settings source are
+merged, so without it a user-level `permissions.allow` of `Write` let a session
+bounded to `Edit(./report/**)` write outside `report/` (measured with Claude
+Code 2.1.310). `--strict-mcp-config` keeps every MCP server but the session's own
+`--mcp-config` out. Measured with Claude Code 2.1.310, with the caller's own home
+(`--home-isolation host`): a server in its `~/.claude.json` user scope and one in
+the repository's `.mcp.json` reached a session launched with neither
+`--setting-sources ""` nor `--strict-mcp-config`, and neither reached it with
+either flag alone, so the two are independent layers for MCP servers. Passthrough options that could
+widen the list are refused (`ClaudeToolAllowList` in
+`crates/ah-agents/src/claude.rs`).
+
+**MCP servers of a task's Extensions** reach Claude Code through the session's
+own `--mcp-config` file under its home, never through a `.mcp.json` written into
+the workspace (`extras_translate::launch_mcp_delivery`; [Extensions.md](../Extensions.md)
+"Per-Agent Translation").
+
 ### Checkpointing (point-in-time restore of chat + filesystem)
 
 Claude Code does not provide an official checkpointing mechanism that restores both chat and filesystem state to a specific moment in time. There is no built‑in facility to create file‑system snapshots or to roll back workspace changes via a checkpoint identifier.
@@ -372,7 +397,45 @@ with the real binary; the basis of decision Q40 in
 
 Through the remote LLM proxy the login is held by the proxy host and the device's Claude Code runs
 on a placeholder `.credentials.json` in a session-scoped `CLAUDE_SECURESTORAGE_CONFIG_DIR`
-([Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Coverage.md) G2).
+([Remote-LLM-Proxy-Coverage.md](../Remote-LLM-Proxy-Coverage.md) G2). A setup token the proxy
+host presents runs the device's Claude Code on a placeholder `CLAUDE_CODE_OAUTH_TOKEN`, so it stays
+in subscription mode (decision Q99,
+[Remote-LLM-Proxy-Placeholder-Logins.md](../Remote-LLM-Proxy-Placeholder-Logins.md#what-the-devices-agent-sees)).
+
+**Billing label and claude.ai connectors** (read from the bundle of Claude Code 2.1.300). The
+banner's billing segment is the plan name (`Claude Max`, `Claude Pro`, …, else `Claude API`) when
+Claude Code counts the session as a claude.ai subscriber, and `API Usage Billing` otherwise. It does
+not count it as one when `ANTHROPIC_AUTH_TOKEN` is set, when an `ANTHROPIC_API_KEY` it uses or an
+`apiKeyHelper` is set, or on a third-party provider. A login from `CLAUDE_CODE_OAUTH_TOKEN` counts
+when its scopes (`CLAUDE_CODE_OAUTH_SCOPES`, else `user:inference`) include `user:inference`. Its plan
+and tier come from `CLAUDE_CODE_SUBSCRIPTION_TYPE` / `CLAUDE_CODE_RATE_LIMIT_TIER`, and it has no
+refresh token. When the session is not a subscriber but a stored claude.ai login has
+`user:mcp_servers`, Claude Code shows "claude.ai connectors are disabled because ANTHROPIC_API_KEY
+or another auth source is set and takes precedence over your claude.ai login" and loads none. A
+subscriber whose token lacks `user:mcp_servers` (a setup token) loads none either, and shows nothing.
+
+**Through the remote LLM proxy, 2.1.312** (run with the real binary, decision Q104 of
+[Remote-LLM-Proxy-Launch.md](../Remote-LLM-Proxy-Launch.md#decisions)):
+
+- _The banner._ On the proxy host's setup token the banner reads `<model> · Claude API`: a login from
+  `CLAUDE_CODE_OAUTH_TOKEN` has no plan unless `CLAUDE_CODE_SUBSCRIPTION_TYPE` names one, and the
+  label falls back to `Claude API` (2.1.312 as 2.1.300). It is still a subscription session (no
+  `API Usage Billing`, Q99). A held claude.ai login shows its plan (`Claude Max`) from the
+  placeholder's `subscriptionType`, which is the held login's own; a held login stored without one
+  shows `Claude API` too.
+- _Its requests._ Besides inference and the session requests of 2.1.300, 2.1.312 on a subscription
+  sends `POST /api/artifacts/mcp` (the built-in `claude-artifacts` MCP server, retried several times
+  when refused), `GET /api/frame/contract/latest`, `GET /mcp-registry/v0/servers` (without a
+  credential) and, on a held login, `GET /api/oauth/organizations/<org>/referral/eligibility`, all
+  to `api.anthropic.com`; the proxy forwards them since Q104 (before, `remote_proxy_path_refused`).
+  Every other host it reached in the run was tunnelled from the device by the relay
+  (`downloads.claude.ai`, `github.com`, `raw.githubusercontent.com`). It reports any non-`200`
+  answer to its `CONNECT` as `Couldn't connect through your proxy (ERR_PROXY_TUNNEL) — the proxy
+refused the tunnel: check its credentials and that it allows this host`, whichever hop refused;
+  the device relay's tunnel log names the hop, host and reason.
+- _Updates._ A remote-mode launch sets `DISABLE_AUTOUPDATER=1` (read from the 2.1.312 bundle: it
+  outranks `autoUpdates` in `~/.claude.json`, which a native install ignores when
+  `autoUpdatesProtectedForNative` is set), so a session keeps the version it was launched at.
 
 **Subscription-backed headless credential (AH).** `claude setup-token` mints a **~1-year**
 `CLAUDE_CODE_OAUTH_TOKEN` on a Pro/Max/Team/Enterprise subscription — the reference case for AH's
@@ -421,14 +484,15 @@ Measured with `just probe-agent-credential-switch-versions` (every pinned versio
 
 | Versions          | native-file, 529   | native-file, 401   | native-file, next turn |
 | ----------------- | ------------------ | ------------------ | ---------------------- |
-| 2.1.140 – 2.1.300 | kept A (4 retries) | B on the 1st retry | B                      |
+| 2.1.140 – 2.1.316 | kept A (4 retries) | B on the 1st retry | B                      |
 
-| Versions | second-session-login, 529 | second-session-login, 401 | second-session-login, next turn | programmatic, 529  | programmatic, 401  | programmatic, next turn | ui-login, 529      | ui-login, 401                               |
-| -------- | ------------------------- | ------------------------- | ------------------------------- | ------------------ | ------------------ | ----------------------- | ------------------ | ------------------------------------------- |
-| 2.1.272  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | kept A (4 retries) | kept A (1 retry), turn failed (refreshed A) |
-| 2.1.300  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | kept A (4 retries) | kept A (1 retry), turn failed (refreshed A) |
+| Versions | second-session-login, 529 | second-session-login, 401 | second-session-login, next turn | programmatic, 529  | programmatic, 401  | programmatic, next turn | ui-login, 529          | ui-login, 401                               |
+| -------- | ------------------------- | ------------------------- | ------------------------------- | ------------------ | ------------------ | ----------------------- | ---------------------- | ------------------------------------------- |
+| 2.1.272  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | kept A (4 retries)     | kept A (1 retry), turn failed (refreshed A) |
+| 2.1.300  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | kept A (4 retries)     | kept A (1 retry), turn failed (refreshed A) |
+| 2.1.312  | kept A (4 retries)        | B on the 1st retry        | B                               | kept A (4 retries) | B on the 1st retry | B                       | no retry (turn failed) | no retry (turn failed)                      |
 
-Measured 2026-10-26.
+Measured 2026-10-26, 2026-11-03 (2.1.287 – 2.1.316 and the methods of 2.1.312).
 
 **What the runs show:**
 
@@ -437,9 +501,10 @@ Measured 2026-10-26.
 - The session's next turn uses the rewritten login (TUI and SDK stream), so Claude Code checks the file between turns.
 - **Second-session login** (`claude auth login` in another process, the paste flow `code#state`): the login completes and writes the file; the running session then behaves exactly as for a rewritten file. The login process first looks up the current login's profile; it revokes nothing.
 - **Programmatic** (the SDK control requests `claude_authenticate`, `claude_oauth_callback`, `claude_oauth_wait_for_completion`, sent to the session's own process while the turn is pending): the login completes in-process and behaves as a rewritten file: kept on a `529` retry, used after a `401` and from the next turn.
-- **UI login** (`/login` typed while the turn is pending): the busy prompt queues it behind the turn ("Press up to edit queued messages"; `ctrl+x ctrl+s` does not send a slash command); no login dialog appears until the turn ends. With the file unchanged, the `401` of that run made Claude Code **refresh the old login** (a refresh grant for account A): if a shim's write has not landed when the `401` arrives, M1′ spends the old account's refresh token. The shim therefore answers the `401` only after its `switched` acknowledgement ([Credential-Switching-Shim.md § Sequence](Credential-Switching-Shim.md#sequence)).
+- **UI login** (`/login` typed while the turn is pending), 2.1.272 and 2.1.300: the busy prompt queues it behind the turn ("Press up to edit queued messages"; `ctrl+x ctrl+s` does not send a slash command); no login dialog appears until the turn ends. With the file unchanged, the `401` of that run made Claude Code **refresh the old login** (a refresh grant for account A): if a shim's write has not landed when the `401` arrives, M1′ spends the old account's refresh token. The shim therefore answers the `401` only after its `switched` acknowledgement ([Credential-Switching-Shim.md § Sequence](Credential-Switching-Shim.md#sequence)).
+- **UI login on 2.1.312** differs: the queued `/login` is sent with `ctrl+x ctrl+s` while the turn is pending, the login dialog opens and the login completes as account B (an `authorization_code` grant), and the pending turn then fails without a retry, on a `529` and on a `401` alike. The native-file, second-session and programmatic results are unchanged, so the selected strategy is too.
 
-**Selected strategy:** Every measured version: **M1′** in the pending turn (rewrite the file, answer `401`; the allowed alternative of ACS-AREQ1, Credential-Switching.md Q1), **M2** from the next turn.
+**Selected strategy:** Every measured version: **M1′** in the pending turn (rewrite the file, answer `401`; the allowed alternative of ACS-AREQ1, approved by the operator on 2026-10-28, Credential-Switching.md Q1), **M2** from the next turn. Implemented for remote-mode launches on a held claude.ai login, on Linux: the shim rewrites the `claudeAiOauth` entry of the placeholder `.credentials.json` in the secure-storage directory, and the proxy answers the pending request with `{"type": "error", "error": {"type": "authentication_error", "message": "OAuth token has expired."}}` only after the shim acknowledged the write ([Credential-Switching-Shim.md § M1′](Credential-Switching-Shim.md#m1-implemented-2026-10-28-remote-mode)). Checked with the real Claude Code 2.1.300 on 2026-10-28: the turn was retried about a second after the `401` with the rewritten login. Other versions are substituted.
 
 **Needs a real test account:** The real authorize page of `claude auth login` / `/login`; whether a `401` answered by the proxy with a valid new login in the file is ever followed by a refresh grant against the real token endpoint.
 
@@ -636,3 +701,27 @@ Reproduce locally:
 - Ensure `tmux` and Python `pexpect` are installed; run from repo root:
   - `python3 docs/research/Tools/SessionFileExperiments/claude.py`
 - If hooks don’t capture `transcript_path`, the script reports the latest transcript discovered under `~/.claude/projects/<sanitized-cwd>/` and makes a backup before attempting a trim.
+
+## Live-upgrade declaration
+
+The per-agent part of [Live-Upgrades.md § Session Activity, Checkpoints and Restart Capture](../Live-Upgrades.md#session-activity-checkpoints-and-restart-capture)
+(fields defined in its § Per-agent declarations). "Verified" means observed on
+real traffic; "assumption" means not yet observed, to be verified by LU-M5
+with the version probe and tests that `RecoveryCapability`
+([Agent-Session-Supervision.md §6](../Agent-Session-Supervision.md#6-versioned-recovery-capability-contract))
+records for each version range.
+
+| Field              | Declaration                                                                                                                                                                                                                                                                                                                       |
+| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `resume`           | `claude --resume <id>`; AH can fix the id at launch with `--session-id` (§ Session continuation). Verified in code (`session_forker.rs`).                                                                                                                                                                                         |
+| `quit`             | `/exit` at the idle prompt (assumption). On `SIGHUP` (its pane killed) it exited and printed `Resume this session with: claude --resume <id>` (verified, 2.1.312, lab).                                                                                                                                                           |
+| `idle_prompt`      | the `❯` input box between two rules, with the mode line below (verified, 2.1.312).                                                                                                                                                                                                                                                |
+| `turn_end_report`  | the `Stop` hook, which the recorder turns into `Session awaiting input` (verified, lab).                                                                                                                                                                                                                                          |
+| `sub_agent_report` | `SubagentStop` hook (assumption: not yet wired to the activity record).                                                                                                                                                                                                                                                           |
+| `background_store` | background shells (relay keepers reparented to the session supervisor) and Monitor watchers (non-relayed shell children of `claude`) are processes in the session tree and do not survive a restart (verified, 2.1.312); scheduled wakeups and crons are agent state that AH cannot read except from the transcript (assumption). |
+| `watcher_classes`  | a Bash tool call is an `ah-command-relay` child of `claude`; an auto-backgrounded call keeps its relay keeper, reparented to the session's supervisor; a Monitor watcher is a direct shell child of `claude` that is **not** relayed (all verified, 2.1.312 on ah 0.6.16).                                                        |
+| `rearm`            | measured on 2.1.312 in the lab: a resumed session re-armed neither its Monitor watchers nor the background tail of a killed turn, which survived the kill as an orphan.                                                                                                                                                           |
+| `resume_behavior`  | measured on 2.1.312 in the lab (mock LLM): after a checkpoint stop (/exit) and after a mid-turn stop (kill -9 during a Bash call), claude --resume made no request in 40 to 45 s, so it starts no turn by itself.                                                                                                                 |
+| `draft`            | assumption: read from the input box on screen; a long paste is collapsed into a placeholder and counts as not readable; no draft store known.                                                                                                                                                                                     |
+| `quirks`           | the agent reported an auto-backgrounded task as ended (exit 130) while its relay keeper kept the process running for 8 minutes (verified): a `session.activity.discrepancy`.                                                                                                                                                      |
+| `tested_versions`  | 2.1.312 (observations above and the lab measurements of resume_behavior); no automated test yet.                                                                                                                                                                                                                                  |

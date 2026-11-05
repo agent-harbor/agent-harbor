@@ -117,25 +117,66 @@ fn ensure_readable(path: &Path) -> std::io::Result<()> {
 /// `system` records. Only the second is an empty session; the first is refused
 /// (`specs/Native-Session-Migration.md` R2). Telling them apart needs the
 /// format's record vocabulary, which is pinned for Claude Code
-/// ([`super::claude_code::CLAUDE_RECORD_TYPES`]). Every record must be in it:
-/// one record of a kind the agent does not write is enough to make the file
-/// suspect, and a file of mostly foreign records must not pass on the
-/// strength of one that happens to share a `type` value. For every other
-/// agent this returns `false`, so a read without conversation stays a refusal
-/// until that agent's non-conversational records are pinned by fixtures too.
+/// ([`super::claude_code::CLAUDE_RECORD_TYPES`]), for Codex
+/// ([`super::codex::CodexSessionWatcher::is_non_conversational_record`])
+/// and for Muse (its reader's no-event reasons).
+/// Every record must be in it: one record of a kind the agent does not write
+/// is enough to make the file suspect, and a file of mostly foreign records
+/// must not pass on the strength of one that happens to share a `type` value.
+///
+/// A Codex rollout must also hold its `session_meta` header: a Codex session
+/// that never got a prompt holds the header and the injected context Codex
+/// sends with the first turn (its `AGENTS.md` instructions and environment
+/// context), which project to no event, so the header is the event that says
+/// the file is a Codex session at all.
+///
+/// For every other agent this returns `false`, so a read without
+/// conversation stays a refusal until that agent's non-conversational
+/// records are pinned by fixtures too.
 pub fn holds_recognized_records(agent: &AgentType, events: &[SessionFileEvent]) -> bool {
+    let raw_records = || {
+        events.iter().map(|event| {
+            event
+                .raw_json
+                .as_deref()
+                .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        })
+    };
     match agent {
         AgentType::ClaudeCode => {
             !events.is_empty()
-                && events.iter().all(|event| {
-                    event
-                        .raw_json
-                        .as_deref()
-                        .and_then(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                && raw_records().all(|record| {
+                    record
                         .and_then(|record| {
                             record.get("type").and_then(|kind| kind.as_str()).map(str::to_owned)
                         })
                         .is_some_and(|kind| super::claude_code::is_claude_record_type(&kind))
+                })
+        }
+        AgentType::Codex => {
+            events.iter().any(|event| {
+                matches!(
+                    event.entry_type,
+                    super::SessionEntryType::SessionHeader { .. }
+                )
+            }) && raw_records().all(|record| {
+                record.is_some_and(|record| {
+                    super::codex::CodexSessionWatcher::is_non_conversational_record(&record)
+                })
+            })
+        }
+        // The Muse reader names a reason for every record it knows and does
+        // not convert, and hands on any other as an `Unknown` event
+        // (`docs/research/Muse-Session-File-Format.md`), so its vocabulary is
+        // pinned by the reader itself: a session opened and closed without a
+        // turn yields its `runtime.session.metadata` header and nothing else.
+        AgentType::Muse => {
+            !events.is_empty()
+                && events.iter().all(|event| {
+                    matches!(
+                        event.entry_type,
+                        super::SessionEntryType::SessionHeader { .. }
+                    )
                 })
         }
         _ => false,

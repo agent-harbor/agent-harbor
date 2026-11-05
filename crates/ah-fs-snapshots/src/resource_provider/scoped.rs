@@ -3,12 +3,14 @@
 
 //! A ledger-scoped inventory view over any [`ResourceProvider`].
 //!
-//! The daemon writes its PID file only after it has awaited the M4
-//! re-establishment, M3 reconcile, and M10 cleanup-candidate passes, and each
-//! of those calls [`ResourceProvider::inventory`]. For ZFS that is a
-//! **whole-pool** `zfs list`, which the kernel serves behind a pool-wide lock:
-//! concurrent daemons queue rather than overlap, so the enumeration lands
-//! directly on how long the daemon takes to become discoverable.
+//! The daemon runs the M4 re-establishment, M3 reconcile, and M10
+//! cleanup-candidate passes as it starts (in the background since issue
+//! `2026-10-29-hot-upgrade-successor-stuck-starting`; before that it awaited
+//! them before writing its PID file), and each of those calls
+//! [`ResourceProvider::inventory`]. For ZFS that is a **whole-pool** `zfs list`,
+//! which the kernel serves behind a pool-wide lock: concurrent daemons queue
+//! rather than overlap, so the enumeration lands directly on how long the
+//! startup passes take and on every other ZFS client on the host.
 //!
 //! None of those startup passes need a full enumeration. They consult the
 //! inventory **per ledger row** — M4 as a membership test
@@ -26,9 +28,9 @@
 //! persist across `min_scans` inventories and meet a minimum age first. Moving
 //! the first sighting off the readiness path shifts when that counter starts,
 //! not whether the guard holds. The daemon therefore runs one **full** pass in
-//! the background immediately after readiness (see
+//! the background immediately after the startup passes (see
 //! [`crate::reestablish::spawn_local_reconciler`]), so discovery is prompt
-//! without gating the PID file.
+//! without slowing them down.
 //!
 //! The decorator is deliberately *inside* any
 //! [`CachingResourceProvider`](super::caching::CachingResourceProvider): a

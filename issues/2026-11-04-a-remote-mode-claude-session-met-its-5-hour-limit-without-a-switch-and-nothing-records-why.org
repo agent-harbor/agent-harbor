@@ -1,0 +1,302 @@
+#+TITLE: A remote-mode Claude session met its 5-hour limit without an account switch, and nothing the device or the operator can read says why
+
+* Issue
+  :PROPERTIES:
+  :status: open (hypothesis 3 and the visibility gap fixed, see Fix; the root cause of this session still needs the proxy host's records for hypotheses 1, 2 and 4)
+  :recorded: 2026-11-04
+  :observed_in: device: the Nix package agent-harbor-cli-0.6.16 (=ah --version=: =0.6.16-dev (channel release)=), built from a commit at or after 977e50bf7 (2026-11-02; see Evidence), with Claude Code 2.1.312. Proxy host: serve-remote build unknown. Code read at agent-harbor agents @ cf3ead055
+  :area: crates/llm-api-proxy/src/remote/injection.rs (ConnectionInjection::decide_replay, ConnectionInjection::skip_known_limited, RemoteAccounts::alternate_for), crates/llm-api-proxy/src/proxy.rs (decide_rate_limit_action), crates/llm-api-proxy/src/rate_limit_wait.rs (client_hold_limit)
+  :END:
+
+* Observed
+
+  An interactive =ah claude ... -- --resume <conversation>= session (started
+  2026-11-02, still running) reached its Claude subscription's 5-hour limit.
+  Claude Code showed its usage-limit fallback ("limit reached ... resets at
+  7pm") and the session stayed on the limit. Nobody saw an account switch.
+
+  The launch is in remote mode. The process tree is =ah claude= ->
+  =llm-api-proxy raw-tls-mitm-launch --remote-proxy https://<proxy host>:18443
+  --remote-proxy-credential-fifo ... --inject-node-extra-ca -- claude ...=.
+  The relay was not given =--account=, and neither was the =ah= command line.
+  Claude Code's only TCP connection goes to the relay on loopback. The relay's
+  only upstream connection goes to the proxy host's serve-remote port. The
+  agent's traffic therefore reached the provider only through serve-remote,
+  which holds the accounts and is the component that switches them.
+
+  The launch directory under =/tmp/agent-harbor/request-capture/claude/<id>/=
+  holds only the two CA files. It has no =relay-tunnels.jsonl=, no request
+  log and no status codes. In remote mode the MITM, the request log and the
+  account events all live on the proxy host, so the device has no evidence
+  of which 429 arrived, when, or what serve-remote decided.
+
+** The reporter's conclusion is wrong
+
+  The investigation that reported this concluded that the relay "runs
+  raw-tls-mitm-launch (request-capture/recording mode), which is not a
+  credential-rotation gateway", that "under ah --ah-lite the account is
+  chosen only at launch", and proposed routing through CLIProxyAPI. That is
+  not the design. With =--remote-proxy= the relay is the M5 device relay of
+  [[file:../specs/Remote-LLM-Proxy-Launch.md][Remote-LLM-Proxy-Launch.md]]. It tunnels to serve-remote, which selects
+  the account and switches it mid-session
+  ([[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] § Runtime switching and
+  wait-out, decisions Q37, Q94, Q95). CLIProxyAPI is a read-only reference
+  project and has no part in the design. The account is chosen only at launch
+  in a direct launch without any proxy; this launch was not one.
+
+* Expected
+
+  [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]] RLP-AREQ1 requires account rollover for every agent in
+  remote mode. [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]] § Runtime switching
+  and wait-out specifies it for this session's exact case: an unnamed session
+  of any agent, with any credential kind the proxy can present (API key,
+  minted setup token, a claude.ai login the proxy host holds). On a 429
+  classified as a time-bounded limit whose reset is more than
+  =wait-out-session-limit-up-to= away (default 15m), the session is re-bound
+  to a permitted alternate and the request is replayed before the agent sees
+  anything. Decision Q98 restates this: "remote mode keeps Q94's roll-over,
+  which already serves the request on a free account before the agent sees
+  the =429=". The agent should see the limit only when no permitted account
+  is left untried and unlimited, or when a wait-out cannot hold.
+
+  Two things the specs do not decide, each needing a proposal:
+
+  1. *A wait-out remote mode cannot carry out.* For a reset at most N away
+     (RAR-AREQ8) the rule waits out even when a free alternate exists. When
+     the wait is longer than the agent's hold limit, the spec's "wait out,
+     park" bullet passes the provider's 429 on, because the proxy cannot park
+     the device's session (Q37). For Claude Code the hold limit is
+     =client_hold_limit(Claude)= = 358 s minus the 30 s margin = 328 s
+     (calibrated on 2.1.300 and applied to every version, 2.1.312
+     included). So for a reset between about 5.5 and 15 minutes away,
+     remote mode shows the agent the limit while free accounts sit idle.
+     Claude Code ends the turn on that 429; it does not wait. This
+     contradicts Q98's sentence quoted above. *Not specified. Proposed:* in
+     remote mode, a wait-out that cannot be held switches to a permitted
+     alternate when one exists. It passes the 429 on only when there is none.
+     RAR-AREQ8's cache-affinity rationale assumes a wait the agent survives;
+     a turn the agent abandons gains nothing from keeping the account.
+  2. *Why no switch happened.* The decision to pass a limit on is not
+     recorded anywhere the device can see. On the proxy host it appears only
+     in the capture session's =events.jsonl= (=waiting_for_limit_reset= with
+     a reason), plus a =debug=-level log line ("no permitted alternate
+     account") and an =info= line per skipped account. The admin surface's
+     =/status= counts switches but not limits passed on, and neither its
+     status document nor =ah --version= names a build, so version skew
+     cannot be judged either: the workspace version has been =0.6.16= since
+     2026-10-22. *Not specified. Proposed:* count limits passed on to the
+     agent by agent and cause (=no_permitted_alternate=, =within_threshold=,
+     =named=, =bound_exhausted=) in the serve-remote status document beside
+     =switching.switches=. Log =no permitted alternate= at =info=. Put the
+     build commit in =/status= and in =ah --version=.
+
+* Mechanism (agents @ cf3ead055)
+
+  - The device sends no account. The recorded launcher's
+    =prepare_recorded_launch= (crates/ah-cli/src/agent/remote_llm_proxy.rs)
+    passes =self.common.account= (=--account= only, with no configuration
+    or environment default; crates/ah-cli/src/agent_launchers.rs). The
+    session is therefore not =Named= (=CaptureSession::is_named=,
+    capture.rs), and =alternate_for= does not return =None= for that reason.
+    =--resume= is Claude's own conversation id and plays no part in the
+    capture-session request. Affinity and the =associated_account= hint
+    are not used when choosing alternates (=candidate_order= with
+    =alternates_only=), so a continuation is never pinned.
+  - Classification. =classify_upstream_fault= ->
+    =classify_429= (crates/ah-credentials/src/limit_reset.rs) reads a
+    rejected =anthropic-ratelimit-unified-5h-*= window (or the aggregate
+    =-status=/=-reset= pair with its representative claim) as
+    =TimeBoundedLimit=. A rejected overage is ignored when a plan window is
+    spent (=exhausted_windows=, the AL-INVALID-FIX of
+    issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org).
+    A 429 with =Retry-After= and neither a rejected window nor a usage-limit
+    body phrase is read as =Overload= and passed on. A real 5-hour 429
+    carries the window headers, so this path is unlikely but not excluded.
+  - Decision. =ConnectionInjection::decide_replay= (injection.rs) marks the
+    account limited, then calls =decide_rate_limit_action= (proxy.rs) with
+    =alternate_for(...).is_some()=:
+    - =SwitchAccount= switches (=switch_to=, =account_switched=) and replays,
+      by shim order or by substitution (=SwitchCoordinator::decide_switch=,
+      switch_coordinator.rs). Substitution needs no shim, so a missing shim
+      or an env-var setup-token placeholder never blocks a switch.
+    - =WaitOut= with =wait > client_hold_limit= calls =pass_on=: the 429
+      reaches Claude Code, whatever its cause (=within_threshold= or
+      =no_permitted_alternate=).
+    - =skip_known_limited= stays on a known-limited account for the same
+      within-threshold window, so every later request of the session gets
+      the same 429 until the reset.
+  - Alternates. =alternate_for= -> =select_impl= -> =ranked= /
+    =candidate_order= (selection.rs). They exclude the accounts the request
+    already tried, inactive, encrypted and vault-metadata entries, accounts
+    outside the session's policy, and accounts limited in the in-memory
+    =LimitBook= or in the merged limit view from other devices
+    (=account_limited_until=). They also exclude unhealthy accounts and
+    accounts whose credential cannot be presented: a claude.ai login the
+    proxy host does not hold is =remote_proxy_rotating_credential_unsupported=,
+    which =select_impl= skips with an =info= line. The per-account
+    concurrency cap does not block a switch.
+  - History. Proxy-side selection and runtime switching landed in 7eb4baa52
+    (2026-10-23), the roll-over past every limited account (Q94) in
+    68b5d316e (2026-10-27), account health (Q95) in 1b35f92bf (2026-10-27),
+    and the shim in remote mode in 3640b353f (2026-10-28). The v0.6.16 tag
+    (fa112aba7, 2026-10-22) predates all of them. =0.6.16= in a version
+    string says nothing about whether a build switches.
+
+* Ranked hypotheses for this session
+
+  1. *The proxy host had no permitted alternate.* It had one Claude account,
+     or its other Claude accounts were limited (in its book or in the merged
+     view), unhealthy, encrypted, inactive, metadata-only, or claude.ai
+     logins it does not hold. The result is =WaitOut= /
+     =no_permitted_alternate=, then =pass_on=. When every account is limited,
+     Q94 rewrites the reset to the earliest one, which a "resets at 7pm"
+     message also matches. This is spec-conformant. The defect is then only
+     that nothing visible said so (Expected 2).
+  2. *serve-remote on the proxy host predates 7eb4baa52* and cannot switch at
+     all. The device build is current. The proxy host's build is unknown, and
+     an existing issue records that the same host's =llm-api-proxy proxy=
+     service ran a build from 2026-06-21
+     (issues/2026-11-02-llm-api-proxy-proxy-answers-a-failed-request-with-http-200.org),
+     so the proxy host is not kept in step with the devices.
+  3. *The reset was 5.5-15 minutes away*, so the limit was waited out without
+     a possible hold and passed on with alternates free (Expected 1). This
+     needs the limit's time: if Claude Code showed the message well before
+     6:45pm, this hypothesis is excluded.
+  4. *The 429 was not classified as a limit* (=Overload= or =Other=, passed
+     on untouched). Unlikely for a real 5-hour 429, which carries the
+     rejected unified window headers.
+
+  Excluded by the evidence: a named or pinned session, a =--resume=
+  continuation pinning the account, and a missing shim (substitution
+  covers it). Also excluded is the reporter's claim that no proxy capable of
+  rotation was in the path.
+
+* Checks for the operator
+
+  On the proxy host:
+
+  - Which serve-remote build runs: its unit's =ExecStart= store path, and
+    whether that binary contains the strings =known_limited= and
+    =no permitted alternate account= (present since 7eb4baa52 / 68b5d316e).
+    =grep -a -c -F known_limited <llm-api-proxy>= prints 0 for a build that
+    cannot switch.
+  - The capture session: under =<state-dir>/capture-sessions/=, the
+    =session.json= with =agent= =claude= created on 2026-11-02 at the
+    session's start. Check its =account= and =account_source= (a record
+    without =account_source= was written by a build older than proxy-side
+    selection). In its =events.jsonl=, look for =account_switched=,
+    =waiting_for_limit_reset= and its =reason= (=no_permitted_alternate=
+    or =within_threshold=), =reset_at_ms= and =wait_seconds=. In
+    =requests.jsonl=, look for the 429s' timestamps and statuses.
+  - The Claude accounts serve-remote can present: =ah credentials status=
+    against the proxy's store. Count the active, unencrypted Claude
+    accounts, their kinds (setup token / held claude.ai login / API key),
+    their health, and their limit windows at the time of the limit. If
+    =/status= is enabled, read =accounts[].limited_until_ms= and
+    =switching.switches= for =claude=.
+  - serve-remote's log around the limit, for "skipped an account the proxy
+    cannot present now" with its =code=.
+  - =[credentials.switching] wait-out-session-limit-up-to= in the proxy
+    host's configuration.
+
+  On the device: the time Claude Code printed the limit message, from the
+  conversation's transcript. Compare it with the reset to settle hypothesis 3.
+
+* Suggested direction
+
+  - If hypothesis 2 holds, upgrade the proxy host's serve-remote. No code
+    change is needed for this session's symptom, but Expected 2's build id in
+    =/status= and =ah --version= is what would have shown it at once.
+  - Expected 1: in =ConnectionInjection::decide_replay=, on =WaitOut= with
+    =!hold= and =cause == WithinThreshold=, take the =SwitchAccount= branch
+    when =alternate= is =Some=. In =skip_known_limited=, switch before
+    sending when the remaining wait exceeds =client_hold_limit=. Amend the
+    "wait out, park" bullet of § Runtime switching and wait-out and Q37 to
+    match. The trade-off is a cold prompt cache on the alternate for a limit
+    that lifts within 15 minutes, against a turn the agent abandons anyway.
+    The alternative keeps the account and makes the device wait, which
+    needs a device-side park that remote mode lacks.
+  - Expected 2: add a =switching.limits_passed_on= counter (agent, cause) to
+    =RemoteStatus=, raise the =alternate_for= log to =info=, and add the
+    build commit to the status document and to =ah --version=.
+
+* Fix (2026-11-04; hypothesis 3 and Expected 2)
+
+  Hypothesis 3 is a real defect, confirmed in the code at 0f0854de6 (the
+  same as cf3ead055 for these lines). =decide_rate_limit_action=
+  (crates/llm-api-proxy/src/proxy.rs:5287) answers =WaitOut= for any reset
+  within the threshold, whether or not an alternate exists.
+  =ConnectionInjection::decide_replay=
+  (crates/llm-api-proxy/src/remote/injection.rs:3171-3183) then computed
+  =hold= and, when it was false, called =pass_on= without looking at the
+  =alternate= it had just selected. =skip_known_limited= (injection.rs:2969-2975)
+  switched before sending only on =SwitchAccount=, so a known-limited
+  account whose reset was 5.5-15 minutes away kept every later request of
+  the session too. For Claude Code (hold limit 328 s) with the default 15m
+  threshold, every reset between 328 s and 15 minutes away reached the agent
+  while a free account was permitted. This was also the spec's own
+  "wait out, park" rule (Q37), which contradicted Q98.
+
+  Changed (decision Q114, specified first):
+
+  - Spec: specs/Remote-LLM-Proxy-Account-Selection.md § Runtime switching and
+    wait-out ("wait out, park", the Q94 known-limited and last-429 bullets),
+    Q37 amended, Q114 added. specs/Remote-LLM-Proxy.md: the =build= and
+    =switching.passed_on= fields of the status document, the "Limits passed
+    on" switching counter and its causes, =limits_passed_on_total{agent,cause}=
+    in the metrics table, =--version=, and Q114 in the decision index.
+  - =remote_limit_action= (injection.rs) turns the rule's decision into
+    what serve-remote can carry out. A wait-out is held only when the
+    request's holds plus the wait fit =client_hold_limit=. Otherwise it
+    switches when a permitted alternate exists (=account_switched= /
+    =rate_limit=, counted by the existing switch counter). It is passed on
+    only without an alternate. =decide_replay= and =skip_known_limited=
+    both use it, so a session still bound to the limited account moves
+    before sending (=known_limited=). Named sessions are unchanged: they
+    never switch, a near reset is still held, and a longer one is passed on
+    (cause =named=). Local mode (=proxy.rs=) is unchanged, since it can park.
+  - Visibility: every =429= passed on to the agent is counted by agent and
+    cause (=no_permitted_alternate=, =named=, =replay_bound=, =detour=,
+    =not_classified=) in =/status= =switching.passed_on= and in
+    =ah_llm_proxy_limits_passed_on_total{agent,cause}=. Each one is also
+    logged at info ("passed a 429 on to the agent"). The selection's
+    "no permitted alternate account" line moved from debug to info.
+    =not_classified= makes hypothesis 4 visible from now on.
+  - Build identity: =/status= carries =build.version= and =build.commit=,
+    and =llm-api-proxy --version= prints =<version> (commit <commit>)=
+    (crates/llm-api-proxy/src/build_info.rs). Both read the =GIT_SHA= /
+    =GIT_DIRTY= variables that =ah --version= already read
+    (crates/ah-cli/src/version.rs). No build sets them, and the Nix
+    packages keep it so: the operator decided on 2026-11-04 that a packaged
+    build embeds no commit and every fleet build bumps the version instead
+    (issues/2026-11-04-a-release-build-embeds-no-commit-so-a-hub-cannot-tell-fleet-pins-apart.org).
+    So =build.version= names a proxy host's build, and =build.commit=
+    reads =unknown= unless a build is given =GIT_SHA=.
+  - Tests: =a_wait_out_the_hold_cannot_serve_switches_when_an_alternate_exists=
+    (injection.rs unit, the real rule with Claude Code's hold limit),
+    =limits_passed_on_are_counted_per_agent_and_cause=
+    (switch_coordinator.rs), and in tests/remote_account_selection.rs, against
+    the real serve-remote binary with a Claude-shaped 429 resetting in ten
+    minutes:
+    =a_near_reset_the_hold_cannot_serve_switches_to_the_permitted_alternate=
+    and =a_limit_without_a_permitted_alternate_is_passed_on_and_counted=.
+
+  *Still open.* This does not settle which hypothesis explains the
+  2026-11-02 session. Hypotheses 1, 2 and 4 still need the proxy-host checks
+  listed under "Checks for the operator": the serve-remote build that ran,
+  the capture session's =events.jsonl= / =requests.jsonl=, the Claude
+  accounts it could present, and its log. Hypothesis 3 is excluded or
+  confirmed only by comparing the time the limit message appeared with the
+  reset. A proxy host running a build with this fix answers the
+  next occurrence through =/status= (=build.version=, =switching.passed_on=).
+  The issue stays open until the proxy host is checked.
+
+* Related
+
+  - specs/Remote-LLM-Proxy-Account-Selection.md § Runtime switching and wait-out; decisions Q37, Q94, Q95, Q98
+  - specs/Remote-LLM-Proxy.md RLP-AREQ1; § Observability: the admin surface (§ Switching counters)
+  - specs/Credentials-Management.md RAR-AREQ4, RAR-AREQ8; § Configurable 5-Hour Session Limit Wait-Out Before Switching
+  - specs/Remote-LLM-Proxy-Coverage.md, row =claude= (credential kinds served)
+  - issues/2026-10-21-a-rejected-unified-overage-window-is-read-as-an-exhausted-limit.org
+  - issues/2026-11-03-account-selection-reads-a-verified-ultra-accounts-superseded-five-hour-window.org (a stale limit view can exclude a free alternate, hypothesis 1)
+  - issues/2026-11-02-llm-api-proxy-proxy-answers-a-failed-request-with-http-200.org (the proxy host's stale proxy build)

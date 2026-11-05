@@ -33,6 +33,22 @@
 //! artifacts), and [`teardown`] removes exactly what was materialized. The
 //! non-file contributions (skill configs, MCP server configs, credential env
 //! mappings) fold into an [`AgentLaunchConfig`] via [`apply_to_launch_config`].
+//!
+//! ## Where an Extra's MCP servers are delivered
+//!
+//! For an agent whose launcher hands the session its MCP servers in a
+//! configuration file of the session's own (Claude Code's `--mcp-config`,
+//! written under the session's home), a launch delivers an Extra's MCP servers
+//! that way and writes no native MCP file into the workspace
+//! ([`McpDelivery::SessionLaunchConfig`], chosen by [`launch_mcp_delivery`] and
+//! set with [`TranslationOutcome::for_launch`]). A workspace file would be the
+//! repository's own: Claude Code's `.mcp.json` is a project file the repository
+//! may track, so writing it rewrote a tracked file and teardown deleted it
+//! (`issues/2026-10-01-extension-mcp-materialization-overwrites-and-then-deletes-the-workspace-mcp-json.org`),
+//! and a session launched with a tool allow-list loads no project file at all
+//! (`--setting-sources ""`), so the servers never reached it. Materializing for
+//! a remote executor or a role root keeps the native file
+//! ([`McpDelivery::NativeFile`], the default).
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -213,9 +229,48 @@ pub struct TranslationOutcome {
     pub plugins: Vec<PlannedPlugin>,
     /// Honest diagnostics for pieces that could not be hosted.
     pub unsupported: Vec<UnsupportedPiece>,
+    /// Where [`materialize`] delivers `mcp_servers`: a native file under the
+    /// root (the default), or only the launch configuration
+    /// ([`apply_to_launch_config`]), in which case neither [`materialize`] nor
+    /// [`teardown`] touches the root's MCP file.
+    pub mcp_delivery: McpDelivery,
+}
+
+/// Where a translation's MCP servers reach the agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum McpDelivery {
+    /// The agent's native MCP file under the materialization root (Claude
+    /// `.mcp.json`, Cursor `.cursor/mcp.json`, Codex `config.toml`).
+    #[default]
+    NativeFile,
+    /// The session's own launch configuration only: the launcher writes the
+    /// servers into a file under the session's home and passes it to the agent
+    /// (Claude Code `--mcp-config`), so nothing is written into the workspace.
+    SessionLaunchConfig,
+}
+
+/// How a local launch of `agent` delivers an Extra's MCP servers.
+///
+/// [`McpDelivery::SessionLaunchConfig`] for an agent whose launcher writes
+/// [`AgentLaunchConfig::mcp_servers`] into a session-owned file it passes to
+/// the agent (Claude Code: `--mcp-config <home>/mcp-config.json`); the native
+/// file otherwise, because those launchers do not read the launch
+/// configuration's servers the same way.
+pub fn launch_mcp_delivery(agent: AgentSoftware) -> McpDelivery {
+    match agent {
+        AgentSoftware::Claude => McpDelivery::SessionLaunchConfig,
+        _ => McpDelivery::NativeFile,
+    }
 }
 
 impl TranslationOutcome {
+    /// This outcome with its MCP servers delivered the way a local launch of
+    /// its agent takes them ([`launch_mcp_delivery`]).
+    pub fn for_launch(mut self) -> Self {
+        self.mcp_delivery = launch_mcp_delivery(self.agent);
+        self
+    }
+
     /// Whether every declared piece was materializable (no unsupported/unverified
     /// diagnostics).
     pub fn is_fully_supported(&self) -> bool {
@@ -285,6 +340,7 @@ pub fn translate_with_options(
         credentials: Vec::new(),
         plugins: Vec::new(),
         unsupported: Vec::new(),
+        mcp_delivery: McpDelivery::NativeFile,
     };
 
     for source in sources {
@@ -452,8 +508,9 @@ pub fn materialize(
         }
     }
 
-    // MCP servers → the agent's native config file.
-    if !outcome.mcp_servers.is_empty() {
+    // MCP servers → the agent's native config file, unless the launch
+    // configuration delivers them (`McpDelivery::SessionLaunchConfig`).
+    if !outcome.mcp_servers.is_empty() && outcome.mcp_delivery == McpDelivery::NativeFile {
         if let Some(mcp_target) = mcp_config_target(outcome.agent, root) {
             let McpConfigTarget { path, format } = mcp_target;
             if let Some(parent) = path.parent() {
@@ -505,7 +562,9 @@ pub fn teardown(
         }
     }
 
-    if !outcome.mcp_servers.is_empty() {
+    // A session-delivered outcome wrote no MCP file, so the file at the native
+    // path, if any, is not ours to remove (a repository's tracked `.mcp.json`).
+    if !outcome.mcp_servers.is_empty() && outcome.mcp_delivery == McpDelivery::NativeFile {
         if let Some(McpConfigTarget { path, .. }) = mcp_config_target(outcome.agent, root) {
             if path.exists() {
                 remove_file(&path)?;

@@ -600,6 +600,11 @@ pub(crate) fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<Launche
             extra_args: &[],
             max_default_concurrent: None,
         },
+        AgentSoftware::Muse => LauncherCommand {
+            subcommand: "muse",
+            extra_args: &[],
+            max_default_concurrent: None,
+        },
         AgentSoftware::AntiGravity => LauncherCommand {
             subcommand: "agy",
             extra_args: &[],
@@ -640,14 +645,6 @@ pub(crate) fn launcher_for_agent(agent: AgentSoftware) -> anyhow::Result<Launche
             anyhow::bail!(
                 "ah review launches each reviewer through an agent's direct launcher (`ah claude`, \
                  `ah codex`, …); --agent acp is not supported here"
-            );
-        }
-        // `ah muse` arrives with the Muse campaign's M4; until then a review
-        // through it would fail as an unknown subcommand.
-        AgentSoftware::Muse => {
-            anyhow::bail!(
-                "ah review launches each reviewer through an agent's direct launcher; Muse Code \
-                 has none yet (`ah muse` is pending), so --agent muse is not supported here"
             );
         }
     };
@@ -1196,6 +1193,37 @@ mod tests {
         };
         assert_eq!(args.common.agent, AgentSoftware::Grok);
         assert!(args.common.security);
+    }
+
+    /// Every agent `ah review` accepts is launched through a subcommand that
+    /// exists, so no reviewer can fail as an unknown command (Muse campaign
+    /// M4: `--agent muse` was refused until `ah muse` existed, and now runs
+    /// through it).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn every_review_launcher_names_an_existing_subcommand() {
+        let subcommands: Vec<String> = crate::on_ah_main_stack(|| {
+            use clap::CommandFactory;
+            crate::Cli::command()
+                .get_subcommands()
+                .flat_map(|command| {
+                    std::iter::once(command.get_name().to_string())
+                        .chain(command.get_all_aliases().map(str::to_string))
+                })
+                .collect()
+        });
+        for agent in AgentSoftware::all() {
+            let Ok(launcher) = launcher_for_agent(*agent) else {
+                continue;
+            };
+            assert!(
+                subcommands.iter().any(|name| name == launcher.subcommand),
+                "ah review launches {agent:?} as `ah {}`, which is not a subcommand",
+                launcher.subcommand
+            );
+        }
+        let muse = launcher_for_agent(AgentSoftware::Muse).expect("ah review --agent muse");
+        assert_eq!(muse.subcommand, "muse");
     }
 
     #[test]

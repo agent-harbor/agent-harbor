@@ -212,6 +212,7 @@ async fn test_inflight_creating_op_resolved_via_uncertain_path() {
         shard_id: Some(shard_id_for("org-Y", "session", "0")),
         region: Some("us-east-1".to_string()),
         attributes: None,
+        expires_at: None,
     };
     let enqueue = EnqueueOp {
         identity: IdentityTuple::new("default", "org-Y", "org-Y:session:0", 1, op_id),

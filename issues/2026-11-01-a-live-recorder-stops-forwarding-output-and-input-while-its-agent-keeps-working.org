@@ -1,0 +1,206 @@
+#+TITLE: A live recorder stops forwarding output and input while its agent keeps working
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-11-03, 4e63773b2e)
+  :recorded: 2026-11-01
+  :observed_in: fleet build 0.6.16 (agent-harbor 4ee2688b), `ai --ah-lite claude` on a host at load ~200 on 32 cores
+  :area: crates/ah-tui/src/record.rs (live viewer loop, PTY reader and writer), the recorder's session-event forwarding to the daemon
+  :END:
+
+* Observed
+
+  An interactive `ai --ah-lite claude` session (`ah claude --no-sandbox
+  --working-copy in-place --fs-snapshots disable --home-isolation host --
+  ...` in a tmux window; the recorder `ah` runs the launcher `ah claude
+  --no-record ...`, which runs `claude`) froze at about 18:00 local time on
+  2026-10-31: the pane shows no new output and ignores keystrokes (typed
+  text never appears, `C-u` does nothing), while `claude` keeps working
+  behind it (its transcript was written at 18:25). `ah session logs <id>
+  --server <hub>` answers `503 origin_no_answer`.
+
+  Live state of the recorder process at 01:40 on 2026-11-01, read from
+  `/proc` without stopping it (ptrace is not permitted, so there are no
+  user-space stacks):
+
+  - Every thread sleeps. Over 5 s only three show activity: a thread
+    named `ah-main` created when the agent was spawned (the PTY side) wakes
+    about 125 times a second, always in `hrtimer_nanosleep`, a sleep-and-retry
+    loop; the main `ah-main` thread wakes a dozen times; one tokio worker
+    sits in `epoll_wait` (the I/O driver). The process's main thread and
+    every other tokio worker are parked in `futex_do_wait`.
+  - The process holds three descriptors on the agent PTY's master
+    (`tty-index 20`, `O_NONBLOCK`), and the agent's processes all have
+    `/dev/pts/20` as their terminal; the recorder's own terminal is the tmux
+    pane's `/dev/pts/19`.
+  - An in-process `AF_UNIX` stream socket pair (both ends `O_NONBLOCK`)
+    has 7 unread bytes on its read end: a self-pipe of the kind a signal
+    handler writes one byte to per signal (the terminal-resize `SIGWINCH`
+    pipe of the input reader is a candidate), which the stuck loop never
+    drains.
+  - Its two connections to the daemon are established with empty send and
+    receive queues; the daemon (restarted at 17:33) is listening.
+
+  The pattern matches a main event loop that awaits something which never
+  completes, while the PTY side keeps retrying a hand-off that nothing
+  consumes: the agent's output is not drained, keystrokes are not read.
+
+  Context: a second daemon, started at 15:57 by a reproduction run of
+  another finding whose environment isolated `HOME` but not
+  `XDG_RUNTIME_DIR`, listened under the same runtime directory until it was
+  stopped at 01:45; the user's daemon was restarted at 17:33. Whether a
+  daemon restart contributes is part of the investigation.
+
+* Expected
+
+  The relay never stops forwarding: the agent's output keeps reaching the
+  terminal and the user's keystrokes keep reaching the agent whatever the
+  daemon, the event forwarding or the host load does. A relay that cannot
+  keep up recovers, and while it is degraded the footer says so.
+
+* Correction (2026-11-02): the relay was not deadlocked
+
+  The reading above ("a main event loop that awaits something which never
+  completes") is contradicted by the session's own recording
+  (`recordings/<session>/recording.ahr`, decoded block by block):
+
+  - Agent output kept reaching the recording through 18:22–20:37 (about
+    3,600 blocks) and sporadically until 03:11. Output reaches the AHR only
+    through `process_pty_event` inside the live loop's `select!`, so the loop
+    was running. On 2026-11-01 at 22:53 an Esc and `/exit` typed into the
+    pane were answered within half a second and the session ended cleanly.
+  - The `nanosleep` thread is the idle path of `PtyRecorder::start_capture`
+    (`crates/ah-recorder/src/pty.rs`): on a would-block read it sleeps 10 ms.
+    It means the agent PTY had nothing to read. Its hand-off is an unbounded
+    channel, which never blocks.
+  - The input reader waited in `epoll_wait` on stdin and its own,
+    already-drained resize-signal socket. The 7-byte socket pair (fds 34/35)
+    is registered in no epoll and is on neither the input nor the output
+    path.
+  - The daemon forwarding (`DaemonEventForwarder::send`) uses `try_send`
+    with retries in a separate task, so a daemon restart cannot block the
+    loop.
+
+  Timeline: claude ended its turn at 17:59:53 (`session_awaiting_input`) and
+  printed nothing until 18:14. From 18:14 it emitted only a 60-byte burst
+  re-asserting its terminal modes, redrew the screen at 18:22 and echoed
+  `zz` at 18:24, then ran turns from typed input until 19:42. A second
+  silent window ran from the 20:37 compaction until the 22:53 Esc.
+
+* Defects that remain
+
+  The evidence cannot say whether the keystrokes typed in the two silent
+  windows were dropped by the recorder, consumed by the viewer, or ignored
+  by the agent. The AHR does not record input, and per-key logging is
+  debug-only. Three defects in the relay make any of those possible and
+  invisible:
+
+  1. *Input is dropped silently.* `start_capture` sets `O_NONBLOCK` on the
+     PTY master's shared file description, so `RecordingSession::write_input`
+     returns `EAGAIN` once the slave's input queue is full (an agent that is
+     not reading). `write_operator_input` discards the error (`let _ =`),
+     losing the keystrokes with no trace.
+  2. *Rendering can stop the relay.* `terminal.draw` writes to the outer
+     terminal synchronously inside the live loop, so a terminal client that
+     stops draining (a stalled tmux client on a loaded host) stops output,
+     input and recording together.
+  3. *Nothing tells the user.* No stall, held input or undrained terminal is
+     ever reported; the pane just looks frozen.
+
+  Also noted: the PTY event channel is unbounded, and the reader polls with
+  a 10 ms sleep instead of waiting for readiness.
+
+* Cause
+
+  The three defects above, confirmed in the code and by the regression tests:
+
+  1. `PtyRecorder::start_capture` sets `O_NONBLOCK` on the PTY master's
+     shared file description, and the writer `RecordingSession::write_input`
+     used is a `dup` of it. Once the slave's input queue was full (about
+     20 KiB in `pty_input_backpressure`, with the agent in raw mode and not
+     reading), every write failed with `EAGAIN`: 3,776 of 4,096 64-byte
+     writes were refused and the agent received 16 KiB of 256 KiB.
+     `write_operator_input` and `write_injected_input` discarded the error
+     (`let _ =`). `write_all` could also deliver part of a write before
+     failing, so a key's escape sequence could be cut.
+  2. The live viewer drew with a `CrosstermBackend<Stdout>` from the event
+     loop. `terminal.draw` blocks in `write(2)` once the outer terminal stops
+     reading, and the loop is the only consumer of PTY events, terminal keys
+     and IPC: output stopped being recorded and keys stopped being forwarded
+     until the terminal drained.
+  3. Nothing measured either queue, so neither state could be shown.
+
+  The PTY reader slept 10 ms on every `EAGAIN`, so output waited up to 10 ms
+  to be read. The PTY event channel is unbounded, but with the loop no
+  longer blocking on the terminal its consumer never stalls on it.
+
+* Fix (4e63773b2e)
+
+  - `ah_recorder::queued_writer::QueuedWriter`: a `Write` that accepts each
+    write whole into a bounded, ordered queue and returns at once; a thread
+    of its own delivers the queue, waiting for writability with `poll(2)` on
+    a descriptor of the destination when it would block. A write that does
+    not fit is refused whole and counted; a destination that fails for good
+    (the PTY closed) refuses further writes. `QueuedWriterStatus` reports
+    held bytes, how long they waited without progress, and refused bytes.
+  - `PtyRecorder::spawn` wraps the PTY writer in a `QueuedWriter` (1 MiB),
+    so `take_writer` hands every relay (the live recorder, the passthrough
+    recorder, the remote command-exec daemon) a writer that never drops
+    input; `PtyRecorder::input_status` exposes its queue.
+    `write_operator_input` / `write_injected_input` log a refused write
+    instead of discarding it silently.
+  - `ah_tui::live_relay`: the live viewer draws into a `TerminalOutput`
+    that commits each frame whole to a `QueuedWriter` on stdout. While a
+    frame is still being written new frames are skipped and one is drawn
+    when the queue drains (`LiveRelay::begin_draw` / `drained`), so the loop
+    never blocks on the terminal and the screen catches up afterwards. The
+    runtime UI switch writes its mode changes to the same queue
+    (`switchable::WriterModeSwitch`), and at exit what the terminal has not
+    taken within 2 s is dropped (`QueuedWriterStatus::abandon`) rather than
+    painted after the terminal cleanup.
+  - Footer indications (`specs/ah-agent-record.md` § 4.1 "Relay
+    guarantees"): `agent not reading input (N held[, M refused])`,
+    `terminal not draining`, joined with ` · `, rendered at the footer's
+    left edge in both the native and the Agent Activity view and re-evaluated
+    every 250 ms; a watchdog thread paints `relay stalled Ns` over the
+    footer when the loop misses its heartbeat for 2 s, and the next frame
+    after recovery repaints the screen.
+  - The PTY reader waits on the master with `poll(2)` (10 ms timeout, so
+    child-exit detection is unchanged) instead of sleeping.
+
+  Regression tests: `crates/ah-recorder/tests/pty_input_backpressure.rs`
+  (256 KiB written while the agent does not read arrive whole and in order),
+  `crates/ah-recorder/src/queued_writer.rs` and `crates/ah-tui/src/live_relay.rs`
+  unit tests, and `crates/ah-cli/tests/recorder_relay_e2e.rs`, which runs
+  `ah agent record` in a PTY the test owns: 130 KiB pasted and typed while
+  the agent does not read arrive in order with the footer naming the held
+  input; a terminal that stops reading blocks neither the agent nor the keys
+  typed meanwhile, the footer said `terminal not draining`, and the screen
+  catches up once it reads again; keys typed after switching to the Agent
+  Activity view and back during the stall also arrive.
+
+  On the live recorder's leader key (rebased onto it): the leader-key
+  routing (`handle_live_key`, `handle_live_mouse`) switches views through
+  the relay queue too, and the agent's mouse-tracking mirror is written
+  through it while the loop runs (`terminal::write_mouse_mirror_on`). A
+  queued mirror write only ever adds to the recorded modes, because an
+  abandoned queue may never deliver a queued disable; teardown, after the
+  relay finishes, disables every recorded mode on stdout
+  (`terminal::release_mirrored_mouse_modes`). Regression test:
+  `terminal::tests::a_queued_mouse_mirror_disable_keeps_the_mode_for_cleanup`.
+
+* Left open
+
+  - The headless mirror (`--no-viewer`) and the F2 overlay viewer still
+    write to stdout from the loop, so a stalled terminal can block those
+    non-interactive paths.
+  - The PTY event channel stays unbounded; its consumer no longer blocks on
+    the terminal.
+  - The `relay stalled` watchdog has unit coverage only.
+  - A mouse-mirror write the queue refuses (it is full) is not retried:
+    `MouseMirror::sync` has already advanced, so the agent's mode change is
+    not mirrored until its next one. The recorded modes stay safe for
+    cleanup.
+  - On an early return or panic out of the live loop with a stalled
+    terminal, the mouse-mirror guard releases its modes before the relay is
+    dropped, so frames still queued can land after that release.

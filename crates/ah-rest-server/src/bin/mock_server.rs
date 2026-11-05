@@ -57,6 +57,30 @@ struct Args {
     /// This is useful for callers that need the mock-control session store.
     #[arg(long)]
     no_default_scenarios: bool,
+
+    /// Relay the account limits reads to the hub a JSON file names
+    /// (`{"name", "url", "api_key", "hub_timeout_ms"}`), re-read on every
+    /// read; no hub while the file does not exist (Account-Limits-Dashboard
+    /// AL41, `mock_account_limits::file_hub_relay_setup`).
+    #[arg(long, value_name = "PATH")]
+    account_limits_hub_config: Option<PathBuf>,
+
+    /// Require REST credentials: the named per-client API keys of a JSON file
+    /// (`{"<name>": "<key>"}`), as a hub's catalog keys. A file, so no key is
+    /// on the command line (AL41: a mock that stands in for the hub).
+    #[arg(long, value_name = "PATH")]
+    named_api_keys_file: Option<PathBuf>,
+}
+
+/// The named API keys of `path` (`--named-api-keys-file`).
+fn named_api_keys(path: &std::path::Path) -> anyhow::Result<ah_rest_server::auth::NamedApiKeys> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| anyhow::anyhow!("read {}: {error}", path.display()))?;
+    // The parser's error could quote a key: report the file only.
+    let keys: std::collections::BTreeMap<String, String> = serde_json::from_str(&text)
+        .map_err(|_| anyhow::anyhow!("{} is not a JSON object of names to keys", path.display()))?;
+    ah_rest_server::auth::NamedApiKeys::new(keys)
+        .map_err(|error| anyhow::anyhow!("{}: {error}", path.display()))
 }
 
 /// Drive the server future from a thread whose stack we size ourselves.
@@ -123,6 +147,11 @@ async fn serve() -> anyhow::Result<()> {
             requests_per_minute: 100_000,
             burst_size: 10_000,
         },
+        account_limits_hub: args
+            .account_limits_hub_config
+            .clone()
+            .map(ah_rest_server::mock_account_limits::file_hub_relay_setup),
+        named_api_keys: args.named_api_keys_file.as_deref().map(named_api_keys).transpose()?,
         ..Default::default()
     };
 

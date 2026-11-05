@@ -1,0 +1,22 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+[project]
+name = "voice-poc-screen-context"
+version = "0.1.0"
+description = "Benchmark of the ways to produce a text summary of the user's screen on macOS"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+  "pyobjc-core>=11.1",
+  "pyobjc-framework-Cocoa>=11.1",
+  "pyobjc-framework-Quartz>=11.1",
+  "pyobjc-framework-ApplicationServices>=11.1",
+  "pyobjc-framework-Vision>=11.1",
+  "pyobjc-framework-ScreenCaptureKit>=11.1",
+  "tiktoken>=0.9",
+  "pillow>=11",
+  "pygments>=2.19",
+]
+
+[tool.uv]
+package = false

@@ -15,11 +15,16 @@ mod version;
 mod workspace_artifacts;
 pub use version::{BuildInfo, build_info, version_string};
 
+pub mod account_limits;
+pub mod accounts;
+pub mod accounts_rotate;
 pub mod acp;
 pub mod agent;
 pub mod agent_launchers;
 pub mod ask;
 pub mod ask_engine;
+pub mod attach_chrome;
+pub mod attach_screen;
 pub mod auto_answer;
 pub mod autocomplete;
 pub mod branch;
@@ -42,6 +47,9 @@ pub mod common_agent_flags;
 pub mod completions;
 pub mod config;
 pub mod config_commands;
+pub mod connect_retry;
+/// Whether a launch takes continuous (per-tool-call) filesystem snapshots.
+pub mod continuous_snapshots;
 pub mod credentials;
 pub mod daemon;
 pub mod data_access_cmd;
@@ -65,6 +73,9 @@ pub(crate) mod headless_sway;
 pub mod health;
 pub mod history_cmd;
 pub mod implement;
+pub mod inbox_cmd;
+/// The leak GC: periodic daemon pass and the read-only view `ah health` shows.
+pub mod leak_sweeper;
 /// The serving half shared by the capability endpoints handed into sandboxes.
 pub mod line_endpoint;
 pub mod lint;
@@ -84,6 +95,7 @@ pub mod onboard;
 pub mod open;
 pub(crate) mod parallel_query;
 pub mod plan;
+pub mod policy;
 pub mod predictive_echo;
 #[cfg(windows)]
 pub mod private_workload;
@@ -113,6 +125,7 @@ pub mod session_attach;
 pub mod session_attach_placement;
 pub mod session_attach_resolve;
 pub mod session_attach_terminal;
+pub mod session_broker;
 pub mod session_cmd;
 pub mod session_cost;
 pub mod session_feature;
@@ -121,13 +134,16 @@ pub mod session_file_cmd;
 pub mod session_fork;
 pub mod session_id_resolve;
 pub mod session_import;
+pub mod session_import_upload;
 pub mod session_join;
 pub mod session_migrate_cmd;
 pub mod session_priority;
 pub mod session_progress;
 pub mod session_report;
 pub mod session_resume_archived;
+pub mod session_search_cmd;
 pub mod session_settle;
+pub mod session_traffic;
 pub mod session_watch;
 pub mod show_execution;
 pub mod snapshot_cmd;
@@ -151,16 +167,21 @@ pub(crate) mod tmux_binary;
 pub(crate) mod tool_probe;
 pub mod transport;
 pub mod tui;
+#[cfg(test)]
+pub(crate) mod unit_test_log;
 pub mod use_cmd;
 pub mod vm;
 pub mod voice;
 pub mod webui;
+pub mod webui_sign_in;
 pub mod workspace_cmd;
 pub mod workspace_db_layer;
 pub(crate) mod workspace_db_layer_cache;
 pub mod workspace_enrollment;
 pub mod workspace_materialize;
 pub mod workspace_migrate;
+pub mod workspace_org_chart;
+pub mod workspace_template;
 
 /// Run `f` on the stack `ah`'s own `main` parses its command line on
 /// (`ah_core::async_entrypoint::run_on_entrypoint_stack`, 16 MiB), for a
@@ -183,6 +204,22 @@ pub mod workspace_migrate;
 pub fn on_ah_main_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     ah_core::async_entrypoint::run_on_entrypoint_stack("ah-cli-test", f)
         .expect("spawn the thread a test runs the ah command tree on")
+}
+
+/// [`Cli::try_parse_from`] on [`on_ah_main_stack`]: the one-call form for a
+/// test that only needs the parsed [`Cli`] (or Clap's error) back.
+///
+/// The arguments are copied into owned `OsString`s first, so a test can pass
+/// borrowed argv (paths of its temporary directories, `format!`ed values)
+/// across to the parse thread.
+pub fn try_parse_on_ah_main_stack<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString>,
+{
+    use clap::Parser as _;
+    let argv: Vec<std::ffi::OsString> = args.into_iter().map(Into::into).collect();
+    on_ah_main_stack(move || Cli::try_parse_from(argv))
 }
 
 pub trait SubcommandOverrides {
@@ -419,6 +456,17 @@ pub enum Commands {
     Logout(logout::LogoutArgs),
     /// Credential management commands
     Credentials(credentials::CredentialsArgs),
+    /// Add, list, show and remove provider accounts: the one front door over
+    /// `ah credentials` (`specs/Account-Onboarding.md`).
+    Accounts(accounts::AccountsArgs),
+    /// Every account's usage limits from the hub: the fleet's limit windows,
+    /// reset times, bankable resets and the age of the newest reading, in the
+    /// WebUI dashboard's columns and order (`specs/CLI/account-limits.md`).
+    #[command(override_usage = "ah account-limits [ACCOUNT] [OPTIONS]")]
+    AccountLimits(account_limits::AccountLimitsArgs),
+    /// Account-centric repository policy: which repositories an account may
+    /// see (`specs/Fleet-Account-Repo-Policy.md`); `--scope` is required.
+    Policy(policy::PolicyArgs),
     /// Manage Extensions — named bundles of skills + MCP servers + plugins and
     /// the credentials they require
     /// (`ah extensions list|info|add|remove|options|install|publish`).
@@ -504,7 +552,10 @@ pub enum Commands {
     Messages(messages::MessagesArgs),
     /// Milestone file management commands
     Milestone(milestone::MilestoneArgs),
-    /// Session management commands (export, import, resume, migrate)
+    /// Start, list, inspect, drive and control agent sessions
+    ///
+    /// `specs/CLI/session.md` ("Sessions and Interactive Control") is the
+    /// reference for every subcommand.
     ///
     /// To move a session to another agent (for example an AntiGravity `agy`
     /// conversation to Claude Code), use `ah session migrate`; the guide
@@ -512,6 +563,14 @@ pub enum Commands {
     Session {
         #[command(subcommand)]
         subcommand: session_cmd::SessionCommands,
+    },
+    /// The items waiting for you, in the server's inbox order
+    ///
+    /// `specs/CLI/inbox.md` is the reference; the order is the server's
+    /// next-item selector (`specs/Inbox-Prioritization.md`).
+    Inbox {
+        #[command(subcommand)]
+        subcommand: inbox_cmd::InboxCommands,
     },
     /// Inspect and convert native third-party agent session files
     #[command(name = "session-file")]
@@ -563,6 +622,9 @@ pub enum Commands {
     /// Launch Grok Build agent
     #[command(name = "grok")]
     GrokAgent(agent_launchers::GrokArgs),
+    /// Launch Muse Code agent
+    #[command(name = "muse")]
+    MuseAgent(agent_launchers::MuseArgs),
     /// Launch Sourcegraph Amp agent
     #[command(name = "amp")]
     AmpAgent(agent_launchers::AmpArgs),
@@ -735,6 +797,12 @@ pub enum AgentCommands {
         #[command(subcommand)]
         subcommand: agent::evidence::EvidenceCommands,
     },
+    /// Record this investigation's verdict on a silent session.
+    ///
+    /// Run by the investigating agent session a silence incident starts
+    /// under `[anti_halting.proxy_silence] on_silence = "investigate"`
+    /// (`specs/Halt-Discovery.md` § "Investigation of silent sessions").
+    SilenceVerdict(agent::silence_verdict::SilenceVerdictArgs),
     Record(ah_tui::record::RecordArgs),
     Replay(ah_tui::replay::ReplayArgs),
     BranchPoints(ah_tui::record::BranchPointsArgs),
@@ -904,6 +972,9 @@ impl Cli {
             Some(Commands::Login(_)) => {}
             Some(Commands::Logout(_)) => {}
             Some(Commands::Credentials(_)) => {}
+            Some(Commands::Accounts(_)) => {}
+            Some(Commands::AccountLimits(_)) => {}
+            Some(Commands::Policy(_)) => {}
             Some(Commands::Extras(_)) => {}
             Some(Commands::BrowserProfiles(_)) => {}
             Some(Commands::Browser(_)) => {}
@@ -931,6 +1002,7 @@ impl Cli {
             Some(Commands::Milestone(_)) => {}
             Some(Commands::StartingPoints(_)) => {}
             Some(Commands::Session { .. }) => {}
+            Some(Commands::Inbox { .. }) => {}
             Some(Commands::SessionFile(_)) => {}
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}
@@ -946,6 +1018,7 @@ impl Cli {
             Some(Commands::GeminiAgent(_)) => {}
             Some(Commands::GooseAgent(_)) => {}
             Some(Commands::GrokAgent(_)) => {}
+            Some(Commands::MuseAgent(_)) => {}
             Some(Commands::AmpAgent(_)) => {}
             Some(Commands::Cursor(_)) => {}
             Some(Commands::CursorAgent(_)) => {}

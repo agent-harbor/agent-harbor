@@ -1076,11 +1076,33 @@ fn kill(pid: u32) {
 /// init is), so an unreaped child stays a zombie — and a zombie is still a
 /// process as far as `review_run_owner_is_alive` is concerned, which would make
 /// the run read as live forever.
+///
+/// The `DetachedChild` that `launch_detached_run` dropped has handed the child
+/// to a reaper thread of this process, which may reap it first: `ECHILD` then
+/// means "exited and reaped" as much as reaping it here does. Polling with
+/// `WNOHANG` rather than blocking keeps the two waits from depending on which
+/// of them the kernel wakes.
 fn wait_for_exit(pid: u32) {
-    let mut status: libc::c_int = 0;
-    // SAFETY: waiting on a pid this test process spawned.
-    let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, 0) };
-    assert!(reaped == pid as libc::pid_t, "could not reap {pid}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let mut status: libc::c_int = 0;
+        // SAFETY: polling a pid this test process spawned; WNOHANG never blocks.
+        let reaped = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+        if reaped == pid as libc::pid_t {
+            return;
+        }
+        if reaped < 0 {
+            let error = std::io::Error::last_os_error();
+            assert_eq!(
+                error.raw_os_error(),
+                Some(libc::ECHILD),
+                "could not reap {pid}: {error}"
+            );
+            return;
+        }
+        assert!(Instant::now() < deadline, "{pid} did not exit within 30s");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// An isolated `AH_HOME` with a daemon of its own, a caller repository, and a

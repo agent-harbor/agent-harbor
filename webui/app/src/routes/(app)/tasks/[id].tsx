@@ -49,6 +49,7 @@ import {
   createResource,
   createEffect,
   on,
+  untrack,
   onCleanup,
   onMount,
   type JSX,
@@ -92,6 +93,7 @@ import {
   sessionPtyUrlFromEventsUrl,
   type TerminalGridSize,
 } from '../../../components/task-details/TerminalPanel';
+import { InboxItemStrip } from '../../../components/task-details/InboxItemStrip';
 import { computeTerminalViewLayout, type CellMetrics } from '../../../lib/terminal-layout';
 import { InstructionsCard } from '../../../components/task-details/InstructionsCard';
 import { FileDiff, type FilePreviewState } from '../../../components/task-details/FileDiff';
@@ -146,6 +148,13 @@ import { useLoginRequests } from '../../../hooks/useLoginRequests';
 import { LoginRequiredCard } from '../../../components/task-details/cards/LoginRequiredCard';
 import type { StatusFilter } from '../../../viewmodel/modified-files-vm';
 import { TaskDetailsLayoutVM } from '../../../viewmodel/task-details-layout-vm';
+import {
+  centerViewFor,
+  readCenterViewPreference,
+  sessionHasTerminal,
+  writeCenterViewPreference,
+  type CenterView,
+} from '../../../viewmodel/center-view-vm';
 import type { DiffSummaryStats } from '../../../viewmodel/task-diff-summary-vm';
 import { MilestoneProgressVM } from '../../../viewmodel/milestone-progress-vm';
 import type { SessionTimeline as ScrubberTimeline } from '../../../viewmodel/timeline-vm';
@@ -833,7 +842,17 @@ function TaskDetailsPageInner() {
   // sidebar to widen the center column for the agent's fixed grid; the prior
   // files-panel visibility is restored on switch-back. We never resize the
   // shared agent PTY to fit — only the surrounding layout adapts.
-  const [centerView, setCenterView] = createSignal<'activity' | 'terminal'>('activity');
+  //
+  // Which view shows is derived (`center-view-vm`): the Terminal for a session
+  // that has one, unless the viewer chose Activity, whose choice is kept per
+  // browser. The effect that applies it is below, where `task` is known.
+  const [centerViewChoice, setCenterViewChoice] = createSignal<CenterView | null>(
+    readCenterViewPreference(),
+  );
+  // Set when an ended session's recording played back without a byte of
+  // terminal output: it has nothing to show in the Terminal view.
+  const [recordingHadNoTerminal, setRecordingHadNoTerminal] = createSignal(false);
+  const [centerView, setCenterView] = createSignal<CenterView>('activity');
   const [terminalGrid, setTerminalGrid] = createSignal<TerminalGridSize>({ cols: 80, rows: 24 });
   let filesVisibleBeforeTerminal = true;
 
@@ -853,7 +872,7 @@ function TaskDetailsPageInner() {
     }),
   );
 
-  const switchCenterView = (next: 'activity' | 'terminal') => {
+  const applyCenterView = (next: CenterView) => {
     if (next === centerView()) return;
     if (next === 'terminal') {
       filesVisibleBeforeTerminal = isFilesVisible();
@@ -897,7 +916,7 @@ function TaskDetailsPageInner() {
     const id = browserTaskId();
     if (!id || taskSessionsResolving()) return undefined;
     const taskSessions = taskSessionsData.latest;
-    if (taskSessions != null && taskSessions.sessions.length > 0) return undefined;
+    if ((taskSessions?.sessions?.length ?? 0) > 0) return undefined;
     return id;
   });
 
@@ -925,7 +944,7 @@ function TaskDetailsPageInner() {
 
   const taskSessionGraph = createMemo(() => {
     const taskSessions = taskSessionsData.latest;
-    if (taskSessions != null && taskSessions.sessions.length > 0) return taskSessions;
+    if ((taskSessions?.sessions?.length ?? 0) > 0) return taskSessions;
     return standaloneSessionGraphData.latest;
   });
 
@@ -934,9 +953,9 @@ function TaskDetailsPageInner() {
     if (!id) return undefined;
     if (taskSessionsResolving()) return undefined;
     const taskSessions = taskSessionsData.latest;
-    if (taskSessions != null && taskSessions.sessions.length > 0) return undefined;
+    if ((taskSessions?.sessions?.length ?? 0) > 0) return undefined;
     const fallbackSessions = standaloneSessionGraphData.latest;
-    if (fallbackSessions != null && fallbackSessions.sessions.length > 0) return undefined;
+    if ((fallbackSessions?.sessions?.length ?? 0) > 0) return undefined;
     return id;
   });
 
@@ -967,7 +986,7 @@ function TaskDetailsPageInner() {
       return undefined;
     }
 
-    if (taskSessions != null && taskSessions.sessions.length > 0) {
+    if (taskSessions?.sessions?.length) {
       const id = taskId();
       return (
         resolveSelectedLeafSessionId({
@@ -1008,7 +1027,11 @@ function TaskDetailsPageInner() {
   // M8 — terminal panel is read-only (observer) for finished/recorded sessions
   // (replay), interactive for live sessions. Defined here so it can read the
   // resolved `task`/`focusedSessionId` without a temporal-dead-zone hazard.
-  const terminalReadOnly = createMemo(() => {
+  // The viewer's own choice to watch a live session's terminal without typing
+  // (the WebSocket's `mode=observer`, enforced by the server and, for a fleet
+  // session, by the daemon and the server it runs on; Self-Hosted-Fleet M15).
+  const [terminalWatchOnly, setTerminalWatchOnly] = createSignal(false);
+  const terminalEnded = createMemo(() => {
     const status = String(
       (task() as { status?: unknown } | null | undefined)?.status ?? '',
     ).toLowerCase();
@@ -1025,6 +1048,31 @@ function TaskDetailsPageInner() {
       'reclaimed',
     ].includes(status);
   });
+  const terminalReadOnly = createMemo(() => terminalEnded() || terminalWatchOnly());
+
+  // The view the page shows (see `center-view-vm`), applied with its sidebar
+  // transition whenever an input changes: the session, the viewer's choice,
+  // or a recording that turned out to hold no terminal.
+  createEffect(
+    on(
+      () => focusedSessionId(),
+      () => setRecordingHadNoTerminal(false),
+    ),
+  );
+  createEffect(() => {
+    const hasTerminal = sessionHasTerminal(task());
+    const next = centerViewFor({
+      hasTerminal: hasTerminal === undefined ? undefined : hasTerminal && !recordingHadNoTerminal(),
+      preference: centerViewChoice(),
+    });
+    // The transition reads layout state it must not subscribe to.
+    if (next) untrack(() => applyCenterView(next));
+  });
+  /** A tab click: the viewer's choice, remembered for every session page. */
+  const switchCenterView = (next: CenterView) => {
+    setCenterViewChoice(next);
+    writeCenterViewPreference(next);
+  };
   const terminalWsUrl = createMemo(() => {
     // Only build the WS URL when the Terminal view is active — avoids opening a
     // socket for sessions the user never inspects, and keeps the memo inert
@@ -1177,7 +1225,9 @@ function TaskDetailsPageInner() {
 
   const scrubberTimeline = createMemo<ScrubberTimeline | null>(() => {
     const timeline: SessionTimelineResponse | null | undefined = sessionTimelineData.latest;
-    if (!timeline || timeline.moments.length === 0) return null;
+    // A timeline without moments (a session with none recorded yet, or a
+    // server that answered without the field) has nothing to scrub.
+    if (!timeline?.moments?.length) return null;
     const currentMomentId =
       timelineSeek()?.momentId ?? timeline.moments[timeline.moments.length - 1]?.id ?? '';
     return {
@@ -1246,6 +1296,13 @@ function TaskDetailsPageInner() {
   // filtered view survives a reload and can be bookmarked; the default (no
   // query) lists every session, coding and chat.
   const [searchParams, setSearchParams] = useSearchParams();
+  // `?at=<ms>`: the LLM traffic page's "Show in session timeline" moment,
+  // which the activity timeline focuses (specs/LLM-Traffic-Visualizer.md).
+  const timelineFocusMoment = () => {
+    const at = searchParams['at'];
+    const moment = typeof at === 'string' ? Number(at) : NaN;
+    return Number.isFinite(moment) && moment > 0 ? moment : undefined;
+  };
   const urlHistoryQuery = () => {
     const q = searchParams['q'];
     return typeof q === 'string' ? q : '';
@@ -1990,7 +2047,7 @@ function TaskDetailsPageInner() {
     const timeline = scrubberTimeline();
     const position = Math.max(
       1,
-      (timeline?.moments.findIndex(moment => moment.id === momentId) ?? 0) + 1,
+      (timeline?.moments?.findIndex(moment => moment.id === momentId) ?? 0) + 1,
     );
     setPendingBranchPoint({ position, momentId });
     setSelectedBranchId(null);
@@ -2293,7 +2350,9 @@ function TaskDetailsPageInner() {
     if (hasLiveFiles()) {
       // Use SSE-driven VM data (already filtered and sorted by the VM)
       modifiedFilesResult.updateTrigger(); // reactive dependency
-      return modifiedFilesResult.modifiedFiles().filteredFiles;
+      // The VM can report files before it has a filtered list (seen when a
+      // task page is opened for a second session); treat that as none yet.
+      return modifiedFilesResult.modifiedFiles().filteredFiles ?? [];
     }
 
     // Fallback: use diff-derived files or empty list
@@ -2623,6 +2682,19 @@ function TaskDetailsPageInner() {
               </Show>
             </div>
 
+            {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md). */}
+            <Show when={focusedSessionId()}>
+              {sessionId => (
+                <a
+                  class="hidden flex-shrink-0 rounded px-2 py-1 text-xs text-secondary hover:bg-surface-hover sm:inline"
+                  href={`/traffic/${encodeURIComponent(sessionId())}`}
+                  data-testid="llm-traffic-link"
+                >
+                  LLM traffic
+                </a>
+              )}
+            </Show>
+
             <Show when={exportError()}>
               <span class="text-xs text-status-error" data-testid="conversation-export-error">
                 {exportError()}
@@ -2659,6 +2731,18 @@ function TaskDetailsPageInner() {
             />
           </div>
         </div>
+
+        {/* Inbox Prioritization M5: the focused session's priority and
+            warmth, and its inbox explanation while it waits. */}
+        <Show when={focusedSessionId()} keyed>
+          {sessionId => (
+            <InboxItemStrip
+              sessionId={sessionId}
+              priority={task()?.priority}
+              cacheWarmth={task()?.cacheWarmth}
+            />
+          )}
+        </Show>
 
         {/* Semantic search panel overlay */}
         <SemanticSearchPanel
@@ -2949,6 +3033,22 @@ function TaskDetailsPageInner() {
                     >
                       Terminal
                     </button>
+                    <Show when={centerView() === 'terminal' && !terminalEnded()}>
+                      <button
+                        type="button"
+                        aria-pressed={terminalWatchOnly()}
+                        data-testid="terminal-watch-only-toggle"
+                        title="Watch the terminal without typing into it"
+                        onClick={() => setTerminalWatchOnly(value => !value)}
+                        class={`ml-auto rounded px-2 py-1 text-xs font-medium transition-colors ${
+                          terminalWatchOnly()
+                            ? 'bg-amber-500/15 text-amber-300'
+                            : 'text-secondary hover:text-primary'
+                        }`}
+                      >
+                        Watch only
+                      </button>
+                    </Show>
                   </div>
                   <Show
                     when={centerView() === 'terminal'}
@@ -2964,7 +3064,11 @@ function TaskDetailsPageInner() {
                             onAnswerQuestion={answerOwnedQuestion(
                               ownerSessionId,
                               focusedSessionId,
-                              focusedSessionIsTerminal,
+                              // A stopped (dormant) session's question is still
+                              // answered here; answering resumes it
+                              // (Agent-Question-Automation, inbox-on-stop).
+                              () =>
+                                focusedSessionIsTerminal() && focusedSessionStatus() !== 'stopped',
                               (session, request, answer) =>
                                 apiClient.answerQuestion(session, request, answer),
                             )}
@@ -2974,6 +3078,9 @@ function TaskDetailsPageInner() {
                             }
                             onBranch={handleTimelineBranch}
                             onOpenFileLink={handleOpenFileLink}
+                            {...(timelineFocusMoment() !== undefined
+                              ? { focusTimestampMs: timelineFocusMoment()! }
+                              : {})}
                           />
                         )}
                       </Show>
@@ -2990,19 +3097,37 @@ function TaskDetailsPageInner() {
                         'min-width': `${terminalViewLayout().desiredCenterWidthPx}px`,
                       }}
                     >
-                      {/* Remounted when the session ends while it is shown: the
-                        live socket is replaced by the recording playback. */}
-                      <Show when={terminalRecordingUrl() ? 'recording' : 'live'} keyed>
+                      {/* Remounted when the session ends while it is shown (the
+                        live socket is replaced by the recording playback) and
+                        when the viewer switches to watching only (the socket is
+                        reopened as an observer). */}
+                      <Show
+                        when={
+                          terminalRecordingUrl()
+                            ? 'recording'
+                            : terminalReadOnly()
+                              ? 'live-read-only'
+                              : 'live'
+                        }
+                        keyed
+                      >
                         <TerminalPanel
                           sessionId={focusedSessionId()!}
                           wsUrl={terminalWsUrl()}
                           recordingUrl={terminalRecordingUrl()}
                           readOnly={terminalReadOnly()}
+                          {...(terminalWatchOnly() && !terminalEnded()
+                            ? {
+                                readOnlyReason:
+                                  'Watching only: what you type is not sent to the session.',
+                              }
+                            : {})}
                           initialCols={terminalGrid().cols}
                           initialRows={terminalGrid().rows}
                           onGrid={grid => setTerminalGrid(grid)}
                           spans={terminalLinkSpans()}
                           onOpenFileLink={handleOpenFileLink}
+                          onRecordingWithoutTerminal={() => setRecordingHadNoTerminal(true)}
                         />
                       </Show>
                     </div>

@@ -137,6 +137,26 @@ impl SessionIndicatorsViewModel {
         )
     }
 
+    /// Compact halts-prevented label for a narrow footer: the glyph and the
+    /// count only, e.g. `⛨ 3`.
+    pub fn halts_label_compact(&self) -> String {
+        format!("\u{26E8} {}", self.halts_prevented)
+    }
+
+    /// Compact changes-recorded label for a narrow footer: the glyph, the
+    /// count and, when `with_disk`, the disk size, e.g. `◳ 5 · 412 MB` or `◳ 5`.
+    pub fn changes_label_compact(&self, with_disk: bool) -> String {
+        if with_disk {
+            format!(
+                "\u{25F3} {} \u{00B7} {} MB",
+                self.changes_recorded,
+                self.disk_mb()
+            )
+        } else {
+            format!("\u{25F3} {}", self.changes_recorded)
+        }
+    }
+
     /// Whether the scroll indicator should be rendered.
     pub fn has_scroll_indicator(&self) -> bool {
         self.scroll.is_some()
@@ -173,5 +193,13 @@ mod tests {
             "\u{25F3} 5 changes recorded \u{00B7} 412 MB"
         );
         assert_eq!(vm.disk_mb(), 412);
+    }
+
+    #[test]
+    fn compact_labels_keep_glyph_and_count() {
+        let vm = SessionIndicatorsViewModel::derive(3, 5, 412 * 1024 * 1024, 42, 61, 24);
+        assert_eq!(vm.halts_label_compact(), "\u{26E8} 3");
+        assert_eq!(vm.changes_label_compact(true), "\u{25F3} 5 \u{00B7} 412 MB");
+        assert_eq!(vm.changes_label_compact(false), "\u{25F3} 5");
     }
 }

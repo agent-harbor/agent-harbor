@@ -42,8 +42,10 @@ dependencies = [
  "ah-llm-cost",
  "ah-local-db",
  "ah-manager-agent",
+ "ah-migrate",
  "ah-mux-core",
  "ah-notification-routing",
+ "ah-platform-api",
  "ah-proc-contain",
  "ah-project-materializer",
  "ah-recorder",
@@ -77,7 +79,9 @@ dependencies = [
  "llm-api-proxy",
  "mock-agent",
  "nix 0.29.0",
+ "p256",
  "portable-pty",
+ "rand 0.8.6",
  "reqwest 0.12.28",
  "rusqlite",
  "sandbox-core",
@@ -778,6 +782,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-account-limits-hub"
+version = "0.6.16"
+dependencies = [
+ "ah-account-limits",
+ "ah-config-types",
+ "ah-local-db",
+ "ah-rest-api-contract",
+ "ah-rest-client",
+ "ah-rest-server",
+ "async-stream",
+ "async-trait",
+ "chrono",
+ "futures",
+ "percent-encoding",
+ "proptest",
+ "reqwest 0.12.28",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "ah-acp-bridge"
 version = "0.6.16"
 dependencies = [
@@ -835,6 +864,17 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "ah-agent-activity"
+version = "0.6.16"
+dependencies = [
+ "ah-credentials",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
 ]
 
 [[package]]
@@ -978,6 +1018,7 @@ dependencies = [
 name = "ah-analytics"
 version = "0.6.16"
 dependencies = [
+ "ah-badge-attribution",
  "ah-command-trace-server",
  "ah-domain-types",
  "ah-hang-diag",
@@ -987,6 +1028,7 @@ dependencies = [
  "llm-api-proxy",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
 ]
 
@@ -1116,6 +1158,7 @@ name = "ah-background-proc"
 version = "0.6.16"
 dependencies = [
  "ah-domain-types",
+ "ah-ipc",
  "ah-proc-contain",
  "ah-proc-inspect",
  "ah-test-process-tree",
@@ -1123,11 +1166,25 @@ dependencies = [
  "nix 0.30.1",
  "serde",
  "serde_json",
+ "serial_test",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
  "uuid",
  "vt100",
+]
+
+[[package]]
+name = "ah-badge-attribution"
+version = "0.6.16"
+dependencies = [
+ "ah-rest-api-contract",
+ "chrono",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
 ]
 
 [[package]]
@@ -1252,6 +1309,7 @@ dependencies = [
  "agentharborfs-proto",
  "ah-access-pointd",
  "ah-account-limits",
+ "ah-account-limits-hub",
  "ah-acp-bridge",
  "ah-activation-store",
  "ah-agents",
@@ -1261,6 +1319,7 @@ dependencies = [
  "ah-automation-pacing",
  "ah-automation-sessions",
  "ah-background-proc",
+ "ah-badge-attribution",
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-browser-detect",
@@ -1299,8 +1358,10 @@ dependencies = [
  "ah-history-adapters",
  "ah-identity-provider",
  "ah-ipc",
+ "ah-key-custody",
  "ah-lib-loader",
  "ah-llm-cost",
+ "ah-llm-traffic",
  "ah-local-db",
  "ah-logging",
  "ah-m15-substrate",
@@ -1312,8 +1373,10 @@ dependencies = [
  "ah-mux-core",
  "ah-native-root",
  "ah-notification-routing",
+ "ah-org-context",
  "ah-passthrough-protocol",
  "ah-platform-api",
+ "ah-plugin-host",
  "ah-private-desktop",
  "ah-proc-contain",
  "ah-proc-inspect",
@@ -1337,6 +1400,7 @@ dependencies = [
  "ah-scenario-format",
  "ah-scheduled-tasks-runtime",
  "ah-screen-activity",
+ "ah-screen-archive",
  "ah-semantic-index",
  "ah-server",
  "ah-snapshot-service",
@@ -1468,6 +1532,7 @@ dependencies = [
  "unicode-width 0.2.0",
  "ureq 2.12.1",
  "url",
+ "urlencoding",
  "uuid",
  "vt100",
  "wait-timeout",
@@ -1654,6 +1719,7 @@ name = "ah-command-trace-server"
 version = "0.6.16"
 dependencies = [
  "ah-background-proc",
+ "ah-badge-attribution",
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-hang-diag",
@@ -1895,11 +1961,14 @@ dependencies = [
  "ah-credentials",
  "ah-domain-types",
  "ah-local-db",
+ "ah-subscriptions",
  "ah-vault-crypto",
  "anyhow",
  "argon2",
  "async-trait",
  "base64 0.22.1",
+ "cap-fs-ext",
+ "cap-std",
  "chrono",
  "config-core",
  "data-encoding",
@@ -1912,6 +1981,7 @@ dependencies = [
  "libc",
  "mail-parser",
  "password-hash",
+ "proptest",
  "rand 0.8.6",
  "regex",
  "reqwest 0.12.28",
@@ -1926,6 +1996,7 @@ dependencies = [
  "toml 0.8.2",
  "toml_edit 0.20.2",
  "tracing",
+ "tracing-subscriber",
  "url",
  "uuid",
  "which 7.0.3",
@@ -2170,6 +2241,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "quinn",
+ "ring",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
@@ -2353,6 +2425,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "chrono",
+ "ci-skip-tracker",
  "dirs 5.0.1",
  "dunce",
  "ethereum_ssz",
@@ -2369,8 +2442,10 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "which 7.0.3",
  "windows-sys 0.59.0",
+ "winfsp-sys 0.12.1+winfsp-2.1",
 ]
 
 [[package]]
@@ -2450,6 +2525,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "serial_test",
  "tempfile",
  "thiserror 1.0.69",
  "uuid",
@@ -2615,6 +2691,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-inbox"
+version = "0.6.16"
+dependencies = [
+ "ah-domain-types",
+ "ah-llm-cost",
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ah-ipc"
 version = "0.6.16"
 dependencies = [
@@ -2635,6 +2722,22 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
+]
+
+[[package]]
+name = "ah-key-custody"
+version = "0.6.16"
+dependencies = [
+ "getrandom 0.3.4",
+ "hex",
+ "hmac",
+ "libc",
+ "secret-service",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2662,6 +2765,18 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "toml 0.8.2",
+]
+
+[[package]]
+name = "ah-llm-traffic"
+version = "0.6.16"
+dependencies = [
+ "ah-credentials",
+ "ah-rest-api-contract",
+ "chrono",
+ "serde",
+ "serde_json",
+ "utoipa",
 ]
 
 [[package]]
@@ -3050,8 +3165,12 @@ name = "ah-org-context"
 version = "0.6.16"
 dependencies = [
  "ah-config-types",
+ "ah-domain-types",
+ "ah-extensions",
+ "ah-lib-loader",
  "ah-rest-api-contract",
  "serde",
+ "serde_json",
  "thiserror 1.0.69",
  "toml 0.8.2",
 ]
@@ -3090,6 +3209,7 @@ dependencies = [
  "ah-local-db",
  "ah-mcp-egress",
  "ah-platform-api",
+ "ah-third-party-sinks",
  "ah-transparency-log",
  "ah-vault-sync",
  "async-trait",
@@ -3116,6 +3236,7 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
+ "tracing-subscriber",
  "unicode-normalization",
  "unicode-script",
  "url",
@@ -3126,9 +3247,12 @@ dependencies = [
 name = "ah-plugin-host"
 version = "0.6.16"
 dependencies = [
+ "ah-config-types",
  "ah-proc-contain",
  "blake3",
+ "config-core",
  "libc",
+ "schemars 0.8.22",
  "serde",
  "serde_json",
  "sysinfo",
@@ -3248,8 +3372,12 @@ version = "0.6.16"
 dependencies = [
  "ah-macos-keychain",
  "ah-vault",
+ "hex",
  "keyring-core",
  "libc",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
  "tracing",
@@ -3270,6 +3398,7 @@ dependencies = [
  "ah-proc-contain",
  "ah-rest-api-contract",
  "ah-safety-harness",
+ "ah-vault-crypto",
  "anyhow",
  "brotli 7.0.0",
  "byteorder",
@@ -3341,6 +3470,20 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "which 7.0.3",
+]
+
+[[package]]
+name = "ah-remote-holder"
+version = "0.6.16"
+dependencies = [
+ "ah-vault-crypto",
+ "getrandom 0.3.4",
+ "hex",
+ "hmac",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "zeroize",
 ]
 
 [[package]]
@@ -3533,12 +3676,16 @@ dependencies = [
  "agentharborfs-core",
  "ah-access-pointd",
  "ah-account-limits",
+ "ah-account-limits-hub",
  "ah-acp-bridge",
+ "ah-agent-activity",
  "ah-agents",
  "ah-ampa-manifest",
  "ah-ampa-placement",
  "ah-analytics",
  "ah-auth",
+ "ah-authenticator",
+ "ah-badge-attribution",
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-cli",
@@ -3561,11 +3708,14 @@ dependencies = [
  "ah-extensions",
  "ah-followerd",
  "ah-fs-snapshots",
+ "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
  "ah-history-adapters",
+ "ah-inbox",
  "ah-ipc",
  "ah-lib-loader",
  "ah-llm-cost",
+ "ah-llm-traffic",
  "ah-local-db",
  "ah-logging",
  "ah-manager-agent",
@@ -3588,12 +3738,15 @@ dependencies = [
  "ah-scenario-format",
  "ah-scheduled-tasks-parser",
  "ah-scheduled-tasks-runtime",
+ "ah-screen-archive",
  "ah-semantic-index",
  "ah-snapshot-service",
  "ah-starting-point",
+ "ah-subscriptions",
  "ah-sudo-broker",
  "ah-test-paths",
  "ah-test-process-tree",
+ "ah-third-party-sinks",
  "ah-user-presence",
  "ah-vault",
  "ah-vm",
@@ -3610,6 +3763,7 @@ dependencies = [
  "cfdkim",
  "chrono",
  "ci-skip-tracker",
+ "ciborium",
  "clap",
  "config-core",
  "dashmap 6.2.1",
@@ -3901,6 +4055,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-screen-archive"
+version = "0.6.16"
+dependencies = [
+ "ah-core",
+ "ah-desktop-guiassert",
+ "ah-local-db",
+ "ah-screen-activity",
+ "ah-vault-crypto",
+ "blake3",
+ "chrono",
+ "hex",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "zstd",
+]
+
+[[package]]
 name = "ah-screen-capture-bench"
 version = "0.6.16"
 dependencies = [
@@ -3941,35 +4116,44 @@ dependencies = [
 name = "ah-server"
 version = "0.6.16"
 dependencies = [
+ "ah-activation-store",
  "ah-config-types",
  "ah-connectivity",
  "ah-core",
+ "ah-device-id",
  "ah-domain-types",
  "ah-ipc",
  "ah-local-db",
  "ah-passthrough-protocol",
+ "ah-proc-contain",
  "ah-proc-inspect",
  "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-client",
  "ah-rest-server",
  "ah-server",
+ "ah-test-process-tree",
  "ah-vault-sync-client",
  "anyhow",
  "async-trait",
  "axum 0.7.9",
+ "base64 0.22.1",
  "chrono",
  "dirs 5.0.1",
  "fs2",
  "futures-util",
+ "hex",
  "hyper-util",
  "libc",
  "quinn",
+ "rand_core 0.6.4",
  "rcgen",
+ "reqwest 0.12.28",
  "rustls 0.23.40",
  "serde",
  "serde_json",
  "serial_test",
+ "sha2 0.10.9",
  "sysinfo",
  "tempfile",
  "tokio",
@@ -4004,12 +4188,15 @@ dependencies = [
 name = "ah-snapshot-service"
 version = "0.6.16"
 dependencies = [
+ "ah-domain-types",
  "ah-fs-snapshots",
  "ah-local-db",
  "ah-recorder",
  "anyhow",
+ "tempfile",
  "tokio",
  "tracing",
+ "which 7.0.3",
 ]
 
 [[package]]
@@ -4101,6 +4288,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-subscriptions"
+version = "0.6.16"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ah-sudo-broker"
 version = "0.6.16"
 dependencies = [
@@ -4154,6 +4350,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-third-party-sinks"
+version = "0.6.16"
+dependencies = [
+ "ah-config-types",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "ah-transparency-log"
 version = "0.6.16"
 dependencies = [
@@ -4166,19 +4371,26 @@ version = "0.6.16"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-schema",
+ "ah-account-limits",
+ "ah-account-limits-hub",
  "ah-acp-bridge",
  "ah-activation-store",
+ "ah-agent-activity",
  "ah-agents",
  "ah-analytics",
  "ah-client-api",
  "ah-command-trace-proto",
  "ah-command-trace-server",
+ "ah-config-types",
  "ah-core",
+ "ah-credentials",
  "ah-domain-types",
  "ah-egress-broker",
  "ah-fs-snapshots-traits",
+ "ah-hang-diag",
  "ah-ipc",
  "ah-llm-cost",
+ "ah-llm-traffic",
  "ah-local-db",
  "ah-logging",
  "ah-mux",
@@ -4196,12 +4408,14 @@ dependencies = [
  "ah-scenario-format",
  "ah-server",
  "ah-sudo-broker",
+ "ah-test-process-tree",
  "ah-test-scenarios",
  "ah-tui-multiplexer",
  "ah-workflows",
  "anyhow",
  "async-trait",
  "axum 0.7.9",
+ "bytes",
  "chrono",
  "ci-skip-tracker",
  "clap",
@@ -4234,6 +4448,7 @@ dependencies = [
  "serde_json",
  "serial_test",
  "shell-words",
+ "shellexpand",
  "similar",
  "sqlx",
  "ssz_rs",
@@ -4253,6 +4468,7 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width 0.2.0",
  "url",
+ "urlencoding",
  "uuid",
  "vt100",
  "which 7.0.3",
@@ -4451,7 +4667,9 @@ dependencies = [
 name = "ah-vm-recipe"
 version = "0.6.16"
 dependencies = [
+ "ah-proc-contain",
  "ah-source-snapshot",
+ "ah-test-process-tree",
  "ah-vm",
  "anyhow",
  "chrono",
@@ -7149,6 +7367,7 @@ dependencies = [
  "ah-config-types",
  "anyhow",
  "config 0.14.1",
+ "dunce",
  "fs2",
  "jsonschema 0.17.1",
  "libc",
@@ -7157,6 +7376,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_path_to_error",
+ "serial_test",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
@@ -11839,6 +12059,7 @@ dependencies = [
  "ah-core",
  "ah-fs-snapshots-traits",
  "ah-local-db",
+ "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-server",
  "ah-test-paths",
@@ -12190,11 +12411,13 @@ dependencies = [
  "ah-scenario-format",
  "ah-static-inject",
  "ah-test-paths",
+ "ah-third-party-sinks",
  "aho-corasick",
  "amp-poc-backend",
  "anthropic-ai-sdk",
  "anyhow",
  "async-openai",
+ "async-trait",
  "axum 0.8.9",
  "base64 0.22.1",
  "brotli 8.0.3",
@@ -12243,6 +12466,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "which 7.0.3",
+ "windows-sys 0.60.2",
  "x509-parser 0.16.0",
  "zeroize",
  "zstd",

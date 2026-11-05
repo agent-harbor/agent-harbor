@@ -252,6 +252,10 @@ pub struct AgentSessionViewModel {
     /// registers no hit zone — clicking it does nothing.
     acp_info_label: String,
 
+    /// The live recorder's relay notice, shown at the left of the footer while
+    /// the relay is degraded (`specs/ah-agent-record.md` § "Relay guarantees").
+    relay_notice: Option<String>,
+
     /// Whether the `?` keyboard-shortcut help modal is open. The footer no longer
     /// carries inline shortcut chips (F1/F2/Alt/Ctrl); pressing `?` opens this
     /// modal listing every session-viewer control, with key labels sourced from
@@ -361,6 +365,7 @@ impl AgentSessionViewModel {
             show_switch_affordance: false,
             switch_affordance_label: String::new(),
             acp_info_label: String::new(),
+            relay_notice: None,
             show_shortcut_help: false,
         }
     }
@@ -399,6 +404,16 @@ impl AgentSessionViewModel {
     /// structured-only ACP session.
     pub fn acp_info_label(&self) -> &str {
         &self.acp_info_label
+    }
+
+    /// Set the live recorder's relay notice (`None` clears it).
+    pub fn set_relay_notice(&mut self, notice: Option<String>) {
+        self.relay_notice = notice;
+    }
+
+    /// The live recorder's relay notice, if the relay is degraded.
+    pub fn relay_notice(&self) -> Option<&str> {
+        self.relay_notice.as_deref()
     }
 
     /// Override the retained-timeline bound (Session-Viewer-UI-Extensions M1).
@@ -681,6 +696,11 @@ impl AgentSessionViewModel {
     // --- Read-only accessors for view layer and tests ---
     pub fn title(&self) -> &str {
         &self.title
+    }
+
+    /// Replace the header title (e.g. once the session's agent is known).
+    pub fn set_title(&mut self, title: impl Into<String>) {
+        self.title = title.into();
     }
 
     pub fn activity(&self) -> &[AgentActivityRow] {

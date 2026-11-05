@@ -24,10 +24,10 @@ leaves the machine except the brain request.
 ```
 
 `./run.sh setup` (or the first run) downloads about 1 GB of models (Whisper
-small, Pocket TTS, Kokoro) into `~/.cache/agent-harbor/voice-poc/pipecat/`, which also holds the uv-managed
-Python 3.12 and the venv. `run.sh` enters `nix shell nixpkgs#uv`, builds
-PyAudio against Nix's PortAudio (and keeps that PortAudio alive with a GC
-root), and needs nothing else installed.
+small, Pocket TTS, Kokoro) into `~/.cache/agent-harbor/voice-poc/pipecat/`, which also holds the
+venv (on the dev shell's Python 3.12). `run.sh` enters `../flake.nix`'s shell
+through `../dev-shell.sh`, builds PyAudio against Nix's PortAudio (and keeps
+that PortAudio alive with a GC root), and needs nothing else installed.
 
 **Use headphones.** `LocalAudioTransport` has no echo cancellation, so with the
 MacBook speakers the bot hears itself and interrupts its own reply. Without

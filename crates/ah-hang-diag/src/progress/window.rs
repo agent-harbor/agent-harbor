@@ -242,19 +242,21 @@ impl ProgressWindow {
         let config = &self.config;
 
         // Normalize EWMA values to 0-1 range
+        // These are EWMAs and are normalized as such: truncating one to an
+        // integer drops the whole signal for a small-count metric. See
+        // `normalize_metric`.
         let file_changes_norm =
-            normalize_metric(self.ewma_file_changes as u64, scales::FILE_CHANGES_SCALE);
-        let io_bytes_norm = normalize_metric(self.ewma_io_bytes as u64, scales::BYTES_SCALE);
-        let network_bytes_norm =
-            normalize_metric(self.ewma_network_bytes as u64, scales::BYTES_SCALE);
+            normalize_metric(self.ewma_file_changes, scales::FILE_CHANGES_SCALE);
+        let io_bytes_norm = normalize_metric(self.ewma_io_bytes, scales::BYTES_SCALE);
+        let network_bytes_norm = normalize_metric(self.ewma_network_bytes, scales::BYTES_SCALE);
         let output_bytes_norm =
-            normalize_metric(self.ewma_output_bytes as u64, scales::OUTPUT_BYTES_SCALE);
+            normalize_metric(self.ewma_output_bytes, scales::OUTPUT_BYTES_SCALE);
 
         // CPU component is only counted if there are syscalls
         // This prevents pure CPU usage without syscalls from being counted as progress
         let cpu_syscall_norm = if self.ewma_syscalls > 0.0 {
-            let cpu_norm = normalize_metric(self.ewma_cpu_time as u64, scales::CPU_TIME_SCALE_US);
-            let syscall_norm = normalize_metric(self.ewma_syscalls as u64, scales::SYSCALL_SCALE);
+            let cpu_norm = normalize_metric(self.ewma_cpu_time, scales::CPU_TIME_SCALE_US);
+            let syscall_norm = normalize_metric(self.ewma_syscalls, scales::SYSCALL_SCALE);
             // Geometric mean gives credit only when both are present
             (cpu_norm * syscall_norm).sqrt()
         } else {
@@ -526,6 +528,48 @@ mod tests {
             score.is_stalled,
             "Should detect stall pattern, zero_activity_count={}",
             window.zero_activity_count()
+        );
+    }
+
+    #[test]
+    fn one_changed_file_per_sample_still_scores_on_the_file_component() {
+        // The regression: `compute_score` normalized `ewma_file_changes` through
+        // `as u64`. With the default alpha of 0.3 and a steady ONE changed file
+        // per sample the EWMA runs 0.3, 0.51, 0.657, 0.76 ... converging on 1.0
+        // without reaching it, so the cast was 0 at every sample and the
+        // heaviest-weighted component (0.40) contributed nothing for a process
+        // that was demonstrably writing.
+        //
+        // `test_extend_on_progress` above does not catch this because it steps
+        // its counts by 10, giving an EWMA near 10 that survives truncation.
+        // Small counts are the case that broke, and they are the common one.
+        let mut window = ProgressWindow::new(ScoringConfig::default());
+        for i in 0..6 {
+            window.push(
+                ProgressSample::builder()
+                    // Cumulative, so each delta is exactly one changed file.
+                    .file_changes_count(i + 1)
+                    .build(),
+            );
+        }
+
+        let score = window.compute_score();
+        assert!(
+            score.file_changes_component > 0.0,
+            "a steady one changed file per sample must score on the file component; \
+             got {} (ewma {})",
+            score.file_changes_component,
+            window.ewma_values().file_changes
+        );
+        assert!(
+            window.ewma_values().file_changes < 1.0,
+            "precondition: the EWMA must still be below 1.0, which is what made the \
+             integer cast read zero (got {})",
+            window.ewma_values().file_changes
+        );
+        assert!(
+            !score.is_stalled,
+            "a process changing a file every sample is not stalled"
         );
     }
 

@@ -15,6 +15,9 @@
 //! `ah-sudo-broker` binary and a fake `sudo` injected via `AH_SUDO_REAL_SUDO`
 //! so no privilege is required.
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::path::{Path, PathBuf};
 
 use ah_cli::agent::network::DomainSettings;
@@ -75,7 +78,9 @@ fn clear_sudo_env() {
 }
 
 #[test]
+#[serial_test::serial(env)]
 fn test_flags_arm_broker_and_set_env() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     clear_sudo_env();
 

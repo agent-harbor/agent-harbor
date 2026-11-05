@@ -83,6 +83,7 @@ use ah_rest_server::enrollment::tokens::{
 use ah_rest_server::executor_presence::{
     ExecutorPresence, ExecutorPresenceRegistry, PresenceConfig,
 };
+use ah_rest_server::handlers::vm_sessions::{launch_session_id, vm_session_bootstrap_scope};
 use ah_vm::VmCreateOptions;
 use ah_vm::backends::tart::TartOrchestrator;
 use anyhow::{Context, Result, anyhow};
@@ -283,6 +284,7 @@ impl AgentStartArgs {
             wait_out_session_limit_up_to: None,
             working_copy: ah_fs_snapshots::WorkingCopyMode::Isolated,
             fs_snapshots: crate::tui::FsSnapshotsType::Auto,
+            continuous_snapshots: None,
             home_isolation: super::start::HomeIsolationMode::Isolated,
             cwd: None,
             collect_output_files: Vec::new(),
@@ -302,12 +304,15 @@ impl AgentStartArgs {
             seccomp: None,
             seccomp_debug: None,
             allow_web_search: false,
+            allowed_tools: None,
+            read_only_workspace: false,
             model: None,
             codex_model: None,
             copilot_model: None,
             claude_model: None,
             gemini_model: None,
             grok_model: None,
+            muse_model: None,
             mount_rw: vec![],
             overlay: vec![],
             prompt: None,
@@ -336,6 +341,7 @@ impl AgentStartArgs {
             adopted_session_row: None,
             launch_stop_signals: None,
             remote_llm_proxy: None,
+            description: None,
             passthrough_args: Vec::new(),
             no_record: true,
             no_monitoring: false,
@@ -357,6 +363,10 @@ pub struct VmStageOutcome {
     pub minted_token: String,
     /// JTI of the minted token.
     pub token_jti: String,
+    /// The session the token is scoped to (Executor-Enrollment §3.1.1): the
+    /// caller's [`VmStageConfig::session_id`], or one derived from the VM
+    /// name and the `jti` exactly as `/vm-sessions/launch` derives it.
+    pub session_id: String,
     /// Host-side per-VM share directory (contains `bootstrap.json` at
     /// mode 0444).
     pub share_dir: PathBuf,
@@ -395,6 +405,15 @@ pub struct VmStageConfig<'a> {
     /// Capability hint stamped into the JWT scope (recorded for
     /// telemetry; tests typically pass an empty slice).
     pub feature_set_hint: &'a [String],
+    /// The session this VM runs. A per-session VM's token is
+    /// **session-scoped** (Executor-Enrollment §3.1.1), so the SVID it
+    /// redeems is never a pool executor. `None` derives one from the VM name
+    /// and the token's `jti` ([`VmStageOutcome::session_id`]).
+    pub session_id: Option<&'a str>,
+    /// The session's `session_instance` lease, when the caller recorded one
+    /// before staging (Durable-Execution-State-and-HA §2 I1); the token names
+    /// it. The in-process LR2 path keeps no lease.
+    pub lease_id: Option<&'a str>,
 }
 
 // ---------------------------------------------------------------------------
@@ -479,23 +498,37 @@ impl AgentSessionDispatcher for PlaceholderDispatcher {
 /// continues with the boot + await-enrollment + dispatch chain.
 pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutcome> {
     // (1) Mint the per-VM bootstrap token. The scope binds the JWT to
-    // this exact VM so a stolen token on a different VM cannot redeem.
-    let project_id = cfg.project_id.map(|s| s.to_string());
-    let scope = BootstrapTokenScope {
-        // A provisioned VM is fleet infrastructure, not a person's own machine,
-        // so it carries no owner binding (Fleet Connect M1 §2.4.5).
-        owner_user_id: None,
-        vm_id: vm_id.to_string(),
-        org_id: cfg.org_id.to_string(),
-        // OT5: access-point VM provisioning is org-scoped (team NULL ⇒ org-enrolled).
-        team_id: None,
-        project_id,
-        feature_set_hint: cfg.feature_set_hint.to_vec(),
-        expires_at: None,
-    };
+    // this exact VM so a stolen token on a different VM cannot redeem, and
+    // to the one session the VM runs: the VM holds its own SVID, which an
+    // agent inside it can read, so that identity must be worth exactly its
+    // session (Executor-Enrollment §3.1.1) and never join the organization's
+    // executor pool. The scope is the one `/vm-sessions/launch` mints with.
+    // The `jti` is chosen first because a derived session id names it.
+    let jti = uuid::Uuid::new_v4().to_string();
+    let session_id = cfg
+        .session_id
+        .map(str::to_string)
+        .unwrap_or_else(|| launch_session_id(vm_id, &jti));
+    let mut scope: BootstrapTokenScope = vm_session_bootstrap_scope(
+        vm_id,
+        cfg.org_id,
+        cfg.project_id.map(str::to_string),
+        &session_id,
+        cfg.lease_id.map(str::to_string),
+        // The session's hard deadline (Executor-Enrollment §3.1.1, K2, D5):
+        // the in-process path has no server configuration to read, so it
+        // takes the default maximum session lifetime.
+        Some(
+            ah_rest_server::handlers::vm_sessions::session_deadline_from(
+                chrono::Utc::now().timestamp(),
+                ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS,
+            ),
+        ),
+    );
+    scope.feature_set_hint = cfg.feature_set_hint.to_vec();
     let minted = cfg
         .token_issuer
-        .mint(scope)
+        .mint_with_jti(scope, jti)
         .map_err(|e| anyhow!("mint bootstrap token for vm '{vm_id}': {e}"))?;
 
     // (2) Build the BI1 BootstrapPayload — the JSON document the
@@ -554,6 +587,7 @@ pub fn stage_for_vm(vm_id: &str, cfg: &VmStageConfig<'_>) -> Result<VmStageOutco
     Ok(VmStageOutcome {
         minted_token: minted.token,
         token_jti: minted.jti,
+        session_id,
         share_dir,
         mount_argv,
         payload,
@@ -613,12 +647,15 @@ pub async fn run_session_via_enrolled_vm(cfg: VmSessionLaunchConfig) -> Result<E
         org_id: DEFAULT_TENANT_ID,
         project_id: Some(DEFAULT_PROJECT_ID),
         feature_set_hint: &[],
+        session_id: cfg.args.session_id.as_deref(),
+        lease_id: None,
     };
     let outcome = stage_for_vm(&cfg.vm_name, &stage_cfg)
         .with_context(|| format!("stage bootstrap for vm '{}'", cfg.vm_name))?;
     tracing::info!(
         vm_id = %cfg.vm_name,
         token_jti = %outcome.token_jti,
+        session_id = %outcome.session_id,
         share_dir = %outcome.share_dir.display(),
         "vm_provisioning: staged bootstrap share + minted enrollment token"
     );
@@ -815,6 +852,7 @@ impl AgentSessionDispatcher for QuicExecuteAgentDispatcher {
             credential_reference: None,
             credential_projection: None,
             output_files: args.collect_output_files_as_wire_paths()?,
+            prompt_snapshot: None,
         };
         tracing::info!(
             vm_id = %vm_id,
@@ -1022,6 +1060,82 @@ fn synthesize_exit_status(code: i32) -> ExitStatus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stage a VM against a stub Tart backend whose share lands under a
+    /// temporary directory, and return the outcome with the token's claims.
+    fn stage_with(
+        session_id: Option<&str>,
+        lease_id: Option<&str>,
+    ) -> (VmStageOutcome, BootstrapTokenClaims) {
+        let issuer = BootstrapTokenIssuer::with_secret(b"k2a-stage-for-vm-secret".to_vec());
+        let staging = tempfile::tempdir().expect("tempdir");
+        let orchestrator = TartOrchestrator::for_test_no_tart_binary();
+        orchestrator.set_bootstrap_stage_parent(staging.path().to_path_buf());
+        let cfg = VmStageConfig {
+            orchestrator: &orchestrator,
+            token_issuer: &issuer,
+            server_url: "https://127.0.0.1:9443",
+            fleet_url: None,
+            server_ca_pin_sha256: "",
+            org_id: "k2a-tenant",
+            project_id: Some("k2a-project"),
+            feature_set_hint: &[],
+            session_id,
+            lease_id,
+        };
+        let outcome = stage_for_vm("k2a-vm", &cfg).expect("stage_for_vm");
+        let claims = validate_minted_token(&issuer, &outcome.minted_token).expect("validate");
+        (outcome, claims)
+    }
+
+    /// Executor-Enrollment §3.1.1: the token a per-session VM is staged with
+    /// is session-scoped, so the SVID it redeems never joins the
+    /// organization's executor pool. Without a caller-chosen session the id
+    /// is derived exactly as `/vm-sessions/launch` derives it.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn stage_for_vm_mints_a_session_scoped_token() {
+        let (outcome, claims) = stage_with(None, None);
+        assert_eq!(claims.scope.as_deref(), Some("session"), "{claims:?}");
+        assert_eq!(
+            outcome.session_id,
+            launch_session_id("k2a-vm", &outcome.token_jti),
+            "the derived session id is the REST route's"
+        );
+        // K2b (D5): the token carries the session's hard deadline, the
+        // default maximum session lifetime from now.
+        let deadline = claims.session_deadline.expect("the token names a deadline");
+        let expected = chrono::Utc::now().timestamp()
+            + i64::try_from(ah_local_db::DEFAULT_MAX_SESSION_LIFETIME_SECS).expect("fits");
+        assert!(
+            (expected - 60..=expected).contains(&deadline),
+            "deadline {deadline} is not the 24 h default from now ({expected})"
+        );
+        assert_eq!(
+            claims.session_scope().expect("a known scope"),
+            Some(ah_local_db::SvidSessionScope {
+                session_id: outcome.session_id.clone(),
+                lease_id: None,
+                deadline: Some(deadline),
+            }),
+        );
+        assert_eq!(claims.vm_id, "k2a-vm");
+        assert_eq!(claims.org_id, "k2a-tenant");
+        assert_eq!(claims.owner_user_id, None, "a VM belongs to no person");
+        assert_eq!(claims.team_id, None, "a VM belongs to no team");
+
+        let (outcome, claims) = stage_with(Some("k2a-session"), Some("lease-k2a"));
+        assert_eq!(outcome.session_id, "k2a-session");
+        assert_eq!(
+            claims.session_scope().expect("a known scope"),
+            Some(ah_local_db::SvidSessionScope {
+                session_id: "k2a-session".to_string(),
+                lease_id: Some("lease-k2a".to_string()),
+                deadline: claims.session_deadline,
+            }),
+            "a caller's session and lease are what the token names"
+        );
+    }
 
     #[test]
     #[serial_test::parallel(env)]

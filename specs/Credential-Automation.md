@@ -857,6 +857,16 @@ email-forwarding login` through the account's login mailbox (hard ref `claude-em
   of every other copy, holder tombstones in the vault and `held_accounts` in the proxy
   registration. Specified in [Remote-LLM-Proxy-Held-Logins.md](Remote-LLM-Proxy-Held-Logins.md)
   (decisions Q17-Q27).
+- ☐ **Second-channel check of account health** (decision Q95 of
+  [Remote-LLM-Proxy-Account-Selection.md § The second channel](Remote-LLM-Proxy-Account-Selection.md#the-second-channel)):
+  when a provider `401` makes an account suspect, the remote LLM proxy asks
+  Credential-Automation to read the provider's account page with the
+  account's synced browser session, never signing in anew, and to answer
+  `confirmed`, `denied` or `unavailable`. The hook
+  (`ah_credentials::account_health::SecondChannelCheck`) and its test double
+  exist; no provider's page reader does yet, so the persistence rule alone
+  marks accounts. The account-limits browser pages, which already recognise
+  a signed-out page, are the intended first implementation.
 
 Execution is tracked in
 [`milestones/Credential-Automation.milestones.org`](../milestones/Credential-Automation.milestones.org):

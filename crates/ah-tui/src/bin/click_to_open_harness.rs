@@ -22,7 +22,6 @@ use ah_recorder::{LineIndex, LinkResolver, TerminalState, WorkspaceIndex};
 use ah_tui::session_viewer_deps::{AgentSessionDependencies, AgentSessionUiMode};
 use ah_tui::terminal::TerminalConfig;
 use ah_tui::theme::Theme;
-use ah_tui::view_model::session_viewer_model::{GutterConfig, GutterPosition};
 use ah_tui::viewer::ViewerConfig;
 use clap::Parser;
 
@@ -61,9 +60,12 @@ async fn main() -> anyhow::Result<()> {
         let index = WorkspaceIndex::build(&args.workspace)?;
         let resolver = LinkResolver::new(index, None, HashSet::new());
         let ts = terminal_state.borrow();
+        // Absolute indices of the held lines: they start past any lines that
+        // dropped off the top of the scrollback.
+        let first = ts.first_line_index_in_memory().as_usize();
         let total = ts.total_output_lines_in_memory();
         let mut spans = Vec::new();
-        for i in 0..total {
+        for i in first..first + total {
             if let Some(content) = ts.line_content_by_line_index(LineIndex(i)) {
                 spans.append(&mut resolver.resolve_terminal_line(&content, i as u32, 0));
             }
@@ -95,10 +97,6 @@ async fn main() -> anyhow::Result<()> {
             terminal_cols: args.cols,
             terminal_rows: args.rows,
             scrollback: 100_000,
-            gutter: GutterConfig {
-                position: GutterPosition::None,
-                show_line_numbers: false,
-            },
             is_replay_mode: false,
         },
         task_manager: ah_tui_multiplexer::create_session_viewer_task_manager()
@@ -131,6 +129,7 @@ async fn main() -> anyhow::Result<()> {
         backlog_floor_rx: None,
         live_session_event_rx: None,
         shared_view_banner: None,
+        has_native_view: true,
     };
 
     ah_tui::agent_session_loop::run_session_viewer(deps).await

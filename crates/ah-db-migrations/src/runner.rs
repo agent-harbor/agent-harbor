@@ -222,6 +222,31 @@ async fn sqlite_applied_migrations(
     Ok(applied_from_rows(rows))
 }
 
+/// Whether the SQLite database behind `connection` is already at `migrator`'s
+/// schema, read without writing anything: it is tracked by
+/// `config.tracking_table` (not empty, not legacy), and planning against its
+/// history finds no pending migration and no checksum to rewrite.
+///
+/// [`run_sqlite_migrations`] would then change nothing, so an opener may skip
+/// the serialization it needs for real work. Any doubt (a history the plan
+/// refuses, a read error) answers `false`, sending the caller down the
+/// serialized path, which reports the problem.
+pub async fn sqlite_migrations_are_current(
+    connection: &mut SqliteConnection,
+    migrator: &Migrator,
+    config: &MigrationConfig<'_>,
+) -> Result<bool> {
+    if !matches!(
+        sqlite_schema_generation(connection, config).await?,
+        SchemaGeneration::Current
+    ) {
+        return Ok(false);
+    }
+    let applied = sqlite_applied_migrations(connection, config.tracking_table).await?;
+    Ok(plan_migrations(migrator, &applied, &config.transition)
+        .is_ok_and(|plan| plan.pending.is_empty() && plan.checksum_upgrades.is_empty()))
+}
+
 /// Apply every pending migration of `migrator` to a SQLite database, recording
 /// each in `config.tracking_table`.
 ///

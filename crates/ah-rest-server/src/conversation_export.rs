@@ -436,6 +436,8 @@ mod tests {
                 mount_path: "/tmp/workspace".to_string(),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: Some("https://example.test/repo".to_string()),
@@ -444,6 +446,7 @@ mod tests {
             },
             sandbox: None,
             llm_provider: None,
+            allowed_tools: None,
             status: SessionStatus::Completed,
             created_at: Utc.with_ymd_and_hms(2026, 5, 13, 9, 0, 0).unwrap(),
             updated_at: Utc.with_ymd_and_hms(2026, 5, 13, 9, 5, 0).unwrap(),
@@ -458,6 +461,8 @@ mod tests {
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: "/api/v1/sessions/session-m5-html".to_string(),
                 events: "/api/v1/sessions/session-m5-html/events".to_string(),

@@ -1190,6 +1190,7 @@ impl TaskCreateArgs {
             // the user narrows it (see `resolved_auto_answer`).
             manager: Some(ManagerRequest {
                 auto_answer: self.resolved_auto_answer(),
+                question_automation: None,
             }),
             labels: labels.iter().cloned().collect(),
             webhooks: vec![],
@@ -1210,6 +1211,7 @@ impl TaskCreateArgs {
             // Resolved from --priority / AH_PRIORITY / [inbox] default-priority
             // by the caller (`crate::session_priority`).
             priority: Some(priority),
+            allowed_tools: None,
         }
     }
 
@@ -1367,6 +1369,7 @@ impl TaskCreateArgs {
             branch: None,
             final_message: None,
             priority: Some(detach_priority),
+            description: None,
         };
         crate::detach::run_detachable(
             work,
@@ -1745,6 +1748,27 @@ impl TaskCreateArgs {
                     &label_vec,
                     session_priority,
                 );
+                // `question_automation.mode` (written by `ah workspace init
+                // --template zero-human-*`): under `oracle-consensus` no
+                // clarifying question may wait in the human Inbox, so the mode
+                // travels with the request and widens the answerable set to
+                // cover `questions` (the server applies the same rule).
+                let question_automation =
+                    crate::auto_answer::question_automation_mode_from_config(&resolved_config.json)
+                        .map_err(|e| anyhow::anyhow!("invalid configuration: {e}"))?;
+                if question_automation != ah_domain_types::QuestionAutomationMode::default() {
+                    // Replacing an explicit `--auto-answer` choice must be loud.
+                    if let Some(notice) = crate::auto_answer::question_mode_override_notice(
+                        self.auto_answer.as_deref(),
+                        question_automation,
+                    ) {
+                        tracing::warn!("{notice}");
+                    }
+                    if let Some(manager) = request.manager.as_mut() {
+                        manager.auto_answer = question_automation.apply_to(std::mem::take(&mut manager.auto_answer));
+                        manager.question_automation = Some(question_automation);
+                    }
+                }
                 // The task names the enrolled workspace it runs in, so its
                 // sessions record it and resolve its DB workspace layer
                 // (WA5). The local daemon's catalog holds this machine's
@@ -3760,12 +3784,16 @@ mod tests {
             .expect("open isolated task tracking database")
     }
 
+    /// The snapshots daemon of the ZFS substrate test. Unix-only, like that
+    /// test's body ([`agent_start_fs_snapshots_on_a_zfs_host`]) and the daemon.
+    #[cfg(unix)]
     struct TestFsSnapshotsDaemon {
         socket_path: PathBuf,
         child: Option<std::process::Child>,
         log_path: PathBuf,
     }
 
+    #[cfg(unix)]
     impl TestFsSnapshotsDaemon {
         fn existing(socket_path: PathBuf) -> Self {
             let log_path = socket_path
@@ -3873,6 +3901,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for TestFsSnapshotsDaemon {
         fn drop(&mut self) {
             if let Some(child) = &mut self.child {
@@ -3934,6 +3963,9 @@ mod tests {
         cleaned: bool,
     }
 
+    /// Only the unix ZFS substrate test arms a live cleanup; the fake-backend
+    /// cleanup tests run everywhere.
+    #[cfg(unix)]
     impl ZfsSnapshotCleanup<LiveZfsSnapshotCleanupBackend> {
         fn arm(workspace: &Path, owned_snapshot_manifest: PathBuf) -> Result<Self> {
             Self::arm_with_backend(
@@ -4111,6 +4143,9 @@ mod tests {
         }
     }
 
+    // The helpers below start and probe the snapshots daemon for the unix ZFS
+    // substrate test, their only user.
+    #[cfg(unix)]
     fn sibling_target_binary(name: &str) -> PathBuf {
         get_ah_binary_path()
             .parent()
@@ -4118,6 +4153,7 @@ mod tests {
             .join(name)
     }
 
+    #[cfg(unix)]
     fn daemon_socket_responds(socket_path: &Path) -> bool {
         Command::new(sibling_target_binary("ah-fs-snapshots-daemonctl"))
             .arg("--socket-path")
@@ -4130,6 +4166,7 @@ mod tests {
             .unwrap_or(false)
     }
 
+    #[cfg(unix)]
     fn ensure_zfs_snapshot_daemon(
         log_dir: &Path,
         allowed_zfs_dataset: &str,
@@ -4261,6 +4298,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
     fn write_zfs_snapshot_manifest_wrapper(path: &Path) -> Result<()> {
         // The wrapper records only the canonical ID emitted by a successful
         // `ah agent fs snapshot`. This gives the test exact deletion authority
@@ -5499,6 +5537,7 @@ kind = "fixture"
             phase: Some("startup".to_string()),
             executive_summary: None,
             elapsed_ms: Some(12),
+            origins: Vec::new(),
         };
 
         let output = TaskCreateArgs::format_loop_driver_create_output(&response, true, true)
@@ -7868,6 +7907,21 @@ exit {}
                  unskipped on unix hosts with the test dataset provisioned."
             );
         }
+        agent_start_fs_snapshots_on_a_zfs_host()
+    }
+
+    /// Off unix the ZFS body does not compile (its owned dataset is created
+    /// through the unix-only snapshots daemon client), and is never reached:
+    /// [`integration_test_agent_start_fs_snapshots`] skips first.
+    #[cfg(not(unix))]
+    fn agent_start_fs_snapshots_on_a_zfs_host() -> Result<()> {
+        anyhow::bail!("the ZFS snapshot integration test runs only on unix hosts")
+    }
+
+    /// The body of [`integration_test_agent_start_fs_snapshots`] on a unix
+    /// host, the only kind on which the ZFS test dataset can exist.
+    #[cfg(unix)]
+    fn agent_start_fs_snapshots_on_a_zfs_host() -> Result<()> {
         // The second unprovisionable case, and the ONLY other one: a unix host
         // with no ZFS userland at all. `scripts/create-test-filesystems.sh`
         // gates its whole ZFS section on `command -v zfs`/`zpool` and prints
@@ -7924,12 +7978,17 @@ exit {}
             EnvVarGuard::set("AH_FS_SNAPSHOTS_DAEMON_SOCKET", daemon.socket_path());
         let _snapshot_provider_env = EnvVarGuard::set_str("AH_SNAPSHOT_PROVIDER", "zfs");
 
-        // Create a subdirectory for this test
-        let repo_dir = zfs_test_mount.join("agent_start_fs_test");
-        if repo_dir.exists() {
-            std::fs::remove_dir_all(&repo_dir)?;
-        }
-        std::fs::create_dir_all(&repo_dir)?;
+        // A dataset of this test's own, not a subdirectory of the shared test
+        // dataset: a retained snapshot is taken only of a dataset the session
+        // owns (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "What a
+        // retained ZFS snapshot may capture"). Dropped after the snapshot
+        // cleanup below, which it outlives.
+        let owned_dataset = crate::test_config::OwnedZfsTestDataset::create(
+            daemon.socket_path(),
+            "agent_start_fs",
+        )?;
+        let repo_dir = owned_dataset.mountpoint.clone();
+        let zfs_dataset = owned_dataset.dataset.clone();
 
         // Initialize git repo using the shared helper
         ah_repo::test_helpers::initialize_git_repo(&repo_dir)
@@ -8985,11 +9044,65 @@ expect:
     }
 
     /// Tests Codex CLI with deterministic Git-backed isolation.
+    ///
+    /// The session runs in a Git worktree of its own and the launch removes
+    /// it when the session ends (specs/FS-Snapshots/Git-Based-Snapshots.md
+    /// § "Cleanup"), so what the session saw is recorded by the agent itself,
+    /// while it runs, into the test's log directory: its working directory,
+    /// that directory's Git directory, and the file it wrote there.
     #[test]
     #[serial_test::parallel(env)]
     fn integration_test_codex_git_isolation() -> Result<()> {
         let context = CodexCliTestContext::new("integration_test_codex_git_isolation")?;
-        let server = MockCodexServer::start(&context.write_file_scenario()?, &context.log_dir)?;
+        let observed = context.log_dir.join("session-workspace.txt");
+        let observe_command = format!(
+            "{{ pwd -P; git rev-parse --path-format=absolute --git-common-dir; cat test.txt; }} > '{}'",
+            observed.display()
+        );
+        let scenario_path = context.log_dir.join("git-isolation-scenario.yaml");
+        fs::write(
+            &scenario_path,
+            format!(
+                r#"name: codex_git_isolation
+initialPrompt: {CODEX_TEST_PROMPT}
+timeline:
+  - llmResponse:
+      - assistant:
+          - content: Creating the requested test file.
+            relativeTime: 10
+  - agentToolUse:
+      toolName: writeFile
+      toolCallId: codex-write-test-file
+      args:
+        path: test.txt
+        text: {CODEX_TEST_CONTENT}
+      result: File created
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: Recording the workspace.
+            relativeTime: 10
+  - agentToolUse:
+      toolName: runCmd
+      toolCallId: codex-record-workspace
+      args:
+        command: "{}"
+      result: Workspace recorded
+      status: ok
+  - llmResponse:
+      - assistant:
+          - content: Created test.txt successfully.
+            relativeTime: 10
+expect:
+  exitCode: 0
+  artifacts:
+    - type: taskFile
+      pattern: test.txt
+"#,
+                observe_command.replace('\\', "\\\\").replace('"', "\\\"")
+            ),
+        )?;
+        let server = MockCodexServer::start(&scenario_path, &context.log_dir)?;
         let mut command = context.command(&server.host_url());
         command.arg("--working-copy").arg("isolated").arg("--fs-snapshots").arg("git");
         context.run(command)?;
@@ -9000,35 +9113,49 @@ expect:
             context.repo.path().display(),
             context.full_output_hint()
         );
+        let observed = fs::read_to_string(&observed).with_context(|| {
+            format!(
+                "read {}; {}",
+                observed.display(),
+                context.full_output_hint()
+            )
+        })?;
+        let mut observed = observed.lines();
+        let session_cwd = PathBuf::from(observed.next().unwrap_or_default());
+        let session_common_dir = PathBuf::from(observed.next().unwrap_or_default());
+        let session_file = observed.collect::<Vec<_>>().join("\n");
         let worktree_root = context.git_worktree_root();
+        anyhow::ensure!(
+            session_cwd.parent() == Some(worktree_root.canonicalize()?.as_path()),
+            "the session did not run in a Git worktree under {}: {}; {}",
+            worktree_root.display(),
+            session_cwd.display(),
+            context.full_output_hint()
+        );
+        anyhow::ensure!(
+            session_common_dir == context.repo.path().canonicalize()?.join(".git"),
+            "the session's workspace is not a worktree of the source repository: {}; {}",
+            session_common_dir.display(),
+            context.full_output_hint()
+        );
+        anyhow::ensure!(
+            session_file == CODEX_TEST_CONTENT.trim_end_matches('\n'),
+            "the session's test.txt content mismatch: {session_file:?}; {}",
+            context.full_output_hint()
+        );
+
+        // The session's worktree ended with it: nothing under the root and
+        // no registration left in the source repository.
         let mut worktrees = fs::read_dir(&worktree_root)
             .with_context(|| format!("read Git worktree root {}", worktree_root.display()))?
             .map(|entry| entry.map(|entry| entry.path()))
             .collect::<std::io::Result<Vec<_>>>()?;
         worktrees.retain(|path| path.is_dir());
         anyhow::ensure!(
-            worktrees.len() == 1,
-            "expected exactly one Git-isolated workspace under {}, found {:?}; {}",
+            worktrees.is_empty(),
+            "the ended session left Git workspaces under {}: {:?}; {}",
             worktree_root.display(),
             worktrees,
-            context.full_output_hint()
-        );
-        let worktree = &worktrees[0];
-        context.assert_expected_file(worktree)?;
-        anyhow::ensure!(
-            worktree.canonicalize()? != context.repo.path().canonicalize()?,
-            "Git-isolated workspace resolved to the source checkout; {}",
-            context.full_output_hint()
-        );
-        let git_dir = std::process::Command::new("git")
-            .args(["rev-parse", "--git-dir"])
-            .current_dir(worktree)
-            .env("HOME", context._home.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()?;
-        anyhow::ensure!(
-            git_dir.status.success(),
-            "isolated workspace is not a valid Git worktree; {}",
             context.full_output_hint()
         );
         let worktree_list = std::process::Command::new("git")
@@ -9048,8 +9175,8 @@ expect:
             .map(PathBuf::from)
             .collect::<Vec<_>>();
         anyhow::ensure!(
-            registered.len() == 2 && registered.iter().any(|path| path == worktree),
-            "completed session did not retain exactly one registered isolated workspace: {registered:?}; {}",
+            registered.len() == 1,
+            "the ended session left a registered worktree: {registered:?}; {}",
             context.full_output_hint()
         );
         server.assert_observed()?;

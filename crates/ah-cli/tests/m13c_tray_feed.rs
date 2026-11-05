@@ -13,6 +13,9 @@
 
 #![cfg(unix)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -197,7 +200,7 @@ impl TestEnv {
 
     fn serve_args(&self) -> ServeArgs {
         ServeArgs {
-            idle_timeout: 60,
+            idle_timeout: Some(60),
             daemon_child: false,
             pid_file: Some(self.pid_file.clone()),
             control_sock: Some(self.control_sock.clone()),
@@ -322,8 +325,9 @@ async fn open_recorder(socket: &PathBuf, session_id: &str) -> tokio::net::UnixSt
 /// the same daemon's `task_manager_sock` and assert the M8 SSE feed
 /// reports the launched session as active with non-zero tokens/sec.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial_test::serial]
+#[serial_test::serial(env)]
 async fn launch_via_session_launcher_surfaces_in_tray_feed() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let env = TestEnv::new();
 
     // The daemon's `prepare_session` resolves an `ah` binary path via

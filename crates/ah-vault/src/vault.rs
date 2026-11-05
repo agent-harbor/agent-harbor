@@ -22,7 +22,8 @@ use crate::device::{
 };
 use crate::error::{Result, VaultError};
 use crate::object::{
-    SealedObject, SyncState, object_id, projection_object_id, svc_object_id, validate_object_id,
+    SealedObject, SyncState, object_id, projection_object_id, session_credential_object_id,
+    svc_object_id, validate_object_id,
 };
 use crate::paths::VaultPaths;
 use crate::recovery::{CustodianShare, EmergencyKit, RecoveryConfig, RecoveryKey};
@@ -1128,6 +1129,83 @@ impl Vault {
             self.write_sync_state(&state)?;
         }
         Ok(existed)
+    }
+
+    /// Seal a **session credential** (the secret one agent session was
+    /// started with, e.g. a REST task's LLM API key) under
+    /// [`session_credential_object_id`], with the same envelope as every
+    /// personal object: a fresh per-secret DEK wrapped under the UMK, **no new
+    /// crypto**. Unlike a registry or service credential it is **not recorded
+    /// in the sync ledger**: it belongs to the device that runs the session,
+    /// for the session's lifetime, so it is never pushed to the platform or
+    /// another device. Re-sealing replaces it. Requires an unlocked session.
+    pub fn seal_session_credential(
+        &mut self,
+        session_id: &str,
+        plaintext: &[u8],
+    ) -> Result<String> {
+        let id = session_credential_object_id(session_id);
+        validate_object_id(&id)?;
+        let umk = {
+            let unlocked = self.unlocked()?;
+            unlocked.umk.clone()
+        };
+        let object = SealedObject::seal(id.clone(), &umk, plaintext)?;
+        self.ensure_objects_dir()?;
+        self.write_object(&object)?;
+        Ok(id)
+    }
+
+    /// Open a [session credential](Self::seal_session_credential).
+    /// [`VaultError::ObjectNotFound`] when none is held for `session_id`.
+    /// Requires an unlocked session.
+    pub fn open_session_credential(&mut self, session_id: &str) -> Result<Vec<u8>> {
+        self.open_object(&session_credential_object_id(session_id))
+    }
+
+    /// Delete a [session credential](Self::seal_session_credential): remove
+    /// its object file (and a sync-state entry, should one exist). Returns
+    /// `true` if a file was removed. Does not require an unlocked session:
+    /// the ciphertext is deleted, not decrypted.
+    pub fn remove_session_credential(&mut self, session_id: &str) -> Result<bool> {
+        let object_id = session_credential_object_id(session_id);
+        let path = self.object_file_checked(&object_id)?;
+        let existed = path.is_file();
+        if existed {
+            fs::remove_file(&path).map_err(|e| VaultError::io(&path, e))?;
+        }
+        let mut state = self.read_sync_state()?;
+        if state.objects.remove(&object_id).is_some() {
+            self.write_sync_state(&state)?;
+        }
+        Ok(existed)
+    }
+
+    /// The session ids a [session credential](Self::seal_session_credential)
+    /// is held for, from the object files (session credentials are not in the
+    /// sync ledger), sorted. Does not require an unlocked session.
+    pub fn session_credential_ids(&self) -> Result<Vec<String>> {
+        let dir = self.paths.objects_dir();
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(VaultError::io(&dir, error)),
+        };
+        let mut ids = Vec::new();
+        for entry in entries {
+            let entry = entry.map_err(|e| VaultError::io(&dir, e))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if let Some(id) = name
+                .strip_prefix("session_")
+                .and_then(|rest| rest.strip_suffix("_llm.json"))
+                .filter(|id| !id.is_empty())
+            {
+                ids.push(id.to_string());
+            }
+        }
+        ids.sort();
+        Ok(ids)
     }
 
     /// List the (sanitized) object ids of every **named service credential**

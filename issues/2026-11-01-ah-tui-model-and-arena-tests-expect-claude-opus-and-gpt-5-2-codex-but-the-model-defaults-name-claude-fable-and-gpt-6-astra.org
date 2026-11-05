@@ -1,0 +1,84 @@
+#+TITLE: Eight =ah-tui= model and arena tests expect Claude Opus and GPT-5.2 Codex, but the catalog's defaults are now Claude Fable and GPT-6 Astra, so they fail on an unmodified =agents=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-01
+  :observed_in: agent-harbor @ 0d2479ae04 (origin/agents), Linux x86_64 (NixOS), a scratch worktree with no change applied
+  :area: crates/ah-tui/tests/{arena_opponent_defaults_tests,dashboard_defaults_tests,event_loop_harness_tests,model_viewmodel_tests,prd_input_tests}.rs, crates/ah-core/src/agent_catalog.rs (the static default catalog), crates/ah-domain-types/src/model_defaults.rs
+  :END:
+
+* Observed
+
+  =cargo nextest run -p ah-tui= (=AH_TEST_RESOURCE_GUARD=1=, inside
+  =scripts/nix-env.sh=) on an unmodified =origin/agents= 0d2479ae04 fails
+  these eight tests:
+
+  #+begin_src text
+  arena_opponent_defaults_tests arena_opponent_prefers_claude_opus_when_available
+    expected Claude Opus as preferred opponent   left: "fable"   right: "opus"
+  arena_opponent_defaults_tests arena_opponent_prefers_claude_default_model_id_from_acp
+    expected ACP 'default' model ID as preferred opponent   left: "fable"   right: "default"
+  arena_opponent_defaults_tests arena_opponent_prefers_gpt_5_2_codex_for_claude_primary
+    expected GPT-5.2 Codex as preferred opponent   left: "gpt-6-astra"   right: "gpt-5.2-codex"
+  dashboard_defaults_tests test_default_fallback_labels_include_claude_opus
+    expected available_models to include Claude Opus in fallback labels
+  event_loop_harness_tests ds030_claude_opus_in_model_list
+    Available models should contain Claude Opus. Models: [Some("Amp Code"),
+    Some("AntiGravity CLI"), Some("Claude Fable"), Some("Codex (quality default)"),
+    Some("Cursor CLI"), Some("Google Gemini"), Some("GitHub Copilot"), Some("Goose"),
+    Some("Grok Build"), Some("OpenCode")]
+  model_viewmodel_tests viewmodel_tests::test_model_selection_groups_codex_models_under_provider_in_descending_order
+    Codex rows should start with descending model versions, got ["Codex (quality default)"]
+  model_viewmodel_tests viewmodel_tests::test_model_selection_modal_creation
+    called `Option::unwrap()` on a `None` value (model_viewmodel_tests.rs:1310)
+  prd_input_tests mouse::deselect_agent_enter_preserves_remaining_selection
+    Opus should be in catalog
+  #+end_src
+
+  The static default catalog (=AgentCatalog= in
+  =crates/ah-core/src/agent_catalog.rs=) lists one Claude entry, "Claude
+  Fable", whose model is =model_defaults::agent_model(Claude)=
+  (=claude-fable-5-1=, =crates/ah-domain-types/src/model_defaults.rs=), and
+  one Codex entry, "Codex (quality default)" (=gpt-6-astra=). The tests
+  still look for a "Claude Opus 4.6" entry, an =opus= model id, several
+  descending GPT-5.x Codex rows, and a GPT-5.2 Codex opponent. The arena
+  tests set an explicit =available_models= list holding =opus= (or
+  =gpt-5.2-codex=) and still get =fable= (or =gpt-6-astra=), a model that
+  list does not hold; where the picker takes it from was not traced for
+  this record.
+
+  Found while reviewing Account Limits AL43 (the =ah tui= limits page), whose
+  full =ah-tui= run had the same eight failures; none touches the code AL43
+  changed. The same run had two more failures on the baseline,
+  =tui_dashboard_auto_populates_plugin_surface= and
+  =tui_dashboard_pty_plugin_panel= (timeouts at 45 s and 20 s under the
+  parallel run, while the scratch worktree's cold build shared the host);
+  both passed in the next full run on the AL43 tree, so they are not part
+  of this record.
+
+* Expected
+
+  =specs/TUI-Dashboard-Test-Scenarios.md= DS-024 ("Arena opponent defaults
+  prefer Claude Opus for Codex primary") and DS-030 ("Claude Opus 4.6 appears
+  in defaults/fallback labeling") are what the tests assert, and both are
+  marked =AUTO-PASS=. The model defaults moved on (=claude-fable-5-1=,
+  =gpt-6-astra=) without the scenarios or the tests. Proposed: restate DS-024
+  and DS-030 in terms of the central defaults
+  (=ah_domain_types::model_defaults=), as 7422fb59cf did for the proxy's
+  scenario assertions ("assert the central model defaults, not stale
+  literals"), and make the eight tests name those defaults instead of
+  literals, so the next change of the default model does not break them
+  again. If Opus is meant to stay the preferred arena opponent whatever the
+  default, the picker is the defect instead and the scenarios stand.
+
+* Evidence
+
+  #+begin_src sh
+  # inside the dev shell, in a worktree at origin/agents 0d2479ae04
+  AH_TEST_RESOURCE_GUARD=1 cargo nextest run -p ah-tui --no-fail-fast \
+    -E 'not binary(=snapshot_indicator_integration)'
+  #+end_src
+
+  Related: =issues/2026-10-21-the-openai-responses-scenario-test-asserts-a-retired-model-literal.org=
+  (the same drift in =llm-api-proxy=).

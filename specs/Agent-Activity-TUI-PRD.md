@@ -236,7 +236,7 @@ The Instructions Card allows the user to provide feedback, new instructions, or 
   ```
 
 - **Content**:
-  - **Left (always visible)**: The session-health indicators.
+  - **Left (always visible; see "When the row is too narrow")**: The session-health indicators.
     - **Halts Prevented**: The running count of prevented halts for the session
       (e.g. `⛨ 3 halts prevented`) — every time Agent Harbor kept the session
       progressing via anti-halting, the LLM proxy's silent recovery, a
@@ -259,6 +259,34 @@ The Instructions Card allows the user to provide feedback, new instructions, or 
     `SessionEvent::TurnComplete`, and `context_window` is the model's context
     limit (default 200K). When no token source is attached, `Context: N%` is
     hidden rather than showing a fabricated number.
+- **When the row is too narrow**: The bar never clips a label mid-word. When
+  the whole spine does not fit, it gives up whole segments, in this order:
+  1. the scroll indicator;
+  2. the long health labels, replaced by compact ones that keep the glyph and
+     the count (`⛨ 3 • ◳ 5 · 412 MB`);
+  3. the disk size (`⛨ 3 • ◳ 5`);
+  4. the changes segment, then the halts segment;
+  5. `Context: N%`, last of all.
+
+  The switch-affordance slot and `Context: N%` keep their right-docked place
+  while the health group degrades. The slot is shown whenever the row has room
+  for it and is never shortened; a row too narrow for it omits it, and the
+  spine then lays out in the whole row by the same order, so a row just too
+  narrow for the slot may show `Context: N%` and the compact halts again.
+
+  The live recorder's native view is the one exception: there the slot holds
+  the switch affordance, the inbox segment and the leader caption
+  ([`ah-agent-record.md`](ah-agent-record.md) §6.0.5 LRK-AREQ5). Before any of
+  the steps above, its caption shortens to `<leader> AH commands` and then its
+  affordance to `AH TUI`; the steps above then apply beside those short forms.
+  A row too narrow for them even without any indicator gives up the switch
+  affordance, then the inbox segment, then the caption, and the spine lays out
+  in the room left.
+
+  The exit-confirmation prompt, which replaces the bar, keeps its prompt whole
+  and degrades the health group before it in the same order; only a row
+  narrower than the prompt itself clips it.
+
 - **Removed from the bar**:
   - The vi-style `EDITING`/`SEARCH`/`NORMAL` **mode indicator** — deleted.
   - The **inline shortcut chips** (`F1 Dashboard  F2 Context  Alt+↑↓ Select
@@ -471,6 +499,58 @@ current external-viewer count, matching the WebUI badge. The popup drives the sa
 [REST surface](Session-Sharing.md#rest-surface) and origin resolution as the
 [`ah session share`](CLI.md#ah-session-share) CLI command.
 
+## Inbox and Progress in the Status Line
+
+☐ Proposed (2026-10-23). The window that follows a session is the terminal's
+equivalent of the WebUI task-details page, and offers the same means to decide
+(FM-AREQ17 in [Manager-Agent.md](Manager-Agent.md#fm-areq17-the-session-window-is-the-task-details-page-of-the-terminal)):
+
+- **Inbox controls.** A segment at the left of the status line, before the
+  session-health indicators: `‹ N ›` — the count of inbox items waiting for the
+  operator, between Prev and Next. They walk the server's inbox order with the user's
+  default cursor ([Inbox-Prioritization.md → CLI and Streaming](Inbox-Prioritization.md#cli-and-streaming));
+  the count takes the blocked accent while any item's agent is stopped. Keys:
+  `keys:inbox-next` (`Alt+]`) and `keys:inbox-prev` (`Alt+[`). `‹` and `›` are
+  click targets doing what the keys do, and in the live recorder's native view
+  these two keys are the only Agent Harbor keys that need no leader; the
+  segment, its keys and its buttons are present only while inbox navigation is
+  available ([`ah-agent-record.md` §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)
+  LRK-AREQ7).
+- **Progress trackers.** For a session working on a plan, `M4/9` with the current
+  milestone's deliverables done/total, as the WebUI breadcrumb's progress bar.
+  Activating it opens the **progress popup** — an `ah-mux-ah` overlay with the
+  Milestones and Sessions views of the WebUI's Task Progress Viewer — and, from a
+  milestone, its review record (Spec Changes, Tests, Implementation Details;
+  [Milestones-Files.md → Review Record](Milestones-Files.md#review-record)). All of
+  it is parsed from the plan, never generated
+  ([WebUI-PRD.md → No LLM-generated screens](WebUI-PRD.md#no-llm-generated-screens)).
+- **The item on arrival.** When Next brings a waiting session to this window, its
+  question card is shown above the Instructions Card, with the manager's draft when
+  there is one, and the session's executive summary leads when the operator is
+  unfamiliar with it, exactly as on the task-details page
+  ([Inbox-Prioritization.md → The Operator's Memory of a Session](Inbox-Prioritization.md#the-operators-memory-of-a-session)).
+
+**What Next does to the screen.** It brings the target session to the front through
+Agent Harbor's multiplexer abstraction (FM-AREQ18), in this order:
+
+1. If a window or pane of the enclosing multiplexer already shows that session — it
+   carries the session's pane marker (`@ah_attach_session` on tmux; the backend's
+   marker or window title elsewhere) — focus it.
+2. Otherwise this window switches to following the target session itself: the
+   session TUI renders any session's live terminal and activity from the server's
+   recorded stream, as the WebUI task page does, so it needs no local process, no
+   workspace and no SSH. `Alt+[` returns to the previous one.
+3. With `inbox.navigation = "open"`, step 2 instead opens a new window or pane for
+   the target per the launch split mode.
+
+The tree of live work and the inbox groups that navigation walks are provided per the
+multiplexer's tier
+([TUI-Multiplexers-Overview.md → the three navigation tiers](Terminal-Multiplexers/TUI-Multiplexers-Overview.md#optional-capabilities-and-the-three-navigation-tiers)).
+
+This works for every session the server knows — including agents started outside a
+task with the direct `ah <agent>` launchers, which register their sessions and
+stream their recordings like any other.
+
 ## Keyboard Shortcuts
 
 The Agent Activity TUI follows the standard keyboard operations defined in [`TUI-Keyboard-Shortcuts.md`](TUI-Keyboard-Shortcuts.md).
@@ -485,7 +565,11 @@ runtime view-switch controls `F4` (switch native ⇄ Agent Activity UI), `F6`
 sourced from the live keymap so user overrides are reflected. `?` opens the
 modal from the timeline/control focus (while the Instructions input is focused,
 `?` is a literal character); any key dismisses it. The same `?` help modal is
-available in both the native SessionViewer view and the Agent Activity view.
+available in both the native SessionViewer view and the Agent Activity view,
+except in the **live recorder's native view**, where a bare `?` is the agent's
+and leader `?` opens the command palette instead
+([`ah-agent-record.md` §6.0.5](ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder),
+LRK-AREQ1 and LRK-AREQ4).
 
 ### Context-Specific Bindings
 

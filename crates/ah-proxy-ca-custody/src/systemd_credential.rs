@@ -16,8 +16,12 @@
 //! (<https://systemd.io/CREDENTIALS/>,
 //! <https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html#Credentials>).
 //!
-//! This module only **reads** `$CREDENTIALS_DIRECTORY/agent-harbor.llm-proxy-ca-key`;
-//! nothing here (or in its callers) writes the key anywhere. It refuses a
+//! This module only **reads** `$CREDENTIALS_DIRECTORY/agent-harbor.llm-proxy-ca-key`,
+//! and, under the same rules, any other credential of the unit by name
+//! ([`SystemdCredential::named`]: the vault passphrase
+//! `agent-harbor.vault-passphrase` of the custodian's unattended sync,
+//! decision Q75 of `specs/Vault-Account-Registry.md`); nothing here (or in its
+//! callers) writes a credential anywhere. It refuses a
 //! credential that is not protected the way the service manager protects
 //! one, so a key that other users can read is never used as if it were in
 //! custody:
@@ -93,25 +97,31 @@ pub enum CredentialError {
         /// Which rule it breaks.
         why: &'static str,
     },
-    /// The credential is larger than any PEM key.
-    #[error("{path} is larger than {MAX_CREDENTIAL_BYTES} bytes, so it is not a PEM key")]
+    /// The credential is larger than any PEM key or passphrase.
+    #[error(
+        "{path} is larger than {MAX_CREDENTIAL_BYTES} bytes, more than any credential read here"
+    )]
     TooLarge {
         /// The file.
         path: PathBuf,
     },
-    /// The credential is not text.
-    #[error("{path} is not PEM text")]
+    /// The credential is not text (a PEM key, a passphrase).
+    #[error("{path} is not text")]
     NotText {
         /// The file.
         path: PathBuf,
     },
 }
 
-/// The CA key credential of the unit this process runs in: the file
-/// [`CA_KEY_CREDENTIAL_NAME`] in a credentials directory.
+/// A credential of the unit this process runs in: the file of its name in a
+/// credentials directory. By default the CA key ([`CA_KEY_CREDENTIAL_NAME`]);
+/// [`Self::named`] reads another one with the same rules (the vault
+/// passphrase of the custodian's unattended sync, decision Q75 of
+/// `specs/Vault-Account-Registry.md`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct SystemdCredential {
     dir: PathBuf,
+    name: &'static str,
 }
 
 impl fmt::Debug for SystemdCredential {
@@ -138,7 +148,21 @@ impl SystemdCredential {
     /// The credential in `dir` (tests, and callers that resolved the
     /// directory themselves).
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self::named(dir, CA_KEY_CREDENTIAL_NAME)
+    }
+
+    /// The credential `name` in `dir`.
+    pub fn named(dir: impl Into<PathBuf>, name: &'static str) -> Self {
+        Self {
+            dir: dir.into(),
+            name,
+        }
+    }
+
+    /// The credential `name` in the directory `$CREDENTIALS_DIRECTORY`
+    /// names, when the variable is set and not empty.
+    pub fn named_from_env(name: &'static str) -> Option<Self> {
+        Self::from_env().map(|credential| Self::named(credential.dir, name))
     }
 
     /// The credentials directory.
@@ -148,12 +172,12 @@ impl SystemdCredential {
 
     /// The credential's file.
     pub fn path(&self) -> PathBuf {
-        self.dir.join(CA_KEY_CREDENTIAL_NAME)
+        self.dir.join(self.name)
     }
 
     /// The credential's name.
     pub const fn name(&self) -> &'static str {
-        CA_KEY_CREDENTIAL_NAME
+        self.name
     }
 
     /// Whether the credential's file exists (a symlink counts, so that
@@ -174,7 +198,7 @@ impl SystemdCredential {
         if !self.exists() {
             return Ok(None);
         }
-        read_protected(&self.dir, &self.path()).map(Some)
+        read_protected(&self.dir, self.name, &self.path()).map(Some)
     }
 }
 
@@ -226,7 +250,11 @@ pub(crate) fn file_protection(mode: u32, owner: u32, euid: u32) -> Result<(), &'
 }
 
 #[cfg(unix)]
-fn read_protected(dir: &Path, path: &Path) -> Result<Zeroizing<String>, CredentialError> {
+fn read_protected(
+    dir: &Path,
+    name: &str,
+    path: &Path,
+) -> Result<Zeroizing<String>, CredentialError> {
     use std::io::Read as _;
     use std::os::fd::{AsRawFd as _, FromRawFd as _};
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
@@ -270,7 +298,7 @@ fn read_protected(dir: &Path, path: &Path) -> Result<Zeroizing<String>, Credenti
     // O_NOFOLLOW refuses a symlink and O_NONBLOCK keeps a FIFO from blocking
     // the open; the checks run on the open descriptor, so the file cannot be
     // swapped between check and read.
-    let name = std::ffi::CString::new(CA_KEY_CREDENTIAL_NAME).map_err(|_| CredentialError::Io {
+    let name = std::ffi::CString::new(name).map_err(|_| CredentialError::Io {
         action: "open",
         path: path.to_path_buf(),
         reason: "the credential name holds a NUL byte".to_string(),
@@ -337,7 +365,11 @@ fn read_protected(dir: &Path, path: &Path) -> Result<Zeroizing<String>, Credenti
 }
 
 #[cfg(not(unix))]
-fn read_protected(dir: &Path, _path: &Path) -> Result<Zeroizing<String>, CredentialError> {
+fn read_protected(
+    dir: &Path,
+    _name: &str,
+    _path: &Path,
+) -> Result<Zeroizing<String>, CredentialError> {
     // systemd credentials exist on Linux only.
     Err(CredentialError::Io {
         action: "open",
@@ -378,6 +410,37 @@ mod tests {
         assert_eq!(
             credential.read().expect("read").expect("present").as_str(),
             KEY
+        );
+    }
+
+    /// Another credential of the unit, by name, is read with the same rules
+    /// (decision Q75: the vault passphrase).
+    #[test]
+    fn a_named_credential_is_read_with_the_same_rules() {
+        let (_temp, ca) = credentials_dir();
+        let named = SystemdCredential::named(ca.dir(), "agent-harbor.vault-passphrase");
+        assert_eq!(named.name(), "agent-harbor.vault-passphrase");
+        assert!(named.read().expect("read").is_none(), "absent");
+        std::fs::write(named.path(), "test-only-passphrase\n").expect("write");
+        set_mode(&named.path(), 0o640);
+        assert!(matches!(
+            named.read(),
+            Err(CredentialError::NotProtected { .. })
+        ));
+        set_mode(&named.path(), 0o400);
+        assert_eq!(
+            named.read().expect("read").expect("present").as_str(),
+            "test-only-passphrase\n"
+        );
+        assert_eq!(
+            SystemdCredential::named(
+                SystemdCredential::from_env_value(Some(OsString::from("/run/credentials/x")))
+                    .expect("set")
+                    .dir(),
+                "agent-harbor.vault-passphrase"
+            )
+            .path(),
+            Path::new("/run/credentials/x/agent-harbor.vault-passphrase")
         );
     }
 

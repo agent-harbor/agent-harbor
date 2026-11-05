@@ -209,6 +209,7 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
             shard_id: Some(shard.clone()),
             region: Some("default".to_string()),
             attributes: None,
+            expires_at: None,
         };
         let op = EnqueueOp {
             identity: IdentityTuple::new(CELL, &org, &shard, 1, &op_id),
@@ -287,6 +288,7 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
             shard_id: Some(shard.clone()),
             region: Some("default".to_string()),
             attributes: None,
+            expires_at: None,
         };
         let op = EnqueueOp {
             identity: IdentityTuple::new(CELL, &org, &shard, epoch, &op_id),
@@ -376,6 +378,7 @@ pub async fn owner_dies_before_and_after_provider_create(url: &str) -> anyhow::R
             shard_id: Some(shard.clone()),
             region: Some("default".to_string()),
             attributes: None,
+            expires_at: None,
         };
         ops.intend_lease_and_enqueue(
             &params,
@@ -649,6 +652,7 @@ pub async fn network_partition_split_owner(url: &str) -> anyhow::Result<()> {
         shard_id: Some(shard.clone()),
         region: Some("default".to_string()),
         attributes: None,
+        expires_at: None,
     };
     ops.intend_lease_and_enqueue(
         &params,
@@ -768,6 +772,7 @@ pub async fn db_failover_midflight(url: &str) -> anyhow::Result<()> {
             shard_id: Some(shard.clone()),
             region: Some("default".to_string()),
             attributes: None,
+            expires_at: None,
         };
         ops.intend_lease_and_enqueue(
             &params,
@@ -1121,6 +1126,7 @@ pub async fn rolling_upgrade_mixed_schema_replicas(url: &str) -> anyhow::Result<
         shard_id: Some(shard.clone()),
         region: Some("default".to_string()),
         attributes: None,
+        expires_at: None,
     };
     ops_old
         .intend_lease_and_enqueue(
@@ -1499,6 +1505,7 @@ pub async fn cross_tenant_attack_matrix(url: &str) -> anyhow::Result<()> {
             shard_id: Some(shard_id_for(&tenant_a, "session", "0")),
             region: Some("default".to_string()),
             attributes: None,
+            expires_at: None,
         })
         .await?;
     let got = store.get(&lease_a).await?.expect("lease a");

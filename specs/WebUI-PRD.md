@@ -1,4 +1,8 @@
+<!-- cspell:words HLTH PLCS tccutil hyprctl focuswindow WINDOWID fevil fadmin ccount guiassert -->
+
 ## WebUI — Product Requirements and UI Specification
+
+<!-- cspell:words underutilization PLCS -->
 
 ### Product Summary
 
@@ -52,8 +56,8 @@ a simple, task-focused design with two main areas:
   - **Input Required Indicator** (header bar, visible on all screens): A notification bell icon with counter badge showing the total number of tasks requiring user input. Two urgency levels:
     - **Blocked** (high urgency): The agent has stopped working and is waiting for the user's response. These are displayed with a red/amber accent.
     - **Feedback** (normal urgency): The agent is still working but has asked a question. These use the standard cyan accent.
-    - Clicking the indicator opens the **Input Required Modal** (see below).
-  - **Auto-show Inbox Toggle** (dashboard filter bar only, docked right): A toggle button with bell icon and "Auto-show Inbox" label. When active:
+    - ✓ Implemented (Inbox Prioritization M5, 2026-11-05): the Input Required Modal is retired; clicking the bell lists the waiting items in a dropdown, and two buttons immediately beside it, **‹ Prev** and **Next ›**, walk the inbox order through each item's own page — the task-details page focused on the waiting session and its question card, or the feedback request screen ([Inbox Prioritization → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)). The modal shrank the screen the decision is made on, and the task-details page offers richer context than a modal can.
+  - **Auto-show Inbox Toggle** (✓ retired with the modal, Inbox Prioritization M5; kept here for the record): was a dashboard filter-bar toggle: A toggle button with bell icon and "Auto-show Inbox" label. When active:
     - Any new task that requires input immediately displays the Input Required Modal
     - The toggle glows amber to show auto-show inbox is active
     - After the user addresses all pending input, the modal closes but auto-show inbox stays on --- it re-opens automatically for the next request
@@ -61,6 +65,12 @@ a simple, task-focused design with two main areas:
     - This is a dashboard-only feature --- it does not appear on the task details page
 
   #### Input Required Modal
+
+  > ✓ Retired (Inbox Prioritization M5, 2026-11-05; proposed 2026-10-21), replaced by Prev / Next beside the bell
+  > and the question card on the task-details page
+  > ([Inbox Prioritization → Navigation](Inbox-Prioritization.md#navigation-prev-and-next-beside-the-bell)).
+  > Its content — the context panel, the input form, voice input — moves to that
+  > page. The description below is the current behaviour.
 
   A focused, full-screen modal for addressing all tasks that need user input. Designed like a mail inbox with next/prev navigation.
   - **Trigger**: Clicking the Input Required Indicator, clicking a task card that's in waiting state, or automatically via auto-show inbox
@@ -117,6 +127,10 @@ a simple, task-focused design with two main areas:
     the viewer holds the authorized role (see
     [Platform-Analytics.md](../platform/specs/Platform-Analytics.md) §Per-User Prompt
     Feed).
+  - **Portal** (top-bar navigation, Account-Limits-Dashboard AL46, AL47): a
+    **Portal pages** menu that reaches every portal page this deployment
+    offers, and the pinned **Account limits** link beside it. See
+    [Portal navigation from the home screen](#portal-navigation-from-the-home-screen).
   - **Account Menu** (upper-right corner):
     - **Platform version**: User avatar/name dropdown with team and executor info
     - **Local version**: Hamburger/settings icon (single user, no teams)
@@ -129,6 +143,20 @@ a simple, task-focused design with two main areas:
     - **2--3 tasks (Expanded)**: Medium cards with phase badges, phase-specific panels, 5 activity lines, 15px titles
     - **4+ tasks (Compact)**: Dense cards with inline phase badge, 3 activity lines, 13px titles
     - Draft cards always span full width (not gridded)
+
+<a id="managers-strip"></a>
+
+#### Managers Strip
+
+☐ Proposed (2026-10-21). A single row above the task cards lists every live manager
+session ([Manager-Agent.md → Manager Roles](Manager-Agent.md#manager-roles)): the
+fleet manager first, then each campaign manager. Each chip shows the alias, the plan
+it drives with its progress (`M4/9`), its state (working, waiting on the operator,
+idle) and the plan's `:executive_summary:` on hover. Clicking a chip opens the
+manager's task-details page, where the operator talks to it through the ordinary
+Instructions Card; a terminal icon on the chip copies
+`ah session attach @<alias> --split none` for opening it in a multiplexer window.
+The TUI dashboard shows the same row ([TUI-Dashboard-MVP.md](TUI-Dashboard-MVP.md)).
 
 #### Task States
 
@@ -546,7 +574,43 @@ The task description supports context-aware autocomplete following the TUI speci
 
 Clicking on any task card navigates to a task-specific details page (route-linked), preserving browser history for back/forward navigation:
 
+##### Operator Design Decisions (2026-11-05)
+
+After using the page on the real fleet the operator called it "very user-unfriendly" and made the eight decisions below, and later reported that the Storybook top bar's status chips overlap the breadcrumb text (a ninth requirement, no overlap at any width), and two more: opening a sidebar resizes the terminal and hides none of it, and Activity and Terminal switch by visibility only. Each is a numbered requirement (`TDP-AREQ1` to `TDP-AREQ11`) with its design and observable check in [WebUI-Task-Details-Page.md](WebUI-Task-Details-Page.md), tracked by the [milestone ledger](../milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org). They are operator decisions: the quoted text is verbatim, and where a bullet elsewhere in this section contradicts one of them, the decision wins and the other bullet is corrected when it is next touched. The Storybook task-details design of April 2026 (`Pages.stories.tsx` `TaskDetailsPage` as of commit `c82ebc612f1`, with `SessionBreadcrumbs`, `HeroCard`, `InstructionsCard` and `SessionTimelineScrubber`) is the **reference design** for the page and the live route follows it (see the departures table below).
+
+1. **Instant "Next" through pre-loading and off-screen rendering.** _"The UI should perform some pre-loading and off-screen rendering, so when I click the Next button, this is an immediate change (just something in the DOM gets hidden and another thing gets unhidden)."_
+   - The page keeps the **next inbox item** (the one the [next-item selector](Inbox-Prioritization.md#next-item-selector) would pick) mounted off-screen: its page content, its terminal attachment and its latest snapshot are loaded and rendered, hidden with `hidden`, `inert` and `aria-hidden`, so activating Next swaps visibility and nothing else. No fetch, route load, WebSocket handshake or xterm.js mount happens on the click path.
+   - A warm item is **read-only until shown**: its terminal attaches as a watch-only follower (no keystrokes are forwarded, whatever the input focus), its question form cannot be submitted and it records no "seen" marks. Showing it upgrades it to interactive; the item that was shown stays warm for Prev.
+   - The warm set is bounded (shown, next and previous). An item leaves the set when the selector stops proposing it or the set overflows, and its terminal attachment is closed then. A hidden terminal obeys Terminal size & column layout below: attaching it never changes the PTY size.
+   - If the selector re-ranks while an item warms, the stale warm item is dropped and the new answer warms. Next shows the item that is warm for the current selector answer and falls back to a normal load only when none is ready (the first click after a cold start).
+   - Ownership: the selector and the Prev/Next strip belong to the inbox work; this section specifies only the warm-cache contract the strip relies on.
+2. **One top bar, no redundant breadcrumbs.** _"The top-bar design doesn't match the spec IMO. It has two redundant breadcrumbs."_
+   - The page has exactly **one** header row, as in the reference design: left sidebar toggle, hamburger menu (decision 8), priority light (decision 5) and task title, fork name and progress, live-agents pill and Manager chevron, inbox indicator, search, right sidebar toggle. The global navbar's `workspace / task` trail and the `SessionBreadcrumbs` workspace segment are the same information twice. On this route the global navbar is **not rendered**, and `SessionBreadcrumbs` is the only breadcrumb with no separate workspace crumb before the task title; the hamburger menu's Dashboard entry is the way back.
+3. **The earlier Storybook design is the reference.** _"In the past I've worked on the design of the task details page in StoryBook ... see if the design I had created back then is still there."_ It is; see the departures table below.
+4. **No Instructions Card while the terminal is shown.** _"When the terminal is displayed, the agent instructions card at the bottom of the screen doesn't need to be displayed because the native TUI of the third party agent has its own input box."_
+   - In the Terminal view the bottom Instructions Card is not rendered and the terminal takes the space. The Activity view keeps the card. For an ended or watch-only terminal the card stays hidden too; instructions to such a session are sent from the Activity view.
+5. **Priority is a light indicator in the top bar.** _"The row that is used to specify the priority is not needed. The priority can be visualized as some kind of light indicator (with multiple upward pointing chevrons) to indicate the priority. Clicking on it brings a menu to set the priority. This can be just in front of the task name in the top bar."_
+   - The priority part of the inbox strip row is removed. A **priority light** sits immediately before the task title: upward chevrons with a glow in the existing priority tones (`normal`: one dim chevron; `low`: one lit; `high`: two lit; `urgent`: three lit, red). It has an accessible name ("Priority: high") and a tooltip. Clicking opens a menu with one entry per level, the current one checked; choosing calls the same priority API the row used.
+   - Warmth and the selector's explanation line are not priority: they stay with the inbox strip.
+6. **Portal and Account limits leave the top bar.** _"The Portal and Account limits links should not take space in the top bar."_ They live in the hamburger menu (decision 8).
+7. **The session timeline explains itself.** _"[The session timeline is] an interesting control, but I don't fully get it. What does it show exactly?"_
+   - The scrubber carries an always-reachable **legend** (an info button opening a popover; shown inline while the timeline is empty) and per-mark tooltips. The legend says what the control is: _the session's recorded moments, oldest on the left_. Marks: **prompt** (the agent was instructed), **turn end** (the agent finished a turn and waited), **question** (the agent asked for input), **snapshot** (a filesystem snapshot was taken, so the project can be shown as it was). Clicking a mark _shows the agent's screen and files as they were at that moment_, read-only, with the existing "Read-only snapshot" banner and a one-click way back to live. **Fork from here** _starts a new session from that moment's files and conversation with a new instruction; the original session is untouched_. Each mark's tooltip names its kind and time and says what a click does.
+8. **The brand label becomes a hamburger menu.** _"The 'Agent Harbor' label in the top bar can just be hamburger menu where everything is discoverable."_
+   - The logo and label are replaced by a hamburger button opening a menu with **every navigation destination**: Dashboard, Portal (every portal page the deployment shows), Account limits, Analytics, Org & Heartbeat, Settings and any other destination the navbar carries. Only task-relevant controls remain in the top bar. The menu is built from the nav registry, so a new destination is added there, not in the bar. It is keyboard operable (Enter/Space opens, arrows move, Escape closes and returns focus) and every entry is a real link.
+
+###### Departures from the reference design
+
+| Reference design (Storybook)                                        | Shipped page before 2026-11-05                                               | Resolution        |
+| ------------------------------------------------------------------- | ---------------------------------------------------------------------------- | ----------------- |
+| One header row: toggle, menu, one breadcrumb, inbox, search, toggle | Global navbar (logo, label, links, trail) stacked above a second header      | Decisions 2, 6, 8 |
+| Breadcrumb is task title, fork name and a thin progress bar         | Navbar trail `workspace / task` plus `SessionBreadcrumbs` `workspace → task` | Decision 2        |
+| No priority row                                                     | Separate strip row for priority and warmth                                   | Decision 5        |
+| Instructions Card only under the activity feed                      | Card also shown under the terminal, duplicating the TUI input                | Decision 4        |
+| Scrubber explained, marks labelled                                  | Marks carry only an aria-label; no legend                                    | Decision 7        |
+| Navigating between items stays in the page                          | Each item loads on click                                                     | Decision 1        |
+
 - **Header**: Task ID, status, repository, agent, timestamps, duration
+- ☐ **Inbox context** (when the page was reached through **Next**, or a session of the task waits for the operator): a strip under the header with the selector's explanation line and position ("2 of 5"); for a session the operator is [unfamiliar](Inbox-Prioritization.md#the-operators-memory-of-a-session) with, the executive summary above the timeline; and the waiting item's question card — with the manager's draft when there is one — docked above the Instructions Card, so it is answered in place
 - **Layout**: Header plus a three-column design with collapsible sidebars
   - **Header**: Contains sidebar toggle buttons and session breadcrumbs
     - **Left Toggle**: VS Code-style sidebar icon (left edge of header bar), toggles task list panel
@@ -647,15 +711,28 @@ Clicking on any task card navigates to a task-specific details page (route-linke
     - **History Search Box**: One search box in the sidebar header that takes free text and `key:value` filters (`kind:`, `provider:`, `account:`, `profile:`, `origin:`, `model:`, `after:`, `before:`, `has:`), with key and value completion, token chips for recognized filters, and an **Advanced search** panel that edits the same query. It queries the unified encrypted session & chat history index (`GET /api/v1/chat-history/sessions` with structured parameters) and mirrors the query in the URL (`?q=`). There is no kind toggle: with no query the list shows both coding sessions and chats (interactive human chats and backfilled web conversations from ChatGPT, Claude, Gemini, and Grok). Contract: [`Encrypted-Chat-History-Database.md`](Encrypted-Chat-History-Database.md), section "Filter language and advanced search in the history sidebar", and its §7.2
     - **Unified Session List**: Compact entries showing status dot or chat provider badge (`ChatGPT`, `Claude`, `Gemini`, `Grok`), account/profile badge (`account_email` or `profile_name` when multiple accounts exist), truncated title/prompt, and optional progress bar or turn count
     - **Selected State**: Active coding task or chat session highlighted with brand accent
+    - ☐ **Active tree** (proposed 2026-10-23): a toggle at the top of the sidebar switches the list to the tree of live work — managers, the fleet agents they started, their sub-sessions, and the sub-agents third-party agents started for themselves (shown as observed leaves; [CLI/session.md → Observed sub-agents](CLI/session.md#observed-sub-agents)). Each node shows its state and inbox badge; clicking opens its task-details page
   - **Center Column** (always visible): Agent activity timeline with chat interface (for coding sessions) or **Conversation History Viewer** (when a chat session is selected)
     - **Conversation History Viewer (Chat Sessions)**: When the user selects a `session_kind = "chat"` session from the sidebar, the Task Details center panel renders the full decrypted **Conversation History** (`GET /api/v1/chat-history/sessions/{id}`), displaying the conversation title, provider pill (`ChatGPT`, `Claude`, `Gemini`, `Grok`), authenticated account email / browser profile name, model badge, turn count, timestamps, and all user/assistant turns in a clean chronological transcript view.
-    - **View switch (Activity ⇄ Terminal, Coding Sessions)**: For coding sessions, the center panel has two switchable modes — the structured **Activity timeline** (default) and a **live Terminal** panel showing the session's raw native TUI. A tab/toggle in the panel header flips between them. This mirrors the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
+    - **View switch (Activity ⇄ Terminal, Coding Sessions)**: For coding sessions, the center panel has two switchable modes — the **live Terminal** panel showing the session's native TUI, and the structured **Activity timeline**. A tab/toggle in the panel header flips between them. This mirrors the terminal SessionViewer's runtime native-TUI ⇄ Agent-Activity switch (see [`ah-agent-record.md`](ah-agent-record.md) §6.0.2), giving the WebUI and TUI the same two-view model of one session.
+      - **Default** (amended 2026-11-04, terminal bridge): the **Terminal** is the default for a session that has one — every coding session whose agent runs under a PTY, live or ended with a recording. The Activity timeline is the default for a session that has no terminal: an ACP launch (`agent.acpStdioLaunchCommand` set), and an ended session whose recording holds no terminal output (the panel switches to Activity when the playback ends without a byte). The operator's direction: the WebUI is usable today through the proven native-TUI capture path, before the Activity feed is mature.
+      - **The knob is remembered.** A click on either tab is the viewer's choice and is kept per browser (`localStorage` key `ah.taskDetails.centerView`, value `terminal` or `activity`); it then wins over the default on every session page, except that a session with no terminal still shows Activity. Storage that is unavailable (private window, blocked) only loses the memory, never the page.
     - **Live Terminal panel (xterm.js)**: A browser terminal (xterm.js) attached to the session's raw PTY stream.
       - **Output**: Renders the raw terminal bytes — backlog then live — from the session's PTY stream, reusing the mechanisms that already exist. The read-only stream is the existing `GET /api/v1/sessions/{id}/pty` (SSE emitting base64 `PtyData` / `PtyResize` frames); the terminal decodes and writes them to xterm.js. For finished/recorded sessions there is nothing new to build: the **AHR file already precisely recreates the native TUI** (its `RecData`/`RecResize` records replayed through the vt100 model), so the panel replays the recording read-only via the same path as `ah agent replay`.
       - **Terminal size & column layout**: Unlike the fluid Activity timeline, the agent's terminal is a **fixed grid** (cols×rows) set by the session PTY — from the recorded `meta`/`RecResize` for replay, or the live `PtyResize` frames. So switching to Terminal view **resizes the center (activity) column to accommodate the terminal** at a legible font: the center column widens (collapsing the right files/diff sidebar as needed); if the terminal grid is still wider than the available space, the panel fit-scales the font down (or offers horizontal scroll), and letterboxes/centers when the column is larger than the grid. Agent Harbor **adapts the layout to the terminal rather than force-resizing the agent's PTY** — the PTY size is shared across all attached viewers and set by the agent/harness, and cannot be resized at all for a recording. This mirrors the terminal SessionViewer's **Terminal viewport preservation** (see [`ah-agent-record.md`](ah-agent-record.md) §6). On switching back to Activity, the column restores its previous width.
       - **Interaction**: For live sessions the panel is interactive like attaching to a tmux pane — keystrokes are sent back to the running agent's TTY. Because SSE is output-only, interaction uses a **bidirectional WebSocket** `WS /api/v1/sessions/{id}/terminal` (contract in [REST-Service/API.md](REST-Service/API.md)) that carries `PtyData`/`PtyResize` out and keystrokes in, bridging the server's session PTY fan-out (`TaskSocketHub`) outbound and the input-injection path (`InjectInput`) inbound — the same session-socket follower mechanism the terminal SessionViewer and `ah show-sandbox-execution` use (see [`Command-Execution-Tracing.md`](Command-Execution-Tracing.md), [`ACP.md`](ACP.md) §Command Execution & Terminals). Resize is **not** sent by default (see Terminal size & column layout); an interactive session MAY offer an explicit opt-in "resize agent to fit" action that sends a `PtyResize`, but it affects the agent and every attached viewer, so it is never automatic.
       - **Multiple viewers**: Multiple browser terminals (and native followers) may attach to the same session simultaneously; each receives backlog + live output and any of them can type — consistent with the multi-follower model.
       - **Security**: Interactive input to a live agent's TTY is privileged; the WebSocket is gated by session ownership/authorization, and read-only viewers (no input capability) are supported for shared/observer access.
+      - **Terminal bridge decisions** (2026-11-04, decided by the implementing agent under the operator's delegation: "My input is likely not needed for the details"). The panel is the browser counterpart of `ah session attach` ([CLI/session.md](CLI/session.md#ah-session-attach)) and consumes the same endpoint:
+        - **Component**: xterm.js (`@xterm/xterm`, already the panel's terminal), DOM renderer, loaded client-side only. No second terminal implementation.
+        - **Transport**: `WS /api/v1/sessions/{id}/terminal` with the JSON framing ([REST-Service/API.md § Attach Session Terminal](REST-Service/API.md)), for a local, a direct, an executor-placed or a connected-server session alike. Same origin as the page, so it authenticates with the page's own session cookie; no token is ever put in the URL. A session the daemon launched itself (a WebUI task) is recorded headless; that recording carries its terminal to the daemon over the same recorder control link an interactive recording uses, fed from its own follower session socket, so the daemon's hub has its terminal as it has any other session's.
+        - **Snapshot on attach**: the first frames are the server's `hello`, the agent's grid (`resize`) and a **screen snapshot** — the visible screen, up to 500 lines of scrollback above it, the cursor position and visibility, the alternate screen, and the input modes (application cursor and keypad, bracketed paste, mouse reporting, focus reporting) — built from the serving side's terminal model, not a tail of raw bytes. A browser that attaches an hour into a session paints what a terminal attached from the start shows, and keys and pastes are encoded the way the agent asked for; live output follows with no gap and no duplicate, also while a reconnecting recorder resends output. The terminal model is the server's own for the sessions it relays from its terminal hub (local and direct sessions). A session placed on an enrolled executor is painted from its recorder's session socket, whose snapshot is Live-Upgrades LU-M3's, and until then from its byte backlog; so is a connected server's session in the local WebUI, which the daemon relays over that server's binary framing. Not restored by a snapshot: the main screen behind an active alternate screen, a scroll region, origin mode, the window title and the cursor style. The snapshot frame carries the PTY offset it stands at, so link spans (`anchor_byte`) keep mapping onto the grid after it.
+        - **Input mode**: the browser asks for `mode=auto`: read-write when the viewer holds `executor.attach_terminal` for the session (its owner and operators), read-only otherwise. The `hello` frame names the granted mode and, when read-only, the reason, which the panel shows above the terminal. "Watch only" asks for `mode=observer` explicitly. Read-only stays enforced on the serving side.
+        - **Keys, paste and focus**: every keystroke xterm.js produces is sent as one `input` frame, including control keys; a paste arrives as one `input` frame, wrapped in bracketed-paste markers exactly when the agent enabled that mode. The terminal takes keyboard focus when the Terminal view opens on a read-write attachment and on click; with focus reporting on, focus changes reach the agent as `CSI I` / `CSI O`. Browser shortcuts that are not terminal input (e.g. Ctrl+T, Cmd+C with a selection) keep their browser meaning.
+        - **Resize**: never automatic (see Terminal size & column layout). A read-write viewer may press **Fit agent to window**, which sends one `resize` with the grid that fits the panel; it resizes the agent for every attached viewer.
+        - **Reconnection**: a dropped socket reconnects with capped exponential backoff (1 s doubling to 30 s), and every reconnect starts with a fresh snapshot, which replaces the screen (it begins with a terminal reset), so nothing is painted twice. A browser attached to a session the server relays from its own hub is repainted from a new snapshot when it falls behind the live stream or when the recorder's stream moves (a reconnect's resend, or skipped bytes), instead of drawing a gap or a duplicate; on the other paths a follower that falls behind still skips frames. An `exit` frame ends the attachment; the panel then shows the recording.
+        - **Electron**: the Agent Harbor GUI loads the daemon's WebUI ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md)), so the same component, defaults and transport apply unchanged; nothing in the panel is browser-specific beyond `WebSocket` and `localStorage`.
+        - **Tests**: the snapshot model round-trips (feeding its snapshot to a fresh terminal reproduces screen, cursor and modes); the hub keeps it across recorder reconnects (resent bytes skipped, a gap rebuilt from `recording.ahr`); the WebSocket serves `hello` + snapshot to a follower that attaches after the start of the stream has left the in-memory backlog, and `mode=auto` grants read-only to a role without `executor.attach_terminal`; unit tests for the panel (hello, focus, default view and its memory); and a headless-browser test against a real daemon and a real session that renders a screen painted before the backlog's horizon, types into it, and pastes with bracketed paste.
       - **Click-to-open in the terminal**: File paths in the xterm.js buffer are linkified from the executor's source map, which arrives as ordinary session events on the existing `GET /api/v1/sessions/{id}/events` stream (`RecAgentEvent` link-span records) and is overlaid on the terminal grid by `anchor_byte` — the same correlation snapshot indicators use, no new PTY frame. Clicking opens in the files/diff sidebar via the same map-driven logic as activity-text links (see [`Click-To-Open-File.md`](Click-To-Open-File.md)).
     - **Event Timeline**: Scrollable, time-travel-enabled activity stream
       - **Event Types**: Thinking events, tool usage, file edits, status updates
@@ -792,7 +869,9 @@ Clicking on any task card navigates to a task-specific details page (route-linke
           - **Screen Reader Support**: Proper ARIA labels and announcements
           - **High Contrast Mode**: Support for accessibility color schemes
           - **Mobile Responsiveness**: Touch-friendly interface for mobile devices
-  - **Right Column** (collapsible, flexible width): Interactive diff code viewer
+  - **Right Column** (collapsible, flexible width): ☐ the **review sidebar**
+    ([Review sidebar](#review-sidebar)), whose last tab, **Code**, is the
+    interactive diff code viewer described here
     - **Diff Header**: Clickable "N files changed" summary with file list popup
       - **File List Popup**: Shows changed files with status dots, click to scroll to that file's diff
       - **Pin Toggle**: Pin the file list to keep it visible while scrolling
@@ -821,6 +900,59 @@ Clicking on any task card navigates to a task-specific details page (route-linke
       - **Memory Management**: Large file diffs are loaded on-demand
 
 - **Actions**: Pause/Resume, Archive (Delete available through a dropdown menu triggered from the Archive button), Open IDE (positioned in top-right corner)
+
+<a id="review-sidebar"></a>
+
+##### Review Sidebar
+
+☐ Proposed (2026-10-21; extended 2026-10-27 per `FM-AREQ10` and `FM-AREQ29`). A reviewer of
+agent work cares about its parts in a fixed order of importance: authoritative requirements
+(`AREQ`s) and wide-blast-radius governance/behavior changes first, general spec changes next,
+the tests and their state almost always, the architecture often, the code rarely. The right
+column is therefore four tabs in that order, opening on the first that has content:
+
+| Tab                        | Content                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                | Source                                                                        |
+| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| **Spec Changes**           | Structured into three priority tiers at a glance:<br>1. **Authoritative Requirements (`AREQ` Changes — Pinned Top)**: One card per added, modified, or removed `### <NS>-AREQ<n>` requirement (`Authoritative-Requirements.md` or `:origin: developer` blocks in `specs/*.md`), with inline diff, origin badge (`operator-distilled` vs `branch-commit`), and 1-click **Undo / Revert** and **Request Changes** buttons.<br>2. **Wide-Blast-Radius Governance & Behavior Changes (Pinned Second)**: Cards for any edits touching `AGENTS.md`, `CLAUDE.md`, Manager behavior files (`.ah/manager/**`), `.ah/autonomy.md`, or workspace role/workflow definitions, with the same 1-click **Undo / Revert** and **Request Changes** affordances.<br>3. **Specification Document Changes**: One card per changed spec: path, sections, the summary, approval state (pending is amber, with an **Approve** action when a feedback request for it is open), commits, plus **Summary ⇄ Diff** toggle and post-hoc **Undo / Request Changes**. | `AREQ` & governance diff extractor; `*** Spec Changes` entries; the spec diff |
+| **Tests**                  | The milestones' Verification entries grouped by milestone: name, description, status (passing / failing / pending), file link; failing first                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           | `*** Verification`                                                            |
+| **Implementation Details** | The milestones' Implementation Details, rendered as written, with Key Source Files as links                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | `*** Implementation Details`, `*** Key Source Files`                          |
+| **Code**                   | The diff viewer below, with the Key Source Files listed first                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          | the session diff                                                              |
+
+- **Post-hoc Undo & Refinement vs. Optional Pre-Approval (`FM-AREQ29`).** Most users prefer
+  seeing distilled or agent-authored `AREQ`, `AGENTS.md`, and spec changes land immediately and
+  having a frictionless way to undo or refine them after the fact:
+  - Clicking **Undo / Revert** on an `AREQ`, behavior-file, or spec card cleanly reverts that
+    specific hunk/commit in Git, records a Manager Journal entry noting the operator revert, and
+    delivers the delta to the Manager via `ah agent monitor`.
+  - Clicking **Request Changes** opens an inline feedback input anchored to that card and forks
+    the Manager session to revise the wording or scope.
+  - When a workspace sets `[manager_agent.distillation] approval = "require-approval"`,
+    distilled updates appear in the same top sections as staged amber cards with a 1-click
+    **Approve & Apply** button alongside **Discard** and **Request Changes**.
+- **Scope.** The milestones the task worked on: for an `ah implement` task, the
+  milestones of its plan that were in progress or completed during the task; a
+  selector narrows to one milestone. A task with no plan shows only **Code**, plus
+  **Spec Changes** (including extracted **AREQ** and **Wide-Blast-Radius** cards) built
+  from the diff's changed files without milestone summaries.
+- **Served** by `GET /api/v1/tasks/{id}/review-record`, which parses the plan at the
+  task's current revision with the shared milestone parser and joins the session
+  diff for the spec diffs and the Code tab. The same record feeds the inbox item
+  page and `ah session status --review`.
+- **The tabs are views of the file.** Nothing in them is written for the view; an
+  empty or stale tab is a defect in the milestones file, which the completion gate
+  catches ([Milestones-Files.md → What the gates enforce](Milestones-Files.md#what-the-gates-enforce)).
+
+<a id="no-llm-generated-screens"></a>
+
+##### No LLM-Generated Screens
+
+☐ A hard rule for every surface (WebUI, Electron, TUI, CLI): **no LLM tokens are spent
+to render a screen.** What a view shows is parsed from records — milestones files,
+session events, reports, diffs — or computed deterministically from them. Tokens may
+be spent only to produce a **durable artifact** that agents maintain as part of their
+work and that outlives the view: a plan's `:executive_summary:`, a Spec Changes
+entry, a session's stored summary, a draft answer. A view that would need a model to
+be useful is a sign the record is missing something, and the fix is the record.
 
 #### Task/Session Model & Feedback UI
 
@@ -997,6 +1129,121 @@ allowing users to see and change the active workspace context.
 4. On submit, workspace is created and becomes the active workspace
 5. User is redirected to configure repositories for the new workspace
 
+#### Portal Navigation from the Home Screen
+
+> Status: ⚠ implemented (Account-Limits-Dashboard AL47, 2026-11-02); the live
+> check on the operator's app is pending. **Remit:** this is app-wide
+> navigation, done in the account-limits campaign at the operator's request of
+> 2026-11-02 ("the account-limits page AND the rest of the PORTAL pages are NOT
+> discoverable from the app HOME screen"). The operator decided on 2026-11-04
+> that it stays in the account-limits campaign; the rules below hold whoever
+> owns them.
+
+The tasks view (`/`) is the app's home screen, in the browser (a WebUI
+served by `ah webui`, a daemon or a hub) and in the desktop app
+([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) § Window Management). Its top bar
+**must** reach every portal page (`/portal/*`) that the current deployment
+offers, without a detour through another page.
+
+**What is listed (the gating rule).** The home screen lists a portal page
+exactly when the portal's own side navigation would show it, under the same
+deployment mode and capability set:
+
+- hosted-only pages (`hostedOnly`, Self-Hosted-Fleet M14) appear only when
+  `capabilities.mode` is `hosted`;
+- a page or section gated on a capability (`requires`, `requiresAny`)
+  appears only when that capability is true;
+- everything else appears in every mode.
+
+So the home screen never shows a link the sidebar hides (a dead link, or an
+upgrade stub reached by surprise), and never hides one the sidebar shows. This
+section follows the gating decisions of the campaigns that own the pages; it
+changes none of them.
+
+| Page           | Path                      | Shown when                           |
+| -------------- | ------------------------- | ------------------------------------ |
+| Dashboard      | `/portal`                 | hosted                               |
+| API Keys       | `/portal/api-keys`        | hosted                               |
+| Credentials    | `/portal/credentials`     | always                               |
+| Account limits | `/portal/account-limits`  | always                               |
+| Usage          | `/portal/usage`           | hosted                               |
+| Documentation  | `/portal/docs`            | always                               |
+| Support        | `/portal/support`         | hosted                               |
+| Billing        | `/portal/billing`         | `billing`                            |
+| Team           | `/portal/team`            | `teams`                              |
+| Teams          | `/portal/team-management` | `teams`                              |
+| Settings       | `/portal/settings`        | `teams`                              |
+| Org & People   | `/portal/org-config`      | `teams` and `orgAccess`              |
+| Executors      | `/portal/executors`       | `byoExecutors` or `managedExecutors` |
+| Subscription   | `/portal/subscription`    | `billing`                            |
+| Marketplace    | `/portal/marketplace`     | `billing`                            |
+
+The table is descriptive; the registry below is normative. In local mode
+(the open-source daemon and the desktop app over it) the list is Credentials,
+Account limits and Documentation.
+
+**One source of truth.** The portal sidebar and the home screen are built
+from one registry, the portal sections of
+[`nav-registry.ts`](../webui/app/src/lib/nav-registry.ts): name, icon, path,
+section and gates are declared once. The home screen's list is _derived_
+from it (`getHomePortalNavSections`: the sidebar's filtered sections minus
+an exclusion list), never listed by hand, so a page added to the portal
+navigation reaches the home screen with no further change. The exclusion list
+(`HOME_PORTAL_EXCLUDED_HREFS`) is empty: no portal page is unsuitable for the
+home screen. Adding an entry requires a reason recorded here.
+
+A test enforces this
+([`portal-nav-completeness.test.ts`](../webui/app/src/lib/__tests__/portal-nav-completeness.test.ts)):
+it reads the route files under `webui/app/src/routes/portal/`, maps each to
+the path the router serves, and fails when a portal route is neither in the
+registry nor in the exclusion list, when a registry entry or exclusion names
+no route, or when, with every capability on, the home list differs from the
+routes not excluded. A second test checks every combination of mode and
+portal capability (96 sets) for equality between the home list and the
+sidebar.
+
+**Presentation.** The top bar's "Portal" group (`role="group"`, beside
+Analytics and Settings) holds:
+
+- the pinned **Account limits** link (AL46), one click from home, gated like
+  every other entry;
+- a **Portal pages** menu button. Up to fifteen entries do not fit a top bar
+  as links, so they live in a dropdown panel under the button, in the
+  sidebar's order and sections: the untitled core section first, then each
+  titled section (Organization, Compute, Billing) under its title. The
+  button shows a menu icon, the label "Portal" (hidden below the `md`
+  breakpoint like its neighbors' labels) and a chevron; its accessible name
+  is "Portal pages" at every width. With no portal page to list, the button
+  is not rendered.
+- The panel is right-aligned under the button, at most 16rem wide and never
+  wider than the viewport minus a gutter, and at most 70% of the viewport
+  high, scrolling inside itself; on a phone-width screen it stays within the
+  screen.
+
+**Keyboard and assistive technology.** The menu follows the WAI-ARIA
+[disclosure navigation](https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/examples/disclosure-navigation/)
+pattern, so the entries remain links (open in a new tab, announced as links),
+with the arrow keys of a
+[menu button](https://www.w3.org/WAI/ARIA/apg/patterns/menu-button/):
+
+- the button carries `aria-expanded` and `aria-controls` (the panel's id);
+- Enter or Space toggles the panel; ArrowDown or ArrowUp on the button opens
+  it and focuses the first or last entry;
+- inside the panel ArrowDown and ArrowUp move between entries, wrapping, and
+  Home and End go to the first and last; Tab moves through them in order;
+- Escape closes the panel and returns focus to the button;
+- focus leaving the menu, a pointer press outside it, following an entry, or
+  any other change of route (browser Back, a redirect) closes it;
+- each section's list is labelled by its title (the core list as "Portal");
+  the current page's entry carries `aria-current="page"`; the focused entry
+  is highlighted (`focus-visible`), and the button has the top bar's focus
+  ring.
+
+**Where it runs.** The menu is part of the WebUI, so it is the same in a
+browser on `ah webui`, on a daemon or a hub, and in the desktop app, which
+loads that WebUI; the capability set is the one the serving
+`/api/v1/platform/capabilities` reports.
+
 #### Global Controls
 
 #### Filter Bar
@@ -1120,6 +1367,88 @@ Filters and branch suggestion endpoints (restored technical details):
 - **Branch suggestions**:
   - Local mode: Use `git for-each-ref` against the local repo, cached in-memory per repo with debounce refresh.
   - Server mode: Query `/api/v1/repos/{id}/branches?query=<prefix>&limit=<n>` backed by the server's in-memory branch cache populated via standard git protocol.
+
+### Sign-in Gate and Unauthenticated Behavior
+
+> **Status:** ☐ Proposed (2026-10-30). Requirements:
+> [PLCS-AREQ1 and PLCS-AREQ2](Platform-Login-and-Credential-Sync.md#authoritative-requirements-statusproposed).
+> Design, gate matrix and tests:
+> [WebUI Door Gate and App-Brokered Access](Platform-Login-and-Credential-Sync.md#webui-door-gate-and-app-brokered-access).
+> Today a local WebUI renders internal pages without a credential
+> ([cause](Platform-Login-and-Credential-Sync.md#current-behavior-investigated-2026-10-30)).
+
+What a user sees:
+
+- **Unauthenticated means the sign-in page and nothing else.** A visit to any
+  internal route (the dashboard, `/portal/*`, `/admin/*`, a task, a deep link,
+  a bookmark) without a valid session redirects to the sign-in page and keeps
+  the original path as a safe return-to. The server sends no internal page, no
+  internal route code and no internal data before the redirect, and the sign-in
+  page shows no navigation, page title or placeholder of the page that was
+  asked for. There is no in-page "Sign in to see ..." message on an internal
+  page.
+- **The same on every path in.** A typed URL, a deep link, a session that
+  expired or was revoked while a page was open (the page is cleared and the
+  user lands on sign-in), the back button after signing out, and the
+  background connections of the page (data requests, live event streams,
+  terminals) all end at sign-in or a `401` with no data.
+- **The public surface is only** the sign-in page, the files it needs, and a
+  health probe.
+- **Local WebUI is entered through the app.** By default the raw address in a
+  browser reaches the sign-in page only, which offers to open the Agent Harbor
+  app. The app signs itself in with a credential only it can obtain, so no
+  one-time link is needed. If the device's secure store cannot be used, access
+  is refused with a message that names the store problem and the explicit
+  escape hatch.
+- **Developer escape hatch.** `ah webui --open --link` (or the
+  `webui.access = "link"` setting) keeps today's one-time-link sign-in. It
+  warns on every use, and every page shows a persistent banner while it is on.
+  There is no setting that turns sign-in off.
+
+> **OSS single-user hub:** the WebUI sign-in offers a password (step 2a) and a
+> passkey (WebAuthn, step 2b). The password form is the `/auth/password` route,
+> and the passkey route is `/auth/passkey`. Both are served by the single-user
+> WebUI in local mode and are reached by their address. `/auth/login` keeps its
+> platform-only behaviour (the upgrade panel in local mode). A signed-in browser
+> gets the whole single-user WebUI, not only the data endpoints. The API key
+> stays a header credential for `ah` and is not a browser sign-in. A passkey
+> needs HTTPS or `localhost`; OQ-PWL1 is decided (the RP ID is the assigned home
+> name, `webui.assigned-name`). The user configuration key `webui.sign-in`
+> selects `password` (default), `passkey`, or `password+passkey` (both factors).
+> Methods and rules: [Self-Hosted-Fleet.md §3.9](Self-Hosted-Fleet.md#39-browser-access-to-the-hubs-webui-optional).
+>
+> The form shows a warning on a plain-HTTP origin that is not `localhost`,
+> because the password then crosses the LAN in the clear. A wrong password and
+> a throttled one get distinct answers, but neither names any state of the hub.
+> A 401 on another page does not redirect to the form in local mode, as before:
+> the form is reached by its address. Its copy says how to set a password
+> (`ah server set-password`) when the hub has none.
+
+**Addresses that name no page** (amended 2026-11-04 by the agent fixing
+agent-harbor#664 at the operator's direction; reported to the operator, not
+separately approved). The WebUI is served at the root of the daemon's or hub's
+address (`http://<hub>:<port>/`); there is no `/webui/` prefix. A path outside
+the reserved prefixes that names no WebUI file is answered with the
+application (missing build assets, such as files under `assets/` and the
+manifest and icon files, are a `404` instead), so a path that names no page (a
+guessed `/webui/`, a stale bookmark) reaches the client router. The router
+shows a "Page not found" page with a link to the dashboard (`/`) and, once the
+server has reported its capabilities, a link to sign-in: `/auth/login` where
+hosted sign-in is on, otherwise the password form `/auth/password`. It is
+never an empty page. The page shows no internal data, so it needs no session.
+This does not decide the proposed sign-in gate above: a `401` on an internal
+page still does not redirect.
+
+### Health Page (Electron only) `(proposed)`
+
+☐ Proposed, pending the operator. The Electron app gets a Health page that mirrors
+`ah health` and offers a fix button per issue. It is deliberately **not** a
+WebUI route: it must render when the daemon that serves the WebUI is stopped or
+is another build, and a daemon-served page would be stopped at the door gate
+([PLCS-AREQ1](Platform-Login-and-Credential-Sync.md#plcs-areq1-an-unauthenticated-webui-session-sees-no-internal-page))
+when it is not signed in. The WebUI has no Health route and links to none.
+Design, data source and states:
+[Agent-Harbor-GUI.md § Health Page](Agent-Harbor-GUI.md#health-page-proposed).
 
 ### Account Menu
 
@@ -1533,15 +1862,18 @@ TODO: This has to be re-thought. How does it work in [Local-Mode](Local-Mode.md)
 
 #### New Endpoints Required
 
-| Endpoint                                    | Method | Purpose                     |
-| ------------------------------------------- | ------ | --------------------------- |
-| `/api/v1/tasks/{id}/sessions`               | GET    | List sessions for a task    |
-| `/api/v1/tasks/{id}/feedback`               | GET    | List pending feedback       |
-| `/api/v1/tasks/{id}/feedback`               | POST   | Create feedback request     |
-| `/api/v1/tasks/{id}/feedback/{fid}`         | GET    | Get feedback details        |
-| `/api/v1/tasks/{id}/feedback/{fid}/respond` | POST   | Submit response             |
-| `/api/v1/tasks/{id}/feedback/{fid}/`        | GET    | Serve feedback HTML content |
-| `/api/v1/repos/{id}/branches`               | GET    | Branch autocomplete         |
+| Endpoint                                    | Method | Purpose                                                                                                 |
+| ------------------------------------------- | ------ | ------------------------------------------------------------------------------------------------------- |
+| `/api/v1/tasks/{id}/sessions`               | GET    | List sessions for a task                                                                                |
+| `/api/v1/tasks/{id}/feedback`               | GET    | List pending feedback                                                                                   |
+| `/api/v1/tasks/{id}/feedback`               | POST   | Create feedback request                                                                                 |
+| `/api/v1/tasks/{id}/feedback/{fid}`         | GET    | Get feedback details                                                                                    |
+| `/api/v1/tasks/{id}/feedback/{fid}/respond` | POST   | Submit response                                                                                         |
+| `/api/v1/tasks/{id}/feedback/{fid}/`        | GET    | Serve feedback HTML content                                                                             |
+| `/api/v1/repos/{id}/branches`               | GET    | Branch autocomplete                                                                                     |
+| `/api/v1/tasks/{id}/review-record`          | GET    | ☐ Review sidebar: spec changes, tests, implementation details, code ([Review sidebar](#review-sidebar)) |
+| `/api/v1/sessions/{id}/status`              | GET    | ☐ Structured session status ([CLI/session.md](CLI/session.md#ah-session-status))                        |
+| `/api/v1/managers`                          | GET    | ☐ Live manager sessions for the [managers strip](#managers-strip)                                       |
 
 #### SSE Events
 
@@ -1708,28 +2040,67 @@ command is shown only if it has exactly the `ah credentials enroll --request <id
 > § WebUI dashboard. Implemented by the `AccountLimitsDashboard` component over
 > the framework-free view model
 > [account-limits-vm.ts](../webui/shared/src/viewmodel/account-limits-vm.ts)
-> (Account-Limits-Dashboard AL5, AL11b). Nav label: **Account limits**.
+> (Account-Limits-Dashboard AL5, AL11b, AL28). Nav label: **Account limits**.
 
-One card per account of the credential registry, with every usage-limit window
-the account's provider enforces and the account's credential expiry. It is not
-a tab of the Credentials page, and it is unrelated to `/portal/usage` (Agent
-Harbor's own billing usage).
+A dense table with one row per account of the credential registry, and behind
+each row a detail with every usage-limit window the account's provider enforces
+and the account's credential expiry. It is not a tab of the Credentials page,
+and it is unrelated to `/portal/usage` (Agent Harbor's own billing usage).
 
-- **Order and filters.** Accounts are grouped by limit provider and listed by
-  account id. A **Soonest available** toggle lists every account flat in the
-  four-group availability order (available now and fresh, lowest peak usage
-  first; available now but stale; available at a known time, earliest first;
-  unknown). Filters by provider and by state (available, limited, signed out,
-  stale).
+- **Order and filters (AL28).** A **Sort** control orders the accounts. The
+  default is **5h underutilization**: the accounts whose rolling 5-hour limit
+  is used most slowly compared with linear pacing first, then the accounts with
+  no 5-hour reading, then the depleted ones
+  ([Account-Limits-Dashboard.md § Pacing and the underutilization score](Account-Limits-Dashboard.md#pacing-and-the-underutilization-score)).
+  The other orders are nearest reset, alphabetical, account age (oldest first),
+  soonest available (the four-group availability order: available now and
+  fresh, lowest peak usage first; available now but stale; available at a
+  known time, earliest first; unknown) and by provider, the only order that
+  groups the accounts, one table per limit provider. The "Account", "5h limit"
+  and "Resets in" column headers select their orders too. The choice is kept
+  in the browser (`localStorage`). Filters by provider and by state
+  (available, limited, signed out, stale).
+- **Dense table (AL28).** One compact row per account
+  ([Account-Limits-Dashboard.md § WebUI dashboard](Account-Limits-Dashboard.md#webui-dashboard),
+  "Dense table"): the account with its provider icon (a monogram badge named
+  by the provider, AL44), agent and plan; a 5-hour and a weekly bar, each with
+  an ideal-burn marker at the elapsed share of the window (green under it,
+  amber over it, red and full when depleted) and, from AL44, no printed
+  percentage (the share is in the meter's accessible value and the row
+  detail) but the window's ETA to its limit under it ("limit in ~1h40m", "ok
+  until reset"); the compact times to the resets; the **Resets** column (the
+  bankable resets, named "Bankable" before AL44; a greyed dash for a provider
+  without them, a plain dash for a count not observed yet); and the
+  freshness, age and source of the newest reading, "Refreshing…" while a
+  refresh runs, or why "Refresh all" did not refresh the account. Times are
+  relative, with a friendly local time on hover ("Thu 15:00"). The least important columns collapse
+  first on narrow screens. The account's name opens its **row detail**, one at
+  a time (`aria-expanded`, Enter or Space), which holds everything below.
+- **One adaptive layout (AL44 addendum, operator principle of 2026-11-02).**
+  The dense table is the page's only layout, in every data state: the hub's
+  view, the local fallback copy, a device without a hub, a daemon that sends
+  no `view`, fresh, stale or rolled-over readings, an account with no
+  reading yet, an empty list, every account filtered out, loading, an
+  unreadable list, an older server that omits the newer fields, a single
+  account and a narrow screen. Only the view line or banner, the cells and
+  a placeholder row in the table's body (under the same column headers)
+  change; there is no card list, separate empty page or loading page
+  ([Account-Limits-Dashboard.md § One adaptive layout](Account-Limits-Dashboard.md#one-adaptive-layout-operator-principle-2026-11-02),
+  which holds the state matrix). The `ah tui` limits page and the
+  `ah account-limits` table follow the same rule.
 - **Meters.** One per window (5-hour, weekly, scoped windows such as
   `Weekly · opus`, …): label, percent bar (`role="meter"`), used/limit when the
   provider gives counts, and a reset countdown that ticks every second against
   the server's clock, re-based on every list and SSE event. The bar is colored by
   status (ok, warning, limited, unknown) and the percentage is always written
   beside it. A **held** window reads "limited until 14:05 (in 22m)". A
-  **rolled-over** window shows "reset 14:05 — not observed since" with a dashed,
-  empty bar and "0% (presumed)"; the page applies that transition itself when a
-  reset passes while it is open. A **credits** window shows its balance
+  **rolled-over** window (its reset passed since it was last read) shows its
+  reset only: the dense table's cell reads "reset at 14:05" (named "5h limit
+  reset at 14:05; not read since"), with no bar, marker, share or ETA, and the
+  row detail "reset 14:05 — not observed since" with no share and no meter
+  (Account-Limits-Dashboard.md § Staleness and presumed resets, AL51); the page
+  applies that transition itself when a reset passes while it is open. The
+  account's availability and the orders still read the window as freshly reset. A **credits** window shows its balance
   (`50.00 credits`, `12.50 USD`, `unlimited`), never a percentage.
 - **Availability badge.** "Available now", "Available now (stale)",
   "Available in 22m", or "Unknown (signed out / no observations yet / …)".
@@ -1746,7 +2117,7 @@ Harbor's own billing usage).
   yet".
 - **States.** "No limit source" for a provider that exposes no limits (a state,
   not an error); "No limit observed yet" for an account nothing has observed.
-- **Refresh (AL11b).** Each card with a limit source has a **Refresh** button
+- **Refresh (AL11b).** Each row detail with a limit source has a **Refresh** button
   (`POST /api/v1/account-limits/{account_id}/refresh`) and the toolbar a
   **Refresh all** (`POST /api/v1/account-limits/refresh`); both send
   `X-AH-Requested-With: webui`, which the daemon requires before it accepts the
@@ -1771,12 +2142,20 @@ Harbor's own billing usage).
   after provider API: error (status_5xx)"). The page never asks for a refresh
   on its own (Account-Limits-Dashboard.md § "The fallback chain of an active
   refresh", "The WebUI refreshes live").
+- ☐ **Fleet view from the hub (AL41).** The page's reads return the hub's
+  fleet view through the daemon's relay, and a header line or warning
+  banner says where the data comes from, including when it is the local
+  fallback copy ([Account-Limits-Dashboard.md § Hub as the source of truth](Account-Limits-Dashboard.md#hub-as-the-source-of-truth)).
 - **Sign-in notice.** The endpoint is an SDS5 data endpoint: a WebUI that has
   not signed in (`401 data-auth-required`) shows "Sign in to see your account
-  limits" naming `ah webui --open`, never an empty list. The Electron app's GUI
+  limits" naming `ah webui --open`, never an empty list. ☐ Proposed change
+  ([Sign-in Gate](#sign-in-gate-and-unauthenticated-behavior)): an
+  unauthenticated session never reaches this page. The server redirects it to
+  sign-in, and a session that ends while the page is open clears the page and
+  goes to sign-in, so this in-page notice is removed. The Electron app's GUI
   window sends its `AhUiToken` to `/api/v1/account-limits*`
   (`electron-app/src/main/daemon-ui-token.ts`).
-- **Never a secret.** The cards render only the view model's whitelist
+- **Never a secret.** The rows render only the view model's whitelist
   projection (`toAccountCardModel`), so a token, cookie or seed field on a
   response cannot reach the DOM.
 

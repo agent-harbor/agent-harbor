@@ -286,6 +286,7 @@ export const DraftTaskCardView = (props: DraftCardViewProps) => {
         isOpen={showOptions()}
         onClose={() => setShowOptions(false)}
         extras={props.launchExtras}
+        {...(props.launchFleet !== undefined ? { fleet: props.launchFleet } : {})}
         onApply={options => props.onApplyLaunchOptions(options)}
       />
     </article>

@@ -1,0 +1,8 @@
+  stage                                                         med ms    p90 ms   cpu ms       mJ tokens
+[ax]
+  trusted: True
+  terminal                                                        3.06      3.30     0.96     3.44    265  error=success  app=iTerm2  nodes=19
+  editor                                                          1.86      2.00     0.74     2.46     16  error=success  app=Cursor  nodes=12
+  browser                                                        10.52     11.81     3.78    11.95    578  error=success  app=Google Chrome  nodes=63
+
+wrote results/2026-11-03-m4-ax.json

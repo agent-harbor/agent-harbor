@@ -1,0 +1,80 @@
+#+TITLE: On macOS, desktop input performed by the ah CLI process cannot use any stable Accessibility grant when ah runs inside tmux; the daemon must perform it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor @ 3b2706cd9e5 (specs only; operator's report, not reproduced on a Mac)
+  :area: specs/Computer-Use/Computer-Use.md § Daemon-mediated desktop input (DMI-AREQ1), specs/CLI/repo.md § ah health, specs/CLI/desktop.md § ah desktop doctor (deprecated)
+  :END:
+
+* Observed
+
+  Reported by the operator on 2026-11-02 and *unverified* here: on macOS,
+  =ah desktop= (click, type, key, action, tree) run inside =tmux= cannot use the
+  Accessibility grant of the terminal application that hosts tmux. TCC attributes
+  the access to the tmux server process, which is reparented to =launchd=, so
+  granting iTerm (or tmux, or the =ah= binary) does not help reliably; the Nix
+  store path of those binaries also changes on every update, which drops the
+  grant. Agent Harbor starts agents in tmux windows, so this is the usual
+  arrangement.
+
+  Today the native verbs call =AXIsProcessTrustedWithOptions=, =AXUIElement*= and
+  =CGEventPost= in the calling =ah= process
+  (=crates/ah-cli/src/use_cmd/desktop/macos_substrate.rs:97-135,178-206=), the
+  failure text tells the user to grant "the terminal application (or =ah= itself)",
+  and the only way to raise the prompt is =ah desktop doctor --request-permissions=
+  (=doctor.rs:464-480=). Only the managed-image path runs the verbs under a
+  stable identity, by dispatching each one as a LaunchAgent of the signed
+  =dev.agentharbor.ah= bundle (=macos_isolated.rs:95-110=). =ah health= has no
+  desktop check and no grant fix (=health/mod.rs:164-345=). The Screen Recording
+  grant is not even probed by the native report (=doctor.rs:884-899=).
+
+* Expected
+
+  Resolved by the architecture requirement DMI-AREQ1: on macOS the long-lived
+  Agent Harbor daemon, started by launchd from the signed bundle, performs all
+  desktop input and capture; the CLI is a thin client; the user grants *Agent
+  Harbor* Accessibility and Screen Recording once. Acceptance criteria:
+
+  - Input (=click=, =type=, =key=, =scroll=, =drag=, =action=, =focus=, =tree=,
+    =find=, =windows=) and capture (=screenshot=, =record=, =ocr=) are performed
+    by the daemon in every hosting context: Terminal, iTerm, tmux, screen,
+    =ssh= into the user's session (with per-session consent), and scripts.
+  - The CLI process never calls an OS input or capture API on macOS (a
+    process-boundary test proves it); it never falls back to doing so when the
+    daemon is unreachable.
+  - =ah health= reports the daemon's grant state, names "Agent Harbor" and never a
+    terminal, and =ah health fix-accessibility= / =fix-screen-recording= /
+    =fix-daemon= raise the request or restart the daemon from the daemon side,
+    also from the Electron Health page.
+  - The grant survives an upgrade of a signed build; an ad-hoc or Nix-store
+    build is reported as =identity-unstable=.
+  - The open question M7 (is a daemon cold-started by a tmux-hosted CLI its own
+    responsible process?) is answered on a Mac, and the launchd start is made
+    mandatory for the desktop-serving daemon if it is not.
+  - Retiring =ah desktop doctor= in favour of =ah health= (a deprecated alias for
+    a stated period) is recorded as part of the same change; the repository
+    holds no earlier record of that instruction.
+
+* Evidence
+
+  - Spec sections written for this: Computer-Use.md § "Daemon-mediated desktop
+    input (DMI-AREQ1)", CLI/repo.md § "Authoritative requirements for ah health"
+    and "One grant target: Agent Harbor (daemon-mediated)", CLI/desktop.md § "ah
+    desktop doctor (deprecated)" and "Daemon-mediated execution on macOS",
+    Agent-Harbor-GUI.md § "Health Page".
+  - =crates/ah-cli/src/use_cmd/desktop/macos_isolated.rs:95-110=,
+    =use_cmd/desktop/windows.rs:15-20=,
+    =milestones/Computer-Use/Computer-Use.milestones.org:895-912=: the
+    responsible-process model already relied on (SSH is attributed to =sshd=; a
+    launchd job is its own responsible process).
+  - =crates/ah-server/src/client.rs:246=: the daemon cold start is a detached
+    child of the CLI (the M7 question).
+
+* Related
+
+  - milestones/2026-10-20-GuiAssert-Desktop-Substrate.milestones.org (GA5b, the
+    macOS substrate with a signed helper) and the new GA7-GA9.
+  - milestones/Agent-Harbor-GUI.plan.org M9 (Health page), M10 (portal links and
+    surfaces).

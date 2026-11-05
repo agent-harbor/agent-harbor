@@ -1,6 +1,6 @@
 /**
  * Copyright 2026 Schelling Point Labs Inc
- * SPDX-License-Identifier: AGPL-3.0-only
+ * SPDX-License-Identifier: Apache-2.0
  *
  * **Grant restore, by client class** (TPWI M13 deliverable 2; spec lines
  * 3240-3249).

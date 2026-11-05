@@ -243,7 +243,9 @@ pub const SESSION_START_REAP_BUDGET: Duration = Duration::from_secs(5);
 /// The most a sweep may overrun its budget by: the step in flight when the
 /// budget expires cannot be preempted, and the longest such step is one
 /// process-table listing plus one signal pass over one tree. Asserted by
-/// `the_reap_of_a_live_tree_stays_inside_its_wall_clock_budget`.
+/// `the_reap_of_a_live_tree_stays_inside_its_wall_clock_budget`, which adds a
+/// measurement-noise allowance on top of it -- see `MEASUREMENT_NOISE` there
+/// for why a wall-clock reading on a busy host is not the same quantity.
 pub const REAP_BUDGET_OVERRUN: Duration = Duration::from_millis(750);
 
 /// The most ancestors of this process the sweep records in its exclusion

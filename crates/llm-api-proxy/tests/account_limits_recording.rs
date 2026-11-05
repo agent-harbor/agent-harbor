@@ -1310,10 +1310,22 @@ async fn e2e_proxy_records_agent_usage_call_bodies() {
         ])
     );
 
-    // Anthropic: rolling_5h, weekly, weekly/opus, weekly/sonnet and the
-    // extra-usage balance ($20.00 monthly limit, $5.00 used).
-    let rows = wait_for_windows(&database, "claude:work-a", |rows| rows.len() >= 5).await;
-    assert_eq!(rows.len(), 5, "{rows:#?}");
+    // Anthropic: rolling_5h, weekly, weekly/opus, weekly/sonnet, the
+    // extra-usage balance ($20.00 monthly limit, $5.00 used) and the
+    // 5-hour-limit marker, `present` (AL48).
+    let rows = wait_for_windows(&database, "claude:work-a", |rows| rows.len() >= 6).await;
+    assert_eq!(rows.len(), 6, "{rows:#?}");
+    assert_eq!(
+        window(
+            &rows,
+            WindowKind::Other,
+            ah_account_limits::FIVE_HOUR_LIMIT_API_SCOPE
+        )
+        .values
+        .label
+        .as_deref(),
+        Some("present")
+    );
     for row in &rows {
         assert_body_provenance(row, "claude:work-a", "/api/oauth/usage");
         assert_eq!(row.values.limit_provider, LimitProvider::Anthropic);

@@ -109,11 +109,17 @@ fn is_ordinary_session_route(matched_path: &str) -> bool {
     // the id, state, and request and always returns 410 Gone without acting on
     // a resource. An ordinary-session lookup must not replace that retirement
     // response with resource-dependent behavior.
+    // A direct session's registration (Self-Hosted-Fleet M20) addresses a
+    // session this server does not hold yet: creating it is the route's job.
+    // Its handler authorizes it itself — single-user servers only, and only
+    // the session's recorded origin may register it again
+    // (`handlers::direct_sessions`).
     if matches!(
         matched_path,
         "/api/v1/sessions/:id/sandbox-retarget"
             | "/api/v1/sessions/:id/sandbox-diff"
             | "/api/v1/sessions/:id/stash"
+            | "/api/v1/sessions/:id/direct"
     ) {
         return false;
     }
@@ -292,7 +298,14 @@ pub(crate) async fn caller_may_address_session(
         // the org-only handler lookup. Single-user legacy recordings are the one
         // explicit non-row representation and are verified before proceeding.
         None if allow_unscoped_sessions(state) => {
-            legacy_session_material_exists(state, tenant_ctx, session_id).await
+            if legacy_session_material_exists(state, tenant_ctx, session_id).await? {
+                return Ok(true);
+            }
+            // Self-Hosted-Fleet M15: on the workstation's daemon, a session of
+            // one of its connected servers, which the session handlers answer
+            // through the daemon's fleet (`handlers::fleet_sessions`); every
+            // other session route still finds no such session here.
+            Ok(fleet_session_of(state, session_id).is_some())
         }
         None => Ok(false),
         Some(Some(owning_team)) => {
@@ -1136,10 +1149,10 @@ struct TimelineData {
 }
 
 #[derive(Debug, Clone, Default)]
-struct LoadedSessionEvents {
-    events: Vec<SessionEvent>,
-    ahr_event_count: usize,
-    ahr_events_path: Option<PathBuf>,
+pub(crate) struct LoadedSessionEvents {
+    pub(crate) events: Vec<SessionEvent>,
+    pub(crate) ahr_event_count: usize,
+    pub(crate) ahr_events_path: Option<PathBuf>,
 }
 
 fn parse_timeline_metadata(record: &FsSnapshotRecord) -> TimelineSnapshotMetadata {
@@ -1232,6 +1245,16 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionRateLimitWaitCompleted(_) => "session_rate_limit_wait_completed",
         SessionEvent::SessionAccountSwitched(_) => "session_account_switched",
         SessionEvent::PriorityChanged(_) => "priority_changed",
+        SessionEvent::LlmTraffic(_) => "llm_traffic",
+        SessionEvent::LlmTrafficCapReached(_) => "llm_traffic_cap_reached",
+        SessionEvent::ProxySilence(_) => "proxy_silence",
+        SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
+        SessionEvent::SessionActivityObservation(_) => "session_activity_observation",
+        SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
+        SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
+        SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
+        SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
+        SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
     }
 }
 
@@ -1390,6 +1413,60 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::PriorityChanged(event) => {
             format!("Priority changed: {} -> {}", event.from, event.to)
         }
+        SessionEvent::LlmTraffic(event) => format!(
+            "LLM traffic: {} {} chunk {}/{}",
+            String::from_utf8_lossy(&event.exchange_id),
+            String::from_utf8_lossy(&event.part),
+            event.chunk_index + 1,
+            event.chunk_count
+        ),
+        SessionEvent::LlmTrafficCapReached(event) => format!(
+            "LLM traffic capture stopped at its cap ({} of {} bytes)",
+            event.captured_bytes, event.max_bytes
+        ),
+        SessionEvent::ProxySilence(event) => format!(
+            "Session silence {}: {} after {} ms",
+            String::from_utf8_lossy(&event.state),
+            String::from_utf8_lossy(&event.class),
+            event.silent_ms
+        ),
+        SessionEvent::SessionActivityObservation(event) => format!(
+            "{}: {}",
+            String::from_utf8_lossy(&event.name),
+            String::from_utf8_lossy(&event.payload)
+        ),
+        SessionEvent::SessionAwaitingInputKind(event) => {
+            format!("Session awaiting input kind: {:?}", event.kind)
+        }
+        // Badge attribution labels carry counts only: never a repository
+        // name, a commit message or a fingerprint.
+        SessionEvent::SessionGitCommitAttributed(event) => format!(
+            "Commit attributed: +{} / -{} lines",
+            event.lines_added, event.lines_removed
+        ),
+        SessionEvent::SessionPullRequestAttributed(event) => format!(
+            "Pull request attributed: {} #{} {}",
+            event.forge_kind.as_str(),
+            event.pr_number,
+            event.state.as_str()
+        ),
+        SessionEvent::SessionRepoInventorySample(event) => format!(
+            "Repository inventory: {} code lines, {} doc lines, {}",
+            event.tracked_code_loc,
+            event.tracked_doc_loc,
+            event.test_count_label()
+        ),
+        SessionEvent::SessionDeepResearchCompleted(event) => {
+            format!("Deep research brief completed: {}", event.provider.as_str())
+        }
+        SessionEvent::InvestigationVerdict(event) => format!(
+            "Silence investigation: {}{}",
+            String::from_utf8_lossy(&event.verdict),
+            match String::from_utf8_lossy(&event.mechanism) {
+                mechanism if mechanism.is_empty() => String::new(),
+                mechanism => format!(":{mechanism}"),
+            }
+        ),
     }
 }
 
@@ -1481,7 +1558,7 @@ fn default_session_agent() -> AgentChoice {
             software: AgentSoftware::Claude,
             version: "latest".to_string(),
         },
-        model: ah_domain_types::model_defaults::provider_model("claude"),
+        model: "default".to_string(),
         count: 1,
         settings: HashMap::new(),
         display_name: None,
@@ -1817,6 +1894,22 @@ pub(crate) async fn require_tenant_session(
     Err(ServerError::SessionNotFound(session_id.to_string()))
 }
 
+/// Self-Hosted-Fleet M15: the daemon's fleet and its session `session_id`,
+/// when this server does not hold the session itself but one of its connected
+/// servers does (see [`crate::handlers::fleet_sessions`]). Callers ask only
+/// after the local lookup answered "not found".
+fn fleet_session_of(
+    state: &AppState,
+    session_id: &str,
+) -> Option<(
+    Arc<dyn crate::fleet_upstream::FleetUpstream>,
+    crate::fleet_upstream::FleetSession,
+)> {
+    let upstream = crate::handlers::fleet_sessions::upstream(state)?;
+    let entry = crate::handlers::fleet_sessions::find_fleet_session(upstream.as_ref(), session_id)?;
+    Some((upstream, entry))
+}
+
 /// Resolve an executor route after the caller has already established that
 /// `tenant_ctx` owns `session_id` through [`require_tenant_session`].
 ///
@@ -1837,6 +1930,55 @@ pub(crate) async fn route_verified_session(
         return None;
     }
     router.route_session(session_id).await
+}
+
+/// The enrolled executor `session_id` runs on, as `tenant` may see it: the
+/// executor the request router routes the session to (a session registered
+/// by its executor, a VM launch), else the executor its placement assigned it
+/// to (`hosted_executor_assignments`: hosted placement, and placement on a
+/// single-user hub's enrolled executors, Self-Hosted-Fleet M4), read in the
+/// tenant's scope. `None` for a server-resident or not yet placed session.
+///
+/// What `GET /api/v1/sessions/{id}/info` reports as `executorId` and the
+/// session lifecycle feed as `executor` (Self-Hosted-Fleet M13), so the two
+/// always agree.
+pub(crate) async fn session_executor_id(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> Option<String> {
+    if let Some(crate::executor_routing::ExecutorRoute::Executor { executor_id, .. }) =
+        route_verified_session(state, tenant_ctx, session_id).await
+    {
+        return Some(executor_id);
+    }
+    placed_executor_id(state, tenant_ctx, session_id).await
+}
+
+/// The executor placement assigned `session_id` to
+/// (`hosted_executor_assignments`), read in `tenant_ctx`'s scope; `None` for
+/// a session that was never placed or whose assignment cannot be read.
+///
+/// A placed session is not in the request router (its executor never
+/// registered it there), so every route that has to reach the executor a
+/// session runs on — the `/info` and lifecycle-feed origin
+/// ([`session_executor_id`]) and the terminal attach (`open_remote_attach`,
+/// Self-Hosted-Fleet M14) — falls back to this one read.
+async fn placed_executor_id(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+) -> Option<String> {
+    match ah_local_db::HostedExecutorAssignmentStore::for_database(&state.db, tenant_ctx)
+        .get(session_id)
+        .await
+    {
+        Ok(assignment) => assignment.map(|assignment| assignment.executor_id),
+        Err(error) => {
+            tracing::debug!(session_id, %error, "could not read the session's executor assignment");
+            None
+        }
+    }
 }
 
 async fn require_tenant_parent_sessions(
@@ -2035,7 +2177,10 @@ fn reconcile_session_with_event_summary(
         return;
     }
 
-    if placeholder_session_prompt(&session.task.prompt) {
+    // A prompt the session's machine withholds stays withheld: neither the
+    // first input nor the recorded task prompt fills it in.
+    let prompt_withheld = session.withholds(ah_rest_api_contract::SESSION_WITHHELD_PROMPT);
+    if placeholder_session_prompt(&session.task.prompt) && !prompt_withheld {
         if let Some(title) = &summary.first_prompt_title {
             session.task.prompt = title.clone();
         }
@@ -2082,20 +2227,23 @@ fn reconcile_session_with_event_summary(
         (agent_config_authority, summary.agent.clone())
     {
         session.agent = agent;
+    } else if let Some(recorded) = summary.agent.as_ref() {
+        fill_unreported_agent_details(&mut session.agent, recorded);
     }
     // Acknowledged runtime selection supersedes the launch placeholder, even
     // when replaying durable events without the original daemon database.
     if let Some(model) = &summary.selected_model {
         session.agent.model = model.clone();
     }
-    if session.task.prompt.trim().is_empty() {
+    if session.task.prompt.trim().is_empty() && !prompt_withheld {
         if let Some(task_prompt) = summary.task_prompt.clone() {
             session.task.prompt = task_prompt;
         }
     }
     if let Some(workspace_path) = summary.workspace_path.clone() {
-        if session.workspace.mount_path.trim().is_empty()
-            || session.workspace.mount_path == "/tmp/workspace"
+        if !session.withholds(ah_rest_api_contract::SESSION_WITHHELD_WORKSPACE)
+            && (session.workspace.mount_path.trim().is_empty()
+                || session.workspace.mount_path == "/tmp/workspace")
         {
             session.workspace.mount_path = workspace_path;
         }
@@ -2105,6 +2253,30 @@ fn reconcile_session_with_event_summary(
             || session.workspace.snapshot_provider == "in_place"
         {
             session.workspace.snapshot_provider = workspace_provider;
+        }
+    }
+}
+
+/// Fill a persisted agent's version and model from the recording's
+/// `session_metadata` agent when the persisted one holds only a launch-time
+/// stand-in (`latest`, `default`, `unknown`, or nothing:
+/// [`ah_rest_api_contract::reported_agent_detail`]) and the recording names a
+/// real value — the version the launcher detected, the `--model` it was given.
+/// The persisted launch configuration stays authoritative for everything it
+/// knows; this only replaces what it never knew. Same agent software only.
+fn fill_unreported_agent_details(persisted: &mut AgentChoice, recorded: &AgentChoice) {
+    use ah_rest_api_contract::reported_agent_detail;
+    if persisted.agent.software != recorded.agent.software {
+        return;
+    }
+    if reported_agent_detail(&persisted.agent.version).is_none() {
+        if let Some(version) = reported_agent_detail(&recorded.agent.version) {
+            persisted.agent.version = version.to_string();
+        }
+    }
+    if reported_agent_detail(&persisted.model).is_none() {
+        if let Some(model) = reported_agent_detail(&recorded.model) {
+            persisted.model = model.to_string();
         }
     }
 }
@@ -2643,6 +2815,8 @@ fn legacy_internal_session_from_summary(
     };
 
     let mut internal = InternalSession {
+        extras_request: None,
+        provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.to_string(),
             org_id: Some(tenant_id_string(tenant_ctx)),
@@ -2670,6 +2844,8 @@ fn legacy_internal_session_from_summary(
                 mount_path: summary.workspace_path.unwrap_or_else(|| "/tmp/workspace".to_string()),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: None,
@@ -2692,12 +2868,15 @@ fn legacy_internal_session_from_summary(
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: summary.activity,
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
                 events: format!("/api/v1/sessions/{session_id}/events"),
                 logs: format!("/api/v1/sessions/{session_id}/logs"),
             },
             priority: Default::default(),
+            allowed_tools: None,
         },
         logs: Vec::new(),
         events: Vec::new(),
@@ -2822,7 +3001,10 @@ fn session_ids_from_event_maps(
     left.keys().chain(right.keys()).cloned().collect()
 }
 
-async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> LoadedSessionEvents {
+pub(crate) async fn load_session_events_with_ahr(
+    state: &AppState,
+    session_id: &str,
+) -> LoadedSessionEvents {
     load_session_events_from(
         state.session_store.as_ref(),
         state.config.recordings_dir.as_deref(),
@@ -3527,9 +3709,16 @@ pub(crate) async fn place_hosted_session(
         }
         None => None,
     };
+    // A session whose role the server assembles a prompt for runs only where
+    // the executor delivers it (Enabled-Practices EP2).
+    let required_features = crate::hosted_placement::prompt_snapshot_requirements(
+        &spec.internal.session.task.labels,
+        &spec.internal.session.agent.agent.software.to_string(),
+    );
     let query = crate::hosted_placement::PlacementQuery {
         team: spec.team.as_ref().map(ah_local_db::TeamId::as_str),
         preferred_executor: preferred.as_deref(),
+        required_features: &required_features,
         owner_user: spec.owner_user.as_deref(),
         ..Default::default()
     };
@@ -3557,6 +3746,8 @@ pub(crate) async fn place_hosted_session(
             team: spec.team,
             executor_id,
             request: execute,
+            extras_request: None,
+            workspace_uid: None,
         },
     )
     .await
@@ -3806,6 +3997,8 @@ pub async fn create_session(
 
     let now = chrono::Utc::now();
     let internal_session = InternalSession {
+        extras_request: None,
+        provisioned_workspace_cleanup: None,
         session: Session {
             id: session_id.clone(),
             org_id: Some(tenant_id_string(&tenant_ctx)),
@@ -3827,6 +4020,8 @@ pub async fn create_session(
                 mount_path: workspace_path.clone().unwrap_or_else(|| "/tmp/workspace".to_string()),
                 host: None,
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: None,
@@ -3849,12 +4044,15 @@ pub async fn create_session(
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
                 events: format!("/api/v1/sessions/{}/events", session_id),
                 logs: format!("/api/v1/sessions/{}/logs", session_id),
             },
             priority: Default::default(),
+            allowed_tools: None,
         },
         logs: Vec::new(),
         events: Vec::new(),
@@ -4022,6 +4220,26 @@ pub async fn list_sessions(
         &persisted_legacy_ids,
         &mut filtered_sessions,
     );
+    // Self-Hosted-Fleet M15: on the workstation's daemon, the sessions of its
+    // connected servers, from its lifecycle index, with their origin. Added
+    // before sorting and paging like the legacy recordings above: the page is
+    // a window over local and fleet sessions together, and the store's prefix
+    // still holds every local session that window can show.
+    let fleet_candidates = crate::handlers::fleet_sessions::fleet_session_ids(&state, &filters);
+    let local_fleet_ids = if fleet_candidates.is_empty() {
+        HashSet::new()
+    } else {
+        state
+            .session_store
+            .existing_session_ids_for_team(&fleet_candidates, &org_id, team, allow_unscoped)
+            .await?
+    };
+    let appended_fleet = crate::handlers::fleet_sessions::append_fleet_sessions(
+        &state,
+        &filters,
+        &local_fleet_ids,
+        &mut filtered_sessions,
+    );
     sort_sessions_newest_first(&mut filtered_sessions);
 
     let removed_store_candidates =
@@ -4033,6 +4251,7 @@ pub async fn list_sessions(
             .total
             .saturating_sub(removed_store_candidates)
             .saturating_add(appended_legacy)
+            .saturating_add(appended_fleet)
     };
     let (start, end, next_page) = session_list_page_window(&filters, total)?;
     filtered_sessions = filtered_sessions[start..end].to_vec();
@@ -4064,6 +4283,9 @@ pub async fn list_sessions(
             async move { load_session_events_with_ahr(state, &session_id).await.events }
         })
         .await;
+    // The `running` sessions whose recorder has not reconnected since this
+    // daemon started (`specs/Live-Upgrades.md` OD-5).
+    state.reconnect_window.attach(&mut filtered_sessions);
 
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
@@ -4460,7 +4682,22 @@ pub async fn get_session(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionView>> {
-    let mut internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let mut internal_session = match require_tenant_session(&state, &tenant_ctx, &session_id).await
+    {
+        Ok(session) => session,
+        // Self-Hosted-Fleet M15: a session of one of the daemon's connected
+        // servers, as that server reports it, with its origin.
+        Err(ServerError::SessionNotFound(missing)) => {
+            if let Some((upstream, entry)) = fleet_session_of(&state, &session_id) {
+                let session =
+                    crate::handlers::fleet_sessions::fleet_session_view(upstream.as_ref(), &entry)
+                        .await;
+                return Ok(Json(SessionView::new(session)));
+            }
+            return Err(ServerError::SessionNotFound(missing));
+        }
+        Err(error) => return Err(error),
+    };
     if allow_unscoped_sessions(&state)
         && internal_session.session.status == SessionStatus::Failed
         && internal_session.session.activity.failure_reason.is_none()
@@ -4483,11 +4720,48 @@ pub async fn get_session(
             load_session_events_with_ahr(&state, &session_id).await.events
         })
         .await;
+    // Whether its recorder has not reconnected since this daemon started
+    // (`specs/Live-Upgrades.md` OD-5).
+    state
+        .reconnect_window
+        .attach(std::slice::from_mut(&mut internal_session.session));
     // Expose the authoritative Live/Dormant/Resuming liveness alongside the
     // session (Session-Lifecycle M0). A dormant session resolved here is fully
     // addressable; clients deserializing a bare `Session` ignore the extra
     // `liveness` field (it is `#[serde(flatten)]`ed).
-    Ok(Json(SessionView::new(internal_session.session)))
+    // A session another machine's daemon registered names that daemon
+    // (`specs/Fleet-Observability.md` D6). Only such a session withholds
+    // anything (only `direct_sessions::runtime_config` sets `withheld`; the
+    // record's round trip keeps it), so no other session pays for the extra
+    // read. The origin
+    // is supplementary: a failed read leaves it out rather than failing the
+    // whole answer.
+    let origin = if internal_session.session.withheld.is_empty() {
+        None
+    } else {
+        use ah_local_db::models::SessionStore as DbSessionStore;
+        match DbSessionStore::for_database(state.db.as_ref(), &tenant_ctx)
+            .get(&session_id)
+            .await
+        {
+            Ok(record) => record.and_then(|record| {
+                super::direct_sessions::stored_origin(record.runtime_config.as_deref())
+            }),
+            Err(error) => {
+                tracing::warn!(
+                    session_id = %session_id,
+                    error = %format!("{error:#}"),
+                    "cannot read a direct session's origin; answering without it"
+                );
+                None
+            }
+        }
+    };
+    let view = SessionView::new(internal_session.session);
+    Ok(Json(match origin {
+        Some(origin) => view.with_origin(origin),
+        None => view,
+    }))
 }
 
 /// Why a branch is being created, and therefore what it owes (M35).
@@ -4765,6 +5039,35 @@ async fn resolve_hosted_branch_snapshot(
     Ok(snapshot)
 }
 
+/// A branch or fork of a session that runs under a tool allow-list
+/// (`Session::allowed_tools`) inherits the list; refuse it where the child
+/// could not run under it: a child agent whose launcher cannot enforce it, or
+/// a hosted branch, whose executor launch carries no list.
+pub(crate) fn refuse_branching_an_allow_listed_session(
+    parent: &Session,
+    child_agent: &AgentChoice,
+    hosted: bool,
+) -> ServerResult<()> {
+    if parent.allowed_tools.is_none() {
+        return Ok(());
+    }
+    if hosted {
+        return Err(ServerError::BadRequest(
+            "a session under a tool allow-list (allowedTools) cannot be branched onto an \
+             executor, whose launch does not carry the list"
+                .to_string(),
+        ));
+    }
+    if !child_agent.agent.software.supports_tool_allow_list() {
+        return Err(ServerError::BadRequest(format!(
+            "a session under a tool allow-list (allowedTools) cannot be branched to agent '{}', \
+             whose launcher cannot enforce it",
+            child_agent.agent.software.cli_arg()
+        )));
+    }
+    Ok(())
+}
+
 /// Branch a hosted session (`Hosted-Tenant-Isolation.md` §"Hosted session
 /// placement", "Branches"): the parent's executor forks the parent's workspace
 /// at the snapshot it holds, into a new workspace beside the parent's, with an
@@ -4890,6 +5193,8 @@ async fn create_hosted_session_branch(
             mount_path: workspace_mount.clone(),
             host: parent.session.workspace.host.clone(),
             devcontainer_details: parent.session.workspace.devcontainer_details.clone(),
+
+            bound_clone: None,
         },
         vcs: parent.session.vcs.clone(),
         sandbox: parent.session.sandbox.clone(),
@@ -4917,6 +5222,8 @@ async fn create_hosted_session_branch(
             context_reconstruction_warning: context_reconstruction_warning.clone(),
             ..Default::default()
         },
+        description: None,
+        withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
             events: format!("/api/v1/sessions/{}/events", child_session_id),
@@ -4926,10 +5233,15 @@ async fn create_hosted_session_branch(
         // independent afterwards (`specs/Inbox-Prioritization.md`, Session
         // Priority).
         priority: parent.session.priority,
+        // A branch or fork runs under its parent's tool allow-list, as it
+        // runs under its sandbox.
+        allowed_tools: parent.session.allowed_tools.clone(),
     };
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
+        extras_request: None,
+        provisioned_workspace_cleanup: None,
         session: child_session,
         logs: vec![],
         events: child_events,
@@ -4983,6 +5295,8 @@ async fn create_hosted_session_branch(
             team: parent_team,
             executor_id: workspace.executor_id().to_string(),
             request: execute,
+            extras_request: None,
+            workspace_uid: None,
         },
     )
     .await?;
@@ -5270,6 +5584,10 @@ async fn create_session_branch_from_request(
     .await?;
 
     if crate::hosted_workspace::served_by_executors(state) {
+        // A hosted branch launches on an executor whose `ExecuteAgent` carries
+        // no tool allow-list (task creation refuses one for a hosted session):
+        // refused here, before anything is forked on the executor.
+        refuse_branching_an_allow_listed_session(&parent.session, &parent.session.agent, true)?;
         // A hosted branch runs on its parent's executor, forked there from the
         // parent's snapshot, which that executor holds.
         return create_hosted_session_branch(
@@ -5337,6 +5655,7 @@ async fn create_session_branch_from_request(
         .as_ref()
         .map(|envelope| envelope.agent.clone())
         .unwrap_or_else(|| parent.session.agent.clone());
+    refuse_branching_an_allow_listed_session(&parent.session, &child_agent, false)?;
 
     // The parent's history is seeded for the agent the child runs, before the
     // branch is recorded: a branch whose history cannot be seeded is refused,
@@ -5415,6 +5734,8 @@ async fn create_session_branch_from_request(
             mount_path: workspace_mount.clone(),
             host: parent.session.workspace.host.clone(),
             devcontainer_details: parent.session.workspace.devcontainer_details.clone(),
+
+            bound_clone: None,
         },
         vcs: parent.session.vcs.clone(),
         sandbox: parent.session.sandbox.clone(),
@@ -5442,6 +5763,8 @@ async fn create_session_branch_from_request(
             context_reconstruction_warning: context_reconstruction_warning.clone(),
             ..Default::default()
         },
+        description: None,
+        withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
             events: format!("/api/v1/sessions/{}/events", child_session_id),
@@ -5450,11 +5773,16 @@ async fn create_session_branch_from_request(
         // A fork inherits its parent's priority at creation and is independent
         // afterwards (`specs/Inbox-Prioritization.md`, Session Priority).
         priority: parent.session.priority,
+        // A branch or fork runs under its parent's tool allow-list, as it
+        // runs under its sandbox.
+        allowed_tools: parent.session.allowed_tools.clone(),
     };
 
     let mut child_events = vec![status_event];
     child_events.extend(context_reconstruction_events);
     let child_internal = InternalSession {
+        extras_request: None,
+        provisioned_workspace_cleanup: None,
         session: child_session,
         logs: vec![],
         events: child_events,
@@ -5622,8 +5950,26 @@ pub async fn list_session_fs_snapshots(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     Query(query): Query<ListSessionFsSnapshotsQuery>,
-) -> ServerResult<Json<ListSessionFsSnapshotsResponse>> {
+) -> ServerResult<Response> {
+    // A direct session's snapshots are on the machine running it; this server
+    // has none of them, so they are asked of it, as its logs are.
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+        let answer = state
+            .daemon_channels
+            .request_fs_snapshots(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                &query,
+            )
+            .await;
+        return relay_direct_session_answer::<ListSessionFsSnapshotsResponse>(answer, "snapshots");
+    }
     let data = build_timeline_data(&state, &tenant_ctx, &session_id).await?;
+    let snapshots_disabled = fs_snapshots_disabled(&load_session_events(&state, &session_id).await);
     let mut snapshots: Vec<_> = data
         .fs_snapshots
         .into_iter()
@@ -5639,7 +5985,30 @@ pub async fn list_session_fs_snapshots(
         snapshots,
         total,
         footprint,
-    }))
+        snapshots_disabled,
+    })
+    .into_response())
+}
+
+/// Whether the session runs with filesystem snapshots disabled: its launch
+/// records the `--fs-snapshots` it ran with as `fs_snapshots` in its
+/// `session_metadata` event, and `disable` takes none.
+fn fs_snapshots_disabled(events: &[SessionEvent]) -> bool {
+    events
+        .iter()
+        .rev()
+        .filter_map(|event| match event {
+            SessionEvent::Orchestration(orchestration)
+                if orchestration.kind.as_slice() == b"session_metadata" =>
+            {
+                orchestration.payload.as_deref()
+            }
+            _ => None,
+        })
+        .filter_map(|payload| serde_json::from_slice::<serde_json::Value>(payload).ok())
+        .filter_map(|payload| payload["fs_snapshots"].as_str().map(str::to_owned))
+        .next()
+        .is_some_and(|selector| selector == "disable")
 }
 
 /// Reclaim (delete) a selection of session timeline snapshots, enforcing
@@ -6435,6 +6804,28 @@ async fn get_session_diff_scoped(
 ) -> ServerResult<Response> {
     require_tenant_session(state, tenant_ctx, &session_id).await?;
 
+    // Self-Hosted-Fleet M20: a direct session's workspace is on the machine
+    // that registered it; that machine's daemon answers the diff over its
+    // reverse stream (Auto-Daemonization.md § Daemon as local proxy, item 6).
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(state, tenant_ctx, &session_id).await?
+    {
+        let answer = state
+            .daemon_channels
+            .request_diff(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+            )
+            .await;
+        return Ok(
+            match direct_session_answer::<SessionDiffResponse>(answer, "diff")? {
+                Ok(diff) => redacted_json_response(diff, policy),
+                Err(relayed) => relayed,
+            },
+        );
+    }
+
     // M15 executor-routing path. The router returning `None` (no opinion)
     // or `Some(Local)` both fall through to the existing local-only
     // implementation; `Some(Executor)` either dispatches the RPC or
@@ -6875,6 +7266,32 @@ async fn list_session_files_scoped(
     policy: RedactionPolicy,
 ) -> ServerResult<Response> {
     require_tenant_session(state, tenant_ctx, &session_id).await?;
+
+    // Self-Hosted-Fleet M20: a direct session's workspace, and the Git launch
+    // baseline its changes are measured from, are on the machine that
+    // registered it; that machine's daemon answers over its reverse stream,
+    // for the client's query, as it answers the diff (Auto-Daemonization.md
+    // § Daemon as local proxy, item 6).
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(state, tenant_ctx, &session_id).await?
+    {
+        let answer = state
+            .daemon_channels
+            .request_files(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                &query,
+            )
+            .await;
+        return Ok(
+            match direct_session_answer::<ListSessionFilesResponse>(answer, "file list")? {
+                Ok(files) => redacted_json_response(files, policy),
+                Err(relayed) => relayed,
+            },
+        );
+    }
+
     if query.snapshot_id.is_none() {
         if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
             if let Some(response) = try_dispatch_session_files(
@@ -7400,9 +7817,33 @@ pub async fn get_session_file_metadata(
     State(state): State<AppState>,
     Path((session_id, path)): Path<(String, String)>,
     Query(query): Query<SessionFileQuery>,
-) -> ServerResult<Json<SessionFileMetadata>> {
+) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
     require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+
+    // Self-Hosted-Fleet M20: asked of a direct session's origin, as the file
+    // list is (`list_session_files_scoped`).
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        let answer = state
+            .daemon_channels
+            .request_file_metadata(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                &requested_path,
+                &query,
+            )
+            .await;
+        return Ok(
+            match direct_session_answer::<SessionFileMetadata>(answer, "file metadata")? {
+                Ok(metadata) => Json(metadata).into_response(),
+                Err(relayed) => relayed,
+            },
+        );
+    }
+
     if query.snapshot_id.is_none() {
         if let Some(route) = route_verified_session(&state, &tenant_ctx, &session_id).await {
             if let Some(metadata) = try_dispatch_session_file_metadata(
@@ -7417,7 +7858,7 @@ pub async fn get_session_file_metadata(
             )
             .await?
             {
-                return Ok(Json(metadata));
+                return Ok(Json(metadata).into_response());
             }
         }
     }
@@ -7440,7 +7881,8 @@ pub async fn get_session_file_metadata(
                     ))
                 })?
                 .stat();
-            durable_session_file_metadata(&session_id, &inspection, stat).map(Json)
+            durable_session_file_metadata(&session_id, &inspection, stat)
+                .map(|metadata| Json(metadata).into_response())
         })
         .await;
     }
@@ -7472,7 +7914,7 @@ pub async fn get_session_file_metadata(
                     &internal_session.session,
                     &requested_path,
                 )
-                .map(Json)
+                .map(|metadata| Json(metadata).into_response())
             })
             .await;
         }
@@ -7488,7 +7930,7 @@ pub async fn get_session_file_metadata(
         ))
     })?;
 
-    Ok(Json(session_file_metadata(&state, &context, stat)?))
+    Ok(Json(session_file_metadata(&state, &context, stat)?).into_response())
 }
 
 /// Read raw file content from a session's selected/head snapshot.
@@ -7571,6 +8013,53 @@ async fn read_session_file_content_scoped(
 ) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
     require_tenant_session(state, tenant_ctx, &session_id).await?;
+
+    // Self-Hosted-Fleet M20: asked of a direct session's origin, as the file
+    // list is (`list_session_files_scoped`). The bytes cross the JSON reverse
+    // stream base64-encoded; this server decodes them, so the redaction below
+    // and the `Range` handling of `raw_file_response` apply to them as to any
+    // file it serves.
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(state, tenant_ctx, &session_id).await?
+    {
+        let answer = state
+            .daemon_channels
+            .request_file_content(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                &requested_path,
+                &query,
+            )
+            .await;
+        let file = match direct_session_answer::<ah_rest_api_contract::DaemonFileContent>(
+            answer,
+            "file content",
+        )? {
+            Ok(file) => file,
+            Err(relayed) => return Ok(relayed),
+        };
+        use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+        let bytes = B64.decode(&file.bytes_b64).map_err(|err| {
+            ServerError::Internal(format!(
+                "the session's machine answered non-base64 file content: {err}"
+            ))
+        })?;
+        let bytes = maybe_redact_file_bytes(bytes, policy);
+        let size_bytes = bytes.len() as u64;
+        return raw_file_response(
+            &headers,
+            bytes,
+            &file.content_type,
+            size_bytes,
+            &[
+                ("x-ah-session-id", session_id),
+                ("x-ah-snapshot-id", file.snapshot_id),
+                ("x-ah-file-path", file.path),
+            ],
+        );
+    }
+
     // A5 fail-closed: the executor-dispatched raw body is an opaque `Response`
     // that is NOT redaction-aware, so it is only taken on the owner path
     // (`None`). An external (redacting) policy skips it and falls through to the
@@ -7740,6 +8229,30 @@ async fn get_session_file_diff_scoped(
 ) -> ServerResult<Response> {
     let requested_path = normalize_session_request_path(&path)?;
     require_tenant_session(state, tenant_ctx, &session_id).await?;
+
+    // Self-Hosted-Fleet M20: asked of a direct session's origin, as the file
+    // list is (`list_session_files_scoped`).
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(state, tenant_ctx, &session_id).await?
+    {
+        let answer = state
+            .daemon_channels
+            .request_file_diff(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                &requested_path,
+                &query,
+            )
+            .await;
+        return Ok(
+            match direct_session_answer::<SessionFileDiffResponse>(answer, "file diff")? {
+                Ok(diff) => redacted_json_response(diff, policy),
+                Err(relayed) => relayed,
+            },
+        );
+    }
+
     if query.snapshot_id.is_none() {
         if let Some(route) = route_verified_session(state, tenant_ctx, &session_id).await {
             if let Some(diff) = try_dispatch_session_file_diff(
@@ -8043,6 +8556,11 @@ fn git_worktree_session_diff(
 ) -> ServerResult<GitWorktreeDiff> {
     let workspace = git_worktree_workspace(session)?;
     let captured = inspection.diff(&workspace, session.status.is_terminal()).map_err(|error| {
+        if let Some(busy) = error.downcast_ref::<crate::session_git::CaptureInProgress>() {
+            return ServerError::InspectionInProgress {
+                retry_after_secs: busy.retry_after.as_secs().max(1),
+            };
+        }
         match error.downcast_ref::<crate::session_git::IncompleteInspection>() {
             Some(reason) => ServerError::SessionInspectionIncomplete(reason.to_string()),
             None => ServerError::Internal(error.to_string()),
@@ -9427,14 +9945,97 @@ pub async fn get_session_participants(
     Path(session_id): Path<String>,
 ) -> ServerResult<Json<SessionParticipantsResponse>> {
     // Authorize access to the session (tenant scoping) before reading.
-    let _session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
     let events = load_session_events(&state, &session_id).await;
-    let roster = SessionRoster::from_events(&events);
+    let roster = SessionRoster::from_events(&events).with_owner();
+    let mut attachments: Vec<SessionAttachment> =
+        launch_terminal_attachment(&state, &tenant_ctx, &session)
+            .await
+            .into_iter()
+            .collect();
+    attachments.extend(state.session_presence.attachments(&session_id));
     Ok(Json(SessionParticipantsResponse {
         session_id,
         participants: roster.participants,
+        attachments,
     }))
 }
+
+/// `GET /api/v1/sessions/{id}/participants`: [`get_session_participants`],
+/// except that a direct session's answer is its origin's, asked over the
+/// origin's reverse stream (`specs/Auto-Daemonization.md` § Daemon as local
+/// proxy, item 6). The origin serves every attachment of the session — its
+/// launch terminal, local attaches and the ones this server relays — so it
+/// alone can list them; while it cannot be reached the answer is
+/// `503 origin_unreachable`, not a roster without them.
+pub async fn session_participants(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+) -> ServerResult<Response> {
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        let answer = state
+            .daemon_channels
+            .request_participants(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+            )
+            .await;
+        return relay_direct_session_answer::<SessionParticipantsResponse>(answer, "participants");
+    }
+    get_session_participants(Extension(tenant_ctx), State(state), Path(session_id))
+        .await
+        .map(IntoResponse::into_response)
+}
+
+/// What a direct session's origin answered over its reverse stream, relayed:
+/// its refusal as it is, its answer once it is known to be a `T`; `503` when
+/// it could not be asked.
+fn relay_direct_session_answer<T: serde::de::DeserializeOwned + serde::Serialize>(
+    answer: Result<ah_rest_api_contract::DaemonDiffAnswer, crate::daemon_channel::ChannelError>,
+    what: &str,
+) -> ServerResult<Response> {
+    Ok(match direct_session_answer::<T>(answer, what)? {
+        Ok(body) => Json(body).into_response(),
+        Err(response) => response,
+    })
+}
+
+/// The terminal a foreground launch runs in, while the session runs: the
+/// owner's own, attached read-write on the session's machine. A launch
+/// registers its row with `role = "foreground-launch"` (`ah-cli`'s
+/// `detach::FOREGROUND_LAUNCH_ROLE`); a detached one has no such terminal.
+async fn launch_terminal_attachment(
+    state: &AppState,
+    tenant_ctx: &TenantContext,
+    session: &InternalSession,
+) -> Option<SessionAttachment> {
+    use ah_local_db::models::SessionStore as DbSessionStore;
+
+    let session = &session.session;
+    if session.status.is_terminal() {
+        return None;
+    }
+    let record = DbSessionStore::for_database(state.db.as_ref(), tenant_ctx)
+        .get(&session.id)
+        .await
+        .ok()
+        .flatten()?;
+    (record.role.as_deref() == Some(FOREGROUND_LAUNCH_ROLE)).then(|| SessionAttachment {
+        attachment_id: "launch-terminal".to_string(),
+        role: AttachmentRole::Driver,
+        relayed: false,
+        launch_terminal: true,
+        connected_at: session.started_at.unwrap_or(session.created_at),
+    })
+}
+
+/// The `role` of the session row a foreground direct launch registers.
+const FOREGROUND_LAUNCH_ROLE: &str = "foreground-launch";
 
 /// Remove a participant from the live roster
 /// (`DELETE /api/v1/sessions/{id}/participants/{participant_id}`,
@@ -9583,6 +10184,34 @@ pub async fn get_session_logs(
 ) -> ServerResult<Response> {
     let internal_session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
 
+    // Self-Hosted-Fleet M20: a direct session's terminal is on the machine
+    // that registered it, so its logs — its terminal output among them — are
+    // asked of that machine's daemon over its reverse stream, as its diff is
+    // (Auto-Daemonization.md § Daemon as local proxy, item 6). While the
+    // machine cannot be reached the answer is `503 origin_unreachable`: what
+    // it uploaded holds no terminal output — an ended interactive session's
+    // would be its `[exit]` line alone — and an empty or partial list would
+    // read as "the session printed nothing".
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        let answer = state
+            .daemon_channels
+            .request_logs(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                &query,
+            )
+            .await;
+        return Ok(
+            match direct_session_answer::<SessionLogsResponse>(answer, "log list")? {
+                Ok(logs) => Json(logs).into_response(),
+                Err(relayed) => relayed,
+            },
+        );
+    }
+
     if let Some(route) = route_verified_session(&state, &tenant_ctx, &session_id).await {
         let scope = crate::executor_presence::PresenceScope::for_request(
             state.config.deployment_mode,
@@ -9611,6 +10240,10 @@ pub async fn get_session_logs(
             .filter_map(session_event_log_entry)
             .collect();
     }
+    // An interactive agent writes no log entries of its own — a session
+    // that ended has only its `[exit]` lines — because it talks to its user
+    // through its terminal: that output is its log.
+    logs = merge_session_log_sources(logs, load_terminal_log_entries(&state, &session_id).await);
     apply_log_query(&mut logs, &query);
 
     Ok(Json(SessionLogsResponse {
@@ -9618,6 +10251,83 @@ pub async fn get_session_logs(
         next_page: None,
     })
     .into_response())
+}
+
+/// What a direct session's origin answered over its reverse stream
+/// (Self-Hosted-Fleet M20; Auto-Daemonization.md § Daemon as local proxy,
+/// item 6): `Ok(body)` for a success, once it is known to be a `T`, and
+/// `Err(response)` for an answer the client gets as it is — the origin's own
+/// refusal, or `503 origin_unreachable` (`origin_no_answer`) when the origin
+/// could not be asked. Nothing falls back to what this server holds: for a
+/// workspace on another machine that is wrong, not merely stale. A success
+/// that is not a `T` is a `500`.
+fn direct_session_answer<T: serde::de::DeserializeOwned>(
+    answer: Result<ah_rest_api_contract::DaemonDiffAnswer, crate::daemon_channel::ChannelError>,
+    what: &str,
+) -> ServerResult<Result<T, Response>> {
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(err) => {
+            return Ok(Err(
+                crate::handlers::direct_sessions::origin_unreachable_response(&err),
+            ));
+        }
+    };
+    let status = axum::http::StatusCode::from_u16(answer.status)
+        .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+    if !status.is_success() {
+        // The answer carries the origin's body, not its headers: a retryable
+        // refusal (`503 inspection_in_progress`) names its delay in the body,
+        // and the client gets it back as the `Retry-After` the origin sent.
+        let retry_after = answer.body.get("retryAfterSeconds").and_then(serde_json::Value::as_u64);
+        let mut response = (status, Json(answer.body)).into_response();
+        if let Some(seconds) = retry_after {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from(seconds),
+            );
+        }
+        return Ok(Err(response));
+    }
+    serde_json::from_value(answer.body).map(Ok).map_err(|err| {
+        ServerError::Internal(format!(
+            "the session's machine answered a malformed {what}: {err}"
+        ))
+    })
+}
+
+/// A session's terminal output as log lines
+/// ([`crate::terminal_logs::terminal_log_entries`]), from the recording its
+/// live recorder writes, else the `recording.ahr` held for it. Empty when
+/// neither holds output; an unreadable recording is logged and skipped.
+async fn load_terminal_log_entries(state: &AppState, session_id: &str) -> Vec<LogEntry> {
+    let mut candidates: Vec<PathBuf> = live_agent_record_out_file(session_id).into_iter().collect();
+    if let Ok(Some(path)) = session_recording_path(state, session_id) {
+        if !candidates.contains(&path) {
+            candidates.push(path);
+        }
+    }
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let session_id = session_id.to_string();
+    tokio::task::spawn_blocking(move || {
+        for path in candidates {
+            match crate::terminal_logs::terminal_log_entries(&path) {
+                Ok(entries) if !entries.is_empty() => return entries,
+                Ok(_) => {}
+                Err(error) => warn!(
+                    session_id = %session_id,
+                    path = %path.display(),
+                    error = %error,
+                    "cannot read the session's terminal recording for its logs"
+                ),
+            }
+        }
+        Vec::new()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 fn session_event_log_entry(event: SessionEvent) -> Option<LogEntry> {
@@ -9833,6 +10543,40 @@ fn apply_log_query(logs: &mut Vec<LogEntry>, query: &LogQuery) {
         if logs.len() > tail {
             logs.drain(0..logs.len() - tail);
         }
+    }
+}
+
+#[cfg(test)]
+mod fs_snapshots_policy_tests {
+    use super::*;
+
+    fn metadata(payload: serde_json::Value) -> SessionEvent {
+        SessionEvent::Orchestration(ah_rest_api_contract::types::SessionOrchestrationEvent {
+            kind: b"session_metadata".to_vec(),
+            target_session_id: None,
+            description: None,
+            payload: serde_json::to_vec(&payload).ok(),
+            timestamp: 1,
+        })
+    }
+
+    #[test]
+    fn snapshots_are_disabled_only_when_the_launch_recorded_disable() {
+        assert!(fs_snapshots_disabled(&[metadata(
+            json!({"fs_snapshots": "disable"})
+        )]));
+        assert!(!fs_snapshots_disabled(&[metadata(
+            json!({"fs_snapshots": "auto"})
+        )]));
+        // A session whose launch recorded nothing is not said to be disabled:
+        // its empty list means none were taken yet.
+        assert!(!fs_snapshots_disabled(&[metadata(json!({"agent": {}}))]));
+        assert!(!fs_snapshots_disabled(&[]));
+        // The latest record wins.
+        assert!(fs_snapshots_disabled(&[
+            metadata(json!({"fs_snapshots": "zfs"})),
+            metadata(json!({"fs_snapshots": "disable"})),
+        ]));
     }
 }
 
@@ -10333,6 +11077,122 @@ mod session_logs_tests {
 
         assert_eq!(session.agent.agent.software, AgentSoftware::Codex);
         assert_eq!(session.agent.model, "gpt-5.4-mini");
+    }
+
+    /// A persisted launch configuration that holds only stand-ins for the
+    /// version and model (`latest`, `default`: a direct launch's row) takes
+    /// the values the recording names — the version the launcher detected,
+    /// the `--model` it was given — while one that knows them keeps its own;
+    /// and the prompt and working directory of a session whose machine
+    /// withholds them are never filled in from its events.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn reconciliation_fills_unreported_agent_details_and_keeps_withheld_fields_withheld() {
+        let log = write_test_log(
+            "reconciliation-unreported-agent-details",
+            "verifies persisted placeholder version/model are filled from session_metadata and \
+             withheld prompt/workspace stay empty\n",
+        );
+        let tenant = TenantContext::default();
+        let metadata = |agent: &AgentChoice| {
+            SessionEvent::Orchestration(ah_rest_api_contract::types::SessionOrchestrationEvent {
+                kind: b"session_metadata".to_vec(),
+                target_session_id: None,
+                description: None,
+                payload: Some(
+                    serde_json::to_vec(&serde_json::json!({
+                        "agent": agent,
+                        "task_prompt": "the launch prompt",
+                        "workspace_path": "/somewhere/on/the/host",
+                    }))
+                    .unwrap(),
+                ),
+                timestamp: 1_700_000_000_000,
+            })
+        };
+        let choice = |version: &str, model: &str| AgentChoice {
+            agent: AgentSoftwareBuild {
+                software: AgentSoftware::Claude,
+                version: version.to_string(),
+            },
+            model: model.to_string(),
+            count: 1,
+            settings: HashMap::new(),
+            display_name: None,
+            acp_stdio_launch_command: None,
+            tier: None,
+        };
+        let events = vec![
+            metadata(&choice("1.2.3", "opus")),
+            SessionEvent::user_input(
+                "the first input".into(),
+                "text",
+                None,
+                None,
+                1_700_000_001_000,
+            ),
+        ];
+
+        let mut placeholder = legacy_internal_session_from_events(&tenant, "s-launch", &[]);
+        placeholder.session.agent = choice("latest", "default");
+        let filled = reconcile_internal_session_with_events(
+            placeholder,
+            events.clone(),
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(
+            filled.session.agent.agent.version,
+            "1.2.3",
+            "{}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            filled.session.agent.model,
+            "opus",
+            "{}",
+            log_failure_hint(&log)
+        );
+
+        let mut known = legacy_internal_session_from_events(&tenant, "s-known", &[]);
+        known.session.agent = choice("2.0.0", "sonnet");
+        let kept = reconcile_internal_session_with_events(
+            known,
+            events.clone(),
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(
+            kept.session.agent,
+            choice("2.0.0", "sonnet"),
+            "{}",
+            log_failure_hint(&log)
+        );
+
+        let mut withheld = legacy_internal_session_from_events(&tenant, "s-direct", &[]);
+        withheld.session.agent = choice("", "");
+        withheld.session.task.prompt = String::new();
+        withheld.session.workspace.mount_path = String::new();
+        withheld.session.withheld = vec![
+            ah_rest_api_contract::SESSION_WITHHELD_WORKSPACE.to_string(),
+            ah_rest_api_contract::SESSION_WITHHELD_PROMPT.to_string(),
+        ];
+        let direct = reconcile_internal_session_with_events(
+            withheld,
+            events,
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(direct.session.task.prompt, "", "{}", log_failure_hint(&log));
+        assert_eq!(
+            direct.session.workspace.mount_path,
+            "",
+            "{}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            direct.session.agent.agent.version,
+            "1.2.3",
+            "{}",
+            log_failure_hint(&log)
+        );
     }
 
     #[test]
@@ -11166,7 +12026,20 @@ pub async fn stream_session_events(
     headers: HeaderMap,
 ) -> ServerResult<Sse<SessionSseStream>> {
     tracing::info!(session_id = %session_id, "SSE: stream_session_events called");
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+        Ok(_) => {}
+        // Self-Hosted-Fleet M15: a fleet session's status, from the daemon's
+        // lifecycle index.
+        Err(ServerError::SessionNotFound(missing)) => {
+            return match fleet_session_of(&state, &session_id) {
+                Some((upstream, entry)) => Ok(
+                    crate::handlers::fleet_sessions::fleet_session_events(upstream, entry),
+                ),
+                None => Err(ServerError::SessionNotFound(missing)),
+            };
+        }
+        Err(error) => return Err(error),
+    }
 
     let after = session_event_resume_cursor(&query, &headers);
     // Session-Sharing M4: a shared/grantee view (`?view=shared`) has its content
@@ -11379,18 +12252,27 @@ pub async fn stream_session_pty(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
 ) -> ServerResult<Sse<SessionSseStream>> {
-    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let session = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+        Ok(session) => session,
+        // Self-Hosted-Fleet M15: a fleet session's PTY stream, relayed from
+        // its server with the session raised to its full stream (how the
+        // terminal panel plays an ended fleet session).
+        Err(ServerError::SessionNotFound(missing)) => {
+            return match fleet_session_of(&state, &session_id) {
+                Some((upstream, entry)) => {
+                    crate::handlers::fleet_sessions::fleet_session_pty(upstream.as_ref(), &entry)
+                }
+                None => Err(ServerError::SessionNotFound(missing)),
+            };
+        }
+        Err(error) => return Err(error),
+    };
     let controller = state
         .task_controller
         .as_ref()
         .ok_or_else(|| ServerError::NotImplemented("PTY streaming not available".into()))?;
 
-    let recording = match state.config.recordings_dir.as_ref() {
-        Some(recordings_dir) => {
-            crate::handlers::recording_rpc::held_recording_path(recordings_dir, &session_id)?
-        }
-        None => None,
-    };
+    let recording = session_recording_path(&state, &session_id)?;
 
     let stream = crate::pty_stream::PtyStream::open(
         Arc::clone(controller),
@@ -11464,25 +12346,112 @@ impl TerminalWsQuery {
     }
 
     /// The viewport to advertise, defaulting to the conventional terminal size.
-    fn viewport(&self) -> (u16, u16) {
+    pub(crate) fn viewport(&self) -> (u16, u16) {
         (
             self.cols.unwrap_or(80).max(1),
             self.rows.unwrap_or(24).max(1),
         )
     }
 
-    fn is_observer(&self) -> bool {
+    pub(crate) fn is_observer(&self) -> bool {
         let truthy = |v: &Option<String>| {
             matches!(
                 v.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
                 Some("1") | Some("true") | Some("yes") | Some("observer") | Some("readonly")
             )
         };
-        matches!(
-            self.mode.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
-            Some("observer") | Some("readonly") | Some("read-only")
-        ) || truthy(&self.observer)
-            || truthy(&self.readonly)
+        let mode_is_read_only = match self.mode.as_deref().map(|s| s.trim().to_ascii_lowercase()) {
+            None => false,
+            // `auto` is resolved to one of the others before anything asks
+            // (`resolve_auto_mode`); an unresolved one must not grant input.
+            Some(mode) => !matches!(mode.as_str(), "" | "rw" | "readwrite" | "read-write"),
+        };
+        mode_is_read_only || truthy(&self.observer) || truthy(&self.readonly)
+    }
+
+    /// Whether the client asked for `mode=auto`: read-write if the caller may
+    /// type, else read-only (API.md § "Attach Session Terminal").
+    fn is_auto(&self) -> bool {
+        self.mode
+            .as_deref()
+            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("auto"))
+    }
+
+    /// Settle `mode=auto` to the mode it resolved to.
+    fn settle_mode(&mut self, mode: ah_passthrough_protocol::attach::AttachMode) {
+        use ah_passthrough_protocol::attach::AttachMode;
+        self.mode = Some(
+            match mode {
+                AttachMode::ReadWrite => "rw",
+                AttachMode::ReadOnly => "observer",
+            }
+            .to_string(),
+        );
+    }
+
+    /// The backlog the client asked for, as far as the local path serves it:
+    /// the screen snapshot unless it asked for none or for a byte count.
+    fn wants_screen_snapshot(&self) -> bool {
+        match self.backlog.as_deref().map(str::trim) {
+            None | Some("") | Some("screen") => true,
+            Some(_) => false,
+        }
+    }
+
+    fn wants_no_backlog(&self) -> bool {
+        self.backlog.as_deref().map(str::trim) == Some("none")
+    }
+}
+
+/// The reason a `mode=auto` attachment of a caller without
+/// `executor.attach_terminal` is read-only, shown by the terminal panel.
+pub const AUTO_READ_ONLY_REASON: &str = "You can watch this session; typing into it requires the executor.attach_terminal \
+     permission.";
+
+/// Resolve `mode=auto` for a caller with `grants`: read-write when it may
+/// type, else read-only, with the reason to show. A caller that may not even
+/// watch is resolved to read-only too, and the ordinary gate then refuses it.
+fn resolve_auto_mode(
+    grants: &ah_passthrough_protocol::attach_authz::AttachGrants,
+) -> (
+    ah_passthrough_protocol::attach::AttachMode,
+    Option<&'static str>,
+) {
+    use ah_passthrough_protocol::attach::AttachMode;
+    if grants.attach_terminal {
+        (AttachMode::ReadWrite, None)
+    } else {
+        (AttachMode::ReadOnly, Some(AUTO_READ_ONLY_REASON))
+    }
+}
+
+/// Test hook for [`resolve_auto_mode`] composed with a membership role, the
+/// composition the handler performs.
+pub fn resolve_auto_mode_for_role_for_test(
+    role: Option<&str>,
+) -> (
+    ah_passthrough_protocol::attach::AttachMode,
+    Option<&'static str>,
+) {
+    resolve_auto_mode(&attach_grants_for_role_for_test(role))
+}
+
+/// The `hello` frame of the JSON framing: the mode the attachment was
+/// granted, and why it is read-only when it is.
+pub(crate) fn terminal_hello(read_only: bool, reason: Option<&str>) -> WsMessage {
+    let mut hello = json!({ "type": "hello", "mode": if read_only { "ro" } else { "rw" } });
+    if let Some(reason) = reason.filter(|_| read_only) {
+        hello["reason"] = json!(reason);
+    }
+    WsMessage::Text(hello.to_string())
+}
+
+/// Send `hello` (JSON framing only) on a freshly upgraded socket; `false` when
+/// the client is already gone.
+async fn greet(socket: &mut WebSocket, hello: &Option<WsMessage>) -> bool {
+    match hello {
+        Some(hello) => socket.send(hello.clone()).await.is_ok(),
+        None => true,
     }
 }
 
@@ -11517,10 +12486,52 @@ pub async fn stream_session_terminal(
     Extension(principal): Extension<crate::middleware::tenant::AuthenticatedTenantPrincipal>,
     State(state): State<AppState>,
     Path(session_id): Path<String>,
-    Query(query): Query<TerminalWsQuery>,
+    Query(mut query): Query<TerminalWsQuery>,
+    upgrade_activity: Option<Extension<crate::request_activity::UpgradeActivity>>,
     ws: WebSocketUpgrade,
 ) -> ServerResult<Response> {
-    let session = require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    // The upgraded terminal socket is activity of the daemon hosting this
+    // server for as long as it is open (`crate::request_activity`).
+    let held = crate::request_activity::hold_upgraded(upgrade_activity);
+    let auto = query.is_auto();
+    let session = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+        Ok(session) => session,
+        // Self-Hosted-Fleet M15: a session of one of the daemon's connected
+        // servers is attached through the daemon's connection to it, with the
+        // catalog entry's credential; that server decides who may type.
+        Err(ServerError::SessionNotFound(missing)) => {
+            return match fleet_session_of(&state, &session_id) {
+                Some((upstream, entry)) => {
+                    // `auto` asks that server to type (explicit read-only
+                    // flags still apply); see `fleet_terminal_response`.
+                    if auto {
+                        query.settle_mode(ah_passthrough_protocol::attach::AttachMode::ReadWrite);
+                    }
+                    crate::handlers::fleet_sessions::fleet_terminal_response(
+                        upstream.as_ref(),
+                        &entry,
+                        &query,
+                        auto,
+                        ws,
+                        held,
+                    )
+                    .await
+                }
+                None => Err(ServerError::SessionNotFound(missing)),
+            };
+        }
+        Err(error) => return Err(error),
+    };
+
+    // `mode=auto` (the WebUI panel): type if this caller may, else watch. It
+    // is settled here, before the gate, so everything after sees an ordinary
+    // `rw` or `observer` request.
+    let mut read_only_reason = None;
+    if auto {
+        let (mode, reason) = resolve_auto_mode(&attach_grants_for_role(principal.role.as_deref()));
+        query.settle_mode(mode);
+        read_only_reason = reason;
+    }
 
     // Fleet-Connect M10: watching is not controlling.
     //
@@ -11529,6 +12540,54 @@ pub async fn stream_session_terminal(
     // asked only the first would let anyone who can audit an agent also steer
     // it.
     gate_attach_permission(&state, &tenant_ctx, &principal, &session, &query).await?;
+
+    let can_inject = !query.is_observer();
+    let binary_framing = query.is_binary_framing();
+    // The JSON framing opens with the granted mode (API.md § "Attach Session
+    // Terminal"); the binary framing carries the follower protocol only.
+    let hello = (!binary_framing).then(|| terminal_hello(!can_inject, read_only_reason));
+
+    // Self-Hosted-Fleet M20: a direct session runs on the machine that
+    // registered it, and is attached over that machine's reverse stream
+    // (Auto-Daemonization.md § Daemon as local proxy, item 6).
+    if let Some(direct) =
+        crate::handlers::direct_sessions::direct_session(&state, &tenant_ctx, &session_id).await?
+    {
+        let (cols, rows) = query.viewport();
+        let request = ah_connectivity::control_messages::AttachSessionTerminal {
+            session_id: session_id.clone(),
+            execution_id: None,
+            mode: query.attach_mode().to_string(),
+            backlog: query.backlog.clone(),
+            cols,
+            rows,
+            connection_epoch: None,
+        };
+        let attached = match state
+            .daemon_channels
+            .open_attach(
+                tenant_ctx.org_id().as_str(),
+                &direct.origin_device_id,
+                &session_id,
+                request,
+            )
+            .await
+        {
+            Ok(attached) => attached,
+            Err(crate::daemon_channel::AttachRefusal::Refused(err)) => {
+                return Ok(attach_refusal_response(&err));
+            }
+            Err(crate::daemon_channel::AttachRefusal::Channel(err)) => {
+                return Ok(crate::handlers::direct_sessions::origin_unreachable_response(&err));
+            }
+        };
+        return Ok(ws.on_upgrade(move |mut socket| async move {
+            let _held = held;
+            if greet(&mut socket, &hello).await {
+                relay_terminal_ws_direct(socket, attached, can_inject, binary_framing).await;
+            }
+        }));
+    }
 
     // Fleet-Connect M10: route BEFORE reaching for the local recorder.
     //
@@ -11544,9 +12603,11 @@ pub async fn stream_session_terminal(
         Err(refusal) => return Ok(refusal),
         Ok(None) => {}
         Ok(Some(attached)) => {
-            let can_inject = !query.is_observer();
-            return Ok(ws.on_upgrade(move |socket| async move {
-                relay_terminal_ws_remote(socket, attached, can_inject).await;
+            return Ok(ws.on_upgrade(move |mut socket| async move {
+                let _held = held;
+                if greet(&mut socket, &hello).await {
+                    relay_terminal_ws_remote(socket, attached, can_inject, binary_framing).await;
+                }
             }));
         }
     }
@@ -11557,32 +12618,96 @@ pub async fn stream_session_terminal(
         .ok_or_else(|| ServerError::NotImplemented("terminal streaming not available".into()))?
         .clone();
 
-    let (backlog, receiver) = controller.subscribe_pty(&session_id).await.map_err(|_| {
-        ServerError::NotImplemented("terminal streaming not available for this session".into())
-    })?;
+    // The backlog. The JSON framing (the browser panel) is painted from a
+    // screen snapshot unless it asked for none or for a byte count (which
+    // only the remote path slices). The binary framing (`ah session attach`)
+    // keeps the retained frames: its viewer repaints the user's own
+    // terminal, and how it does so is Live-Upgrades LU-M3's (a snapshot
+    // starts with a full terminal reset).
+    let not_available =
+        |_| ServerError::NotImplemented("terminal streaming not available for this session".into());
+    let resync = if query.wants_screen_snapshot() && !binary_framing {
+        Some(ScreenResync {
+            recording: session_recording_path(&state, &session_id)?,
+        })
+    } else {
+        None
+    };
+    let start = match &resync {
+        Some(resync) => crate::terminal_snapshot::subscribe_screen(
+            controller.as_ref(),
+            &session_id,
+            resync.recording.clone(),
+        )
+        .await
+        .map_err(not_available)?,
+        None => {
+            let (backlog, receiver) =
+                controller.subscribe_pty(&session_id).await.map_err(not_available)?;
+            crate::terminal_snapshot::ScreenBacklog {
+                backlog: if query.wants_no_backlog() {
+                    Vec::new()
+                } else {
+                    backlog
+                },
+                painted: false,
+                offset: None,
+                skip: 0,
+                receiver,
+            }
+        }
+    };
 
-    let can_inject = !query.is_observer();
+    // Listed among the session's attachments for as long as the socket lives.
+    let presence = state.session_presence.attach(
+        &session_id,
+        if can_inject {
+            AttachmentRole::Driver
+        } else {
+            AttachmentRole::Viewer
+        },
+        false,
+    );
 
-    let binary_framing = query.is_binary_framing();
-
-    Ok(ws.on_upgrade(move |socket| async move {
+    Ok(ws.on_upgrade(move |mut socket| async move {
+        let _presence = presence;
+        let _held = held;
+        if !greet(&mut socket, &hello).await {
+            return;
+        }
         if binary_framing {
             relay_terminal_ws_binary(
-                socket, controller, session_id, backlog, receiver, can_inject,
+                socket,
+                controller,
+                session_id,
+                start.backlog,
+                start.receiver,
+                can_inject,
             )
             .await;
         } else {
-            relay_terminal_ws(
-                socket, controller, session_id, backlog, receiver, can_inject,
-            )
-            .await;
+            relay_terminal_ws(socket, controller, session_id, start, can_inject, resync).await;
         }
     }))
 }
 
+/// The session's `recording.ahr` on this server, if any — the source of what
+/// precedes the in-memory backlog (`/pty`, the screen snapshot): one it holds
+/// in its `recordings_dir`, or one its own session's recorder wrote
+/// ([`crate::handlers::recording_rpc::session_recording_ahr`]).
+fn session_recording_path(state: &AppState, session_id: &str) -> ServerResult<Option<PathBuf>> {
+    crate::handlers::recording_rpc::session_recording_on(state, session_id)
+}
+
+/// How a JSON follower that fell behind the live stream is brought back: a
+/// fresh screen snapshot, painted over what it shows, instead of a gap.
+struct ScreenResync {
+    recording: Option<PathBuf>,
+}
+
 /// Serialize a PTY frame to the text JSON envelope the xterm.js client consumes.
 /// Returns `None` for frames the terminal panel does not render.
-fn pty_to_ws_message(msg: &TaskManagerMessage) -> Option<WsMessage> {
+pub(crate) fn pty_to_ws_message(msg: &TaskManagerMessage) -> Option<WsMessage> {
     let payload = match msg {
         TaskManagerMessage::PtyData(bytes) => {
             json!({ "type": "pty", "encoding": "base64", "data": B64.encode(bytes) })
@@ -11726,17 +12851,7 @@ async fn gate_attach_permission(
         AttachMode::ReadWrite
     };
 
-    let role = principal.role.as_deref();
-    let grants = AttachGrants {
-        read_logs: role_grants_permission(
-            role,
-            ah_platform_api::middleware::Permission::ReadSessionLogs,
-        ),
-        attach_terminal: role_grants_permission(
-            role,
-            ah_platform_api::middleware::Permission::AttachTerminal,
-        ),
-    };
+    let grants: AttachGrants = attach_grants_for_role(principal.role.as_deref());
 
     // The session reached here through `require_tenant_session`, so it is this
     // tenant's and it is live as far as this server knows. Reachability is
@@ -11832,6 +12947,13 @@ fn role_grants_permission(
 /// grants → decision — and a test that built its own `AttachGrants` would
 /// assert its own copy of the matrix rather than the one the handler reads.
 pub fn attach_grants_for_role_for_test(
+    role: Option<&str>,
+) -> ah_passthrough_protocol::attach_authz::AttachGrants {
+    attach_grants_for_role(role)
+}
+
+/// The grants a membership role carries for attachment.
+fn attach_grants_for_role(
     role: Option<&str>,
 ) -> ah_passthrough_protocol::attach_authz::AttachGrants {
     ah_passthrough_protocol::attach_authz::AttachGrants {
@@ -11936,17 +13058,25 @@ async fn open_remote_attach(
 ) -> Result<Option<ah_connectivity::attach_client::AttachedStream>, Response> {
     use crate::executor_routing::{ExecutorRoute, current_presence, ensure_executor_available};
 
-    let Some(route) = route_verified_session(state, tenant_ctx, session_id).await else {
-        return Ok(None);
-    };
-    let ExecutorRoute::Executor {
-        executor_id,
-        executor_session_id,
-        ..
-    } = route
-    else {
-        return Ok(None);
-    };
+    // The executor the request router routes the session to; else, for a
+    // session placed on an enrolled executor (hosted placement, and placement
+    // on a single-user hub's daemon-enrolled executors, Self-Hosted-Fleet M4),
+    // the executor its placement assigned it to, which knows the session by
+    // the same id (Self-Hosted-Fleet M14: the enrollment daemon serves the
+    // attach stream on its fleet connection).
+    let (executor_id, executor_session_id) =
+        match route_verified_session(state, tenant_ctx, session_id).await {
+            Some(ExecutorRoute::Executor {
+                executor_id,
+                executor_session_id,
+                ..
+            }) => (executor_id, executor_session_id),
+            Some(_) => return Ok(None),
+            None => match placed_executor_id(state, tenant_ctx, session_id).await {
+                Some(executor_id) => (executor_id, session_id.to_string()),
+                None => return Ok(None),
+            },
+        };
 
     // Same activation-then-presence gate the pull-RPC handlers use, so an
     // executor that is enrolled but asleep is woken rather than reported
@@ -12015,7 +13145,7 @@ async fn open_remote_attach(
 /// Only the 4-byte prefix is read; the body crosses untouched. This is what
 /// makes one WebSocket message carry exactly one frame, so a client needs the
 /// same reassembly for a remote session as for a local one.
-fn take_leading_frame(carried: &mut Vec<u8>) -> Option<Vec<u8>> {
+pub(crate) fn take_leading_frame(carried: &mut Vec<u8>) -> Option<Vec<u8>> {
     if carried.len() < 4 {
         return None;
     }
@@ -12074,6 +13204,7 @@ async fn relay_terminal_ws_remote(
     socket: WebSocket,
     attached: ah_connectivity::attach_client::AttachedStream,
     can_inject: bool,
+    binary: bool,
 ) {
     let ah_connectivity::attach_client::AttachedStream {
         mut send,
@@ -12090,7 +13221,10 @@ async fn relay_terminal_ws_remote(
         let mut carried = leading;
         loop {
             while let Some(frame) = take_leading_frame(&mut carried) {
-                if ws_tx.send(WsMessage::Binary(frame)).await.is_err() {
+                let Some(message) = downstream_message(frame, binary) else {
+                    continue;
+                };
+                if ws_tx.send(message).await.is_err() {
                     return;
                 }
             }
@@ -12104,21 +13238,15 @@ async fn relay_terminal_ws_remote(
 
     let upstream = async move {
         while let Some(Ok(message)) = ws_rx.next().await {
-            let bytes = match message {
-                WsMessage::Binary(bytes) => bytes,
-                WsMessage::Close(_) => break,
-                // As on the local binary path, a text frame here means the
-                // client picked the wrong framing; guessing would corrupt the
-                // stream for every frame after it.
-                _ => continue,
+            // Read-only is enforced here, at the executor, and at the edge: a
+            // read-only viewer has nothing to say that the session needs to
+            // hear. A message of the other framing is skipped, as guessing
+            // would corrupt the stream for every frame after it.
+            let bytes = match upstream_step(message, can_inject, binary) {
+                UpstreamStep::Close => break,
+                UpstreamStep::Skip => continue,
+                UpstreamStep::Write(bytes) => bytes,
             };
-            // Read-only is enforced here, at the executor, and at the edge.
-            // Dropping the whole upstream rather than filtering by variant
-            // keeps this path free of frame inspection: a read-only viewer
-            // has nothing to say that the session needs to hear.
-            if !can_inject {
-                continue;
-            }
             if send.write_all(&bytes).await.is_err() {
                 break;
             }
@@ -12131,6 +13259,121 @@ async fn relay_terminal_ws_remote(
     tokio::select! {
         _ = downstream => {}
         _ = upstream => {}
+    }
+}
+
+/// Self-Hosted-Fleet M20: pump an attached WebSocket to a direct session's
+/// attachment on the daemon that runs it.
+///
+/// Downstream is the daemon's streamed answer, re-chunked so each WebSocket
+/// message carries one whole frame exactly as [`relay_terminal_ws_remote`]
+/// does; upstream goes down the daemon's reverse stream. Read-only is enforced
+/// here and again on the daemon.
+async fn relay_terminal_ws_direct(
+    socket: WebSocket,
+    attached: crate::daemon_channel::DirectAttachment,
+    can_inject: bool,
+    binary: bool,
+) {
+    let crate::daemon_channel::DirectAttachment {
+        ok: _,
+        leading,
+        mut body,
+        done,
+        input,
+    } = attached;
+    let (mut ws_tx, mut ws_rx) = socket.split();
+
+    let downstream = async move {
+        let mut carried = leading;
+        loop {
+            while let Some(frame) = take_leading_frame(&mut carried) {
+                let Some(message) = downstream_message(frame, binary) else {
+                    continue;
+                };
+                if ws_tx.send(message).await.is_err() {
+                    return;
+                }
+            }
+            match body.next().await {
+                Some(Ok(chunk)) => carried.extend_from_slice(&chunk),
+                Some(Err(_)) | None => {
+                    let _ = ws_tx.send(WsMessage::Close(None)).await;
+                    return;
+                }
+            }
+        }
+    };
+
+    let upstream = async move {
+        while let Some(Ok(message)) = ws_rx.next().await {
+            let bytes = match upstream_step(message, can_inject, binary) {
+                UpstreamStep::Close => break,
+                UpstreamStep::Skip => continue,
+                UpstreamStep::Write(bytes) => bytes,
+            };
+            if !input.send(&bytes) {
+                break;
+            }
+        }
+        // Dropping `input` tells the daemon the client went away.
+        drop(input);
+    };
+
+    tokio::select! {
+        _ = downstream => {}
+        _ = upstream => {}
+    }
+    // Ends the daemon's POST.
+    let _ = done.send(());
+}
+
+/// One follower frame (length-prefixed) as the WebSocket message of the
+/// client's framing: the frame itself for `framing=binary`, else its JSON
+/// envelope, or nothing for a frame the JSON envelope does not render. Shared
+/// by every relay that pumps a session socket's frames, so a session reached
+/// on another machine reads exactly like a local one in the browser.
+pub(crate) fn downstream_message(frame: Vec<u8>, binary: bool) -> Option<WsMessage> {
+    if binary {
+        Some(WsMessage::Binary(frame))
+    } else {
+        decode_framed(&frame).as_ref().and_then(pty_to_ws_message)
+    }
+}
+
+/// What a relay to a session socket does with one WebSocket message from the
+/// client.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UpstreamStep {
+    /// The client closed the socket: end the relay.
+    Close,
+    /// Nothing reaches the session.
+    Skip,
+    /// Write these session-socket bytes (one length-prefixed frame).
+    Write(Vec<u8>),
+}
+
+/// Decide what one client message sends up a session socket.
+///
+/// A read-only viewer sends nothing at all. With `binary` framing a binary
+/// message is a whole frame, passed on; otherwise a text message is the JSON
+/// envelope (`input`, `resize`). A message of the other framing is skipped:
+/// guessing would corrupt the stream.
+pub(crate) fn upstream_step(message: WsMessage, can_inject: bool, binary: bool) -> UpstreamStep {
+    match message {
+        WsMessage::Close(_) => UpstreamStep::Close,
+        _ if !can_inject => UpstreamStep::Skip,
+        WsMessage::Binary(bytes) if binary => UpstreamStep::Write(bytes),
+        WsMessage::Text(text) if !binary => match parse_terminal_ws_text(&text) {
+            Some(TerminalWsInput::Input(bytes)) => UpstreamStep::Write(
+                TaskManagerMessage::InjectInput(bytes).to_length_prefixed_bytes(),
+            ),
+            Some(TerminalWsInput::Resize { cols, rows }) => UpstreamStep::Write(
+                TaskManagerMessage::PtyResize((cols, rows)).to_length_prefixed_bytes(),
+            ),
+            None => UpstreamStep::Skip,
+        },
+        _ => UpstreamStep::Skip,
     }
 }
 
@@ -12170,7 +13413,7 @@ fn framed_bytes(msg: &TaskManagerMessage) -> Vec<u8> {
 }
 
 /// Decode one length-prefixed frame, or `None` when it is malformed.
-fn decode_framed(bytes: &[u8]) -> Option<TaskManagerMessage> {
+pub(crate) fn decode_framed(bytes: &[u8]) -> Option<TaskManagerMessage> {
     use ssz::Decode;
     if bytes.len() < 4 {
         return None;
@@ -12187,39 +13430,89 @@ async fn relay_terminal_ws(
     socket: WebSocket,
     controller: Arc<dyn crate::dependencies::TaskController>,
     session_id: String,
-    backlog: Vec<TaskManagerMessage>,
-    mut receiver: tokio::sync::broadcast::Receiver<TaskManagerMessage>,
+    start: crate::terminal_snapshot::ScreenBacklog,
     can_inject: bool,
+    resync: Option<ScreenResync>,
 ) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
-    // Outbound: flush backlog, then follow the live broadcast.
+    // Outbound: the backlog (a snapshot, or the retained frames), then the
+    // live broadcast.
     let outbound_session = session_id.clone();
+    let outbound_controller = Arc::clone(&controller);
     let outbound = async move {
-        for msg in backlog {
-            if let Some(frame) = pty_to_ws_message(&msg) {
-                if ws_tx.send(frame).await.is_err() {
-                    return;
-                }
-            }
+        let crate::terminal_snapshot::ScreenBacklog {
+            backlog,
+            painted,
+            offset,
+            skip,
+            mut receiver,
+        } = start;
+        if !send_terminal_start(&mut ws_tx, backlog, painted, offset, false).await {
+            return;
         }
+        let mut resent = crate::task_socket::ResentFilter::new(skip);
         loop {
-            match receiver.recv().await {
+            let repaint_reason = match receiver.recv().await {
+                // A recorder that reconnected resends output, or skipped some;
+                // either way a terminal that drew on from here would draw a
+                // duplicate or a hole. With a snapshot to hand, repaint.
+                Ok(TaskManagerMessage::BacklogFloor(_)) if resync.is_some() => "the stream moved",
                 Ok(msg) => {
+                    let Some(msg) = resent.admit(msg) else {
+                        continue;
+                    };
                     if let Some(frame) = pty_to_ws_message(&msg) {
                         if ws_tx.send(frame).await.is_err() {
                             return;
                         }
                     }
+                    continue;
                 }
+                // The frames skipped are gone; repaint instead of going on
+                // from a screen the terminal never received.
                 Err(RecvError::Lagged(skipped)) => {
-                    warn!(
-                        session_id = %outbound_session,
-                        skipped,
-                        "Terminal WS subscriber lagged; continuing"
-                    );
+                    if resync.is_none() {
+                        warn!(
+                            session_id = %outbound_session,
+                            skipped,
+                            "Terminal WS subscriber lagged; continuing"
+                        );
+                        continue;
+                    }
+                    "the follower lagged"
                 }
                 Err(RecvError::Closed) => return,
+            };
+            let Some(resync) = resync.as_ref() else {
+                continue;
+            };
+            let Ok(painted) = crate::terminal_snapshot::subscribe_screen(
+                outbound_controller.as_ref(),
+                &outbound_session,
+                resync.recording.clone(),
+            )
+            .await
+            else {
+                return;
+            };
+            tracing::debug!(
+                session_id = %outbound_session,
+                reason = repaint_reason,
+                "repainting a terminal follower from a snapshot"
+            );
+            receiver = painted.receiver;
+            resent = crate::task_socket::ResentFilter::new(painted.skip);
+            if !send_terminal_start(
+                &mut ws_tx,
+                painted.backlog,
+                painted.painted,
+                painted.offset,
+                true,
+            )
+            .await
+            {
+                return;
             }
         }
     };
@@ -12256,6 +13549,55 @@ async fn relay_terminal_ws(
     }
 }
 
+/// Send a JSON follower the frames it starts (or starts over) from.
+///
+/// A snapshot's `PtyData` is marked `"snapshot": true`, with the PTY offset
+/// the snapshot stands at when known, so the panel can rebase what it knows
+/// about PTY offsets (the executor's link spans are anchored by them) instead
+/// of counting the snapshot's bytes as output. A repaint (`reset_first`)
+/// that is not a snapshot is preceded by a terminal reset, so the retained
+/// frames are not drawn over what the terminal already shows. Returns
+/// `false` when the client is gone.
+async fn send_terminal_start(
+    ws_tx: &mut futures::stream::SplitSink<WebSocket, WsMessage>,
+    backlog: Vec<TaskManagerMessage>,
+    painted: bool,
+    offset: Option<u64>,
+    reset_first: bool,
+) -> bool {
+    if reset_first && !painted {
+        let reset = TaskManagerMessage::PtyData(b"\x1bc".to_vec());
+        if let Some(frame) = pty_to_ws_message(&reset) {
+            if ws_tx.send(frame).await.is_err() {
+                return false;
+            }
+        }
+    }
+    for msg in backlog {
+        let frame = match (&msg, painted) {
+            (TaskManagerMessage::PtyData(bytes), true) => {
+                let mut payload = json!({
+                    "type": "pty",
+                    "encoding": "base64",
+                    "data": B64.encode(bytes),
+                    "snapshot": true,
+                });
+                if let Some(offset) = offset {
+                    payload["offset"] = json!(offset);
+                }
+                Some(WsMessage::Text(payload.to_string()))
+            }
+            _ => pty_to_ws_message(&msg),
+        };
+        if let Some(frame) = frame {
+            if ws_tx.send(frame).await.is_err() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Decode and dispatch a text control frame from the terminal WS. Observer
 /// connections (`can_inject == false`) silently drop every input/resize frame.
 async fn handle_terminal_ws_text(
@@ -12264,37 +13606,56 @@ async fn handle_terminal_ws_text(
     text: &str,
     can_inject: bool,
 ) {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
+    if !can_inject {
         return;
-    };
+    }
+    match parse_terminal_ws_text(text) {
+        Some(TerminalWsInput::Input(bytes)) => {
+            let _ = controller.inject_bytes(session_id, &bytes).await;
+        }
+        Some(TerminalWsInput::Resize { cols, rows }) => {
+            let _ = controller.inject_resize(session_id, cols, rows).await;
+        }
+        None => {}
+    }
+}
+
+/// What a text frame of the terminal WebSocket's JSON envelope asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TerminalWsInput {
+    /// Keystrokes (`{"type":"input","data":..}`, `encoding: "base64"` or
+    /// plain text); never empty.
+    Input(Vec<u8>),
+    /// `{"type":"resize","cols":c,"rows":r}`.
+    Resize { cols: u16, rows: u16 },
+}
+
+/// Decode a text frame of the terminal WebSocket's JSON envelope; `None` for
+/// anything that is not input or a resize (or is malformed, or empty).
+/// Shared by the local relay and the fleet relay
+/// ([`crate::handlers::fleet_sessions`]), so both read the WebUI's frames
+/// the same way.
+pub(crate) fn parse_terminal_ws_text(text: &str) -> Option<TerminalWsInput> {
+    let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
     match value.get("type").and_then(|v| v.as_str()) {
         Some("input") => {
-            if !can_inject {
-                return;
-            }
             let bytes = match value.get("encoding").and_then(|v| v.as_str()) {
                 Some("base64") => {
                     value.get("data").and_then(|v| v.as_str()).and_then(|s| B64.decode(s).ok())
                 }
                 _ => value.get("data").and_then(|v| v.as_str()).map(|s| s.as_bytes().to_vec()),
-            };
-            if let Some(bytes) = bytes {
-                if !bytes.is_empty() {
-                    let _ = controller.inject_bytes(session_id, &bytes).await;
-                }
-            }
+            }?;
+            (!bytes.is_empty()).then_some(TerminalWsInput::Input(bytes))
         }
         Some("resize") => {
-            if !can_inject {
-                return;
-            }
-            let cols = value.get("cols").and_then(|v| v.as_u64());
-            let rows = value.get("rows").and_then(|v| v.as_u64());
-            if let (Some(cols), Some(rows)) = (cols, rows) {
-                let _ = controller.inject_resize(session_id, cols as u16, rows as u16).await;
-            }
+            let cols = value.get("cols").and_then(|v| v.as_u64())?;
+            let rows = value.get("rows").and_then(|v| v.as_u64())?;
+            Some(TerminalWsInput::Resize {
+                cols: u16::try_from(cols).unwrap_or(u16::MAX),
+                rows: u16::try_from(rows).unwrap_or(u16::MAX),
+            })
         }
-        _ => {}
+        _ => None,
     }
 }
 
@@ -12339,7 +13700,7 @@ fn legacy_ahr_tail_stream(
 }
 
 /// Check if the history contains a terminal status event (completed, failed, cancelled, stopped).
-fn history_has_terminal_status(history: &[SessionEvent]) -> bool {
+pub(crate) fn history_has_terminal_status(history: &[SessionEvent]) -> bool {
     history.iter().any(session_event_is_terminal)
 }
 
@@ -12626,14 +13987,9 @@ pub async fn get_session_info(
         endpoints: SessionEndpoints {
             events: format!("/api/v1/sessions/{}/events", session_id),
         },
-        // The same routing decision the terminal attach and every pull-RPC
-        // handler make, so "runs on executor X" here is where an attach goes.
-        executor_id: match route_verified_session(&state, &tenant_ctx, &session_id).await {
-            Some(crate::executor_routing::ExecutorRoute::Executor { executor_id, .. }) => {
-                Some(executor_id)
-            }
-            _ => None,
-        },
+        // The routing decision the terminal attach and every pull-RPC
+        // handler make, else the executor placement assigned the session to.
+        executor_id: session_executor_id(&state, &tenant_ctx, &session_id).await,
     };
     Ok(Json(response))
 }
@@ -13373,6 +14729,270 @@ mod tests {
         );
     }
 
+    /// A branch of a session that runs under a tool allow-list runs under it
+    /// too: the list is read back from the parent's stored record and the
+    /// child's record carries it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn branched_session_inherits_parent_tool_allow_list() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+        let tenant = TenantContext::default();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Allow org', 'allow-org', 'active') \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(tenant.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+        let parent_id = "allow-listed-branch-parent";
+        ah_local_db::test_insert_minimal_session_row(
+            state.db.pool(),
+            parent_id,
+            tenant.org_id().as_str(),
+        )
+        .await
+        .unwrap();
+        sqlx::query("UPDATE sessions SET workspace_path = ?, runtime_config = ? WHERE id = ?")
+            .bind(workspace.path().to_string_lossy().as_ref())
+            .bind(r#"{"allowed_tools":["Read","Edit(./report/**)"]}"#)
+            .bind(parent_id)
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        let parent = state.session_store.get_session(parent_id).await.unwrap().expect("parent");
+        assert_eq!(
+            parent.session.allowed_tools,
+            Some(vec!["Read".to_string(), "Edit(./report/**)".to_string()]),
+            "the parent's stored list reads back"
+        );
+        let snapshot = state
+            .agentharborfs_snapshots
+            .create_snapshot(CreateAgentHarborFsSnapshot {
+                workspace_path: workspace.path().to_string_lossy().to_string(),
+                session_id: Some(parent_id.to_string()),
+                branch_id: None,
+                name: Some("allow-list-branch-point".to_string()),
+                org_id: Some(tenant.org_id().as_str().to_string()),
+            })
+            .unwrap();
+        let child = create_session_branch_from_request(
+            &state,
+            &tenant,
+            parent_id,
+            SessionBranchRequest {
+                snapshot_id: Some(snapshot.id),
+                name: Some("allow-list-child".to_string()),
+                ..SessionBranchRequest::default()
+            },
+            BranchIntent::TimelineFork,
+        )
+        .await
+        .expect("branch an allow-listed parent");
+        let child = state.session_store.get_session(&child.id).await.unwrap().expect("child");
+        assert_eq!(child.session.allowed_tools, parent.session.allowed_tools);
+    }
+
+    /// The branch handler refuses, at its call site, a branch of an
+    /// allow-listed session whose child agent cannot enforce the list (the
+    /// child runs the parent's agent, here codex), and the same branch of a
+    /// claude parent is admitted.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_branch_handler_refuses_a_child_agent_that_cannot_enforce_the_list() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+        let tenant = TenantContext::default();
+        sqlx::query(
+            "INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Allow org', 'allow-org', 'active') \
+             ON CONFLICT(id) DO NOTHING",
+        )
+        .bind(tenant.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("a.txt"), "hello\n").unwrap();
+        for (parent_id, software) in [
+            ("allow-listed-codex-parent", AgentSoftware::Codex),
+            ("allow-listed-claude-parent", AgentSoftware::Claude),
+        ] {
+            ah_local_db::test_insert_minimal_session_row(
+                state.db.pool(),
+                parent_id,
+                tenant.org_id().as_str(),
+            )
+            .await
+            .unwrap();
+            let agent = AgentChoice {
+                agent: AgentSoftwareBuild {
+                    software,
+                    version: "latest".to_string(),
+                },
+                model: "m".to_string(),
+                count: 1,
+                settings: Default::default(),
+                display_name: None,
+                acp_stdio_launch_command: None,
+                tier: None,
+            };
+            sqlx::query("UPDATE sessions SET workspace_path = ?, runtime_config = ?, agent_config = ? WHERE id = ?")
+                .bind(workspace.path().to_string_lossy().as_ref())
+                .bind(r#"{"allowed_tools":["Read"]}"#)
+                .bind(serde_json::to_string(&agent).unwrap())
+                .bind(parent_id)
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+            let snapshot = state
+                .agentharborfs_snapshots
+                .create_snapshot(CreateAgentHarborFsSnapshot {
+                    workspace_path: workspace.path().to_string_lossy().to_string(),
+                    session_id: Some(parent_id.to_string()),
+                    branch_id: None,
+                    name: Some(format!("{parent_id}-point")),
+                    org_id: Some(tenant.org_id().as_str().to_string()),
+                })
+                .unwrap();
+            let outcome = create_session_branch_from_request(
+                &state,
+                &tenant,
+                parent_id,
+                SessionBranchRequest {
+                    snapshot_id: Some(snapshot.id),
+                    name: Some(format!("{parent_id}-child")),
+                    ..SessionBranchRequest::default()
+                },
+                BranchIntent::TimelineFork,
+            )
+            .await;
+            match software {
+                AgentSoftware::Codex => {
+                    let refused = outcome.expect_err("a codex child of an allow-listed parent");
+                    assert!(
+                        refused.to_string().contains("cannot be branched to agent 'codex'"),
+                        "{refused}"
+                    );
+                }
+                _ => {
+                    outcome.expect("a claude child of an allow-listed parent is admitted");
+                }
+            }
+        }
+    }
+
+    /// In a hosted deployment the branch handler refuses an allow-listed
+    /// parent before it reaches the executor (whose launch carries no list);
+    /// a parent without a list goes on to the hosted branch path, which here
+    /// fails for want of an executor, with a different error.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn the_hosted_branch_handler_refuses_an_allow_listed_parent() {
+        let deps =
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig::default())
+                .await
+                .expect("mock dependencies");
+        let mut state = deps.into_state();
+        state.session_store = Arc::new(DatabaseSessionStore::new(Arc::clone(&state.db)));
+        state.config.deployment_mode = DeploymentMode::MultiTenant;
+        state.config.platform.enabled = true;
+        state.config.platform.byo_executor_enabled = true;
+        assert!(
+            crate::hosted_workspace::served_by_executors(&state),
+            "a hosted deployment"
+        );
+        let org = TenantContext::new(
+            ah_local_db::TenantId::new("44444444-4444-4444-8444-444444444444").unwrap(),
+        );
+        let team = ah_local_db::TeamId::new("55555555-5555-4555-8555-555555555555").unwrap();
+        sqlx::query("INSERT INTO orgs (id, name, slug, status) VALUES (?, 'Hosted', 'hosted', 'active') ON CONFLICT(id) DO NOTHING")
+            .bind(org.org_id().as_str())
+            .execute(state.db.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO teams (id, org_id, name, slug, status) VALUES (?, ?, 'T', 't', 'active')",
+        )
+        .bind(team.as_str())
+        .bind(org.org_id().as_str())
+        .execute(state.db.pool())
+        .await
+        .unwrap();
+        let mut errors = Vec::new();
+        for (parent_id, runtime_config) in [
+            (
+                "hosted-allow-listed-parent",
+                r#"{"allowed_tools":["Read"]}"#,
+            ),
+            ("hosted-plain-parent", r#"{}"#),
+        ] {
+            ah_local_db::test_insert_minimal_session_row(
+                state.db.pool(),
+                parent_id,
+                org.org_id().as_str(),
+            )
+            .await
+            .unwrap();
+            sqlx::query("UPDATE sessions SET team_id = ?, workspace_path = ?, runtime_config = ? WHERE id = ?")
+                .bind(team.as_str())
+                .bind("/srv/hosted/workspace")
+                .bind(runtime_config)
+                .bind(parent_id)
+                .execute(state.db.pool())
+                .await
+                .unwrap();
+            let refused = create_session_branch_from_request(
+                &state,
+                &org,
+                parent_id,
+                SessionBranchRequest {
+                    snapshot_id: Some("snap".to_string()),
+                    ..SessionBranchRequest::default()
+                },
+                BranchIntent::TimelineFork,
+            )
+            .await
+            .expect_err("no executor serves this test, so neither branch is created");
+            errors.push(refused.to_string());
+        }
+        assert!(
+            errors[0].contains("cannot be branched onto an executor"),
+            "{}",
+            errors[0]
+        );
+        assert!(!errors[1].contains("tool allow-list"), "{}", errors[1]);
+    }
+
+    /// Where a branch child could not run under its parent's list, the branch
+    /// is refused: a child agent that cannot enforce it, or a hosted branch.
+    #[test]
+    fn branching_an_allow_listed_session_is_refused_where_the_child_could_not_enforce_it() {
+        let parent = crate::handlers::session_continuation::tests_support_session();
+        let claude = parent.agent.clone();
+        let mut codex = claude.clone();
+        codex.agent.software = AgentSoftware::Codex;
+        assert!(
+            refuse_branching_an_allow_listed_session(&parent, &codex, true).is_ok(),
+            "no list"
+        );
+        let mut bounded = parent.clone();
+        bounded.allowed_tools = Some(vec!["Read".to_string()]);
+        assert!(refuse_branching_an_allow_listed_session(&bounded, &claude, false).is_ok());
+        assert!(refuse_branching_an_allow_listed_session(&bounded, &codex, false).is_err());
+        assert!(refuse_branching_an_allow_listed_session(&bounded, &claude, true).is_err());
+    }
+
     #[tokio::test]
     #[serial_test::parallel(env)]
     async fn session_team_scope_path_inventory_uses_axum_decoded_capture() {
@@ -13626,6 +15246,8 @@ mod tests {
         ));
 
         let parent = InternalSession {
+            extras_request: None,
+            provisioned_workspace_cleanup: None,
             session: parent_session,
             logs: Vec::new(),
             events: Vec::new(),
@@ -13748,6 +15370,8 @@ mod tests {
                 mount_path: "/home/agent/agent-harbor".to_string(),
                 host: Some("ah-agent-test".to_string()),
                 devcontainer_details: None,
+
+                bound_clone: None,
             },
             vcs: VcsInfo {
                 repo_url: None,
@@ -13770,12 +15394,15 @@ mod tests {
             starting_point_fallback_reason: None,
             head_snapshot: None,
             activity: Default::default(),
+            description: None,
+            withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{id}"),
                 events: format!("/api/v1/sessions/{id}/events"),
                 logs: format!("/api/v1/sessions/{id}/logs"),
             },
             priority: Default::default(),
+            allowed_tools: None,
         }
     }
 
@@ -14075,6 +15702,8 @@ mod tests {
         session.ended_at = Some(completed_at);
         session.updated_at = completed_at;
         let internal = InternalSession {
+            extras_request: None,
+            provisioned_workspace_cleanup: None,
             session,
             logs: Vec::new(),
             events: Vec::new(),
@@ -14225,6 +15854,8 @@ mod tests {
         session.ended_at = Some(stopped_at);
         session.updated_at = stopped_at;
         let internal = InternalSession {
+            extras_request: None,
+            provisioned_workspace_cleanup: None,
             session,
             logs: Vec::new(),
             events: Vec::new(),
@@ -14567,6 +16198,8 @@ mod tests {
         let event_timestamp = started_at.timestamp() as u64;
         let event = SessionEvent::status(SessionStatus::Running, event_timestamp);
         let internal_session = InternalSession {
+            extras_request: None,
+            provisioned_workspace_cleanup: None,
             session: test_session(
                 "second-precision-live-timeline",
                 SessionStatus::Running,
@@ -14930,6 +16563,182 @@ mod tests {
         // Owner path: bytes returned unchanged (same allocation content).
         let owner = maybe_redact_file_bytes(body.clone(), RedactionPolicy::None);
         assert_eq!(owner, body, "None must return the file bytes unchanged");
+    }
+
+    // ── Self-Hosted-Fleet M20 — a direct session's relayed files ─────────────
+
+    /// Play a direct session's origin: take the next request off its reverse
+    /// stream and answer it `status` with `body`.
+    async fn answer_next_origin_request(
+        state: &AppState,
+        opened: &mut crate::daemon_channel::OpenedChannel,
+        origin: &str,
+        status: u16,
+        body: serde_json::Value,
+    ) {
+        use crate::daemon_channel::DaemonChannelRequest;
+        let request =
+            tokio::time::timeout(std::time::Duration::from_secs(10), opened.requests.recv())
+                .await
+                .expect("the server asks the origin")
+                .expect("the stream stays open");
+        let id = match &request {
+            DaemonChannelRequest::FileContent { id, .. }
+            | DaemonChannelRequest::FileDiff { id, .. } => id.clone(),
+            other => panic!("unexpected request {other:?}"),
+        };
+        assert!(state.daemon_channels.answer_json(
+            TenantContext::default().org_id().as_str(),
+            origin,
+            &id,
+            ah_rest_api_contract::DaemonDiffAnswer { status, body },
+        ));
+    }
+
+    /// A direct session's raw content and per-file diff come from its origin
+    /// over the reverse stream, and an external share's redaction applies to
+    /// them on this server exactly as to a file it reads itself: the planted
+    /// secret is scrubbed, and a `Range` is cut from the scrubbed bytes. The
+    /// owner path relays them byte for byte.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_direct_sessions_relayed_file_is_redacted_for_an_external_share() {
+        use ah_rest_api_contract::{
+            DIRECT_SESSION_ORIGIN_HEADER, DaemonFileContent, DirectSessionRegistration,
+        };
+        use base64::Engine as _;
+
+        const SESSION: &str = "direct-redaction-session";
+        const ORIGIN: &str = "origin-device";
+        let log = create_test_log("direct_session_relayed_file_redaction");
+        let _failure_log = FailureLog(log.clone());
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = crate::ServerConfig {
+            database_path: dir.path().join("rest.sqlite").to_string_lossy().to_string(),
+            recordings_dir: Some(dir.path().join("recordings")),
+            ..Default::default()
+        };
+        let (state, _abort) = crate::dependencies::DefaultServerDependencies::new_read_only(config)
+            .await
+            .expect("server state")
+            .into_state_with_abort_handles();
+        let tenant = TenantContext::default();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            DIRECT_SESSION_ORIGIN_HEADER,
+            axum::http::HeaderValue::from_static(ORIGIN),
+        );
+        let registered = crate::handlers::direct_sessions::register_direct_session(
+            Extension(tenant.clone()),
+            State(state.clone()),
+            Path(SESSION.to_string()),
+            headers,
+            Json(DirectSessionRegistration {
+                agent: Some("claude-code".to_string()),
+                ..DirectSessionRegistration::bare(ah_rest_api_contract::SessionStatus::Running)
+            }),
+        )
+        .await
+        .unwrap_or_else(|refusal| panic!("registration refused: {}", refusal.status()));
+        assert_eq!(registered.status(), StatusCode::CREATED);
+        let mut opened = state.daemon_channels.open(tenant.org_id().as_str(), ORIGIN);
+
+        let body = format!("TOKEN={S2_GITHUB_TOKEN}\nbenign\n");
+        let content = serde_json::to_value(DaemonFileContent {
+            path: "deploy.env".to_string(),
+            snapshot_id: "head".to_string(),
+            content_type: "text/plain".to_string(),
+            bytes_b64: base64::engine::general_purpose::STANDARD.encode(&body),
+        })
+        .unwrap();
+        let read = |headers: HeaderMap, policy: RedactionPolicy| {
+            read_session_file_content_scoped(
+                &tenant,
+                &state,
+                SESSION.to_string(),
+                "deploy.env".to_string(),
+                SessionFileQuery::default(),
+                headers,
+                policy,
+            )
+        };
+
+        // External share: the whole file, scrubbed.
+        let (response, ()) = tokio::join!(
+            read(HeaderMap::new(), RedactionPolicy::SecretsOnly),
+            answer_next_origin_request(&state, &mut opened, ORIGIN, 200, content.clone()),
+        );
+        let response = response.expect("relayed content");
+        assert_eq!(response.status(), StatusCode::OK);
+        let redacted = response_body_string(response).await;
+        std::fs::write(&log, format!("redacted: {redacted:?}\n")).unwrap();
+        assert!(
+            !redacted.contains(S2_GITHUB_TOKEN) && redacted.contains("benign"),
+            "an external share must get the relayed file scrubbed; body={redacted:?}"
+        );
+
+        // External share with a `Range`: cut from the scrubbed bytes, never
+        // from the origin's, so no slice of the secret survives.
+        let mut range = HeaderMap::new();
+        range.insert(
+            axum::http::header::RANGE,
+            axum::http::HeaderValue::from_static("bytes=0-9"),
+        );
+        let (response, ()) = tokio::join!(
+            read(range, RedactionPolicy::SecretsOnly),
+            answer_next_origin_request(&state, &mut opened, ORIGIN, 200, content.clone()),
+        );
+        let response = response.expect("relayed range");
+        assert_eq!(response.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            response.headers()[axum::http::header::CONTENT_RANGE],
+            format!("bytes 0-9/{}", redacted.len()).as_str(),
+            "the range is measured against the scrubbed file"
+        );
+        let slice = response_body_string(response).await;
+        assert_eq!(slice.as_bytes(), &redacted.as_bytes()[..10]);
+
+        // Owner: byte for byte.
+        let (response, ()) = tokio::join!(
+            read(HeaderMap::new(), RedactionPolicy::None),
+            answer_next_origin_request(&state, &mut opened, ORIGIN, 200, content),
+        );
+        assert_eq!(
+            response_body_string(response.expect("relayed content")).await,
+            body
+        );
+
+        // The per-file diff is scrubbed for an external share too.
+        let diff = serde_json::json!({
+            "path": "deploy.env",
+            "status": "modified",
+            "diff": format!("@@ -1 +1 @@\n-old\n+TOKEN={S2_GITHUB_TOKEN}\n"),
+            "linesAdded": 1,
+            "linesRemoved": 1,
+            "binary": false,
+            "contextLines": 3,
+            "sessionId": SESSION,
+            "baseSnapshot": {"kind": "snapshot", "id": "base", "contentId": "ah1s:base"},
+            "snapshot": {"kind": "snapshot", "id": "head", "contentId": "ah1s:head"},
+        });
+        let (response, ()) = tokio::join!(
+            get_session_file_diff_scoped(
+                &tenant,
+                &state,
+                SESSION.to_string(),
+                "deploy.env".to_string(),
+                SessionFileDiffQuery::default(),
+                RedactionPolicy::SecretsOnly,
+            ),
+            answer_next_origin_request(&state, &mut opened, ORIGIN, 200, diff),
+        );
+        let response = response.expect("relayed diff");
+        assert_eq!(response.status(), StatusCode::OK);
+        let scrubbed = response_body_string(response).await;
+        assert!(
+            !scrubbed.contains(S2_GITHUB_TOKEN) && scrubbed.contains("deploy.env"),
+            "an external share must get the relayed diff scrubbed; body={scrubbed}"
+        );
     }
 
     #[test]

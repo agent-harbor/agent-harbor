@@ -67,6 +67,12 @@ pub struct CredentialHealthReport {
     pub recommendations: Vec<String>,
     /// Any errors encountered during health check
     pub errors: Vec<String>,
+    /// On the LLM proxy's store (the custodian): whether its unattended sync
+    /// runs and the limit view the proxy reads is fresh (decisions Q75 and
+    /// Q86 of `specs/Vault-Account-Registry.md` and
+    /// `specs/Vault-Account-Credentials-Operations.md`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custodian: Option<ah_credentials::account_limits::view::CustodianHealth>,
 }
 
 impl CredentialHealthReport {
@@ -80,6 +86,7 @@ impl CredentialHealthReport {
             accounts: Vec::new(),
             recommendations: Vec::new(),
             errors: Vec::new(),
+            custodian: None,
         }
     }
 
@@ -92,6 +99,7 @@ impl CredentialHealthReport {
             accounts: Vec::new(),
             recommendations: Vec::new(),
             errors: vec![error],
+            custodian: None,
         }
     }
 
@@ -165,6 +173,7 @@ async fn collect_credential_health_for(
                 "No credential storage found. Run 'ah credentials add <agent>' to store credentials.".to_string()
             ],
             errors: Vec::new(),
+            custodian: None,
         };
     }
 
@@ -219,6 +228,7 @@ async fn collect_credential_health_for(
                 "Failed to load the credential registry at {accounts_file}: {classification}. \
                  No account status could be collected."
             )],
+            custodian: None,
         };
     }
 
@@ -235,6 +245,7 @@ async fn collect_credential_health_for(
                 "No credential accounts stored. Run 'ah credentials add <agent>' to add credentials.".to_string()
             ],
             errors: Vec::new(),
+            custodian: None,
         };
     }
 
@@ -320,6 +331,27 @@ async fn collect_credential_health_for(
         }
     }
 
+    // On the LLM proxy's store, the custodian's unattended sync (Q75) and
+    // the limit view it leaves for the proxy (Q86).
+    let custodian = ah_credentials::proxy_store::is_proxy_store(&credentials_config).then(|| {
+        ah_credentials::account_limits::view::custodian_health(&storage_path, chrono::Utc::now())
+    });
+    if let Some(health) = custodian.as_ref().filter(|health| health.needs_attention()) {
+        recommendations.push(format!(
+            "This is the LLM proxy's store: its unattended sync is {} and its limit view is \
+             {}{}. Run `ah credentials sync` as the proxy's user, or check its timer and the \
+             systemd credential agent-harbor.vault-passphrase \
+             (specs/Vault-Account-Registry.md, decision Q75).",
+            health.custodian_sync,
+            health.limit_view.code().unwrap_or("fresh"),
+            health
+                .last_error
+                .as_deref()
+                .map(|error| format!(" (last error: {error})"))
+                .unwrap_or_default(),
+        ));
+    }
+
     CredentialHealthReport {
         storage_accessible: true,
         storage_path: Some(storage_path.display().to_string()),
@@ -327,6 +359,7 @@ async fn collect_credential_health_for(
         accounts: account_statuses,
         recommendations,
         errors: Vec::new(),
+        custodian,
     }
 }
 
@@ -446,6 +479,26 @@ pub fn format_credential_health_human(report: &CredentialHealthReport) -> String
         }
     }
 
+    // The LLM proxy's store: the custodian's unattended sync (Q75) and the
+    // limit view (Q86).
+    if let Some(custodian) = &report.custodian {
+        let indicator = if custodian.needs_attention() {
+            "!".yellow().to_string()
+        } else {
+            "+".green().to_string()
+        };
+        let at = |time: Option<&chrono::DateTime<chrono::Utc>>| {
+            time.map(|time| format!(" (last {})", time.to_rfc3339())).unwrap_or_default()
+        };
+        output.push_str(&format!(
+            "\n  {indicator} LLM proxy store: custodian sync {}{} · limit view {}{}\n",
+            custodian.custodian_sync,
+            at(custodian.custodian_sync_succeeded_at.as_ref()),
+            custodian.limit_view.code().unwrap_or("fresh"),
+            at(custodian.limit_view_written_at.as_ref()),
+        ));
+    }
+
     // Show recommendations
     if !report.recommendations.is_empty() {
         output.push_str("\n  Recommendations:\n");
@@ -510,6 +563,90 @@ mod tests {
             storage_path: Some(storage.path().to_path_buf()),
             ..Default::default()
         }
+    }
+
+    /// Decisions Q75 and Q86: on the LLM proxy's store, `ah health` reports
+    /// whether the custodian's unattended sync runs and the limit view is
+    /// fresh, and recommends a fix when the sync fails; on any other store it
+    /// reports nothing of it.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn health_reports_the_custodians_unattended_sync_on_the_proxy_store() {
+        use ah_credentials::account_limits::view::{
+            CUSTODIAN_SYNC_FORMAT, CustodianSyncRecord, LimitView, write_custodian_sync,
+            write_limit_view,
+        };
+        let storage = tempfile::TempDir::new().expect("credentials storage");
+        let config = fixture_config(&storage);
+        let registry = AccountRegistry::new(config.clone());
+        registry.load().await.expect("registry");
+        registry
+            .add_account(ah_credentials::Account::new(
+                "work".into(),
+                ah_credentials::AgentSoftware::Codex,
+            ))
+            .await
+            .expect("add");
+        registry.save().await.expect("save");
+        let report = collect_credential_health_for(config.clone()).await;
+        assert!(report.custodian.is_none(), "not the proxy's store");
+
+        let device = "0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+        std::fs::create_dir_all(storage.path().join("vault")).unwrap();
+        std::fs::write(
+            storage.path().join("vault/this-device.json"),
+            serde_json::json!({ "version": 1, "id": device }).to_string(),
+        )
+        .unwrap();
+        ah_credentials::proxy_store::mark(storage.path(), device).await.expect("mark");
+        let now = chrono::Utc::now();
+        write_custodian_sync(
+            storage.path(),
+            &CustodianSyncRecord {
+                format: CUSTODIAN_SYNC_FORMAT.into(),
+                last_attempt_at: now,
+                last_success_at: Some(now - chrono::Duration::hours(2)),
+                unlocked_with: Some("systemd-credential".into()),
+                last_error: Some("the systemd credential is refused".into()),
+                limit_view: Some("written".into()),
+            },
+        )
+        .await
+        .unwrap();
+        let report = collect_credential_health_for(config.clone()).await;
+        let custodian = report.custodian.as_ref().expect("the proxy's store");
+        assert_eq!(custodian.custodian_sync, "failing");
+        assert!(
+            report
+                .recommendations
+                .iter()
+                .any(|line| line.contains("unattended sync is failing")),
+            "{:?}",
+            report.recommendations
+        );
+        assert!(format_credential_health_human(&report).contains("custodian sync failing"));
+
+        write_custodian_sync(
+            storage.path(),
+            &CustodianSyncRecord {
+                format: CUSTODIAN_SYNC_FORMAT.into(),
+                last_attempt_at: now,
+                last_success_at: Some(now),
+                unlocked_with: Some("systemd-credential".into()),
+                last_error: None,
+                limit_view: Some("written".into()),
+            },
+        )
+        .await
+        .unwrap();
+        write_limit_view(storage.path(), &LimitView::new(now)).await.unwrap();
+        let report = collect_credential_health_for(config).await;
+        assert_eq!(report.custodian.as_ref().unwrap().custodian_sync, "ok");
+        assert!(
+            !report.recommendations.iter().any(|line| line.contains("unattended sync")),
+            "{:?}",
+            report.recommendations
+        );
     }
 
     /// `ah health` must never echo the credential registry's source, and must

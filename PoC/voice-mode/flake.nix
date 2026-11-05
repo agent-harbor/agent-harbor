@@ -5,6 +5,7 @@
 # it on top of the repository's own shell, which provides the agents' ACP
 # adapters (claude-code-acp, codex-acp, ...) and the Rust toolchain.
 # Python packages are per prototype, managed by uv from each pyproject.toml.
+# Entry scripts enter this shell through ./dev-shell.sh.
 {
   description = "Agent Harbor voice-mode prototypes";
 
@@ -27,15 +28,26 @@
           packages = [
             pkgs.uv # Python environments of every prototype
             pkgs.python312
-            pkgs.livekit # livekit-server --dev (livekit/)
             pkgs.jq
             pkgs.curl
           ]
-          ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [ pkgs.switchaudio-osx ];
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.switchaudio-osx ];
           # PyAudio (pipecat/) and sounddevice (wake-and-voice-id/) need
           # PortAudio at build and run time.
-          buildInputs = [ pkgs.portaudio ];
+          buildInputs = [
+            pkgs.portaudio
+          ]
+          # The Apple SDK the repository's shell pins (nix/devshell.nix,
+          # darwinPackages). Without it this shell's stdenv brings nixpkgs'
+          # default SDK, 14.4, whose setup hook overwrites the repository
+          # shell's DEVELOPER_DIR and SDKROOT (15.5) in every shell layered
+          # over it through `source_up`, so everything built there (PyAudio,
+          # the Rust prototypes) would compile and link against 14.4. An SDK
+          # must be in buildInputs to replace the default; the newest one
+          # present wins (nixpkgs manual, "Darwin (macOS)" platform notes).
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [ pkgs.apple-sdk_15 ];
           shellHook = ''
+            export VOICE_POC_SHELL=voice-mode # checked by ./dev-shell.sh
             export PORTAUDIO_LIB="${pkgs.portaudio}/lib"
             export DYLD_FALLBACK_LIBRARY_PATH="${pkgs.portaudio}/lib''${DYLD_FALLBACK_LIBRARY_PATH:+:$DYLD_FALLBACK_LIBRARY_PATH}"
             export LD_LIBRARY_PATH="${pkgs.portaudio}/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"

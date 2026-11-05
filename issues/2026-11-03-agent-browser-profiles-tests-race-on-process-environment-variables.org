@@ -1,0 +1,80 @@
+#+TITLE: agent-browser-profiles unit tests race on process environment variables: =EnvGuard= sets them without a lock, so =cargo test -p agent-browser-profiles= fails about half the time
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-03
+  :observed_in: agent-harbor @ ee4ffcfae (=crates/agent-browser-profiles/src/lib.rs= is the same at origin/agents c44d55c9c), on m4 (macOS, cargo test's default parallel test threads, CARGO_INCREMENTAL=0)
+  :area: crates/agent-browser-profiles/src/lib.rs, =mod tests= (=EnvGuard= and every test that uses it)
+  :END:
+
+* Observed
+
+  =cargo test -p agent-browser-profiles= at ee4ffcfae (the file as committed,
+  no local change) failed in 3 of 5 runs, and with the one-line VMP-M7 change
+  (an extra path in =typescript_profile_name_checks_match_the_rust_grammar=,
+  which touches no environment) in 4 of 6. Each failure is one or both of
+  these two tests, never the same pair in every run:
+
+  #+begin_example
+  ---- tests::discovery_matches_profile_by_origin_and_username stdout ----
+  thread 'tests::discovery_matches_profile_by_origin_and_username' panicked at crates/agent-browser-profiles/src/lib.rs:984:9:
+  assertion `left == right` failed
+    left: 8
+   right: 1
+
+  failures:
+      tests::discovery_matches_profile_by_origin_and_username
+      tests::resolve_profile_dir_combines_base_and_name
+
+  test result: FAILED. 20 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out
+  #+end_example
+
+  With =-- --test-threads=1= every run passed (22 passed).
+
+  Cause, from the source: =EnvGuard::set= calls =env::set_var= /
+  =env::remove_var= for =AGENT_BROWSER_PROFILES_DIR= and
+  =AGENT_BROWSER_PROFILE= (and =HOME=, =XDG_DATA_HOME=), and its =Drop=
+  restores them, but nothing serialises the tests that use it. Under the
+  default parallel runner one test's guard overwrites or restores another's
+  variables while that test runs, so =resolve_profile_dir= and
+  =discover_profiles= read a base directory that belongs to another test (the
+  =left: 8= above), or the platform default under the real home directory.
+  The process environment is shared by all test threads, and =set_var= is
+  documented as unsafe to call while other threads read the environment
+  (https://doc.rust-lang.org/std/env/fn.set_var.html, "Safety").
+
+* Expected
+
+  Not specified. Proposed: a crate's unit tests pass under =cargo test='s
+  default parallel runner (the repository's test recipes run them that way),
+  and a test that changes process environment variables does not let other
+  tests observe it. Other crates here already do this: =ah-acp-bridge= holds a
+  =static ENV_LOCK: Mutex<()>= for its environment tests, and =ah-agents= uses
+  =serial_test= (=#[serial_test::parallel(env)]=).
+
+* Evidence
+
+  #+begin_example
+  export CARGO_INCREMENTAL=0
+  for i in 1 2 3 4 5; do cargo test -p agent-browser-profiles --lib 2>&1 | grep 'test result'; done
+  cargo test -p agent-browser-profiles -- --test-threads=1
+  #+end_example
+
+  The failure rate depends on scheduling; on a loaded host (m4, 1-minute load
+  40-50) it was 3/5 and 4/6.
+
+* Suggested direction
+
+  Take one crate-level lock for the guard's lifetime (a =static
+  Mutex<()>= held by =EnvGuard=, poison-tolerant), or mark the
+  environment-touching tests =#[serial_test::serial(env)]=. A larger option
+  is to pass the base directory and profile name into the functions under
+  test rather than reading the environment, so most tests need no guard at
+  all; that changes the public API's shape.
+
+* Related
+
+  - milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org, VMP-M7
+    verification =cargo test -p agent-browser-profiles= (where the failures
+    were first seen and attributed to this race).

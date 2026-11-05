@@ -458,12 +458,45 @@ for line in sys.stdin:
             .env("AH_CLAUDE_BINARY", bin.join("claude"))
             .env_remove("AH_SESSION_ID")
             .env_remove("AH_SUPERVISOR_SESSION_ID")
+            .env_remove("AH_NOTIFY_SESSION_ID")
+            .env_remove("AH_PARENT_SESSION_ID")
             .env_remove("IN_AGENT_SHELL")
             .args(args);
         let mut command = tokio::process::Command::from(command);
         command.kill_on_drop(true);
         command
     };
+    // Start the private daemon before the launch is timed. A detached launch
+    // brings the local daemon up before it registers its session
+    // (`detach::register_launch_session`), and on this fixture's empty home
+    // that is a cold start of a debug daemon: both SQLite databases migrated
+    // from genesis and every background subsystem started before it signals
+    // readiness. Measured at 0dac57104 and at its pre-baad940ab baseline
+    // c4dd8fd36 alike, that start is 23-46 s of a 40-56 s launch at load
+    // 70-115, and it grows with load, so under a loaded full suite it alone
+    // could exhaust the launch's 90 s. With the daemon already up the launch
+    // took 4-10 s. The daemon's start is not what this test is about, so it
+    // gets its own, generous budget, and the launch's budget measures the
+    // launch.
+    let warm_up = tokio::time::timeout(
+        Duration::from_secs(300),
+        command(&["session", "list", "--json"]).output(),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "the private daemon did not start within 300 s; daemon log={}",
+            daemon.log_file().display()
+        )
+    })
+    .unwrap();
+    log_output(&log, "daemon warm-up", &warm_up);
+    assert!(
+        warm_up.status.success() && daemon.pid_file().exists(),
+        "the private daemon must be running before the launch is timed: {}; daemon log={}",
+        String::from_utf8_lossy(&warm_up.stderr),
+        daemon.log_file().display()
+    );
     let output = tokio::time::timeout(
         Duration::from_secs(90),
         command(&[
@@ -481,7 +514,14 @@ for line in sys.stdin:
         .output(),
     )
     .await
-    .unwrap()
+    .unwrap_or_else(|_| {
+        panic!(
+            "`ah session new --detach` did not return within 90 s with the daemon already \
+             running; log={} daemon log={}",
+            log.display(),
+            daemon.log_file().display()
+        )
+    })
     .unwrap();
     log_output(&log, "launch", &output);
     assert!(
@@ -622,4 +662,196 @@ for line in sys.stdin:
         String::from_utf8_lossy(&monitor.stderr)
     );
     assert!(String::from_utf8_lossy(&monitor.stdout).contains("session.finished"));
+}
+
+/// How the stand-in agent of [`foreground_exit_reason_case`] ends.
+enum AgentEnd {
+    /// `exit <code>`.
+    Status(u8),
+    /// The agent's shell kills itself with `SIGTERM`.
+    SigTerm,
+}
+
+/// A foreground direct launch (`ah claude`, no `--detach`) whose agent ends
+/// with a failure, measured through `ah session show` and `--json` show and
+/// list: the session settles `failed`, and its `failure_reason` says why
+/// (`specs/REST-Service/API.md` § "List Sessions", `failure_reason`). Before
+/// the fix the only trace was the `[exit] status=N` log line
+/// (`issues/2026-10-31-ah-session-show-gives-no-reason-for-a-session-whose-agent-exited-non-zero.org`).
+///
+/// The agent is a shell script behind `AH_CLAUDE_BINARY`; the daemon is a
+/// private one ([`private_daemon::PrivateDaemon`]).
+async fn foreground_exit_reason_case(name: &str, end: AgentEnd, expected_reason: &str) {
+    let log = std::env::temp_dir().join(format!("{name}-{}.log", uuid::Uuid::new_v4()));
+    std::fs::write(&log, format!("{name}\n")).unwrap();
+    // Short and under /tmp: the private daemon's sockets live below it.
+    let tmp = tempfile::Builder::new().prefix("ah-xr-").tempdir_in("/tmp").unwrap();
+    let work = tmp.path().join("work");
+    let home = tmp.path().join("h");
+    let bin = tmp.path().join("bin");
+    for dir in [&work, &home, &bin] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    initialize_workspace(&work);
+    let daemon = private_daemon::PrivateDaemon::new(&home);
+    let ids = tmp.path().join("session-ids");
+    let ending = match end {
+        AgentEnd::Status(code) => format!("exit {code}"),
+        AgentEnd::SigTerm => "kill -TERM $$; sleep 30".to_string(),
+    };
+    ah_test_process_tree::write_executable(
+        bin.join("claude"),
+        format!(
+            "#!/bin/sh\n\
+             case \"$1\" in --version) echo '2.1.272 (Claude Code)'; exit 0 ;; esac\n\
+             printf '%s\\n' \"$AH_SESSION_ID\" >> {ids}\n\
+             echo 'stand-in agent ending'\n\
+             {ending}\n",
+            ids = ids.display(),
+        ),
+    )
+    .unwrap();
+    let command = |args: &[&str]| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_ah"));
+        daemon.configure(&mut command);
+        command
+            .current_dir(&work)
+            .env("HOME", tmp.path())
+            .env("AH_CLAUDE_BINARY", bin.join("claude"))
+            .env("ANTHROPIC_API_KEY", FAKE_ANTHROPIC_API_KEY)
+            .env_remove("ANTHROPIC_AUTH_TOKEN")
+            .env_remove("ANTHROPIC_API_KEY_FILE")
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .env_remove("AH_CLAUDE_CREDENTIALS_JSON_FILE")
+            .env_remove("AH_SESSION_ID")
+            .env_remove("AH_SUPERVISOR_SESSION_ID")
+            .env_remove("AH_NOTIFY_SESSION_ID")
+            .env_remove("AH_PARENT_SESSION_ID")
+            .env_remove("AH_DETACH_AGENTS")
+            .env_remove("AH_RECORD_OUT_FILE")
+            .env_remove("IN_AGENT_SHELL")
+            .stdin(std::process::Stdio::null())
+            .args(args);
+        let mut command = tokio::process::Command::from(command);
+        command.kill_on_drop(true);
+        command
+    };
+    // The daemon's cold start is not what this case measures; see
+    // `acp_model_error_finishes_session_and_publishes_report_and_monitor_event`.
+    let warm_up = tokio::time::timeout(
+        Duration::from_secs(300),
+        command(&["session", "list", "--json"]).output(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the private daemon did not start; log={}", log.display()))
+    .unwrap();
+    log_output(&log, "daemon warm-up", &warm_up);
+    assert!(
+        warm_up.status.success(),
+        "daemon warm-up failed; log={} daemon log={}",
+        log.display(),
+        daemon.log_file().display()
+    );
+    let launch = tokio::time::timeout(
+        Duration::from_secs(120),
+        command(&[
+            "claude",
+            "--no-viewer",
+            "--no-sandbox",
+            "--working-copy",
+            "in-place",
+            "--fs-snapshots",
+            "disable",
+            "--home-isolation",
+            "host",
+            "--",
+            "--no-such-flag",
+        ])
+        .output(),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the foreground launch did not end; log={}", log.display()))
+    .unwrap();
+    log_output(&log, "launch", &launch);
+    assert!(
+        !launch.status.success(),
+        "a launch whose agent failed must not succeed; log={}",
+        log.display()
+    );
+    let id = std::fs::read_to_string(&ids)
+        .ok()
+        .and_then(|text| text.lines().next().map(str::to_owned))
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| panic!("the stand-in agent never ran; log={}", log.display()));
+
+    // The launch has returned, but the daemon applies the recorder's last
+    // frames asynchronously: poll until the session has settled.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    let show = loop {
+        let output = command(&["session", "show", &id, "--json"]).output().await.unwrap();
+        log_output(&log, "show --json", &output);
+        let show: serde_json::Value =
+            serde_json::from_slice(&output.stdout).unwrap_or(serde_json::Value::Null);
+        if (show["status"] == "failed" && show["failure_reason"].is_string())
+            || tokio::time::Instant::now() >= deadline
+        {
+            break show;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let logs = command(&["session", "logs", &id]).output().await.unwrap();
+    log_output(&log, "logs", &logs);
+    assert_eq!(show["status"], "failed", "{show}; log={}", log.display());
+    assert_eq!(
+        show["failure_reason"].as_str(),
+        Some(expected_reason),
+        "`ah session show --json` must carry why the session failed; log={}",
+        log.display()
+    );
+    let text = command(&["session", "show", &id]).output().await.unwrap();
+    log_output(&log, "show", &text);
+    let text = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        text.lines().any(|line| line == format!("Failure:   {expected_reason}")),
+        "`ah session show` must print the failure reason; log={}",
+        log.display()
+    );
+    let list = command(&["session", "list", "--json"]).output().await.unwrap();
+    log_output(&log, "list --json", &list);
+    let list: serde_json::Value =
+        serde_json::from_slice(&list.stdout).unwrap_or(serde_json::Value::Null);
+    let listed = list["items"]
+        .as_array()
+        .or_else(|| list.as_array())
+        .and_then(|items| items.iter().find(|item| item["id"] == id.as_str()))
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    assert_eq!(
+        listed["failure_reason"].as_str(),
+        Some(expected_reason),
+        "`ah session list --json` must carry why the session failed; log={}",
+        log.display()
+    );
+}
+
+/// An agent that exits with status 1 (an unknown flag, in the issue).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_foreground_launch_whose_agent_exits_non_zero_says_why_it_failed() {
+    foreground_exit_reason_case(
+        "foreground-exit-status",
+        AgentEnd::Status(1),
+        "agent exited with status 1",
+    )
+    .await;
+}
+
+/// An agent ended by `SIGTERM`: the status names the signal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_foreground_launch_whose_agent_is_killed_says_which_signal() {
+    foreground_exit_reason_case(
+        "foreground-exit-signal",
+        AgentEnd::SigTerm,
+        "agent exited with status 143 (SIGTERM)",
+    )
+    .await;
 }

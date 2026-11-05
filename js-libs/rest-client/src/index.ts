@@ -118,6 +118,12 @@ export type {
   StartingPointImageIntentTrackingStatus,
   StartingPointImageGcStatusResponse,
   Session,
+  SessionCacheWarmth,
+  SessionPriority,
+  InboxItem,
+  InboxItemKind,
+  InboxBoostReason,
+  InboxResponse,
   SessionsListResponse,
   VcsConfig,
   CreateSessionRequest,
@@ -250,6 +256,31 @@ export type {
   WorkspaceDetail,
   CreateWorkspaceRequest,
   CatalogWorkspace,
+  OrgAutonomyMode,
+  OrgQuestionAutomationMode,
+  SpendEnvelopeNode,
+  OrgRoleNode,
+  OrgPersonNode,
+  EscalationChainProjection,
+  OracleSessionStatus,
+  OracleLiveStatus,
+  OracleHeartbeatNode,
+  HeartbeatRunStatus,
+  HeartbeatLiveStatus,
+  DepartmentScheduleHeartbeat,
+  CircuitBreakerStateNode,
+  BreakerWindowStatus,
+  CircuitBreakerStatus,
+  OrgChartLiveSources,
+  WorkspaceOrgChartResponse,
+  TemplateOptionNode,
+  TemplateDirectoryNode,
+  TemplateRoleNode,
+  TemplateScheduleNode,
+  TemplateTriggerNode,
+  TemplateEscalationNode,
+  WorkspaceTemplateExtension,
+  WorkspaceTemplateCatalogResponse,
   ConfigurationFragment,
   EnrollWorkspaceRequest,
   SessionConfiguration,
@@ -384,6 +415,16 @@ export type {
   KeepSignedInCapability,
   IssuedTokenCapability,
   LoginCapabilitiesResponse,
+  OnboardingMethodKind,
+  OnboardingCredentialKind,
+  OnboardingCustody,
+  OnboardingField,
+  OnboardingMethod,
+  LoginProviderSummary,
+  LoginProvidersResponse,
+  CreateAccountRequest,
+  AccountProbeView,
+  CreateAccountResponse,
   // Session-Sharing M9 moderated-driving (suggest-and-approve) types
   SuggestionStatus,
   Suggestion,
@@ -651,6 +692,8 @@ export type {
   Participant,
   RosterEntry,
   SessionParticipantsResponse,
+  SessionAttachment,
+  AttachmentRole,
   DowngradeParticipantRequest,
   // EX13 — per-Extra options schema + editor surface
   ExtraOptionType,
@@ -682,6 +725,7 @@ export type {
   AccountLimitCollector,
   AccountLimitRefusedRequest,
   AccountLimits,
+  AccountSubscriptionView,
   AccountCredentialSummary,
   AccountRefreshing,
   AccountRefreshAttempt,
@@ -690,6 +734,11 @@ export type {
   AccountLimitsRefreshRecorded,
   AccountResetCredits,
   AccountPacing,
+  AccountLimitEta,
+  AccountLimitEtas,
+  AccountFiveHourLimit,
+  AccountFiveHourEvidence,
+  AccountPlan,
   AccountLimitsList,
   AccountLimitsSyncStatus,
   AccountLimitSyncWindow,
@@ -707,6 +756,18 @@ export type {
   AccountLimitsRefreshResult,
   AccountLimitsRefreshStarted,
   AccountLimitsRefreshFinished,
+  AccountLimitObservationsBatch,
+  AccountLimitObservationsAck,
+  AccountCredentialFactsUpload,
+  AccountLimitsRoster,
+  AccountLimitsRosterAccount,
+  AccountLimitsDeviceStatus,
+  AccountLimitsDeviceCollector,
+  AccountLimitsDeviceRefreshing,
+  AccountLimitsDeviceRefreshRecord,
+  AccountLimitsDeviceStatusUpdated,
+  AccountLimitsView,
+  AccountLimitsRefreshPushed,
 } from './types.js';
 
 // EX16 — the removal → disabled fail-safe render model (disabled card + badge)
@@ -733,6 +794,18 @@ export type {
 
 // The disclaimer every derived mockup carries (Design-First M4)
 export { DERIVED_MOCKUP_DISCLAIMER } from './types.js';
+export { SESSION_PRIORITIES } from './types.js';
+
+// Self-Hosted-Fleet M14 — launching on a connected server through the daemon
+export { TASK_EXECUTOR_LABEL, TASK_SERVER_LABEL, sessionOrigin } from './types.js';
+export type {
+  FleetExecutor,
+  FleetExecutorsResponse,
+  FleetServer,
+  FleetServersResponse,
+  RequiredFeatureRequest,
+  SessionOrigin,
+} from './types.js';
 
 // Re-export type guards for session events
 export {
@@ -756,3 +829,30 @@ export {
   isAgentQuestionEvent,
   isLinkSpansEvent,
 } from './types.js';
+
+// LLM traffic visualizer (specs/LLM-Traffic-Visualizer.md)
+export { LLM_TRAFFIC_SSE_EVENTS, llmTrafficFilterQuery } from './llm-traffic.js';
+export type {
+  LlmTrafficApi,
+  LlmTrafficBlock,
+  LlmTrafficBlockKind,
+  LlmTrafficBodies,
+  LlmTrafficCapNotice,
+  LlmTrafficConversation,
+  LlmTrafficExchangeDetail,
+  LlmTrafficExchangeSummary,
+  LlmTrafficExportFormat,
+  LlmTrafficFilter,
+  LlmTrafficLinks,
+  LlmTrafficList,
+  LlmTrafficMessage,
+  LlmTrafficParsedResponse,
+  LlmTrafficPart,
+  LlmTrafficState,
+  LlmTrafficThread,
+  LlmTrafficThreadKind,
+  LlmTrafficTimingPrecision,
+  LlmTrafficToolCall,
+  LlmTrafficUsage,
+  TerminalAtMoment,
+} from './llm-traffic.js';

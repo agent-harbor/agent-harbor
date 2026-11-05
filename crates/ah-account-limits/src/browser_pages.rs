@@ -30,11 +30,13 @@
 //! different is one added variant, never a guessed reading.
 
 use ah_breakage_report::{ChangedField, Expected, FieldPath, Observed};
+use ah_domain_types::model_defaults::identifiers;
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::bodies::{BodyWindow, UsageEndpoint, read_usage_value};
 use crate::breakage::{ClassMapping, DriftDetail};
+use crate::five_hour_limit::{FiveHourSignal, FiveHourVerdict};
 use crate::headers::{ObservedAccount, parse_reset_time_ms, status_from_used_percent};
 use crate::model::{
     FIVE_HOURS_SECONDS, LimitProvider, LimitSource, ObservationId, ResetBasis, SEVEN_DAYS_SECONDS,
@@ -158,6 +160,15 @@ impl BrowserService {
                     id: "claude_json_v1",
                     recognise: claude_json_recognise,
                     parse: claude_json_parse,
+                },
+                // Milestone AL50 (*U*): the same JSON with neither
+                // `five_hour` nor `seven_day`, its windows in `limits[]`
+                // only (the body variant `v2`). An empty `limits[]` is "no
+                // subscription windows", a successful read with no window.
+                Variant {
+                    id: "claude_json_v2",
+                    recognise: claude_json_v2_recognise,
+                    parse: claude_json_v2_parse,
                 },
                 Variant {
                     id: "claude_dom_meters_v1",
@@ -465,6 +476,17 @@ fn claude_json_recognise(reading: &PageReading<'_>) -> bool {
     })
 }
 
+/// `claude_json_v2` (milestone AL50): the anchors of the body variant `v2`,
+/// neither `five_hour` nor `seven_day` and a `limits` array, so that a
+/// capture matches exactly one of `claude_json_v1` and `claude_json_v2`.
+fn claude_json_v2_recognise(reading: &PageReading<'_>) -> bool {
+    json_object(reading).is_some_and(|members| {
+        !members.contains_key("five_hour")
+            && !members.contains_key("seven_day")
+            && members.get("limits").is_some_and(Value::is_array)
+    })
+}
+
 fn chatgpt_json_recognise(reading: &PageReading<'_>) -> bool {
     json_object(reading).is_some_and(|members| {
         members.contains_key("plan_type") && members.contains_key("rate_limit")
@@ -558,6 +580,15 @@ fn json_body_parse(
     endpoint: UsageEndpoint,
     reading: &PageReading<'_>,
 ) -> PageField<Vec<PageWindow>> {
+    Ok(non_empty(json_body_windows(endpoint, reading)?)?)
+}
+
+/// [`json_body_parse`] without its [`non_empty`] rule: every window of the
+/// in-page JSON, none at all included.
+fn json_body_windows(
+    endpoint: UsageEndpoint,
+    reading: &PageReading<'_>,
+) -> PageField<Vec<PageWindow>> {
     let PageReading::Json { body, now_ms } = reading else {
         return Err(FieldClass::MissingField.into());
     };
@@ -565,13 +596,19 @@ fn json_body_parse(
         VariantError::Parse { class, field, .. } => ParseFailure { class, field },
         VariantError::UnknownVariant { .. } => FieldClass::TypeMismatch.into(),
     })?;
-    Ok(non_empty(
-        windows.into_iter().map(PageWindow::from_body).collect(),
-    )?)
+    Ok(windows.into_iter().map(PageWindow::from_body).collect())
 }
 
 fn claude_json_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
     json_body_parse(UsageEndpoint::AnthropicOauthUsage, reading)
+}
+
+/// `claude_json_v2` (milestone AL50): the body variant `v2`'s reading, with
+/// no window a successful read ("no subscription windows": the spec relaxes
+/// [`non_empty`] for this variant only). The collector then records no row
+/// and no marker, and the account's earlier rows stay.
+fn claude_json_v2_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
+    json_body_windows(UsageEndpoint::AnthropicOauthUsage, reading)
 }
 
 fn chatgpt_json_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
@@ -763,7 +800,50 @@ fn grok_json_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
 }
 
 fn claude_dom_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
-    dom_parse(reading, claude_meter_scope)
+    let mut windows = dom_parse(reading, claude_meter_scope)?;
+    if let Some(verdict) = claude_page_five_hour_verdict(&windows) {
+        windows.push(PageWindow {
+            route: PageRoute::Dom,
+            window_kind: WindowKind::Other,
+            scope: FiveHourSignal::UsagePage.scope().to_string(),
+            label: Some(verdict.as_str().to_string()),
+            used_percent: None,
+            used: None,
+            limit_value: None,
+            unit: None,
+            status: WindowStatus::Ok,
+            reset_at_ms: None,
+            reset_basis: ResetBasis::Absolute,
+            window_seconds: None,
+        });
+    }
+    Ok(windows)
+}
+
+/// What the claude.ai Settings > Usage page's meters say about the account's
+/// 5-hour limit (milestone AL48; spec § "Accounts with no 5-hour limit",
+/// signal (b)): the "Current session" bar (a meter of the 5-hour length, the
+/// account-wide `rolling_5h` window) is **present**: the account is still
+/// 5-hour limited. No such meter while the page drew an account-wide weekly
+/// meter is **absent**: per the provider's announcement, a verified account.
+/// Anything else is no evidence: only per-model meters, or a meter of a
+/// length no kind names (`other`), which could be the session bar drawn with
+/// another length, so the page cannot be said to lack it.
+fn claude_page_five_hour_verdict(windows: &[PageWindow]) -> Option<FiveHourVerdict> {
+    let account_wide = |kind| {
+        windows
+            .iter()
+            .any(|window| window.window_kind == kind && window.scope.is_empty())
+    };
+    if account_wide(WindowKind::Rolling5h) {
+        Some(FiveHourVerdict::Present)
+    } else if account_wide(WindowKind::Weekly)
+        && !windows.iter().any(|window| window.window_kind == WindowKind::Other)
+    {
+        Some(FiveHourVerdict::Absent)
+    } else {
+        None
+    }
 }
 
 fn plain_dom_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
@@ -781,10 +861,10 @@ fn cursor_dom_parse(reading: &PageReading<'_>) -> PageField<Vec<PageWindow>> {
 /// scopes: `opus`, `sonnet`).
 fn claude_meter_scope(label: &str) -> String {
     let lowered = label.to_ascii_lowercase();
-    if lowered.contains("opus") {
-        "opus".to_string()
-    } else if lowered.contains("sonnet") {
-        "sonnet".to_string()
+    if lowered.contains(identifiers::OPUS) {
+        identifiers::OPUS.to_string()
+    } else if lowered.contains(identifiers::SONNET) {
+        identifiers::SONNET.to_string()
     } else {
         String::new()
     }

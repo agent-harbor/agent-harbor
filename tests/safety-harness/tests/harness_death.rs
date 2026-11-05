@@ -74,6 +74,41 @@ const READY_BOUND: Duration = Duration::from_secs(60);
 /// `agent-harbor-sandbox-setup` and the workload shell as survivors.
 #[test]
 fn a_harness_killed_mid_case_leaves_no_sandbox_running() {
+    run_harness_and_end_it(HarnessEnd::Killed);
+}
+
+/// A harness test that **fails** mid-case (panics, so its destructors run)
+/// must not leave its sandbox running either. The workload's standard input
+/// is held by this parent, so only the harness's own teardown can end it.
+#[test]
+fn a_harness_that_fails_mid_case_leaves_no_sandbox_running() {
+    run_harness_and_end_it(HarnessEnd::Panics);
+}
+
+/// A harness test that **crashes** mid-case (`abort()`: no destructor, no
+/// handler — a self-inflicted `SIGKILL`) must not either: the parent-death
+/// chain ends the sandbox.
+#[test]
+fn a_harness_that_crashes_mid_case_leaves_no_sandbox_running() {
+    run_harness_and_end_it(HarnessEnd::Aborts);
+}
+
+/// How the child harness ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HarnessEnd {
+    /// This test `SIGKILL`s it.
+    Killed,
+    /// It panics on its own once its case is running.
+    Panics,
+    /// It aborts on its own once its case is running.
+    Aborts,
+}
+
+/// Set for the child only: how it ends (`panic`, `abort`; empty: wait to be
+/// killed).
+const CHILD_END_ENV: &str = "AH_SAFETY_HARNESS_DEATH_CHILD_END";
+
+fn run_harness_and_end_it(end: HarnessEnd) {
     let scratch = Scratch::new("sl7-death-");
     let subreaper = Subreaper::acquire().expect("become a child subreaper");
     let mut cleanup = Cleanup {
@@ -90,6 +125,14 @@ fn a_harness_killed_mid_case_leaves_no_sandbox_running() {
     let child = Command::new(std::env::current_exe().expect("this test binary"))
         .args([CHILD_TEST, "--exact", "--include-ignored", "--nocapture"])
         .env(CHILD_DIR_ENV, &scratch.path)
+        .env(
+            CHILD_END_ENV,
+            match end {
+                HarnessEnd::Killed => "",
+                HarnessEnd::Panics => "panic",
+                HarnessEnd::Aborts => "abort",
+            },
+        )
         // The workload's standard input; see `WORKLOAD`.
         .stdin(Stdio::piped())
         .stdout(std::fs::File::create(scratch.path.join("child.out")).expect("child.out"))
@@ -134,9 +177,31 @@ fn a_harness_killed_mid_case_leaves_no_sandbox_running() {
          workload): {described}"
     );
 
-    // The harness dies without running any code of its own.
-    child.kill().expect("SIGKILL the child harness");
-    child.wait().expect("collect the child harness");
+    if end != HarnessEnd::Killed {
+        std::fs::write(scratch.path.join("go"), b"").expect("tell the child to end");
+    }
+    if end == HarnessEnd::Killed {
+        // The harness dies without running any code of its own.
+        child.kill().expect("SIGKILL the child harness");
+        child.wait().expect("collect the child harness");
+    } else {
+        // It ends itself; the case's sandbox may not outlive it.
+        let deadline = Instant::now() + READY_BOUND;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll the child harness") {
+                break status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the child harness did not end by itself ({end:?})"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        assert!(
+            !status.success(),
+            "the child harness was meant to fail ({end:?}): {status}"
+        );
+    }
 
     let deadline = Instant::now() + SURVIVOR_BOUND;
     let survivors = loop {
@@ -159,7 +224,7 @@ fn a_harness_killed_mid_case_leaves_no_sandbox_running() {
 /// The harness the parent kills. Ignored, because it only means something as
 /// that parent's child, and a no-op without [`CHILD_DIR_ENV`].
 #[test]
-#[ignore = "the child process of a_harness_killed_mid_case_leaves_no_sandbox_running"]
+#[ignore = "the child process of the a_harness_*_mid_case_leaves_no_sandbox_running tests"]
 fn child_runs_a_case_until_it_is_killed() {
     let Some(dir) = std::env::var_os(CHILD_DIR_ENV).map(PathBuf::from) else {
         return;
@@ -197,6 +262,22 @@ fn child_runs_a_case_until_it_is_killed() {
     let mut ready = std::fs::File::create(dir.join("ready")).expect("ready");
     writeln!(ready, "{}", workload.id()).expect("write ready");
     drop(ready);
+
+    let end = std::env::var(CHILD_END_ENV).unwrap_or_default();
+    if !end.is_empty() {
+        // Let the parent look at the running sandbox first.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !dir.join("go").exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    match end.as_str() {
+        // A failing test: the case and the harness are dropped as it unwinds.
+        "panic" => panic!("the child harness fails mid-case, as asked"),
+        // A crash: nothing of this process runs any more.
+        "abort" => std::process::abort(),
+        _ => {}
+    }
 
     // Wait to be killed. Bounded, so a parent that never kills does not
     // leave this running; the case then reaps its tree on drop.

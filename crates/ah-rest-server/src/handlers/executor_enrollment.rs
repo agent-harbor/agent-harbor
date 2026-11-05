@@ -368,6 +368,8 @@ pub async fn mint_bootstrap_token(
         project_id: req.project_id,
         feature_set_hint: Vec::new(),
         expires_at: Some(expires_at),
+        session: None,
+        managed: None,
     }) {
         Ok(minted) => minted,
         Err(error) => {
@@ -996,6 +998,8 @@ pub async fn self_enroll(
         project_id: None,
         feature_set_hint: Vec::new(),
         expires_at: Some(expires_at),
+        session: None,
+        managed: None,
     }) {
         Ok(minted) => minted,
         Err(error) => {
@@ -1439,6 +1443,11 @@ pub async fn enroll(
 
     match req.method.as_str() {
         "jwt_token" => handle_jwt(service, req).await,
+        // Executor-Enrollment §3.7 "Renewal": an enrolled executor renews its
+        // SVID, proving possession of the current key.
+        ah_executor_control_proto::svid_renewal::SVID_RENEWAL_METHOD => {
+            handle_svid_renewal(service, req).await
+        }
         "iid_aws" => handle_aws_iid(service, req).await,
         // SC13: GCP + Azure IID handlers (structural verification, see
         // the iid.rs module-level docs on the simplified wire shape).
@@ -1539,17 +1548,227 @@ async fn handle_jwt(service: EnrollmentService, req: EnrollRequest) -> axum::res
     // Best-effort prune: ~1% of consumes drop rows older than 24h.
     maybe_prune_jtis(&service, now).await;
 
+    // Executor-Enrollment §3.1.1: a per-session VM's token binds its SVID to
+    // the session. The scope is the server-minted token's, never the request's.
+    let session = match claims.session_scope() {
+        Ok(session) => session,
+        Err(error) => {
+            warn!(error = %error, "bootstrap enrollment token rejected");
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "bootstrap token is invalid",
+            );
+        }
+    };
+
+    // Executor-Enrollment §3.1.1, K2, decision D4: a managed host's class is
+    // the platform-minted token's, never the request's or the host's `Hello`.
+    let managed = match claims.managed_class() {
+        Ok(managed) => managed,
+        Err(error) => {
+            warn!(error = %error, "bootstrap enrollment token rejected");
+            return err(
+                StatusCode::UNAUTHORIZED,
+                "invalid_token",
+                "bootstrap token is invalid",
+            );
+        }
+    };
+
     // OT5: the bootstrap token carries the team scope (NULL ⇒ org-enrolled). The
     // token was minted only after membership verification, so the claim is trusted.
-    issue_svid_for(
+    issue_scoped_svid(
         service,
         &claims.vm_id,
         &claims.org_id,
         claims.team_id.as_deref(),
         claims.owner_user_id.as_deref(),
         claims.project_id.as_deref(),
+        session,
+        managed,
     )
     .await
+}
+
+/// The proof of an SVID renewal (`method = "svid_renewal"`;
+/// Executor-Enrollment §3.7, "Renewal").
+#[derive(Debug, Clone, Deserialize)]
+struct SvidRenewalProof {
+    /// The current leaf certificate (PEM).
+    cert_pem: String,
+    /// The organization the current SVID authorizes.
+    org_id: String,
+    /// When the executor signed the renewal statement (Unix seconds).
+    signed_at: i64,
+    /// The signature over the renewal statement with the current key
+    /// (base64 of the ASN.1 DER ECDSA signature).
+    signature: String,
+}
+
+/// `POST /api/v1/executors/enroll` with `method = "svid_renewal"`: renew an
+/// enrolled executor's SVID (Executor-Enrollment §3.7, "Renewal", and
+/// §3.1.1).
+///
+/// The request carries no bearer: what authorizes it is the key of the SVID
+/// being renewed. The leaf must chain to this server's executor CA and still
+/// be valid, the signature over the renewal statement
+/// ([`ah_executor_control_proto::svid_renewal`]) must verify with the leaf's
+/// own public key and be fresh, and the serial must be an active issuance of
+/// the named organization for the leaf's SPIFFE id, read in that
+/// organization's signed transaction. The proof is then spent (the
+/// `enrollment_jtis` store), so a replay renews nothing, and a new leaf is
+/// issued for the same identity with the same scope
+/// ([`rotate_svid_by_serial`]). Every refusal answers the same
+/// `401 renewal_refused`; the reason is audited here.
+async fn handle_svid_renewal(
+    service: EnrollmentService,
+    req: EnrollRequest,
+) -> axum::response::Response {
+    use ah_executor_control_proto::svid_renewal;
+    use x509_parser::prelude::FromDer as _;
+
+    let proof: SvidRenewalProof = match serde_json::from_value(req.proof.clone()) {
+        Ok(proof) => proof,
+        Err(error) => {
+            return err(
+                StatusCode::BAD_REQUEST,
+                "invalid_proof",
+                format!("malformed svid_renewal proof: {error}"),
+            );
+        }
+    };
+    let refused = |reason: &str| {
+        warn!(
+            target: "ah_audit",
+            event = "executor_svid_renewal_refused",
+            org_id = %proof.org_id,
+            reason = %reason,
+            "refused an executor SVID renewal"
+        );
+        err(
+            StatusCode::UNAUTHORIZED,
+            svid_renewal::SVID_RENEWAL_REFUSED_CODE,
+            "the SVID renewal was refused",
+        )
+    };
+    let now = chrono::Utc::now().timestamp();
+    if !svid_renewal::is_fresh(proof.signed_at, now) {
+        return refused("the renewal was not signed within the freshness window");
+    }
+    let Some(leaf_der) = rustls_pemfile::certs(&mut proof.cert_pem.as_bytes())
+        .next()
+        .and_then(Result::ok)
+    else {
+        return refused("the renewal carries no certificate");
+    };
+    let Ok((_, leaf)) = x509_parser::certificate::X509Certificate::from_der(leaf_der.as_ref())
+    else {
+        return refused("the renewal certificate does not parse");
+    };
+    // The leaf must be one this server's CA signed: a self-made certificate
+    // that merely repeats a known serial proves nothing.
+    let ca_der = service.svid_issuer.ca_cert_der();
+    let Ok((_, ca)) = x509_parser::certificate::X509Certificate::from_der(&ca_der) else {
+        return refused("the executor CA certificate does not parse");
+    };
+    if leaf.verify_signature(Some(ca.public_key())).is_err() {
+        return refused("the renewal certificate is not signed by this server's executor CA");
+    }
+    if !leaf.validity().is_valid() {
+        return refused("the renewal certificate is not valid now");
+    }
+    let Some(spiffe_id) = leaf.subject_alternative_name().ok().flatten().and_then(|san| {
+        san.value.general_names.iter().find_map(|name| match name {
+            x509_parser::extensions::GeneralName::URI(uri) if uri.starts_with("spiffe://") => {
+                Some(uri.to_string())
+            }
+            _ => None,
+        })
+    }) else {
+        return refused("the renewal certificate carries no SPIFFE id");
+    };
+    let serial_hex = leaf.raw_serial_as_string().to_ascii_lowercase().replace(':', "");
+    let Ok(signature) = B64.decode(proof.signature.trim()) else {
+        return refused("the renewal signature is not base64");
+    };
+    if !svid_renewal::verify(
+        &leaf.public_key().subject_public_key.data,
+        &serial_hex,
+        &proof.org_id,
+        proof.signed_at,
+        &signature,
+    ) {
+        return refused("the renewal signature does not verify with the certificate's key");
+    }
+    // Spend the proof before anything is issued for it. What is spent is the
+    // signed statement (serial, organization, signing time), not the
+    // signature bytes: an ECDSA signature is malleable, since `(r, n - s)`
+    // verifies wherever `(r, s)` does (SEC 1 v2 §4.1.4,
+    // <https://www.secg.org/sec1-v2.pdf>), and `ring` accepts both. Keyed on
+    // the signature, one observed proof would renew twice.
+    let proof_key = {
+        use sha2::{Digest, Sha256};
+        format!(
+            "svid-renewal:{}",
+            hex::encode(Sha256::digest(svid_renewal::signing_input(
+                &serial_hex,
+                &proof.org_id,
+                proof.signed_at,
+            )))
+        )
+    };
+    if let Err(response) = consume_single_use(
+        &service,
+        &proof_key,
+        proof.signed_at + svid_renewal::SVID_RENEWAL_FRESHNESS_SECS,
+        &serial_hex,
+    )
+    .await
+    {
+        if response.status() == StatusCode::CONFLICT {
+            return refused("the renewal proof was already used");
+        }
+        return response;
+    }
+    match rotate_svid_for_identity(&service, &proof.org_id, &serial_hex, Some(&spiffe_id)).await {
+        Ok((svid, row)) => {
+            info!(
+                target: "ah_audit",
+                event = "executor_svid_renewed",
+                org_id = %row.tenant,
+                executor_id = %row.vm_id,
+                serial = %serial_hex,
+                renewed_serial = %svid.serial_hex,
+                session_scoped = row.session.is_some(),
+                "renewed an executor SVID"
+            );
+            (
+                StatusCode::OK,
+                Json(EnrollResponse {
+                    spiffe_id: row.spiffe_id,
+                    cert_pem: svid.cert_pem.clone(),
+                    key_pem: svid.key_pem.clone(),
+                    ca_cert_pem: svid.ca_cert_pem.clone(),
+                    serial_hex: svid.serial_hex.clone(),
+                    not_after_unix: svid.not_after_unix,
+                    org_id: row.tenant,
+                    project_id: row.project,
+                    vm_id: row.vm_id,
+                }),
+            )
+                .into_response()
+        }
+        Err(RotationError::Internal(error)) => {
+            warn!(error = %error, "SVID renewal failed");
+            err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                "the SVID renewal could not be completed",
+            )
+        }
+        Err(other) => refused(&other.to_string()),
+    }
 }
 
 async fn handle_gcp_iid(
@@ -1910,22 +2129,6 @@ async fn bind_aws_proof(
     consume_single_use(service, &key, store_exp, instance_id).await
 }
 
-/// Record one issued SVID in the signed transaction of its own organization
-/// (`row.tenant`). On the hosted backend `issued_svids` is forced row-level
-/// security keyed on `tenant`: the request role may write a row only for the
-/// organization its transaction is signed for, and the organization here is
-/// the server-verified one (the bootstrap token's claim or the attested
-/// document), never the redeeming request's.
-async fn record_issued_in_org(
-    service: &EnrollmentService,
-    row: &IssuedSvidRow,
-) -> ah_local_db::Result<()> {
-    let mut tx = service.db.begin_tenant_tx(&row.tenant).await?;
-    IssuedSvidStore::record_issued_on(&mut tx, row).await?;
-    tx.commit().await?;
-    Ok(())
-}
-
 /// [`IssuedSvidStore::latest_valid_for_tenant_and_vm_on`] in `org_id`'s signed
 /// transaction.
 async fn latest_valid_svid_in_org(
@@ -1966,8 +2169,119 @@ async fn issue_svid_for(
     owner_user_id: Option<&str>,
     project_id: Option<&str>,
 ) -> axum::response::Response {
+    issue_scoped_svid(
+        service,
+        vm_id,
+        org_id,
+        team_id,
+        owner_user_id,
+        project_id,
+        None,
+        None,
+    )
+    .await
+}
+
+/// The lifetime of an SVID issued at `now_unix` for `session` (Executor-Enrollment
+/// §3.1.1, K2, decision D5): the ordinary `ttl_secs`, capped at the session's
+/// hard deadline. `None` when the deadline has been reached: no SVID, first or
+/// renewed, is issued for a session past it.
+fn svid_lifetime_secs(
+    ttl_secs: i64,
+    session: Option<&ah_local_db::SvidSessionScope>,
+    now_unix: i64,
+) -> Option<i64> {
+    match session.and_then(|session| session.deadline) {
+        None => Some(ttl_secs),
+        Some(deadline) if deadline <= now_unix => None,
+        Some(deadline) => Some(ttl_secs.min(deadline - now_unix)),
+    }
+}
+
+/// Why a new issuance was not recorded.
+enum IssuanceRefusal {
+    /// The executor id already has a live issuance of another kind (scope or
+    /// class) in its organization (Executor-Enrollment §3.1.1).
+    ExecutorIdInUse,
+    Store(ah_local_db::Error),
+}
+
+/// Record `row` in the signed transaction of its own organization
+/// (`row.tenant`), unless its executor id holds a live issuance of the other
+/// scope there: one executor id is one kind of identity, so a per-session VM
+/// never takes over a pool executor's id (and its leases, presence and
+/// commands), nor the other way round (Executor-Enrollment §3.1.1).
+///
+/// On the hosted backend `issued_svids` is forced row-level security keyed on
+/// `tenant`: the request role may write a row only for the organization its
+/// transaction is signed for, and the organization here is the
+/// server-verified one (the bootstrap token's claim or the attested
+/// document), never the redeeming request's. The check and the insert share
+/// the transaction.
+async fn record_issued_unless_scope_conflict(
+    service: &EnrollmentService,
+    row: &IssuedSvidRow,
+) -> Result<(), IssuanceRefusal> {
+    let mut tx = service.db.begin_tenant_tx(&row.tenant).await.map_err(IssuanceRefusal::Store)?;
+    // Two redemptions of one executor id with different scopes must not both
+    // pass the check below before either inserts.
+    IssuedSvidStore::lock_identity_on(&mut tx, &row.tenant, &row.vm_id)
+        .await
+        .map_err(IssuanceRefusal::Store)?;
+    let conflict = IssuedSvidStore::has_live_issuance_of_other_kind_on(
+        &mut tx,
+        &row.tenant,
+        &row.vm_id,
+        row.session.is_some(),
+        row.managed.is_some(),
+        row.issued_at,
+    )
+    .await
+    .map_err(IssuanceRefusal::Store)?;
+    if conflict {
+        return Err(IssuanceRefusal::ExecutorIdInUse);
+    }
+    IssuedSvidStore::record_issued_on(&mut tx, row)
+        .await
+        .map_err(IssuanceRefusal::Store)?;
+    tx.commit().await.map_err(|error| IssuanceRefusal::Store(error.into()))?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn issue_scoped_svid(
+    service: EnrollmentService,
+    vm_id: &str,
+    org_id: &str,
+    team_id: Option<&str>,
+    owner_user_id: Option<&str>,
+    project_id: Option<&str>,
+    session: Option<ah_local_db::SvidSessionScope>,
+    managed: Option<ah_local_db::ManagedExecutorClass>,
+) -> axum::response::Response {
     let spiffe_id = service.spiffe_id_for_vm(vm_id);
-    let issued = match service.svid_issuer.issue_leaf(&spiffe_id, &[], service.svid_ttl_secs) {
+    // Executor-Enrollment §3.1.1, K2, decision D5: a session-scoped SVID never
+    // outlives its session's deadline, and none is issued past it.
+    let Some(lifetime_secs) = svid_lifetime_secs(
+        service.svid_ttl_secs,
+        session.as_ref(),
+        chrono::Utc::now().timestamp(),
+    ) else {
+        warn!(
+            target: "ah_audit",
+            event = "executor_enrollment_refused",
+            org_id = %org_id,
+            executor_id = %vm_id,
+            reason = "the session's deadline has passed",
+            "refused to issue a session-scoped SVID past its session's deadline"
+        );
+        return err(
+            StatusCode::UNAUTHORIZED,
+            "session_deadline_passed",
+            "the session this token enrolls for has reached its deadline",
+        );
+    };
+    let issued = match service.svid_issuer.issue_leaf(&spiffe_id, &[], lifetime_secs) {
         Ok(s) => s,
         Err(e) => {
             warn!(error = %e, "svid_issuer.issue_leaf failed");
@@ -1994,14 +2308,36 @@ async fn issue_svid_for(
         issued_at: now_unix,
         expires_at: issued.not_after_unix,
         revoked_at: None,
+        session,
+        // D4: the platform-minted token's class, recorded with the identity.
+        managed,
     };
-    if let Err(e) = record_issued_in_org(&service, &row).await {
-        warn!(error = %e, "failed to persist issued SVID row");
-        return err(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "store_error",
-            e.to_string(),
-        );
+    match record_issued_unless_scope_conflict(&service, &row).await {
+        Ok(()) => {}
+        Err(IssuanceRefusal::ExecutorIdInUse) => {
+            warn!(
+                target: "ah_audit",
+                event = "executor_enrollment_refused",
+                org_id = %org_id,
+                executor_id = %vm_id,
+                reason = "the executor id holds a live identity of another kind",
+                "refused an enrollment whose executor id is already another kind of identity"
+            );
+            return err(
+                StatusCode::CONFLICT,
+                "executor_id_in_use",
+                "this executor id already belongs to another kind of executor identity in this \
+                 organization",
+            );
+        }
+        Err(IssuanceRefusal::Store(e)) => {
+            warn!(error = %e, "failed to persist issued SVID row");
+            return err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "store_error",
+                e.to_string(),
+            );
+        }
     }
 
     debug!(
@@ -2204,23 +2540,81 @@ pub async fn rotate_svid_by_serial(
     tenant: &str,
     serial_hex: &str,
 ) -> Result<Arc<crate::enrollment::svid::IssuedSvid>, RotationError> {
+    rotate_svid_for_identity(service, tenant, serial_hex, None)
+        .await
+        .map(|(svid, _)| svid)
+}
+
+/// [`rotate_svid_by_serial`], also requiring the issuance to be for
+/// `expected_spiffe_id` when one is given, and returning the new issuance
+/// row with the new leaf.
+async fn rotate_svid_for_identity(
+    service: &EnrollmentService,
+    tenant: &str,
+    serial_hex: &str,
+    expected_spiffe_id: Option<&str>,
+) -> Result<(Arc<crate::enrollment::svid::IssuedSvid>, IssuedSvidRow), RotationError> {
     let mut tx = service
         .db
         .begin_tenant_tx(tenant)
         .await
         .map_err(|e| RotationError::Internal(e.to_string()))?;
+    let found = IssuedSvidStore::get_by_serial_for_tenant_on(&mut tx, tenant, serial_hex)
+        .await
+        .map_err(|e| RotationError::Internal(e.to_string()))?
+        .ok_or(RotationError::UnknownSerial)?;
+    // Serialize with every revocation of this identity (and, for a
+    // session-scoped one, with its session's teardown), then read the row
+    // again under the lock: a revocation that committed while this request
+    // waited is seen, and one that comes later revokes the serial issued here
+    // too ([`IssuedSvidStore::lock_identity_on`]). The identity is locked
+    // before the session, the order every caller uses.
+    IssuedSvidStore::lock_identity_on(&mut tx, tenant, &found.vm_id)
+        .await
+        .map_err(|e| RotationError::Internal(e.to_string()))?;
+    if let Some(session) = found.session.as_ref() {
+        IssuedSvidStore::lock_session_on(&mut tx, tenant, &session.session_id)
+            .await
+            .map_err(|e| RotationError::Internal(e.to_string()))?;
+    }
     let record = IssuedSvidStore::get_by_serial_for_tenant_on(&mut tx, tenant, serial_hex)
         .await
         .map_err(|e| RotationError::Internal(e.to_string()))?
         .ok_or(RotationError::UnknownSerial)?;
+    if expected_spiffe_id.is_some_and(|expected| expected != record.spiffe_id) {
+        return Err(RotationError::UnknownSerial);
+    }
 
     if record.revoked_at.is_some() {
         return Err(RotationError::Revoked);
     }
+    // An expired SVID is not renewed: renewal extends a live identity, and
+    // an executor that let its SVID expire re-enrolls.
+    if record.expires_at <= chrono::Utc::now().timestamp() {
+        return Err(RotationError::Expired);
+    }
+    // Executor-Enrollment §3.1.1: a session-scoped identity lives no longer
+    // than its session.
+    if let Some(session) = record.session.as_ref() {
+        let live = ah_local_db::session_is_live_on(&mut tx, &session.session_id)
+            .await
+            .map_err(|e| RotationError::Internal(e.to_string()))?;
+        if !live {
+            return Err(RotationError::SessionEnded);
+        }
+    }
+    // Executor-Enrollment §3.1.1, K2, decision D5: no renewal reaches past the
+    // session's hard deadline, and none is issued once it has passed.
+    let lifetime_secs = svid_lifetime_secs(
+        service.svid_ttl_secs,
+        record.session.as_ref(),
+        chrono::Utc::now().timestamp(),
+    )
+    .ok_or(RotationError::SessionDeadlinePassed)?;
 
     let svid = service
         .svid_issuer
-        .issue_leaf(&record.spiffe_id, &[], service.svid_ttl_secs)
+        .issue_leaf(&record.spiffe_id, &[], lifetime_secs)
         .map_err(|e| RotationError::Internal(e.to_string()))?;
 
     let svid = Arc::new(svid);
@@ -2240,12 +2634,19 @@ pub async fn rotate_svid_by_serial(
         issued_at: now_unix,
         expires_at: svid.not_after_unix,
         revoked_at: None,
+        // Executor-Enrollment §3.1.1: and so does the session scope; losing it
+        // would turn a per-session VM into a pool executor.
+        session: record.session,
+        // K2, decision D4: and so does the class, unchanged. A renewal never
+        // makes a standard identity managed (nor a managed one standard): the
+        // class is the stored issuance's, and the renewal request carries none.
+        managed: record.managed,
     };
     IssuedSvidStore::record_issued_on(&mut tx, &row)
         .await
         .map_err(|e| RotationError::Internal(e.to_string()))?;
     tx.commit().await.map_err(|e| RotationError::Internal(e.to_string()))?;
-    Ok(svid)
+    Ok((svid, row))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -2254,6 +2655,12 @@ pub enum RotationError {
     UnknownSerial,
     #[error("svid has been revoked")]
     Revoked,
+    #[error("svid has expired")]
+    Expired,
+    #[error("the session the svid is bound to has ended")]
+    SessionEnded,
+    #[error("the session the svid is bound to has reached its deadline")]
+    SessionDeadlinePassed,
     #[error("internal: {0}")]
     Internal(String),
 }
@@ -2465,6 +2872,8 @@ mod byo_tests {
                     issued_at: 1,
                     expires_at: i64::MAX,
                     revoked_at: None,
+                    session: None,
+                    managed: None,
                 })
                 .await
                 .expect("seed SVID");

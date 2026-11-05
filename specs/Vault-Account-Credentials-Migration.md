@@ -1,7 +1,16 @@
 # Vault Accounts and Their Credentials: Migration and Verification
 
-> **Status:** ☐ Approved 2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2); step 4's publication of
-> the custodian's held entries is implemented, the rest is not.
+> **Status:** ☐ Approved 2026-10-27 (approved by the operator's instruction to implement VAR-AREQ1 and VAR-AREQ2); implemented (phase 1:
+> step 4's publication of the custodian's held entries; phase 3, 2026-10-27:
+> every step, verified end to end as Verification 7 describes, with each
+> step interrupted and run again and the whole sequence run twice; step 7
+> as `pull` and then `sync` on each workstation, see
+> [Vault-Account-Credentials.md § Implementation notes (phase 3)](Vault-Account-Credentials.md#implementation-notes-phase-3)).
+> Verification 2 is covered in part: the proxy's use of the limit view (a
+> limit another device met, load across devices, a stale view, expired
+> reports) and the custodian's sync that writes it; not a workstation's own
+> `load` reports, which are not implemented
+> ([Operations § Implementation (phase 3)](Vault-Account-Credentials-Operations.md#implementation-phase-3)).
 > Part of [Vault-Account-Credentials.md](Vault-Account-Credentials.md). It
 > replaces
 > [Vault-Account-Registry.md § Migration of the current deployment](Vault-Account-Registry.md#migration-of-the-current-deployment)

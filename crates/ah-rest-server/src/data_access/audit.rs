@@ -42,6 +42,9 @@ pub const VERB_FACTOR: &str = "data-source.step-up-factor";
 pub const VERB_ENDPOINT: &str = "data-source.endpoint";
 /// A sync of a history adapter's account, started by a human (SDS9).
 pub const VERB_SYNC: &str = "data-source.sync";
+/// A revealed value copied to the clipboard (SDS27). The detail names the
+/// conversation and field and the byte count, never the secret itself.
+pub const VERB_CLIPBOARD: &str = "data-source.clipboard-copy";
 /// Every verb the data-source audit view lists.
 pub const AUDIT_VERBS: &[&str] = &[
     VERB_READ,
@@ -49,6 +52,7 @@ pub const AUDIT_VERBS: &[&str] = &[
     VERB_FACTOR,
     VERB_ENDPOINT,
     VERB_SYNC,
+    VERB_CLIPBOARD,
 ];
 
 /// The policy version stamped on these records: the data-access policy is
@@ -179,6 +183,27 @@ pub struct EndpointDetail<'a> {
     pub principal: AuditPrincipal,
     #[serde(flatten)]
     pub event: &'a ah_endpoint_broker::AuditEvent,
+}
+
+/// The detail of a [`VERB_CLIPBOARD`] record (SDS27): who copied a revealed
+/// value from which conversation and field, and how many bytes. **Never the
+/// value itself** — the audit log is not a second copy of the secret. The
+/// grant that lifted masking is named, so a copy is tied to the step-up that
+/// made the value visible.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClipboardDetail {
+    pub principal: AuditPrincipal,
+    /// The conversation the value came from.
+    pub conversation: String,
+    /// Which field was copied (`message`, `source-url`, `title`, …), a label,
+    /// never the content.
+    pub field: String,
+    /// The length in bytes of the value copied; its content is never recorded.
+    pub bytes: u64,
+    /// Whether a clear-after-timeout was scheduled on this platform.
+    pub clear_scheduled: bool,
+    pub grant: Option<AuditGrant>,
 }
 
 /// The detail of a [`VERB_SYNC`] record: who started the sync of which

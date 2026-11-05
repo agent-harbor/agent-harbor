@@ -42,6 +42,13 @@ pub mod reestablish;
 /// `ah branch rm` and the unified `ah gc`.
 pub mod cleanup;
 
+/// The leak GC (`specs/Task-Resource-Management.md` § "Owner death and the
+/// leak GC"): the per-user owner registry, the bounded retention policy for
+/// Agent Harbor ZFS objects whose owner is provably dead, and the sweep the
+/// `ah` daemon runs periodically and `ah health` reports from.
+#[cfg(unix)]
+pub mod leak_gc;
+
 mod agentharborfs;
 
 /// Deadline-bounded execution for operations that touch a live AgentHarborFS mount.

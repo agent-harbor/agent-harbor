@@ -625,6 +625,27 @@ impl VmSessionCleanupWatchdog {
         }
     }
 
+    /// The production spawn, with `executable` standing in for the current
+    /// `ah` binary (which, in a unit test, is the test binary itself).
+    ///
+    /// Gated like its one caller,
+    /// `the_cleanup_watchdog_outlives_the_launch_and_is_reaped_after_teardown`,
+    /// which is `#[cfg(target_os = "linux")]`. Under plain `#[cfg(test)]` this
+    /// compiles on macOS with nothing calling it, and the `-D warnings` the
+    /// clippy hook passes turns that dead_code warning into an error -- so no
+    /// commit could be made from a macOS worktree at all. CI never saw it
+    /// because `lint` runs on Linux, where the caller exists.
+    #[cfg(all(test, target_os = "linux"))]
+    fn spawning_for_tests(root: PathBuf, parent_pid: u32, executable: PathBuf) -> Self {
+        Self {
+            root,
+            parent_pid,
+            spawn: Arc::new(move |args| {
+                spawn_vm_cleanup_watchdog_process(&executable, &args).map_err(|e| e.to_string())
+            }),
+        }
+    }
+
     #[cfg(test)]
     fn recording_for_tests(
         root: PathBuf,
@@ -645,16 +666,32 @@ impl VmSessionCleanupWatchdog {
 fn spawn_vm_cleanup_watchdog_command(args: Vec<OsString>) -> Result<u32, String> {
     let executable = std::env::current_exe()
         .map_err(|e| format!("resolve current ah executable for cleanup watchdog: {e}"))?;
+    spawn_vm_cleanup_watchdog_process(&executable, &args)
+        .map_err(|e| format!("execute hidden `ah vm cleanup-watchdog`: {e}"))
+}
+
+/// Start the hidden `ah vm cleanup-watchdog` (`executable` with `args`) and
+/// return its pid. Shared by the daemon's VM session launchers and
+/// `ah agent start`'s temporary VM.
+///
+/// The watchdog outlives this call on purpose and is never waited for here.
+/// Its handle is dropped as a [`ReapOnDrop`](ah_proc_contain::ReapOnDrop), so
+/// once teardown's cancel file (or the parent's exit) ends it, it is reaped
+/// rather than left a zombie of the daemon for every VM session
+/// (`specs/Auto-Daemonization.md` § "Reaping what a long-lived process
+/// spawns"). From then on the reaper owns the pid: the cancel file is the only
+/// way teardown reaches the watchdog.
+pub(crate) fn spawn_vm_cleanup_watchdog_process(
+    executable: &Path,
+    args: &[OsString],
+) -> std::io::Result<u32> {
     let mut command = Command::new(executable);
     command
-        .args(&args)
+        .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    command
-        .spawn()
-        .map(|child| child.id())
-        .map_err(|e| format!("execute hidden `ah vm cleanup-watchdog`: {e}"))
+    ah_proc_contain::ReapOnDrop::spawn(&mut command).map(|child| child.id())
 }
 
 fn signal_vm_cleanup_watchdog_cancel(cancel_file: &Path) {
@@ -843,6 +880,8 @@ mod tests {
             org_id: "00000000-0000-0000-0000-000000000000".to_string(),
             project_id: Some("ah-local-default".to_string()),
             runtime_env: BTreeMap::new(),
+            session_id: None,
+            session_deadline_unix: None,
         }
     }
 
@@ -1386,5 +1425,74 @@ mod tests {
             file_name.starts_with("99-..-..-vm-id-with-spaces-"),
             "unexpected sanitized cancel file name: {file_name}"
         );
+    }
+
+    /// A daemon-launched VM session leaves no zombie of its cleanup watchdog.
+    ///
+    /// The watchdog is a separate process that outlives the launch on purpose
+    /// and exits once teardown writes its cancel file. The launcher used to
+    /// keep only its pid, so in the long-lived daemon every VM session left one
+    /// `ah vm cleanup-watchdog` zombie behind
+    /// (`issues/2026-11-03-long-lived-ah-processes-leave-a-zombie-for-every-helper-they-start-and-drop.org`,
+    /// case 2; `specs/Auto-Daemonization.md` § "Reaping what a long-lived
+    /// process spawns"). The stand-in watchdog behaves like the real one: it
+    /// runs until the cancel file it was given exists.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn the_cleanup_watchdog_outlives_the_launch_and_is_reaped_after_teardown() {
+        use ah_test_process_tree::children::{assert_reaped_within_budget, is_live_child};
+
+        let _env = crate::test_env::EnvSnapshot::take();
+        let image = "ah-linux-nixos-24.11-agent-harbor:startingpoint-test";
+        let mock = Arc::new(MockVmOrchestrator::new().with_image(image));
+        let orchestrator: Arc<dyn VmOrchestrator> = mock.clone();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pids_file = dir.path().join("watchdog-pids");
+        let stand_in = dir.path().join("ah-watchdog-stand-in");
+        // The cancel file is the last argument, as in
+        // `vm_session_cleanup_watchdog_args`.
+        ah_test_process_tree::write_executable(
+            &stand_in,
+            format!(
+                "#!/bin/sh\necho $$ >> '{}'\neval \"cancel=\\${{$#}}\"\n\
+                 while [ ! -e \"$cancel\" ]; do sleep 0.02; done\nexit 0\n",
+                pids_file.display()
+            ),
+        )
+        .expect("write watchdog stand-in");
+        let cleanup_watchdog = VmSessionCleanupWatchdog::spawning_for_tests(
+            dir.path().join("watchdogs"),
+            std::process::id(),
+            stand_in,
+        );
+        let launcher =
+            CloudInitVmSessionLauncher::new_with_test_runtime(orchestrator, None, cleanup_watchdog);
+        let spec = sample_spec();
+
+        launcher.launch(&spec).await.expect("launch through mock");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let pid = loop {
+            let recorded = std::fs::read_to_string(&pids_file).unwrap_or_default();
+            if let Some(pid) = recorded.lines().find_map(|line| line.trim().parse::<u32>().ok()) {
+                break pid;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the watchdog stand-in never started; dir {}",
+                dir.path().display()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert!(
+            is_live_child(pid),
+            "the watchdog {pid} must keep running after the launch returns"
+        );
+
+        launcher.teardown(&spec).await.expect("teardown through mock");
+
+        assert_reaped_within_budget(&[pid], "the VM cleanup watchdog after teardown");
     }
 }

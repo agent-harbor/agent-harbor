@@ -510,7 +510,7 @@ fn review_supervisor() -> Option<SubSessionSupervisor> {
     let channel = crate::session_progress::supervisor_channel_env_for_children();
     let session_id = channel
         .iter()
-        .find(|(key, _)| key == crate::session_progress::ENV_SUPERVISOR_SESSION_ID)
+        .find(|(key, _)| key == crate::session_progress::ENV_NOTIFY_SESSION_ID)
         .map(|(_, value)| value.clone())?;
     let database = channel
         .iter()

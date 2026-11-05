@@ -20,6 +20,20 @@
 # to use the exact on-disk Git source, not an unsealed `path:` snapshot. This
 # keeps the local override's NAR identical to the committed private lock while
 # requiring no remote fetch or credentials.
+#
+# Release invocations (AH_BUILD_CHANNEL=release) cannot use that override: an
+# input override changes the lock without writing it, and Nix then drops
+# `self.rev` even from a clean tree, so every release output refuses the source
+# (nix/packages.nix `releaseChannelEnv`). They instead pass Nix a reference
+# lock file (`--reference-lock-file`, with `--no-update-lock-file`): the
+# committed flake.lock with only the platform node's `locked` entry pointing at
+# the same authenticated local Git revision and NAR. The lock Nix evaluates is
+# then unchanged, so `self.rev` (or `self.dirtyRev`) still describes the
+# superproject and the release guard keeps judging the real tree, while Nix
+# fetches platform from the local checkout and verifies its NAR itself. Using
+# the canonical `github:` lock entry instead needs either GitHub credentials
+# or a still-valid, unrooted copy of the source in the store; the release
+# dry run 41732659870 had neither and failed with HTTP 404 (BPP-M2h).
 
 ah_platform_source_error() {
   printf 'Nix platform source identity failed: %s\n' "$1" >&2
@@ -108,6 +122,18 @@ ah_platform_source_ref() {
   fi
 
   AH_PLATFORM_OVERRIDE_REF="git+file:${platform_dir}?rev=${gitlink}&shallow=1"
+  AH_PLATFORM_SOURCE_LOCK="$lock_file"
+  AH_PLATFORM_SOURCE_URL="file://${platform_dir}"
+}
+
+# Print the release reference lock: the committed lock with the platform node
+# locked to the local Git source that ah_platform_source_ref just authenticated
+# (same rev, NAR and modification time). `original` is unchanged, so Nix reuses
+# this entry rather than re-locking it, and verifies the NAR when it fetches.
+ah_platform_release_lock() {
+  jq -e --arg url "$AH_PLATFORM_SOURCE_URL" \
+    '.nodes.platform.locked |= {type: "git", url: $url, rev, narHash, lastModified, shallow: true}' \
+    "$AH_PLATFORM_SOURCE_LOCK"
 }
 
 nix() {
@@ -123,6 +149,27 @@ nix() {
     return
   fi
   ah_platform_source_ref || return 66
-  command nix "$@" --override-input platform "$AH_PLATFORM_OVERRIDE_REF"
+  if [[ "${AH_BUILD_CHANNEL:-}" == release ]]; then
+    # Evaluate an unchanged lock whose platform entry names the authenticated
+    # local source (see the header): no remote fetch, no reliance on an
+    # unrooted store path, and `self.rev`/`self.dirtyRev` stay intact so the
+    # release derivations still refuse a dirty or revisionless superproject.
+    # --no-update-lock-file makes Nix fail rather than silently re-lock.
+    local release_lock status=0
+    release_lock="$(mktemp "${TMPDIR:-/tmp}/ah-platform-release-lock.XXXXXX")" || {
+      ah_platform_source_error 'cannot create release reference lock file'
+      return 66
+    }
+    if ! ah_platform_release_lock >"$release_lock"; then
+      rm -f "$release_lock"
+      ah_platform_source_error 'cannot write release reference lock file'
+      return 66
+    fi
+    command nix "$@" --reference-lock-file "$release_lock" --no-update-lock-file || status=$?
+    rm -f "$release_lock"
+    return "$status"
+  else
+    command nix "$@" --override-input platform "$AH_PLATFORM_OVERRIDE_REF"
+  fi
 }
-export -f ah_platform_source_error ah_platform_source_ref nix
+export -f ah_platform_source_error ah_platform_source_ref ah_platform_release_lock nix

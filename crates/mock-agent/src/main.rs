@@ -209,6 +209,18 @@ fn init_logging(args: &Args) -> anyhow::Result<ah_logging::LoggingGuard> {
     let format = args.log_format.unwrap_or(LogFormat::Plaintext);
     if let Some(path) = &args.log_file {
         ah_logging::init_to_file("mock-agent", level, format, path, None)
+    } else if let Some(path) = std::env::var_os(ah_logging::AH_LOG_FILE_ENV) {
+        // Honour `AH_LOG_FILE` like every `ah` component does: the test suite
+        // exports it so a spawned mock agent does not create or append to the
+        // developer's real `%APPDATA%\agent-harbor\agent-harbor.log`, which is
+        // what `init_to_standard_file` alone would open.
+        ah_logging::init_to_file(
+            "mock-agent",
+            level,
+            format,
+            std::path::Path::new(&path),
+            None,
+        )
     } else {
         ah_logging::init_to_standard_file("mock-agent", level, format)
     }

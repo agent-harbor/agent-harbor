@@ -16,16 +16,18 @@
 //! falling back to the per-user `/run/user/{uid}/agentharborfsd/ah-fs-snapshots-daemon`
 //! of a daemon the user started when no service is installed.
 //!
-//! In **dev mode** (enabled via `AH_DEV_MODE=1` environment variable), paths are
-//! isolated per git worktree. This is necessary because different worktrees may
-//! contain incompatible modifications to the daemon, and we want to avoid
-//! cross-contamination between test runs. The worktree identifier uses the format:
-//! `{dirname}-{hash}` (e.g., `release-management-583df8bb`).
+//! In **dev mode** (enabled via `AH_DEV_MODE=1` environment variable), a `dev`
+//! build isolates paths per git worktree and uses the per-user daemon socket;
+//! a `release` build ignores it ([`dev_mode_applies`]). This is
+//! necessary because different worktrees may contain incompatible modifications
+//! to the daemon, and we want to avoid cross-contamination between test runs.
+//! The worktree identifier uses the format: `{dirname}-{hash}` (e.g.,
+//! `release-management-583df8bb`).
 //!
 //! # Environment Variables
 //!
-//! - `AH_DEV_MODE`: Set to `1` to enable worktree isolation (automatically set
-//!   by the nix dev shell)
+//! - `AH_DEV_MODE`: Set to `1` to enable worktree isolation in a `dev` build
+//!   (automatically set by the nix dev shell)
 //! - `AH_FS_SNAPSHOTS_DAEMON_SOCKET`: Override the daemon socket path directly
 //! - `AGENTHARBORFS_FUSE_MOUNT_POINT`: Override the FUSE mount point directly
 //! - `AH_HOME`: Override the base directory for local state/databases
@@ -44,10 +46,35 @@ use sha2::{Digest, Sha256};
 /// instances to run concurrently in different git worktrees.
 ///
 /// Returns `true` if `AH_DEV_MODE` environment variable is set to `1`.
+///
+/// This is the raw variable, whatever the build channel. Path resolution
+/// asks [`dev_mode_applies`] instead, which a `release` build answers `false`.
+/// The one reader of the raw value is the `ah-fs-snapshots-daemon`
+/// `--unrestricted` default, a separate meaning that stays in both channels
+/// but never applies on a system-wide socket
+/// ([`is_system_wide_snapshots_socket`]).
 pub fn is_dev_mode() -> bool {
     std::env::var("AH_DEV_MODE")
         .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false)
+}
+
+/// Whether dev mode governs this build's paths: the worktree suffix and the
+/// per-user `ah-fs-snapshots-daemon` socket ([`dev_mode_for`] with
+/// [`crate::BUILD_CHANNEL`]).
+pub fn dev_mode_applies() -> bool {
+    dev_mode_for(crate::BUILD_CHANNEL, is_dev_mode())
+}
+
+/// The decision behind [`dev_mode_applies`], with the build channel and
+/// `AH_DEV_MODE` passed in so both channels can be tested.
+///
+/// A `release` build resolves every path as if `AH_DEV_MODE` were unset: an
+/// installed `ah`, or a daemon it starts, run from a dev shell still uses the
+/// machine's own services
+/// ([Local-State-Channels.md § Build channels](../../../specs/Local-State-Channels.md#build-channels)).
+pub fn dev_mode_for(channel: crate::BuildChannel, dev_mode: bool) -> bool {
+    channel == crate::BuildChannel::Dev && dev_mode
 }
 
 /// Detect the current git worktree root, if any.
@@ -162,13 +189,34 @@ pub fn current_workspace_identifier() -> Option<String> {
 
 /// Get the worktree-specific suffix for path isolation.
 ///
-/// In dev mode, returns `Some("release-management_583df8bb")` style identifier.
-/// In production mode or when not in a git worktree, returns `None`.
+/// In dev mode, a `dev` build returns a `Some("release-management-583df8bb")` style
+/// identifier. A `release` build, production mode, or a directory outside a git
+/// worktree returns `None` ([`worktree_suffix_for`]).
 pub fn get_worktree_suffix() -> Option<String> {
-    if !is_dev_mode() {
+    worktree_suffix_for(
+        crate::BUILD_CHANNEL,
+        is_dev_mode(),
+        current_workspace_identifier,
+    )
+}
+
+/// The decision behind [`get_worktree_suffix`], with the build channel and
+/// the environment passed in so both channels can be tested.
+/// `workspace_identifier` is asked only when a suffix applies.
+///
+/// A `release` build never applies the suffix, whatever the environment: an
+/// installed `ah` run from a shell that loaded a dev environment still uses
+/// the user's primary daemon and state, which rollouts upgrade
+/// ([Local-State-Channels.md § Build channels](../../../specs/Local-State-Channels.md#build-channels)).
+pub fn worktree_suffix_for(
+    channel: crate::BuildChannel,
+    dev_mode: bool,
+    workspace_identifier: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if !dev_mode_for(channel, dev_mode) {
         return None;
     }
-    current_workspace_identifier()
+    workspace_identifier()
 }
 
 /// Directory holding the machine-wide `ah-fs-snapshots-daemon` socket on Linux.
@@ -180,8 +228,36 @@ pub fn get_worktree_suffix() -> Option<String> {
 /// enrollment daemon (owned by `ah-enroll`, and removed with its
 /// `RuntimeDirectory` when that service stops), and a socket whose directory
 /// another account owns fails the client's trust check.
-#[cfg(target_os = "linux")]
+///
+/// # Why this is defined on every platform
+///
+/// Only Linux ever *resolves* this path (see [`DaemonPaths::socket_path`] and
+/// `select_linux_production_socket`, which stay `#[cfg(target_os = "linux")]`
+/// because they implement Linux-only behaviour). Recognising the path is a
+/// different question from resolving it: the test-harness guard
+/// ([`crate::test_harness::is_machine_wide_snapshots_socket`]) must answer
+/// "is this socket the machine-wide daemon's?" the same way on every platform,
+/// because a socket path can arrive from anywhere — an
+/// `AH_FS_SNAPSHOTS_DAEMON_SOCKET` inherited from a Linux-shaped CI
+/// environment, a recorded session being replayed, a developer copying a
+/// command from a Linux host. Gating the *constant* on Linux therefore gates
+/// the *refusal* on Linux, which is fail-open: the predicate would answer
+/// `false` on macOS for the one socket it exists to reject. Naming a `/run`
+/// path that does not exist on macOS or Windows costs nothing and fails
+/// closed — the socket is refused, and a refusal of a path no local daemon
+/// listens on can only reject a mistake.
 pub const LINUX_SYSTEM_SOCKET_DIR: &str = "/run/agentharborfsd";
+
+/// Directory holding the system-wide `ah-fs-snapshots-daemon` socket on macOS,
+/// where the LaunchDaemon (root) listens for every user. Defined on every
+/// platform for the reason given at [`LINUX_SYSTEM_SOCKET_DIR`].
+pub const MACOS_SYSTEM_SOCKET_DIR: &str = "/var/run/agent-harbor";
+
+/// Whether `socket` is a system-wide `ah-fs-snapshots-daemon` socket, Linux's
+/// or macOS's, rather than the per-user socket of a daemon a user started.
+pub fn is_system_wide_snapshots_socket(socket: &Path) -> bool {
+    socket.starts_with(LINUX_SYSTEM_SOCKET_DIR) || socket.starts_with(MACOS_SYSTEM_SOCKET_DIR)
+}
 
 /// Choose the production Linux socket from its two candidates.
 ///
@@ -252,11 +328,11 @@ impl DaemonPaths {
             // so the socket lives at a system-wide path accessible to all users.
             // Dev mode: use a per-user path to avoid permission issues and
             // collisions between users on the same machine.
-            let socket_base = if is_dev_mode() {
+            let socket_base = if dev_mode_applies() {
                 PathBuf::from(std::env::var("HOME").expect("HOME must be set"))
                     .join("Library/Caches/agent-harbor/run")
             } else {
-                PathBuf::from("/var/run/agent-harbor")
+                PathBuf::from(MACOS_SYSTEM_SOCKET_DIR)
             };
             Self {
                 socket_base,
@@ -301,20 +377,40 @@ impl DaemonPaths {
             }
         }
 
-        let base = if let Some(suffix) = get_worktree_suffix() {
-            self.socket_base.join(suffix)
-        } else {
-            self.socket_base.clone()
+        self.socket_path_for(
+            crate::BUILD_CHANNEL,
+            is_dev_mode(),
+            Path::new(LINUX_SYSTEM_SOCKET_DIR),
+        )
+    }
+
+    /// The default socket of [`Self::socket_path`] without the
+    /// `AH_FS_SNAPSHOTS_DAEMON_SOCKET` override, with the build channel,
+    /// `AH_DEV_MODE` and the Linux machine-wide socket directory passed in so
+    /// both channels can be tested.
+    ///
+    /// Production Linux has one privileged daemon per machine, installed as a
+    /// system service (specs/FS-Snapshots/FS-Snapshots-Overview.md, "Linux").
+    /// A `dev` build in dev mode keeps its per-user (per-worktree) socket so a
+    /// worktree carrying daemon changes never talks to the installed daemon.
+    /// A `release` build ignores dev mode ([`dev_mode_for`]), so the client
+    /// and every daemon it starts agree on the production socket.
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    pub fn socket_path_for(
+        &self,
+        channel: crate::BuildChannel,
+        dev_mode: bool,
+        linux_system_socket_dir: &Path,
+    ) -> PathBuf {
+        let base = match worktree_suffix_for(channel, dev_mode, current_workspace_identifier) {
+            Some(suffix) => self.socket_base.join(suffix),
+            None => self.socket_base.clone(),
         };
         let per_user = base.join(&self.socket_name);
 
-        // Production Linux has one privileged daemon per machine, installed as a
-        // system service (specs/FS-Snapshots/FS-Snapshots-Overview.md, "Linux").
-        // Dev mode keeps its per-worktree socket so a worktree carrying daemon
-        // changes never talks to the installed daemon.
         #[cfg(target_os = "linux")]
-        if !is_dev_mode() {
-            let system = Path::new(LINUX_SYSTEM_SOCKET_DIR).join(&self.socket_name);
+        if !dev_mode_for(channel, dev_mode) {
+            let system = linux_system_socket_dir.join(&self.socket_name);
             // SAFETY: geteuid has no preconditions and cannot fail.
             let running_as_root = unsafe { libc::geteuid() } == 0;
             return select_linux_production_socket(system, per_user, running_as_root);
@@ -658,6 +754,105 @@ mod tests {
         let id = workspace_identifier(path);
         // Root path has no file_name, falls back to "workspace"
         assert!(id.starts_with("workspace-"));
+    }
+
+    /// A `release` build never takes the `AH_DEV_MODE` worktree suffix, so an
+    /// installed `ah` run from a dev shell uses the user's primary daemon and
+    /// state (decision of 2026-11-04,
+    /// `issues/2026-11-04-a-session-launched-inside-an-agent-harbor-dev-shell-is-recorded-by-a-stale-worktree-daemon.org`).
+    #[test]
+    fn worktree_suffix_is_never_applied_by_a_release_build() {
+        let identifier = || Some("agent-harbor-db613607".to_string());
+        assert_eq!(
+            worktree_suffix_for(crate::BuildChannel::Release, true, identifier),
+            None
+        );
+        assert_eq!(
+            worktree_suffix_for(crate::BuildChannel::Release, false, identifier),
+            None
+        );
+        assert_eq!(
+            worktree_suffix_for(crate::BuildChannel::Release, true, || {
+                panic!("a release build does not look up the worktree")
+            }),
+            None
+        );
+    }
+
+    /// A `dev` build keeps the suffix in dev mode inside a worktree: that is
+    /// the explicit opt-in for testing a dev build against its own daemon.
+    #[test]
+    fn worktree_suffix_is_applied_by_a_dev_build_in_dev_mode() {
+        let identifier = || Some("agent-harbor-db613607".to_string());
+        assert_eq!(
+            worktree_suffix_for(crate::BuildChannel::Dev, true, identifier),
+            Some("agent-harbor-db613607".to_string())
+        );
+        assert_eq!(
+            worktree_suffix_for(crate::BuildChannel::Dev, true, || None),
+            None
+        );
+        assert_eq!(
+            worktree_suffix_for(crate::BuildChannel::Dev, false, || {
+                panic!("outside dev mode the worktree is not looked up")
+            }),
+            None
+        );
+    }
+
+    /// A `release` build resolves fs-snapshots paths as if `AH_DEV_MODE`
+    /// were unset; a `dev` build follows the variable
+    /// (`issues/2026-11-04-a-release-daemon-started-from-a-dev-shell-uses-the-per-user-fs-snapshots-socket-for-its-whole-life.org`).
+    #[test]
+    fn dev_mode_applies_only_to_a_dev_build() {
+        assert!(!dev_mode_for(crate::BuildChannel::Release, true));
+        assert!(!dev_mode_for(crate::BuildChannel::Release, false));
+        assert!(dev_mode_for(crate::BuildChannel::Dev, true));
+        assert!(!dev_mode_for(crate::BuildChannel::Dev, false));
+    }
+
+    /// With a machine-wide service installed, a `release` build in dev mode
+    /// uses it, exactly as outside dev mode; a `dev` build in dev mode keeps
+    /// the per-user socket of a daemon the developer started.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_socket_of_a_release_build_ignores_dev_mode() {
+        use std::os::unix::net::UnixListener;
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let system_dir = temp.path().join("run-agentharborfsd");
+        std::fs::create_dir_all(&system_dir).expect("create system dir");
+        let paths = DaemonPaths {
+            socket_base: temp.path().join("user/agentharborfsd"),
+            socket_name: "ah-fs-snapshots-daemon".to_string(),
+            mount_base: temp.path().join("user"),
+            mount_prefix: "agentharborfs".to_string(),
+        };
+        let system = system_dir.join(&paths.socket_name);
+        let _listener = UnixListener::bind(&system).expect("bind system socket");
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let running_as_root = unsafe { libc::geteuid() } == 0;
+
+        for dev_mode in [true, false] {
+            assert_eq!(
+                paths.socket_path_for(crate::BuildChannel::Release, dev_mode, &system_dir),
+                system,
+                "release build, AH_DEV_MODE={dev_mode}"
+            );
+        }
+        assert_eq!(
+            paths.socket_path_for(crate::BuildChannel::Dev, false, &system_dir),
+            system
+        );
+        // Root binds the machine-wide socket whatever the mode; the per-user
+        // leg is meaningful only unprivileged.
+        if !running_as_root {
+            let dev = paths.socket_path_for(crate::BuildChannel::Dev, true, &system_dir);
+            assert!(
+                dev.starts_with(&paths.socket_base) && dev.ends_with(&paths.socket_name),
+                "dev build in dev mode uses the per-user socket, got {dev:?}"
+            );
+        }
     }
 
     #[test]

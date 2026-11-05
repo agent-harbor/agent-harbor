@@ -26,7 +26,9 @@ pub const ALWAYS_ON_VOICE_KEY: &str = "background.always-on-voice";
 pub struct SavedAlwaysOn {
     /// The recorded choice; `None` when never set (it is off by default).
     pub enabled: Option<bool>,
-    /// Enforced by system configuration: the switch cannot change it.
+    /// Enforced by a pin bound below the user scope (on the key or on a table
+    /// containing it): the switch cannot change it, and the tray shows it as
+    /// managed rather than offering a choice the merge would discard.
     pub managed: bool,
 }
 
@@ -34,7 +36,7 @@ pub struct SavedAlwaysOn {
 pub fn read_saved() -> SavedAlwaysOn {
     let paths = config_core::paths::discover_paths(None);
     match config_core::load_all(&paths, None) {
-        Ok(resolved) => saved_from(&resolved.json, &resolved.provenance.enforced),
+        Ok(resolved) => saved_from(&resolved.json, &resolved.provenance),
         Err(err) => {
             write_diagnostic(format_args!(
                 "ah-background could not read {ALWAYS_ON_VOICE_KEY}: {err:#}"
@@ -46,12 +48,19 @@ pub fn read_saved() -> SavedAlwaysOn {
 
 fn saved_from(
     json: &serde_json::Value,
-    enforced: &std::collections::BTreeSet<String>,
+    provenance: &config_core::provenance::Provenance,
 ) -> SavedAlwaysOn {
     let pointer = format!("/{}", ALWAYS_ON_VOICE_KEY.replace('.', "/"));
     SavedAlwaysOn {
         enabled: json.pointer(&pointer).and_then(serde_json::Value::as_bool),
-        managed: enforced.contains(ALWAYS_ON_VOICE_KEY),
+        // The switch saves into the user scope, so it is managed exactly when a
+        // user-scope write of the key would be refused — a pin on the key or on
+        // `[background]`, bound below the user scope (the rule every writer
+        // shares, `Provenance::pin_refusing_write`). An exact-key check missed a
+        // table pin and offered a choice the merge then discarded.
+        managed: provenance
+            .pin_refusing_write(ALWAYS_ON_VOICE_KEY, config_core::Scope::User)
+            .is_some(),
     }
 }
 
@@ -119,6 +128,13 @@ impl AlwaysOnSwitch {
 
 fn save_choice(enabled: bool) -> anyhow::Result<()> {
     let paths = config_core::paths::discover_paths(None);
+    // A pin set after the switch was built (the tray reads `managed` once)
+    // still refuses the write rather than recording a value the merge discards.
+    config_core::load_all(&paths, None)?.provenance.refuse_pinned_write(
+        "save",
+        ALWAYS_ON_VOICE_KEY,
+        config_core::Scope::User,
+    )?;
     config_core::writer::write_config_key(
         &paths.user,
         ALWAYS_ON_VOICE_KEY,
@@ -138,10 +154,15 @@ mod tests {
         );
     }
 
+    fn pinned(pin: &str, scope: config_core::Scope) -> config_core::provenance::Provenance {
+        let mut provenance = config_core::provenance::Provenance::default();
+        provenance.pinned_by.insert(pin.to_owned(), scope);
+        provenance
+    }
+
     #[test]
     fn reads_the_choice_and_its_pin() {
         let json = serde_json::json!({ "background": { "always-on-voice": true } });
-        let pinned = std::collections::BTreeSet::from([ALWAYS_ON_VOICE_KEY.to_owned()]);
         assert_eq!(
             saved_from(&json, &Default::default()),
             SavedAlwaysOn {
@@ -149,11 +170,29 @@ mod tests {
                 managed: false
             }
         );
-        assert!(saved_from(&json, &pinned).managed);
+        assert!(
+            saved_from(
+                &json,
+                &pinned(ALWAYS_ON_VOICE_KEY, config_core::Scope::System)
+            )
+            .managed
+        );
         assert_eq!(
             saved_from(&serde_json::json!({}), &Default::default()).enabled,
             None
         );
+    }
+
+    /// A pin on the `[background]` table manages the switch as a pin on the
+    /// key does (the exact-key check missed it and let the tray offer a choice
+    /// the merge discarded); a pin the user scope itself bound does not.
+    #[test]
+    fn a_table_pin_below_the_user_scope_manages_the_switch() {
+        let json = serde_json::json!({});
+        assert!(saved_from(&json, &pinned("background", config_core::Scope::System)).managed);
+        assert!(saved_from(&json, &pinned("background", config_core::Scope::DbTeam)).managed);
+        assert!(!saved_from(&json, &pinned("background", config_core::Scope::User)).managed);
+        assert!(!saved_from(&json, &pinned("ui", config_core::Scope::System)).managed);
     }
 
     #[test]

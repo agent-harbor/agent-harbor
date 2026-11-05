@@ -1,0 +1,81 @@
+#+TITLE: AH hook installer leaves a missing local chain behind Repro dispatchers
+
+* Issue
+  :PROPERTIES:
+  :status: open -- local setup recovered; installer gap remains
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor @ 3b2543e60daf43193726f7baf4c7a02cebfd34bb; local observation at unpublished b94864a95ff2d0fea55c3831ed43519e7c09cd1e
+  :area: scripts/install-git-hooks.sh, .pre-commit-config.yaml, docs/contributors/how-to-fix-pre-commit-issues.md
+  :END:
+
+* Observed
+
+  A normal signed local plan candidate, =b94864a95ff2d0fea55c3831ed43519e7c09cd1e=,
+  printed no AH/prek checks. The captured hook inventory had executable Repro
+  dispatchers and managed hooks, but no =pre-commit.repro-local= or
+  =pre-push.repro-local=. The dispatcher therefore ran the Repro portion
+  without an AH local hook chain.
+
+  The candidate was held unpublished and retained at
+  =refs/backup/fm1p-plan-only/unvalidated-local-chain-b94864a=. Only that owned
+  unpublished candidate was soft-reset before normal tool setup. It was never
+  published to origin/agents and was not counted as a passing AH check.
+
+  At the synced source, =scripts/install-git-hooks.sh:389-394= detects an
+  existing Repro pre-commit dispatcher, calls =prek prepare-hooks= and the
+  handoff helper, then returns. Preparing environments does not create an
+  absent repository-local shim. The tracked branch still takes that path.
+
+* Expected
+
+  =.pre-commit-config.yaml:14-16= documents AH's installer/wrappers and bare
+  =prek install=. =docs/contributors/how-to-fix-pre-commit-issues.md=, How the git hooks are
+  installed, describes retaining Repro's dispatcher and chaining AH as
+  =pre-commit.repro-local=. Normal AH commits and pushes must reach the
+  repository's configured checks when the dispatcher is already present.
+
+  The configured default install hook types are =pre-commit= and =pre-push=.
+  This record makes no claim that =commit-msg= is a configured default.
+
+* Evidence
+
+  The preserved observation and documented setup are in the workspace's
+  =.repro/fm1p-plan-only-publication-20261104T051113Z/=:
+
+  - =hooks-before-local-chain-repair.json=: both local-chain files are absent.
+  - =unvalidated-first-signed-commit.log=: the local candidate has no prek output.
+  - =canonical-hook-install.log= and =canonical-hook-restoration.json=: official
+    =prek install --install-hooks= followed by the documented AH installer and
+    handoff restores executable wrapped local chains while retaining dispatchers.
+  - =normal-signed-plan-commit-hooks.log= and
+    =normal-agents-push-and-repro-publication.log=: actual normal checks ran and
+    passed before the signed plan was published as
+    =f85eb7f22d9a842ce2ec6e2c547c3555d52e7282=.
+
+  The recovery used documented tool setup. It did not edit tracked source,
+  global Git configuration, handwritten hook contents, or signing policy; the
+  restored chains had no circular legacy chain. Repro reconciliation was
+  already current. No hook bypass was used.
+
+  Reproduce the setup condition only in an isolated owned repository: install
+  a Repro dispatcher without AH local shims, invoke the documented AH installer,
+  and inspect whether the configured local chains were created. Do not remove
+  active hooks from a real workspace to reproduce it. A real setup regression
+  test and source correction are follow-up work, not implemented by this record.
+
+  Open issues and available history were searched for =repro-local=,
+  =prepare-hooks=, missing local chains, and Repro dispatchers; no existing
+  matching issue was found.
+
+* Suggested direction
+
+  Make the documented installation path ensure the configured local AH chains
+  exist when dispatchers are already installed, preserving the existing
+  snapshot/handoff and wrapper behavior. The local workspace is repaired;
+  source behavior and isolated regression coverage still need follow-up.
+
+* Related
+
+  - [[file:../scripts/install-git-hooks.sh][AH hook installer]]
+  - [[file:../docs/contributors/how-to-fix-pre-commit-issues.md][Pre-commit troubleshooting]]
+  - [[file:../../.repro/fm1p-plan-only-publication-20261104T051113Z/landing-verdict-and-remote-verification.json][Normal checked publication evidence]]

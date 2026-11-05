@@ -88,6 +88,23 @@ export default defineConfig(
             'crates/ah-cli/src/browser_local_runtime.js',
             'crates/ah-cli/src/browser_playwright_runtime.js',
             'crates/ah-cli/src/browser_usage_runtime.js',
+            // A workload a Rust test feeds to node inside a seccomp sandbox, so
+            // it belongs to no tsconfig and the project service refused to
+            // parse it at all: `0:0 Parsing error: ... was not found by the
+            // project service`. Same situation as the three browser runtimes
+            // above, and the same remedy.
+            //
+            // Not solved by widening the `fixtures` ignore, which is the other
+            // thing that looks like it should work: that entry is a bare name,
+            // so it matches the directory and not its contents, and the 82
+            // lintable files under a `fixtures/` directory are linted today.
+            // Making it `**/fixtures/**` would drop all 82 out of linting to
+            // fix one parse error.
+            'crates/*/tests/fixtures/*.js',
+            // The reference plugins plugin-host ships (hello-panel,
+            // promotion-monitor) are plain ESM loaded by a worker with no build
+            // step, so no tsconfig includes them: same parse error, same remedy.
+            'js-libs/plugin-host/plugins/*/*.mjs',
           ],
         },
       },
@@ -187,6 +204,16 @@ export default defineConfig(
     files: ['**/next-env.d.ts'],
     rules: {
       'import-x/no-unresolved': 'off',
+    },
+  },
+  {
+    // A CommonJS workload a Rust test feeds to `node` inside a seccomp
+    // sandbox. `require()` is how it loads anything -- it is not a module in
+    // any bundler's graph and never will be -- so the rule against it is
+    // checking a convention this file is deliberately outside of.
+    files: ['crates/*/tests/fixtures/*.js'],
+    rules: {
+      '@typescript-eslint/no-require-imports': 'off',
     },
   },
   {

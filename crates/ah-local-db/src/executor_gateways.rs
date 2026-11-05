@@ -198,6 +198,82 @@ pub fn hosted_executor_gateway_presence_body(security_schema: &str) -> String {
     )
 }
 
+/// Name of the hosted gateway's session-placement predicate: a SECURITY
+/// DEFINER function in `public`, owned by the platform schema-owner role,
+/// with a pinned `search_path` and EXECUTE granted only to the gateway login
+/// ([`hosted_executor_gateway_role`]). It answers one question and nothing
+/// else: is the session `p_session_id` placed on the executor `p_executor_id`
+/// of the organization `p_org_id`, and is that placement still live
+/// (`assigned` or `running`)?
+///
+/// The gateway issues an executor its session's recording-upload token only
+/// for such a session (Self-Hosted-Fleet.md §3.5, "The executor's recording
+/// credential"). The placement row is `hosted_executor_assignments`, a class
+/// P relation the gateway login has no grant on and must not get one: it
+/// holds every organization's placements and their request payloads. The
+/// predicate returns only a boolean for a triple the gateway names, and the
+/// gateway names only the SVID-proven executor and organization of the
+/// connection asking. `ah-migrate` converges it and the real-hosted boot check
+/// in ah-rest-server refuses startup when its hardening drifts.
+pub const HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION: &str = "executor_session_placement_is_live";
+
+/// The predicate's argument list as `pg_get_function_arguments` prints it.
+pub const HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENTS: &str =
+    "p_org_id text, p_executor_id text, p_session_id text";
+
+/// The predicate's argument types alone, its identity in ACL statements.
+pub const HOSTED_GATEWAY_SESSION_PLACEMENT_ARGUMENT_TYPES: &str = "text, text, text";
+
+/// The predicate's result type as `pg_get_function_result` prints it.
+pub const HOSTED_GATEWAY_SESSION_PLACEMENT_RESULT: &str = "boolean";
+
+/// The predicate's pinned `search_path` (`pg_catalog` first, so no object in
+/// `public` can shadow a built-in operator or function in its body).
+pub const HOSTED_GATEWAY_SESSION_PLACEMENT_SEARCH_PATH: &str = "pg_catalog, public";
+
+/// The SELECT-only policy on `hosted_executor_assignments` through which the
+/// predicate's owner (the platform schema-owner role) reads the placement
+/// rows. It never applies to the request, worker or gateway login.
+pub const HOSTED_GATEWAY_SESSION_PLACEMENT_POLICY: &str = "ah_owner_executor_session_placement";
+
+/// The predicate's exact SQL body. A placement is the session's own row
+/// (`session_id`) or the row of the session it runs as on the executor
+/// (`executor_session_id`), as `recording_upload_auth::placed_on` reads it on
+/// SQLite; every predicate is part of the boundary, since the owner reads the
+/// relation through its own constant-true policy.
+pub const HOSTED_GATEWAY_SESSION_PLACEMENT_BODY: &str = "
+    SELECT EXISTS (
+        SELECT 1
+        FROM public.hosted_executor_assignments AS assignment
+        WHERE assignment.org_id = p_org_id
+          AND assignment.executor_id = p_executor_id
+          AND (assignment.session_id = p_session_id
+               OR assignment.executor_session_id = p_session_id)
+          AND assignment.status IN ('assigned', 'running')
+    )
+";
+
+/// Ask the hosted session-placement predicate
+/// ([`HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION`]) whether `session_id` is
+/// live on `org_id`'s executor `executor_id`. PostgreSQL only, on the gateway
+/// login; a SQLite gateway reads `hosted_executor_assignments` directly.
+pub async fn hosted_gateway_session_placement_is_live(
+    pool: &AnyPool,
+    org_id: &str,
+    executor_id: &str,
+    session_id: &str,
+) -> GatewayResult<bool> {
+    let live: bool = sqlx::query_scalar(&format!(
+        "SELECT {HOSTED_GATEWAY_SESSION_PLACEMENT_FUNCTION}($1, $2, $3)"
+    ))
+    .bind(org_id)
+    .bind(executor_id)
+    .bind(session_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(live)
+}
+
 /// Every table privilege the hosted executor gateway exercises, as
 /// `(relation, privilege)`: node registration and heartbeat, connection
 /// ownership, the presented SVID's by-serial lookup, command claiming,
@@ -636,6 +712,46 @@ impl<'a> ExecutorGatewayStore<'a> {
         Ok(affected > 0)
     }
 
+    /// Rebind the live lease this node holds on `org_id`'s `executor_id` to
+    /// `svid_serial`, the SVID the executor renewed into while connected
+    /// (Executor-Enrollment §3.1.1, "A service daemon renews its SVID").
+    /// Fenced on `owner_node` + `epoch`, like a renewal, and, on PostgreSQL,
+    /// refused unless the serial is an issuance of this executor for this
+    /// organization ([`Self::claim_authorized`]'s check). Returns `true` when
+    /// it applied. Placement reads the bound serial's issuance, so a lease
+    /// left on the old serial would stop being a candidate when that one
+    /// expired, although its connection is live.
+    pub async fn rebind_serial(
+        &self,
+        cell_id: &str,
+        executor_id: &str,
+        org_id: &str,
+        node_id: &str,
+        epoch: i64,
+        svid_serial: &str,
+    ) -> GatewayResult<bool> {
+        self.ensure_serial_authorizes_lease(executor_id, org_id, svid_serial).await?;
+        let sql = portable(
+            self.pool,
+            &format!(
+                "UPDATE executor_gateways SET svid_serial = ? \
+                 WHERE {LEASE_KEY} AND owner_node = ? AND epoch = ?"
+            ),
+        )
+        .await?;
+        let affected = sqlx::query(&sql)
+            .bind(svid_serial)
+            .bind(cell_id)
+            .bind(executor_id)
+            .bind(org_id)
+            .bind(node_id)
+            .bind(epoch)
+            .execute(self.pool)
+            .await?
+            .rows_affected();
+        Ok(affected > 0)
+    }
+
     /// Release `org_id`'s lease on `executor_id` this node holds (graceful
     /// drain / clean disconnect): clear `owner_node` + the deadline so a peer
     /// can claim immediately. Fenced on `owner_node` + `epoch`. Returns `true`
@@ -860,6 +976,10 @@ impl<'a> ExecutorGatewayStore<'a> {
     /// and on the authorization, so the answer does not depend on row security
     /// alone.
     ///
+    /// Only a lease bound to an `executor`-scoped issuance is listed: a
+    /// per-session VM's session-scoped identity is never a candidate
+    /// (Executor-Enrollment §3.1.1).
+    ///
     /// Locally (SQLite) the same predicates read `executor_gateways` directly.
     /// There a lease is keyed by the local fleet's tenant, which need not be
     /// the tenant the local issuance store stamped, so the organization
@@ -914,6 +1034,11 @@ impl<'a> ExecutorGatewayStore<'a> {
         };
         let limit_clause = if limit_one { " LIMIT 1" } else { "" };
         let relation = rows.relation();
+        // Executor-Enrollment §3.1.1: only an executor of the organization's
+        // fleet is live here. A per-session VM's identity is session-scoped;
+        // it holds a lease while connected but is never a candidate, nor
+        // reported as one of the organization's connected executors.
+        let scope = crate::enrollment::SVID_SCOPE_EXECUTOR;
         let sql = portable_conn(
             conn,
             &format!(
@@ -934,6 +1059,7 @@ impl<'a> ExecutorGatewayStore<'a> {
                           AND s.serial_hex = g.svid_serial
                           AND s.revoked_at IS NULL
                           AND s.expires_at > ?
+                          AND s.scope = '{scope}'
                           {team_clause}
                  )
                    {requested_clause}
@@ -1267,6 +1393,8 @@ mod tests {
                 issued_at: 100,
                 expires_at: 10_000,
                 revoked_at: None,
+                session: None,
+                managed: None,
             })
             .await
             .unwrap();

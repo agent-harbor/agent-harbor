@@ -20,7 +20,7 @@ import {
   type DeliveredFrame,
   type BreachInfo,
 } from '../src/live-host.js';
-import { referencePluginsDir, fixturePluginsDir } from './helpers.js';
+import { helloPanelPluginsDir, fixturePluginsDir } from './helpers.js';
 
 const CLOCK = {
   nowMs: Date.parse('2026-07-17T10:00:00Z'),
@@ -104,7 +104,7 @@ describe('frame budget breach restarts the worker', () => {
     // A well-behaved plugin running concurrently must be unaffected.
     const goodFrames: DeliveredFrame[] = [];
     const good = new LiveSession({
-      discovered: discoverOne(referencePluginsDir()),
+      discovered: discoverOne(helloPanelPluginsDir()),
       clock: CLOCK,
       workerFactory: defaultLiveWorkerFactory(),
       budget: { maxFrameBytes: 256 * 1024, maxFramesPerWindow: 1000, windowMs: 1000 },

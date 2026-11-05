@@ -387,6 +387,10 @@ pub struct LoginTarget {
     /// The `[servers.<name>]` catalog entry this resolved from, if any. `None`
     /// for a raw-URL login, which is when the CLI offers to save the server.
     pub catalog_name: Option<String>,
+    /// The catalog entry's further addresses of the same server, in order
+    /// (`fallback_urls`, Self-Hosted-Fleet.md §3.10); empty for a raw URL and
+    /// a single-address entry. Validated against `url` when resolved.
+    pub fallback_urls: Vec<String>,
 }
 
 // Hand-written so the API key can never reach a log line through `{:?}`.
@@ -396,8 +400,30 @@ impl std::fmt::Debug for LoginTarget {
             .field("url", &self.url)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("catalog_name", &self.catalog_name)
+            .field("fallback_urls", &self.fallback_urls.len())
             .finish()
     }
+}
+
+/// Whether every address of `fallbacks` shares `url`'s scheme, port and path
+/// (Self-Hosted-Fleet.md §3.10, "Validation at load"), the check
+/// `ServerEntry::validate` makes and the catalog loader does not.
+fn fallbacks_share_the_url_shape(url: &str, fallbacks: &[String]) -> bool {
+    fn shape(address: &str) -> Option<(String, Option<u16>, String)> {
+        let parsed = url::Url::parse(address.trim()).ok()?;
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+            return None;
+        }
+        Some((
+            parsed.scheme().to_string(),
+            parsed.port_or_known_default(),
+            parsed.path().trim_end_matches('/').to_string(),
+        ))
+    }
+    let Some(primary) = shape(url) else {
+        return fallbacks.is_empty();
+    };
+    fallbacks.iter().all(|address| shape(address).as_ref() == Some(&primary))
 }
 
 /// Whether `value` is a raw `http(s)` URL rather than a catalog name.
@@ -542,6 +568,7 @@ fn login_target_for(resolved: ResolvedServer, override_key: Option<String>) -> R
             url,
             api_key: override_key,
             catalog_name: None,
+            fallback_urls: Vec::new(),
         }),
         ResolvedServer::Catalog { name, entry } => {
             let api_key = match override_key {
@@ -550,10 +577,21 @@ fn login_target_for(resolved: ResolvedServer, override_key: Option<String>) -> R
                     .resolve_api_key()
                     .map_err(|err| anyhow::anyhow!("server '{name}': {err}"))?,
             };
+            if !fallbacks_share_the_url_shape(&entry.url, &entry.fallback_urls) {
+                // The catalog loader does not validate an entry; an address
+                // whose scheme, port or path differs would send the key over
+                // another scheme or to another route. The message names no
+                // address: it reaches logs.
+                anyhow::bail!(
+                    "server '{name}': every fallback_urls address must share the scheme, port \
+                     and path of its url (Self-Hosted-Fleet.md §3.10)"
+                );
+            }
             Ok(LoginTarget {
                 url: entry.url,
                 api_key,
                 catalog_name: Some(name),
+                fallback_urls: entry.fallback_urls,
             })
         }
     }

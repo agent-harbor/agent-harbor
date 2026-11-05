@@ -1,4 +1,4 @@
-<!-- cspell:words DPAPI MSIX AppContainer VBS pidfd PEERCRED ptrace Yama SEV SNP TDX HPKE PIV YubiKey yubikeys PRF StrongBox attestor Tinfoil -->
+<!-- cspell:words DPAPI MSIX AppContainer VBS pidfd PEERCRED ptrace Yama SEV SNP TDX HPKE PIV YubiKey yubikeys PRF StrongBox attestor Tinfoil execve memfd untraced Authenticode -->
 
 # Sensitive Store Key Custody
 
@@ -102,6 +102,23 @@ requirement, so every update is a new application to the Keychain and is
 asked again. How Agent Harbor bounds that prompt, and why it keeps the
 binding rather than trusting any application, is in
 [Encrypted-Chat-History-Database.md § Keystore prompts and updates](Encrypted-Chat-History-Database.md#keystore-prompts-and-updates).
+
+**Linux broker proof of concept (SDS13, measured 2026-10-29).** Option (a)
+was built and measured on Linux (`ah-key-custody`; kernel 6.18.55, Yama
+`ptrace_scope` = 1). The broker identifies the sender of every message by the
+kernel-attached `SCM_CREDENTIALS` and `SCM_PIDFD` (stronger than `SO_PEERCRED`,
+which names only the process that called `connect`, so an inherited or passed
+socket, or an `execve` after connecting, would be judged wrongly), snapshots
+the peer through its pidfd-bound `/proc/<pid>`, and serves only a pinned,
+root-owned, immutable `/nix/store` executable that is untraced, under Yama
+`ptrace_scope` ≥ 1, and maps no code from outside the store. Measured: the
+pinned build obtained the key's MAC; a byte-identical copy run from a
+user-writable path was refused (`not-pinned`); and a `ptrace`-attached
+instance of the pinned build was refused (`traced`). The comparison against
+the Secret Service confirmed the leak it cannot prevent: an unlocked item was
+read by an arbitrary same-user process on the session bus with no prompt. The
+macOS and Windows experiments remain outstanding (they require those
+platforms).
 
 What none of these stop: malware that drives the real Agent Harbor binary or
 UI (the confused deputy, T4b-1). That is why reads are also gated by the
@@ -315,6 +332,14 @@ For users who want hosted storage without trusting the vendor (KC-AREQ3):
 | Tier 1 custody service (any OS)    | Stops                           | Stops (keys never leave the service) | Budgets, step-up, audit      | As the OS store            | n/a                   |
 | Tier 1 + Tier 2 kernel policy      | Stops                           | Stops, and client memory is guarded  | Budgets, step-up, audit      | As the OS store            | n/a                   |
 
+The "Linux Secret Service as is" and "Linux separate-uid broker" rows were
+confirmed on Linux by the SDS13 proof of concept (2026-10-29): the Secret
+Service served an unlocked item to an arbitrary same-user process silently,
+and the broker served only the pinned `/nix/store` build, refusing a
+user-writable copy and a `ptrace`-attached instance — i.e. it stops a same-user
+process asking for the key, absent root or an already-permitted `ptrace`. The
+macOS and Windows rows are not yet measured.
+
 ## Open Questions
 
 - **Windows choice.** VBS enclaves (strong, new, hardware- and build-gated)
@@ -322,7 +347,13 @@ For users who want hosted storage without trusting the vendor (KC-AREQ3):
   admin malware). Possibly both, with the broker as the fallback.
 - **Linux broker and root.** The broker needs a system service and an
   installer step that runs as root. That fits Nix and package installs, not
-  user-local installs.
+  user-local installs. _SDS13 (2026-10-29): the mechanism was proven without
+  root by running the broker as the same uid as its clients; the full peer
+  check (per-message `SCM_CREDENTIALS`/`SCM_PIDFD`, the pinned-`/nix/store`
+  path check, Yama `ptrace_scope`, trace and mapping checks) is exercised there.
+  `Broker::bind` refuses to start a cross-uid broker that lacks `CAP_SYS_PTRACE`.
+  The separate-uid install and the TPM-sealed-key variant still need an
+  operator/root step and are outstanding._
 - **MSIX/AppContainer.** Whether packaged-app isolation covers a daemon and a
   CLI as we ship them needs a proof of concept.
 - **Phone holder app.** A new mobile app is a large surface. Is a laptop-only

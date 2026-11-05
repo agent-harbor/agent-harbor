@@ -30,7 +30,7 @@ use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::changes_modal::ChangesModalViewModel;
 use ah_tui::view_model::session_indicators::{DockEdge, SessionIndicatorsViewModel};
 use ah_tui::view_model::session_viewer_model::{
-    GutterConfig, SessionViewerMode, SessionViewerMouseAction, SessionViewerViewModel,
+    SessionViewerMode, SessionViewerMouseAction, SessionViewerViewModel,
 };
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
@@ -68,7 +68,6 @@ fn make_view_model(width: u16, height: u16) -> SessionViewerViewModel {
     SessionViewerViewModel::new(
         task_entry,
         Rc::new(RefCell::new(terminal_state)),
-        GutterConfig::default(),
         width,
         height,
         autocomplete_deps,

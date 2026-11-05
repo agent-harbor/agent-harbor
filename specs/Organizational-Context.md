@@ -189,6 +189,7 @@ Manager Agent's consent machinery
 | `requirements.change` | Modify authoritative requirements / `:origin: developer` content              |
 | `publication.approve` | Approve outward-facing actions (posts, releases, emails, PRs to public repos) |
 | `spend.approve`       | Approve agent-initiated spending, within the person's envelope                |
+| `legal.approve`       | Approve legal sign-off actions: contracts, MSAs/DPAs and compliance filings   |
 | `org.change`          | Modify `.ah/org/` itself                                                      |
 
 Grants compose with project scope (`projects = [...]` on a role) and
@@ -196,6 +197,25 @@ with the workspace's `--auto-answer` configuration: the effective
 permission for an inbound instruction is the **intersection** of what
 the session's consent boundary allows and what the requesting person's
 role grants.
+
+#### Consent-boundary mapping
+
+The Manager Agent's `ConsentBoundary`
+([Manager-Agent.md §The consent boundary](Manager-Agent.md#the-consent-boundary-and-the---auto-answer-knob))
+has no flag for most categories. How each category relates to it:
+
+| Category                                                                                     | Consent-boundary relation                                                                                                                                                                                                                                                                  |
+| -------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `feedback.answer`                                                                            | Auto-answerable by the Manager only when `allow_async_feedback` / `allow_answer_blocking` is set (`--auto-answer feedback`, `questions`, `permissions`)                                                                                                                                    |
+| `product.decision`                                                                           | Auto-answerable by the Manager only when `allow_product_decision` is set (`--auto-answer product-decisions`)                                                                                                                                                                               |
+| `requirements.change`, `publication.approve`, `spend.approve`, `legal.approve`, `org.change` | No boundary flag: the Manager never exercises these on its own authority. An instruction or proposal in the category is honored only when the requesting person (or suggester) holds the grant, and otherwise is recorded as a suggestion and routed along the category's escalation chain |
+| `task.create`, `task.steer`                                                                  | Not Manager decisions: governed only by the requesting person's grants (the intersection rule above)                                                                                                                                                                                       |
+
+`legal.approve` is in the last group and is deliberately **not** auto-answerable under
+`--auto-answer all`: a contract, MSA/DPA or compliance filing binds the organization to a
+third party or a regulator, so the Manager defers to a person holding `legal.approve`
+(typically the owner of the legal department, then the founder). Unlike `spend.approve`
+it carries no spend-envelope gate.
 
 ## Integration Points
 
@@ -338,10 +358,10 @@ entry points:
 
 The request-category vocabulary is the `RequestCategory` enum in
 `ah-rest-api-contract::org` (`crates/ah-rest-api-contract/src/org.rs`),
-the shared typed spelling of the eight categories tabled above
+the shared typed spelling of the nine categories tabled above
 (`task.create`, `task.steer`, `feedback.answer`, `product.decision`,
 `requirements.change`, `publication.approve`, `spend.approve`,
-`org.change`). The `"*"` wildcard is a resolver concept, not a
+`legal.approve`, `org.change`). The `"*"` wildcard is a resolver concept, not a
 `RequestCategory` value.
 
 ### The server-side `GranteeResolver` seam

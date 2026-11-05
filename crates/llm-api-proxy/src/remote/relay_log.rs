@@ -1,0 +1,663 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The device relay's tunnel log (`specs/Remote-LLM-Proxy-Launch.md`
+//! § The relay's tunnel log; decision Q104).
+//!
+//! The relay answers an agent's `CONNECT` itself whenever it cannot open the
+//! tunnel: a target it cannot dial from the device (`remote_relay_tunnel_failed`,
+//! which is every non-provider host under the default Linux sandbox, whose
+//! egress admits only the proxy), a remote proxy it cannot reach, or a refusal
+//! it relays from the proxy. Before Q104 none of these left a trace the
+//! operator could find: the relay's log went to its stderr, which in an
+//! interactive session is the agent's terminal, redrawn over by the agent's
+//! own screen, and most of the refusals were not logged at all. Claude Code
+//! reports every one of them only as `ERR_PROXY_TUNNEL` ("the proxy refused
+//! the tunnel"), naming neither the host nor the hop.
+//!
+//! So every request the relay answers is recorded, once, on the hop that
+//! answers it:
+//!
+//! - as a `tracing` event (`warn` for a refusal, `debug` for an opened
+//!   tunnel) with the method, the target, the route and the reason code;
+//! - as one JSON line in [`TUNNEL_LOG_FILE_NAME`] in the launch's directory,
+//!   when the relay was given one ([`TunnelLog::open_file`]), refusals and
+//!   opened tunnels alike, so the log also says which hosts an agent
+//!   reached and how;
+//! - in a per-session tally that the relay prints as one line on its stderr
+//!   once the agent has exited ([`TunnelLog::summary_line`]), when the
+//!   terminal is the operator's again.
+//!
+//! Nothing recorded is secret: a `CONNECT` target is a host and a port, a
+//! non-`CONNECT` request by its scheme and authority only (no user information,
+//! path or query), and a refusal relayed from the remote proxy is recorded
+//! by its status and JSON error code (the proxy never echoes the device
+//! token). The relay sees no path inside a tunnel; the remote proxy logs the
+//! paths it refuses ([`super::path_policy::PATH_REFUSED`]).
+
+use std::collections::BTreeMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+/// The tunnel log's file name in the launch's directory.
+pub const TUNNEL_LOG_FILE_NAME: &str = "relay-tunnels.jsonl";
+
+/// The most distinct refusals the end-of-session line names; the rest are
+/// counted.
+const SUMMARY_NAMED_REFUSALS: usize = 8;
+
+/// The size past which the file no longer records opened tunnels, only
+/// refusals. A long session opens a tunnel per connection, so without a
+/// bound the file would grow for as long as the agent runs.
+pub const TUNNEL_LOG_SOFT_LIMIT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// The size past which the file records nothing more, after one line saying
+/// so (`"outcome": "log_full"`). The `tracing` log and the end-of-session
+/// tally still see every request.
+pub const TUNNEL_LOG_HARD_LIMIT_BYTES: u64 = 8 * 1024 * 1024;
+
+/// The most distinct `(host, code)` pairs the tally keeps; further refusals
+/// are counted under one [`OTHER_REFUSALS`] entry, so an agent that asks for
+/// many hosts cannot grow the relay's memory without bound.
+const MAX_TALLIED_REFUSALS: usize = 256;
+
+/// The tally entry of refusals past [`MAX_TALLIED_REFUSALS`].
+const OTHER_REFUSALS: (&str, &str) = ("other hosts", "various");
+
+/// The longest field (target, host, code, detail) the log records.
+const MAX_FIELD_CHARS: usize = 256;
+
+/// `text` as the log records it: at most [`MAX_FIELD_CHARS`] characters, every
+/// control or non-ASCII character replaced by `?`. The fields come from the
+/// agent's request (its target) or from the remote proxy (its error code), and
+/// both the `tracing` log and the end-of-session line are written to a
+/// terminal, where an escape sequence would be interpreted.
+fn loggable(text: &str) -> String {
+    text.chars()
+        .take(MAX_FIELD_CHARS)
+        .map(|ch| {
+            if ch.is_ascii_graphic() || ch == ' ' {
+                ch
+            } else {
+                '?'
+            }
+        })
+        .collect()
+}
+
+/// The part of a request target the log records: no user information, path,
+/// query or fragment. A `CONNECT` target (`host:port`) is kept whole; an
+/// absolute-form target (`http://user:secret@host/path?q`) is reduced to its
+/// scheme and authority without the user information (`http://host`); an
+/// origin-form target (`/path`) to `/`. Only the host and the port say which
+/// tunnel was refused, and the rest of a target can carry a credential.
+fn loggable_target(method: &str, target: &str) -> String {
+    let target = target.split(['?', '#']).next().unwrap_or_default();
+    let without_userinfo = |authority: &str| -> String {
+        authority.rsplit_once('@').map_or(authority, |(_, host)| host).to_string()
+    };
+    let reduced = if method.eq_ignore_ascii_case("CONNECT") {
+        without_userinfo(target)
+    } else if let Some((scheme, rest)) = target.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or_default();
+        format!("{scheme}://{}", without_userinfo(authority))
+    } else if target.starts_with('/') {
+        "/".to_string()
+    } else {
+        without_userinfo(target.split('/').next().unwrap_or_default())
+    };
+    loggable(&reduced)
+}
+
+/// The tunnel log's file and how much of it is written
+/// ([`TUNNEL_LOG_SOFT_LIMIT_BYTES`], [`TUNNEL_LOG_HARD_LIMIT_BYTES`]).
+struct LogFile {
+    file: std::fs::File,
+    written: u64,
+    full: bool,
+}
+
+/// Where the relay sent, or would have sent, a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TunnelRoute {
+    /// To the remote LLM proxy (a provider host).
+    RemoteProxy,
+    /// From this device directly (any other host, decision Q8).
+    Device,
+    /// Nowhere: refused before a route was chosen (not `CONNECT`, a
+    /// malformed target, a guest without its key).
+    None,
+}
+
+impl TunnelRoute {
+    /// The log spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RemoteProxy => "remote_proxy",
+            Self::Device => "device",
+            Self::None => "none",
+        }
+    }
+}
+
+/// One request the relay answered.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TunnelEvent {
+    /// The request's method (`CONNECT` for every tunnel).
+    pub method: String,
+    /// Its target: `host:port` for `CONNECT`, otherwise the request target
+    /// reduced to its scheme and authority ([`loggable_target`]).
+    pub target: String,
+    /// The target's host, when the target names one.
+    pub host: Option<String>,
+    /// The route.
+    pub route: TunnelRoute,
+    /// The status the agent was answered (`200` for an opened tunnel).
+    pub status: u16,
+    /// The refusal's error code (the relay's own, or the remote proxy's).
+    pub code: Option<String>,
+    /// What went wrong, in more detail than the code (a dial error), never a
+    /// secret.
+    pub detail: Option<String>,
+}
+
+impl TunnelEvent {
+    /// An event for `method` to `target` (only the target's host and port
+    /// are kept, [`loggable_target`]).
+    pub fn new(method: &str, target: &str, route: TunnelRoute, status: u16) -> Self {
+        Self {
+            method: loggable(&method.to_ascii_uppercase()),
+            target: loggable_target(method, target),
+            host: None,
+            route,
+            status,
+            code: None,
+            detail: None,
+        }
+    }
+
+    /// This event with the target's host.
+    pub fn host(mut self, host: &str) -> Self {
+        self.host = Some(loggable(host));
+        self
+    }
+
+    /// This event with the refusal's code.
+    pub fn code(mut self, code: &str) -> Self {
+        self.code = Some(loggable(code));
+        self
+    }
+
+    /// This event with a detail.
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(loggable(&detail.into()));
+        self
+    }
+
+    /// Whether the agent was refused (anything but an opened tunnel).
+    pub fn refused(&self) -> bool {
+        self.status != 200
+    }
+
+    /// The JSON line of this event.
+    pub fn json_line(&self) -> String {
+        serde_json::json!({
+            "time": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            "method": self.method,
+            "target": self.target,
+            "host": self.host,
+            "route": self.route.as_str(),
+            "outcome": if self.refused() { "refused" } else { "tunnelled" },
+            "status": self.status,
+            "code": self.code,
+            "detail": self.detail,
+        })
+        .to_string()
+    }
+}
+
+/// The relay's tunnel log: `tracing`, the optional file, and the tally of
+/// refusals (module documentation).
+#[derive(Default)]
+pub struct TunnelLog {
+    file: OnceLock<(PathBuf, Mutex<LogFile>)>,
+    refusals: Mutex<BTreeMap<(String, String), usize>>,
+}
+
+impl std::fmt::Debug for TunnelLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TunnelLog").field("path", &self.path()).finish_non_exhaustive()
+    }
+}
+
+impl TunnelLog {
+    /// Also write every event to `path`, appended to. A log can have one
+    /// file; a second call fails.
+    ///
+    /// On Unix the file is opened without following a symbolic link
+    /// (`O_NOFOLLOW`), must be a regular file of this user with one link, and
+    /// is made owner-only (`0600`); its directory must be this user's and is
+    /// made owner-only (`0700`) too, since the launch's directory defaults to
+    /// one under the shared temporary directory.
+    pub fn open_file(&self, path: &Path) -> std::io::Result<()> {
+        let file = open_private_append(path)?;
+        let written = file.metadata()?.len();
+        let state = LogFile {
+            file,
+            written,
+            full: written >= TUNNEL_LOG_HARD_LIMIT_BYTES,
+        };
+        self.file.set((path.to_path_buf(), Mutex::new(state))).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "the relay's tunnel log already has a file",
+            )
+        })
+    }
+
+    /// The file events are written to, if any.
+    pub fn path(&self) -> Option<&Path> {
+        self.file.get().map(|(path, _)| path.as_path())
+    }
+
+    /// Record `event` (module documentation). A failed file write is logged
+    /// and does not fail the request.
+    pub fn record(&self, event: &TunnelEvent) {
+        let host = event.host.as_deref().unwrap_or("");
+        let code = event.code.as_deref().unwrap_or("");
+        let detail = event.detail.as_deref().unwrap_or("");
+        if event.refused() {
+            tracing::warn!(
+                method = %event.method,
+                target = %event.target,
+                host = %host,
+                route = event.route.as_str(),
+                status = event.status,
+                code = %code,
+                detail = %detail,
+                "device relay: refused a request"
+            );
+            let key = (
+                event.host.clone().unwrap_or_else(|| event.target.clone()),
+                event.code.clone().unwrap_or_else(|| format!("status {}", event.status)),
+            );
+            let mut refusals =
+                self.refusals.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let key = if refusals.contains_key(&key) || refusals.len() < MAX_TALLIED_REFUSALS {
+                key
+            } else {
+                (OTHER_REFUSALS.0.to_string(), OTHER_REFUSALS.1.to_string())
+            };
+            *refusals.entry(key).or_default() += 1;
+        } else {
+            tracing::debug!(
+                method = %event.method,
+                target = %event.target,
+                route = event.route.as_str(),
+                "device relay: tunnel opened"
+            );
+        }
+        if let Some((path, file)) = self.file.get() {
+            let mut state = file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // The bounds (`TUNNEL_LOG_SOFT_LIMIT_BYTES`,
+            // `TUNNEL_LOG_HARD_LIMIT_BYTES`): opened tunnels stop first,
+            // refusals last, and the file says that it stopped.
+            let line = if state.full
+                || (!event.refused() && state.written >= TUNNEL_LOG_SOFT_LIMIT_BYTES)
+            {
+                None
+            } else if state.written >= TUNNEL_LOG_HARD_LIMIT_BYTES {
+                state.full = true;
+                Some(
+                    serde_json::json!({
+                        "time": chrono::Utc::now()
+                            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                        "outcome": "log_full",
+                        "detail": format!(
+                            "the tunnel log reached {TUNNEL_LOG_HARD_LIMIT_BYTES} bytes and \
+                             records nothing more; the relay's tracing log and its \
+                             end-of-session line still count every refusal"
+                        ),
+                    })
+                    .to_string(),
+                )
+            } else {
+                Some(event.json_line())
+            };
+            if let Some(line) = line {
+                match writeln!(state.file, "{line}") {
+                    Ok(()) => state.written += line.len() as u64 + 1,
+                    Err(error) => {
+                        tracing::warn!(path = %path.display(), %error, "device relay: cannot write the tunnel log");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The refusals recorded so far: `(host or target, code, count)`, by host.
+    pub fn refusals(&self) -> Vec<(String, String, usize)> {
+        self.refusals
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .map(|((host, code), count)| (host.clone(), code.clone(), *count))
+            .collect()
+    }
+
+    /// The line the relay prints once the agent has exited, when it refused
+    /// anything: how many requests, which hosts and why, and where the log
+    /// is. `None` when nothing was refused.
+    pub fn summary_line(&self) -> Option<String> {
+        let refusals = self.refusals();
+        if refusals.is_empty() {
+            return None;
+        }
+        let total: usize = refusals.iter().map(|(_, _, count)| count).sum();
+        let mut named: Vec<String> = refusals
+            .iter()
+            .take(SUMMARY_NAMED_REFUSALS)
+            .map(|(host, code, count)| format!("{host} ({code}) x{count}"))
+            .collect();
+        if refusals.len() > SUMMARY_NAMED_REFUSALS {
+            named.push(format!(
+                "and {} more",
+                refusals.len() - SUMMARY_NAMED_REFUSALS
+            ));
+        }
+        let mut line = format!(
+            "[llm-api-proxy] device relay: refused {total} request(s) the agent made: {}",
+            named.join(", ")
+        );
+        if let Some(path) = self.path() {
+            line.push_str(&format!("; every tunnel is logged in {}", path.display()));
+        }
+        Some(line)
+    }
+}
+
+/// Open `path` for appending as the tunnel log ([`TunnelLog::open_file`]).
+#[cfg(unix)]
+fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+    let refuse = |why: &str| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("the tunnel log {} {why}", path.display()),
+        )
+    };
+    // SAFETY: `geteuid` has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        let meta = std::fs::symlink_metadata(dir)?;
+        if !meta.is_dir() || meta.uid() != uid {
+            return Err(refuse("is not in a directory of this user"));
+        }
+        if meta.mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != uid || meta.nlink() != 1 {
+        return Err(refuse("is not a regular file of this user with one link"));
+    }
+    if meta.mode() & 0o777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// Open `path` for appending as the tunnel log ([`TunnelLog::open_file`]).
+#[cfg(not(unix))]
+fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new().create(true).append(true).open(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nothing of a target but its host and port is recorded: no user
+    /// information, path, query or fragment, and no control character
+    /// reaches a terminal through the summary line.
+    #[test]
+    fn targets_keep_only_their_host_and_port() {
+        for (method, target, expected) in [
+            ("CONNECT", "api.anthropic.com:443", "api.anthropic.com:443"),
+            ("CONNECT", "user:secret@127.0.0.1:443", "127.0.0.1:443"),
+            (
+                "GET",
+                "http://user:secret@[::1]:8080/p/tok?key=v#f",
+                "http://[::1]:8080",
+            ),
+            ("POST", "/v1/messages?beta=true", "/"),
+            ("CONNECT", "evil\u{1b}[2J.test:443", "evil?[2J.test:443"),
+        ] {
+            let event = TunnelEvent::new(method, target, TunnelRoute::None, 400);
+            assert_eq!(event.target, expected, "{target}");
+            let line = event.json_line();
+            assert!(!line.contains("secret") && !line.contains("tok") && !line.contains("key="));
+        }
+        let event = TunnelEvent::new("CONNECT", "x.test:443", TunnelRoute::Device, 502)
+            .host("x.test")
+            .code("bad\u{7}code")
+            .detail("line\nbreak");
+        assert_eq!(event.code.as_deref(), Some("bad?code"));
+        assert_eq!(event.detail.as_deref(), Some("line?break"));
+        let long = "a".repeat(10_000);
+        assert_eq!(
+            TunnelEvent::new("CONNECT", &long, TunnelRoute::None, 400).target.len(),
+            MAX_FIELD_CHARS
+        );
+    }
+
+    /// The file is bounded: past the soft limit only refusals are written,
+    /// and past the hard limit one `log_full` line and nothing more; the
+    /// tally keeps counting, with a bounded number of entries.
+    #[test]
+    fn the_file_and_the_tally_are_bounded() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join(TUNNEL_LOG_FILE_NAME);
+        // Start the file just under the soft limit.
+        std::fs::write(&path, vec![b'\n'; TUNNEL_LOG_SOFT_LIMIT_BYTES as usize - 1])
+            .expect("prefill");
+        let log = TunnelLog::default();
+        log.open_file(&path).expect("open");
+        let opened = TunnelEvent::new("CONNECT", "a.test:443", TunnelRoute::Device, 200);
+        let refused = TunnelEvent::new("CONNECT", "b.test:443", TunnelRoute::Device, 502)
+            .host("b.test")
+            .code("remote_relay_tunnel_failed");
+        log.record(&opened); // written: the file was under the soft limit
+        let after_first = std::fs::metadata(&path).expect("meta").len();
+        log.record(&opened); // dropped: past the soft limit
+        assert_eq!(std::fs::metadata(&path).expect("meta").len(), after_first);
+        log.record(&refused); // still written
+        assert!(std::fs::metadata(&path).expect("meta").len() > after_first);
+        // Past the hard limit: one log_full line, then nothing.
+        let padding = TunnelEvent::new("CONNECT", &"p".repeat(200), TunnelRoute::Device, 502);
+        while std::fs::metadata(&path).expect("meta").len() < TUNNEL_LOG_HARD_LIMIT_BYTES {
+            log.record(&padding);
+        }
+        log.record(&refused);
+        let full = std::fs::metadata(&path).expect("meta").len();
+        log.record(&refused);
+        log.record(&opened);
+        assert_eq!(std::fs::metadata(&path).expect("meta").len(), full);
+        assert!(full < TUNNEL_LOG_HARD_LIMIT_BYTES + 1024, "{full}");
+        let text = std::fs::read_to_string(&path).expect("read");
+        assert!(text.trim_end().ends_with('}'));
+        let last: serde_json::Value =
+            serde_json::from_str(text.lines().last().expect("a line")).expect("json");
+        assert_eq!(last["outcome"], "log_full");
+
+        let log = TunnelLog::default();
+        for index in 0..(MAX_TALLIED_REFUSALS + 50) {
+            log.record(
+                &TunnelEvent::new("CONNECT", "h.test:443", TunnelRoute::Device, 502)
+                    .host(&format!("h{index}.test"))
+                    .code("remote_relay_tunnel_failed"),
+            );
+        }
+        let refusals = log.refusals();
+        assert_eq!(refusals.len(), MAX_TALLIED_REFUSALS + 1);
+        assert!(refusals.contains(&(
+            OTHER_REFUSALS.0.to_string(),
+            OTHER_REFUSALS.1.to_string(),
+            50
+        )));
+    }
+
+    /// The file is not opened through a symbolic link, is made owner-only in
+    /// an owner-only directory, and a file of more than one link is refused.
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_private_and_never_a_link() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("dir");
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).expect("out");
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"untouched").expect("victim");
+        let path = out.join(TUNNEL_LOG_FILE_NAME);
+        std::os::unix::fs::symlink(&victim, &path).expect("symlink");
+        assert!(
+            TunnelLog::default().open_file(&path).is_err(),
+            "a link is not followed"
+        );
+        std::fs::remove_file(&path).expect("unlink");
+        std::fs::hard_link(&victim, &path).expect("hard link");
+        assert!(
+            TunnelLog::default().open_file(&path).is_err(),
+            "a second link is refused"
+        );
+        assert_eq!(std::fs::read(&victim).expect("victim"), b"untouched");
+        std::fs::remove_file(&path).expect("unlink");
+        std::fs::write(&path, b"").expect("precreate");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+        TunnelLog::default().open_file(&path).expect("open");
+        let mode =
+            |path: &Path| std::fs::metadata(path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&out), 0o700);
+    }
+
+    #[test]
+    fn events_drop_the_query_and_say_whether_they_refused() {
+        let event = TunnelEvent::new(
+            "get",
+            "http://example.test/a?token=x#f",
+            TunnelRoute::None,
+            405,
+        )
+        .code("remote_relay_connect_only");
+        assert_eq!(event.method, "GET");
+        assert_eq!(event.target, "http://example.test");
+        assert!(event.refused());
+        let line: serde_json::Value = serde_json::from_str(&event.json_line()).expect("json");
+        assert_eq!(line["outcome"], "refused");
+        assert_eq!(line["route"], "none");
+        assert_eq!(line["code"], "remote_relay_connect_only");
+        assert!(!event.json_line().contains("token=x"));
+        let opened = TunnelEvent::new(
+            "CONNECT",
+            "api.anthropic.com:443",
+            TunnelRoute::RemoteProxy,
+            200,
+        );
+        assert!(!opened.refused());
+        let line: serde_json::Value = serde_json::from_str(&opened.json_line()).expect("json");
+        assert_eq!(line["outcome"], "tunnelled");
+    }
+
+    #[test]
+    fn the_file_holds_every_event_and_the_summary_only_refusals() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join(TUNNEL_LOG_FILE_NAME);
+        let log = TunnelLog::default();
+        assert_eq!(log.summary_line(), None);
+        log.open_file(&path).expect("open");
+        assert!(log.open_file(&path).is_err(), "one file per log");
+        log.record(
+            &TunnelEvent::new(
+                "CONNECT",
+                "api.anthropic.com:443",
+                TunnelRoute::RemoteProxy,
+                200,
+            )
+            .host("api.anthropic.com"),
+        );
+        for _ in 0..2 {
+            log.record(
+                &TunnelEvent::new(
+                    "CONNECT",
+                    "statsig.example.test:443",
+                    TunnelRoute::Device,
+                    502,
+                )
+                .host("statsig.example.test")
+                .code("remote_relay_tunnel_failed")
+                .detail("connection refused"),
+            );
+        }
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+            .expect("read")
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("json line"))
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[1]["host"], "statsig.example.test");
+        assert_eq!(lines[1]["detail"], "connection refused");
+        assert_eq!(
+            log.refusals(),
+            vec![(
+                "statsig.example.test".to_string(),
+                "remote_relay_tunnel_failed".to_string(),
+                2
+            )]
+        );
+        let summary = log.summary_line().expect("a refusal was recorded");
+        assert!(summary.contains("refused 2 request(s)"), "{summary}");
+        assert!(
+            summary.contains("statsig.example.test (remote_relay_tunnel_failed) x2"),
+            "{summary}"
+        );
+        assert!(summary.contains(&path.display().to_string()), "{summary}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
+    #[test]
+    fn the_summary_names_a_bounded_number_of_refusals() {
+        let log = TunnelLog::default();
+        for index in 0..(SUMMARY_NAMED_REFUSALS + 3) {
+            log.record(
+                &TunnelEvent::new(
+                    "CONNECT",
+                    &format!("h{index:02}.test:443"),
+                    TunnelRoute::Device,
+                    502,
+                )
+                .host(&format!("h{index:02}.test"))
+                .code("remote_relay_tunnel_failed"),
+            );
+        }
+        let summary = log.summary_line().expect("summary");
+        assert!(summary.ends_with("and 3 more"), "{summary}");
+        assert!(
+            !summary.contains("every tunnel is logged"),
+            "no file: {summary}"
+        );
+    }
+}

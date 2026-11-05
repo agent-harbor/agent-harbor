@@ -331,9 +331,13 @@ async fn main() -> Result<()> {
         "Daemon startup parameters"
     );
 
-    // Default-open is only acceptable in dev mode or when explicitly
-    // opted into with --unrestricted. Otherwise the validators fail closed.
-    let unrestricted = args.unrestricted || ah_fs_snapshots_daemon::client::is_dev_mode();
+    // Default-open is only acceptable in dev mode behind a per-user socket,
+    // or when explicitly opted into with --unrestricted. Otherwise the
+    // validators fail closed. This reads the raw AH_DEV_MODE in both build
+    // channels on purpose; a `release` build ignores it only for path
+    // resolution, which is why the system-wide socket is excluded here.
+    let unrestricted =
+        args.unrestricted || server::dev_mode_default_open_for(client::is_dev_mode(), &socket_path);
     let daemon_state = Arc::new(DaemonState::new_with_options(
         log_level_str,
         should_log_to_file,

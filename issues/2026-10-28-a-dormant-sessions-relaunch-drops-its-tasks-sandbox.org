@@ -1,0 +1,47 @@
+#+TITLE: A dormant session's relaunch runs its agent without the sandbox its task declared
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :resolved: 2026-10-28, with the per-task tool allow-list change: =resumed_launch_inputs= now renders =sandbox_extra_cli_args_for_session= before the envelope's flags, as =start_task_inner= does; test =a_relaunch_keeps_the_sessions_sandbox_and_tool_allow_list= (crates/ah-rest-server/src/executor.rs)
+  :recorded: 2026-10-28
+  :observed_in: agent-harbor @ f9d303ac3 (origin/agents), read while adding the per-task tool allow-list
+  :area: crates/ah-rest-server/src/executor.rs (=resumed_launch_inputs=, =launch_resumed_task=; compare =start_task_inner=)
+  :END:
+
+* Observed
+
+  A session's first launch (=start_task_inner=) builds its launcher flags from
+  =sandbox_extra_cli_args_for_session=: the =__enable_sandbox= marker (or
+  =--sandbox=), =--allow-network=, =--allow-containers=, =--allow-vms=,
+  =--allow-kvm= and, since the tool allow-list change, the posture flags
+  (=--sandbox-mode=, =--mount-rw=, =--read-only-workspace=).
+
+  Its relaunch after a dormant continuation (=resumed_launch_inputs=, called by
+  =launch_resumed_task=) builds its flags from the task's launch envelope, the
+  prompt and the agent's resume arguments only. It never calls
+  =sandbox_extra_cli_args_for_session=. A direct launcher (=ah claude=, …)
+  receives the =--no-sandbox= baseline that =get_agent_command= adds and
+  nothing removes it, so a relaunched session runs its agent on the host with no
+  sandbox, with network, whatever its task's =sandbox= said. Read from the code;
+  not yet reproduced by a test.
+
+  The tool allow-list is carried on the relaunch (=allowed_tools_cli_args=), so
+  a session bounded by =allowedTools= keeps that bound; the sandbox layer is the
+  one lost.
+
+* Expected
+
+  =resumed_launch_inputs='s own comment: the relaunch is THE one rendering of a
+  launch plan shared with the first launch "so the two cannot drift apart".
+  =specs/REST-Service/API.md= (=sandbox=): the security sandbox environment the
+  agent executes in is the request's; nothing documents an exception for a
+  relaunched session.
+
+* Next step
+
+  Render the sandbox flags in one place for both launches (append
+  =sandbox_extra_cli_args_for_session= in =resumed_launch_inputs=, with the
+  marker handled as =spawn_agent_process_with_env= handles it on a first
+  launch), and add a test that a relaunched sandboxed session's argv carries
+  them.

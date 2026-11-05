@@ -1,0 +1,405 @@
+{
+ "schema": "voice-poc.latency.load-control.v1",
+ "question": "Do VMP-M2's talker-path latencies change when m4's 1-min load average is 4-8 instead of below 4.0 (guard.IdleThreshold load_fraction 0.25)?",
+ "criterion": [
+  "Pre-registered 2026-11-03 00:57:04 EET, before any control run.",
+  "Control: VMP-M2 talker code (7acb35531) redeployed; cases baseline/base/question, baseline/base/smalltalk,",
+  "vad/vad0.2-smart/question, vad/vad0.2-smart/smalltalk; 5 repeats each, --brain none, m4 load threshold 0.5 x CPUs (8.0),",
+  "every other IdleThreshold check unchanged. Reference: the same cases' 5 accepted VMP-M2 runs each (load < 4.0).",
+  "Loaded arm: control runs whose m4 1-min load before the run is >= 4.0 (runs that start below 4.0 are reported, not used).",
+  "Metrics: end of speech -> first audible (primary); VAD pause -> turn complete (Smart Turn); response.created -> first audible",
+  "audio received; conductor feed lag max.",
+  "Criterion (per case, per metric): |median(loaded) - median(reference)| <= IQR(reference) (interquartile range, linear",
+  "interpolation), and pooled over the four cases (each run minus its case's reference median) a two-sided Mann-Whitney U test",
+  "of loaded vs reference residuals has p >= 0.05.",
+  "Decision: the threshold may be raised to 8.0 only if end -> first audible AND the Smart Turn step meet both parts in every",
+  "case, and feed lag stays <= 0.1 s in every loaded run. Otherwise keep 4.0 and report M3 BLOCKED."
+ ],
+ "talker": "VMP-M2's talker code (7acb35531, server.py sha256 3626721...) redeployed 2026-11-02T22:57:40Z for the control; the VMP-M3 talker redeployed after it, 2026-11-02T23:45:14Z",
+ "control_command": "latency/run.sh --preset baseline,vad --utts question,smalltalk --exclude-variants vad0.4-smart,vad0.4-nosmart,vad0.2-nosmart --repeat 5 --brain none --stamp 20261103-m4-control-m2code --load-fraction 0.5",
+ "reference": "the same cases' accepted runs in results/2026-11-02-m4-gpu-server-002.json (m4 load 2.96-3.98)",
+ "cases": {
+  "baseline/base/question": {
+   "reference_n": 5,
+   "control_n": 5,
+   "loaded_n": 5,
+   "reference_load": [
+    3.86,
+    3.37,
+    3.55,
+    3.85,
+    3.76
+   ],
+   "control_load_before": [
+    5.38,
+    5.45,
+    4.78,
+    4.26,
+    4.35
+   ],
+   "control_load_after": [
+    5.19,
+    5.53,
+    4.58,
+    4.46,
+    4.24
+   ],
+   "control_feed_lag_max": 0.023,
+   "end_to_audible": {
+    "reference_median": 1.302,
+    "loaded_median": 1.319,
+    "diff": 0.017,
+    "reference_iqr": 0.3,
+    "within": true,
+    "reference": [
+     1.52,
+     1.18,
+     1.48,
+     1.302,
+     1.121
+    ],
+    "loaded": [
+     1.18,
+     1.541,
+     1.319,
+     1.36,
+     1.14
+    ]
+   },
+   "smart_turn": {
+    "reference_median": 0.037,
+    "loaded_median": 0.038,
+    "diff": 0.001,
+    "reference_iqr": 0.004,
+    "within": true,
+    "reference": [
+     0.037,
+     0.036,
+     0.036,
+     0.04,
+     0.04
+    ],
+    "loaded": [
+     0.038,
+     0.037,
+     0.042,
+     0.04,
+     0.035
+    ]
+   },
+   "created_to_audible": {
+    "reference_median": 0.786,
+    "loaded_median": 0.817,
+    "diff": 0.031,
+    "reference_iqr": 0.155,
+    "within": true,
+    "reference": [
+     1.149,
+     0.786,
+     0.904,
+     0.749,
+     0.679
+    ],
+    "loaded": [
+     0.81,
+     0.974,
+     0.926,
+     0.817,
+     0.754
+    ]
+   }
+  },
+  "baseline/base/smalltalk": {
+   "reference_n": 5,
+   "control_n": 5,
+   "loaded_n": 5,
+   "reference_load": [
+    3.63,
+    3.65,
+    3.77,
+    3.75,
+    3.77
+   ],
+   "control_load_before": [
+    5.38,
+    5.48,
+    5.39,
+    4.46,
+    4.08
+   ],
+   "control_load_after": [
+    5.38,
+    5.45,
+    6.11,
+    4.26,
+    4.35
+   ],
+   "control_feed_lag_max": 0.0244,
+   "end_to_audible": {
+    "reference_median": 1.48,
+    "loaded_median": 1.5,
+    "diff": 0.02,
+    "reference_iqr": 0.159,
+    "within": true,
+    "reference": [
+     2.68,
+     1.38,
+     1.54,
+     1.381,
+     1.48
+    ],
+    "loaded": [
+     1.76,
+     1.46,
+     1.44,
+     1.5,
+     1.601
+    ]
+   },
+   "smart_turn": {
+    "reference_median": 0.036,
+    "loaded_median": 0.037,
+    "diff": 0.001,
+    "reference_iqr": 0.0,
+    "within": false,
+    "reference": [
+     0.037,
+     0.036,
+     0.036,
+     0.036,
+     0.036
+    ],
+    "loaded": [
+     0.042,
+     0.037,
+     0.038,
+     0.036,
+     0.037
+    ]
+   },
+   "created_to_audible": {
+    "reference_median": 0.857,
+    "loaded_median": 0.95,
+    "diff": 0.092,
+    "reference_iqr": 0.005,
+    "within": false,
+    "reference": [
+     1.997,
+     0.853,
+     0.857,
+     0.858,
+     0.833
+    ],
+    "loaded": [
+     1.099,
+     0.969,
+     0.892,
+     0.872,
+     0.95
+    ]
+   }
+  },
+  "vad/vad0.2-smart/question": {
+   "reference_n": 5,
+   "control_n": 5,
+   "loaded_n": 5,
+   "reference_load": [
+    3.96,
+    3.44,
+    3.65,
+    3.88,
+    3.55
+   ],
+   "control_load_before": [
+    5.4,
+    5.6,
+    4.54,
+    4.0,
+    4.29
+   ],
+   "control_load_after": [
+    5.48,
+    5.39,
+    4.46,
+    4.08,
+    4.63
+   ],
+   "control_feed_lag_max": 0.0213,
+   "end_to_audible": {
+    "reference_median": 1.441,
+    "loaded_median": 1.339,
+    "diff": -0.101,
+    "reference_iqr": 0.439,
+    "within": true,
+    "reference": [
+     1.659,
+     1.619,
+     1.159,
+     1.18,
+     1.441
+    ],
+    "loaded": [
+     1.36,
+     1.36,
+     1.339,
+     1.28,
+     1.28
+    ]
+   },
+   "smart_turn": {
+    "reference_median": 0.036,
+    "loaded_median": 0.037,
+    "diff": 0.001,
+    "reference_iqr": 0.001,
+    "within": false,
+    "reference": [
+     0.035,
+     0.037,
+     0.036,
+     0.036,
+     0.037
+    ],
+    "loaded": [
+     0.038,
+     0.037,
+     0.035,
+     0.039,
+     0.037
+    ]
+   },
+   "created_to_audible": {
+    "reference_median": 0.884,
+    "loaded_median": 0.782,
+    "diff": -0.102,
+    "reference_iqr": 0.19,
+    "within": true,
+    "reference": [
+     1.074,
+     0.9,
+     0.706,
+     0.711,
+     0.884
+    ],
+    "loaded": [
+     0.96,
+     0.979,
+     0.782,
+     0.752,
+     0.747
+    ]
+   }
+  },
+  "vad/vad0.2-smart/smalltalk": {
+   "reference_n": 5,
+   "control_n": 5,
+   "loaded_n": 5,
+   "reference_load": [
+    3.95,
+    3.6,
+    3.71,
+    3.48,
+    3.52
+   ],
+   "control_load_before": [
+    5.19,
+    5.53,
+    4.58,
+    4.46,
+    4.24
+   ],
+   "control_load_after": [
+    5.4,
+    5.6,
+    4.54,
+    4.0,
+    4.29
+   ],
+   "control_feed_lag_max": 0.0218,
+   "end_to_audible": {
+    "reference_median": 1.44,
+    "loaded_median": 1.599,
+    "diff": 0.159,
+    "reference_iqr": 0.258,
+    "within": true,
+    "reference": [
+     1.86,
+     1.421,
+     1.44,
+     1.68,
+     1.42
+    ],
+    "loaded": [
+     1.6,
+     1.599,
+     1.36,
+     1.38,
+     1.62
+    ]
+   },
+   "smart_turn": {
+    "reference_median": 0.037,
+    "loaded_median": 0.037,
+    "diff": 0.0,
+    "reference_iqr": 0.002,
+    "within": true,
+    "reference": [
+     0.036,
+     0.036,
+     0.037,
+     0.038,
+     0.041
+    ],
+    "loaded": [
+     0.038,
+     0.037,
+     0.037,
+     0.036,
+     0.04
+    ]
+   },
+   "created_to_audible": {
+    "reference_median": 0.919,
+    "loaded_median": 0.889,
+    "diff": -0.03,
+    "reference_iqr": 0.036,
+    "within": true,
+    "reference": [
+     0.99,
+     0.885,
+     0.92,
+     0.919,
+     0.863
+    ],
+    "loaded": [
+     0.935,
+     0.917,
+     0.865,
+     0.889,
+     0.866
+    ]
+   }
+  }
+ },
+ "pooled": {
+  "end_to_audible": {
+   "n_reference": 20,
+   "n_loaded": 20,
+   "mann_whitney_p": 0.5606,
+   "within": true
+  },
+  "smart_turn": {
+   "n_reference": 20,
+   "n_loaded": 20,
+   "mann_whitney_p": 0.0618,
+   "within": true
+  },
+  "created_to_audible": {
+   "n_reference": 20,
+   "n_loaded": 20,
+   "mann_whitney_p": 0.5248,
+   "within": true
+  }
+ },
+ "decision": "NOT within noise (or insufficient loaded runs): keep 4.0",
+ "loaded_feed_lag_max": 0.0244
+}

@@ -1309,7 +1309,8 @@ fn severity(state: &super::doctor::CapabilityState) -> u8 {
     match state {
         CapabilityState::Supported | CapabilityState::Available => 0,
         CapabilityState::Degraded => 1,
-        CapabilityState::Unavailable => 2,
+        // An unknown state is not known to be fine: it ranks with the worst.
+        CapabilityState::Unavailable | CapabilityState::Unknown => 2,
     }
 }
 
@@ -1400,20 +1401,18 @@ fn doctor_entries(
     doctor_entries_with(features, super::doctor::agent_harbor_policy_entries())
 }
 
-/// `ah desktop doctor`: `version` and `capabilities --probe`, with Agent
-/// Harbor's features derived from `capabilities.features`.
-pub(crate) async fn run_doctor(ga: &GuiAssert, args: &super::doctor::DoctorArgs) -> Result<()> {
+/// The GuiAssert capability report (`ah desktop doctor` and the desktop check of
+/// `ah health`): `version` and `capabilities --probe`, with Agent Harbor's
+/// features derived from `capabilities.features`. Returns the report and the
+/// GuiAssert backends line the doctor prints after it.
+pub(crate) async fn guiassert_report(
+    ga: &GuiAssert,
+) -> Result<(super::doctor::CapabilityReport, String)> {
     use super::doctor::CapabilityReport;
 
     let ga = in_session(ga, None);
-    let request_permissions = args.request_permissions;
-    let (version, capabilities) = blocking(move || {
-        if request_permissions {
-            ga.permissions(Some("accessibility"))?;
-        }
-        Ok((ga.version()?, ga.capabilities(true)?))
-    })
-    .await?;
+    let (version, capabilities) =
+        blocking(move || Ok((ga.version()?, ga.capabilities(true)?))).await?;
     let report = CapabilityReport {
         host: capabilities.platform.clone(),
         execution_mode: format!(
@@ -1426,18 +1425,12 @@ pub(crate) async fn run_doctor(ga: &GuiAssert, args: &super::doctor::DoctorArgs)
         substrate: DesktopSubstrate::Guiassert.as_str(),
         capabilities: doctor_entries(&capabilities.features),
     };
-    if args.json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
-    } else {
-        super::doctor::render_human(&report);
-        let c = &version.compiled;
-        println!();
-        println!(
-            "GuiAssert backends: capture {:?}, ocr {:?}, tree {:?}, input {:?}, session {:?}, media {:?}",
-            c.capture, c.ocr, c.tree, c.input, c.session, c.media
-        );
-    }
-    Ok(())
+    let c = &version.compiled;
+    let backends = format!(
+        "GuiAssert backends: capture {:?}, ocr {:?}, tree {:?}, input {:?}, session {:?}, media {:?}",
+        c.capture, c.ocr, c.tree, c.input, c.session, c.media
+    );
+    Ok((report, backends))
 }
 
 // ---------------------------------------------------------------------------

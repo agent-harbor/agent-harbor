@@ -542,6 +542,10 @@ describe('ApiClient', () => {
     expect(terminalUrl.protocol).toBe('wss:');
     expect(terminalUrl.searchParams.get('mode')).toBe('observer');
     expect(terminalUrl.searchParams.get(SELECTED_TEAM_QUERY_PARAM)).toBe(team);
+    // Interactive unless the viewer may only watch, which the server decides.
+    const interactiveUrl = new URL(client.getSessionTerminalWsUrl('session/cross'));
+    expect(interactiveUrl.searchParams.get('mode')).toBe('auto');
+    expect(interactiveUrl.searchParams.get(SELECTED_TEAM_QUERY_PARAM)).toBe(team);
 
     const usageUrl = new URL(
       client.getUsageExportUrl('org-cross', {
@@ -1346,15 +1350,46 @@ describe('ApiClient account limits', () => {
       'refresh_finished',
       'refresh_recorded',
       'sync_status',
+      'device_status_updated',
+      'view',
+      'refresh_pushed',
     ]);
 
     handlers.get('snapshot')?.({ data: '{"now_ms":5,"accounts":[]}' } as MessageEvent<string>);
     handlers.get('window_updated')?.({
       data: '{"account_id":"codex:work-b","now_ms":6}',
     } as MessageEvent<string>);
+    // AL41: the hub view's events reach the page too.
+    handlers.get('view')?.({
+      data: '{"origin":"local_fallback","hub":"hub-a","as_of_ms":4,"reason":"unreachable","scope":"fleet"}',
+    } as MessageEvent<string>);
+    handlers.get('device_status_updated')?.({
+      data: '{"device_id":"device-b","accounts":["codex:work-b"],"now_ms":7}',
+    } as MessageEvent<string>);
+    handlers.get('refresh_pushed')?.({
+      data: '{"refresh_id":"r-1","account_id":"codex:work-b","acked":true,"now_ms":8}',
+    } as MessageEvent<string>);
     expect(received).toEqual([
       { type: 'snapshot', data: { now_ms: 5, accounts: [] } },
       { type: 'window_updated', data: { account_id: 'codex:work-b', now_ms: 6 } },
+      {
+        type: 'view',
+        data: {
+          origin: 'local_fallback',
+          hub: 'hub-a',
+          as_of_ms: 4,
+          reason: 'unreachable',
+          scope: 'fleet',
+        },
+      },
+      {
+        type: 'device_status_updated',
+        data: { device_id: 'device-b', accounts: ['codex:work-b'], now_ms: 7 },
+      },
+      {
+        type: 'refresh_pushed',
+        data: { refresh_id: 'r-1', account_id: 'codex:work-b', acked: true, now_ms: 8 },
+      },
     ]);
   });
 });

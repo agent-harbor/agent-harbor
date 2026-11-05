@@ -15,17 +15,14 @@ set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# uv and livekit-server come from Nix; re-exec inside a nix shell when missing.
-if ! command -v uv >/dev/null || ! command -v livekit-server >/dev/null; then
-  exec nix --extra-experimental-features 'nix-command flakes' \
-    shell nixpkgs#uv nixpkgs#livekit -c "$0" "$@"
-fi
+# uv, Python and livekit-server come from ./flake.nix; the script enters that
+# shell through ../dev-shell.sh (direnv) when needed.
+source "$HERE/../dev-shell.sh"
+voice_poc_dev_shell "$HERE" "$0" "$@"
 
 CACHE="${VOICE_POC_CACHE:-$HOME/.cache/agent-harbor/voice-poc/livekit}"
 export UV_PROJECT_ENVIRONMENT="$CACHE/venv"
-export UV_PYTHON_INSTALL_DIR="$CACHE/python"
 export UV_CACHE_DIR="$CACHE/uv-cache"
-export UV_PYTHON_PREFERENCE=only-managed
 export HF_HOME="$CACHE/hf"
 export TOKENIZERS_PARALLELISM=false
 export PYTHONWARNINGS="ignore::DeprecationWarning,ignore::FutureWarning"
@@ -51,7 +48,7 @@ done
 
 cd "$HERE"
 mkdir -p "$CACHE"
-uv sync --frozen --python 3.12 --quiet
+uv sync --frozen --quiet
 PY="$UV_PROJECT_ENVIRONMENT/bin/python"
 
 if [ ! -f "$CACHE/.models-ready" ] || [ "$MODE" = setup ]; then

@@ -35,12 +35,21 @@
 //! which the re-import holds across its truncation, so a superseded upload
 //! can neither slip frames into the new recording nor move its
 //! high-water-mark. Live sessions keep the unlocked path above unchanged.
+//!
+//! Both routes feed the session index (Fleet-Session-Archive.md §4) when the
+//! server indexes uploads (`ServerConfig::index_recordings_on_upload`): a live
+//! session's append adds the frames it wrote to the session's entry, and
+//! every finalize rebuilds the entry from the whole recording, an imported
+//! session's under the events lock its finalize already holds
+//! ([`crate::session_index`]). Indexing never fails an upload: an entry left
+//! stale is rebuilt by the next search.
 
 use crate::ServerResult;
 use crate::ahr_events::{AhrEventWriterRegistry, events_ahr_path};
 use crate::config::DeploymentMode;
 use crate::error::ServerError;
 use crate::recording_upload_auth::{RecordingUploadAuthorization, authorize_recording_upload};
+use crate::session_index;
 use crate::state::AppState;
 use ah_local_db::{
     Database, DatabaseBackend, ImportedSessions, RecordingsIndexStore, TenantContext,
@@ -143,6 +152,15 @@ pub async fn append_recording(
     require_recording_session(&state, &tenant_ctx, &session_id)
         .await
         .map_err(IntoResponse::into_response)?;
+    // A direct session's recording is uploaded by its origin only (M20,
+    // `PUT /api/v1/sessions/{id}/direct`).
+    crate::handlers::direct_sessions::require_direct_upload_origin(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        &headers,
+    )
+    .await?;
 
     let registry = state.ahr_event_writers.as_ref().ok_or_else(|| {
         ServerError::NotImplemented("AHR event writer not configured on this server".into())
@@ -165,7 +183,7 @@ pub async fn append_recording(
         .await
         .map_err(IntoResponse::into_response)?
     {
-        None => append_live(&state, registry, &session_id, &request, batch).await,
+        None => append_live(&state, &tenant_ctx, registry, &session_id, &request, batch).await,
         Some(_) => {
             let presented =
                 required_recording_generation(&headers).map_err(IntoResponse::into_response)?;
@@ -183,9 +201,11 @@ pub async fn append_recording(
     }
 }
 
-/// The append of a live session: unchanged by imported sessions.
+/// The append of a live session: unchanged by imported sessions, except
+/// that the frames it wrote are added to the session index.
 async fn append_live(
     state: &AppState,
+    tenant_ctx: &TenantContext,
     registry: &Arc<AhrEventWriterRegistry>,
     session_id: &str,
     request: &AppendRequest,
@@ -207,7 +227,18 @@ async fn append_live(
         Publish::Inline,
     )
     .await?;
-    commit_acknowledged_seq(state, session_id, hwm, &persisted).await
+    let response = commit_acknowledged_seq(state, session_id, hwm, &persisted).await?;
+    if !persisted.indexed.is_empty() {
+        session_index::index_appended_frames(
+            state,
+            tenant_ctx.org_id().as_str(),
+            session_id,
+            &persisted.indexed,
+            response.acknowledged_seq,
+        )
+        .await;
+    }
+    Ok(response)
 }
 
 /// The append of an imported session: the generation check, the writes and
@@ -292,6 +323,9 @@ struct PersistedFrames {
     max_written_seq: u64,
     /// The decoded events not yet published ([`Publish::Deferred`]).
     deferred: Vec<SessionEvent>,
+    /// The written `AgentEvent` frames, for the session index (a live
+    /// session's append on a server that indexes uploads).
+    indexed: Vec<session_index::IndexedFrame>,
 }
 
 /// Gap 1 — server-side HWM filter.  Drop any record whose
@@ -316,7 +350,9 @@ async fn persist_frames(
         frame_count: batch.frame_count,
         max_written_seq: hwm,
         deferred: Vec::new(),
+        indexed: Vec::new(),
     };
+    let collect_for_index = publish == Publish::Inline && state.config.index_recordings_on_upload;
     for (index, record) in batch.records.into_iter().enumerate() {
         let fallback_seq = if let Record::AgentEvent(ref ev) = record {
             Some(ev.event_idx as u64)
@@ -333,6 +369,14 @@ async fn persist_frames(
             persisted.max_written_seq = persisted.max_written_seq.max(seq);
         }
         let decoded_session_event = session_event_from_record(&record);
+        let indexed_frame = match (&record, collect_for_index) {
+            (Record::AgentEvent(event), true) => Some(session_index::IndexedFrame {
+                event_idx: event.event_idx,
+                ts_ns: event.header.ts_ns,
+                payload: event.payload.clone(),
+            }),
+            _ => None,
+        };
         write(record).map_err(|e| {
             warn!(
                 session_id = %session_id,
@@ -341,6 +385,9 @@ async fn persist_frames(
             );
             ServerError::Internal(format!("persisting AHR frame failed: {e}")).into_response()
         })?;
+        if let Some(frame) = indexed_frame {
+            persisted.indexed.push(frame);
+        }
         if let Some(event) = decoded_session_event {
             match publish {
                 Publish::Inline => publish_events(state, session_id, vec![event]).await,
@@ -546,6 +593,15 @@ pub async fn finalize_recording(
     require_recording_session(&state, &tenant_ctx, &session_id)
         .await
         .map_err(IntoResponse::into_response)?;
+    // A direct session's recording is uploaded by its origin only (M20,
+    // `PUT /api/v1/sessions/{id}/direct`).
+    crate::handlers::direct_sessions::require_direct_upload_origin(
+        &state,
+        &tenant_ctx,
+        &session_id,
+        &headers,
+    )
+    .await?;
 
     let imported = imported_recording_generation(&state, &tenant_ctx, &session_id)
         .await
@@ -559,7 +615,16 @@ pub async fn finalize_recording(
                 ServerError::Internal(format!("locking the recording failed: {e}")).into_response()
             })?;
             require_current_generation(&state, &tenant_ctx, &session_id, presented).await?;
-            finalize_checked(&state, &session_id, &body, || guard.flush()).await
+            let response =
+                finalize_checked(&state, &session_id, &body, || guard.finalize()).await?;
+            session_index::index_finalized_recording(
+                &state,
+                tenant_ctx.org_id().as_str(),
+                &session_id,
+                session_index::EventsLock::Held(&guard),
+            )
+            .await;
+            Ok(response)
         }
         (Some(_), None) => {
             // No event writer: no append ever reaches this server, so no
@@ -567,26 +632,44 @@ pub async fn finalize_recording(
             let presented =
                 required_recording_generation(&headers).map_err(IntoResponse::into_response)?;
             require_current_generation(&state, &tenant_ctx, &session_id, presented).await?;
-            finalize_checked(&state, &session_id, &body, || {}).await
+            let response = finalize_checked(&state, &session_id, &body, || {}).await?;
+            session_index::index_finalized_recording(
+                &state,
+                tenant_ctx.org_id().as_str(),
+                &session_id,
+                session_index::EventsLock::Take,
+            )
+            .await;
+            Ok(response)
         }
         (None, _) => {
-            finalize_checked(&state, &session_id, &body, || {
+            let response = finalize_checked(&state, &session_id, &body, || {
                 if let Some(registry) = registry {
-                    registry.flush_session(&session_id);
+                    registry.finalize_session(&session_id);
                 }
             })
-            .await
+            .await?;
+            session_index::index_finalized_recording(
+                &state,
+                tenant_ctx.org_id().as_str(),
+                &session_id,
+                session_index::EventsLock::Take,
+            )
+            .await;
+            Ok(response)
         }
     }
 }
 
-/// The finalize itself, after the route's checks: `flush` flushes the
-/// session's buffered events before the finalization is recorded.
+/// The finalize itself, after the route's checks: `close` flushes the
+/// session's buffered events and closes its cached writer before the
+/// finalization is recorded (Auto-Daemonization.md § "Event writer
+/// lifetime": a finalized recording keeps no descriptor open).
 async fn finalize_checked(
     state: &AppState,
     session_id: &str,
     body: &RecordingFinalizeRequest,
-    flush: impl FnOnce(),
+    close: impl FnOnce(),
 ) -> Result<Json<RecordingFinalizeResponse>, Response> {
     let (_events_path, row) = ensure_recordings_index_row(state, session_id)
         .await
@@ -621,10 +704,10 @@ async fn finalize_checked(
         return Err((StatusCode::CONFLICT, Json(problem)).into_response());
     }
 
-    // Flush any buffered events to disk before recording the
-    // finalization timestamp; readers that hit the index row should
-    // see a fully-flushed file.
-    flush();
+    // Flush any buffered events to disk and close the writer before
+    // recording the finalization timestamp; readers that hit the index row
+    // should see a fully-flushed file.
+    close();
 
     let now = chrono::Utc::now().to_rfc3339();
     let store = RecordingsIndexStore::new(state.db.pool());

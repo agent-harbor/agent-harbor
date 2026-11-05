@@ -45,6 +45,12 @@ pub struct RestHarness {
     /// plan states), so a test can install its clock
     /// ([`crate::cache_warmth::CacheWarmthTracker::use_clock`]).
     pub cache_warmth: crate::cache_warmth::CacheWarmthTracker,
+    /// The server's inbox tracker, wired to the session store as production
+    /// wires it, with the configuration's `[inbox]` settings.
+    pub inbox: crate::inbox::InboxTracker,
+    /// The server's reconnect window (`specs/Live-Upgrades.md` OD-5), so a test
+    /// can hand it to a recording aggregator as the daemon does.
+    pub reconnect_window: crate::reconnect_window::ReconnectWindow,
     server_handle: JoinHandle<()>,
 }
 
@@ -234,9 +240,13 @@ impl RestHarness {
                 ))),
                 Some(Arc::clone(db.account_limit_changes())),
             )
+            .reach_margin(config.inbox.selector.reach_margin)
             .build();
         let observed_store: Arc<dyn crate::models::SessionStore> = session_store.clone();
         cache_warmth.watch_store(&observed_store);
+        let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
+        let reconnect_window = crate::reconnect_window::ReconnectWindow::default();
+        inbox.watch_store(&observed_store);
         let app_state = AppState {
             onboarding,
             marketplace_catalog: crate::state::MarketplaceCatalogState::new().into(),
@@ -245,6 +255,7 @@ impl RestHarness {
             background_db: Arc::clone(&db),
             config: config.clone(),
             chat_history_keys: crate::state::unconfigured_chat_history_keys(),
+            session_index: Default::default(),
             session_store: session_store.clone(),
             background_session_store: session_store.clone(),
             agentharborfs_snapshots: Arc::new(
@@ -277,6 +288,8 @@ impl RestHarness {
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: cache_warmth.clone(),
+            inbox: inbox.clone(),
+            reconnect_window: reconnect_window.clone(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -417,6 +430,8 @@ impl RestHarness {
             share_meter: None,
             grantee_sso_gate: None,
             switch_os,
+            daemon_channels: Default::default(),
+            session_presence: Default::default(),
         };
 
         let server = Server::with_state(config, app_state).await.expect("server");
@@ -435,6 +450,8 @@ impl RestHarness {
             executor_presence,
             ui_auth,
             cache_warmth,
+            inbox,
+            reconnect_window,
             server_handle,
         }
     }
@@ -522,6 +539,7 @@ impl RestHarness {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         }
     }
 

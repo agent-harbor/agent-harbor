@@ -580,6 +580,11 @@ and re-emitted by the server, preserving formatting). Cheaper and
 safer than fetching the whole file, mutating it in the Manager's
 context window, and writing it back.
 
+☐ A `milestone_started` payload carries `base`, the commit the milestone's work
+starts from. Loops pass it to the completion gate as `--diff-base`, which checks the
+milestone's review record against the diff since then
+([Milestones-Files.md → What the gates enforce](Milestones-Files.md#what-the-gates-enforce)).
+
 **Privileged entry types are role-gated.** Entries of type
 `supervisor_decision`, `milestone_completed`, `milestone_started`, and
 `manager_note` are authoritative loop-driver signals and may be appended
@@ -917,7 +922,19 @@ fully-trusted, non-third-party local context and is never used for a
 third-party-reachable agent.
 
 A Manager Agent cannot mint additional tokens. M19 mints only the
-manager's task-scoped token. **But the sub-sessions it spawns inherit
+manager's task-scoped token. (Graph-Workflows GW4 adds one more the SERVER
+mints, never a caller: the execution of a registered workflow command or
+router is given a token for its task carrying the role its operation was
+created under and naming that operation as its origin. It is narrower than a
+token of the same role: it reads the task, creates and controls operations,
+delivers wait events and starts and cancels workflow runs — every operation
+and run it creates inherits its nested-workflow path, so a graph it starts,
+directly or through any number of operations, is nested under the run that
+invoked it — but it cannot spawn or branch a session other than through a
+`session` operation (which records its path like any operation), change one
+(`pause`/`resume`/`stop`/delete, `submitResult`), `putGraph` or
+`writeLoopState`; see [Graph Workflows](Graph-Workflows.md#workflow-runs). An
+SDK token still cannot reach the mint route.) **But the sub-sessions it spawns inherit
 the same `AH_SDK_SOCK` / supervisor endpoint** — so without a
 capability check, a **prompt-injected implementer/reviewer session could
 call `spawnSession`, `channels.notify`, or `writeLoopState`** and drive
@@ -1872,6 +1889,27 @@ read `contracts.workflowGraph` and `limits.graphNodes`/`graphDepth` from
 to it by shared golden fixtures, and free dependency cycles are refused. See
 [Graph Workflows](Graph-Workflows.md#graph-validation).
 
-☐ Structured loops materialize acyclic rounds through the existing task graph
+✓ Structured loops materialize acyclic rounds through the existing task graph
 scheduler, and non-session node kinds run through the same scheduler (GW4).
 See [Graph Workflows](Graph-Workflows.md#lowering-and-durable-execution).
+
+✓ Workflow-graph RUNS (Graph-Workflows GW4): `startWorkflowRun(graph, {key,
+input})` (Python `start_workflow_run`) starts a pinned definition — the one
+`defineGraph` builds, with its asset bundle — as a durable run of the task
+under a stable key; `readWorkflowRun`, `listWorkflowRuns`,
+`waitWorkflowRun`/`waitWorkflowRunView` and `cancelWorkflowRun` follow it.
+The SDK negotiates `contracts.workflowRuns` and validates the definition with
+its port of the server's validator before sending anything. The server lowers
+the run into the task graph scheduler's versioned node union (graph schema
+version 2) — the scheduler `putGraph` uses, which keeps `putGraph` to session
+nodes and `readGraph` to its legacy shape — and every operation node is an
+operation of the task admitted through the same admission `startOperation`
+reaches, so placement, budgets and role gates are shared. Runs progress with
+nobody reading them, survive any replica stopping mid-step without repeating
+an effect, enforce their concurrency, iteration, time and token budgets
+(exhaustion blocks, never converges), keep command completion gates — the
+`review` gate counts only distinct reviewers that succeeded clean — and nest
+under the run whose registered command or router started them (its
+execution's operation-bound SDK token), at most `graphDepth` deep. A run's
+projections declare `graphSchemaVersion`. See
+[Graph Workflows](Graph-Workflows.md#workflow-runs).

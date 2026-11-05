@@ -1,0 +1,80 @@
+#+TITLE: A stale ah build spins in its command supervisor, so ah claude never starts its agent
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: ah 0.6.16-dev; the nix-profile ah (store build rzz4gqzp…) on nixos-ci-bare-001; the current flake build (store build 5anf… ) works in the same harness
+  :area: the command supervisor (crates/ah-proc-contain/src/command_supervisor.rs, the __ah-supervise-command-tree subcommand), the nix-profile ah wrapper, the launch failure message
+  :END:
+
+* Observed
+
+  Launched in an isolated home, =ah claude --no-sandbox --working-copy
+  in-place --fs-snapshots disable --home-isolation host -- …= with =HOME=,
+  =AH_HOME= and =XDG_RUNTIME_DIR= pointing into a lab directory,
+  =~/.nix-profile/bin/ah= never starts the agent. The pane shows only the
+  AH status line, and no request reaches the scenario mock. Nothing is printed
+  to stderr, and the session never reaches a running agent.
+
+  The cause is in the supervisor. The process =__ah-supervise-command-tree=
+  (pid 795749 in the reproduction) runs at about 97% CPU, with about 160
+  involuntary context switches a second and no voluntary ones, and it has
+  no child. Its last system call is a 32-byte =getrandom=, after which it makes
+  no more system calls, so the spin is in user space, before its main loop.
+
+  Evidence:
+
+  - The same harness with the store build =5anf…= launches the agent (banner
+    and reply) in ~6 seconds. The same =HOME=, =AH_HOME= and =XDG_RUNTIME_DIR=
+    with the nix-profile build fails each time, with or without =AH_HOME=
+    and with or without =XDG_RUNTIME_DIR=. It fails with only =HOME= isolated
+    too.
+  - =~/.nix-profile/bin/ah= is a three-line bash script that execs
+    =rzz4gqzp…-agent-harbor-cli-0.6.16/bin/.ah-wrapped= directly. The flake
+    build is =5anf…=. Both report =0.6.16-dev=.
+  - Running the supervisor on a command that exits at once (=true=), or on a
+    root that exits while a grandchild survives, returns in ~300 ms on both
+    builds. So the trigger is not the simple exit path.
+  - Under =strace -f= (which the probe ran under) the nix-profile build
+    issued 85 =zfs list= probes for each process it created. That is another
+    symptom of the stale build and does not explain the spin by itself.
+
+  Not diagnosed: which code path spins. Two things were ruled out. The
+  =AH_HOME= socket isolation is correct (=ah_home_overrides_control_socket_path=
+  pins it), and the earlier claim here that an isolated =HOME= takes the
+  host's socket was wrong: AH_HOME was simply not set in the lab.
+
+* Expected
+
+  An =ah claude= from any build on the PATH either launches its agent, or
+  says why it cannot, and exits non-zero. A stale build must not silently
+  consume a CPU while the session shows an empty pane.
+
+* Repro
+
+  1. Create =$D/home/.claude=, seed =$D/home/.claude.json= with onboarding and
+     trust, and start =llm-api-proxy test-server= on a port with any scenario.
+  2. In a private tmux socket, run
+     =env HOME=$D/home ANTHROPIC_BASE_URL=http://127.0.0.1:$P ANTHROPIC_API_KEY=k
+     ~/.nix-profile/bin/ah claude --no-sandbox --working-copy in-place
+     --fs-snapshots disable --home-isolation host -- --permission-mode bypassPermissions=.
+  3. Observe: the supervisor at ~100% CPU, no agent child, no request. Running
+     the same with =/nix/store/5anf…-agent-harbor-cli-0.6.16/bin/ah= in place
+     of =~/.nix-profile/bin/ah= works.
+
+* Lab state and what is needed
+
+  The lab probe pins the current build (it runs =$AH_BIN= when set, otherwise
+  the =ah= it finds on PATH, which is the current build there). The probe
+  therefore passes through =ah claude= end to end. What remains:
+
+  1. Deploy the current build to the nix profile (the dotfiles repository,
+     via home-switch) or remove the stale one. The owner of the profile
+     should check which build the fleet's =ai --ah-lite= launches.
+  2. Find the spin in the supervisor's user-space path before the main loop
+     (the code runs between the =getrandom= and its first signal call), and
+     add a test that fails on the old build. The current build does not spin,
+     so the test needs the stale commit to reproduce.
+  3. Make a launch that cannot start its agent print the reason and exit
+     non-zero (the UX defect: this session showed no message at all).

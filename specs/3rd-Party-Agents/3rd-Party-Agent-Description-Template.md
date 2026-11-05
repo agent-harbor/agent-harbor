@@ -64,6 +64,18 @@ Does the agent support custom hooks or commands to be executed during its work (
 
 Please note that by custom hooks, we are not referring just to MCP tools, but specifically to the ability to configure certain commands to be executed after every agent step, so we can implement our [Agent Time Travel feature](../Agent-Time-Travel.md).
 
+### Path-triggered instruction rules
+
+Does the harness allow enforcing a rule such as "read file X every time a file Y, or a file in directory Z, is entered"? Describe the mechanism (rule syntax, hooks, skills, or something else) and what it can and cannot force the agent to do. A note added to the prompt is not the same as a gate that runs before the tool.
+
+### Shorthand instructions and slash commands
+
+Does the harness allow shorthand instructions: slash commands, expanded terms, or similar? Describe how an operator defines one and what invocation does (insert text, load text into context, or run a real command). Say whether arguments are substituted into the body or only appended.
+
+### Modifying the built-in tool list
+
+Does the harness allow the list of built-in tools to be modified? Cover allowlists, denylists, and feature flags. Say whether MCP servers are part of that list or a separate one, and whether a permission rule removes a tool or only gates a call.
+
 ### How to skip the initial onboarding screens on first launch of the agent?
 
 Detail the specific configuration, environment variables, or file setup needed to bypass initial setup screens, license agreements, or authentication prompts that would interfere with automated testing and integration.

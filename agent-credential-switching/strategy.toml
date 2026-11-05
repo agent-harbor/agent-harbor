@@ -1,0 +1,120 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The selected credential-switching strategy per agent and version range:
+# the data of specs/3rd-Party-Agents/Credential-Switching.md § Selected
+# strategy, which the decision rules of that document derive from the
+# records next to this file (`<agent>.jsonl`).
+#
+# Consumers:
+# - `ah_credentials::switch_strategy` embeds this file and looks a running
+#   agent's version up in it (the switch coordinator of
+#   Credential-Switching-Shim.md);
+# - `just check-agent-credential-switch-coverage` fails when a pinned or
+#   recorded version lies in no row, or when a row's methods differ from what
+#   the decision rules derive from that version's records.
+#
+# A row is inclusive at both ends (`first` and `last`, compared by their
+# numeric dot-separated components; a `-suffix` such as Cursor's commit or
+# Amp's build is ignored). Methods are the ones of Credential-Switching.md
+# § Methods, as measured: "M1", "M1'", "M2", "M4" or "M6". `pending_turn` is
+# the method for the request that met the switch, `next_turn` the one for the
+# session's next turn. `retryable_status` is the agent's measured retryable
+# non-credential status (the protocol's fault), and never a credential
+# status. `credential_status` is the status M1' answers the pending request
+# with: present on exactly the rows that select M1' (in either column), and
+# always `401`, the credential error those versions were measured re-reading
+# their login on.
+#
+# M1' was approved by the operator on 2026-10-28 ("Approve M1'";
+# Credential-Switching.md Q1): the switch coordinator answers the pending
+# request with `credential_status` only after the shim acknowledged that the
+# new login is in place, and substitutes it otherwise.
+
+schema = "ah-agent-credential-switching-strategy/v1"
+measured = "2026-10-26"
+
+[[row]]
+agent = "opencode"
+first = "1.14.31"
+last = "1.19.0"
+pending_turn = "M1"
+next_turn = "M1"
+retryable_status = 503
+spec = "specs/3rd-Party-Agents/OpenCode.md#credential-switching"
+
+[[row]]
+agent = "goose"
+first = "1.46.0"
+last = "1.52.0"
+pending_turn = "M1"
+next_turn = "M1"
+retryable_status = 503
+spec = "specs/3rd-Party-Agents/Goose.md#credential-switching"
+
+[[row]]
+agent = "claude"
+first = "2.1.140"
+last = "2.1.316"
+pending_turn = "M1'"
+next_turn = "M2"
+retryable_status = 529
+credential_status = 401
+spec = "specs/3rd-Party-Agents/Claude-Code.md#credential-switching"
+
+[[row]]
+agent = "grok"
+first = "0.2.82"
+last = "1.0.52"
+pending_turn = "M1'"
+next_turn = "M1'"
+retryable_status = 503
+credential_status = 401
+spec = "specs/3rd-Party-Agents/Grok-Build.md#credential-switching"
+
+# From the next turn M4 applies only where Codex is embedded through
+# `app-server`; no Agent Harbor launch does that, so the row says M6.
+[[row]]
+agent = "codex"
+first = "0.137.0"
+last = "0.162.1"
+pending_turn = "M6"
+next_turn = "M6"
+retryable_status = 503
+spec = "specs/3rd-Party-Agents/Codex.md#credential-switching"
+
+[[row]]
+agent = "gemini"
+first = "0.40.1"
+last = "0.64.0"
+pending_turn = "M6"
+next_turn = "M6"
+retryable_status = 503
+spec = "specs/3rd-Party-Agents/Gemini-CLI.md#credential-switching"
+
+[[row]]
+agent = "agy"
+first = "1.1.10"
+last = "1.4.7"
+pending_turn = "M6"
+next_turn = "M6"
+retryable_status = 503
+spec = "specs/3rd-Party-Agents/AntiGravity.md#credential-switching"
+
+[[row]]
+agent = "cursor"
+first = "2026.09.10"
+last = "2026.10.14"
+pending_turn = "M6"
+next_turn = "M6"
+retryable_status = 503
+spec = "specs/3rd-Party-Agents/Cursor-CLI.md#credential-switching"
+
+[[row]]
+agent = "amp"
+first = "0.0.1782120930"
+last = "0.0.1792022479"
+pending_turn = "M6"
+next_turn = "M6"
+retryable_status = 503
+spec = "specs/3rd-Party-Agents/Amp.md#credential-switching"

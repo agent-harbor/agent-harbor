@@ -2275,6 +2275,9 @@ pub struct AppState {
     /// so history endpoints answer `503 history-unavailable` rather than
     /// touching the user's OS credential store.
     pub chat_history_keys: Arc<dyn ah_local_db::ChatHistoryKeySource>,
+    /// The session index over every recorded session
+    /// (`specs/Fleet-Session-Archive.md` §4; [`crate::session_index`]).
+    pub session_index: Arc<crate::session_index::SessionIndexService>,
 
     /// Session store for managing sessions
     pub session_store: Arc<dyn SessionStore>,
@@ -2446,6 +2449,17 @@ pub struct AppState {
     /// database's learned-lifetime samples and account plan states; the
     /// default tracker estimates only from what list and detail reads hand it.
     pub cache_warmth: crate::cache_warmth::CacheWarmthTracker,
+    /// What each session waits on, for `GET /api/v1/inbox`
+    /// ([`crate::inbox::InboxTracker`]), with the selector's settings. The
+    /// production dependencies wire it to the session store's events; the
+    /// default tracker hydrates each session from its history when the inbox
+    /// first reads it.
+    pub inbox: crate::inbox::InboxTracker,
+    /// The sessions whose recorder has not reconnected since this daemon
+    /// started (`specs/Live-Upgrades.md` OD-5): `reconnecting` on session list
+    /// and detail responses. The daemon's recording aggregator opens and
+    /// closes it; elsewhere it stays empty.
+    pub reconnect_window: crate::reconnect_window::ReconnectWindow,
 
     /// Bounded store for server-side always-on voice VAD sessions.
     pub voice_always_on: Arc<VoiceAlwaysOnStore>,
@@ -3286,6 +3300,17 @@ pub struct AppState {
     /// (reads NO headers); a test that needs a specific authority injects a
     /// [`crate::grantee_resolver::StubGranteeResolver`].
     pub grantee_resolver: Arc<dyn crate::grantee_resolver::GranteeResolver>,
+
+    /// The reverse streams of the local daemons connected to this server, and
+    /// the attach and diff requests sent down them
+    /// (`specs/Auto-Daemonization.md` § Daemon as local proxy, item 6;
+    /// `GET /api/v1/daemon-channel`).
+    pub daemon_channels: Arc<crate::daemon_channel::DaemonChannels>,
+
+    /// The terminals attached to the sessions this server serves, listed by
+    /// `GET /api/v1/sessions/{id}/participants` (`specs/Session-Sharing.md`
+    /// § Roster, presence, and authority).
+    pub session_presence: Arc<crate::session_presence::SessionPresence>,
 }
 
 /// Default branch-maintenance service used when no database is available.

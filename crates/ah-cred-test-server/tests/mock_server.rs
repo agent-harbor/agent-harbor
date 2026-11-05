@@ -512,7 +512,7 @@ async fn usage_fixtures_serve_scripted_usage_bodies() {
     use ah_cred_test_server::usage::{
         UsageFixture, UsageReply, UsageScript, anthropic_usage_body, chatgpt_usage_body,
         copilot_user_body, deepseek_balance_body, gemini_load_code_assist_body, gemini_quota_body,
-        moonshot_balance_body, openrouter_key_body, zai_quota_limit_body,
+        minimax_remains_body, moonshot_balance_body, openrouter_key_body, zai_quota_limit_body,
     };
     use std::io::Read as _;
 
@@ -534,6 +534,9 @@ async fn usage_fixtures_serve_scripted_usage_bodies() {
             UsageFixture::DeepSeek => client.get(format!("{base}/user/balance")),
             UsageFixture::Moonshot => client.get(format!("{base}/v1/users/me/balance")),
             UsageFixture::Zai => client.get(format!("{base}/api/monitor/usage/quota/limit")),
+            UsageFixture::Minimax => {
+                client.get(format!("{base}/v1/api/openplatform/coding_plan/remains"))
+            }
         };
         let request = if bearer {
             request.bearer_auth("invented-usage-credential")
@@ -556,6 +559,7 @@ async fn usage_fixtures_serve_scripted_usage_bodies() {
         (UsageFixture::DeepSeek, deepseek_balance_body()),
         (UsageFixture::Moonshot, moonshot_balance_body()),
         (UsageFixture::Zai, zai_quota_limit_body()),
+        (UsageFixture::Minimax, minimax_remains_body()),
     ] {
         let response = call(fixture, true).await;
         assert_eq!(response.status(), 200, "{fixture:?}");

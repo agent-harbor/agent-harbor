@@ -192,3 +192,886 @@
    compile with a single build job, antivirus scanning of the target
    directory, or the runner's disk. The step printed nothing, and the second
    log is gone.
+
+* 2026-10-28: the shards now fail earlier, and the obvious fix is wrong
+
+  :PROPERTIES:
+  :recorded: 2026-10-28
+  :observed_in: promotion PR #658, runs 40318704437 and 40337148530 (all three shards)
+  :area: `reprobuild-llm-agent-packages` pins, `repro_interface_artifacts`, ci.yml:1512
+  :END:
+
+  The two hangs above are no longer what ends these shards. All three now fail
+  in *step 6*, =Set up the Reprobuild dev environment=, about 16 minutes in and
+  long before Playwright or =yarn=:
+
+  #+begin_example
+  Error: unhandled exception: provisioning contribution interface mismatch for
+  package "claude-code" from "github:metacraft-labs/reprobuild-llm-agent-packages":
+    expected f002b7ee0b2abf023c47367651319e4673dfeecce99bd7c65b9f5f0eb9f3aee8,
+    active   31fbc6e0b04645142f52d7c1237134929e9a015ec9c50ebed5dbe492d5a91c7e
+  ##[error]setup-dev-env: repro exec failed (exit 1)
+  #+end_example
+
+  Same message on every shard, so this is one defect, not three. It is raised by
+  design, in =repro_interface_artifacts.nim= (the =not contribution.developInterface
+  and targetFingerprint.len == 0= branch): a contribution names its target
+  interface by fingerprint and is REFUSED rather than applied to an interface it
+  was never checked against.
+
+  These legs run only on =pull_request= (=choose-windows-runner= carries
+  =if: github.event_name != 'push'=), so they were skipped on every push to
+  =agents= and have never passed on any PR. This is not a regression from the
+  promotion.
+
+** The obvious fix -- bump the pin to the active value -- is WRONG
+
+   =f002b7ee= is *correct*. Measured, not assumed: built the catalog's own
+   =tools/package_interface_fingerprints.nim= and ran it. It prints =f002b7ee=
+   for =claude-code=, and all ten published pins match their packages. The
+   catalog's own =tests/test_llm_agent_catalog.nim= asserts exactly this
+   equality, so writing =31fbc6e0= there would break the catalog and every
+   non-Windows consumer.
+
+   The pin also verifies in the *consuming* context. A probe importing
+   agent-harbor's real =repro.nim= (43 registered packages) and printing
+   =canonicalPackageInterfaceFingerprint= for =claude-code=:
+
+   | Context                                                      | Fingerprint |
+   |--------------------------------------------------------------+-------------|
+   | catalog's own tool                                           | =f002b7ee=  |
+   | interface + vendor module together                           | =f002b7ee=  |
+   | agent-harbor's `repro.nim`, reprobuild 0.2.6                 | =f002b7ee=  |
+   | agent-harbor's `repro.nim`, reprobuild v0.2.3 (what CI pins) | =f002b7ee=  |
+   | the Windows runner                                           | =31fbc6e0=  |
+
+** Hypotheses eliminated with evidence
+
+   - *Envelope-version drift.* =EnvelopeVersion= has been =20= since before the
+     catalog was seeded, under both v0.2.3 and 0.2.6. Not a payload-version change.
+   - *A stale pin.* The =claude-code= interface has not changed since the seed
+     commit that wrote the pin, and the tool still prints that value.
+   - *The reprobuild version.* v0.2.3 (=repro-version= in ci.yml:1514, chosen
+     only as the first release whose Windows archive ships reprobuild's sources)
+     and 0.2.6 both give =f002b7ee=.
+   - *The catalog revision on the runner.* The runner syncs =3987e192= and says
+     "the lock does not pin this repo". Nothing under =packages/= differs between
+     =3987e192= and =dev= head: the interface is byte-identical and the pin is the
+     same value.
+   - *The `toolUses` provisioning fold.* =claude-code= declares no =uses:=, so
+     =toInterfaceToolUse= contributes nothing to its payload.
+   - *`publicResources`.* Folded from a module-global registry, but =resourceType=
+     is declared nowhere in agent-harbor, either catalog, or =repro_dsl_stdlib=.
+   - *`defaultToolProvisioning`.* =NoToolProvisioning = ""=, per-package and
+     compile-time; empty in both contexts.
+   - *Source paths and line numbers.* =interfaceFingerprint= normalises every
+     =SourceLocation= to a sentinel (=forFingerprint = true=).
+
+** Where that leaves it
+
+   Every variable reachable from a developer machine is eliminated, and the
+   divergence is localised to what the Windows runner computes. So this is a
+   reprobuild defect -- a published cross-platform pin that cannot be satisfied
+   there -- and no value written into the catalog fixes it.
+
+   The next step is a diagnostic on the runner rather than another guess:
+   =repro debug artifact .repro/dev-env/default/project-interface.rbsz --format=json=
+   prints the interface the extractor actually built, which separates "the
+   fingerprint is computed differently" from "the comparison is fed the wrong
+   interface". Until that is read, the Windows gate is blocked on reprobuild and
+   not on anything in this repository.
+
+* 2026-10-29: SOLVED, and one of yesterday's eliminations was wrong
+
+  *The MECHANISM below is wrong; the measurements are not.* The envelope
+  table, the fingerprint arithmetic and "the pin was never the defect" all
+  stand. "The pin is INERT" and "no repository change can fix this" do not.
+  See the 2026-10-30 section.
+
+  :PROPERTIES:
+  :recorded: 2026-10-29
+  :observed_in: PR #663, run 40825415863 (windows-x64 1/3, job 123287832457)
+  :END:
+
+  The diagnostic step added for this answered it on its first run. The runner
+  prints:
+
+  #+begin_example
+  revision 3987e1925bd04423652744b4203b58f265c957f6
+  -- the fingerprint it publishes for claude-code --
+  55:  interfaceFingerprint "f002b7ee0b2abf023c47367651319e4673dfeecce99bd7c65b9f5f0eb9f3aee8"
+  repro 0.2.17
+  extractor artifact: absent: the extractor failed before writing it
+  #+end_example
+
+  *=repro 0.2.17=.* This job pins =repro-version: v0.2.3=. The pin is INERT:
+  =setup-reprobuild= documents =repro-version= as "ignored ... when a =repro=
+  is already on PATH", and these Windows runners are persistent, so the CLI
+  baked into the image wins. The step comment's reasoning -- "setup-reprobuild
+  is a no-op when =repro= is already on PATH, so installing the pinned release
+  first makes setup-dev-env reuse it" -- holds only on a clean runner.
+
+** The correction
+
+   Yesterday's note eliminated "envelope-version drift" because
+   =EnvelopeVersion= is =20= under both v0.2.3 and 0.2.6. That measurement was
+   right and the conclusion was wrong: *both versions I compared were ones the
+   runner never ran.*
+
+   | reprobuild                    | EnvelopeVersion | `claude-code` fingerprint |
+   |-------------------------------+-----------------+---------------------------|
+   | v0.2.3 (what this job pins)   |              20 | =f002b7ee= (= the pin)    |
+   | 0.2.6 (what my shell had)     |              20 | =f002b7ee= (= the pin)    |
+   | *0.2.17 (what the runner ran)* |          *29* | *=31fbc6e0=*              |
+
+   =interfaceFingerprint= hashes =encodeInterfacePayload(value, version,
+   forFingerprint = true)= at =EnvelopeVersion=, and that payload is
+   version-gated (v12 added =publicResources=, v13
+   =provisioningContributions=, v14 =runtimeToolUses=, ...). So the SAME
+   unchanged interface hashes differently under 20 and 29. Reproduced by
+   compiling agent-harbor's own =repro.nim= against each tag and printing
+   =canonicalPackageInterfaceFingerprint=: 0.2.17 prints exactly the
+   =31fbc6e0= the runner reports.
+
+   It is not one package. The catalog's own tool under 0.2.17 recomputes *all
+   ten* published fingerprints -- =amp= becomes =b0852ba8=, =codex=
+   =fa936c46=, and so on. Every pin the catalog publishes was computed under
+   envelope 20.
+
+** So the pin was never the defect
+
+   =f002b7ee= is correct *for the reprobuild the catalog was pinned against*.
+   The defect is that a published cross-repo fingerprint silently rebinds on
+   an envelope bump, with no version recorded beside it, and the catalog has
+   no CI to notice. Bumping the literal would only move the breakage to
+   whichever consumer runs a different CLI.
+
+** What would actually fix the gate
+
+   Note first that re-pinning the catalog alone CANNOT fix this runner: it
+   syncs catalog revision =3987e192= (2026-09-23), chosen "(explicit)" by the
+   workspace metadata, and reprobuild says in the same breath that "the lock
+   does not pin this repo". A new catalog commit is not consulted.
+
+   1. *Drop the baked-in =repro= from the Windows runner image* so the
+      existing =repro-version: v0.2.3= pin takes effect. Then envelope 20 is
+      what runs and the committed pins match as they stand. One host change,
+      no repository change, and it is what the pin was written to do -- the
+      action's own words for it are "pin this to make a consumer's CI
+      reproducible across reprobuild releases".
+   2. Or regenerate the catalog's ten pins under the newer CLI *and* move the
+      workspace metadata's explicit revision to that commit, together. Both
+      live outside this repository, and it re-breaks on the next envelope bump
+      unless the fingerprint carries its envelope version.
+
+   (1) is the smaller and the aligned one. Until a host change lands, the new
+   =The pinned repro CLI is the one that will run= step fails this job in
+   seconds with the cause named, instead of 16 minutes later with a hash --
+   `install-source == path` is exactly what the action exposes that output for.
+
+* 2026-10-30: the mechanism was wrong -- the pin is OVERWRITTEN, not ignored
+
+  :PROPERTIES:
+  :recorded: 2026-10-30
+  :observed_in: run 40853255413, job 123391610927 (windows-x64 1/3)
+  :END:
+
+  Yesterday's section concluded that =repro-version: v0.2.3= is inert because
+  the runner already ships a =repro=, and therefore that only a runner-image
+  change or a catalog re-pin -- both outside this repository -- could fix the
+  gate. The log of the next run says otherwise. *Two* installs, in one job:
+
+  #+begin_example
+  516: setup-reprobuild: installed repro 0.2.3 from release v0.2.3
+       (id=repro-cli.release)
+  580: install-source: release
+  581: repro 0.2.3
+  781: setup-reprobuild: installed repro 0.2.17 from release v0.2.17
+       (id=__metacraft-labs_metacraft-github-actions.repro-cli.release)
+  #+end_example
+
+  Line 516 is ci.yml's own pinned step: =install-source: release=, not =path=.
+  The pin was honoured. Line 581 is the fail-fast step added yesterday,
+  printing =repro 0.2.3= -- the pinned CLI was on PATH and working. Line 781
+  is a *nested* =setup-reprobuild= inside =setup-dev-env=, installing 0.2.17
+  over it.
+
+** Why the two installers disagree: they are the same action at two revisions
+
+   | Call site                           | Revision   | PATH probe | Honours an explicit version |
+   |-------------------------------------+------------+------------+-----------------------------|
+   | ci.yml's =Install the pinned repro CLI= | =32f11f83= | yes        | only when PATH is empty     |
+   | =setup-dev-env@dev='s nested call   | =@dev=     | *none*     | *always*                    |
+
+   The pinned revision =32f11f83= opens with an "Idempotency probe": if
+   =command -v repro= succeeds it writes =already-present=true=, every install
+   step is skipped by =if: already-present != 'true'=, and =install-source= is
+   =path=. Its =repro-version= is documented as "Ignored when =from-source= is
+   true, *or when a =repro= is already on PATH*". That sentence is what
+   yesterday's reasoning and the ci.yml comment were built on, and it is true
+   of that revision.
+
+   =setup-reprobuild@dev= has deleted the probe. There is no =already-present=
+   output, =install-source= can only be =release= or =source=, and the input
+   now reads "An unrelated CLI on PATH *never* overrides this selection". So
+   the nested call installs whatever version it is given -- and
+   =setup-dev-env='s own =repro-version= input, which ci.yml never passed,
+   defaults to:
+
+   #+begin_src yaml
+   repro-version:
+     description: >
+       Reprobuild release tag or latest, forwarded to setup-reprobuild when the
+       reprobuild flavor or repro-lock strategy installs the CLI. An unrelated
+       CLI on PATH does not override it. Ignored when repro-from-source is true.
+     required: false
+     default: "latest"
+   #+end_src
+
+   =latest= was 0.2.17. Envelope 29. =31fbc6e0=. The rest of yesterday's
+   arithmetic then follows exactly as recorded.
+
+** The fix is in this repository, one line per call site
+
+   Forward the pin. Five =setup-dev-env= call sites:
+
+   | File        | Job                         | Forwarded                            |
+   |-------------+-----------------------------+--------------------------------------|
+   | ci.yml      | =build-electron-windows=    | =v0.2.3=                             |
+   | ci.yml      | =test-rust-windows=         | =v0.2.3= (the required gate)         |
+   | ci.yml      | =cache-substitution-windows= | =${{ env.CACHE_CHECK_REPRO_VERSION }}= |
+   | release.yml | =build-windows-x64=         | =v0.2.3=                             |
+   | release.yml | =build-windows-arm64=       | =v0.2.3=                             |
+
+   =cache-substitution-windows= keeps its own value: it downloads
+   =CACHE_CHECK_REPRO_VERSION= (=v0.2.10=) by hand and needs >= v0.2.7 for
+   portable roots, so forwarding =v0.2.3= there would fight its own step.
+
+   Neither remedy from yesterday is needed. Dropping the baked-in =repro= from
+   the runner image would not have helped at all: the nested =@dev= installer
+   does not consult PATH, so =latest= would still have won on a clean runner.
+
+** The assertion was green while the premise was false
+
+   Yesterday's fail-fast step asserted
+   =steps.repro-cli.outputs.install-source != 'path'=. It passed, on the run
+   quoted above, in a job that then ran 0.2.17 -- twice wrong:
+
+   - it asked about the *mechanism* (how this one installer resolved) rather
+     than the *post-condition* (which CLI the suite will invoke);
+   - it ran *before* =setup-dev-env=, and the overwrite happens after it. The
+     value it feared, =path=, does not even exist at =@dev=.
+
+   Replaced by an assertion of the post-condition, placed after
+   =setup-dev-env=: =repro --version= must report the pinned release.
+   Exercised both ways against a stub (0.2.3 passes, 0.2.17 fails). The
+   general lesson is the cheap one: a CI guard that asserts a mechanism can
+   report success while the thing it guards is broken. Assert the state the
+   next step depends on, where it is finally true.
+
+** Still open
+
+   The cross-repo defect yesterday's section names is untouched by this: a
+   published interface fingerprint silently rebinds on an envelope bump with
+   no version recorded beside it, and the catalog has no CI to notice. Pinning
+   the consumer side, which is what this fix does, is the containment, not the
+   cure.
+
+* 2026-10-30: the pin is honoured, and the shard still does not reach its test step
+
+  Run 40975859051 is the first run on which the forwarded pin took effect, and
+  it answers two questions and opens one.
+
+** The forwarding works, measured rather than inferred
+
+   `Build Electron Windows packages`, job 123803585969, logs the nested
+   installer saying what the standalone one says:
+
+   #+begin_example
+   23:58:47  setup-reprobuild: installed repro 0.2.3 from release v0.2.3   <- standalone, @32f11f83
+   00:13:17  setup-reprobuild: installed repro 0.2.3 from release v0.2.3   <- NESTED, @dev
+   #+end_example
+
+   Every previous run has the second line reading 0.2.17. The mechanism the
+   section above describes -- the nested `setup-reprobuild` defaults to
+   `latest`, installs it, and overwrites a pin given only to the standalone
+   step -- is therefore confirmed, and so is the one-line-per-call-site fix.
+
+   No shard reported `interface mismatch: expected f002b7ee, active 31fbc6e0`
+   on this run. That failure is gone.
+
+** The pin was the oldest release that could have been chosen, not the newest
+
+   The section above says v0.2.3 because it is "the first release whose
+   Windows archive ships reprobuild's sources". True, and it is a LOWER bound
+   that was being used as the answer. `EnvelopeVersion`, which is what the
+   fingerprints are hashed at, reads out of
+   `libs/repro_interface_artifacts/src/repro_interface_artifacts.nim` at each
+   tag:
+
+   | tag     | EnvelopeVersion | agrees with the catalog's f002b7ee |
+   |---------+-----------------+------------------------------------|
+   | v0.2.3  |              20 | yes                                |
+   | v0.2.5  |              20 | yes                                |
+   | v0.2.6  |              20 | yes                                |
+   | v0.2.10 |              20 | yes                                |
+   | v0.2.12 |              28 | no                                 |
+   | v0.2.15 |              29 | no                                 |
+   | v0.2.16 |              29 | no                                 |
+   | v0.2.18 |              29 | no                                 |
+
+   So the window is v0.2.3-v0.2.10 and v0.2.10 is its newest member -- seven
+   releases of fixes past the pin, and the same version
+   `cache-substitution-windows` already pins because it needs >= v0.2.7.
+   Nothing newer is reachable regardless: that job's own note records that
+   v0.2.11 and v0.2.12 cannot run a build at all. v0.2.10's one recorded
+   defect is cross-runner cache-key derivation, which is that job's subject
+   and not a shard's. `842f9cdb27` moves all five call sites to v0.2.10.
+
+** What the shard now dies of instead
+
+   `Set up the Reprobuild dev environment` stops returning.
+
+   | job                   | time in that step | ended by          |
+   |-----------------------+-------------------+-------------------|
+   | build-electron-windows|           113 min | 120-min job cap   |
+   | windows-x64 (1/3)     |           240 min | 240-min job cap   |
+   | windows-x64 (3/3)     |      >200 min     | cancelled with the run |
+
+   Against 15 minutes (40853255413) and 18 minutes (40518663612) to a verdict
+   on the two runs before the pin. The fingerprint mismatch was a FAST
+   failure; passing the fingerprint check leads somewhere slower.
+
+   The step is silent for all of it, by construction. Inside
+   `setup-dev-env@dev` the last sub-step is `Verify Reprobuild
+   development-environment execution`, which runs
+
+   #+begin_example
+   if repro exec -- bash -c 'printf "%s\n" "setup-dev-env: repro exec witness v1"' \
+       > "$witness_out" 2> "$witness_err"; then
+   #+end_example
+
+   and prints the captured files only after the command returns. A step that
+   never returns prints nothing at all, which is why 113 and 240 minutes of
+   log contain one `##[endgroup]` and then `##[error]The operation was
+   canceled.`
+
+   That sub-step's own comment describes the same shape of hang and dates it:
+
+   #+begin_quote
+   A command substitution waits for EOF from EVERY process holding its pipe,
+   and on Windows `repro exec` leaves runquotad.exe running with the inherited
+   stdout and stderr. The capture then never returns and the job sits in this
+   step until its timeout (2026-10-23: every win-hms job, 240 min).
+   #+end_quote
+
+   The file capture was the fix for the command-substitution form. With files,
+   bash waits for `repro exec` itself -- so what is happening now is that
+   `repro exec` itself does not exit. Whether that is the same daemon-lifetime
+   defect reached by another path is not established here.
+
+** Not fixable from this repository, so it is bounded instead
+
+   The hang is in `metacraft-labs/metacraft-github-actions/setup-dev-env@dev`.
+   `842f9cdb27` puts `timeout-minutes: 30` on the step at both Windows call
+   sites -- about 1.7x the longest this step has ever taken to decide
+   anything.
+
+   This does not buy a pass. It buys:
+
+   - a failure in 30 minutes instead of 240;
+   - a run of the `if: failure()` diagnostic step that sits right after it,
+     which a cancellation skips;
+   - the return of a scarce self-hosted Windows runner. On 40975859051,
+     shard 2/3 and `cache-substitution-windows` were still QUEUED four hours
+     in, waiting behind two shards stuck in this step. One hang cost three
+     jobs, not one.
+
+   GitHub has not always honoured `timeout-minutes` on a step that calls a
+   composite action; the job cap remains the backstop.
+
+** Still open, restated
+
+   Two things, now clearly separate.
+
+   1. The cross-repo defect: a published interface fingerprint silently
+      rebinds on an envelope bump with no version recorded beside it, and the
+      catalog has no CI to notice. Pinning the consumer is containment. An
+      llm-agent catalog republished at EnvelopeVersion 29 would let this
+      repository track `latest` again.
+   2. `repro exec` not returning on Windows under a v0.2.3-v0.2.10 CLI. This
+      is what now stands between the shards and their test step, and it is
+      upstream of this repository in both senses.
+
+* 2026-10-30, later: the hang is an unenrolled runner, and this repo already says so
+
+  The step is not deadlocked. It is building the entire Windows dev
+  environment from source, every run, because the runner trusts no binary
+  cache.
+
+  Run 41002850546, `Cache substitution | windows-x64`, step 5 -- a check this
+  repository already carries for exactly this question:
+
+  #+begin_example
+  ##[error]Runner 'garm-odheunrw6pvn' has no reprobuild caches.conf
+  (REPRO_CACHES_CONFIG, %ProgramData%\repro\caches.conf or
+  ~/.config/repro/caches.conf), so it trusts no cache. It is not enrolled in
+  the shared binary cache; this check cannot run here.
+  #+end_example
+
+  Its own comment states the rule:
+
+  #+begin_quote
+  Substitution trusts only the producers a caches.conf names, and the runner's
+  bootstrap provides that file (REPRO_CACHES_CONFIG) and the endpoint this host
+  can reach. Without it every lookup would miss and the verdict would blame
+  keys for what is an unenrolled runner.
+  #+end_quote
+
+  That resolves the question the previous section left open. `repro exec` in
+  `Set up the Reprobuild dev environment` has no cache to substitute from, so
+  materialisation is a full source build of the Windows toolchain on the
+  runner. 113 minutes, 240 minutes and >200 minutes are what that costs; the
+  silence is the file-capture, not a stall. The 2026-10-23 `runquotad` hang the
+  action's comment records is a different defect that happens to look the same
+  from outside.
+
+** Why this is not fixable here
+
+   Three ways to fix it, and this repository owns none of them.
+
+   1. Enrol the Windows runner image in the shared cache, which is what every
+      other platform's bootstrap does. `garm-odheunrw6pvn` is GARM-provisioned
+      and ephemeral, so the file has to come from the image, not from a job.
+   2. Have the workflow write a `caches.conf` itself. Mechanically possible --
+      the endpoint is `https://repro-cache.metacraft-labs.com` and
+      `REPRO_CACHES_CONFIG` would point at it -- but the file is TRUST
+      configuration: it names the producers whose signatures the runner will
+      accept. Synthesising that in a workflow from values this repository does
+      not already hold is not a thing to guess at, and the repository holds
+      `REPRO_PUBLISH_KEY`/`REPRO_PUBLISH_CERT` for publishing, not a producer
+      set to trust.
+   3. Make the shards not need a materialised environment, i.e. the retired
+      `windows-diy` flavor. `env.ps1` and `windows-devenv/windows-diy-sync.ps1`
+      were deleted and "nothing replaced it" (ci.yml, on the WinFsp step), so
+      that route is gone by decision, not by oversight.
+
+** Checked against the action's whole interface, not inferred
+
+   The claim above is that no input of `setup-dev-env` can supply the trust
+   the runner is missing. That is now read off the action rather than reasoned
+   about. Its inputs mention `caches.conf` and `REPRO_CACHES_CONFIG` zero
+   times. `substituters` and `trusted-public-keys` are for a different cache
+   entirely -- "Space-separated Nix substituter URLs to trust in addition to
+   cache.nixos.org" and "signing public keys for the extra Nix substituters"
+   -- and the reprobuild cache is not a Nix substituter. The only reprobuild
+   cache inputs are `repro-publish-key` and `repro-publish-cert`, and their
+   own description settles the direction:
+
+   #+begin_quote
+   ECDSA-P256 signing private key (PEM) for publishing `repro build` action
+   outputs to the reprobuild binary cache (reprobuild flavor only). When
+   empty, publishing stays disabled and the build is substitute-only.
+   #+end_quote
+
+   Publishing is what a key buys. Substitution -- reading -- is the default
+   and depends on the runner trusting a producer, which is `caches.conf`, which
+   has no input. So a workflow cannot hand this runner the trust it lacks even
+   in principle.
+
+   So the Windows shards' remaining blocker is an operator action on the
+   runner image. What this repository can do it now does: the pin is forwarded
+   and honoured (v0.2.10), the step is bounded at 30 minutes so the failure
+   arrives diagnosably instead of eating a 240-minute cap and a scarce runner,
+   and the diagnostic prints the witness capture that the bound makes
+   reachable.
+
+** The two measurements to expect after enrolment
+
+   Worth writing down so the next run is read correctly. With a trusted cache,
+   `Set up the Reprobuild dev environment` should drop from hours to the
+   minutes a substitution takes, and the 30-minute step bound should stop
+   firing. If it still fires with a reachable cache in place, THEN the
+   `runquotad` hang is the live hypothesis and the witness capture is the
+   evidence for it.
+
+** What run 41362274436 answered (2026-11-03)
+
+   The 30-minute step bound fired on all three shards, at 30.1 minutes each,
+   to the tenth of a minute -- so =timeout-minutes= is honoured on a step that
+   calls a composite action, and the earlier doubt about that can be dropped.
+
+   The bound also made the witness capture reachable, and it carries the
+   measurement the section above asked for. =repro dev-env= *succeeds*, inside
+   the bound:
+
+   #+begin_example
+   repro dev-env: preparing the environment for C:\actions-runner\_work\agent-harbor\agent-harbor
+   [########################] checked=1/1 built=1/1 running=0 executed C:\action...
+   repro dev-env: ready in 1275.3s (provider compiled, environment re-derived)
+   repro dev-env: warning: Strawberry Perl is not installed, so a Windows build
+     that reaches ah-local-db (e.g. `ah-cli`) will fail compiling openssl-...
+   #+end_example
+
+   299652 bytes of stderr folding to 8 distinct lines: the rest is a progress
+   bar redrawing.
+
+   So the 30 minutes divide into two parts, and only the first was understood:
+
+   - *21.3 minutes* preparing an environment that is "provider compiled,
+     environment re-derived" -- the uncached cost this file already attributes
+     to the runners substituting nothing. It is now a number rather than an
+     estimate.
+   - *~9 minutes* in which the witness =repro exec= writes *0 bytes* to stdout
+     and does not return. =setup-dev-env-witness.592.out= is empty; the step
+     ends on the clock, not on a verdict.
+
+   The step bound is 60 minutes now (inside the 240-minute job cap) so that
+   the second part gets a real window and reports its own verdict. If the
+   witness still writes nothing with 40 minutes to do it in, the =runquotad=
+   hang this file hypothesised is the live explanation, and the empty =.out=
+   beside a succeeded =dev-env= is the evidence for it.
+
+** A second, independent blocker: Strawberry Perl is absent
+
+   The warning above is not cosmetic. =ah-local-db= pulls =openssl-sys=, whose
+   build needs Perl, so the shards would fail compiling it even with the setup
+   step passing and a warm cache. Enrolling the runners in the Reprobuild
+   caches is therefore necessary but not sufficient: the runner image also
+   needs Strawberry Perl.
+
+   Both are operator actions on the runner image, and neither is reachable
+   from this repository -- the =setup-dev-env= action takes no input for
+   either. The repository-side work that was available is done: the pin is
+   forwarded and honoured (v0.2.10), the step is bounded so a failure arrives
+   diagnosably, the diagnostic prints the witness capture, and the bound is
+   now large enough that the clock is not what the shards report.
+
+** Run 41657925477: the step passes, once (2026-11-04)
+
+   With the bound at 60 minutes, *shard 3/3 passed =Set up the Reprobuild dev
+   environment=* in 51.4 minutes. That is the first time this step has
+   succeeded, and it settles what the bound was costing: the step was never
+   hanging, it was under-budgeted.
+
+   3/3 then went five steps further than any Windows shard in this file's
+   history:
+
+   | step                                           | outcome   |
+   |------------------------------------------------+-----------|
+   | Set up the Reprobuild dev environment          | success   |
+   | The pinned repro CLI is the one that will run  | success   |
+   | Ensure sibling repos are junctioned            | success   |
+   | Install JS dependencies                        | success   |
+   | Install Playwright browsers                    | cancelled |
+
+   The cancellation is the matrix's, not the shard's: 1/3 and 2/3 had failed,
+   so this job was cancelled while installing Playwright browsers. Nothing it
+   ran failed.
+
+   So the step's 51.4 minutes divide into the two halves the previous section
+   measured separately: ~22 minutes of uncached preparation (=ready in
+   1344.4s= in this run, against 1275.3s in the last) and ~29 minutes of
+   witness. 30 minutes never had room for either half, and the witness's empty
+   =.out= was a step killed mid-work rather than a =runquotad= hang -- the
+   hypothesis this file has carried since October can be set aside for the
+   shard that got the time it needed.
+
+   1/3 and 2/3 stopped at 60.1 minutes in the same run. Two shards racing each
+   other need more than the ~51 minutes the least contended one took, so the
+   bound is 90 minutes now (150 of the 240-minute job budget still left for
+   the tests). The expectation to check next run: all three clear the step, and
+   the shards then fail where the Strawberry Perl gap puts them -- compiling
+   =openssl-sys= under =ah-local-db= -- which is a runner-image action and the
+   next thing in the way.
+
+** Run 41742045171: the step passes, and the job budget is the next wall
+
+   With the bound at 90 minutes, *both* available shards passed =Set up the
+   Reprobuild dev environment= -- 78.4 and 77.5 minutes, against the 51.4 of
+   the one shard that cleared it last run. Two shards racing each other cost
+   half again as much as one, which is why 60 was still too small.
+
+   And then the job ran out of budget anyway. Shard 2/3, in full:
+
+   | step                                  |   min | outcome          |
+   |---------------------------------------+-------+------------------|
+   | Checkout code with internal submodules|   5.2 | success          |
+   | Install the pinned repro CLI          |   1.3 | success          |
+   | Set up the Reprobuild dev environment |  78.4 | success          |
+   | Install JS dependencies               |  55.5 | success          |
+   | Install Playwright browsers           |  98.2 | killed at budget |
+   | *job total*                           | 241.9 | of 240           |
+
+   *No Rust test ran.* 238.5 minutes of a 240-minute budget went on fetching
+   and building things that a served cache would supply, and the shard was
+   killed in the third such step.
+
+** This closes the repository side of this issue
+
+   Every step above is cache-shaped, and the numbers now say so without
+   inference: 78.4 for an environment "provider compiled, environment
+   re-derived", 55.5 for an npm install, 98.2 for a Playwright browser
+   download. None of them is a hang -- all three progressed, and the first two
+   finished. On a runner that substitutes from the Reprobuild and Nix caches
+   these are minutes, not hours.
+
+   So raising bounds further is pointless and I am not proposing it. The step
+   bound needed raising twice, and both raises were right -- they turned a step
+   that reported the clock into a step that reports its own verdict, and the
+   verdict is "succeeded, in 78 minutes". The job bound is the next wall, and
+   raising *it* would only move the kill into whichever setup step ran fourth.
+   A 240-minute job that cannot reach its first test does not need a bigger
+   number; it needs the caches.
+
+   What is left is entirely operator-side, and both items are now measured
+   rather than argued:
+
+   1. *Enrol these runners in the Reprobuild and Nix caches.* The =setup-dev-env=
+      action exposes no input for this -- checked against its whole input list,
+      not assumed -- so it cannot be done from this repository.
+   2. *Put Strawberry Perl on the runner image.* =ah-local-db= pulls
+      =openssl-sys=, which needs Perl to build, so the shards would fail
+      compiling it even with every step above served from cache.
+
+   Until both are done, this gate cannot pass, and that is not a statement
+   about the tree.
+
+** Run 41826591051: 90 minutes is not enough either, and that is the answer
+
+   Shard 2/3 hit the 90-minute bound exactly -- 90.1 minutes -- on the same
+   step it *passed* at 78.4 minutes one run earlier.
+
+   The series for =Set up the Reprobuild dev environment=, by contention:
+
+   | run        | shards racing | step  | outcome        |
+   |------------+---------------+-------+----------------|
+   | 4174204517 | 3             | 30.1  | killed at 30   |
+   | 4177287744 | 1 (least)     | 51.4  | *passed*       |
+   | 4180258196 | 2             | 78.4  | *passed*       |
+   | 4180258196 | 2             | 77.5  | *passed*       |
+   | 4182659105 | 2             | 90.1  | killed at 90   |
+
+   51 minutes alone, 78 with a sibling, 90+ with a sibling on a worse day.
+   The cost is not a constant the bound can be set above; it is cache misses
+   multiplied by whatever else is running.
+
+   *So this is the last word on the bound, and it is not "raise it again."*
+   The two raises this campaign made were worth making: 30 -> 60 turned a step
+   that reported the clock into one that could report its own verdict, and
+   60 -> 90 let two shards actually finish it and prove the work completes.
+   Both were justified by measurement. A third raise would be justified by
+   nothing -- the figure it chases has no ceiling while the runners substitute
+   nothing, and each raise buys one more run of the same discovery at four
+   hours of scarce Windows runner time apiece.
+
+   The two operator actions at the top of this file are the whole remedy. With
+   the caches serving, this step is minutes and the bound is irrelevant;
+   without them, no bound is large enough, because the shards also cannot
+   reach their tests inside the 240-minute *job* budget (238.5 of it went on
+   setup in run 41772877444).
+
+* 2026-11-05: the step that eats the job is =Install Playwright browsers=
+
+  This file has asked since October why the Windows shards never reach their
+  test step. Raising caps answered part of it -- =Set up the Reprobuild dev
+  environment= now passes, at 85.2 and 84.2 min against the 90-min bound in
+  run 41947949632. But the step after it is the one that has actually been
+  ending these jobs, and it had not been isolated.
+
+** The measurement
+
+   =Install Playwright browsers=, across the 25 most recent =ci.yml= runs,
+   on every =Rust tests | windows-x64= shard:
+
+   | outcome      | count | durations (min)                                        |
+   |--------------+-------+--------------------------------------------------------|
+   | success      |     0 | --                                                     |
+   | cancelled    |    10 | 24.2, 36.2, 39.5, 55.2, 98.1, 98.4, 111.9, 122.6, 134.3, 135.4 |
+   | skipped      |   ~50 | a step ahead of it had already failed                  |
+
+   *It has never once completed.* Mean of the ten reached occurrences: ~85
+   min. It stands before the Cargo cache, the test-binary build, the
+   SQLCipher spike and =just test-rust-shard=, so whatever it leaves of the
+   240-minute cap is what the tests get -- and it has left nothing, every
+   run, for a month.
+
+   This is the answer to the file's title. Not a slow compile, not a flaky
+   test: a browser download with no bound in front of everything that
+   matters.
+
+** Why it never finishes: a worktree-local cache on a fresh checkout
+
+   =repro.nim:435= points the browser cache under the worktree:
+
+   #+begin_src nim
+     ## Playwright resolves its browser downloads here. env.ps1 puts it under
+     ## the worktree; the same choice holds, since a browser set is large,
+     ## version-coupled to the Playwright package, and cheap to re-fetch.
+     setEnv "PLAYWRIGHT_BROWSERS_PATH",
+       projectRoot / ".repro" / "playwright-browsers"
+   #+end_src
+
+   =scripts/run-test-suite.sh:637= pins its six sibling caches -- npm, yarn,
+   pip, uv, go, the repro store -- to the *persistent* =%LOCALAPPDATA%=, and
+   would pin Playwright there too. It never fires: =_pin_tool_dir= exports
+   only when the variable is unset, and repro.nim has already set it. So the
+   two files agree on the path (there is no mismatch -- I checked that first,
+   and it would have been the wrong story), and they agree on the *worktree*
+   one.
+
+   CI checks out fresh. A worktree-local cache therefore starts from zero on
+   every run, on a host whose link makes a browser set cost tens of minutes.
+   The comment's premise -- "cheap to re-fetch" -- is the thing the
+   measurements refute. It is a reasonable premise on a developer's machine,
+   where the worktree persists; it inverts on a fresh-checkout runner.
+
+** What changed here, and what did not
+
+   In =ci.yml=, on the Windows Rust-test job:
+
+   - A cache on =.repro/playwright-browsers= keyed on =yarn.lock=, so once a
+     fetch lands, later runs restore it. Restore and save are *split*
+     (=actions/cache/restore= + =actions/cache/save=) rather than the single
+     =actions/cache= step used for Cargo beneath it. A single step saves
+     whenever its key missed -- including when the install is cut off by the
+     timeout below, which would store a half-downloaded browser directory
+     under the =yarn.lock= key; every later run would then restore that and
+     skip the save, turning a slow step into a permanently broken one. The
+     save is gated on =steps.playwright-install.outcome == 'success'=.
+   - =timeout-minutes: 45= on the install -- above four of the ten observed
+     durations, so a merely-slow fetch still populates that cache, while a
+     pathological one is cut off with hours of budget intact.
+   - =continue-on-error: true=, so the shard proceeds when the fetch does not
+     finish. The only test needing a real browser,
+     =browser-credentials-migration='s =e2e_migration=, is built for this:
+     =require_playwright_browser!= falls through to =skip_void!=, which calls
+     =record_skipped_test=. The browser's absence is reported as a tracked
+     skip naming it -- not as a pass.
+
+   =repro.nim= was *not* changed, deliberately. Its env applies on every
+   platform, there is no user-global path idiom in that file to follow, and
+   the =reprobuild= pin reachable from this workspace is 0.1.3 while
+   =repro.nim= needs >= 0.1.4, so a change to it could not be validated here.
+   Guessing at a cross-platform dev-env change on an unvalidatable file is
+   how you trade a known problem for an unknown one.
+
+** The deciding question for whoever owns the dev env
+
+   Should =PLAYWRIGHT_BROWSERS_PATH= move out of the worktree to the
+   user-global default (=%LOCALAPPDATA%\ms-playwright=,
+   =~/.cache/ms-playwright=), the way every sibling cache in
+   =run-test-suite.sh= already is?
+
+   The case for: it is Playwright's own default; it is what
+   =run-test-suite.sh= plainly intended before repro.nim preempted it; it
+   ends the per-worktree re-download for developers with several worktrees
+   (this campaign had several); and it makes the =ci.yml= cache above
+   redundant rather than necessary.
+
+   The case against, and the reason it is a question and not a patch: a
+   browser set is version-coupled to the Playwright package, so a shared
+   location is shared across checkouts on *different* Playwright versions.
+   That is exactly what the current comment is protecting against. Whether
+   Playwright's per-version subdirectories make that safe is a dev-env
+   judgement, not a CI one.
+
+   Either answer is fine for this gate. The =ci.yml= guards above mean the
+   Windows shards stop dying in setup regardless -- which, if they hold, will
+   be the first time this job has run a Rust test.
+
+** A second, independent reason: 3 shards, 2 runners
+
+   Even with the step above bounded, the gate has a capacity floor. In run
+   41947949632 shard 2/3 sat =queued= from 01:29 to past 04:54 -- three and a
+   half hours without a runner -- while 1/3 and 3/3 ran.
+
+   The org has *exactly two* runners carrying the =windows= label:
+
+   | runner             | labels                                      |
+   |--------------------+---------------------------------------------|
+   | garm-c5dciodsha0v  | self-hosted, X64, ephemeral, windows, eph-win-x64, eph-win-x64-release |
+   | garm-jard8klrwbd9  | self-hosted, X64, ephemeral, windows, eph-win-x64, eph-win-x64-release |
+
+   (Counted by exact label. A substring match is misleading here: =windows|win=
+   also matches *darwin*, which makes the two m3 Mac minis look like Windows
+   runners. They are not.)
+
+   =runs-on= asks for =["self-hosted","windows","x64"]= with =shard: [1, 2, 3]=,
+   so the third shard waits for one of the first two to release. The
+   aggregating =Rust tests= check cannot be green until all three report, so at
+   the 240-minute cap one pass of this gate has a wall-clock floor near eight
+   hours -- and the job comment already knows the shape of this: "Windows
+   capacity is scarce; bound a hung shard instead of holding a runner."
+
+   This is why bounding the Playwright step matters beyond its own 24--135
+   minutes: shorter jobs cycle the two runners faster, which is the only way a
+   three-shard matrix completes on two of them. The two effects compound
+   rather than overlap.
+
+*** The question
+
+    Raise the =eph-win-x64= pool to three (so the shards run in parallel), or
+    drop the matrix to two shards (so it completes in one pass on the runners
+    that exist)? The pool is ephemeral and garm-managed, so the first is a
+    capacity decision outside this repository; the second is one line here but
+    lengthens each shard. Either resolves the floor; neither is mine to pick,
+    and the gate stays slow until one of them is.
+
+** 2026-11-05, run 41980483455: past Playwright, and straight into the next landmine
+
+   The bound worked exactly as designed, and the evidence is precise:
+
+   | step                              | result                                    |
+   |-----------------------------------+-------------------------------------------|
+   | Set up the Reprobuild dev env     | 64.5m success (inside the 90 m cap)       |
+   | Install JS dependencies           | 33.4m success                             |
+   | Restore cached Playwright browsers| 0m success (miss, as expected first time) |
+   | Install Playwright browsers       | cut off at 45.1m                          |
+   | Save cached Playwright browsers   | *skipped*                                 |
+
+   =##[error]The action 'Install Playwright browsers' has timed out after 45
+   minutes.= -- so the step did *not* succeed, though the API reports its
+   =conclusion= as =success=: =continue-on-error= masks the real result in
+   =outcome=. That is why the save was skipped, its condition being
+   =steps.playwright-install.outcome == 'success'=. The split restore/save
+   earned itself here: a single =actions/cache= step would have written the
+   half-downloaded browser directory under the =yarn.lock= key and left every
+   later run restoring junk.
+
+   And the shard went *on*, which no Windows shard had done in 25 runs.
+
+*** It then failed on =Cache Cargo build artifacts= -- a month-old landmine
+
+    #+begin_example
+    ##[error]The template is not valid. .github/workflows/ci.yml (Line: 2344, Col: 16):
+    hashFiles('**/Cargo.lock') couldn't finish within 120 seconds.
+    #+end_example
+
+    The =**= walks the whole worktree, which by that step holds =node_modules=
+    (yarn install populates it immediately above) and =target= -- over 177,000
+    files between them in a local checkout (127,319 + 50,028) -- and on this
+    filesystem that traversal does not finish inside GitHub's 120-second cap
+    for =hashFiles=. The job fails on an invalid template, not on anything it
+    was testing.
+
+    This was unreachable for a month: Playwright always consumed the job
+    first. Bounding one step did not create the next failure, it *revealed*
+    it, which is what bounding a step is for.
+
+    I considered whether the partial browser directory my change leaves behind
+    made the traversal slower, and it is not the cause: a partial browser set
+    is a few thousand files against 177,000, and only the Windows job uses
+    this glob at all (=ci.yml:2344= is its only occurrence), which is why
+    Linux and darwin never hit it.
+
+    Fixed by naming the lock files -- =hashFiles('Cargo.lock',
+    'platform/Cargo.lock')= -- which removes the traversal and is also more
+    correct: =**= additionally matched =PoC/voice-mode/*/Cargo.lock= and a
+    fixture lock under =crates/cargo-test-catalog=, none of which this cache's
+    contents depend on, so edits to them churned the key for nothing. The =v3=
+    prefix and =restore-keys= are kept so an existing cache still restores by
+    prefix.
+
+    Shards 2/3 and 3/3 of this run will fail the same way; the fix is on the
+    next tree.

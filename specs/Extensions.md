@@ -204,6 +204,12 @@ skills = true
   The flag **gates** where the Extension is
   selectable (per-task/per-role vs per-workspace — see Enablement
   Resolution).
+- **`[[input_commands]]`** contributes
+  [input commands](Input-Commands.md#contributed-commands): each entry has an
+  `id`, its `aliases`, a `title`, a `kind` (`results` or `suggestions`), the
+  `surfaces` it suits and the Extension-relative `executable` that answers a
+  query. It is code-bearing, so it derives the `privileged` warning, and it
+  never affects sessions.
 - **`[[project_materializers]]`** contributes
   [project materializers](Workspace-Repositories.md#project-materializer-protocol):
   each entry has an `id` (lowercase, unique in the Extension), an
@@ -1039,12 +1045,26 @@ At launch the translator materializes the effective Extension set into each
 agent's native surfaces, hooking the existing `<agent>-setup` bootstrap
 and `ah-lib`/`.agents` delivery:
 
-| Piece      | Claude Code                      | Cursor             | Goose                     | Codex         |
-| ---------- | -------------------------------- | ------------------ | ------------------------- | ------------- |
-| Skill      | `.claude/skills/<name>/SKILL.md` | (n/a)              | (n/a)                     | (n/a)         |
-| MCP        | `.mcp.json` entry                | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml` |
-| Plugin     | plugin install                   | extension          | `--with-extension`        | —             |
-| Credential | env/keychain per `inject_as`     | env/keychain       | env/keychain              | env/keychain  |
+| Piece      | Claude Code                                                                                | Cursor             | Goose                     | Codex         |
+| ---------- | ------------------------------------------------------------------------------------------ | ------------------ | ------------------------- | ------------- |
+| Skill      | `.claude/skills/<name>/SKILL.md`                                                           | (n/a)              | (n/a)                     | (n/a)         |
+| MCP        | the session's own `--mcp-config` (a `.mcp.json` entry on a remote executor or a role root) | `.cursor/mcp.json` | `--with-remote-extension` | `config.toml` |
+| Plugin     | plugin install                                                                             | extension          | `--with-extension`        | —             |
+| Credential | env/keychain per `inject_as`                                                               | env/keychain       | env/keychain              | env/keychain  |
+
+**Claude Code's MCP servers are not written into the workspace.** A local or
+REST launch of Claude Code delivers an Extension's MCP servers through the
+session's own MCP configuration: the launcher writes them into the
+`--mcp-config` file under the session's home (the REST server first hands them to
+the launch in an owner-only file of the session's, `--mcp-config` on
+`ah agent start`). A repository's own `.mcp.json` is therefore never rewritten
+during a session nor removed at teardown, and a session under a tool allow-list,
+which loads no project file (`--setting-sources ""`), still receives the
+Extension's servers. Materializing for a remote executor (into that executor's
+home) or for a role root keeps the native `.mcp.json` file. In the translator
+this is `TranslationOutcome::mcp_delivery` (`McpDelivery::SessionLaunchConfig`,
+chosen per agent by `launch_mcp_delivery`); `materialize` and `teardown` touch the
+native MCP file only for `McpDelivery::NativeFile`.
 
 The translator queries the [Agent-Capability-Model](Agent-Capability-Model.md)
 (`supports_skills()`, MCP/plugin facets) to decide feasibility; an agent
@@ -1567,12 +1587,13 @@ specified in
 exactly one of `path` and `program` is set. A plain `path` and a `program` are
 payload files, captured with the Extension's content address and checked at
 install (a fragment file must be UTF-8 and carry no include marker); `ah-lib://`
-and `ah-db://` paths are resolved at assembly. The REST server's spawn paths
-read an `ah-db://` fragment from the virtual-files store at the session's
-scope, and the session's snapshot records the content it read. Not yet
-implemented: reading an `ah-db://` fragment on a local CLI launch, which has no
-organization context to read one with; until then it refuses the launch naming
-the server route (`--server`) (see
+and `ah-db://` paths are resolved at assembly. An `ah-db://` fragment is read
+from the virtual-files store at the session's scope: the REST server's spawn
+paths read the organization's `config_files`, and a local CLI launch with no
+server configured reads the local deployment's (tenant zero's) in this
+machine's database; the session's snapshot records the content it read. A local
+launch configured to use a remote server refuses the fragment, naming the
+server route (`--server`) (see
 [Enabled Practices → Prompt assembly](Enabled-Practices.md#prompt-assembly)). A missing virtual
 file fails assembly.
 `${options.<key>}` interpolates into fragment file text, and an option a

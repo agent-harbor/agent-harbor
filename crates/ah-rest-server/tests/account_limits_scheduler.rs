@@ -37,6 +37,12 @@
 //!   agent runs the same exercise in
 //!   `crates/ah-cli/tests/account_limits_agent_screen.rs`.
 //!
+//! * `RecordingOutbox` (milestone AL50's test) stands in for the daemon's
+//!   BI5b breakage outbox behind an open gate: the test asserts what the
+//!   scheduler hands to breakage reporting, and the real outbox would send
+//!   it off the host. A drifted answer in the same test is its positive
+//!   control.
+//!
 //! Account names and tokens are invented (`work-a`, marker strings).
 
 use std::collections::{BTreeMap, HashMap};
@@ -88,6 +94,9 @@ const REFRESH_MARKER: &str = "sk-ant-ort01-AL10MARKER-scheduler-refresh-a3f0";
 enum Answer {
     /// One 5-hour window at this share, resetting in three days.
     Window(f64),
+    /// One idle 5-hour window: nothing used and no reset time, as the Claude
+    /// usage API answers between windows (milestone AL44).
+    Idle,
     Error(CollectError),
 }
 
@@ -201,6 +210,23 @@ impl AccountLimitCollector for FixtureCollector {
                 variant: None,
                 member_drifts: Vec::new(),
             }),
+            Answer::Idle => {
+                let mut idle = observation(
+                    &account.account_id,
+                    WindowKind::Rolling5h,
+                    0.0,
+                    LimitSource::ProviderApi,
+                    ctx.now_ms,
+                );
+                idle.values.reset_at_ms = None;
+                Ok(CollectedLimits {
+                    windows: vec![idle],
+                    facts: None,
+                    retry_after: None,
+                    variant: None,
+                    member_drifts: Vec::new(),
+                })
+            }
             Answer::Error(error) => Err(error),
         }
     }
@@ -2168,6 +2194,215 @@ async fn test_scheduler_host_cap_counts_every_call_of_a_collection() {
     assert_eq!(collector.calls(), HOST_CALLS_PER_MINUTE / 2 + 1);
 }
 
+/// "Refresh all" refreshes every account it accepted, under the per-host
+/// cap (milestone AL44; issue
+/// `issues/2026-10-31-refresh-all-leaves-rows-stale-past-the-per-host-cap-and-an-idle-reading-never-replaces-a-rolled-over-window.org`).
+/// Eight accounts on one host pass the POST's check (a slot is free when it
+/// is made), so all eight are accepted; the background run then meets the
+/// cap after six calls. Before AL44 the last two ended `host_cap` and their
+/// rows stayed stale; now the run waits for the minute's oldest call to
+/// leave it and calls them, never more than six calls in any minute. The
+/// injected clock's wait moves the clock instead of sleeping.
+#[tokio::test]
+async fn test_al44_refresh_all_waits_for_the_host_cap_instead_of_dropping_accounts() {
+    use ah_account_limits::schedule::HOST_CALLS_PER_MINUTE;
+    use ah_rest_server::account_limits::manual::ManualRefresh;
+
+    let harness = Harness::new().await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    let accounts: Vec<ScheduledAccount> =
+        (0..8).map(|index| fixed_account(&format!("work-{index:02}"))).collect();
+    let unattended_off: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+    let scheduler = Arc::new(harness.scheduler(
+        unattended_off,
+        Arc::new(FixedAccounts(accounts)),
+        vec![collector.clone()],
+    ));
+    let manual = ManualRefresh::default();
+    manual.install(scheduler);
+    let mut events = manual.subscribe().expect("refresh events");
+
+    let all = manual.refresh_all(Default::default()).await.expect("always 202");
+    assert_eq!(all.accounts.len(), 8, "{all:?}");
+    assert!(all.skipped.is_empty(), "{all:?}");
+    let mut outcomes = BTreeMap::new();
+    while outcomes.len() < 8 {
+        let finished = manual_refresh_finished(&mut events, &all.refresh_id).await;
+        outcomes.insert(finished.account_id.clone(), finished.outcome.clone());
+    }
+    assert!(
+        outcomes.values().all(|outcome| outcome == "ok"),
+        "every accepted account is refreshed: {outcomes:?}"
+    );
+    assert_eq!(collector.calls(), 8);
+    // The cap held: no minute saw more than six calls.
+    let times: Vec<i64> = collector.calls.lock().unwrap().iter().map(|(_, at)| *at).collect();
+    for start in &times {
+        let in_minute = times.iter().filter(|at| (*start..*start + MINUTE).contains(at)).count();
+        assert!(in_minute <= HOST_CALLS_PER_MINUTE, "{times:?}");
+    }
+    assert!(
+        harness.clock.now_ms() >= NOW + MINUTE,
+        "the last two waited for the minute"
+    );
+}
+
+/// A clock whose wait returns without moving it, and counts the waits: the
+/// minute's calls never leave it, so a refresh that waits for the per-host
+/// cap meets the cap again on every retry.
+struct StuckClock {
+    inner: Arc<ManualClock>,
+    waits: AtomicUsize,
+}
+
+impl SchedulerClock for StuckClock {
+    fn now_ms(&self) -> i64 {
+        self.inner.now_ms()
+    }
+
+    fn wait_until(
+        &self,
+        _at_ms: i64,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        self.waits.fetch_add(1, Ordering::SeqCst);
+        Box::pin(tokio::task::yield_now())
+    }
+}
+
+/// The wait for the per-host cap is bounded (milestone AL44): when no slot
+/// frees up, an accepted account waits twice, then ends `host_cap` with the
+/// time a slot frees up, and the cap is never exceeded. Eight accounts on
+/// one host: six are called, the other two wait twice each and end
+/// `host_cap`.
+#[tokio::test]
+async fn test_al44_the_host_cap_wait_is_bounded_and_never_exceeds_the_cap() {
+    use ah_account_limits::schedule::HOST_CALLS_PER_MINUTE;
+    use ah_rest_server::account_limits::manual::ManualRefresh;
+
+    let harness = Harness::new().await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    let accounts: Vec<ScheduledAccount> =
+        (0..8).map(|index| fixed_account(&format!("work-{index:02}"))).collect();
+    let unattended_off: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+    let clock = Arc::new(StuckClock {
+        inner: harness.clock.clone(),
+        waits: AtomicUsize::new(0),
+    });
+    let scheduler = Arc::new(AccountLimitsScheduler::new(SchedulerDeps {
+        database: harness.database.clone(),
+        org_id: DEFAULT_TENANT_ID.to_string(),
+        device_id: DEVICE.into(),
+        settings: unattended_off,
+        accounts: Arc::new(FixedAccounts(accounts)),
+        sessions: Arc::new(DatabaseSessionActivity::new(
+            harness.database.clone(),
+            DEFAULT_TENANT_ID,
+        )),
+        collectors: vec![collector.clone()],
+        clock: clock.clone(),
+        jitter: Arc::new(FixedJitter(0.0)),
+    }));
+    let manual = ManualRefresh::default();
+    manual.install(scheduler);
+    let mut events = manual.subscribe().expect("refresh events");
+
+    let all = manual.refresh_all(Default::default()).await.expect("always 202");
+    assert_eq!(all.accounts.len(), 8, "{all:?}");
+    let mut outcomes = Vec::new();
+    while outcomes.len() < 8 {
+        let finished = manual_refresh_finished(&mut events, &all.refresh_id).await;
+        outcomes.push(finished.outcome.clone());
+    }
+    let ok = outcomes.iter().filter(|outcome| *outcome == "ok").count();
+    let capped = outcomes.iter().filter(|outcome| *outcome == "host_cap").count();
+    assert_eq!((ok, capped), (HOST_CALLS_PER_MINUTE, 2), "{outcomes:?}");
+    assert_eq!(collector.calls(), HOST_CALLS_PER_MINUTE);
+    assert_eq!(
+        clock.waits.load(Ordering::SeqCst),
+        2 * 2,
+        "two waits per capped account"
+    );
+    assert_eq!(harness.clock.now_ms(), NOW, "no wait moved the clock");
+}
+
+/// A refresh that reads a rolled-over 5-hour window as idle (nothing used,
+/// no reset: the Claude usage API's answer between windows) replaces the
+/// rolled-over row, so the row is fresh and no longer presumed (milestone
+/// AL44). Before AL44 the idle reading never replaced a row with a reset
+/// time: the refresh reported `ok` with one window, and the row kept its
+/// old observation time ("reset since", then stale).
+#[tokio::test]
+async fn test_al44_an_idle_refresh_replaces_a_rolled_over_window() {
+    use ah_rest_server::account_limits::manual::ManualRefresh;
+
+    let harness = Harness::new().await;
+    let collector = Arc::new(FixtureCollector::new(
+        "fixture.api",
+        CollectorRank::ProviderApi,
+        "api.example.com",
+    ));
+    let mut stored = observation(
+        "claude:work-a",
+        WindowKind::Rolling5h,
+        30.0,
+        LimitSource::ProviderApi,
+        NOW - 4 * HOUR,
+    );
+    stored.values.reset_at_ms = Some(NOW + HOUR);
+    harness
+        .store()
+        .record_observation(DEFAULT_TENANT_ID, &stored, None, NOW - 4 * HOUR)
+        .await
+        .expect("record the old reading");
+    // The window resets, and nothing reads the account for two hours.
+    harness.advance(3 * HOUR);
+    collector.answer("claude:work-a", vec![Answer::Idle]);
+    let unattended_off: Arc<dyn SettingsSource> = Arc::new(|| Ok(AccountLimitsSettings::default()));
+    let scheduler = Arc::new(harness.scheduler(
+        unattended_off,
+        Arc::new(FixedAccounts(vec![fixed_account("work-a")])),
+        vec![collector.clone()],
+    ));
+    let manual = ManualRefresh::default();
+    manual.install(scheduler);
+    let mut events = manual.subscribe().expect("refresh events");
+    let started = manual
+        .refresh_account("claude:work-a", Default::default())
+        .await
+        .expect("accepted");
+    let finished = manual_refresh_finished(&mut events, &started.refresh_id).await;
+    assert_eq!((finished.outcome.as_str(), finished.windows), ("ok", 1));
+
+    let latest = harness
+        .store()
+        .latest_windows(DEFAULT_TENANT_ID, Some("claude:work-a"))
+        .await
+        .expect("latest");
+    let five_hour = latest
+        .iter()
+        .find(|row| row.values.window_kind == WindowKind::Rolling5h)
+        .expect("the 5-hour row");
+    assert_eq!(
+        five_hour.values.observed_at_ms,
+        harness.clock.now_ms(),
+        "{five_hour:?}"
+    );
+    assert_eq!(five_hour.values.used_percent, Some(0.0));
+    assert_eq!(five_hour.values.reset_at_ms, None);
+    assert_eq!(
+        ah_account_limits::classify_freshness(&five_hour.values, harness.clock.now_ms(), None),
+        ah_account_limits::Freshness::Fresh
+    );
+}
+
 /// A collector that reports the plan `pro` and, before it answers, has a
 /// concurrent writer hold this device's facts row of the account locked and
 /// change its access expiry, committing [`RACE_HOLD`] later: AL6's
@@ -3304,7 +3539,17 @@ async fn windows_and_history(
     harness: &Harness,
 ) -> (Vec<(LimitSource, f64)>, Vec<(LimitSource, f64)>) {
     let store = harness.store();
-    let latest = store.latest_windows(DEFAULT_TENANT_ID, Some(ACCOUNT)).await.expect("latest");
+    // The 5-hour-limit marker (milestone AL48) is evidence, not a window
+    // with a share; the primary writes it with its windows.
+    let latest: Vec<_> = store
+        .latest_windows(DEFAULT_TENANT_ID, Some(ACCOUNT))
+        .await
+        .expect("latest")
+        .into_iter()
+        .filter(|row| {
+            !ah_account_limits::is_five_hour_limit_marker(row.values.window_kind, &row.values.scope)
+        })
+        .collect();
     let mut history = Vec::new();
     for row in &latest {
         let key = ah_local_db::WindowKey {
@@ -3672,4 +3917,171 @@ async fn test_fallback_exercise_disagreement_log_names_no_value_or_account() {
     for unwanted in ["work-a", "claude:", "62", "80", "55"] {
         assert!(!line.contains(unwanted), "{unwanted} in {line}");
     }
+}
+
+/// The daemon outbox behind an open gate (module docs, "Mocks").
+#[derive(Default)]
+struct RecordingOutbox(Mutex<Vec<ah_breakage_report::BreakageEvent>>);
+
+impl ah_rest_server::account_limits::breakage::BreakageOutbox for RecordingOutbox {
+    fn reporting(&self) -> Option<ah_breakage_report::client::SubsystemFilter> {
+        Some(ah_breakage_report::client::SubsystemFilter::All)
+    }
+    fn record(
+        &self,
+        event: &ah_breakage_report::BreakageEvent,
+        _subsystems: &ah_breakage_report::client::SubsystemFilter,
+    ) {
+        self.0.lock().unwrap().push(event.clone());
+    }
+}
+
+/// Milestone AL50 through the scheduler: a manual refresh with the
+/// production Anthropic usage collector against the invented usage server
+/// answering a body with only `limits[]` (variant `v2`) records its four
+/// windows and the `present` 5-hour-limit marker. Answering an empty
+/// `limits[]`, the refresh ends `ok` with no window ("no subscription
+/// windows"), the earlier rows stay exactly as they were, and nothing is
+/// handed to breakage reporting. Positive control: a drifted answer is
+/// handed to it.
+#[tokio::test]
+async fn e2e_al50_the_provider_api_collector_reads_a_limits_only_usage_body() {
+    use ah_cred_test_server::usage::{
+        UsageReply, anthropic_usage_body_limits_empty, anthropic_usage_body_limits_only,
+    };
+    let harness = Harness::new().await;
+    let (registry, _) = seed_registry(harness.dir.path()).await;
+    let provider = UsageProvider::start().await;
+    provider.reply(UsageReply::json(anthropic_usage_body_limits_only()));
+    let outbox = Arc::new(RecordingOutbox::default());
+    let scheduler = harness
+        .scheduler(
+            enabled(),
+            Arc::new(RegistryAccountSource::new(registry)),
+            vec![Arc::new(AnthropicOauthUsageCollector::with_base_url(
+                &provider.url,
+            ))],
+        )
+        .with_breakage(outbox.clone());
+    let breakage = scheduler.breakage().expect("installed");
+    let collector = "anthropic.oauth_usage";
+
+    assert_eq!(
+        scheduler.refresh_account(ACCOUNT).await,
+        ManualRefreshOutcome::Called {
+            collector,
+            outcome: CollectorOutcome::Ok,
+            windows: 4,
+        }
+    );
+    let latest = || async {
+        let mut rows: Vec<_> = harness
+            .store()
+            .latest_windows(DEFAULT_TENANT_ID, Some(ACCOUNT))
+            .await
+            .expect("latest windows")
+            .into_iter()
+            .map(|row| row.values)
+            .collect();
+        rows.sort_by(|a, b| {
+            (a.window_kind.as_str(), &a.scope).cmp(&(b.window_kind.as_str(), &b.scope))
+        });
+        rows
+    };
+    let first = latest().await;
+    let summary: Vec<_> = first
+        .iter()
+        .map(|values| {
+            (
+                values.window_kind,
+                values.scope.clone(),
+                values.used_percent,
+                values.label.clone(),
+                values.source,
+            )
+        })
+        .collect();
+    let row = |kind, scope: &str, used: Option<f64>, label: Option<&str>| {
+        (
+            kind,
+            scope.to_string(),
+            used,
+            label.map(str::to_string),
+            LimitSource::ProviderApi,
+        )
+    };
+    assert_eq!(
+        summary,
+        vec![
+            row(
+                WindowKind::Other,
+                ah_account_limits::FIVE_HOUR_LIMIT_API_SCOPE,
+                None,
+                Some("present")
+            ),
+            row(WindowKind::Rolling5h, "", Some(31.0), Some("session")),
+            row(WindowKind::Weekly, "", Some(58.0), Some("weekly")),
+            row(
+                WindowKind::Weekly,
+                "opus",
+                Some(12.0),
+                Some("seven_day_opus")
+            ),
+            row(
+                WindowKind::Weekly,
+                "sonnet",
+                Some(44.0),
+                Some("seven_day_sonnet")
+            ),
+        ]
+    );
+    let state = harness.state(ACCOUNT, collector).await;
+    assert_eq!(state.last_variant.as_deref(), Some("v2"));
+    breakage.idle().await;
+    assert!(
+        outbox.0.lock().unwrap().is_empty(),
+        "a v2 body is no breakage"
+    );
+
+    // An empty `limits[]`: a successful read with no window.
+    harness.advance(HOUR);
+    provider.reply(UsageReply::json(anthropic_usage_body_limits_empty()));
+    assert_eq!(
+        scheduler.refresh_account(ACCOUNT).await,
+        ManualRefreshOutcome::Called {
+            collector,
+            outcome: CollectorOutcome::Ok,
+            windows: 0,
+        }
+    );
+    // The script's counter starts again with each reply: one call made.
+    assert_eq!(provider.calls(), 1);
+    assert_eq!(latest().await, first, "the earlier rows are unchanged");
+    let state = harness.state(ACCOUNT, collector).await;
+    assert_eq!(state.last_outcome, Some(CollectorOutcome::Ok));
+    assert_eq!(state.last_error_code, None);
+    assert_eq!(state.last_variant.as_deref(), Some("v2"));
+    assert_eq!(state.backoff_until_ms, None);
+    breakage.idle().await;
+    assert!(
+        outbox.0.lock().unwrap().is_empty(),
+        "no subscription windows is no breakage"
+    );
+
+    // Positive control: a drifted answer is handed to breakage reporting.
+    harness.advance(HOUR);
+    provider.reply(UsageReply::drifted());
+    let outcome = scheduler.refresh_account(ACCOUNT).await;
+    assert!(
+        matches!(
+            outcome,
+            ManualRefreshOutcome::Called {
+                outcome: CollectorOutcome::Drift,
+                ..
+            }
+        ),
+        "{outcome:?}"
+    );
+    breakage.idle().await;
+    assert_eq!(outbox.0.lock().unwrap().len(), 1, "the drift is reported");
 }

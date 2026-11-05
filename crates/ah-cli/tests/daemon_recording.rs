@@ -35,7 +35,6 @@ use ah_server::client::EnsureDaemonOptions;
 use ah_server::recorder::connect_recorder_to_daemon_for_tests;
 use anyhow::Result;
 use tokio::io::AsyncWriteExt;
-use tokio::time::Instant;
 
 struct TestEnv {
     _tmp: tempfile::TempDir,
@@ -63,7 +62,7 @@ impl TestEnv {
 
     fn serve_args_with_recording(&self, idle_timeout: u64) -> ServeArgs {
         ServeArgs {
-            idle_timeout,
+            idle_timeout: Some(idle_timeout),
             daemon_child: false,
             pid_file: Some(self.pid_file.clone()),
             control_sock: Some(self.control_sock.clone()),
@@ -83,46 +82,68 @@ impl TestEnv {
     }
 }
 
-async fn wait_for_pid_file_with_tm_sock(
+type DaemonHandle = tokio::task::JoinHandle<Result<()>>;
+
+/// Wait until the in-process daemon publishes a PID file that `accept`s, or
+/// fail with the daemon's own result if it exits first.
+///
+/// There is deliberately no deadline of its own: nextest bounds the test
+/// (`daemon-spawn-heavy`, 450s). The daemon publishes the PID file only after
+/// it has constructed its local task manager, which opens the run's shared
+/// `$AH_HOME/state.db`, and the first daemon of a run migrates it: 28s on hms
+/// at load ~90 (2026-10-30), against the 5s these tests used to allow. Every
+/// later daemon took 0.3-0.8s. A fixed clock therefore failed whichever test
+/// came first, and said only "PID file should appear".
+async fn wait_for_published_pid_file(
+    handle: &mut DaemonHandle,
     path: &std::path::Path,
-    timeout: Duration,
-) -> Option<DaemonPidFile> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
+    accept: impl Fn(&DaemonPidFile) -> bool,
+) -> DaemonPidFile {
+    loop {
         if let Ok(raw) = std::fs::read_to_string(path) {
             if let Ok(parsed) = serde_json::from_str::<DaemonPidFile>(&raw) {
-                if parsed.task_manager_sock.is_some() {
-                    return Some(parsed);
+                if accept(&parsed) {
+                    return parsed;
                 }
             }
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::select! {
+            result = &mut *handle => panic!(
+                "the daemon exited before publishing {}: {result:?}",
+                path.display()
+            ),
+            () = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
     }
-    None
 }
 
-async fn wait_for_pid_file(path: &std::path::Path, timeout: Duration) -> Option<DaemonPidFile> {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if let Ok(raw) = std::fs::read_to_string(path) {
-            if let Ok(parsed) = serde_json::from_str::<DaemonPidFile>(&raw) {
-                return Some(parsed);
-            }
+/// Wait until `events.ahr` holds `count` events, or fail with the daemon's
+/// result if it exits first. The aggregator writes asynchronously after the
+/// client closes its stream, so a fixed sleep read the file mid-flush under
+/// load; nextest bounds the wait.
+async fn wait_for_recorded_events(
+    handle: Option<&mut DaemonHandle>,
+    path: &std::path::Path,
+    count: usize,
+) -> Vec<SessionEvent> {
+    let mut handle = handle;
+    loop {
+        let events = reconstruct_session_events(path).unwrap_or_default();
+        if events.len() >= count {
+            return events;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    None
-}
-
-async fn wait_for_path(path: &std::path::Path, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if path.exists() {
-            return true;
+        match handle.as_deref_mut() {
+            Some(handle) => tokio::select! {
+                result = &mut *handle => panic!(
+                    "the daemon exited with {} of {count} events in {}: {result:?}",
+                    events.len(),
+                    path.display()
+                ),
+                () = tokio::time::sleep(Duration::from_millis(50)) => {}
+            },
+            None => tokio::time::sleep(Duration::from_millis(50)).await,
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    false
 }
 
 /// G1 + G3: drive a deterministic sequence of N `SessionEvent`s through
@@ -134,19 +155,21 @@ async fn daemon_writes_events_ahr_matching_session_event_count() {
     let env = TestEnv::new();
     let args = env.serve_args_with_recording(60);
 
-    let handle = tokio::spawn(args.run());
+    let mut handle = tokio::spawn(args.run());
 
-    let pid = wait_for_pid_file_with_tm_sock(&env.pid_file, Duration::from_secs(5))
-        .await
-        .expect("PID file with task_manager_sock should appear");
+    let pid = wait_for_published_pid_file(&mut handle, &env.pid_file, |pid| {
+        pid.task_manager_sock.is_some()
+    })
+    .await;
     let advertised = pid.task_manager_sock.expect("task_manager_sock present");
     assert_eq!(
         advertised, env.task_manager_sock,
         "PID file's task_manager_sock should match the bound path"
     );
+    // The daemon binds every advertised socket before it writes the PID file.
     assert!(
-        wait_for_path(&env.task_manager_sock, Duration::from_secs(2)).await,
-        "task_manager_sock should appear on disk"
+        env.task_manager_sock.exists(),
+        "task_manager_sock should be bound once the PID file advertises it"
     );
 
     // Connect, register, send events.
@@ -174,11 +197,8 @@ async fn daemon_writes_events_ahr_matching_session_event_count() {
     stream.shutdown().await.ok();
     drop(stream);
 
-    // Give the daemon a moment to flush the AHR writer.
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
     let path = events_ahr_path(&env.recordings_dir, session_id);
-    let events_out = reconstruct_session_events(&path).expect("read events.ahr");
+    let events_out = wait_for_recorded_events(Some(&mut handle), &path, events_in.len()).await;
     assert_eq!(
         events_out.len(),
         events_in.len(),
@@ -215,12 +235,13 @@ async fn per_event_count_matches_scenario() {
     let env = TestEnv::new();
     let args = env.serve_args_with_recording(60);
 
-    let handle = tokio::spawn(args.run());
+    let mut handle = tokio::spawn(args.run());
 
-    let _pid = wait_for_pid_file_with_tm_sock(&env.pid_file, Duration::from_secs(5))
-        .await
-        .expect("PID file with task_manager_sock");
-    assert!(wait_for_path(&env.task_manager_sock, Duration::from_secs(2)).await);
+    let _pid = wait_for_published_pid_file(&mut handle, &env.pid_file, |pid| {
+        pid.task_manager_sock.is_some()
+    })
+    .await;
+    assert!(env.task_manager_sock.exists());
 
     let session_id = "g3-session";
     let mut stream =
@@ -255,20 +276,8 @@ async fn per_event_count_matches_scenario() {
     stream.shutdown().await.ok();
     drop(stream);
 
-    // Poll until the daemon has flushed all 5 events to the recording, rather
-    // than assuming a fixed 150ms is enough — the daemon's recording writer runs
-    // asynchronously and lags under heavy load, so a fixed sleep can read the
-    // file mid-flush (e.g. 2 of 5 events). The deadline still fails loudly if the
-    // events never all arrive.
     let path = events_ahr_path(&env.recordings_dir, session_id);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let out = loop {
-        let out = reconstruct_session_events(&path).unwrap_or_default();
-        if out.len() >= 5 || Instant::now() >= deadline {
-            break out;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    let out = wait_for_recorded_events(Some(&mut handle), &path, 5).await;
     assert_eq!(out.len(), 5, "expected 5 events, got {}", out.len());
 
     handle.abort();
@@ -304,7 +313,7 @@ async fn recorder_auto_spawns_daemon_when_absent() {
         Box::pin(async move {
             counter.fetch_add(1, Ordering::SeqCst);
             ServeArgs {
-                idle_timeout: 30,
+                idle_timeout: Some(30),
                 daemon_child: false,
                 pid_file: Some(pid_file),
                 control_sock: Some(control_sock),
@@ -355,10 +364,8 @@ async fn recorder_auto_spawns_daemon_when_absent() {
     stream.shutdown().await.ok();
     drop(stream);
 
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
     let path = events_ahr_path(&env.recordings_dir, session_id);
-    let events = reconstruct_session_events(&path).expect("read events.ahr");
+    let events = wait_for_recorded_events(None, &path, 1).await;
     assert_eq!(events.len(), 1, "expected 1 event, got {}", events.len());
 }
 
@@ -370,23 +377,22 @@ async fn pid_file_carries_task_manager_sock() {
     let env = TestEnv::new();
     let args = env.serve_args_with_recording(60);
 
-    let handle = tokio::spawn(args.run());
+    let mut handle = tokio::spawn(args.run());
 
-    let pid = wait_for_pid_file_with_tm_sock(&env.pid_file, Duration::from_secs(5))
-        .await
-        .expect("PID file with task_manager_sock should appear");
+    let pid = wait_for_published_pid_file(&mut handle, &env.pid_file, |pid| {
+        pid.task_manager_sock.is_some()
+    })
+    .await;
     assert_eq!(
         pid.task_manager_sock.unwrap(),
         env.task_manager_sock,
         "daemon.pid.task_manager_sock must match the bound path"
     );
-    // The PID file is written before the daemon's listener loop binds the UDS
-    // socket. Under parallel load the OS may not have created the socket inode
-    // yet by the time we inspected the PID file, so poll for the socket inode
-    // instead of asserting it exists synchronously.
+    // The daemon pre-binds every advertised IPC socket before it writes the PID
+    // file (`run_unified_server`, phase 2a), so the inode exists by now.
     assert!(
-        wait_for_path(&env.task_manager_sock, Duration::from_secs(5)).await,
-        "tm sock should be bound at {} within 5s of PID file write",
+        env.task_manager_sock.exists(),
+        "tm sock should be bound at {} when the PID file advertises it",
         env.task_manager_sock.display()
     );
 
@@ -404,13 +410,11 @@ async fn no_recording_flag_skips_listener() {
     let mut args = env.serve_args_with_recording(60);
     args.no_recording = true;
 
-    let handle = tokio::spawn(args.run());
-    let parsed = wait_for_pid_file(&env.pid_file, Duration::from_secs(5))
-        .await
-        .expect("PID file should appear");
+    let mut handle = tokio::spawn(args.run());
+    let parsed = wait_for_published_pid_file(&mut handle, &env.pid_file, |_| true).await;
     assert!(
-        wait_for_path(&env.control_sock, Duration::from_secs(5)).await,
-        "control socket should appear"
+        env.control_sock.exists(),
+        "control socket should be bound once the PID file is published"
     );
     assert!(
         parsed.task_manager_sock.is_none(),

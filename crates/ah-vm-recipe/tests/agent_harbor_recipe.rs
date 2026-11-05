@@ -35,8 +35,8 @@ use std::{
 
 use ah_vm_recipe::{
     BaseKind, BootstrapCarrierPolicy, BuildOptions, CacheInputs, DockerBuildOptions, ExprContext,
-    MockOrchestrator, Recipe, RecipeDriver, build_devcontainer_image, compute_cache_key,
-    compute_layer3_project_input_key, materialize_layer3_dependency_context,
+    ImageCache, MockOrchestrator, Recipe, RecipeDriver, build_devcontainer_image,
+    compute_cache_key, compute_layer3_project_input_key, materialize_layer3_dependency_context,
 };
 use flate2::read::MultiGzDecoder;
 use tar::Archive;
@@ -1337,6 +1337,13 @@ fn run_host_file_resolution_probe(scenario: &str) -> anyhow::Result<()> {
     }
 }
 
+/// The image cache of one probe: inside its `root`, so that a finalized
+/// image is never recorded in the developer's cache
+/// (`$XDG_CACHE_HOME/agent-harbor/vm-images/index.json`).
+fn probe_image_cache(root: &Path) -> anyhow::Result<ImageCache> {
+    ImageCache::open_at(root.join("image-cache"))
+}
+
 fn run_host_file_selection_probe(root: &Path, scenario: &str) -> anyhow::Result<()> {
     let external_target = root.join("external-target");
     let fallback_target = root.join("target");
@@ -1366,16 +1373,18 @@ fn run_host_file_selection_probe(root: &Path, scenario: &str) -> anyhow::Result<
 
     let mock = Arc::new(MockOrchestrator::new());
     let work_dir = tempfile::tempdir_in(root)?;
-    RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf()).build(
-        &vm_recipe,
-        vm_toml.as_bytes(),
-        root.to_path_buf(),
-        BuildOptions {
-            no_cache: true,
-            ..Default::default()
-        },
-        "sha256:test-ah",
-    )?;
+    RecipeDriver::new(mock.clone(), work_dir.path().to_path_buf())
+        .with_cache(probe_image_cache(root)?)
+        .build(
+            &vm_recipe,
+            vm_toml.as_bytes(),
+            root.to_path_buf(),
+            BuildOptions {
+                no_cache: true,
+                ..Default::default()
+            },
+            "sha256:test-ah",
+        )?;
     let copied = mock
         .copied_host_files()
         .into_iter()
@@ -1493,6 +1502,7 @@ fn run_host_file_error_probe(root: &Path) -> anyhow::Result<()> {
             mock.clone(),
             tempfile::tempdir_in(root)?.path().to_path_buf(),
         )
+        .with_cache(probe_image_cache(root)?)
         .build(
             &vm_recipe,
             vm_toml.as_bytes(),
@@ -1549,6 +1559,7 @@ fn assert_host_file_probe_fails_all_paths(
 
     let mock = Arc::new(MockOrchestrator::new());
     let driver_error = RecipeDriver::new(mock, tempfile::tempdir_in(root)?.path().to_path_buf())
+        .with_cache(probe_image_cache(root)?)
         .build(
             &vm_recipe,
             vm_toml.as_bytes(),

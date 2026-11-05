@@ -161,6 +161,33 @@ pub struct DaemonInstanceLock {
     _file: fs::File,
 }
 
+impl DaemonInstanceLock {
+    /// Whether the lock file at `pid_file`'s instance-lock path is still the
+    /// file this lock is held on. `false` once that file is removed or
+    /// replaced: a daemon started then takes a lock of its own on the new
+    /// file, and this one no longer says whether a daemon is running.
+    /// Unix only (`true` elsewhere, where the identity cannot be compared).
+    pub fn still_at(&self, pid_file: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(held) = self._file.metadata() else {
+                return true;
+            };
+            match fs::metadata(instance_lock_path(pid_file)) {
+                Ok(current) => current.dev() == held.dev() && current.ino() == held.ino(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid_file;
+            true
+        }
+    }
+}
+
 /// Take the daemon instance lock for `pid_file`, waiting until `deadline`.
 ///
 /// Returns `Ok(None)` when another live process still holds it at the

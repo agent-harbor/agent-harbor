@@ -667,10 +667,17 @@ async fn execute_login(
     if provider != LoginProvider::Copilot {
         let registry = load_registry(config).await.context("load the credential registry")?;
         if registry.find_account_by_name_and_agent(&args.account, &agent).is_some() {
+            // `login` stores its capture as vault objects, not as a registry
+            // account, so it cannot mint a credential in an existing account
+            // yet (Q85 of `specs/Vault-Account-Credentials-Operations.md`).
             return Err(Failure::failed(format!(
-                "'{}' is already a registry account for {}; log in under another account name",
-                args.account,
-                agent.cli_arg()
+                "'{name}' is already a registry account for {agent}; `ah credentials login` \
+                 cannot add a credential to an existing account yet. Sign in with `ah credentials \
+                 add {agent} {name}`, or on a device without a browser with `ah credentials mint \
+                 --provider {agent} --account {name} --device-code`, or log in under another \
+                 account name",
+                name = args.account,
+                agent = agent.cli_arg()
             )));
         }
     }

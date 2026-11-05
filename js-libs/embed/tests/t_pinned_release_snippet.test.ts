@@ -1,6 +1,6 @@
 /**
  * Copyright 2026 Schelling Point Labs Inc
- * SPDX-License-Identifier: AGPL-3.0-only
+ * SPDX-License-Identifier: Apache-2.0
  *
  * TPWI **M13** deliverables 3-5, the **site's** half: `latest` is banned for
  * production, the `<script>` tag must carry a well-formed `integrity`, and

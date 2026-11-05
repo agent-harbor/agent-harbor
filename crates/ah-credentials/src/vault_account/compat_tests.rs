@@ -268,3 +268,100 @@ fn credential_and_status_objects_are_invisible_to_an_older_release() {
     );
     assert!(old_parse(&bytes).is_none());
 }
+
+/// Phase 3's objects keep a release from before them safe (Verification 8
+/// of `specs/Vault-Account-Credentials-Migration.md`, extended):
+///
+/// - a status object a holder sealed `secret_missing` (Q76) is the status
+///   object an older release of this model reads: it parses, and the state
+///   is not a working one, so no older reader treats the credential as
+///   usable;
+/// - a credential entry whose family a re-authentication replaced (Q85)
+///   keeps every field an older reader merges on; the older merge kept the
+///   recorded side's credential fields, so the new family survives when the
+///   older device merges its stale write against it;
+/// - a `load` report (Q86) is an `other` window that is `ok` and holds no
+///   reset: no older availability, held-window or limit rule ever reads it
+///   as a limit of the account.
+#[test]
+fn phase_three_objects_keep_older_releases_safe() {
+    let log = TestLog::new("vault_compat_phase_three");
+    // A `secret_missing` status.
+    let status = CredentialStatus {
+        format: CREDENTIAL_STATUS_FORMAT.into(),
+        account: StatusAccountRef {
+            name: "work-a".into(),
+            agent: AgentSoftware::Codex,
+        },
+        credential_id: "c-0123456789ab".into(),
+        device: "dev-custodian".into(),
+        custody_since: Utc::now(),
+        sequence: 4,
+        reported_at: Utc::now(),
+        holder_state: HolderStateReport {
+            state: "secret_missing".into(),
+            since: Utc::now(),
+            reason: String::new(),
+            last_refresh: None,
+            access_expires_at: None,
+        },
+        plan: None,
+        limits: Vec::new(),
+        recent_refresh_token_sha256: vec!["cd".repeat(32)],
+    };
+    let bytes = status.to_bytes().unwrap();
+    let read = CredentialStatus::parse(&bytes).expect("an older reader parses it");
+    assert_eq!(read.holder_state.state, "secret_missing");
+    assert!(!matches!(
+        read.holder_state.state.as_str(),
+        "ok" | "active" | "refreshing"
+    ));
+
+    // A re-authenticated credential merged by an older device against its
+    // stale write: the older merge kept the recorded (relay) credential.
+    let original = super::entry::tests_support::credential_entry();
+    let mut reauthenticated = original.clone();
+    reauthenticated.credential.family_sha256 = "ee".repeat(32);
+    reauthenticated.credential.minted_at =
+        original.credential.minted_at + chrono::Duration::hours(1);
+    reauthenticated.entry.revision += 1;
+    let older_merge = |recorded: &super::CredentialEntry, _incoming: &super::CredentialEntry| {
+        recorded.credential.clone()
+    };
+    assert_eq!(
+        older_merge(&reauthenticated, &original).family_sha256,
+        "ee".repeat(32),
+        "the new family survives an older device's merge"
+    );
+    let bytes = reauthenticated.to_bytes().unwrap();
+    assert!(
+        old_parse(&bytes).is_none(),
+        "and it is still no envelope to it"
+    );
+
+    // A load report.
+    let observed = ah_account_limits::ObservedAccount {
+        account_id: "codex:work-a".into(),
+        agent: "codex".into(),
+        limit_provider: ah_account_limits::LimitProvider::OpenAiChatgpt,
+    };
+    let now_ms = Utc::now().timestamp_millis();
+    let load = ah_account_limits::load_observation(
+        &observed,
+        "proxy",
+        12,
+        ah_account_limits::LimitSource::ProxyHeader,
+        "remote-proxy",
+        now_ms,
+    );
+    log.append(format!("{:?}", load.values));
+    assert!(!ah_account_limits::is_live_limited(&load.values));
+    assert!(
+        ah_account_limits::latest_held_window(std::slice::from_ref(&load.values), now_ms).is_none()
+    );
+    assert_eq!(
+        load.values.window_kind,
+        ah_account_limits::WindowKind::Other
+    );
+    assert_eq!(load.values.reset_at_ms, None);
+}

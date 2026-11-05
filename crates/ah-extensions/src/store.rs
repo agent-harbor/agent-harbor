@@ -27,6 +27,15 @@ pub trait ExtensionStore {
     fn extra_dir(&self, name: &str) -> Option<PathBuf> {
         self.extension_dir(name)
     }
+
+    /// The names of the Extensions this store holds, sorted and without
+    /// duplicates. Stores that can only resolve a known name (a test double, a
+    /// single-Extension store) keep the empty default; listing by category
+    /// ([`crate::builtin::LayeredExtensionStore::list_by_category`]) then sees
+    /// none of their Extensions.
+    fn extension_names(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Backwards compatibility alias for `ExtensionStore`.
@@ -69,6 +78,25 @@ impl ExtensionStore for DirExtensionStore {
             }
         }
         None
+    }
+
+    fn extension_names(&self) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for root in &self.roots {
+            let Ok(entries) = std::fs::read_dir(root) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                // Same test as `extension_dir`, so a listed name always resolves.
+                if self.extension_dir(&name).is_some() {
+                    names.insert(name);
+                }
+            }
+        }
+        names.into_iter().collect()
     }
 }
 

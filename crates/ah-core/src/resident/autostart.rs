@@ -103,6 +103,36 @@ pub const DAEMON_APP: AutostartApp = AutostartApp {
     systemd_unit_name: "agent-harbor-daemon.service",
 };
 
+/// The environment variable an installer sets in the startup-service
+/// registration it owns, naming itself (`home-manager`, `nixos`,
+/// `nix-darwin`, …).
+///
+/// Packaging.md §_Installed Services vs. Activated Modes_: installing Agent
+/// Harbor always registers the per-user startup service, under the same
+/// identity as [`DAEMON_APP`], so the CLI and the installers manage one job.
+/// A registration that names an installer is that installer's to update:
+/// [`AutostartEngine::enable`] and [`AutostartEngine::disable`] leave it
+/// alone and report [`AutostartAction::ManagedElsewhere`], and
+/// [`AutostartStatus::managed_by`] names the owner. An environment variable
+/// rather than a custom key, because it is the one free-form field every
+/// backend's artifact already carries and parses (`Environment=` /
+/// `EnvironmentVariables`); launchd has no documented place for metadata.
+pub const STARTUP_SERVICE_MANAGER_ENV: &str = "AH_STARTUP_SERVICE_MANAGER";
+
+/// The `systemd --user` units' start limit: at most
+/// [`STARTUP_SERVICE_START_LIMIT_BURST`] starts in this many seconds, after
+/// which systemd stops restarting the unit and marks it failed
+/// (`Result=start-limit-hit`, which `status` reports). The Nix modules use the
+/// same values.
+pub const STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS: u32 = 300;
+
+/// See [`STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS`].
+pub const STARTUP_SERVICE_START_LIMIT_BURST: u32 = 5;
+
+/// `ThrottleInterval` of a LaunchAgent that is kept alive after failures
+/// ([`AutostartSpec::keep_alive_after_failure`]); launchd's default is 10.
+pub const LAUNCHD_THROTTLE_INTERVAL_SECS: u32 = 300;
+
 /// Platform-specific login autostart backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -179,6 +209,37 @@ pub struct AutostartSpec {
     /// login supervisor does not read — so the registration has to carry them.
     /// [`daemon_identity_environment`] is the production capture rule.
     pub environment: Vec<(String, String)>,
+    /// Exit statuses besides 0 that mean the program ended as intended, so a
+    /// supervisor that restarts a failed program must not restart it.
+    ///
+    /// Only the `systemd --user` unit needs them (`SuccessExitStatus=`, read by
+    /// its `Restart=on-failure`). launchd has no equivalent, which is why
+    /// [`AutostartSpec::keep_alive_after_failure`] requires every deliberate
+    /// end to be exit 0; the Run key starts the program once. The launchd
+    /// last-run probe also reads these, so a deliberate status is not
+    /// reported as a failure.
+    pub success_exit_statuses: Vec<i32>,
+    /// Whether [`AutostartEngine::enable`] also starts the registration in the
+    /// session that is already running (`systemctl --user start`, `launchctl
+    /// bootstrap`), besides registering it for the next login. Default true.
+    ///
+    /// The daemon's startup service sets it false when a daemon is already
+    /// serving: starting the service beside it would only find the instance
+    /// lock held and exit, which reads as a spurious start in the supervisor's
+    /// log (issue 2026-11-04, "enable starts the unit beside a running
+    /// daemon"). Not part of the artifact, so it never makes one stale.
+    pub start_now: bool,
+    /// Whether the launchd job is restarted after an unsuccessful exit
+    /// (`KeepAlive = { SuccessfulExit = false; }`, launchd.plist(5)) rather
+    /// than not kept alive at all. Default false.
+    ///
+    /// Only sound for a program whose every deliberate end is exit 0, because
+    /// launchd cannot exempt a status the way systemd's `SuccessExitStatus=`
+    /// does. The daemon's startup service qualifies: under `--at-startup` both
+    /// "run at startup is off" and "a daemon is already serving" exit 0, so
+    /// only a crash is restarted — the parity of the unit's
+    /// `Restart=on-failure`.
+    pub keep_alive_after_failure: bool,
 }
 
 impl AutostartSpec {
@@ -188,7 +249,24 @@ impl AutostartSpec {
             program: program.into(),
             args: Vec::new(),
             environment: Vec::new(),
+            success_exit_statuses: Vec::new(),
+            start_now: true,
+            keep_alive_after_failure: false,
         }
+    }
+
+    /// See [`AutostartSpec::keep_alive_after_failure`].
+    #[must_use]
+    pub fn with_keep_alive_after_failure(mut self, keep_alive: bool) -> Self {
+        self.keep_alive_after_failure = keep_alive;
+        self
+    }
+
+    /// See [`AutostartSpec::start_now`].
+    #[must_use]
+    pub fn with_start_now(mut self, start_now: bool) -> Self {
+        self.start_now = start_now;
+        self
     }
 
     /// The running executable, registered under `app`.
@@ -217,6 +295,17 @@ impl AutostartSpec {
         V: Into<String>,
     {
         self.environment = environment.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+        self
+    }
+
+    /// The exit statuses, besides 0, that a restarting supervisor must accept
+    /// as a deliberate end ([`AutostartSpec::success_exit_statuses`]).
+    #[must_use]
+    pub fn with_success_exit_statuses<I>(mut self, statuses: I) -> Self
+    where
+        I: IntoIterator<Item = i32>,
+    {
+        self.success_exit_statuses = statuses.into_iter().collect();
         self
     }
 
@@ -379,11 +468,28 @@ pub fn daemon_identity_environment_from(
         .collect()
 }
 
+/// The system-wide `systemd --user` unit directories a registration may live
+/// in, besides the user's own, in systemd's precedence order
+/// (systemd.unit(5) "User Unit Search Path",
+/// <https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#User%20Unit%20Search%20Path>).
+/// The NixOS module installs the startup service under `/etc/systemd/user`; a
+/// distribution package would use `/usr/lib/systemd/user`.
+pub const LINUX_SYSTEM_USER_UNIT_DIRS: &[&str] = &[
+    "/etc/systemd/user",
+    "/usr/local/lib/systemd/user",
+    "/usr/lib/systemd/user",
+];
+
 /// Host path roots for the file-backed backends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutostartPaths {
     pub home_dir: PathBuf,
     pub xdg_config_home: Option<PathBuf>,
+    /// System-wide user-unit directories searched, after the user's own, for a
+    /// registration an installer put there ([`LINUX_SYSTEM_USER_UNIT_DIRS`] on
+    /// a real host; empty or a temp directory in tests). A unit found only
+    /// here is never written or removed by the engine: it is the installer's.
+    pub linux_system_unit_dirs: Vec<PathBuf>,
 }
 
 impl AutostartPaths {
@@ -398,21 +504,53 @@ impl AutostartPaths {
     pub fn from_env() -> anyhow::Result<Self> {
         let home_dir = crate::user_home::resolve_real_user_home()
             .ok_or_else(|| anyhow!("could not resolve the real user home directory"))?;
-        let xdg_config_home = env::var_os("XDG_CONFIG_HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from);
+        // A test that redirected the real home (`_AH_TEST_HOME`) is isolated
+        // from every other root this resolves, not only the home:
+        //
+        // * an inherited `XDG_CONFIG_HOME` is the developer's (a shell, a dev
+        //   environment or a test runner exports it), and honouring it would
+        //   put the test's unit into the developer's own
+        //   `~/.config/systemd/user`; the unit directory follows the
+        //   redirected home instead;
+        // * the host's system-wide unit directories would show the
+        //   developer's own NixOS-installed unit.
+        let test_home =
+            env::var_os(crate::user_home::AH_TEST_HOME_ENV).is_some_and(|value| !value.is_empty());
+        let xdg_config_home = if test_home {
+            None
+        } else {
+            env::var_os("XDG_CONFIG_HOME")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        let linux_system_unit_dirs = if test_home {
+            Vec::new()
+        } else {
+            LINUX_SYSTEM_USER_UNIT_DIRS.iter().map(PathBuf::from).collect()
+        };
         Ok(Self {
             home_dir,
             xdg_config_home,
+            linux_system_unit_dirs,
         })
     }
 
+    /// Paths for a test: no system-wide unit directory unless the test adds
+    /// one with [`AutostartPaths::with_linux_system_unit_dirs`], so a host's
+    /// own `/etc/systemd/user` never leaks into an assertion.
     #[doc(hidden)]
     pub fn for_test(home_dir: PathBuf, xdg_config_home: Option<PathBuf>) -> Self {
         Self {
             home_dir,
             xdg_config_home,
+            linux_system_unit_dirs: Vec::new(),
         }
+    }
+
+    #[must_use]
+    pub fn with_linux_system_unit_dirs(mut self, dirs: Vec<PathBuf>) -> Self {
+        self.linux_system_unit_dirs = dirs;
+        self
     }
 
     pub fn linux_user_unit_dir(&self) -> PathBuf {
@@ -698,6 +836,36 @@ impl LingerState {
     }
 }
 
+/// What the platform supervisor last recorded about the registration's own
+/// runs — the "is it failing?" half of an honest status (issue 2026-11-04,
+/// "status does not report that the unit is failing").
+///
+/// Read, never inferred: on Linux from `systemctl --user show`
+/// (`ActiveState`, `Result`, `ExecMainStatus`; org.freedesktop.systemd1(5),
+/// <https://www.freedesktop.org/software/systemd/man/latest/org.freedesktop.systemd1.html>),
+/// on macOS from `launchctl print gui/<uid>/<label>` (`state`, `last exit
+/// code`). `None` in [`AutostartStatus::last_run`] when the supervisor did not
+/// answer or the platform keeps no such record (the Windows Run key).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceRun {
+    /// systemd `ActiveState` (`active`, `inactive`, `failed`, …) or launchd
+    /// `state` (`running`, `not running`, …).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// systemd `Result` (`success`, `exit-code`, `signal`, `start-limit-hit`,
+    /// …). launchd has no equivalent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<String>,
+    /// The exit status of the last run, when the supervisor reports one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_exit_status: Option<i32>,
+    /// Whether the supervisor counts the last run as a failure: systemd's
+    /// `failed` state or a `Result` other than `success`; on launchd a last
+    /// exit status that is neither 0 nor one of the registration's success
+    /// statuses.
+    pub failed: bool,
+}
+
 /// The honest answer to `ah server autostart status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutostartStatus {
@@ -720,6 +888,16 @@ pub struct AutostartStatus {
     pub notes: Vec<String>,
     /// Why the state is `unmanaged` or `unsupported`.
     pub reason: Option<String>,
+    /// The installer that owns the registration, when it is not Agent
+    /// Harbor's own: the [`STARTUP_SERVICE_MANAGER_ENV`] value it carries, or a
+    /// description of where it was found (a symlink into a package store, a
+    /// system-wide unit directory). `None` when AH wrote it, or there is none.
+    /// A managed registration is never rewritten or removed by the engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<String>,
+    /// What the supervisor last recorded about the registration's runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<ServiceRun>,
 }
 
 impl AutostartStatus {
@@ -735,6 +913,9 @@ impl AutostartStatus {
         }
         if let Some(scope) = self.start_scope {
             line.push_str(&format!(" [starts at {}]", scope.as_str()));
+        }
+        if let Some(manager) = &self.managed_by {
+            line.push_str(&format!(" [managed by {manager}]"));
         }
         if let Some(reason) = &self.reason {
             line.push_str(&format!(" — {reason}"));
@@ -758,6 +939,9 @@ pub enum AutostartAction {
     Uninstalled,
     /// There was nothing to remove.
     AlreadyAbsent,
+    /// The registration belongs to an installer ([`AutostartStatus::managed_by`])
+    /// and was left as it is.
+    ManagedElsewhere,
 }
 
 impl AutostartAction {
@@ -768,6 +952,7 @@ impl AutostartAction {
             Self::Rewritten => "rewritten",
             Self::Uninstalled => "uninstalled",
             Self::AlreadyAbsent => "already-absent",
+            Self::ManagedElsewhere => "managed-elsewhere",
         }
     }
 }
@@ -823,16 +1008,33 @@ pub fn render_linux_systemd_unit(spec: &AutostartSpec) -> anyhow::Result<String>
             systemd_escape_env(value)
         ));
     }
+    // systemd.service(5) `SuccessExitStatus=`: `Restart=on-failure` does not
+    // restart a program that exits with one of these.
+    // <https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html#SuccessExitStatus=>
+    let success_exit_status = if spec.success_exit_statuses.is_empty() {
+        String::new()
+    } else {
+        let statuses: Vec<String> =
+            spec.success_exit_statuses.iter().map(ToString::to_string).collect();
+        format!("SuccessExitStatus={}\n", statuses.join(" "))
+    };
+    // systemd.unit(5) `StartLimitIntervalSec=`/`StartLimitBurst=`: with
+    // `RestartSec=5s`, systemd's default limit (5 starts in 10s) is never
+    // reached, so a start that fails every time would be retried forever.
+    // <https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html#StartLimitIntervalSec=interval>
     Ok(format!(
         "[Unit]\n\
          Description={description}\n\
          Documentation=https://github.com/agent-harbor/agent-harbor\n\
          After=graphical-session.target\n\
+         StartLimitIntervalSec={STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS}\n\
+         StartLimitBurst={STARTUP_SERVICE_START_LIMIT_BURST}\n\
          \n\
          [Service]\n\
          Type=simple\n\
          ExecStart={exec}\n\
          {environment}\
+         {success_exit_status}\
          Restart=on-failure\n\
          RestartSec=5s\n\
          \n\
@@ -860,6 +1062,21 @@ pub fn render_macos_launchd_plist(spec: &AutostartSpec) -> anyhow::Result<String
         }
         environment.push_str("\t</dict>\n");
     }
+    // launchd.plist(5) `KeepAlive`: a dictionary with `SuccessfulExit = false`
+    // restarts the job only when it exited unsuccessfully.
+    // launchd has no start limit, only `ThrottleInterval`: the least time
+    // between two spawns of the job (launchd.plist(5)). A crash after the job
+    // ran longer than that restarts at once; a start that fails every time is
+    // retried at that pace rather than every 10 seconds.
+    let keep_alive = if spec.keep_alive_after_failure {
+        format!(
+            "\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n\
+             \t<key>ThrottleInterval</key>\n\
+             \t<integer>{LAUNCHD_THROTTLE_INTERVAL_SECS}</integer>\n"
+        )
+    } else {
+        "\t<false/>\n".to_owned()
+    };
     Ok(format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
          <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
@@ -875,7 +1092,7 @@ pub fn render_macos_launchd_plist(spec: &AutostartSpec) -> anyhow::Result<String
          \t<key>RunAtLoad</key>\n\
          \t<true/>\n\
          \t<key>KeepAlive</key>\n\
-         \t<false/>\n\
+         {keep_alive}\
          </dict>\n\
          </plist>\n",
         label = xml_escape(spec.app.app_id),
@@ -918,6 +1135,17 @@ pub fn parse_linux_unit_environment(unit: &str) -> Vec<(String, String)> {
             let (key, val) = unquoted.split_once('=')?;
             Some((systemd_unescape_env(key), systemd_unescape_env(val)))
         })
+        .collect()
+}
+
+/// The numeric `SuccessExitStatus=` values of an existing systemd user unit, in
+/// order (systemd.service(5)). Symbolic names and signals, which Agent Harbor
+/// never writes, are skipped.
+pub fn parse_linux_unit_success_exit_statuses(unit: &str) -> Vec<i32> {
+    unit.lines()
+        .filter_map(|line| line.trim().strip_prefix("SuccessExitStatus="))
+        .flat_map(str::split_whitespace)
+        .filter_map(|value| value.parse().ok())
         .collect()
 }
 
@@ -1146,6 +1374,8 @@ impl<'r> AutostartEngine<'r> {
             linger: None,
             notes: Vec::new(),
             reason: None,
+            managed_by: None,
+            last_run: None,
         };
 
         if !self.platform.is_supported() {
@@ -1190,24 +1420,69 @@ impl<'r> AutostartEngine<'r> {
         let linger = self.probe_linger(status);
         status.linger = Some(linger);
 
-        let Ok(unit) = fs::read_to_string(&unit_path) else {
-            // No unit file: systemd has nothing to start. This is the
-            // externally-removed case, and it reads `disabled` rather than
-            // echoing whatever Agent Harbor last wrote.
-            status.state = AutostartState::Disabled;
-            return;
+        // The user's own unit directory wins over the system-wide ones, as it
+        // does for systemd itself (systemd.unit(5) "User Unit Search Path"):
+        // a unit of the same name there shadows the one the NixOS module or a
+        // package installed.
+        let user_unit = fs::read_to_string(&unit_path).ok();
+        let system_unit = if user_unit.is_none() {
+            self.paths.linux_system_unit_dirs.iter().find_map(|dir| {
+                let path = dir.join(self.app.systemd_unit_name);
+                fs::read_to_string(&path).ok().map(|unit| (dir.clone(), path, unit))
+            })
+        } else {
+            None
         };
-        status.registration = Some(unit_path.display().to_string());
+        let (unit, found_path, system_dir) = match (user_unit, system_unit) {
+            (Some(unit), _) => (unit, unit_path.clone(), None),
+            (None, Some((dir, path, unit))) => (unit, path, Some(dir)),
+            (None, None) => {
+                // No unit file: systemd has nothing to start. This is the
+                // externally-removed case, and it reads `disabled` rather than
+                // echoing whatever Agent Harbor last wrote.
+                status.state = AutostartState::Disabled;
+                return;
+            }
+        };
+        status.registration = Some(found_path.display().to_string());
         let argv = parse_linux_unit_argv(&unit).unwrap_or_default();
         status.program = argv.first().map(PathBuf::from);
-        status.stale = !registration_matches(desired, &argv, &parse_linux_unit_environment(&unit));
+        let environment = parse_linux_unit_environment(&unit);
+        // Who owns it. The installer's own marker first; otherwise where it
+        // was found says enough: AH writes regular files into the user's own
+        // directory, so a symlink there (Home Manager links into the Nix store)
+        // or a unit in a system-wide directory is somebody else's.
+        status.managed_by = startup_service_manager(&environment).or_else(|| {
+            if let Some(dir) = &system_dir {
+                Some(format!("the system-wide unit directory {}", dir.display()))
+            } else if unit_path.symlink_metadata().is_ok_and(|meta| meta.file_type().is_symlink()) {
+                Some("an external installer (the unit file is a symlink)".to_owned())
+            } else {
+                None
+            }
+        });
+        // A unit without the success statuses this build declares restarts
+        // its daemon in a loop beside a running one, so it is stale too, and
+        // the daemon's self-heal rewrites it like a moved binary. Staleness is
+        // only reported for a registration AH owns: "stale" promises that the
+        // next `enable` rewrites it, which is untrue for an installer's unit.
+        status.stale = status.managed_by.is_none()
+            && (!registration_matches(desired, &argv, &environment)
+                || parse_linux_unit_success_exit_statuses(&unit) != desired.success_exit_statuses);
 
         // The `default.target.wants` symlink is what `systemctl --user enable`
         // creates and what systemd consults at login, so its presence is the
         // on-disk truth. `systemctl --user is-enabled` is preferred when the
         // user bus answers, because it also sees a masked or runtime-disabled
         // unit that the symlink alone cannot express.
-        let symlink_enabled = wants_path.symlink_metadata().is_ok();
+        let symlink_enabled = match &system_dir {
+            None => wants_path.symlink_metadata().is_ok(),
+            Some(dir) => dir
+                .join("default.target.wants")
+                .join(self.app.systemd_unit_name)
+                .symlink_metadata()
+                .is_ok(),
+        };
         match self.capture(&CommandSpec::new(
             "systemctl",
             ["--user", "is-enabled", self.app.systemd_unit_name],
@@ -1254,6 +1529,36 @@ impl<'r> AutostartEngine<'r> {
                 _ => StartScope::Login,
             });
         }
+        self.probe_linux_last_run(status);
+    }
+
+    /// Ask systemd what the unit's last run came to. Never changes anything.
+    fn probe_linux_last_run(&self, status: &mut AutostartStatus) {
+        let Ok(output) = self.capture(&CommandSpec::new(
+            "systemctl",
+            [
+                "--user",
+                "show",
+                self.app.systemd_unit_name,
+                "--property=LoadState,ActiveState,Result,ExecMainStatus",
+            ],
+        )) else {
+            return;
+        };
+        if !output.success() {
+            return;
+        }
+        let Some(run) = parse_systemctl_show_run(&output.stdout) else {
+            return;
+        };
+        if run.failed {
+            status.notes.push(format!(
+                "the startup service's last run failed ({}); `journalctl --user -u {}` shows why",
+                describe_run(&run),
+                self.app.systemd_unit_name
+            ));
+        }
+        status.last_run = Some(run);
     }
 
     /// Ask `loginctl` about user lingering. Never changes it.
@@ -1318,8 +1623,12 @@ impl<'r> AutostartEngine<'r> {
         status.registration = Some(plist_path.display().to_string());
         let argv = parse_macos_plist_argv(&plist).unwrap_or_default();
         status.program = argv.first().map(PathBuf::from);
+        let environment = parse_macos_plist_environment(&plist);
+        // nix-darwin copies its LaunchAgent to this very path as a regular
+        // file, so only the installer's own marker tells the two apart.
+        status.managed_by = startup_service_manager(&environment);
         status.stale =
-            !registration_matches(desired, &argv, &parse_macos_plist_environment(&plist));
+            status.managed_by.is_none() && !registration_matches(desired, &argv, &environment);
 
         // A plist that launchd has been told to disable (`launchctl disable
         // gui/<uid>/<label>`) is on disk but will not start. The override
@@ -1362,6 +1671,35 @@ impl<'r> AutostartEngine<'r> {
             // agent has no pre-login existence.
             status.start_scope = Some(StartScope::Login);
         }
+        self.probe_macos_last_run(desired, status);
+    }
+
+    /// Ask launchd what the job's last run came to. Never changes anything.
+    fn probe_macos_last_run(&self, desired: &AutostartSpec, status: &mut AutostartStatus) {
+        let Ok(output) = self.capture(&CommandSpec::new(
+            "launchctl",
+            [
+                "print".to_owned(),
+                format!("gui/{}/{}", self.uid, self.app.app_id),
+            ],
+        )) else {
+            return;
+        };
+        if !output.success() {
+            // Not loaded in this session: launchd has no record to report.
+            return;
+        }
+        let Some(run) = parse_launchctl_print_run(&output.stdout, &desired.success_exit_statuses)
+        else {
+            return;
+        };
+        if run.failed {
+            status.notes.push(format!(
+                "the startup service's last run failed ({}); its log is in the daemon log",
+                describe_run(&run)
+            ));
+        }
+        status.last_run = Some(run);
     }
 
     /// The `HKCU\…\Run` command line this app is registered under, if any.
@@ -1511,6 +1849,17 @@ impl<'r> AutostartEngine<'r> {
         spec: &AutostartSpec,
         before: &AutostartStatus,
     ) -> Result<AutostartAction, AutostartError> {
+        if before.managed_by.is_some() {
+            // The installer's unit, same name: writing ours would shadow it.
+            // Starting it is still this command's to do.
+            if spec.start_now {
+                let _ = self.exec(&CommandSpec::new(
+                    "systemctl",
+                    ["--user", "start", self.app.systemd_unit_name],
+                ));
+            }
+            return Ok(AutostartAction::ManagedElsewhere);
+        }
         let unit_path = self.paths.linux_unit_path(&self.app);
         let wants_path = self.paths.linux_wants_symlink_path(&self.app);
         let unit = render_linux_systemd_unit(spec)?;
@@ -1549,14 +1898,19 @@ impl<'r> AutostartEngine<'r> {
         // reachable user bus (a container, a non-systemd distro) must still end
         // up enabled for the next login.
         let _ = self.exec(&CommandSpec::new("systemctl", ["--user", "daemon-reload"]));
-        let _ = self.exec(&CommandSpec::new(
-            "systemctl",
-            ["--user", "start", self.app.systemd_unit_name],
-        ));
+        if spec.start_now {
+            let _ = self.exec(&CommandSpec::new(
+                "systemctl",
+                ["--user", "start", self.app.systemd_unit_name],
+            ));
+        }
         Ok(action)
     }
 
     fn disable_linux(&self, before: &AutostartStatus) -> Result<AutostartAction, AutostartError> {
+        if before.managed_by.is_some() {
+            return Ok(AutostartAction::ManagedElsewhere);
+        }
         let unit_path = self.paths.linux_unit_path(&self.app);
         let wants_path = self.paths.linux_wants_symlink_path(&self.app);
         let present = unit_path.exists() || wants_path.symlink_metadata().is_ok();
@@ -1585,6 +1939,19 @@ impl<'r> AutostartEngine<'r> {
         spec: &AutostartSpec,
         before: &AutostartStatus,
     ) -> Result<AutostartAction, AutostartError> {
+        let domain = format!("gui/{}", self.uid);
+        if before.managed_by.is_some() {
+            if spec.start_now {
+                let _ = self.exec(&CommandSpec::new(
+                    "launchctl",
+                    [
+                        "kickstart".to_owned(),
+                        format!("{domain}/{}", self.app.app_id),
+                    ],
+                ));
+            }
+            return Ok(AutostartAction::ManagedElsewhere);
+        }
         let plist_path = self.paths.macos_plist_path(&self.app);
         let plist = render_macos_launchd_plist(spec)?;
         let existing = fs::read_to_string(&plist_path).ok();
@@ -1602,23 +1969,27 @@ impl<'r> AutostartEngine<'r> {
         // elevation. Best effort for the same reason as the Linux pair: the
         // plist in ~/Library/LaunchAgents is what launchd loads at the next
         // login regardless.
-        let domain = format!("gui/{}", self.uid);
         let _ = self.exec(&CommandSpec::new(
             "launchctl",
             ["enable".to_owned(), format!("{domain}/{}", self.app.app_id)],
         ));
-        let _ = self.exec(&CommandSpec::new(
-            "launchctl",
-            [
-                "bootstrap".to_owned(),
-                domain,
-                plist_path.display().to_string(),
-            ],
-        ));
+        if spec.start_now {
+            let _ = self.exec(&CommandSpec::new(
+                "launchctl",
+                [
+                    "bootstrap".to_owned(),
+                    domain,
+                    plist_path.display().to_string(),
+                ],
+            ));
+        }
         Ok(action)
     }
 
     fn disable_macos(&self, before: &AutostartStatus) -> Result<AutostartAction, AutostartError> {
+        if before.managed_by.is_some() {
+            return Ok(AutostartAction::ManagedElsewhere);
+        }
         let plist_path = self.paths.macos_plist_path(&self.app);
         let present = plist_path.exists();
         let _ = before;
@@ -1693,6 +2064,142 @@ impl<'r> AutostartEngine<'r> {
             ],
         )
     }
+}
+
+/// The installer named by a registration's [`STARTUP_SERVICE_MANAGER_ENV`],
+/// if it names one.
+fn startup_service_manager(environment: &[(String, String)]) -> Option<String> {
+    environment
+        .iter()
+        .find(|(key, _)| key == STARTUP_SERVICE_MANAGER_ENV)
+        .map(|(_, value)| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
+/// `result: exit-code, exit status 1` and the like, for a note.
+fn describe_run(run: &ServiceRun) -> String {
+    let mut parts = Vec::new();
+    if let Some(state) = &run.state {
+        parts.push(format!("state: {state}"));
+    }
+    if let Some(result) = &run.result {
+        parts.push(format!("result: {result}"));
+    }
+    if let Some(code) = run.last_exit_status {
+        parts.push(format!("exit status {code}"));
+    }
+    parts.join(", ")
+}
+
+/// Parse `systemctl --user show --property=LoadState,ActiveState,Result,ExecMainStatus`.
+///
+/// `None` when none of the properties is present (no user bus, an old
+/// systemd), so a supervisor that did not answer is not reported as a run, and
+/// when `LoadState` is anything but `loaded`: `systemctl show` answers for a
+/// unit it never loaded (`not-found`, a unit file systemd has not read yet)
+/// with `ActiveState=inactive` and `Result=success`, which would read as a
+/// clean last run that never happened.
+/// An `ExecMainStatus` of 0 with no process ever started is still reported:
+/// `Result` and `ActiveState` are what decide `failed`.
+pub fn parse_systemctl_show_run(stdout: &str) -> Option<ServiceRun> {
+    let mut load_state = None;
+    let mut state = None;
+    let mut result = None;
+    let mut last_exit_status = None;
+    for line in stdout.lines() {
+        let Some((key, value)) = line.trim().split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key {
+            "LoadState" => load_state = Some(value.to_owned()),
+            "ActiveState" => state = Some(value.to_owned()),
+            "Result" => result = Some(value.to_owned()),
+            "ExecMainStatus" => last_exit_status = value.parse::<i32>().ok(),
+            _ => {}
+        }
+    }
+    if load_state.as_deref().is_some_and(|load_state| load_state != "loaded") {
+        return None;
+    }
+    if state.is_none() && result.is_none() && last_exit_status.is_none() {
+        return None;
+    }
+    let failed = state.as_deref() == Some("failed")
+        || result.as_deref().is_some_and(|result| result != "success");
+    Some(ServiceRun {
+        state,
+        result,
+        last_exit_status,
+        failed,
+    })
+}
+
+/// The `last exit code = N` line of `launchctl print gui/<uid>/<label>`:
+/// `0`, `1`, or `78: EX_CONFIG` (launchd appends the sysexits(3) name). `None`
+/// for `(never exited)` and when the line is absent.
+///
+/// Scans every line: `launchctl print` emits about a hundred and this one is in
+/// the middle, so a parser that stopped at the first unrecognised line would
+/// read every finished job as "not finished yet".
+pub fn parse_launchctl_last_exit_code(printed: &str) -> Option<i32> {
+    for line in printed.lines() {
+        let Some(rest) = line.trim().strip_prefix("last exit code = ") else {
+            continue;
+        };
+        // `(never exited)` is what launchd prints for a job that has not run
+        // yet — explicitly not a status.
+        if rest.starts_with("(never") {
+            return None;
+        }
+        return rest
+            .split(|c: char| !c.is_ascii_digit() && c != '-')
+            .find(|s| !s.is_empty())
+            .and_then(|s| s.parse::<i32>().ok());
+    }
+    None
+}
+
+/// Parse `launchctl print gui/<uid>/<label>` for the job's `state`, `last exit
+/// code` and `last terminating signal`. launchctl(1) documents `print` as
+/// human-readable and unstable, so only these well-known lines are read and
+/// anything else is ignored.
+///
+/// A last exit code that is 0 or one of `success_exit_statuses` is not a
+/// failure: launchd has no notion of "success statuses", the registration
+/// does. A `last terminating signal` line means the job was killed by a signal
+/// (launchd prints it instead of an exit code), which is a failure.
+pub fn parse_launchctl_print_run(
+    stdout: &str,
+    success_exit_statuses: &[i32],
+) -> Option<ServiceRun> {
+    let mut state = None;
+    let mut signal = None;
+    for line in stdout.lines() {
+        let Some((key, value)) = line.trim().split_once(" = ") else {
+            continue;
+        };
+        match key.trim() {
+            "state" if state.is_none() => state = Some(value.trim().to_owned()),
+            "last terminating signal" => signal = Some(value.trim().to_owned()),
+            _ => {}
+        }
+    }
+    let last_exit_status = parse_launchctl_last_exit_code(stdout);
+    if state.is_none() && last_exit_status.is_none() && signal.is_none() {
+        return None;
+    }
+    let failed = signal.is_some()
+        || last_exit_status.is_some_and(|code| code != 0 && !success_exit_statuses.contains(&code));
+    Some(ServiceRun {
+        state,
+        result: signal.map(|signal| format!("signal: {signal}")),
+        last_exit_status,
+        failed,
+    })
 }
 
 /// `Installed` when nothing was there, `Unchanged` when it was already right,

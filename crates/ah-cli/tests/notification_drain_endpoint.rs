@@ -38,6 +38,9 @@
 
 #![cfg(unix)]
 
+#[path = "common/env_snapshot.rs"]
+mod env_snapshot;
+
 use std::collections::BTreeSet;
 #[cfg(target_os = "linux")]
 use std::io::Write as _;
@@ -298,7 +301,9 @@ fn delivered_ids(stdout: &str) -> Vec<u64> {
 /// @tag e2e
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
 async fn test_statically_sandboxed_hook_delivers_through_the_drain_endpoint() {
+    let _env = env_snapshot::EnvSnapshot::take();
     let mut log = FailureLog::new("notification_drain_endpoint", "static_sandbox");
     let ledger = Ledger::new().await;
     socket_dir_visible_to_the_sandbox(&ledger);
@@ -467,6 +472,8 @@ fn run_agent_in_static_sandbox(
         .env("STACKABLE_HOOKS_LOG", "0")
         .env_remove("AH_SESSION_ID")
         .env_remove("AH_SUPERVISOR_SESSION_ID")
+        .env_remove("AH_NOTIFY_SESSION_ID")
+        .env_remove("AH_PARENT_SESSION_ID")
         .env_remove("AH_TENANT_ID")
         .env_remove("AH_DAEMON_DB_PATH")
         .env_remove("AH_SOCKET_DIR")
@@ -538,6 +545,7 @@ fn run_agent_in_static_sandbox(
 /// @tag e2e
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
 async fn test_agent_start_in_a_static_sandbox_delivers_through_the_launchers_endpoint() {
     let mut log = FailureLog::new("notification_drain_endpoint", "static_agent_start");
     let ledger = Ledger::new().await;
@@ -598,6 +606,7 @@ async fn test_agent_start_in_a_static_sandbox_delivers_through_the_launchers_end
 /// @tag security
 /// @tag integration
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_drain_endpoint_cannot_reach_another_sessions_queue() {
     let mut log = FailureLog::new("notification_drain_endpoint", "scoping");
     let ledger = Ledger::new().await;
@@ -695,6 +704,7 @@ async fn test_drain_endpoint_cannot_reach_another_sessions_queue() {
 /// @tag agent-notification-channel
 /// @tag integration
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_a_drained_replacement_is_rendered_as_a_replacement() {
     let mut log = FailureLog::new("notification_drain_endpoint", "supersession");
     let ledger = Ledger::new().await;
@@ -799,6 +809,7 @@ async fn test_a_drained_replacement_is_rendered_as_a_replacement() {
 /// @tag agent-notification-channel
 /// @tag integration
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::parallel(env)]
 async fn test_concurrent_drains_never_duplicate_an_event() {
     let mut log = FailureLog::new("notification_drain_endpoint", "concurrent");
     let ledger = Ledger::new().await;
@@ -848,6 +859,7 @@ async fn test_concurrent_drains_never_duplicate_an_event() {
 /// @tag agent-notification-channel
 /// @tag integration
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_drain_endpoint_is_torn_down_with_its_launch() {
     let ledger = Ledger::new().await;
     ledger.record_session("ses-gone", ORG).await;
@@ -905,6 +917,7 @@ async fn raw_exchange(socket: &Path, line: &str) -> String {
 /// @tag agent-notification-channel
 /// @tag integration
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_a_sandboxed_proxy_note_claims_through_its_drain_endpoint() {
     use ah_domain_types::proxy_note::{PROXY_INJECT_READER, ProxyNoteSpec};
     use llm_api_proxy::notification_injection::{NoteInjector, NoteWire, note_complete_body};
@@ -1032,6 +1045,7 @@ async fn test_a_sandboxed_proxy_note_claims_through_its_drain_endpoint() {
 /// @tag security
 /// @tag integration
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_a_proxy_note_endpoint_admits_only_its_own_two_phases() {
     use ah_cli::notification_drain::{ClaimAnswer, DrainOp, DrainRequest, exchange};
     let mut log = FailureLog::new("notification_drain_endpoint", "proxy-note-phases");
@@ -1151,6 +1165,7 @@ async fn test_a_proxy_note_endpoint_admits_only_its_own_two_phases() {
 /// Fails if the endpoint judges a claim against a fresh read instead of the
 /// batch it showed (the note would deliver what the monitor wrote out).
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_a_proxy_note_endpoint_claims_only_what_it_showed_and_what_no_monitor_delivered() {
     use ah_cli::notification_drain::{ClaimAnswer, DrainOp, DrainRequest, exchange};
     use ah_notification_routing::MonitorPresence;
@@ -1256,6 +1271,7 @@ async fn test_a_proxy_note_endpoint_claims_only_what_it_showed_and_what_no_monit
 /// @tag security
 /// @tag integration
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_a_monitor_endpoint_records_only_its_own_sessions_monitor() {
     use ah_cli::notification_drain::{DrainOp, DrainRequest, exchange};
     use ah_domain_types::proxy_note::PROXY_INJECT_READER;
@@ -1441,6 +1457,7 @@ async fn test_a_monitor_endpoint_records_only_its_own_sessions_monitor() {
 /// @tag security
 /// @tag integration
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_a_monitor_endpoint_reads_only_its_own_sessions_queue() {
     use ah_cli::notification_drain::{DrainOp, DrainRequest, exchange};
     use ah_domain_types::proxy_note::PROXY_INJECT_READER;
@@ -1578,6 +1595,7 @@ async fn test_a_monitor_endpoint_reads_only_its_own_sessions_queue() {
 /// @tag agent-notification-channel
 /// @tag integration
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_a_note_the_ledger_cannot_record_leaves_its_batch_queued() {
     use ah_domain_types::proxy_note::{PROXY_INJECT_READER, ProxyNoteSpec};
     use llm_api_proxy::notification_injection::{NoteInjector, NoteWire, note_complete_body};
@@ -1871,6 +1889,7 @@ server.serve_forever()
 /// @tag integration
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread")]
+#[serial_test::parallel(env)]
 async fn test_a_statically_sandboxed_proxy_delivers_its_note_through_the_hosted_endpoint() {
     use ah_domain_types::proxy_note::PROXY_INJECT_READER;
     let mut log = FailureLog::new("notification_drain_endpoint", "static_proxy_note");
@@ -2042,6 +2061,7 @@ fn monitor_wrote(workspace: &Path) -> Vec<u64> {
 /// @tag e2e
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
 async fn test_a_statically_sandboxed_own_monitor_and_the_note_never_deliver_one_event_twice() {
     use ah_domain_types::proxy_note::ProxyNoteSpec;
     use ah_notification_routing::MONITOR_DELIVERED_READER;
@@ -2201,6 +2221,7 @@ async fn test_a_statically_sandboxed_own_monitor_and_the_note_never_deliver_one_
 /// @tag e2e
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::parallel(env)]
 async fn test_a_sandboxed_monitor_following_another_session_is_refused_with_its_reason() {
     use std::time::{Duration, Instant};
     const DEADLINE: Duration = Duration::from_secs(120);
@@ -2283,6 +2304,7 @@ async fn test_a_sandboxed_monitor_following_another_session_is_refused_with_its_
 /// @tag security
 /// @tag integration
 #[tokio::test]
+#[serial_test::parallel(env)]
 async fn test_a_tui_inject_endpoint_claims_for_its_own_reader() {
     use ah_cli::notification_drain::{DrainOp, DrainRequest, exchange};
     use ah_domain_types::notification_readers::TUI_INJECT_FLOORS;

@@ -148,7 +148,6 @@ def run_sandbox(session: SessionPaths, env: Dict[str, str], ah_bin: Path, comman
     })
     cmd = [
         str(ah_bin),
-        "agent",
         "sandbox",
         "--fs-snapshots",
         "agentharborfs",

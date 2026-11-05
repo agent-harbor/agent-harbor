@@ -91,6 +91,12 @@ pub enum IgnoredRecordReason {
     /// `system/ui_telemetry`). The response, the call and its result it
     /// describes are records of the transcript of their own.
     Telemetry,
+    /// A record the agent wrote again, whole: Claude Code 2.1 sometimes
+    /// appends a transcript record a second time (the same `uuid` and
+    /// `parentUuid`) far after the first copy, and keys a transcript's
+    /// messages by `uuid` when it loads one. The first copy converted; the
+    /// copy, a line identical to it, is the same message.
+    DuplicateRecord,
 }
 
 impl IgnoredRecordReason {
@@ -115,6 +121,7 @@ impl IgnoredRecordReason {
             Self::Superseded => "superseded",
             Self::AppliedEdit => "applied-edit",
             Self::Telemetry => "telemetry",
+            Self::DuplicateRecord => "duplicate-record",
         }
     }
 }

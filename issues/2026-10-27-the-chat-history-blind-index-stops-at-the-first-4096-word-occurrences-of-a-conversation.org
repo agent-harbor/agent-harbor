@@ -1,0 +1,47 @@
+#+TITLE: The chat history's blind index stops at a conversation's first 4,096 word occurrences
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-10-27
+  :observed_in: agent-harbor =agents= at 98b38d0eada, =crates/ah-local-db/src/chat_history.rs= (=build_blind_index_over=, =MAX_WORDS_PER_SESSION=, =MAX_TRIGRAMS_PER_SESSION=); found while building the FSA5 session index
+  :area: the personal chat history's search (=GET /api/v1/chat-history/sessions?q==, =ah chat-history search=, the SDS8 =/api/v1/history/search= candidates)
+  :END:
+
+* Observed
+
+  =build_blind_index_over= counts every word it meets toward
+  =MAX_WORDS_PER_SESSION= (4,096) and every 3-gram toward
+  =MAX_TRIGRAMS_PER_SESSION= (4,096), repeats included, and stops adding
+  tokens of either kind once its counter reaches the cap; the set it fills is
+  deduplicated, the counters are not. A conversation's tokens therefore come
+  from roughly its first 4,096 words (and its first 4,096 3-gram occurrences,
+  a few hundred words), however many distinct words it has.
+
+  Search finds candidates only through these tokens
+  (=search_unified= intersects word and 3-gram tokens;
+  =trigram_candidates=, which the SDS8 history search uses, intersects
+  3-grams). A word that first occurs after that point in a long conversation is
+  in no token of it, so the conversation is never a candidate for that word and
+  the search does not find it, although the word is in the sealed payload.
+
+* Expected
+
+  [[file:../specs/Encrypted-Chat-History-Database.md][Encrypted-Chat-History-Database.md]] §4.1: the tokens of a conversation are
+  "deduplicated per =session_id=", and the 3-gram cap exists "to keep index
+  size < 8% of compressed payload size". Neither says that a conversation's
+  later words are not indexed, and the word tokens have no cap in the spec.
+  Not specified beyond that. Proposed: count distinct tokens toward the caps
+  (as the FSA5 session index does,
+  =chat_history/session_index.rs= =session_index_tokens=, which keeps every
+  distinct 3-gram up to 262,144), so every word of a conversation remains a
+  candidate, and state the caps in §4.1.
+
+* Notes
+
+  - Recorded sessions are not affected: since FSA5 they are indexed by the
+    session index, whose builder keeps every distinct 3-gram
+    ([[file:../specs/Fleet-Session-Archive.md][Fleet-Session-Archive.md]] §4, "Bounds").
+  - Changing the caps changes the tokens of every stored conversation; a
+    store re-indexes a conversation when it is written again, so old
+    conversations keep their truncated token sets until then.

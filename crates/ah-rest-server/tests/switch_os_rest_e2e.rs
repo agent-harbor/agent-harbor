@@ -354,6 +354,7 @@ async fn seed_source_lease(harness: &RestHarness, session_id: &str, executor: &s
             shard_id: None,
             region: None,
             attributes: None,
+            expires_at: None,
         })
         .await
         .unwrap();

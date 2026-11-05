@@ -558,6 +558,10 @@ pub async fn run_under_record(
         argv,
         cwd,
         follow_native_session: resumed.installed.then_some(resumed.path.as_path()),
+        // Installed from the archived recording, whose server copy holds all
+        // of it: the recorder lists it (Fleet-Session-Archive.md §3
+        // "Exclusions").
+        follow_in_place: false,
     };
     run_launch_under_record(&launch, recording, output).await
 }
@@ -571,6 +575,12 @@ pub struct RecordLaunch<'a> {
     pub argv: &'a [String],
     pub cwd: &'a Path,
     pub follow_native_session: Option<&'a Path>,
+    /// `follow_native_session` is a native session resumed in place, not one
+    /// installed from an archived recording: the recorder does not list it in
+    /// the ledger of recorded native sessions, so a later import still
+    /// uploads its history (`specs/Fleet-Session-Archive.md` §3
+    /// "Exclusions", `--follow-native-session-in-place`).
+    pub follow_in_place: bool,
 }
 
 /// [`run_under_record`] for a launch named directly: the archived resume's
@@ -586,6 +596,7 @@ pub async fn run_launch_under_record(
         argv,
         cwd,
         follow_native_session,
+        follow_in_place,
     } = *launch;
     if let Some(parent) = recording.parent().filter(|parent| !parent.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)
@@ -615,6 +626,9 @@ pub async fn run_launch_under_record(
     }
     if let Some(transcript) = follow_native_session {
         command.arg("--follow-native-session").arg(transcript);
+        if follow_in_place {
+            command.arg("--follow-native-session-in-place");
+        }
     }
     command.arg("--").args(argv).current_dir(cwd);
     match &output {

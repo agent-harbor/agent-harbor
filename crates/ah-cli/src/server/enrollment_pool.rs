@@ -868,6 +868,25 @@ impl EnrollmentPool {
         out
     }
 
+    /// Whether any enrollment in this pool keeps the per-user daemon up past
+    /// its idle timer (Auto-Daemonization.md §_Activity and idle shutdown_):
+    /// its connection loop is still running and it is not paused. A loop that
+    /// has ended for good (an identity refused with no recovery, a self-enroll
+    /// withheld by policy) leaves its handle in the map with its last state,
+    /// so the state alone cannot answer this; whether the task has finished
+    /// can.
+    pub async fn has_active_enrollment(&self) -> bool {
+        for (_, handle) in self.list().await {
+            if handle.abort.is_finished() {
+                continue;
+            }
+            if handle.current_status().await.state != RuntimeState::Paused {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Current default enrollment name. The IPC router consults this
     /// when an incoming record has no `X-AH-Enrollment` header.
     pub async fn current_default(&self) -> Option<String> {
@@ -1813,6 +1832,15 @@ async fn drive_connection(
     let mut ticker = tokio::time::interval(heartbeat.interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
+    // Executor-Enrollment §3.1.1 / §3.7 "Renewal": the SVID this daemon
+    // redeemed itself is renewed two thirds into its lifetime, while the
+    // connection stays up.
+    let renewal = renewable_identity(entry, &hello_ident.org_id);
+    let mut renew_at = match renewal.as_ref() {
+        Some(identity) => next_renewal_instant(identity).await,
+        None => None,
+    };
+
     // Wrap the heartbeat loop so every return path tears down the
     // dispatcher task too — leaving it orphaned across reconnects would
     // leak handles on the long-lived in-VM daemon.
@@ -1864,6 +1892,13 @@ async fn drive_connection(
                 );
                 return ConnectionOutcome::Disconnected;
             }
+            () = sleep_until_renewal(renew_at) => {
+                let Some(identity) = renewal.as_ref() else {
+                    renew_at = None;
+                    continue;
+                };
+                renew_at = renew_identity(name, identity, conn).await;
+            }
             _ = notify_reload.notified() => {
                 // Reload poke; check if the parent wants us to pause.
                 let s = status.read().await;
@@ -1872,6 +1907,95 @@ async fn drive_connection(
                     return ConnectionOutcome::Disconnected;
                 }
             }
+        }
+    }
+}
+
+/// The identity this enrollment renews itself, if any: the certificate, key and
+/// CA bundle the daemon redeemed into the enrollment's identity directory
+/// (the bootstrap path, `identity-provider = "spiffe"` with a
+/// `bootstrap_source`). Material an operator supplies is rotated by whoever
+/// issued it (`crate::server::svid_renewal`).
+fn renewable_identity(
+    entry: &EnrollmentEntry,
+    org_id: &str,
+) -> Option<crate::server::svid_renewal::RenewableIdentity> {
+    if !matches!(
+        entry.identity_provider,
+        ah_enroll_config::IdentityProviderKind::Spiffe
+    ) {
+        return None;
+    }
+    let bootstrap_source = entry.bootstrap_source.as_deref()?;
+    let identity_dir =
+        production_connector::identity_dir_for_bootstrap_source(bootstrap_source, &entry.name)
+            .ok()?;
+    Some(
+        crate::server::svid_renewal::RenewableIdentity::in_identity_dir(
+            &identity_dir,
+            entry.remote_server.clone(),
+            org_id,
+        ),
+    )
+}
+
+/// When `identity` is next due for renewal, as a timer deadline; `None` when
+/// the certificate cannot be read (nothing to renew).
+async fn next_renewal_instant(
+    identity: &crate::server::svid_renewal::RenewableIdentity,
+) -> Option<tokio::time::Instant> {
+    let due = identity.renew_at_unix().await.ok()?;
+    let wait = u64::try_from(due.saturating_sub(chrono::Utc::now().timestamp())).unwrap_or(0);
+    Some(tokio::time::Instant::now() + Duration::from_secs(wait))
+}
+
+/// A future that completes at `at`, or never.
+async fn sleep_until_renewal(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Renew `identity`, tell the gateway on `conn`, and return when to renew
+/// next: the renewed certificate's due time, or a retry
+/// ([`crate::server::svid_renewal::RENEWAL_RETRY`]) after a failure. A
+/// renewal the gateway does not adopt is still kept on disk: the next
+/// reconnect presents it.
+async fn renew_identity(
+    name: &str,
+    identity: &crate::server::svid_renewal::RenewableIdentity,
+    conn: &quinn::Connection,
+) -> Option<tokio::time::Instant> {
+    match identity.renew().await {
+        Ok(renewed) => {
+            info!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                serial = %renewed.serial_hex,
+                not_after = renewed.not_after_unix,
+                "renewed this enrollment's SVID"
+            );
+            if let Err(err) = crate::server::svid_renewal::announce(conn, &renewed.serial_hex).await
+            {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    enrollment = %name,
+                    error = %format!("{err:#}"),
+                    "the gateway did not adopt the renewed SVID; the next reconnect presents it"
+                );
+            }
+            next_renewal_instant(identity).await
+        }
+        Err(err) => {
+            warn!(
+                component = "ah-enrollment-pool",
+                enrollment = %name,
+                error = %format!("{err:#}"),
+                retry_in_secs = crate::server::svid_renewal::RENEWAL_RETRY.as_secs(),
+                "SVID renewal failed; will retry"
+            );
+            Some(tokio::time::Instant::now() + crate::server::svid_renewal::RENEWAL_RETRY)
         }
     }
 }
@@ -2092,6 +2216,14 @@ async fn advertised_features(
     let resume_feature = crate::server::archived_resume_executor::session_resume_feature();
     probed_features.retain(|feature| feature.name != resume_feature.name);
     probed_features.push(resume_feature);
+    // It also delivers an `ExecuteAgent`'s assembled prompt
+    // (Enabled-Practices EP2, `sessions.prompt_snapshot`), so the hub places a
+    // session whose prompt it assembles here and never on an executor built
+    // before the field, which would run the agent without it. Added the same
+    // way, so a manifest override can withdraw it too.
+    let prompt_feature = crate::server::in_vm_local_services::prompt_snapshot_feature();
+    probed_features.retain(|feature| feature.name != prompt_feature.name);
+    probed_features.push(prompt_feature);
     let merged = merge_with_manifest(probed_features, &manifest);
     if !merged.unmatched_overrides.is_empty() {
         warn!(
@@ -2117,6 +2249,40 @@ async fn advertised_features(
         features.retain(|f| f.name != vault_device.name);
         features.push(vault_device);
     }
+    // Whether the account this executor runs agent sessions as can become
+    // root (Executor-Enrollment §3.1.1): an informational label that no
+    // placement rule reads. Appended after the manifest merge, like the vault
+    // device, so a manifest cannot rewrite it.
+    let session_root =
+        tokio::task::spawn_blocking(crate::server::session_root_probe::probe_session_root)
+            .await
+            .unwrap_or_else(|error| {
+                ah_domain_types::executor_features::session_root::SessionRootReport::unknown(
+                    None,
+                    format!("the probe did not complete: {error}"),
+                )
+            });
+    info!(
+        component = "ah-enrollment-pool",
+        enrollment = %name,
+        access = session_root.access.as_str(),
+        account = ?session_root.account,
+        via = ?session_root.via,
+        detail = ?session_root.detail,
+        "reporting whether the session account can become root (informational)"
+    );
+    let session_root = session_root.to_feature();
+    features.retain(|f| f.name != session_root.name);
+    features.push(session_root);
+    // How this executor runs its sessions (Executor-Enrollment §3.1.1, K2):
+    // on the host itself until the guest-session runtime exists (K2c). Only a
+    // managed-class issuance's shape is trusted (D4), and placement reads it
+    // for nothing else; appended after the manifest merge so a manifest
+    // cannot claim a guest runtime the daemon does not run.
+    let session_shape =
+        ah_domain_types::executor_features::session_shape::SessionShape::Bare.to_feature();
+    features.retain(|f| f.name != session_shape.name);
+    features.push(session_shape);
     features
 }
 
@@ -2363,6 +2529,10 @@ impl AccountLimitsReporting {
             clock: Arc::new(|| chrono::Utc::now().timestamp_millis()),
             // Nobody reads an executor's state: it shows no dashboard.
             status: SyncStatusHandle::default(),
+            // Milestone AL39: an executor holds no registry and runs no
+            // scheduler, so it pushes its windows and its credential facts
+            // only.
+            members: None,
         }))
     }
 }
@@ -2472,6 +2642,7 @@ impl ah_rest_server::account_limits::sync::SyncTransport for QuicObservationsTra
                 Ok(ah_rest_api_contract::AccountLimitObservationsAck {
                     acked_through_seq: reported.acked_through_seq,
                     clock_skew_ms: reported.clock_skew_ms,
+                    accepted: reported.accepted,
                 })
             }
             ControlMessage::AccountLimitObservationsRefused(refused) => {
@@ -2552,6 +2723,7 @@ mod report_answer_tests {
     /// stops asking it on that connection. An `internal` failure may pass and
     /// is retried; an acknowledgement is an answer.
     #[test]
+    #[serial_test::parallel(env)]
     fn a_gateway_that_takes_no_reports_is_told_apart() {
         assert_eq!(
             decode_report_answer(b"").expect("empty"),
@@ -2575,6 +2747,7 @@ mod report_answer_tests {
             ControlMessage::AccountLimitObservationsReported(AccountLimitObservationsReported {
                 acked_through_seq: 4,
                 clock_skew_ms: 0,
+                accepted: Vec::new(),
             });
         assert_eq!(
             decode_report_answer(&encoded(reported.clone())).expect("reported"),
@@ -2963,7 +3136,7 @@ pub mod production_connector {
         Ok(RemoteTarget { addr, host })
     }
 
-    fn identity_dir_for_bootstrap_source(
+    pub(crate) fn identity_dir_for_bootstrap_source(
         bootstrap_source: &std::path::Path,
         enrollment_name: &str,
     ) -> Result<std::path::PathBuf> {
@@ -3213,7 +3386,7 @@ pub mod production_connector {
     /// Anything that is not a regular file — a symlink, a directory, a FIFO
     /// — is refused outright rather than unlinked, so this never deletes a
     /// path whose meaning it does not own.
-    async fn write_identity_material(
+    pub(crate) async fn write_identity_material(
         path: &std::path::Path,
         contents: &str,
         mode: u32,
@@ -3261,6 +3434,24 @@ pub mod production_connector {
             .with_context(|| format!("write `{}`", path.display()))?;
         file.sync_all().await.with_context(|| format!("sync `{}`", path.display()))?;
         Ok(())
+    }
+
+    /// The HTTP client an enrollment daemon talks to its server's enrollment
+    /// endpoint with: the bootstrap redemption and the SVID renewal
+    /// (`crate::server::svid_renewal`).
+    ///
+    /// Dev-mode: the LR3 image dials a local server on the host which uses a
+    /// self-signed dev cert. Accept invalid TLS only when explicitly opted in
+    /// via `AH_INSECURE_TLS=1` (set by the build script / dev runner);
+    /// production should pin the CA.
+    pub(crate) fn enrollment_http_client() -> Result<reqwest::Client, anyhow::Error> {
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(30))
+            .connect_timeout(std::time::Duration::from_secs(10));
+        if std::env::var_os("AH_INSECURE_TLS").is_some() {
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        builder.build().context("build reqwest client")
     }
 
     /// LR4 JWT redemption: read the BI2-staged bootstrap payload,
@@ -3311,17 +3502,7 @@ pub mod production_connector {
         let base = remote_server.trim_end_matches('/');
         let url = format!("{}/api/v1/executors/enroll", base);
 
-        // Dev-mode: the LR3 image dials a local server on the host
-        // which uses a self-signed dev cert. Accept invalid TLS only
-        // when explicitly opted in via AH_INSECURE_TLS=1 (set by the
-        // build script / dev runner); production should pin the CA.
-        let mut builder = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(30))
-            .connect_timeout(std::time::Duration::from_secs(10));
-        if std::env::var_os("AH_INSECURE_TLS").is_some() {
-            builder = builder.danger_accept_invalid_certs(true);
-        }
-        let client = builder.build().context("build reqwest client")?;
+        let client = enrollment_http_client()?;
         let resp = client
             .post(&url)
             .json(&serde_json::json!({

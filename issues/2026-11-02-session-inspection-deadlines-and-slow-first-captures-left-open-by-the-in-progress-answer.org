@@ -1,0 +1,37 @@
+#+TITLE: Session inspection deadlines and slow first captures left open by the in-progress answer
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-02
+  :observed_in: agent-harbor a716a181ec
+  :area: crates/ah-rest-server/src/session_git.rs, crates/ah-rest-server/src/handlers/sessions.rs, crates/ah-cli/src/session_cmd.rs
+  :END:
+
+* Context
+
+  a716a181ec (fix(sessions): answer a diff promptly while its first capture
+  still runs) makes a diff or files request answer within a deadline, with
+  503 =inspection_in_progress= and =Retry-After= while a slow first capture
+  runs, the same on the host and through the hub. It left the questions
+  below undecided.
+
+* Open questions
+
+  - The answer deadline defaults to 10 s (capped at 20 s) and the
+    =Retry-After= to 5 s. Both were chosen to stay well inside the hub's 30 s
+    wait; whether a shorter default (answering "still capturing" sooner) suits
+    interactive use better is a product call.
+  - A capture that finishes after every request gave up on it answers the
+    first request that comes back within a minute, however old it is by then;
+    later requests follow the two-second reuse window again. A diff up to a
+    minute stale is the price of "a retry finds it cached"; is that the right
+    bound?
+  - A terminal session's diff does not use the live capture: each request
+    re-verifies the recorded trees (pack-objects, index-pack, fsck) without an
+    answer deadline. For a very large session that path could still outlast
+    the hub's wait; it is not covered by this change.
+  - The first capture of a large working copy is still slow (20 s for 13,000
+    files, over 30 s for 40,000). This change makes the wait answerable; making
+    the capture itself faster, or starting it before the first request, is
+    separate work.

@@ -16,7 +16,10 @@ export interface UpgradeCTAProps {
 
 export function UpgradeCTA(props: UpgradeCTAProps) {
   return (
-    <div class="rounded-xl border border-bdr bg-surface-overlay p-8 shadow-sm">
+    <div
+      class="rounded-xl border border-bdr bg-surface-overlay p-8 shadow-sm"
+      data-testid="platform-feature-unavailable"
+    >
       <div class="flex flex-col items-center justify-center py-12 text-center">
         <div class="flex h-16 w-16 items-center justify-center rounded-full bg-brand-light">
           <svg class="h-8 w-8 text-brand" fill="none" stroke="currentColor" viewBox="0 0 24 24">

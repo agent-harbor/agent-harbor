@@ -200,7 +200,8 @@ pub fn validate_launch_value(name: &str, value: &str) -> Result<(), String> {
 }
 
 /// `subSessionLaunch.supervisor.sessionId` — handed to a launcher as
-/// `AH_SUPERVISOR_SESSION_ID`, so a session id's own charset and nothing else.
+/// `AH_NOTIFY_SESSION_ID` (and its alias `AH_SUPERVISOR_SESSION_ID`), so a
+/// session id's own charset and nothing else.
 pub fn validate_supervisor_session_id(id: &str) -> Result<(), String> {
     if id.is_empty()
         || id.len() > 200
@@ -307,6 +308,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         assert!(validate_create_task_request(&request).is_ok());
@@ -370,6 +372,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         assert!(validate_create_task_request(&request).is_err());
@@ -482,6 +485,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         let json = serde_json::to_string(&original).unwrap();
@@ -783,6 +787,7 @@ mod tests {
             origin: None,
             sub_session_launch: None,
             priority: None,
+            allowed_tools: None,
         };
 
         assert!(validate_create_task_request(&request).is_ok());

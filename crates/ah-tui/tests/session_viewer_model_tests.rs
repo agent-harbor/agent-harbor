@@ -22,7 +22,7 @@ use ah_tui::Msg;
 use ah_tui::theme::Theme;
 use ah_tui::view_model::autocomplete::AutocompleteDependencies;
 use ah_tui::view_model::session_viewer_model::{
-    DisplayItem, GutterConfig, SessionViewerFocusState, SessionViewerMode, SessionViewerMsg,
+    DisplayItem, SessionViewerFocusState, SessionViewerMode, SessionViewerMsg,
     SessionViewerViewModel,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -167,7 +167,6 @@ fn create_test_view_model(
     SessionViewerViewModel::new(
         task_entry,
         Rc::new(RefCell::new(terminal_state)),
-        GutterConfig::default(),
         terminal_width,
         terminal_height,
         autocomplete_deps,
@@ -892,7 +891,6 @@ fn test_auto_follow_suppressed_when_task_entry_visible() {
         terminal_cols: 80,
         terminal_rows: 24,
         scrollback: 1000,
-        gutter: GutterConfig::default(),
         is_replay_mode: false,
     };
 
@@ -1263,6 +1261,35 @@ fn live_recording_shift_tab_passes_through_to_agent() {
     );
 }
 
+/// In LiveRecording mode, Enter (and its C-m spelling) must reach the agent: it
+/// submits the prompt and confirms the agent's dialogs (folder trust,
+/// permissions). Neither `resolves_key()` nor `update()` may claim it, or the
+/// recorder drops it (FC4 UXFIX, HL15).
+#[test]
+fn live_recording_enter_passes_through_to_agent() {
+    let (mut log, log_path) = common::create_test_log("live_enter_passthrough");
+    use std::io::Write;
+
+    let mut vm = create_test_view_model(120, 40, 100);
+    assert_eq!(vm.session_mode, SessionViewerMode::LiveRecording);
+
+    for enter in [
+        key_event(KeyCode::Enter, KeyModifiers::NONE),
+        key_event(KeyCode::Char('m'), KeyModifiers::CONTROL),
+    ] {
+        let claimed = vm.resolves_key(&enter);
+        let msgs = vm.update(SessionViewerMsg::Key(enter));
+        writeln!(log, "{enter:?}: claimed={claimed} msgs={}", msgs.len()).unwrap();
+        assert!(
+            !claimed && msgs.is_empty(),
+            "{enter:?} must be forwarded to the agent in LiveRecording mode \
+             (claimed={claimed}, msgs={}); log: {}",
+            msgs.len(),
+            log_path.display()
+        );
+    }
+}
+
 /// In LiveRecording mode, scroll-only keys (PageUp, PageDown, Ctrl+Home, Ctrl+End,
 /// Ctrl+F) should still be claimed by `resolves_key()` for terminal scrolling/search.
 #[test]
@@ -1426,7 +1453,6 @@ fn auto_follow_keeps_scroll_offset_at_bottom_on_render() {
         terminal_cols: 80,
         terminal_rows: 24,
         scrollback: 1000,
-        gutter: GutterConfig::default(),
         is_replay_mode: false,
     };
 
@@ -1627,12 +1653,10 @@ fn manually_drop_terminal_does_not_panic() {
 /// Helper: call the real auto-follow logic used by the event loop.
 fn call_autofollow(view_model: &mut SessionViewerViewModel) {
     use ah_tui::ViewerConfig;
-    use ah_tui::view_model::session_viewer_model::GutterConfig;
     let config = ViewerConfig {
         terminal_cols: view_model.terminal_cols,
         terminal_rows: view_model.terminal_rows,
         scrollback: 100_000,
-        gutter: GutterConfig::default(),
         is_replay_mode: false,
     };
     ah_tui::viewer::update_row_metadata_with_autofollow(view_model, &config);

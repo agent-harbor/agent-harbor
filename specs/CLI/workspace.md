@@ -137,6 +137,129 @@ OPTIONS
   --dry-run                  Report what would be imported; write nothing
 ```
 
+### ah workspace init
+
+```text
+ah workspace init [OPTIONS] [PATH]
+
+DESCRIPTION
+  Initialize a workspace at PATH (default: the current directory; created when
+  it does not exist), optionally from a workspace template
+  (Workspace-Templates.md): the enabled practices, [[org.roles]] /
+  [org.escalation] / [org.spend], [schedules.<id>] / [triggers.<id>], directory
+  skeleton and starter READMEs of an operating model. Without --template only
+  the .ah-workspace marker is created, if the workspace has none.
+
+  The whole plan is validated before the first byte is written, so a refused
+  --set, an unknown template, a key an admin pinned below the workspace-file
+  scope, or a merged organization that is not valid changes nothing.
+  Re-running is idempotent: an existing .ah-workspace (and the ws_<ULID>
+  identity it carries) is never rewritten, a README.md that exists is never
+  overwritten, and .agents/workspace.toml is merged as a format-preserving
+  patch that keeps every key and comment the template does not manage. A
+  [[org.roles]] entry is matched by id; a role of the same id is updated and
+  the user's other roles stay.
+
+  A practice or connector whose Extension is not installed is not enabled
+  (a launch refuses a missing Extension). It is recorded in
+  workspace_template.enabled_practices / .connectors, reported as a setup
+  hint, and enabled when the command is re-run once it exists.
+
+OPTIONS
+  --template <NAME>          Apply this workspace template
+  --list-templates           List the available templates and exit (same as
+                             `ah workspace templates list`)
+  --dry-run                  Print the plan (configuration keys with
+                             add/update marks, roles, schedules, directories,
+                             setup hints); write nothing
+  --set <KEY=VALUE>          Override a template option, or a
+                             <practice>.<option> value. Validated against the
+                             option schema (int, bool, enum, duration, string)
+                             and interpolated into the role spend envelopes,
+                             schedule cron expressions and practice options.
+                             An unknown key fails closed. Repeatable; needs
+                             --template.
+  --with <CONNECTOR>         Enable a department SaaS connector Extension and
+                             report the vault credentials it still needs
+                             (`ah credentials add --service <svc>
+                             --credential <cred> --kind <kind>`); never fails
+                             on a missing credential. Repeatable; needs
+                             --template.
+  --name <NAME>              Name for a newly created .ah-workspace (an
+                             existing one is kept as is)
+  --json                     Print JSON instead of text
+
+ARGUMENTS
+  [PATH]                     Workspace root (default: current directory)
+```
+
+### ah workspace templates
+
+```text
+ah workspace templates list [--json]
+ah workspace templates show <NAME> [--json]
+
+DESCRIPTION
+  list: the installed and built-in Extensions that carry
+  categories = ["workspace-template"] (an installed Extension shadows a
+  built-in of the same name). Text output is one line per template: name,
+  autonomy mode (department-owner or zero-human), source (built-in or
+  installed) and title. JSON is an array of objects with name, title,
+  version, autonomy_mode, enabled_practices, recommended_connectors,
+  description and source. Extensions whose manifest cannot be read are
+  reported on stderr, never dropped.
+
+  show: one template's declared options (type, default, allowed values),
+  enabled practices and practice options, directory skeleton, roles with
+  grants and spend envelopes, escalation chains, schedules, triggers and
+  recommended --with connectors, with ${options.*} resolved to the defaults.
+```
+
+### ah workspace org-chart
+
+```text
+ah workspace org-chart [OPTIONS] [PATH]
+
+DESCRIPTION
+  Show the workspace's org-chart and heartbeats (Workspace-Templates.md →
+  "WebUI Org-Chart and Heartbeat View"), built from the workspace's merged
+  configuration: [[org.roles]] grouped by department, the people holding them
+  and the chat channels they are bound on, the escalation chain of every
+  request category (and the default chain), the persistent agents the
+  workspace declares (@coordinator, @spec-index, the Manager Agent), the
+  [schedules.<id>] and [triggers.<id>] heartbeats with their cadence, target
+  and owner role, and the spend circuit-breaker (ceilings, the
+  independent-reviewer count and who is paged).
+
+  The projection is deterministic and offline: it is the function the server
+  runs for `GET /api/v1/workspaces/{id}/org-chart`, over the configuration this
+  machine resolves (workspace file, DB workspace layer when this machine has one,
+  and the layers above). A newly initialized workspace therefore shows its
+  complete structure and declared cadences. No live data is read: the last-run
+  and next-run columns are "-", agent status is "status unknown", and a
+  circuit-breaker with configured ceilings reads "unobserved" (spend is not
+  read, so tripped or not is not known), never "armed". The server endpoint
+  reports run state from the scheduler where it has it.
+
+  A role's department comes from the applied template's manifest
+  (workspace_template.name), because [[org.roles]] has no department field. A
+  template that is recorded but not installed here is reported in a trailing
+  note and the roles are listed without departments.
+
+  A configuration the authority decisions would refuse (a dangling role, an
+  unknown mode, a schedule without a cron) is an error, not a partial chart.
+  Chat handles are never printed, only the channel names.
+
+OPTIONS
+  --json                     Print the projection as JSON: the camelCase
+                             WorkspaceOrgChartResponse document the REST
+                             endpoint answers (notes are text-only)
+
+ARGUMENTS
+  [PATH]                     Workspace path (default: the workspace of the
+                             current directory)
+```
+
 ### ah workspace create
 
 ```text

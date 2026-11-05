@@ -1,0 +1,149 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The version probe (Live-Upgrades.md § Versions no declaration covers, OD-20).
+//!
+//! An agent release outside a declaration's `tested_versions` is probed before
+//! an upgrade moves a session to it. The probe runs the new executable through
+//! the scenario mock and checks every declared signal it can exercise. A pass
+//! records the version as `probed`, and a failure names the check that broke.
+//! The results are cached per executable identity, so one probe serves every
+//! session on the host.
+//!
+//! This module holds the decision. Running an executable is the job of a
+//! [`ProbeRunner`], which the lab implements.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use crate::declaration::LiveUpgradeDeclaration;
+
+/// A check the probe makes, in the order the spec lists them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProbeCheck {
+    VersionAnswers,
+    TurnEndReport,
+    ToolRelayChild,
+    SubAgentReport,
+    BackgroundCommand,
+    WatcherClass,
+    QuitExits,
+    ResumeRestoresHistory,
+}
+
+impl ProbeCheck {
+    /// The name the spec and the failure message use.
+    pub fn name(self) -> &'static str {
+        match self {
+            ProbeCheck::VersionAnswers => "version_answers",
+            ProbeCheck::TurnEndReport => "turn_end_report",
+            ProbeCheck::ToolRelayChild => "tool_relay_child",
+            ProbeCheck::SubAgentReport => "sub_agent_report",
+            ProbeCheck::BackgroundCommand => "background_command",
+            ProbeCheck::WatcherClass => "watcher_class",
+            ProbeCheck::QuitExits => "quit_exits",
+            ProbeCheck::ResumeRestoresHistory => "resume_restores_history",
+        }
+    }
+}
+
+/// What one run of the new executable through the scenario showed.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct ProbeObservation {
+    pub version_answers: bool,
+    pub turn_end_fired: bool,
+    pub tool_is_relay_child: bool,
+    /// `None` when the scenario had no sub-agent to report.
+    pub sub_agent_reported: Option<bool>,
+    pub background_seen: bool,
+    pub watcher_seen: bool,
+    pub quit_exits: bool,
+    pub resume_restores_history: bool,
+}
+
+/// The outcome for one executable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProbeOutcome {
+    /// The version is in the declaration's `tested_versions`.
+    Tested,
+    /// Not tested, but every declared signal passed. Recorded as `probed`.
+    Probed,
+    /// A declared signal failed. The session stays on its version.
+    Failed { check: ProbeCheck },
+}
+
+/// Runs an executable through the scenario and reports what it showed.
+pub trait ProbeRunner {
+    fn observe(&self, executable: &Path, declaration: &LiveUpgradeDeclaration) -> ProbeObservation;
+}
+
+/// Decides the outcome from a declaration and an observation. The checks run in
+/// the spec's order and the first failure is named. A check runs only when the
+/// declaration declares the signal it exercises.
+pub fn evaluate(
+    declaration: &LiveUpgradeDeclaration,
+    version: &str,
+    observation: &ProbeObservation,
+) -> ProbeOutcome {
+    if !observation.version_answers {
+        return failed(ProbeCheck::VersionAnswers);
+    }
+    if declaration.turn_end_report.is_some() && !observation.turn_end_fired {
+        return failed(ProbeCheck::TurnEndReport);
+    }
+    if declaration.observability.tool_executions && !observation.tool_is_relay_child {
+        return failed(ProbeCheck::ToolRelayChild);
+    }
+    if declaration.sub_agent_report.is_some() && observation.sub_agent_reported != Some(true) {
+        return failed(ProbeCheck::SubAgentReport);
+    }
+    if declaration.observability.background && !observation.background_seen {
+        return failed(ProbeCheck::BackgroundCommand);
+    }
+    if declaration.observability.watchers && !observation.watcher_seen {
+        return failed(ProbeCheck::WatcherClass);
+    }
+    if !observation.quit_exits {
+        return failed(ProbeCheck::QuitExits);
+    }
+    if !observation.resume_restores_history {
+        return failed(ProbeCheck::ResumeRestoresHistory);
+    }
+    if declaration.is_tested(version) {
+        ProbeOutcome::Tested
+    } else {
+        ProbeOutcome::Probed
+    }
+}
+
+fn failed(check: ProbeCheck) -> ProbeOutcome {
+    ProbeOutcome::Failed { check }
+}
+
+/// Probe results keyed by executable identity (a content hash or the store path),
+/// so an executable is probed once per host.
+#[derive(Debug, Default)]
+pub struct ProbeCache {
+    outcomes: HashMap<String, ProbeOutcome>,
+}
+
+impl ProbeCache {
+    /// The outcome for `identity`: cached when probed before, otherwise probed
+    /// with `runner` and cached.
+    pub fn outcome(
+        &mut self,
+        identity: &str,
+        executable: &Path,
+        declaration: &LiveUpgradeDeclaration,
+        version: &str,
+        runner: &dyn ProbeRunner,
+    ) -> ProbeOutcome {
+        if let Some(outcome) = self.outcomes.get(identity) {
+            return outcome.clone();
+        }
+        let observation = runner.observe(executable, declaration);
+        let outcome = evaluate(declaration, version, &observation);
+        self.outcomes.insert(identity.to_string(), outcome.clone());
+        outcome
+    }
+}

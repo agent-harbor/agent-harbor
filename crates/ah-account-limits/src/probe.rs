@@ -25,7 +25,7 @@
 //!   kind `long-lived-issued-token`, with an `authorization` header), never a
 //!   Claude OAuth login (whose usage API is free) or an API key;
 //! * the request is the smallest there is, and fixed
-//!   ([`PROBE_REQUEST_BODY`]): `max_tokens` 1, one message with a fixed
+//!   ([`probe_request_body`]): `max_tokens` 1, one message with a fixed
 //!   trivial prompt, the model `ah_credentials::cdp_mint::probe_organization`
 //!   uses, and the client identity a Claude subscription credential is
 //!   served with (Claude Code's system prompt, betas and agent string, as
@@ -64,8 +64,9 @@ pub const ANTHROPIC_UNIFIED_PROBE: CollectorId = CollectorId("anthropic.unified_
 pub const PROBE_PATH: &str = "/v1/messages";
 
 /// The model the probe asks for: the smallest current Claude model, the one
-/// `ah_credentials::cdp_mint::probe_organization` uses.
-pub const PROBE_MODEL: &str = "claude-haiku-4-5";
+/// `ah_credentials::cdp_mint::probe_organization` uses
+/// ([`ah_domain_types::model_defaults::ANTHROPIC_PROBE`]).
+pub const PROBE_MODEL: &str = ah_domain_types::model_defaults::ANTHROPIC_PROBE;
 
 /// The probe's fixed, trivial prompt.
 pub const PROBE_PROMPT: &str = "ping";
@@ -84,8 +85,17 @@ pub const PROBE_MAX_TOKENS: u32 = 1;
 /// The fixed request body: the smallest Messages API request
 /// (<https://docs.anthropic.com/en/api/messages>) a Claude subscription
 /// credential is served with, [`PROBE_MODEL`], [`PROBE_MAX_TOKENS`],
-/// [`PROBE_SYSTEM`] and [`PROBE_PROMPT`].
-pub const PROBE_REQUEST_BODY: &str = r#"{"model":"claude-haiku-4-5","max_tokens":1,"system":"You are Claude Code, Anthropic's official CLI for Claude.","messages":[{"role":"user","content":"ping"}]}"#;
+/// [`PROBE_SYSTEM`] and [`PROBE_PROMPT`]. Built from those constants, so the
+/// model has its one source (`ah_domain_types::model_defaults`).
+pub fn probe_request_body() -> String {
+    serde_json::json!({
+        "model": PROBE_MODEL,
+        "max_tokens": PROBE_MAX_TOKENS,
+        "system": PROBE_SYSTEM,
+        "messages": [{"role": "user", "content": PROBE_PROMPT}],
+    })
+    .to_string()
+}
 
 /// The Anthropic API version every Messages request names
 /// (<https://docs.anthropic.com/en/api/versioning>).
@@ -221,7 +231,7 @@ impl AccountLimitCollector for AnthropicUnifiedProbeCollector {
         let mut request = self
             .client
             .post(format!("{}{PROBE_PATH}", self.base_url))
-            .body(PROBE_REQUEST_BODY);
+            .body(probe_request_body());
         for (name, value) in PROBE_CLIENT_HEADERS {
             request = request.header(*name, *value);
         }
@@ -324,7 +334,7 @@ mod tests {
     /// message, the smallest model.
     #[test]
     fn the_probe_body_is_minimal() {
-        let body: serde_json::Value = serde_json::from_str(PROBE_REQUEST_BODY).expect("json");
+        let body: serde_json::Value = serde_json::from_str(&probe_request_body()).expect("json");
         assert_eq!(body["max_tokens"], PROBE_MAX_TOKENS);
         assert_eq!(body["model"], PROBE_MODEL);
         assert_eq!(body["messages"].as_array().map(Vec::len), Some(1));

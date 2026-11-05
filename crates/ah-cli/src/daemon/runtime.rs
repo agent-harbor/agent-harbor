@@ -48,16 +48,20 @@ use anyhow::{Result, bail};
 use chrono::Utc;
 use tracing::{debug, info, warn};
 
+use super::handover::{HandoverPhase, SuccessorHandover, duration_secs_from_env};
 #[cfg(unix)]
 use super::serve::pin_daemon_runtime_root_if_configured;
 use super::serve::should_reconcile_stale_recordings_on_startup;
 use super::serve::{
-    bind_rest_listener, handle_acp_connection, load_daemon_rendezvous_url,
-    resolve_active_threshold, resolve_webui_shim_path,
+    bind_rest_listener, configured_inbox_settings, handle_acp_connection,
+    load_daemon_rendezvous_url, resolve_active_threshold, resolve_webui_shim_path,
 };
+use super::shutdown::{OwnedEndpoints, ShutdownWatchdog, StallPoint};
+use super::startup_progress::StartupProgress;
 use super::upgrade::{
-    request_upgrade_drain, should_fail_upgrade_before_drain, signal_readiness_if_requested,
-    validate_upgrade_before_drain,
+    DEFAULT_UPGRADE_DRAIN_TIMEOUT, UPGRADE_DRAIN_TIMEOUT_ENV, send_drain_signal,
+    should_fail_upgrade_before_drain, signal_readiness_if_requested,
+    test_prepare_delay_if_requested, validate_upgrade_before_drain, wait_for_predecessor_release,
 };
 use super::{
     DaemonPidFile, RestEndpoint, absolutize, is_pid_alive, read_pid_file_opt,
@@ -96,8 +100,10 @@ pub struct UnifiedServerConfig {
     pub remote_server: Option<String>,
     /// Target tokens-per-second value forwarded to the M8 tray feed.
     pub target_tokens_per_sec: f64,
-    /// Idle timeout in seconds passed to the accept loop.
-    pub idle_timeout_secs: u64,
+    /// Whether this process idles out, and the `--idle-timeout` override of
+    /// `daemon.idle-timeout-secs` when one was given
+    /// (Auto-Daemonization.md §_Activity and idle shutdown_).
+    pub idle_shutdown: crate::daemon::idle::IdleShutdownPolicy,
     /// When `Some(p)` and `p == pid_file_path`, the process performs
     /// the hot-upgrade dance against the existing live daemon.
     pub upgrade_from: Option<PathBuf>,
@@ -176,7 +182,7 @@ pub struct UnifiedServerConfig {
     pub llm_proxy: Option<ah_rest_server::config::TomlLlmProxyConfig>,
 }
 
-fn nonempty_env(name: &str) -> Option<String> {
+pub(crate) fn nonempty_env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .and_then(|value| (!value.trim().is_empty()).then_some(value))
@@ -242,6 +248,38 @@ pub(crate) fn sandbox_vm_orchestrator_is_gosti() -> bool {
 /// a daemon really is running.
 const DAEMON_INSTANCE_LOCK_WAIT: Duration = Duration::from_secs(5);
 
+/// The exit status of a daemon start that found another daemon holding the
+/// instance lock (CLI/server.md § `ah server start`). It differs from the
+/// status of every other failed start so that a supervisor can tell "a daemon
+/// is already serving" from "the daemon could not start": the per-user login
+/// unit lists it in `SuccessExitStatus=`, so `Restart=on-failure` does not
+/// start the unit again beside the running daemon.
+pub const DAEMON_ALREADY_RUNNING_EXIT_STATUS: i32 = 3;
+
+/// A daemon start refused because another daemon holds the instance lock for
+/// the same PID file (Auto-Daemonization.md, "The instance lock"). `main`
+/// reports it and exits with [`DAEMON_ALREADY_RUNNING_EXIT_STATUS`].
+#[derive(Debug)]
+pub struct DaemonAlreadyRunning {
+    pid_file: PathBuf,
+    /// The running daemon's pid, when its PID file names one.
+    holder: Option<u32>,
+}
+
+impl std::fmt::Display for DaemonAlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let holder = self.holder.map(|pid| format!(" (pid {pid})")).unwrap_or_default();
+        write!(
+            f,
+            "another daemon is already running for {}{holder}: it holds {}",
+            self.pid_file.display(),
+            ah_server::pidfile::instance_lock_path(&self.pid_file).display()
+        )
+    }
+}
+
+impl std::error::Error for DaemonAlreadyRunning {}
+
 /// Take the per-PID-file daemon instance lock or explain who holds it.
 async fn acquire_daemon_instance_lock(
     pid_file_path: &Path,
@@ -250,18 +288,11 @@ async fn acquire_daemon_instance_lock(
     let deadline = std::time::Instant::now() + wait;
     match ah_server::pidfile::acquire_instance_lock(pid_file_path, deadline).await? {
         Some(lock) => Ok(lock),
-        None => {
-            let holder = read_pid_file_opt(pid_file_path)
-                .ok()
-                .flatten()
-                .map(|pf| format!(" (pid {})", pf.pid))
-                .unwrap_or_default();
-            bail!(
-                "another daemon is already running for {}{holder}: it holds {}",
-                pid_file_path.display(),
-                ah_server::pidfile::instance_lock_path(pid_file_path).display()
-            )
+        None => Err(DaemonAlreadyRunning {
+            pid_file: pid_file_path.to_path_buf(),
+            holder: read_pid_file_opt(pid_file_path).ok().flatten().map(|pf| pf.pid),
         }
+        .into()),
     }
 }
 
@@ -464,10 +495,14 @@ fn spawn_executor_presence_tick_loop(
 /// Unix behaviour is byte-identical to the pre-Windows implementation:
 /// SIGTERM and SIGINT, installed with the same contexts, reported with the
 /// same two strings.
+///
+/// A daemon bound to a test run ([`super::test_run_binding`]) also takes the
+/// release of that binding as a shutdown request, on every platform.
 #[cfg(unix)]
 struct ShutdownSignals {
     sigterm: tokio::signal::unix::Signal,
     sigint: tokio::signal::unix::Signal,
+    test_run: Option<super::test_run_binding::TestRunRelease>,
 }
 
 #[cfg(unix)]
@@ -477,6 +512,7 @@ impl ShutdownSignals {
         Ok(Self {
             sigterm: signal(SignalKind::terminate()).context("install SIGTERM handler")?,
             sigint: signal(SignalKind::interrupt()).context("install SIGINT handler")?,
+            test_run: None,
         })
     }
 
@@ -484,7 +520,18 @@ impl ShutdownSignals {
         tokio::select! {
             _ = self.sigterm.recv() => "SIGTERM",
             _ = self.sigint.recv() => "SIGINT",
+            reason = test_run_released(self.test_run.as_ref()) => reason,
         }
+    }
+}
+
+/// The release of a test-run binding, or never without one.
+async fn test_run_released(
+    release: Option<&super::test_run_binding::TestRunRelease>,
+) -> &'static str {
+    match release {
+        Some(release) => release.released().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -516,6 +563,7 @@ struct ShutdownSignals {
     ctrl_close: tokio::signal::windows::CtrlClose,
     ctrl_logoff: tokio::signal::windows::CtrlLogoff,
     ctrl_shutdown: tokio::signal::windows::CtrlShutdown,
+    test_run: Option<super::test_run_binding::TestRunRelease>,
 }
 
 #[cfg(windows)]
@@ -528,6 +576,7 @@ impl ShutdownSignals {
             ctrl_close: ctrl_close().context("install CTRL_CLOSE_EVENT handler")?,
             ctrl_logoff: ctrl_logoff().context("install CTRL_LOGOFF_EVENT handler")?,
             ctrl_shutdown: ctrl_shutdown().context("install CTRL_SHUTDOWN_EVENT handler")?,
+            test_run: None,
         })
     }
 
@@ -538,6 +587,7 @@ impl ShutdownSignals {
             _ = self.ctrl_close.recv() => "CTRL_CLOSE_EVENT",
             _ = self.ctrl_logoff.recv() => "CTRL_LOGOFF_EVENT",
             _ = self.ctrl_shutdown.recv() => "CTRL_SHUTDOWN_EVENT",
+            reason = test_run_released(self.test_run.as_ref()) => reason,
         }
     }
 }
@@ -650,7 +700,156 @@ fn reconcile_startup_image_artifacts(
     })
 }
 
+/// Whether the local resource reconciler runs (`AH_FS_RECONCILE_ENABLED`,
+/// default on).
+fn fs_reconcile_enabled() -> bool {
+    std::env::var(ah_fs_snapshots::reestablish::FS_RECONCILE_ENABLED_ENV)
+        .ok()
+        .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true)
+}
+
+/// Start the LOCAL resource reconciler (Task-Resource-Management M3/M4/M10)
+/// in the background and return its task. `None` when it is disabled.
+///
+/// The engine and providers live in `ah-fs-snapshots` (the crate that sees
+/// both the provider contract and the ledger); this entry point links them.
+/// The task opens the daemon database, runs the startup re-establishment pass
+/// (re-mount/re-attach durable branches, reap intents whose on-disk data is
+/// gone), the startup reconcile pass and the cleanup-candidate publish, then
+/// the background full inventory and the periodic loop, in that order.
+///
+/// None of it is awaited before the PID file is written. Those passes do work
+/// per ledger row — existence probes, lease renewals, re-establishment, reaps
+/// — and every one of them is a substrate command (`zfs list`, `zfs set` via
+/// the privileged daemon, a mount). On a busy host with a large ledger and a
+/// loaded pool they took longer than the hot-upgrade coordinator's 600 s
+/// backstop, with the daemon unreachable all that time (issue
+/// `2026-10-29-hot-upgrade-successor-stuck-starting`). Accepting connections
+/// needs none of it: new launches create their own intents, a resumed session
+/// re-mounts its branch on demand, and the periodic pass already runs while
+/// the daemon serves (`specs/Task-Resource-Management.md` § 7). All passes are
+/// best-effort: a substrate or database error is logged, never fatal.
+fn spawn_local_resource_reconciler() -> Option<tokio::task::JoinHandle<()>> {
+    if !fs_reconcile_enabled() {
+        info!(
+            "Task-Resource-Management: local resource reconciler disabled via AH_FS_RECONCILE_ENABLED"
+        );
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        let fs_db_path = ah_server::recorder::default_daemon_db_path();
+        if let Some(parent) = fs_db_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let fs_db_url = format!("sqlite:{}", fs_db_path.to_string_lossy());
+        let db = match ah_local_db::Database::open(&fs_db_url, &Default::default()).await {
+            Ok(db) => db,
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "Task-Resource-Management: could not open the daemon DB; local resource \
+                     reconciler not started"
+                );
+                return;
+            }
+        };
+        let deployment_id =
+            std::env::var("AH_DEPLOYMENT_ID").unwrap_or_else(|_| "ah-local".to_string());
+        let interval_secs = std::env::var("AH_FS_RECONCILE_INTERVAL_SECS")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(300);
+        let config = ah_fs_snapshots::reconciler::ReconcileConfig::new(deployment_id);
+        // The cloned pool is an Arc-backed handle that keeps the file-backed
+        // connections alive after `db` drops.
+        let pool = db.pool().clone();
+        // M10: passing the daemon DB URL turns on the cleanup inbox publish +
+        // response-consumer loop, in the same store the REST inbox serves.
+        // M16: a control-transport BranchControl gives the reconciler an
+        // inventory of logical AgentHarborFS branches; it lists nothing when
+        // no AgentHarborFS control plane is mounted.
+        let branch_control: std::sync::Arc<dyn ah_fs_snapshots::resource_provider::BranchControl> =
+            std::sync::Arc::new(crate::agent::branch::TransportBranchControl::new(None));
+        let started = Instant::now();
+        // Returns once the startup passes are done; the periodic loop it
+        // spawns keeps running detached, as before.
+        let _periodic = ah_fs_snapshots::reestablish::spawn_local_reconciler(
+            pool,
+            config,
+            Duration::from_secs(interval_secs.max(1)),
+            Some(fs_db_url),
+            Some(branch_control),
+        )
+        .await;
+        info!(
+            interval_secs,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Task-Resource-Management M3/M4/M10: startup re-establishment + reconcile + \
+             cleanup-candidate publish complete (in the background); periodic reaper running"
+        );
+    }))
+}
+
+/// Whether this daemon holds the machine's reverse stream on each connected
+/// server (`GET /api/v1/daemon-channel`).
+///
+/// Every session of the machine registers under one device id, and a server
+/// keeps one reverse stream per device, a newer one replacing the older. So
+/// only the user's primary daemon holds it: the one on the default ACP socket
+/// that auto-daemonization starts, in an environment that does not isolate its
+/// state. A secondary daemon, on a custom `--acp-uds` or an isolated state root,
+/// would replace the primary's stream, and be replaced by it in turn.
+fn holds_reverse_stream(acp_sock: Option<&Path>, default_acp_sock: &Path, isolated: bool) -> bool {
+    !isolated && acp_sock == Some(default_acp_sock)
+}
+
+/// Whether this daemon's environment gives it state of its own, apart from the
+/// user's primary daemon: an `AH_HOME` or `AH_SOCKET_DIR`, or a dev-mode worktree
+/// of a `dev` build (a `release` build never takes the worktree suffix).
+fn daemon_is_isolated() -> bool {
+    std::env::var_os("AH_HOME").is_some()
+        || std::env::var_os("AH_SOCKET_DIR").is_some()
+        || ah_domain_types::workspace::get_worktree_suffix().is_some()
+}
+
+/// The daemon every registration with a connected server names
+/// (`specs/Fleet-Observability.md` D6, operator decision of 2026-11-04): the
+/// version `ah --version` prints, the commit the build embeds (none for a
+/// build that embeds no `GIT_SHA`), and which daemon of the machine this is.
+///
+/// `primary` is the machine's primary daemon, the one that holds the reverse
+/// stream ([`holds_reverse_stream`]); any other daemon names its worktree
+/// suffix, or `isolated` when it has none (an `AH_HOME`, an `AH_SOCKET_DIR`
+/// or a custom `--acp-uds`), so it is never mistaken for the primary one.
+fn registered_daemon(primary: bool) -> ah_rest_api_contract::DirectSessionDaemon {
+    let commit = crate::version::GIT_SHA;
+    ah_rest_api_contract::DirectSessionDaemon {
+        version: Some(ah_rest_api_contract::daemon_version(
+            &crate::version::version_string(),
+        )),
+        commit: (!commit.is_empty()).then(|| commit.to_string()),
+        instance: Some(ah_rest_api_contract::daemon_instance(
+            ah_domain_types::workspace::get_worktree_suffix().as_deref(),
+            !primary,
+        )),
+    }
+    .sanitized()
+}
+
+/// Run the unified per-user server until it shuts down.
+///
+/// The body is boxed: its future is very large (it holds every listener,
+/// pool and background service of the daemon across its awaits), and every
+/// caller that awaits it inline — `ah daemon serve`, `ah server start`, and
+/// through them the whole `ah` command dispatch — would otherwise carry that
+/// state in its own frame, on the 16 MiB entrypoint stack every `ah` command
+/// runs on (`ah_core::async_entrypoint`).
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
+    Box::pin(run_unified_server_inner(config)).await
+}
+
+async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // Install shutdown handlers FIRST, before any other work. The B5
     // `sigterm_triggers_graceful_shutdown` integration test can send
     // SIGTERM to the test process within ~40 ms of spawning the daemon,
@@ -677,7 +876,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         recordings_dir,
         remote_server,
         target_tokens_per_sec,
-        idle_timeout_secs,
+        idle_shutdown,
         upgrade_from,
         svid_issuer,
         executor_presence,
@@ -700,6 +899,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // the device daemon's sync worker (started beside the scheduler) and
     // served by the REST list and stream as `sync_status`. Empty in a server.
     let account_limits_sync = ah_rest_server::account_limits::sync::SyncStatusHandle::default();
+    // Self-Hosted-Fleet M14: the REST API's view of the connected servers
+    // (the local WebUI's fleet target and executor picker, and a task
+    // created on a server through this daemon). The upstream broker starts
+    // after the REST server and is installed into this shared handle then.
+    let fleet_upstream = ah_rest_server::fleet_upstream::FleetUpstreamSlot::default();
 
     // Convert to absolute paths so the PID file always records canonical
     // locations (consumers of `control_sock` should not need to know our cwd).
@@ -709,6 +913,16 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
 
     ah_server::paths::ensure_parent_dir(&pid_file_path)
         .with_context(|| format!("creating parent dir for {}", pid_file_path.display()))?;
+    // A daemon started under the test harness ends with its test-suite run
+    // and its test's home (`daemon::test_run_binding`). Armed before anything
+    // slow, so a daemon whose test is gone during its startup still goes;
+    // held until this function returns. Nothing is watched in production.
+    let _test_run_watch = super::test_run_binding::TestRunBinding::from_process_env(&pid_file_path)
+        .map(|binding| {
+            let watch = binding.watch();
+            shutdown_signals.test_run = Some(watch.release());
+            watch
+        });
     ah_server::paths::ensure_parent_dir(&control_sock_path)
         .with_context(|| format!("creating parent dir for {}", control_sock_path.display()))?;
     if let Some(acp) = acp_sock_path.as_ref() {
@@ -727,26 +941,108 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // could not see the first daemon's pid removed its PID file. A hot-upgrade
     // successor takes the lock after its predecessor drains (below).
     let is_upgrade_successor = upgrade_from.as_deref() == Some(pid_file_path.as_path());
+    // Names every step between here and the PID file in the log and, for a
+    // committed hot-upgrade successor, in the hand-over record.
+    let mut startup = StartupProgress::new();
+    startup.step("taking the daemon instance lock");
     let mut instance_lock = if is_upgrade_successor {
         None
     } else {
         Some(acquire_daemon_instance_lock(&pid_file_path, DAEMON_INSTANCE_LOCK_WAIT).await?)
     };
 
+    // Hot-upgrade successor bookkeeping: once this successor commits the
+    // hand-over, a guard records `failed-after-commit` in the hand-over record
+    // if startup then fails before the PID file is published, so the
+    // coordinator can report precisely. Defused (and `serving` recorded) when
+    // the PID file is written.
+    let mut handover_failure_guard: Option<
+        scopeguard::ScopeGuard<SuccessorHandover, fn(SuccessorHandover)>,
+    > = None;
+
     // Reject startup if a live daemon already owns the PID file unless this
     // process is explicitly a hot-upgrade successor for that PID file.
     if let Some(existing) = read_pid_file_opt(&pid_file_path)? {
         if is_pid_alive(existing.pid) {
             if upgrade_from.as_deref() == Some(pid_file_path.as_path()) {
-                validate_upgrade_before_drain()?;
-                if should_fail_upgrade_before_drain() {
-                    bail!("daemon hot-upgrade fault injection: failing before old daemon drain");
+                // Phase 1 — prepare (specs/Daemon-Hot-Upgrades.md § Current
+                // implementation). Nothing here is observable by the
+                // predecessor: no PID-file or socket change, and no database
+                // open, because opening the daemon DB migrates it and a
+                // migration this build adds is one the predecessor's build
+                // refuses on its next start (DBISO-AREQ1). If the coordinator
+                // gives up during this phase it kills us and the predecessor
+                // keeps serving untouched.
+                let handover = SuccessorHandover::new(&pid_file_path, existing.pid);
+                handover.begin();
+                let prepared = async {
+                    validate_upgrade_before_drain()?;
+                    if should_fail_upgrade_before_drain() {
+                        bail!(
+                            "daemon hot-upgrade fault injection: failing before old daemon drain"
+                        );
+                    }
+                    test_prepare_delay_if_requested().await
                 }
+                .await;
+                if let Err(err) = prepared {
+                    handover.record(HandoverPhase::FailedBeforeCommit, Some(format!("{err:#}")));
+                    return Err(err);
+                }
+
+                // Phase 2 — commit: ask the predecessor to drain and record
+                // the outcome (`committed` only once the signal was delivered),
+                // atomically with respect to a coordinator abort. A failed
+                // signal fails the hand-over before commit and the predecessor
+                // keeps serving. From here on this process must take over; it
+                // never gives up on a predecessor that is already shutting
+                // down.
+                handover.commit(|| send_drain_signal(existing.pid))?;
+                handover_failure_guard = Some(scopeguard::guard(
+                    handover.clone(),
+                    mark_handover_failed_after_commit as fn(SuccessorHandover),
+                ));
+
+                // Phase 3 — bounded drain. A predecessor of this build exits
+                // within its shutdown watchdog deadline; one that overruns the
+                // drain timeout (an older build with an unbounded shutdown) is
+                // force-terminated, so the hand-over always completes.
+                handover.record(HandoverPhase::Draining, None);
+                wait_for_predecessor_release(
+                    existing.pid,
+                    &pid_file_path,
+                    duration_secs_from_env(
+                        UPGRADE_DRAIN_TIMEOUT_ENV,
+                        DEFAULT_UPGRADE_DRAIN_TIMEOUT,
+                    ),
+                    &handover,
+                )
+                .await?;
+                startup.step("taking the instance lock the predecessor released");
+                // Take the instance lock the predecessor just released before
+                // anything slow (the database open and migration below, the
+                // cold start). Clients treat a held lock as a running daemon,
+                // so this keeps one that finds no PID file meanwhile — a
+                // recorder reconnecting, a CLI command — from auto-spawning a
+                // second daemon that would win the lock from this successor.
+                instance_lock = Some(
+                    acquire_daemon_instance_lock(
+                        &pid_file_path,
+                        ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
+                    )
+                    .await?,
+                );
+                // From here until the PID file, `starting` names the step.
+                startup.step(
+                    "publishing the salvage-window extension (opens and migrates the daemon database)",
+                );
+                startup.report_into(handover.clone());
 
                 // Durable-Execution-State-and-HA M6 (§6) — coordinated upgrade.
                 // A hot upgrade is a PLANNED crash: the reconciler must NOT reap
                 // a `running` cloud-session lease just because the daemon is
-                // bouncing. BEFORE we drain the predecessor, publish this
+                // bouncing. Right after the predecessor has drained (and before
+                // this successor's reconciler starts), publish this
                 // successor's version in `server_nodes` AND extend the salvage
                 // window (durably, in DB time) for the drain interval, so the
                 // successor's reconciler startup pass salvages still-reachable
@@ -802,22 +1098,12 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                     }
                 }
 
-                // Generous drain budget: the outgoing daemon must finish
-                // in-flight requests + flush recordings before exiting, which
-                // under heavy load takes well over 10s while still making
-                // progress. A tight budget aborts a hot upgrade that would
-                // otherwise succeed.
-                request_upgrade_drain(
-                    existing.pid,
-                    &pid_file_path,
-                    ah_server::client::DEFAULT_DAEMON_DISCOVERY_TIMEOUT,
-                )
-                .await?;
                 if let Ok(raw) = std::env::var("AH_DAEMON_UPGRADE_REBIND_DELAY_MS") {
                     let delay_ms = raw
                         .parse::<u64>()
                         .with_context(|| "parsing AH_DAEMON_UPGRADE_REBIND_DELAY_MS")?;
                     if delay_ms > 0 {
+                        startup.step("test hook: delaying the rebind");
                         info!(
                             delay_ms,
                             "delaying daemon rebind for deterministic hot-upgrade tests"
@@ -852,7 +1138,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             .await?,
         );
     }
-    let _instance_lock = instance_lock;
+    // Held for the daemon's whole life and released explicitly at the end of
+    // the shutdown sequence, right after the PID file (see below).
+    let instance_lock_guard = instance_lock;
 
     // Pre-clean any stale sockets so `lifecycle::bind_paths` can bind
     // without racing against itself; `bind_paths` also clears them but
@@ -865,6 +1153,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         remove_stale_socket_file(tm);
     }
 
+    startup.step("reading the REST API keys");
     // M8: shared tray-metrics aggregator. Constructed once and shared
     // between the recording aggregator (producer) and the REST server's
     // AppState (consumer). When the daemon runs without recording, we
@@ -901,95 +1190,29 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // an ACP client that registers for prompts on `task_manager_sock` lands in
     // the registry `ah session prompt` delivers through. `None` without REST,
     // in which case the aggregator refuses such a registration.
+    // Self-Hosted-Fleet M20: the REST state the daemon answers a connected
+    // server's attach and diff requests from. `None` without REST.
+    let mut direct_upstream_state: Option<ah_rest_server::state::AppState> = None;
     let mut prompt_subscriber_controller: Option<
         Arc<dyn ah_rest_server::dependencies::TaskController>,
     > = None;
 
-    // Task-Resource-Management M3/M4: the LOCAL resource reconciler + reboot
-    // re-establishment. This is the concrete daemon-lifecycle wiring the M3
-    // pass primitive (`Reconciler::reconcile_once`) and the M4 re-establishment
-    // pass (`Reconciler::reestablish_once`) were factored to accept: it runs the
-    // startup re-establishment pass (re-mount/re-attach durable branches, reap
-    // intents whose on-disk data is gone) AND the startup reconcile pass BEFORE
-    // any work-serving surface is spawned — before the REST server binds/serves,
-    // before any socket is bound, and before the accept loop starts — i.e. the
-    // startup passes are AWAITED before the daemon serves new work. Only then is
-    // the periodic reconcile spawned on a timer. The engine + providers live in
-    // `ah-fs-snapshots` (the crate that can see both the M2 provider contract and
-    // the M1 ledger; the daemon crate cannot, because
-    // `ah-fs-snapshots -> ah-fs-snapshots-daemon` already exists), and this
-    // ah-cli entry point links them. All passes are best-effort: a substrate/DB
-    // error is logged and never blocks daemon startup. Opt out via
-    // `AH_FS_RECONCILE_ENABLED=0`.
-    {
-        let fs_reconcile_enabled = std::env::var("AH_FS_RECONCILE_ENABLED")
-            .ok()
-            .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
-            .unwrap_or(true);
-        if !fs_reconcile_enabled {
-            info!(
-                "Task-Resource-Management: local resource reconciler disabled via \
-                 AH_FS_RECONCILE_ENABLED"
-            );
-        } else {
-            let fs_db_path = ah_server::recorder::default_daemon_db_path();
-            if let Some(parent) = fs_db_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let fs_db_url = format!("sqlite:{}", fs_db_path.to_string_lossy());
-            match ah_local_db::Database::open(&fs_db_url, &Default::default()).await {
-                Ok(db) => {
-                    let deployment_id = std::env::var("AH_DEPLOYMENT_ID")
-                        .unwrap_or_else(|_| "ah-local".to_string());
-                    let interval_secs = std::env::var("AH_FS_RECONCILE_INTERVAL_SECS")
-                        .ok()
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(300);
-                    let config = ah_fs_snapshots::reconciler::ReconcileConfig::new(deployment_id);
-                    // The cloned pool is an Arc-backed handle that keeps the
-                    // file-backed connections alive after `db` drops — same
-                    // pattern the M3/M4/M5 HA workers above use.
-                    let pool = db.pool().clone();
-                    // M10: the level-triggered cleanup inbox loop publishes into
-                    // the SAME on-disk store the REST notification inbox serves
-                    // (the daemon DB file), scoped to the local single-user
-                    // tenant/recipient. Passing the URL turns on the publish +
-                    // response-consumer loop inside `spawn_local_reconciler`.
-                    // M16: inject a control-transport BranchControl so the
-                    // reconciler gains a first-class inventory of *logical*
-                    // AgentHarborFS branches (which the path-based FSKit/FUSE
-                    // inventories cannot see). Uses the default mount; lists
-                    // gracefully (empty) when no AgentHarborFS control plane is up.
-                    let branch_control: std::sync::Arc<
-                        dyn ah_fs_snapshots::resource_provider::BranchControl,
-                    > = std::sync::Arc::new(crate::agent::branch::TransportBranchControl::new(
-                        None,
-                    ));
-                    let _periodic = ah_fs_snapshots::reestablish::spawn_local_reconciler(
-                        pool,
-                        config,
-                        Duration::from_secs(interval_secs.max(1)),
-                        Some(fs_db_url.clone()),
-                        Some(branch_control),
-                    )
-                    .await;
-                    info!(
-                        interval_secs,
-                        "Task-Resource-Management M3/M4/M10: startup re-establishment + reconcile \
-                         + cleanup-candidate publish complete (before serving new work); periodic \
-                         reaper running"
-                    );
-                }
-                Err(err) => {
-                    warn!(
-                        error = %err,
-                        "Task-Resource-Management: could not open the daemon DB; local resource \
-                         reconciler not started"
-                    );
-                }
-            }
-        }
-    }
+    // Task-Resource-Management M3/M4/M10: the LOCAL resource reconciler. Its
+    // startup passes run in the background and are NOT awaited before the PID
+    // file is written (see `spawn_local_resource_reconciler`).
+    startup.step("local resource reconciler (background)");
+    let _fs_reconciler = spawn_local_resource_reconciler();
+
+    // The leak GC (`specs/Task-Resource-Management.md` § "Owner death and the
+    // leak GC"): periodically end this user's orphaned sandboxes and destroy
+    // the Agent Harbor ZFS objects its owner registry attributes to a dead
+    // owner past the retention bounds. It covers what the ledger reconciler
+    // above cannot: objects whose ledger was a deleted test database, and
+    // retained snapshots, which the reconciler never reaps. Detached; the
+    // first pass runs one interval after startup. `AH_LEAK_GC_ENABLED=0`
+    // turns it off.
+    #[cfg(unix)]
+    let _leak_gc = crate::leak_sweeper::spawn_periodic();
 
     // Federated-Remote-Daemon M1: one persistent, authenticated upstream
     // connection per enabled `[servers.<name>]` entry (`specs/Remote-Mode.md`
@@ -1023,6 +1246,25 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // Detached: the task ends with the runtime when the daemon exits.
         let _sender = crate::breakage_reports_cmd::spawn_daemon_sender(Arc::clone(service));
     }
+    // Federated-Remote-Daemon M3: the session routing table calls a session
+    // local when the store behind this daemon's REST API holds it — the store
+    // the CLI's local path reads. `None` without a REST server.
+    let mut local_session_store: Option<Arc<dyn ah_rest_server::models::SessionStore>> = None;
+    // The REST executor, whose running sessions hold the daemon up past its
+    // idle timer: they end with the daemon. `None` without a REST server.
+    let mut idle_session_controller: Option<Arc<dyn ah_rest_server::dependencies::TaskController>> =
+        None;
+    // The executors this daemon's fleet listener and REST stack track (the
+    // VM-session path starts it with `--fleet-listen`). Fleet traffic never
+    // touches the IPC sockets or the REST middleware, so a tracked executor
+    // holds the idle timer itself. The REST stack's registry is the shared one
+    // when the caller passed one in, and its own otherwise.
+    let mut idle_executor_presence = executor_presence.clone();
+    // Every IPC connection and REST request is recorded here; the idle
+    // watcher (Phase 5) reads it (Auto-Daemonization.md §_Activity and idle
+    // shutdown_).
+    let activity = crate::daemon::idle::DaemonActivity::new();
+    startup.step("binding the REST listener and building the REST stack");
     let (rest_endpoint, rest_join, rest_started_at, credential_minters) = if no_rest {
         (None, None, None, None)
     } else {
@@ -1063,6 +1305,10 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // in the set every sandbox hides
         // (`ah_domain_types::agent_harbor_state`).
         let step_up_factors_path = daemon_db_path.with_file_name("step-up-factors.json");
+        let webui_password_path =
+            ah_rest_server::webui_password::password_file_beside(&daemon_db_path);
+        let webui_passkey_path =
+            ah_rest_server::webui_passkey::passkey_file_beside(&daemon_db_path);
         let database_path = daemon_db_path.to_string_lossy().into_owned();
         // M2: keep a copy for the cloud VM lease-store launcher install
         // below — `database_path` itself is moved into the ServerConfig.
@@ -1073,6 +1319,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // so it runs on every start; it never fails the daemon.
         crate::daemon::account_limits_import::spawn_legacy_import(daemon_db_path.clone());
 
+        startup.step("marking stale persisted sessions stopped");
         if reconcile_stale_sessions_on_startup {
             let db_url = format!("sqlite:{database_path}");
             let db = ah_local_db::Database::open(&db_url, &Default::default()).await.with_context(
@@ -1082,14 +1329,43 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             let (failed_vm_sessions, stopped_sessions) = {
                 let tenant = ah_local_db::TenantContext::default();
                 let session_store = ah_local_db::SessionStore::new(db.pool(), &tenant);
+                // First, a `running` row whose event log says the session
+                // ended (a server stopped between the two writes) takes that
+                // end, so the marking below does not make a finished session
+                // Dormant (`ah_rest_server::startup_reconciliation`).
+                let settled_sessions =
+                    ah_rest_server::startup_reconciliation::settle_running_sessions_whose_events_ended(
+                        db.pool(),
+                        &tenant,
+                    )
+                    .await
+                    .context("settling persisted running sessions whose event logs ended")?;
+                if settled_sessions > 0 {
+                    info!(
+                        settled_sessions,
+                        "settled persisted running sessions whose event logs had ended"
+                    );
+                }
                 let failed_vm_sessions = session_store
                     .mark_active_vm_sessions_failed(&ended_at)
                     .await
                     .context("marking stale persisted VM sessions failed")?;
-                let stopped_sessions = session_store
-                    .mark_running_sessions_stopped(&ended_at)
-                    .await
-                    .context("marking stale persisted running sessions stopped")?;
+                // A row whose recording still awaits its recorder is left to
+                // the recording aggregator's grace-aware reconciliation, which
+                // stops it only if no recorder returns and adopts it if one
+                // does (Auto-Daemonization.md § Foreground reconnection).
+                let aggregated_recordings = task_manager_sock_path.as_ref().map(|_| {
+                    recordings_dir
+                        .clone()
+                        .unwrap_or_else(ah_server::recorder::default_recordings_dir)
+                });
+                let stopped_sessions = mark_stale_persisted_running_sessions_stopped(
+                    db.pool(),
+                    &tenant,
+                    aggregated_recordings.as_deref(),
+                    &ended_at,
+                )
+                .await?;
                 (failed_vm_sessions, stopped_sessions)
             };
             reconcile_startup_image_artifacts(&db).await;
@@ -1165,6 +1441,12 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             recordings_dir: recordings_dir
                 .clone()
                 .or_else(|| Some(ah_server::recorder::default_recordings_dir())),
+            // Where the sessions this daemon launches write `recording.ahr`;
+            // not `recordings_dir` unless AH_HOME makes them one.
+            local_recordings_dir: ah_core::AgentExecutor::get_recordings_dir().ok(),
+            // Index recordings as they are uploaded (Fleet-Session-Archive.md
+            // §4), under the history key this server configures below.
+            index_recordings_on_upload: true,
             database_path,
             token_encryption_key_path,
             public_base_url,
@@ -1173,7 +1455,12 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             recording_upload_tokens,
             chat_history_key_storage: crate::chat_history_cmd::configured_history_key_storage(),
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
+            inbox: configured_inbox_settings(),
             step_up_factors_path: Some(step_up_factors_path),
+            // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
+            // database (`ah server set-password` writes the same file).
+            webui_password_path: Some(webui_password_path),
+            webui_sign_in: crate::webui_sign_in::configured_webui_sign_in(webui_passkey_path),
             // SDS9: the Apple Messages history adapter reads its foreign store
             // through this binary's `ah history read-apple-messages`, in a
             // process that never holds the history key.
@@ -1203,7 +1490,13 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             // Account limits (AL11): installed below once the scheduler runs.
             account_limits_manual_refresh: account_limits_manual_refresh.clone(),
             account_limits_sync: account_limits_sync.clone(),
+            // Account limits (AL40): a device daemon answers the account limits
+            // reads through its hub (the `sync-server`), with its own store as
+            // the marked fallback; a server (the hub itself) serves its store.
+            account_limits_hub: account_limits_scheduler
+                .then(crate::daemon::account_limits_sync::hub_relay_setup),
             breakage_reports: breakage_reports.clone(),
+            fleet_upstream: fleet_upstream.clone(),
             ..ah_rest_server::ServerConfig::default()
         }
         .with_auth_env_fallbacks(env_jwt_secret.clone(), env_api_key.clone())
@@ -1231,6 +1524,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // behaves the same under `ah server start`.
         server_config.platform.apply_executor_env_overrides();
 
+        startup.step("REST server dependencies (database, background workers)");
         let deps =
             ah_rest_server::dependencies::DefaultServerDependencies::new(server_config.clone())
                 .await
@@ -1316,6 +1610,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         if let Some(shared_hosts) = host_registry.clone() {
             state.host_registry = shared_hosts;
         }
+        startup.step("executor presence and service activator");
         let presence_tick_interval = resolve_presence_tick_interval();
         let _presence_tick_loop = spawn_executor_presence_tick_loop(
             state.executor_presence.clone(),
@@ -1411,6 +1706,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             ),
         );
 
+        startup.step("VM and devcontainer session launchers");
         // LR3: install the production Tart-backed VM session launcher
         // so the new `POST /api/v1/vm-sessions/launch` endpoint can
         // stage the BI1 share + boot a Tart VM in-process. The
@@ -1596,6 +1892,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // startup reconcile (R4: free every job a previous daemon instance
         // left live) before the REST server accepts launches. A failure only
         // disables the endpoints (501), never the daemon.
+        startup.step("sandbox-job manager (frees jobs a previous daemon left live)");
         match crate::sandbox_jobs::open_daemon_manager().await {
             Ok(manager) => {
                 tracing::info!(?manager, "AH2 sandbox-job manager installed");
@@ -1607,6 +1904,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             ),
         }
 
+        startup.step("durable-execution workers and the admission gate");
         // Durable-Execution-State-and-HA M8 (§4): construct the per-workload DB
         // connection budgets + the DB-saturation-keyed admission gate ONCE, and
         // share them across the operations worker, command poller, reconciler,
@@ -1711,6 +2009,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }
         };
 
+        startup.step("cloud-lease reconciler startup pass");
         // Durable-Execution-State-and-HA M3: run the reconciler/reaper
         // STARTUP PASS before the REST server begins admitting new launches,
         // then spawn the periodic loop. The startup pass re-establishes the
@@ -1744,6 +2043,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                         Duration::from_secs(interval_secs.max(1)),
                         Some(db_budget.clone()),
                         state.sandbox_jobs.clone(),
+                        Duration::from_secs(state.config.platform.max_session_lifetime_secs()),
                     )
                     .await;
                     tracing::info!(
@@ -1760,6 +2060,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }
         }
 
+        startup.step(
+            "durable-execution background workers (presence checkpoint, outbox, command dispatch)",
+        );
         // Durable-Execution-State-and-HA M8d (§4): keep transient executor
         // health OFF the OLTP hot path. Heartbeats only ever mutate the
         // in-memory `ExecutorPresenceRegistry`; the ONLY presence write the
@@ -2184,9 +2487,17 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }
         }
 
+        // Self-Hosted-Fleet M20: the daemon serves its sessions to every
+        // connected server from this same state (`direct_upstream`).
+        direct_upstream_state = Some(state.clone());
+        local_session_store = Some(Arc::clone(&state.session_store));
+        idle_session_controller = state.task_controller.clone();
+        idle_executor_presence = Some(state.executor_presence.clone());
+        startup.step("constructing the REST server");
         let server = ah_rest_server::Server::with_state(server_config, state)
             .await
-            .context("constructing ah_rest_server::Server")?;
+            .context("constructing ah_rest_server::Server")?
+            .with_request_activity(Arc::new(activity.clone()));
         let join = tokio::spawn(async move {
             let bound_server = server
                 .bind_with_listener(rest_listener)
@@ -2214,8 +2525,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
 
     let pid_started_at = rest_started_at.clone().unwrap_or_else(|| Utc::now().to_rfc3339());
 
-    let idle_timeout = Duration::from_secs(idle_timeout_secs);
-
+    startup.step("constructing the local task manager");
     // Phase 1: construct the LocalTaskManager BEFORE binding sockets
     // and BEFORE writing the PID file. Construction can take several
     // hundred milliseconds (tmux mux setup, recorder wiring, etc.) and
@@ -2236,12 +2546,17 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             mcp_config_path: None,
             tui_user_shell: None,
             snapshot_provider: None,
+            // The daemon lives as long as its sessions; it finishes their
+            // worktree removals itself and, at its next start, the ones a
+            // restart interrupted.
+            outlives_sessions: true,
         },
         ah_domain_types::MultiplexerType::Tmux,
     )
     .await
     .map_err(|e| anyhow::anyhow!("daemon failed to construct LocalTaskManager: {e}"))?;
 
+    startup.step("binding the IPC sockets");
     // Phase 2a: pre-bind every IPC listener. The bind step is
     // synchronous and fast; once past it, every advertised socket path
     // is guaranteed to exist on disk and the kernel will queue
@@ -2274,6 +2589,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     let mut pre_iter = pre_listeners.into_iter();
     let mut handlers: Vec<ah_server::lifecycle::BoundListenerWithHandler> = Vec::with_capacity(3);
 
+    startup.step("loading the configuration (autostart self-heal, fleet inputs)");
     // Load configuration once for autostart self-heal, fleet reconciliation,
     // and remote-server resolution (when a remote server is configured and the
     // user is logged in, an auto-spawned daemon enables session persistence and
@@ -2292,6 +2608,23 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             None
         }
     };
+    // `daemon.idle-timeout-secs`, unless `--idle-timeout` overrides it; `None`
+    // when this process never idles out. Read from the host's own layers only,
+    // not from a workspace the daemon's working directory may be in
+    // (Configuration.md); the configuration loaded above includes one.
+    let idle_window = match idle_shutdown {
+        crate::daemon::idle::IdleShutdownPolicy::Never => None,
+        policy => policy.window(crate::daemon::idle::host_resolved_config().as_ref()),
+    };
+    match idle_window {
+        Some(window) => info!(window_secs = window.as_secs(), "daemon idle shutdown armed"),
+        None => info!("daemon idle shutdown disabled"),
+    }
+    // Self-Hosted-Fleet M20: the M10 uploader below serves an explicit
+    // `--remote-server` only. A catalog server is served by `direct_upstream`
+    // over the upstream connection pool, which needs no `ah login`; giving
+    // the same server both would upload each session twice.
+    let explicit_remote_server = remote_server.is_some();
     let (remote_server, remote_server_access) =
         resolve_daemon_remote_server(remote_server, loaded_config.as_ref());
 
@@ -2321,6 +2654,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         }
     };
 
+    startup.step("fleet enrollment pool");
     // Fleet Connect M2: the per-user daemon owns this machine's membership in
     // the user's fleet (Auto-Daemonization.md §_Automatic fleet enrollment_).
     // It holds one connection loop per `source = "auto"` enrollment row, in the
@@ -2347,15 +2681,35 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         crate::server::enrollment_pool::EnrollmentPool::new(fleet_pool_config),
     );
     // The pool's own idle-shutdown ticker belongs to the enrollment daemon's
-    // lifecycle, not this one: the unified daemon has its own idle timeout and
-    // a second one racing it would tear the fleet down while the daemon still
-    // serves local work.
+    // lifecycle, not this one. In this daemon the dependency runs the other
+    // way: an active enrollment in this pool holds the daemon's own idle timer
+    // off (the `IdleHold` below), so the pool must never end itself for
+    // idleness either.
     fleet_pool
         .set_idle_policy(crate::server::enrollment_pool::IdlePolicy::disabled())
         .await;
 
     // Federated-Remote-Daemon M1: every observer is attached; connect.
     crate::daemon::server_pool::start(&server_pool, servers_catalog_path.clone());
+    // Federated-Remote-Daemon M2: follow every server's coarse lifecycle feed
+    // into the index of remote sessions, and elevate a remote session to its
+    // full event and PTY streams while a local surface subscribes to it. Both
+    // ride the pool's one connection per server.
+    let mut upstream = ah_server::upstream::UpstreamBroker::start(server_pool.clone());
+    // Federated-Remote-Daemon M3: route session commands — local when this
+    // daemon's REST store holds the session, else to its connected server.
+    if let Some(store) = local_session_store {
+        upstream = upstream.with_local_sessions(Arc::new(
+            ah_server::session_router::StoreSessionLookup(store),
+        ));
+    }
+    // Self-Hosted-Fleet M13: and attach a remote session's terminal for
+    // `ah session attach` with no `--server`, through the same transport an
+    // attach with `--server` uses, with the server's pooled credential.
+    upstream = upstream.with_terminal_opener(crate::session_attach::daemon_terminal_opener());
+    // Self-Hosted-Fleet M14: and serve the connected servers to the REST API,
+    // so the local WebUI launches on the fleet through this daemon.
+    fleet_upstream.install(Arc::new(upstream.clone()));
 
     let control_pre = pre_iter.next().expect("control_sock pre-bound listener must be present");
     let task_manager_for_loop = task_manager.clone();
@@ -2406,8 +2760,11 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // cross-machine leg (executor CONNECT over QUIC, M13e2) stays the documented
     // stub in `control_plane_wire`; this resolver only serves local sessions.
     let session_socket_resolver = build_session_socket_resolver();
-    // The handler closure below is `move`; keep `server_pool` for shutdown.
-    let server_pool_for_control = server_pool.clone();
+    // The handler closure below is `move`; keep `upstream` for shutdown.
+    let upstream_for_control = upstream.clone();
+    // GA7 / DMI-AREQ1: the desktop input service of this daemon, or none when
+    // it has no backend. Built once; each connection gets a handle.
+    let desktop_service_for_loop = crate::daemon::desktop_input::service_for_this_daemon();
     // SDS5: the handler is given the kernel's account of each peer, so the
     // control socket can mint UI credentials for attested peers only.
     handlers.push(
@@ -2418,12 +2775,14 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 let remote_workspace = remote_workspace_for_loop.clone();
                 let resolver = session_socket_resolver.clone();
                 let fleet = fleet_reconciler.clone();
-                let pool = server_pool_for_control.clone();
+                let upstream = upstream_for_control.clone();
+                let desktop = desktop_service_for_loop.clone();
                 let (ui_credential_minter, session_capability_minter) =
                     credential_minters.clone().unzip();
                 let control_peer =
                     ah_server::rpc::server::ControlPeer::new(peer, ui_credential_minter)
-                        .with_session_capability_minter(session_capability_minter);
+                        .with_session_capability_minter(session_capability_minter)
+                        .with_desktop_service(desktop);
                 async move {
                     if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
                         tm,
@@ -2432,7 +2791,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                         Some(resolver),
                         fleet,
                         control_peer,
-                        Some(pool),
+                        Some(upstream),
                     )
                     .await
                     {
@@ -2446,7 +2805,9 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     if acp_sock_path.is_some() {
         let acp_pre = pre_iter.next().expect("acp pre-bound listener must be present");
         let upstream = remote_server.as_deref().map(crate::acp::parse_upstream);
-        let idle_secs = idle_timeout_secs;
+        let idle_secs = idle_window
+            .map(|window| window.as_secs())
+            .unwrap_or(crate::daemon::idle::DEFAULT_IDLE_TIMEOUT_SECS);
         handlers.push(ah_server::lifecycle::BoundListenerWithHandler::new(
             acp_pre,
             move |stream| {
@@ -2462,7 +2823,13 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         ));
     }
 
+    startup.step("recording aggregator and upstream uploader");
     let mut shutdown_uploader: Option<ah_server::uploader::AhrUploader> = None;
+    // The recording aggregator, told when the shutdown begins (or this future
+    // is dropped, in an embedding process) that a recorder disconnect from
+    // then on stops no session (`RecordingAggregator::begin_shutdown`).
+    let mut shutdown_aggregator: Option<AggregatorShutdownOnDrop> = None;
+    let mut shutdown_direct_upstream: Option<ah_server::direct_upstream::DirectUpstream> = None;
     if task_manager_sock_path.is_some() {
         let tm_pre = pre_iter.next().expect("task-manager pre-bound listener must be present");
         let recordings_dir = recordings_dir
@@ -2481,7 +2848,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         // strictly REST-based.
         let self_rest_url =
             rest_endpoint.as_ref().map(|rest| format!("http://{}:{}", rest.host, rest.port));
-        let uploader = match remote_server.as_deref() {
+        let uploader = match remote_server.as_deref().filter(|_| explicit_remote_server) {
             Some(url) if Some(url) == self_rest_url.as_deref() => {
                 info!(
                     remote = %url,
@@ -2519,6 +2886,41 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             }
             _ => None,
         };
+        // Self-Hosted-Fleet M20 (Auto-Daemonization.md § AHR streaming
+        // upstream): every session that registers here is registered with,
+        // and streamed to, every enabled `[servers.<name>]` entry over the
+        // pool's one connection per server, and served to it over the
+        // reverse stream. Needs the REST state (for attach and diff) and
+        // this machine's device id (the sessions' origin).
+        let reverse_stream = holds_reverse_stream(
+            acp_sock_path.as_deref(),
+            &ah_acp_bridge::default_uds_path(),
+            daemon_is_isolated(),
+        );
+        if !reverse_stream {
+            info!(
+                "this daemon is not the machine's primary daemon; it does not hold the reverse stream to connected servers"
+            );
+        }
+        let direct_upstream = direct_upstream_state.clone().map(|state| {
+            ah_server::direct_upstream::DirectUpstream::start_resolving_device_id(
+                server_pool.clone(),
+                recordings_dir.clone(),
+                || {
+                    crate::daemon::account_limits_import::daemon_device_id()
+                        .map_err(|err| format!("{err:#}"))
+                },
+                Arc::new(ah_server::direct_upstream::AppStateLocalSessions::new(
+                    state,
+                )),
+                ah_server::direct_upstream::DirectUpstreamConfig {
+                    reverse_stream,
+                    daemon: registered_daemon(reverse_stream),
+                    ..ah_server::direct_upstream::DirectUpstreamConfig::default()
+                },
+            )
+        });
+        shutdown_direct_upstream = direct_upstream.clone();
         shutdown_uploader = uploader.clone();
         let aggregator =
             ah_server::recorder::RecordingAggregator::with_uploader_and_recordings_index(
@@ -2527,9 +2929,37 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
                 uploader,
                 recording_index_pool.clone(),
             )
-            .with_prompt_subscriber_controller(prompt_subscriber_controller.clone());
+            .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
+            .with_direct_upstream(direct_upstream);
+        // The sessions this start awaits, shown `reconnecting` over REST until
+        // their recorder registers (`specs/Live-Upgrades.md` OD-5).
+        let aggregator = match direct_upstream_state.as_ref() {
+            Some(state) => aggregator.with_reconnect_window(state.reconnect_window.clone()),
+            None => aggregator,
+        };
+        shutdown_aggregator = Some(AggregatorShutdownOnDrop(aggregator.clone()));
         if reconcile_stale_sessions_on_startup {
-            aggregator.spawn_startup_stale_recording_reconciliation();
+            // Once the grace period has told live sessions from the ones a
+            // previous daemon left behind, remove the Git worktrees the previous
+            // daemon's task manager still owed to the latter
+            // (Git-Based-Snapshots.md § Cleanup, "Task session worktrees").
+            // Non-fatal: a removal that fails stays recorded for the next start.
+            let task_manager = task_manager.clone();
+            aggregator.spawn_startup_stale_recording_reconciliation_then(
+                move |live_sessions| async move {
+                    match task_manager.reconcile_session_workspaces(&live_sessions).await {
+                        Ok(0) => {}
+                        Ok(removed) => info!(
+                            removed,
+                            "removed the workspaces of task sessions that ended before this daemon started"
+                        ),
+                        Err(error) => warn!(
+                            %error,
+                            "could not reconcile the workspaces a previous daemon's task sessions left behind"
+                        ),
+                    }
+                },
+            );
         }
         info!(
             path = %tm_pre.socket_path.display(),
@@ -2550,6 +2980,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         );
     }
 
+    startup.step("spawning the accept loop and publishing the PID file");
     // Phase 3: spawn the accept loop as a background tokio task BEFORE
     // writing the PID file. Once `tokio::spawn` returns, the spawned
     // task is scheduled and the accept loop will start consuming queued
@@ -2570,17 +3001,17 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // `PreBoundListeners` (so its `SocketCleanup` guards unlink the
     // socket files when the accept loop ends, regardless of how it
     // ended).
-    let daemon_handle = if rest_endpoint.is_some() {
-        tokio::spawn(ah_server::lifecycle::run_bound_with_handlers_without_idle(
-            handlers, pre_bound,
-        ))
-    } else {
-        tokio::spawn(ah_server::lifecycle::run_bound_with_handlers(
-            handlers,
-            pre_bound,
-            idle_timeout,
-        ))
-    };
+    //
+    // The accept loop runs no idle timer of its own: it would see only IPC
+    // accepts. Each connection is recorded as activity for as long as it is
+    // open, and the idle watcher (Phase 5) decides when the daemon is idle.
+    let handlers = handlers
+        .into_iter()
+        .map(|listener| crate::daemon::idle::hold_while_connected(listener, activity.clone()))
+        .collect();
+    let daemon_handle = tokio::spawn(ah_server::lifecycle::run_bound_with_handlers_without_idle(
+        handlers, pre_bound,
+    ));
 
     // Phase 4: write the PID file. At this point all three invariants
     // hold simultaneously:
@@ -2593,8 +3024,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     //     `wait_for_pid_file_with_rest`).
     let contents = DaemonPidFile {
         pid: std::process::id(),
-        version: std::env::var("AH_DAEMON_PAYLOAD_VERSION")
-            .unwrap_or_else(|_| env!("CARGO_PKG_VERSION").to_string()),
+        version: crate::daemon::own_payload_version(),
         started_at: pid_started_at.clone(),
         control_sock: control_sock_path.clone(),
         rest: rest_endpoint.clone(),
@@ -2609,6 +3039,13 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
     info!(path = %pid_file_path.display(), pid = contents.pid, "daemon PID file written");
+    // Stop reporting steps before `serving` is recorded, so nothing overwrites it.
+    startup.finish();
+    // A hot-upgrade successor has now taken over: record it for the
+    // coordinator and disarm the failed-after-commit guard.
+    if let Some(guard) = handover_failure_guard.take() {
+        scopeguard::ScopeGuard::into_inner(guard).record(HandoverPhase::Serving, None);
+    }
 
     // SC2 (B): write a backward-compat shim at the legacy
     // `daemon.pid` location so pre-SC2 clients that hard-coded the
@@ -2740,6 +3177,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         crate::daemon::account_limits_sync::start(
             &ah_server::recorder::default_daemon_db_path(),
             account_limits_sync.clone(),
+            account_limits_manual_refresh.clone(),
         )
         .await
     } else {
@@ -2758,10 +3196,16 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // * It runs through `reconcile_never_failing`, so an error is logged and
     //   recorded on the row rather than propagated. A machine with no network
     //   is a fully functional Agent Harbor install.
+    //
+    // The pass counts as activity while it runs: it is what brings up the
+    // enrollment that then holds the daemon up, and a short idle window must
+    // not end the daemon between the two.
     let fleet_startup_pass = fleet_context.clone().map(|ctx| {
         let pool = fleet_pool.clone();
+        let reconciling = activity.begin();
         tokio::spawn(async move {
             crate::fleet::reconcile_never_failing(&ctx, Some(&pool)).await;
+            drop(reconciling);
         })
     });
 
@@ -2782,6 +3226,81 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     let mut rest_handle =
         rest_join.unwrap_or_else(|| tokio::spawn(async { std::future::pending().await }));
     let mut rest_join_completed = false;
+    // Endpoints the shutdown watchdog releases if the shutdown sequence
+    // overruns its deadline (`daemon::shutdown`).
+    let owned_endpoints = OwnedEndpoints {
+        owner_pid: std::process::id(),
+        pid_file: pid_file_path.clone(),
+        extra_pid_files: legacy_shim_written
+            .then(|| legacy_pid_path.clone())
+            .into_iter()
+            .chain(webui_shim_path.clone())
+            .collect(),
+        sockets: std::iter::once(control_sock_path.clone())
+            .chain(acp_sock_path.clone())
+            .chain(task_manager_sock_path.clone())
+            .map(super::shutdown::OwnedSocket::bound)
+            .collect(),
+    };
+    // The idle watcher (Auto-Daemonization.md §_Activity and idle shutdown_).
+    // Open connections and requests are read from `activity`; the holds are
+    // the rest of "not idle": an executor its fleet listener tracks, a running
+    // session this daemon's REST executor launched, and an active fleet
+    // enrollment ("Enrolled stays up", product
+    // owner decision of 2026-11-04). A paused enrollment, or one whose loop has
+    // ended for good, does not hold.
+    let mut idle_holds: Vec<crate::daemon::idle::IdleHold> = Vec::with_capacity(3);
+    if let Some(presence) = idle_executor_presence.take() {
+        idle_holds.push(crate::daemon::idle::idle_hold(move || {
+            let presence = presence.clone();
+            async move {
+                presence
+                    .has_unreaped_executor()
+                    .await
+                    .then_some("an executor connected to the fleet listener")
+            }
+        }));
+    }
+    if let Some(controller) = idle_session_controller.take() {
+        idle_holds.push(crate::daemon::idle::idle_hold(move || {
+            let controller = controller.clone();
+            async move {
+                (controller.running_session_count().await > 0).then_some("a running session")
+            }
+        }));
+    }
+    {
+        let pool = fleet_pool.clone();
+        idle_holds.push(crate::daemon::idle::idle_hold(move || {
+            let pool = pool.clone();
+            async move { pool.has_active_enrollment().await.then_some("an active fleet enrollment") }
+        }));
+    }
+    let idle_activity = activity.clone();
+    let idle_watch = async move {
+        match idle_window {
+            Some(window) => {
+                crate::daemon::idle::wait_until_idle(&idle_activity, window, &idle_holds).await
+            }
+            None => std::future::pending().await,
+        }
+    };
+    tokio::pin!(idle_watch);
+    let mut idled_out = false;
+    let mut watchdog: Option<ShutdownWatchdog> = None;
+    super::displacement::spawn_test_child_if_requested();
+    // A daemon whose coordinates are taken over while it runs leaves once its
+    // children are gone, instead of running on unreachable beside its
+    // successor (`super::displacement`).
+    let displaced = async {
+        match instance_lock_guard.as_ref() {
+            Some(lock) => {
+                super::displacement::wait_until_displaced_and_idle(lock, pid_file_path.clone())
+                    .await
+            }
+            None => std::future::pending().await,
+        }
+    };
     let result = tokio::select! {
         join_res = &mut daemon_handle => {
             daemon_join_result(join_res)
@@ -2794,12 +3313,57 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         }
         signal = shutdown_signals.recv() => {
             info!(signal, "received shutdown signal; exiting daemon");
+            watchdog = Some(ShutdownWatchdog::arm(signal, owned_endpoints.clone(), 0));
+            daemon_handle.abort();
+            let _ = daemon_handle.await;
+            Ok(())
+        }
+        reason = displaced => {
+            warn!(%reason, "the displaced daemon has no children left; exiting");
+            watchdog = Some(ShutdownWatchdog::arm("displaced", owned_endpoints.clone(), 0));
+            daemon_handle.abort();
+            let _ = daemon_handle.await;
+            Ok(())
+        }
+        () = &mut idle_watch => {
+            idled_out = true;
             daemon_handle.abort();
             let _ = daemon_handle.await;
             Ok(())
         }
     };
+    // The shutdown has begun: recorders that lose their connection to it from
+    // now on lose it because this daemon goes away, not because their session
+    // ended. The next daemon decides about those sessions.
+    if let Some(aggregator) = shutdown_aggregator.as_ref() {
+        aggregator.0.begin_shutdown();
+    }
+    // Every exit path runs the shutdown sequence below under the watchdog, so
+    // it is bounded and each phase is reported (`daemon::shutdown`).
+    // A shutdown the daemon was asked for (a signal) ends with status 0 even
+    // when the watchdog cuts it short; one caused by a failure keeps a failing
+    // status, so a supervisor still sees (and restarts after) the failure.
+    // A signal can also end the daemon through another arm: the REST server
+    // reacts to SIGTERM itself and may finish first, which reports "REST
+    // server exited unexpectedly". The signal is then still pending on our
+    // handler (tokio delivers it to every registered stream); `timeout` polls
+    // the inner future once before it looks at the zero deadline.
+    let watchdog = match watchdog {
+        Some(watchdog) => watchdog,
+        None => {
+            let pending_signal =
+                tokio::time::timeout(Duration::ZERO, shutdown_signals.recv()).await.ok();
+            let (reason, exit_code) = match pending_signal {
+                Some(signal) => (signal, 0),
+                None if idled_out => ("idle-timeout", 0),
+                None if result.is_ok() => ("server-exit", 0),
+                None => ("server-failure", 1),
+            };
+            ShutdownWatchdog::arm(reason, owned_endpoints.clone(), exit_code)
+        }
+    };
 
+    watchdog.phase("fleet-goodbye");
     // Fleet Connect M2 / Auto-Daemonization.md §_Automatic fleet enrollment_
     // step 4: announce `Goodbye` on every auto enrollment so the server marks
     // this executor offline promptly instead of waiting out the heartbeat
@@ -2831,7 +3395,18 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     // stop the catalog watch now, rather than whenever the last clone of the
     // pool happens to drop (AppState and in-flight control-socket sessions
     // hold clones and may outlive this function in an embedding process).
+    // The elevated streams and the lifecycle feeds ride those connections;
+    // stop them first.
+    watchdog.phase("upstream-shutdown");
+    upstream.shutdown();
+    // Self-Hosted-Fleet M20: its workers ride the pool's connections; stop them
+    // first. What they still owe is on disk and paid by the next daemon.
+    if let Some(upstream) = shutdown_direct_upstream.take() {
+        upstream.shutdown();
+    }
     server_pool.shutdown();
+
+    watchdog.phase("background-workers-stop");
 
     // M14: stop the background credential-sync driver cleanly so its in-flight
     // pass finishes (or is cancelled at the next tick boundary) before the
@@ -2843,6 +3418,7 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
             "background credential sync driver stopped on daemon exit"
         );
     }
+    fleet_upstream.uninstall();
     if let Some(handle) = account_limits_sync_handle {
         handle.shutdown().await;
         debug!("account limits sync worker stopped on daemon exit");
@@ -2856,19 +3432,50 @@ pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
         );
     }
 
+    watchdog.phase("recording-upload-flush");
     if let Some(uploader) = shutdown_uploader.take() {
         uploader.flush_all_for_shutdown(Duration::from_secs(5)).await;
     }
 
+    watchdog.phase("rest-stop");
     if !rest_join_completed {
         rest_handle.abort();
         let _ = rest_handle.await;
     }
 
+    watchdog.test_stall_if_requested(StallPoint::BeforePidRelease);
+    // Release the PID files and then the instance lock, in that order: a
+    // hot-upgrade successor proceeds once both are released, even if this
+    // process then takes a while to exit (runtime teardown waits for every
+    // running `spawn_blocking` task — still under the watchdog).
+    watchdog.phase("release-pid-file");
     drop(webui_cleanup);
     drop(legacy_cleanup);
     drop(cleanup);
+    drop(instance_lock_guard);
+    watchdog.test_stall_if_requested(StallPoint::AfterPidRelease);
+    watchdog.finished();
     result
+}
+
+/// Tells the recording aggregator the daemon is shutting down when dropped:
+/// at the end of the shutdown sequence, or when an embedding process drops the
+/// daemon's future without running it.
+struct AggregatorShutdownOnDrop(ah_server::recorder::RecordingAggregator);
+
+impl Drop for AggregatorShutdownOnDrop {
+    fn drop(&mut self) {
+        self.0.begin_shutdown();
+    }
+}
+
+/// The failed-after-commit guard of a hot-upgrade successor (see
+/// `handover_failure_guard` in [`run_unified_server`]).
+fn mark_handover_failed_after_commit(handover: SuccessorHandover) {
+    handover.record(
+        HandoverPhase::FailedAfterCommit,
+        Some("the successor stopped after commit before publishing its PID file".to_string()),
+    );
 }
 
 fn daemon_join_result(
@@ -3039,7 +3646,7 @@ fn resolve_operations_worker_orchestrators_blocking()
 ///   because it could not touch a login item would be trading the floor for a
 ///   convenience.
 fn heal_stale_autostart_registration(config: &crate::config::ConfigResult) {
-    if !autostart_self_heal_intended(&config.resolved_json) {
+    if !run_at_startup_configured(&config.resolved_json) {
         return;
     }
 
@@ -3091,7 +3698,7 @@ fn heal_stale_autostart_registration(config: &crate::config::ConfigResult) {
         );
         return;
     }
-    match engine.enable(&spec) {
+    match engine.enable(&self_heal_spec(spec)) {
         Ok(outcome) => info!(
             action = outcome.action.as_str(),
             registration = ?outcome.status.registration,
@@ -3105,23 +3712,60 @@ fn heal_stale_autostart_registration(config: &crate::config::ConfigResult) {
     }
 }
 
-/// Whether the user asked for the daemon to start at startup.
+/// The registration the daemon-start self-heal writes: `spec`, registered for
+/// the next login but **not started now**.
+///
+/// The process running the heal is itself the serving daemon, so starting the
+/// unit beside it would only find the instance lock held and exit — the
+/// spurious start `ah server autostart enable` no longer makes beside a running
+/// daemon, reached by another path. It matters most on upgrade: every
+/// registration an earlier release wrote lacks `--at-startup` and reads stale,
+/// so the first daemon to start after the upgrade is the one that rewrites it.
+fn self_heal_spec(spec: ah_core::resident::AutostartSpec) -> ah_core::resident::AutostartSpec {
+    spec.with_start_now(false)
+}
+
+/// The "run at startup" setting (`daemon.autostart`): whether the user asked
+/// for the daemon to start at startup.
 ///
 /// Default **false**: a machine that never ran onboarding has not asked for
-/// this (Configuration.md §`daemon.autostart`), and a self-heal that ran on an
-/// absent key would be acting on an intent nobody expressed. A non-boolean
-/// value is a configuration mistake, and the safe reading of a mistake here is
-/// "not asked for".
+/// this (Configuration.md §`daemon.autostart`). A non-boolean value is a
+/// configuration mistake, and the safe reading of a mistake here is "not
+/// asked for".
 ///
-/// Split out from [`heal_stale_autostart_registration`] so the gate is testable
-/// without a daemon: the function it guards resolves the *real* user's login
+/// One reading for every consumer: the startup service's `--at-startup` gate
+/// ([`startup_service_should_exit`]), `ah server autostart status`, and the
+/// daemon-start self-heal ([`heal_stale_autostart_registration`]), which only
+/// rewrites a registration the user asked for. Split out so the gate is
+/// testable without a daemon: the self-heal resolves the *real* user's login
 /// items, which no test may touch.
-fn autostart_self_heal_intended(resolved_json: &serde_json::Value) -> bool {
+pub(crate) fn run_at_startup_configured(resolved_json: &serde_json::Value) -> bool {
     const AUTOSTART_POINTER: &str = "/daemon/autostart";
     resolved_json
         .pointer(AUTOSTART_POINTER)
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false)
+}
+
+/// The startup service's gate (`ah server start --at-startup`, CLI/server.md
+/// § `ah server start`; product-owner decision of 2026-11-04): with run at
+/// startup off, the service must exit 0 before it takes the instance lock,
+/// binds anything or enrolls the machine. Exit 0 is what keeps the supervisor
+/// from restarting it: systemd's `Restart=on-failure` and launchd's
+/// `KeepAlive` both leave a successful exit alone.
+///
+/// Returns the message to print when the service should exit, `None` when it
+/// should start the daemon. Without `--at-startup` (an on-demand spawn, a
+/// hot-upgrade successor) the setting is never consulted.
+pub(crate) fn startup_service_should_exit(
+    at_startup: bool,
+    resolved_json: &serde_json::Value,
+) -> Option<&'static str> {
+    (at_startup && !run_at_startup_configured(resolved_json)).then_some(
+        "run at startup is off (daemon.autostart is not true), so the startup service exits \
+         without starting a daemon; any `ah` command starts one on demand, and \
+         `ah server autostart enable` turns run at startup on",
+    )
 }
 
 /// Whether the observed registration is one the daemon-start self-heal may
@@ -3180,11 +3824,89 @@ fn autostart_self_heal_targets_this_daemon(
         == ah_core::resident::daemon_profile_environment(running_environment)
 }
 
+/// Mark the persisted `running` sessions a previous daemon left behind
+/// stopped, before REST is served, except those whose recording under
+/// `recordings_dir` still awaits its recorder
+/// (`ah_server::session_adoption::stop_persisted_running_sessions`), logging
+/// each one it stops
+/// (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged events").
+/// Returns how many it stopped.
+async fn mark_stale_persisted_running_sessions_stopped(
+    pool: &ah_local_db::AnyPool,
+    tenant: &ah_local_db::TenantContext,
+    recordings_dir: Option<&Path>,
+    ended_at: &str,
+) -> Result<u64> {
+    let stopped = ah_server::session_adoption::stop_persisted_running_sessions(
+        pool,
+        tenant,
+        recordings_dir,
+        ended_at,
+    )
+    .await
+    .context("marking stale persisted running sessions stopped")?;
+    for session_id in &stopped {
+        info!(
+            event = "daemon_startup_session_marked_stale",
+            session_id = %session_id,
+            pass = "persisted_rows",
+            reason = "persisted running when this daemon started",
+            "marked a stale persisted session stopped"
+        );
+    }
+    Ok(stopped.len() as u64)
+}
+
+#[cfg(test)]
+mod reconciliation_logging_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn assert_send<T: Send>(_: T) {}
+
+    #[test]
+    fn only_the_primary_daemon_holds_the_machine_reverse_stream() {
+        let default = Path::new("/run/user/1000/agent-harbor/acp.sock");
+        // The primary: the default ACP socket, in an environment that isolates nothing.
+        assert!(holds_reverse_stream(Some(default), default, false));
+        // A secondary daemon on its own socket, with or without isolation.
+        let custom = Path::new("/home/u/ws/acp.sock");
+        assert!(!holds_reverse_stream(Some(custom), default, false));
+        assert!(!holds_reverse_stream(Some(custom), default, true));
+        // A daemon on the default socket but in an isolated state root, and one with no socket.
+        assert!(!holds_reverse_stream(Some(default), default, true));
+        assert!(!holds_reverse_stream(None, default, false));
+    }
+
+    /// What a registration names of this daemon (Fleet-Observability.md D6):
+    /// the version `ah --version` prints, and an instance that is `primary`
+    /// only for the daemon holding the reverse stream. A secondary daemon (a
+    /// custom `--acp-uds`) never claims to be the primary one.
+    #[test]
+    fn a_registration_names_this_daemon_and_only_the_primary_claims_primary() {
+        let primary = registered_daemon(true);
+        assert_eq!(
+            primary.version.as_deref(),
+            Some(ah_rest_api_contract::daemon_version(&crate::version::version_string()).as_str())
+        );
+        assert!(primary.validate().is_ok(), "{primary:?}");
+        let secondary = registered_daemon(false);
+        assert_ne!(
+            secondary.instance.as_deref(),
+            Some(ah_rest_api_contract::DAEMON_INSTANCE_PRIMARY),
+            "{secondary:?}"
+        );
+        assert!(secondary.instance.is_some(), "{secondary:?}");
+        // The primary daemon names itself primary unless a dev shell gave it a
+        // worktree suffix, which then names it.
+        let expected = ah_domain_types::workspace::get_worktree_suffix().map_or_else(
+            || ah_rest_api_contract::DAEMON_INSTANCE_PRIMARY.to_string(),
+            |suffix| ah_rest_api_contract::daemon_instance(Some(&suffix), true),
+        );
+        assert_eq!(primary.instance.as_deref(), Some(expected.as_str()));
+    }
 
     fn create_test_log(test_name: &str) -> PathBuf {
         let dir = std::env::current_dir()
@@ -3260,6 +3982,84 @@ mod tests {
         }
     }
 
+    /// The daemon-start self-heal rewrites a stale registration without
+    /// starting it: the daemon running the heal is the one serving, so a start
+    /// would put a second daemon beside it (review of autostart-knob, item 2).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_self_heal_registers_without_starting_the_unit() {
+        let log = create_test_log("the_self_heal_registers_without_starting_the_unit");
+        let spec = ah_core::resident::AutostartSpec::new(
+            ah_core::resident::DAEMON_APP,
+            "/opt/agent-harbor/bin/ah",
+        );
+        assert!(
+            spec.start_now,
+            "the default spec starts; log={}",
+            log.display()
+        );
+        let healed = self_heal_spec(spec.clone());
+        assert!(
+            !healed.start_now,
+            "the self-heal must not start the unit beside itself; log={}",
+            log.display()
+        );
+        assert_eq!(
+            healed.with_start_now(true),
+            spec,
+            "nothing else about the registration changes; log={}",
+            log.display()
+        );
+    }
+
+    /// The startup service's gate: only `--at-startup` consults the setting,
+    /// and only a boolean `true` lets the service start a daemon. Every other
+    /// reading (absent, `false`, the string `"true"`) exits.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn startup_service_exits_unless_run_at_startup_is_true() {
+        let log = create_test_log("startup_service_exits_unless_run_at_startup_is_true");
+        let hint = format!("log={}", log.display());
+        for (at_startup, document, exits) in [
+            (true, serde_json::json!({}), true),
+            (
+                true,
+                serde_json::json!({ "daemon": { "autostart": false } }),
+                true,
+            ),
+            (
+                true,
+                serde_json::json!({ "daemon": { "autostart": "true" } }),
+                true,
+            ),
+            (
+                true,
+                serde_json::json!({ "daemon": { "autostart": true } }),
+                false,
+            ),
+            // An on-demand spawn never reads the setting.
+            (
+                false,
+                serde_json::json!({ "daemon": { "autostart": false } }),
+                false,
+            ),
+            (false, serde_json::json!({}), false),
+        ] {
+            let message = startup_service_should_exit(at_startup, &document);
+            assert_eq!(
+                message.is_some(),
+                exits,
+                "at_startup={at_startup} document={document}; {hint}"
+            );
+            if let Some(message) = message {
+                assert!(
+                    message.contains("run at startup is off"),
+                    "{message}; {hint}"
+                );
+            }
+        }
+    }
+
     /// The daemon-start self-heal acts on exactly one situation, and its three
     /// deliberate non-actions are rules rather than accidents.
     ///
@@ -3302,7 +4102,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                autostart_self_heal_intended(&document),
+                run_at_startup_configured(&document),
                 expected,
                 "{why}; document={document}; {hint}"
             );
@@ -3319,6 +4119,8 @@ mod tests {
             linger: None,
             notes: Vec::new(),
             reason: None,
+            managed_by: None,
+            last_run: None,
         };
         assert!(
             !autostart_self_heal_applies(&status(None, false)),
@@ -3373,7 +4175,9 @@ mod tests {
             recordings_dir: None,
             remote_server: None,
             target_tokens_per_sec: 0.0,
-            idle_timeout_secs: 30,
+            idle_shutdown: crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: Some(30),
+            },
             upgrade_from: None,
             svid_issuer: None,
             executor_presence: None,

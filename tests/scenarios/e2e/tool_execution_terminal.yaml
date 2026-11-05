@@ -32,7 +32,15 @@ timeline:
       toolName: runCmd
       toolCallId: m4-terminal-echo
       args:
-        command: 'echo "hello from terminal" > terminal-output.txt'
+        # `cmd`, not `command`: `specs/Scenario-Format.md` names runCmd's field
+        # `cmd`, and that is the only key mock-agent reads
+        # (`crates/mock-agent/src/executor.rs`, the tool_runs loop in
+        # `replay_side_effects_for_session`). Spelled `command`, this scenario
+        # dispatched an EMPTY command, so `terminal-output.txt` was never
+        # created and the M4 assertion in
+        # `tests/e2e-tests/acp-client-runs-scenario/tests/rest_task_tool_execution.rs`
+        # could only pass because it was guarded by `if exists()`.
+        cmd: 'echo "hello from terminal" > terminal-output.txt'
       toolExecution:
         startTimeMs: 0
         events:

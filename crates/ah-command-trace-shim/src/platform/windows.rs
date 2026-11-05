@@ -72,10 +72,8 @@ thread_local! {
 }
 
 fn debug(msg: &str) {
-    let enabled = std::env::var("AH_CMDTRACE_LOG")
-        .map(|v| matches!(v.as_str(), "1" | "true" | "TRUE" | "yes" | "YES"))
-        .unwrap_or(false);
-    if enabled {
+    // The same opt-in rule as the shared tracing subscriber.
+    if core::logging_requested(std::env::var(core::ENV_LOG).ok().as_deref()) {
         eprintln!("[shim/windows] {msg}");
     }
 }

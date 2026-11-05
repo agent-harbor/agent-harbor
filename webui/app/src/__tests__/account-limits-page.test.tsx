@@ -8,7 +8,9 @@
  * the Refresh buttons: the POST with `X-AH-Requested-With: webui`, the
  * outcome from the stream, a `409` backoff and a server with no scheduler; and
  * (AL7) the card a `#<account_id>` fragment names; and (AL28) the default
- * 5h underutilization order and the sort choice kept in `localStorage`.
+ * 5h underutilization order and the sort choice kept in `localStorage`; and
+ * (AL25/AL26) a stale refresh the daemon starts on its own, followed live
+ * from `refresh_started` to the new reading.
  *
  * The real route, view model, component and REST client run in jsdom; only
  * the two browser boundaries are replaced. Mock justification: `fetch` is a
@@ -19,7 +21,13 @@
  * delivers, drops or is refused, and
  * to the passage of 60 s — states a real server cannot be made to produce on
  * cue, and time a unit test cannot wait out. jsdom lays nothing out, so the
- * AL7 fragment test records `scrollIntoView` calls rather than scrolling.
+ * AL7 fragment test records `scrollIntoView` calls rather than scrolling;
+ * and (OB7) that each sealed coding-plan account renders its own row with
+ * its provider's label; and (AL41) the hub's view: the view line from the
+ * snapshot, the fallback banner on a `view` event and the hub's line again,
+ * `device_status_updated` re-reading the account it names, and a refresh's
+ * outcome waiting for `refresh_pushed`. The one-account read is answered by
+ * the same fake `fetch`.
  * The real server, stream and sign-in are exercised end to end by
  * `webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts`.
  * Every account name and device id is an invented fixture.
@@ -39,6 +47,7 @@ import { DATA_AUTH_REQUIRED_PROBLEM } from '../lib/chat-history-access';
 import PortalAccountLimitsPage from '../routes/portal/account-limits';
 
 const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
 const POLL_MS = 60_000;
 
 function window(overrides: Partial<AccountLimitWindow> = {}): AccountLimitWindow {
@@ -133,6 +142,10 @@ let answer: () => Response;
 /** The refresh POSTs the page sent (AL11b), with their `X-AH-Requested-With`. */
 let refreshPosts: Array<{ path: string; requestedWith: string | null }> = [];
 let refreshAnswer: () => Response;
+/** The one-account reads the page made (AL41: `device_status_updated`), by path. */
+let accountReads: string[] = [];
+/** The answer to a one-account read; `404` unless a test scripts one. */
+let accountAnswer: (path: string) => Response | Promise<Response>;
 
 /** Let the page's promise chains (fetch, JSON, `.then`) settle. */
 async function settle(): Promise<void> {
@@ -170,6 +183,8 @@ beforeEach(() => {
   vi.stubGlobal('EventSource', FakeEventSource);
   refreshPosts = [];
   refreshAnswer = () => json(503, { type: 'about:blank', title: 'no scheduler', status: 503 });
+  accountReads = [];
+  accountAnswer = () => json(404, { type: 'about:blank', title: 'not found', status: 404 });
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -181,6 +196,10 @@ beforeEach(() => {
       if (path.endsWith('/refresh') && request.method === 'POST') {
         refreshPosts.push({ path, requestedWith: request.headers.get('x-ah-requested-with') });
         return refreshAnswer();
+      }
+      if (path.startsWith('/api/v1/account-limits/') && request.method === 'GET') {
+        accountReads.push(path);
+        return accountAnswer(path);
       }
       if (path !== '/api/v1/account-limits') {
         return json(404, { type: 'about:blank', title: 'not found', status: 404 });
@@ -456,6 +475,99 @@ describe('the account limits page', () => {
     expect(screen.getByTestId('account-limits-refresh-claude-work-a')).toBe(button);
   });
 
+  it("follows the daemon's own stale refresh: Refreshing…, then the new reading (AL25/AL26)", async () => {
+    const stale = Date.now() - 2 * 60 * MINUTE;
+    const staleList = (): AccountLimitsList => ({
+      now_ms: Date.now(),
+      accounts: [
+        {
+          ...account(),
+          windows: [window({ observed_at_ms: stale, freshness: 'stale' })],
+        },
+      ],
+    });
+    answer = () => json(200, staleList());
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', staleList());
+    await settle();
+    const liveness = screen.getByTestId('account-limits-liveness-claude-work-a');
+    // AL44: the bar prints no percentage; its meter carries the share.
+    const percent = () =>
+      screen.getByTestId('account-limits-5h-claude-work-a-meter').getAttribute('aria-valuenow') ??
+      '';
+    expect(liveness.getAttribute('data-refreshing')).toBeNull();
+    expect(liveness.getAttribute('data-freshness')).toBe('stale');
+    expect(percent()).toBe('40');
+
+    // The daemon's staleness trigger starts a refresh no POST of this page
+    // asked for (spec § "In-flight refreshes"): the row says so at once.
+    stream.emit('refresh_started', {
+      refresh_id: 'unattended-7',
+      account_id: 'claude:work-a',
+      now_ms: Date.now(),
+      trigger: 'stale',
+      collector: 'anthropic.oauth_usage',
+    });
+    await settle();
+    expect(liveness.getAttribute('data-refreshing')).toBe('true');
+    expect(liveness.textContent).toBe('Refreshing…');
+    expect(refreshPosts).toHaveLength(0);
+
+    // The reading it took, its end, and its record.
+    const finishedAt = Date.now();
+    stream.emit('window_updated', {
+      account_id: 'claude:work-a',
+      availability: { state: 'now', available_at_ms: null, reason: null, stale: false },
+      window: window({ used_percent: 65, observed_at_ms: finishedAt, source: 'provider_api' }),
+      now_ms: finishedAt,
+    });
+    stream.emit('refresh_finished', {
+      refresh_id: 'unattended-7',
+      account_id: 'claude:work-a',
+      outcome: 'ok',
+      collector: 'anthropic.oauth_usage',
+      windows: 1,
+      now_ms: finishedAt,
+      trigger: 'stale',
+    });
+    stream.emit('refresh_recorded', {
+      account_id: 'claude:work-a',
+      last_refresh: {
+        finished_at_ms: finishedAt,
+        trigger: 'stale',
+        served_by: 'anthropic.oauth_usage',
+        source: 'provider_api',
+        outcome: 'ok',
+        windows: 1,
+        fell_back: false,
+        attempts: [
+          {
+            collector: 'anthropic.oauth_usage',
+            source: 'provider_api',
+            outcome: 'ok',
+            called: true,
+          },
+        ],
+      },
+      now_ms: finishedAt,
+    });
+    await settle();
+    // The same row element, no longer refreshing, with the new reading.
+    expect(screen.getByTestId('account-limits-liveness-claude-work-a')).toBe(liveness);
+    expect(liveness.getAttribute('data-refreshing')).toBeNull();
+    expect(liveness.getAttribute('data-freshness')).toBe('fresh');
+    expect(liveness.textContent).not.toContain('Refreshing');
+    expect(percent()).toBe('65');
+    screen.getByTestId('account-limits-toggle-claude-work-a').click();
+    await settle();
+    const record = screen.getByTestId('account-limits-last-refresh-claude-work-a');
+    expect(record.getAttribute('data-source')).toBe('provider API');
+    expect(screen.queryByTestId('account-limits-refreshing-claude-work-a')).toBeNull();
+    expect(refreshPosts).toHaveLength(0);
+  });
+
   it('refreshes all accounts and says which were skipped (AL11b)', async () => {
     renderPage();
     await settle();
@@ -473,10 +585,86 @@ describe('the account limits page', () => {
       { path: '/api/v1/account-limits/refresh', requestedWith: 'webui' },
     ]);
     expect(screen.getByTestId('account-limits-refresh-all-status').textContent).toBe(
-      'No account could be refreshed now; 1 account not refreshed (each card says why)',
+      'No account could be refreshed now; 1 account not refreshed (each row says why)',
     );
     expect(screen.getByTestId('account-limits-refresh-status-claude-work-a').textContent).toBe(
       'No refresh source yet for this account',
+    );
+  });
+
+  it('Refresh all: queued rows, a skipped row says why in its row, and a read row turns fresh (AL44)', async () => {
+    const stale = Date.now() - 3 * HOUR;
+    const staleAccount = (name: string): AccountLimits => ({
+      ...account(),
+      account_id: `claude:${name}`,
+      name,
+      windows: [window({ observed_at_ms: stale, freshness: 'stale' })],
+    });
+    const staleList = (): AccountLimitsList => ({
+      now_ms: Date.now(),
+      accounts: [staleAccount('work-a'), staleAccount('work-b')],
+    });
+    answer = () => json(200, staleList());
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', staleList());
+    await settle();
+    refreshAnswer = () =>
+      json(202, {
+        refresh_id: 'all-1',
+        accounts: ['claude:work-a'],
+        skipped: [{ account_id: 'claude:work-b', reason: 'no_collector' }],
+      });
+    screen.getByTestId('account-limits-refresh-all').click();
+    await settle();
+    // Without opening any row: the accepted account waits its turn, and the
+    // skipped one says why, in its own row.
+    expect(screen.getByTestId('account-limits-row-refresh-claude-work-a').textContent).toBe(
+      'queued',
+    );
+    expect(screen.getByTestId('account-limits-row-refresh-claude-work-b').textContent).toBe(
+      'Not refreshed: no refresh path',
+    );
+    expect(screen.getByTestId('account-limits-refresh-all-status').textContent).toBe(
+      'Refreshing 1 account; 1 account not refreshed (each row says why)',
+    );
+
+    // Its turn, the reading it took, and its end: the row is fresh and the
+    // note is gone; the skipped row stays stale and keeps its reason.
+    const startedAt = Date.now();
+    stream.emit('refresh_started', {
+      refresh_id: 'all-1',
+      account_id: 'claude:work-a',
+      now_ms: startedAt,
+    });
+    await settle();
+    expect(screen.queryByTestId('account-limits-row-refresh-claude-work-a')).toBeNull();
+    stream.emit('window_updated', {
+      account_id: 'claude:work-a',
+      availability: { state: 'now', available_at_ms: null, reason: null, stale: false },
+      window: window({ used_percent: 12, observed_at_ms: startedAt, source: 'provider_api' }),
+      now_ms: startedAt,
+    });
+    stream.emit('refresh_finished', {
+      refresh_id: 'all-1',
+      account_id: 'claude:work-a',
+      outcome: 'ok',
+      collector: 'anthropic.oauth_usage',
+      windows: 1,
+      now_ms: startedAt,
+    });
+    await settle();
+    const liveness = (name: string) =>
+      screen.getByTestId(`account-limits-liveness-claude-${name}`).getAttribute('data-freshness');
+    expect(liveness('work-a')).toBe('fresh');
+    expect(screen.queryByTestId('account-limits-row-refresh-claude-work-a')).toBeNull();
+    expect(liveness('work-b')).toBe('stale');
+    expect(screen.getByTestId('account-limits-row-refresh-claude-work-b').textContent).toBe(
+      'Not refreshed: no refresh path',
+    );
+    expect(screen.getByTestId('account-limits-refresh-all-status').textContent).toBe(
+      'Refreshed 1 account; 1 account not refreshed (each row says why)',
     );
   });
 
@@ -488,5 +676,333 @@ describe('the account limits page', () => {
     expect(screen.getByTestId('account-limits-refresh-status-claude-work-a').textContent).toBe(
       'No refresh is possible here: refresh runs in the Agent Harbor daemon',
     );
+  });
+
+  /**
+   * OB7: every coding-plan account a sealed key produces renders its own row
+   * in the table, under its provider's label.
+   *
+   * The four rows are what `ah accounts add` can now seal:
+   *
+   * - Z.ai (`zai.quota_limit`) — a 5-hour and a weekly window;
+   * - MiniMax (AL29 `minimax.remains`) — a window that states its total and
+   *   reset but an **unknown** used share, because the meaning of
+   *   `current_interval_usage_count` is unconfirmed. The row must still
+   *   render: unknown usage is a reading, not a missing row;
+   * - the Kimi API Platform (`moonshot.balance`) — a `credits` window;
+   * - the Kimi Code membership (AL32 `kimi_code.key_check`) — its own
+   *   provider, with no usage endpoint: its source is the Messages answer's
+   *   rate-limit headers, read by a quota probe, so a membership account
+   *   that has not been probed yet renders with no window rather than
+   *   vanishing from the table or claiming to have no source at all.
+   */
+  it('renders a row for every sealed coding-plan account, with its provider label (OB7)', async () => {
+    const now = Date.now();
+    const plan = (overrides: Partial<AccountLimits>): AccountLimits => ({
+      ...account(),
+      agent: 'opencode',
+      plan_tier: null,
+      signed_in: 'signed_in',
+      availability: { state: 'now', available_at_ms: null, reason: null, stale: false },
+      windows: [],
+      credentials: [],
+      collectors: [],
+      no_limit_source: false,
+      ...overrides,
+    });
+    answer = () =>
+      json(200, {
+        now_ms: now,
+        accounts: [
+          plan({
+            account_id: 'opencode:glm',
+            name: 'glm',
+            limit_provider: 'zai',
+            windows: [
+              window({ window_kind: 'rolling_5h', used_percent: 12, source: 'provider_api' }),
+              window({ window_kind: 'weekly', used_percent: 48, source: 'provider_api' }),
+            ],
+            collectors: [],
+          }),
+          plan({
+            account_id: 'opencode:mm',
+            name: 'mm',
+            limit_provider: 'minimax',
+            windows: [
+              window({
+                window_kind: 'rolling_5h',
+                scope: 'MiniMax-Text',
+                label: 'MiniMax-Text',
+                // AL29: the total and the reset are known, the share is not.
+                used_percent: null,
+                used: null,
+                limit_value: 2000,
+                unit: 'requests',
+                status: 'unknown',
+                source: 'provider_api',
+              }),
+            ],
+          }),
+          plan({
+            account_id: 'opencode:kimi-platform',
+            name: 'kimi-platform',
+            limit_provider: 'moonshot',
+            windows: [
+              window({
+                window_kind: 'credits',
+                used_percent: null,
+                used: null,
+                limit_value: 12.5,
+                unit: 'usd',
+                status: 'ok',
+                reset_at_ms: null,
+                window_seconds: null,
+                source: 'provider_api',
+              }),
+            ],
+          }),
+          plan({
+            account_id: 'opencode:kimi',
+            name: 'kimi',
+            limit_provider: 'kimi-code',
+          }),
+        ],
+      } satisfies AccountLimitsList);
+    renderPage();
+    await settle();
+
+    // Every account has a row, and each names its own provider (AL44: by the
+    // provider icon's accessible name).
+    for (const [id, label] of [
+      ['opencode-glm', 'Z.ai'],
+      ['opencode-mm', 'MiniMax'],
+      ['opencode-kimi-platform', 'Kimi API Platform'],
+      ['opencode-kimi', 'Kimi Code'],
+    ] as const) {
+      expect(screen.getByTestId(`account-limits-row-${id}`)).not.toBeNull();
+      expect(
+        screen.getByTestId(`account-limits-provider-icon-${id}`).getAttribute('aria-label'),
+      ).toBe(label);
+    }
+
+    // Z.ai's two windows are meters; MiniMax's row renders although its
+    // share is unknown; the platform's balance is a credits reading.
+    const share = (testId: string) => screen.getByTestId(testId).getAttribute('aria-valuenow');
+    expect(share('account-limits-5h-opencode-glm-meter')).toBe('12');
+    expect(share('account-limits-weekly-opencode-glm-meter')).toBe('48');
+    expect(screen.queryByTestId('account-limits-no-windows-opencode-mm')).toBeNull();
+    expect(screen.queryByTestId('account-limits-no-source-opencode-mm')).toBeNull();
+
+    // The membership has a source (its quota probe) but no window yet, so it
+    // reads as "not observed", not as "no limit source", and no provider is
+    // left in the "other providers" group.
+    expect(screen.getByTestId('account-limits-no-windows-opencode-kimi')).not.toBeNull();
+    expect(screen.queryByTestId('account-limits-no-source-opencode-kimi')).toBeNull();
+    expect(screen.queryByTestId('account-limits-guidance-opencode-kimi')).toBeNull();
+    for (const id of ['opencode-glm', 'opencode-mm', 'opencode-kimi-platform', 'opencode-kimi']) {
+      expect(
+        screen.getByTestId(`account-limits-provider-icon-${id}`).getAttribute('aria-label'),
+      ).not.toBe('Other providers');
+    }
+  });
+});
+
+describe('the account limits page on the hub view (AL41)', () => {
+  const HUB = { origin: 'hub', hub: 'hub-a', as_of_ms: Date.now() } as const;
+
+  it('shows the view line, the fallback banner on a view event, and the hub again', async () => {
+    answer = () => json(200, { ...list(), view: HUB });
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', { ...list(), view: HUB });
+    await settle();
+    const region = screen.getByTestId('account-limits-view');
+    expect(region.getAttribute('role')).toBe('status');
+    expect(region.textContent).toBe('Fleet view from hub hub-a · live');
+
+    // The hub is lost: the line turns into the banner before the snapshot.
+    const since = Date.now() - 5 * MINUTE;
+    const fallback = {
+      origin: 'local_fallback',
+      hub: 'hub-a',
+      as_of_ms: since - MINUTE,
+      hub_unreachable_since_ms: since,
+      reason: 'timeout',
+      scope: 'fleet',
+    };
+    stream.emit('view', fallback);
+    await settle();
+    expect(screen.getByTestId('account-limits-view')).toBe(region);
+    expect(region.getAttribute('data-banner')).toBe('true');
+    expect(region.textContent).toContain('Hub hub-a not answering since');
+    expect(region.textContent).toContain("showing this device's local copy as of");
+    stream.emit('snapshot', { ...list(), view: fallback });
+    await settle();
+    expect(region.getAttribute('data-banner')).toBe('true');
+
+    // And back.
+    stream.emit('view', HUB);
+    stream.emit('snapshot', { ...list(), view: HUB });
+    await settle();
+    expect(region.getAttribute('data-banner')).toBe('false');
+    expect(region.textContent).toBe('Fleet view from hub hub-a · live');
+  });
+
+  it('re-reads the account device_status_updated names, and applies its refresh mark', async () => {
+    answer = () => json(200, { ...list(), view: HUB });
+    accountAnswer = () =>
+      json(200, {
+        ...account(),
+        refreshing: {
+          started_at_ms: Date.now() - 20_000,
+          trigger: 'stale',
+          device_id: 'device-al41-other',
+        },
+      } satisfies AccountLimits);
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', { ...list(), view: HUB });
+    await settle();
+    const callsBefore = listCalls;
+    stream.emit('device_status_updated', {
+      device_id: 'device-al41-other',
+      accounts: ['claude:work-a'],
+      now_ms: Date.now(),
+    });
+    await settle();
+    expect(accountReads).toEqual(['/api/v1/account-limits/claude%3Awork-a']);
+    // Applied in place: no list read.
+    expect(listCalls).toBe(callsBefore);
+    expect(
+      screen.getByTestId('account-limits-liveness-claude-work-a').getAttribute('data-refreshing'),
+    ).toBe('true');
+    expect(screen.getByTestId('account-limits-refreshing-claude-work-a').textContent).toContain(
+      'Refreshing… on device-al41-other',
+    );
+
+    // An account the page does not hold: the list is re-read instead.
+    stream.emit('device_status_updated', {
+      device_id: 'device-al41-other',
+      accounts: ['claude:work-new'],
+      now_ms: Date.now(),
+    });
+    await settle();
+    expect(listCalls).toBe(callsBefore + 1);
+  });
+
+  it("waits for refresh_pushed before saying the hub has a refresh's reading", async () => {
+    answer = () => json(200, { ...list(), view: HUB });
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', { ...list(), view: HUB });
+    await settle();
+    screen.getByTestId('account-limits-toggle-claude-work-a').click();
+    const button = screen.getByRole('button', { name: 'Refresh limits of work-a (claude)' });
+    const line = screen.getByTestId('account-limits-refresh-status-claude-work-a');
+    refreshAnswer = () => json(202, { refresh_id: 'r-41', accounts: ['claude:work-a'] });
+    button.click();
+    await settle();
+    stream.emit('refresh_started', {
+      refresh_id: 'r-41',
+      account_id: 'claude:work-a',
+      now_ms: Date.now(),
+    });
+    stream.emit('refresh_finished', {
+      refresh_id: 'r-41',
+      account_id: 'claude:work-a',
+      outcome: 'ok',
+      collector: 'anthropic.oauth_usage',
+      windows: 2,
+      now_ms: Date.now(),
+    });
+    await settle();
+    expect(line.textContent).toBe(
+      'Refreshed from the provider API (2 windows) on this device; sending it to the hub…',
+    );
+    stream.emit('refresh_pushed', {
+      refresh_id: 'r-41',
+      account_id: 'claude:work-a',
+      acked: true,
+      now_ms: Date.now(),
+    });
+    await settle();
+    expect(line.textContent).toBe('Refreshed from the provider API (2 windows); the hub has it');
+  });
+
+  it('coalesces a burst of device_status_updated into one re-read at a time', async () => {
+    answer = () => json(200, { ...list(), view: HUB });
+    // Each re-read hangs until the test answers it, as a slow hub would.
+    const pending: Array<() => void> = [];
+    accountAnswer = () =>
+      new Promise<Response>(resolve => {
+        pending.push(() => resolve(json(200, account())));
+      });
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', { ...list(), view: HUB });
+    await settle();
+    const callsBefore = listCalls;
+    const burst = () =>
+      stream.emit('device_status_updated', {
+        device_id: 'device-al41-other',
+        accounts: ['claude:work-a'],
+        now_ms: Date.now(),
+      });
+    burst();
+    await settle();
+    expect(accountReads).toHaveLength(1);
+    // Ten more while the first is in flight: none starts a request now.
+    for (let i = 0; i < 10; i += 1) burst();
+    await settle();
+    expect(accountReads).toHaveLength(1);
+    // The first answers: the ten are re-read once, together.
+    pending.shift()!();
+    await settle();
+    expect(accountReads).toHaveLength(2);
+    pending.shift()!();
+    await settle();
+    expect(accountReads).toHaveLength(2);
+    expect(pending).toHaveLength(0);
+    expect(listCalls).toBe(callsBefore);
+  });
+
+  it('does not wait for refresh_pushed on a page the hub serves itself', async () => {
+    // A hub marks its own answers `{origin: hub}` without a catalog name; it
+    // pushes to no hub, so no `refresh_pushed` ever comes.
+    const OWN_HUB = { origin: 'hub', as_of_ms: Date.now() } as const;
+    answer = () => json(200, { ...list(), view: OWN_HUB });
+    renderPage();
+    await settle();
+    const stream = FakeEventSource.instances[0]!;
+    stream.emit('snapshot', { ...list(), view: OWN_HUB });
+    await settle();
+    expect(screen.getByTestId('account-limits-view').textContent).toBe(
+      'Fleet view from this hub · live',
+    );
+    screen.getByTestId('account-limits-toggle-claude-work-a').click();
+    const button = screen.getByRole('button', { name: 'Refresh limits of work-a (claude)' });
+    const line = screen.getByTestId('account-limits-refresh-status-claude-work-a');
+    refreshAnswer = () => json(202, { refresh_id: 'r-41h', accounts: ['claude:work-a'] });
+    button.click();
+    await settle();
+    stream.emit('refresh_started', {
+      refresh_id: 'r-41h',
+      account_id: 'claude:work-a',
+      now_ms: Date.now(),
+    });
+    stream.emit('refresh_finished', {
+      refresh_id: 'r-41h',
+      account_id: 'claude:work-a',
+      outcome: 'ok',
+      collector: 'anthropic.oauth_usage',
+      windows: 2,
+      now_ms: Date.now(),
+    });
+    await settle();
+    expect(line.textContent).toBe('Refreshed from the provider API (2 windows)');
   });
 });

@@ -1,0 +1,5789 @@
+{
+ "schema": "voice-poc.latency.context-limit.v1",
+ "started": "2026-11-03T04:45:41Z",
+ "talker": "ws://gpu-server-002.home.arpa:8770/v1/realtime",
+ "talker_host": "gpu-server-002",
+ "deploy": {
+  "status": "ok",
+  "model": "minicpm-o-4.5",
+  "clients": 0,
+  "started": "2026-11-03T04:44:32Z",
+  "sources": {
+   "server.py": "625cb015679c",
+   "onset.py": "6f1693215755",
+   "minicpm.py": "d22bafb9012a"
+  },
+  "settings": {
+   "flow_steps": 5,
+   "tts_chunk": 1,
+   "first_chunk": 14,
+   "first_chunk_secs": 0.56,
+   "wav_chunk": 12,
+   "tts_fp16": false,
+   "trim": {
+    "rms": 100.0,
+    "window": 0.01,
+    "lookback": 0.06,
+    "max_trim": 2.0
+   }
+  },
+  "gpu_memory": {
+   "allocated": 21923878912,
+   "reserved": 23488102400,
+   "peak_allocated": 24307162112
+  },
+  "conversations": {
+   "held": false,
+   "parked": 0
+  }
+ },
+ "criterion": {
+  "memory_tolerance_bytes": 33554432,
+  "limit": "largest context whose every repeat answered"
+ },
+ "threshold": {
+  "load_fraction": 0.25,
+  "memory_pressure": "normal",
+  "feed_lag_max": 0.1,
+  "server_load_fraction": 1.0,
+  "gpu_util_max": 10,
+  "max_talker_clients": 1
+ },
+ "contexts": [
+  2000,
+  3000,
+  4000,
+  6000,
+  8000
+ ],
+ "repeat": 3,
+ "utterance": "question",
+ "follow_up_utterance": "smalltalk",
+ "trials": [
+  {
+   "context": 2000,
+   "rep": 1,
+   "started": "2026-11-03T04:45:42Z",
+   "load_before": {
+    "host": "m4",
+    "at": 1793681142.002,
+    "loadavg": [
+     20.38,
+     24.72,
+     19.34
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 77
+   },
+   "server_before": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     10.1,
+     13.79,
+     14.94
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 22789,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681141.736
+   },
+   "gpu0_apps": {
+    "pids": [
+     1748669
+    ],
+    "used_mib": [
+     22734
+    ]
+   },
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 23488102400,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "reasons": [],
+   "session": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_6eea0dfcd35a446bb737"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.7941,
+      "tokens": 2828
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.942,
+      "audio_secs": 2.2661,
+      "chunks": 3,
+      "model_secs": 0.1459,
+      "item_id": "item_6eea0dfcd35a446bb737",
+      "utterance_secs": 2.2661,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.9375,
+      "response_id": "resp_c45a80bd6dfc4980a197",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_c45a80bd6dfc4980a197"
+     },
+     {
+      "stage": "first_text",
+      "secs": 1.5948,
+      "response_id": "resp_c45a80bd6dfc4980a197"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 1.5954,
+      "response_id": "resp_c45a80bd6dfc4980a197"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.215,
+      "onset_secs": 0.275,
+      "sound": true,
+      "response_id": "resp_c45a80bd6dfc4980a197"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "The platform repo is on the voice-mode branch.",
+    "audio_s": 3.745,
+    "clients_max": 1,
+    "secs": 3.115,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 23209170944,
+      "reserved": 24341643264,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_after": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24341643264,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "follow_up": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_c29d353be2d544db8a47"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.1388,
+      "tokens": 305
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.2185,
+      "audio_secs": 1.2855,
+      "chunks": 2,
+      "model_secs": 0.0782,
+      "item_id": "item_c29d353be2d544db8a47",
+      "utterance_secs": 1.2855,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.2175,
+      "response_id": "resp_d6814d7042df4ed4bab4",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_d6814d7042df4ed4bab4"
+     },
+     {
+      "stage": "first_text",
+      "secs": 0.7799,
+      "response_id": "resp_d6814d7042df4ed4bab4"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 0.7805,
+      "response_id": "resp_d6814d7042df4ed4bab4"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.2125,
+      "onset_secs": 0.2725,
+      "sound": true,
+      "response_id": "resp_d6814d7042df4ed4bab4"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I'm doing well, thank you for asking. How about you?",
+    "audio_s": 3.228,
+    "clients_max": 1,
+    "secs": 2.091,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22836254208,
+      "reserved": 24412946432,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_final": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793681147.279,
+    "loadavg": [
+     19.55,
+     24.48,
+     19.29
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 77
+   },
+   "server_after": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     9.69,
+     13.64,
+     14.88
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 32,
+      "mem_used_mib": 23671,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681147.294
+   }
+  },
+  {
+   "context": 2000,
+   "rep": 2,
+   "started": "2026-11-03T04:45:57Z",
+   "load_before": {
+    "host": "m4",
+    "at": 1793681157.874,
+    "loadavg": [
+     17.83,
+     23.95,
+     19.16
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 77
+   },
+   "server_before": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     9.67,
+     13.5,
+     14.83
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 23671,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681157.647
+   },
+   "gpu0_apps": {
+    "pids": [
+     1748669
+    ],
+    "used_mib": [
+     23616
+    ]
+   },
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "reasons": [],
+   "session": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_7a37385c46f24d31a074"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.7433,
+      "tokens": 2828
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.9007,
+      "audio_secs": 2.2661,
+      "chunks": 3,
+      "model_secs": 0.1553,
+      "item_id": "item_7a37385c46f24d31a074",
+      "utterance_secs": 2.2661,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.9001,
+      "response_id": "resp_152945febd194827b378",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_152945febd194827b378"
+     },
+     {
+      "stage": "first_text",
+      "secs": 1.5332,
+      "response_id": "resp_152945febd194827b378"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 1.5338,
+      "response_id": "resp_152945febd194827b378"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.2375,
+      "onset_secs": 0.2975,
+      "sound": true,
+      "response_id": "resp_152945febd194827b378"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I don't know which branch the platform repo is on. Let me check.",
+    "audio_s": 3.962,
+    "clients_max": 1,
+    "secs": 3.755,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 23210049536,
+      "reserved": 24412946432,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_after": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "follow_up": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_88af7952ae4f497597ff"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.1297,
+      "tokens": 305
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.2273,
+      "audio_secs": 1.2855,
+      "chunks": 2,
+      "model_secs": 0.0962,
+      "item_id": "item_88af7952ae4f497597ff",
+      "utterance_secs": 1.2855,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.2264,
+      "response_id": "resp_b366b9f926864c68b2ca",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_b366b9f926864c68b2ca"
+     },
+     {
+      "stage": "first_text",
+      "secs": 0.8172,
+      "response_id": "resp_b366b9f926864c68b2ca"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 0.8177,
+      "response_id": "resp_b366b9f926864c68b2ca"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.21,
+      "onset_secs": 0.27,
+      "sound": true,
+      "response_id": "resp_b366b9f926864c68b2ca"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I'm doing well, thank you for asking. How about you?",
+    "audio_s": 3.31,
+    "clients_max": 1,
+    "secs": 2.275,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22836254208,
+      "reserved": 24412946432,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_final": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793681163.962,
+    "loadavg": [
+     18.98,
+     23.97,
+     19.22
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 77
+   },
+   "server_after": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     9.86,
+     13.48,
+     14.81
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 17,
+      "mem_used_mib": 23671,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681163.98
+   }
+  },
+  {
+   "context": 2000,
+   "rep": 3,
+   "started": "2026-11-03T04:46:14Z",
+   "load_before": {
+    "host": "m4",
+    "at": 1793681174.543,
+    "loadavg": [
+     20.66,
+     24.18,
+     19.35
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 77
+   },
+   "server_before": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     9.58,
+     13.3,
+     14.74
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 23671,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681174.321
+   },
+   "gpu0_apps": {
+    "pids": [
+     1748669
+    ],
+    "used_mib": [
+     23616
+    ]
+   },
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "reasons": [],
+   "session": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_9b0aba1a4fca49639144"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.8349,
+      "tokens": 2828
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.9842,
+      "audio_secs": 2.2661,
+      "chunks": 3,
+      "model_secs": 0.1473,
+      "item_id": "item_9b0aba1a4fca49639144",
+      "utterance_secs": 2.2661,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.9827,
+      "response_id": "resp_e9c2bf601b2e473ca76c",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_e9c2bf601b2e473ca76c"
+     },
+     {
+      "stage": "first_text",
+      "secs": 1.5876,
+      "response_id": "resp_e9c2bf601b2e473ca76c"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 1.5881,
+      "response_id": "resp_e9c2bf601b2e473ca76c"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.2175,
+      "onset_secs": 0.2775,
+      "sound": true,
+      "response_id": "resp_e9c2bf601b2e473ca76c"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "The platform repo is on the voice-mode branch.",
+    "audio_s": 2.863,
+    "clients_max": 1,
+    "secs": 2.569,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 23209170944,
+      "reserved": 24412946432,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_after": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "follow_up": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_e3c40c30b1bd49159bd9"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.1245,
+      "tokens": 305
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.2019,
+      "audio_secs": 1.2855,
+      "chunks": 2,
+      "model_secs": 0.0761,
+      "item_id": "item_e3c40c30b1bd49159bd9",
+      "utterance_secs": 1.2855,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.2008,
+      "response_id": "resp_45b9d790c7954a0b9fcb",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_45b9d790c7954a0b9fcb"
+     },
+     {
+      "stage": "first_text",
+      "secs": 0.7334,
+      "response_id": "resp_45b9d790c7954a0b9fcb"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 0.734,
+      "response_id": "resp_45b9d790c7954a0b9fcb"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.24,
+      "onset_secs": 0.3,
+      "sound": true,
+      "response_id": "resp_45b9d790c7954a0b9fcb"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I'm doing well, thank you. How about you?",
+    "audio_s": 2.8,
+    "clients_max": 1,
+    "secs": 1.951,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22835959296,
+      "reserved": 24412946432,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_final": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793681179.122,
+    "loadavg": [
+     21.01,
+     24.2,
+     19.39
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 77
+   },
+   "server_after": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     9.21,
+     13.16,
+     14.68
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 34,
+      "mem_used_mib": 23671,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681179.139
+   }
+  },
+  {
+   "context": 3000,
+   "rep": 1,
+   "started": "2026-11-03T04:46:30Z",
+   "load_before": {
+    "host": "m4",
+    "at": 1793681190.16,
+    "loadavg": [
+     23.54,
+     24.61,
+     19.59
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 77
+   },
+   "server_before": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     8.86,
+     12.95,
+     14.6
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 23671,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681189.494
+   },
+   "gpu0_apps": {
+    "pids": [
+     1748669
+    ],
+    "used_mib": [
+     23616
+    ]
+   },
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "reasons": [],
+   "session": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_f9dc55cec5604650b5d0"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 1.0182,
+      "tokens": 3840
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 1.1765,
+      "audio_secs": 2.2661,
+      "chunks": 3,
+      "model_secs": 0.1566,
+      "item_id": "item_f9dc55cec5604650b5d0",
+      "utterance_secs": 2.2661,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 1.1752,
+      "response_id": "resp_e73f7d2c6df14b3183ea",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0,
+      "job": "generate",
+      "response_id": "resp_e73f7d2c6df14b3183ea"
+     },
+     {
+      "stage": "first_text",
+      "secs": 1.5763,
+      "response_id": "resp_e73f7d2c6df14b3183ea"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 1.5768,
+      "response_id": "resp_e73f7d2c6df14b3183ea"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.21,
+      "onset_secs": 0.27,
+      "sound": true,
+      "response_id": "resp_e73f7d2c6df14b3183ea"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "Let me check.",
+    "audio_s": 1.23,
+    "clients_max": 1,
+    "secs": 1.932,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22513810944,
+      "reserved": 24412946432,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_after": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "follow_up": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_3dfebfd3ebf7480fba00"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.1271,
+      "tokens": 305
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.205,
+      "audio_secs": 1.2855,
+      "chunks": 2,
+      "model_secs": 0.0764,
+      "item_id": "item_3dfebfd3ebf7480fba00",
+      "utterance_secs": 1.2855,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.2039,
+      "response_id": "resp_4a77a4d60e194f978c98",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_4a77a4d60e194f978c98"
+     },
+     {
+      "stage": "first_text",
+      "secs": 0.7543,
+      "response_id": "resp_4a77a4d60e194f978c98"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 0.758,
+      "response_id": "resp_4a77a4d60e194f978c98"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.21,
+      "onset_secs": 0.27,
+      "sound": true,
+      "response_id": "resp_4a77a4d60e194f978c98"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I'm doing great, thanks for asking! How about you?",
+    "audio_s": 3.43,
+    "clients_max": 1,
+    "secs": 2.131,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22836106752,
+      "reserved": 24412946432,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_final": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793681194.288,
+    "loadavg": [
+     28.55,
+     25.63,
+     19.98
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 77
+   },
+   "server_after": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     8.47,
+     12.81,
+     14.54
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 32,
+      "mem_used_mib": 23671,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681194.315
+   }
+  },
+  {
+   "context": 3000,
+   "rep": 2,
+   "started": "2026-11-03T04:46:45Z",
+   "load_before": {
+    "host": "m4",
+    "at": 1793681205.129,
+    "loadavg": [
+     38.61,
+     27.91,
+     20.85
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 63
+   },
+   "server_before": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     8.65,
+     12.7,
+     14.49
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 23671,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681204.647
+   },
+   "gpu0_apps": {
+    "pids": [
+     1748669
+    ],
+    "used_mib": [
+     23616
+    ]
+   },
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "reasons": [],
+   "session": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0002,
+      "job": "commit",
+      "item_id": "item_d855e31236db477ca1e7"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 1.1714,
+      "tokens": 3840
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 1.6406,
+      "audio_secs": 2.2661,
+      "chunks": 3,
+      "model_secs": 0.4658,
+      "item_id": "item_d855e31236db477ca1e7",
+      "utterance_secs": 2.2661,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 1.639,
+      "response_id": "resp_df114f92afe44bdb8119",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0002,
+      "job": "generate",
+      "response_id": "resp_df114f92afe44bdb8119"
+     },
+     {
+      "stage": "first_text",
+      "secs": 2.3888,
+      "response_id": "resp_df114f92afe44bdb8119"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 2.3925,
+      "response_id": "resp_df114f92afe44bdb8119"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.21,
+      "onset_secs": 0.27,
+      "sound": true,
+      "response_id": "resp_df114f92afe44bdb8119"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "Let me check.",
+    "audio_s": 0.95,
+    "clients_max": 1,
+    "secs": 2.786,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22513237504,
+      "reserved": 24412946432,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_after": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "follow_up": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_51e3fa92aae1469d83c0"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.1886,
+      "tokens": 305
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.2794,
+      "audio_secs": 1.2855,
+      "chunks": 2,
+      "model_secs": 0.0888,
+      "item_id": "item_51e3fa92aae1469d83c0",
+      "utterance_secs": 1.2855,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.2779,
+      "response_id": "resp_89b5a3343f404f618227",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_89b5a3343f404f618227"
+     },
+     {
+      "stage": "first_text",
+      "secs": 0.8765,
+      "response_id": "resp_89b5a3343f404f618227"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 0.8772,
+      "response_id": "resp_89b5a3343f404f618227"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.205,
+      "onset_secs": 0.265,
+      "sound": true,
+      "response_id": "resp_89b5a3343f404f618227"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I'm doing pretty well, thank you. How about you?",
+    "audio_s": 3.075,
+    "clients_max": 1,
+    "secs": 2.93,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22836106752,
+      "reserved": 24412946432,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_final": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793681210.909,
+    "loadavg": [
+     38.32,
+     28.02,
+     20.93
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 63
+   },
+   "server_after": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     10.64,
+     13.0,
+     14.57
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 29,
+      "mem_used_mib": 23671,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681210.924
+   }
+  },
+  {
+   "context": 3000,
+   "rep": 3,
+   "started": "2026-11-03T04:46:51Z",
+   "load_before": {
+    "host": "m4",
+    "at": 1793681211.263,
+    "loadavg": [
+     38.32,
+     28.02,
+     20.93
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 63
+   },
+   "server_before": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     10.64,
+     13.0,
+     14.57
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 23671,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681211.036
+   },
+   "gpu0_apps": {
+    "pids": [
+     1748669
+    ],
+    "used_mib": [
+     23616
+    ]
+   },
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "reasons": [],
+   "session": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_8fa0b7fee4a04d6c816f"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.9948,
+      "tokens": 3840
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 1.1557,
+      "audio_secs": 2.2661,
+      "chunks": 3,
+      "model_secs": 0.1592,
+      "item_id": "item_8fa0b7fee4a04d6c816f",
+      "utterance_secs": 2.2661,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 1.155,
+      "response_id": "resp_534e6462c66546be9246",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_534e6462c66546be9246"
+     },
+     {
+      "stage": "first_text",
+      "secs": 1.5674,
+      "response_id": "resp_534e6462c66546be9246"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 1.568,
+      "response_id": "resp_534e6462c66546be9246"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.21,
+      "onset_secs": 0.27,
+      "sound": true,
+      "response_id": "resp_534e6462c66546be9246"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "Let me check.",
+    "audio_s": 1.11,
+    "clients_max": 1,
+    "secs": 1.952,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22513565184,
+      "reserved": 24412946432,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_after": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "follow_up": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_bc0a4e295378451087c3"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.1306,
+      "tokens": 305
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.2082,
+      "audio_secs": 1.2855,
+      "chunks": 2,
+      "model_secs": 0.0762,
+      "item_id": "item_bc0a4e295378451087c3",
+      "utterance_secs": 1.2855,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.2071,
+      "response_id": "resp_821f41abbdff4f49ac94",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_821f41abbdff4f49ac94"
+     },
+     {
+      "stage": "first_text",
+      "secs": 0.7324,
+      "response_id": "resp_821f41abbdff4f49ac94"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 0.733,
+      "response_id": "resp_821f41abbdff4f49ac94"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.2125,
+      "onset_secs": 0.2725,
+      "sound": true,
+      "response_id": "resp_821f41abbdff4f49ac94"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I'm doing well, thank you. How about you?",
+    "audio_s": 2.708,
+    "clients_max": 1,
+    "secs": 1.794,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22835959296,
+      "reserved": 24412946432,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_final": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793681215.068,
+    "loadavg": [
+     38.22,
+     28.17,
+     21.03
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 65
+   },
+   "server_after": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     10.64,
+     13.0,
+     14.57
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 39,
+      "mem_used_mib": 23671,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681215.084
+   }
+  },
+  {
+   "context": 4000,
+   "rep": 1,
+   "started": "2026-11-03T04:47:05Z",
+   "load_before": {
+    "host": "m4",
+    "at": 1793681225.647,
+    "loadavg": [
+     36.48,
+     28.13,
+     21.1
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 69
+   },
+   "server_before": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     9.46,
+     12.67,
+     14.45
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 23671,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681225.42
+   },
+   "gpu0_apps": {
+    "pids": [
+     1748669
+    ],
+    "used_mib": [
+     23616
+    ]
+   },
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "reasons": [],
+   "session": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_f1af1204f40d4868be23"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 1.2527,
+      "tokens": 4824
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 1.4245,
+      "audio_secs": 2.2661,
+      "chunks": 3,
+      "model_secs": 0.17,
+      "item_id": "item_f1af1204f40d4868be23",
+      "utterance_secs": 2.2661,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 1.4236,
+      "response_id": "resp_d6a4a22e5f244fb58da7",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0,
+      "job": "generate",
+      "response_id": "resp_d6a4a22e5f244fb58da7"
+     },
+     {
+      "stage": "first_text",
+      "secs": 2.0684,
+      "response_id": "resp_d6a4a22e5f244fb58da7"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 2.0689,
+      "response_id": "resp_d6a4a22e5f244fb58da7"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.21,
+      "onset_secs": 0.27,
+      "sound": true,
+      "response_id": "resp_d6a4a22e5f244fb58da7"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I can see the current branch is voice-mode. Would you like me to check what platform repo it's based on? Or would you like help with something else related to this branch?",
+    "audio_s": 9.79,
+    "clients_max": 1,
+    "secs": 7.377,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 23508346368,
+      "reserved": 24412946432,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_after": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24412946432,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "follow_up": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_c4254c14357f454c83a6"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.1252,
+      "tokens": 305
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.2029,
+      "audio_secs": 1.2855,
+      "chunks": 2,
+      "model_secs": 0.0763,
+      "item_id": "item_c4254c14357f454c83a6",
+      "utterance_secs": 1.2855,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.202,
+      "response_id": "resp_8f0486de4fb44f9db038",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0,
+      "job": "generate",
+      "response_id": "resp_8f0486de4fb44f9db038"
+     },
+     {
+      "stage": "first_text",
+      "secs": 0.9635,
+      "response_id": "resp_8f0486de4fb44f9db038"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 0.964,
+      "response_id": "resp_8f0486de4fb44f9db038"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.205,
+      "onset_secs": 0.265,
+      "sound": true,
+      "response_id": "resp_8f0486de4fb44f9db038"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I'm doing well, thank you. How about you?",
+    "audio_s": 3.595,
+    "clients_max": 1,
+    "secs": 6.277,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22835959296,
+      "reserved": 22898802688,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_final": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 22898802688,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793681239.365,
+    "loadavg": [
+     33.19,
+     27.83,
+     21.11
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 68
+   },
+   "server_after": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     11.22,
+     12.87,
+     14.48
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 42,
+      "mem_used_mib": 22227,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681239.383
+   }
+  },
+  {
+   "context": 4000,
+   "rep": 2,
+   "started": "2026-11-03T04:47:19Z",
+   "load_before": {
+    "host": "m4",
+    "at": 1793681239.741,
+    "loadavg": [
+     33.19,
+     27.83,
+     21.11
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 68
+   },
+   "server_before": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     11.22,
+     12.87,
+     14.48
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 22227,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681239.509
+   },
+   "gpu0_apps": {
+    "pids": [
+     1748669
+    ],
+    "used_mib": [
+     22172
+    ]
+   },
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 22898802688,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "reasons": [],
+   "session": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_3ea588dc47b3438cbed4"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 1.2589,
+      "tokens": 4824
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 1.4501,
+      "audio_secs": 2.2661,
+      "chunks": 3,
+      "model_secs": 0.1892,
+      "item_id": "item_3ea588dc47b3438cbed4",
+      "utterance_secs": 2.2661,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 1.4488,
+      "response_id": "resp_72173964b9924ac7a2e6",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_72173964b9924ac7a2e6"
+     },
+     {
+      "stage": "first_text",
+      "secs": 1.9492,
+      "response_id": "resp_72173964b9924ac7a2e6"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 1.95,
+      "response_id": "resp_72173964b9924ac7a2e6"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.2125,
+      "onset_secs": 0.2725,
+      "sound": true,
+      "response_id": "resp_72173964b9924ac7a2e6"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "It's on voice-mode.",
+    "audio_s": 1.228,
+    "clients_max": 1,
+    "secs": 2.32,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22658493952,
+      "reserved": 24010293248,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_after": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24010293248,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "follow_up": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_9e17acee6cd14beeba5c"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.1381,
+      "tokens": 305
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.2165,
+      "audio_secs": 1.2855,
+      "chunks": 2,
+      "model_secs": 0.0767,
+      "item_id": "item_9e17acee6cd14beeba5c",
+      "utterance_secs": 1.2855,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.2154,
+      "response_id": "resp_ad3b27ea93ff491ebde4",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_ad3b27ea93ff491ebde4"
+     },
+     {
+      "stage": "first_text",
+      "secs": 0.75,
+      "response_id": "resp_ad3b27ea93ff491ebde4"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 0.7505,
+      "response_id": "resp_ad3b27ea93ff491ebde4"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.2275,
+      "onset_secs": 0.2875,
+      "sound": true,
+      "response_id": "resp_ad3b27ea93ff491ebde4"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I'm doing great, thank you for asking. How about you?",
+    "audio_s": 2.933,
+    "clients_max": 1,
+    "secs": 1.902,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22836254208,
+      "reserved": 24012390400,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_final": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24012390400,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793681244.025,
+    "loadavg": [
+     31.81,
+     27.63,
+     21.08
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 69
+   },
+   "server_after": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     11.04,
+     12.81,
+     14.45
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 44,
+      "mem_used_mib": 23289,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681244.041
+   }
+  },
+  {
+   "context": 4000,
+   "rep": 3,
+   "started": "2026-11-03T04:47:34Z",
+   "load_before": {
+    "host": "m4",
+    "at": 1793681254.609,
+    "loadavg": [
+     29.31,
+     27.23,
+     21.02
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 68
+   },
+   "server_before": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     10.04,
+     12.54,
+     14.35
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 23289,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681254.379
+   },
+   "gpu0_apps": {
+    "pids": [
+     1748669
+    ],
+    "used_mib": [
+     23234
+    ]
+   },
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24012390400,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "reasons": [],
+   "session": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.003,
+      "job": "commit",
+      "item_id": "item_1b9c76e31aa84ce9aad4"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 1.2562,
+      "tokens": 4824
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 1.4307,
+      "audio_secs": 2.2661,
+      "chunks": 3,
+      "model_secs": 0.1698,
+      "item_id": "item_1b9c76e31aa84ce9aad4",
+      "utterance_secs": 2.2661,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 1.4306,
+      "response_id": "resp_932588241ea147c2b9a1",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0,
+      "job": "generate",
+      "response_id": "resp_932588241ea147c2b9a1"
+     },
+     {
+      "stage": "first_text",
+      "secs": 1.9954,
+      "response_id": "resp_932588241ea147c2b9a1"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 1.9959,
+      "response_id": "resp_932588241ea147c2b9a1"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.215,
+      "onset_secs": 0.275,
+      "sound": true,
+      "response_id": "resp_932588241ea147c2b9a1"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "It's on voice-mode.",
+    "audio_s": 1.305,
+    "clients_max": 1,
+    "secs": 2.367,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22658539008,
+      "reserved": 24012390400,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_after": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24012390400,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "follow_up": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_084983617d3146cd9ecf"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.1265,
+      "tokens": 305
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.207,
+      "audio_secs": 1.2855,
+      "chunks": 2,
+      "model_secs": 0.0792,
+      "item_id": "item_084983617d3146cd9ecf",
+      "utterance_secs": 1.2855,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.2059,
+      "response_id": "resp_3c0ae617815f4acda66f",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_3c0ae617815f4acda66f"
+     },
+     {
+      "stage": "first_text",
+      "secs": 0.7524,
+      "response_id": "resp_3c0ae617815f4acda66f"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 0.7531,
+      "response_id": "resp_3c0ae617815f4acda66f"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.205,
+      "onset_secs": 0.265,
+      "sound": true,
+      "response_id": "resp_3c0ae617815f4acda66f"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I'm doing pretty well, thank you for asking. How about you?",
+    "audio_s": 3.435,
+    "clients_max": 1,
+    "secs": 2.434,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22836401664,
+      "reserved": 24012390400,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_final": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24012390400,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793681259.468,
+    "loadavg": [
+     27.6,
+     26.91,
+     20.94
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 69
+   },
+   "server_after": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     9.64,
+     12.41,
+     14.3
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 20,
+      "mem_used_mib": 23289,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681259.483
+   }
+  },
+  {
+   "context": 6000,
+   "rep": 1,
+   "started": "2026-11-03T04:47:50Z",
+   "load_before": {
+    "host": "m4",
+    "at": 1793681270.033,
+    "loadavg": [
+     29.15,
+     27.26,
+     21.13
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 68
+   },
+   "server_before": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     11.17,
+     12.63,
+     14.35
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 23289,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681269.813
+   },
+   "gpu0_apps": {
+    "pids": [
+     1748669
+    ],
+    "used_mib": [
+     23234
+    ]
+   },
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24012390400,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "reasons": [],
+   "session": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_7fc1e03a211f4c7e8566"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 1.86,
+      "tokens": 6966
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 2.0568,
+      "audio_secs": 2.2661,
+      "chunks": 3,
+      "model_secs": 0.1951,
+      "item_id": "item_7fc1e03a211f4c7e8566",
+      "utterance_secs": 2.2661,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 2.0554,
+      "response_id": "resp_8261a37e188f44a4bded",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_8261a37e188f44a4bded"
+     },
+     {
+      "stage": "first_text",
+      "secs": 2.7519,
+      "response_id": "resp_8261a37e188f44a4bded"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 2.7525,
+      "response_id": "resp_8261a37e188f44a4bded"
+     },
+     {
+      "stage": "gpu_state_released",
+      "secs": 0.1555,
+      "job": "generate",
+      "allocated_before": 22977281536,
+      "allocated_after": 21923878912,
+      "response_id": "resp_8261a37e188f44a4bded"
+     }
+    ],
+    "status": "failed",
+    "error": "CUDA out of memory. Tried to allocate 804.00 MiB. GPU 0 has a total capacity of 23.56 GiB of which 806.25 MiB is free. Process 1748669 has 22.72 GiB memory in use. Of the allocated memory 21.40 GiB is allocated by PyTorch, and 1010.31 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)",
+    "text": "The platform repo is on the voice-mode branch.",
+    "audio_s": 1.755,
+    "clients_max": 1,
+    "secs": 3.788,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 21923878912,
+      "reserved": 21946695680,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": false,
+      "parked": 0
+     }
+    }
+   },
+   "health_after": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 21946695680,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "follow_up": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_3468151c98e94890b8e9"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.1438,
+      "tokens": 305
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.2222,
+      "audio_secs": 1.2855,
+      "chunks": 2,
+      "model_secs": 0.077,
+      "item_id": "item_3468151c98e94890b8e9",
+      "utterance_secs": 1.2855,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.2212,
+      "response_id": "resp_a247d8c360e44eafbef5",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_a247d8c360e44eafbef5"
+     },
+     {
+      "stage": "first_text",
+      "secs": 0.7424,
+      "response_id": "resp_a247d8c360e44eafbef5"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 0.7429,
+      "response_id": "resp_a247d8c360e44eafbef5"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.2225,
+      "onset_secs": 0.2825,
+      "sound": true,
+      "response_id": "resp_a247d8c360e44eafbef5"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I'm doing well, thank you for asking. How about you?",
+    "audio_s": 3.377,
+    "clients_max": 1,
+    "secs": 2.228,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22835942912,
+      "reserved": 23576182784,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_final": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 23576182784,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793681276.742,
+    "loadavg": [
+     28.9,
+     27.24,
+     21.16
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 68
+   },
+   "server_after": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     10.29,
+     12.4,
+     14.25
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 36,
+      "mem_used_mib": 22873,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681276.758
+   }
+  },
+  {
+   "context": 6000,
+   "rep": 2,
+   "started": "2026-11-03T04:48:07Z",
+   "load_before": {
+    "host": "m4",
+    "at": 1793681287.325,
+    "loadavg": [
+     30.15,
+     27.56,
+     21.35
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 68
+   },
+   "server_before": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     11.53,
+     12.61,
+     14.3
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 22873,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681287.087
+   },
+   "gpu0_apps": {
+    "pids": [
+     1748669
+    ],
+    "used_mib": [
+     22818
+    ]
+   },
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 23576182784,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "reasons": [],
+   "session": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_263cb87ae0004556a0a9"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 1.865,
+      "tokens": 6966
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 2.0624,
+      "audio_secs": 2.2661,
+      "chunks": 3,
+      "model_secs": 0.1957,
+      "item_id": "item_263cb87ae0004556a0a9",
+      "utterance_secs": 2.2661,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 2.0611,
+      "response_id": "resp_eae47ee6eb4d4d2d9c84",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_eae47ee6eb4d4d2d9c84"
+     },
+     {
+      "stage": "first_text",
+      "secs": 2.8861,
+      "response_id": "resp_eae47ee6eb4d4d2d9c84"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 2.8866,
+      "response_id": "resp_eae47ee6eb4d4d2d9c84"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.2125,
+      "onset_secs": 0.2725,
+      "sound": true,
+      "response_id": "resp_eae47ee6eb4d4d2d9c84"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "The platform repo is on the voice-mode branch.",
+    "audio_s": 2.507,
+    "clients_max": 1,
+    "secs": 3.895,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 23819646976,
+      "reserved": 24792530944,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_after": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24792530944,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "follow_up": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_2c9ecc6ec58d4cf88b0a"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.1274,
+      "tokens": 305
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.2053,
+      "audio_secs": 1.2855,
+      "chunks": 2,
+      "model_secs": 0.0762,
+      "item_id": "item_2c9ecc6ec58d4cf88b0a",
+      "utterance_secs": 1.2855,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.204,
+      "response_id": "resp_c14fbf8099dd417d9b04",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_c14fbf8099dd417d9b04"
+     },
+     {
+      "stage": "first_text",
+      "secs": 0.7989,
+      "response_id": "resp_c14fbf8099dd417d9b04"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 0.7994,
+      "response_id": "resp_c14fbf8099dd417d9b04"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.2125,
+      "onset_secs": 0.2725,
+      "sound": true,
+      "response_id": "resp_c14fbf8099dd417d9b04"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I'm doing well, thank you for asking. How about you?",
+    "audio_s": 2.948,
+    "clients_max": 1,
+    "secs": 2.009,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22835942912,
+      "reserved": 23569891328,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_final": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 23569891328,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793681293.299,
+    "loadavg": [
+     33.8,
+     28.44,
+     21.73
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 69
+   },
+   "server_after": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     11.81,
+     12.65,
+     14.31
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 30,
+      "mem_used_mib": 22867,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681293.315
+   }
+  },
+  {
+   "context": 6000,
+   "rep": 3,
+   "started": "2026-11-03T04:48:23Z",
+   "load_before": {
+    "host": "m4",
+    "at": 1793681303.871,
+    "loadavg": [
+     38.33,
+     29.6,
+     22.22
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 68
+   },
+   "server_before": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     10.77,
+     12.4,
+     14.21
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 22867,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681303.645
+   },
+   "gpu0_apps": {
+    "pids": [
+     1748669
+    ],
+    "used_mib": [
+     22812
+    ]
+   },
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 23569891328,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "reasons": [],
+   "session": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_d99ea473ad1b487f9dc7"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 1.8607,
+      "tokens": 6966
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 2.0578,
+      "audio_secs": 2.2661,
+      "chunks": 3,
+      "model_secs": 0.1953,
+      "item_id": "item_d99ea473ad1b487f9dc7",
+      "utterance_secs": 2.2661,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 2.0565,
+      "response_id": "resp_c25255000243471ba7d1",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_c25255000243471ba7d1"
+     },
+     {
+      "stage": "first_text",
+      "secs": 2.6694,
+      "response_id": "resp_c25255000243471ba7d1"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 2.6698,
+      "response_id": "resp_c25255000243471ba7d1"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.2075,
+      "onset_secs": 0.2675,
+      "sound": true,
+      "response_id": "resp_c25255000243471ba7d1"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "It's on the voice-mode branch.",
+    "audio_s": 1.913,
+    "clients_max": 1,
+    "secs": 3.279,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22976516096,
+      "reserved": 24203231232,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_after": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24203231232,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "follow_up": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_a3d82e35dbd5468083f0"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.1285,
+      "tokens": 305
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.2061,
+      "audio_secs": 1.2855,
+      "chunks": 2,
+      "model_secs": 0.0763,
+      "item_id": "item_a3d82e35dbd5468083f0",
+      "utterance_secs": 1.2855,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.2052,
+      "response_id": "resp_344a6c9d68124720bab4",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_344a6c9d68124720bab4"
+     },
+     {
+      "stage": "first_text",
+      "secs": 0.7368,
+      "response_id": "resp_344a6c9d68124720bab4"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 0.7373,
+      "response_id": "resp_344a6c9d68124720bab4"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.2125,
+      "onset_secs": 0.2725,
+      "sound": true,
+      "response_id": "resp_344a6c9d68124720bab4"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I'm doing great, thank you. How about you?",
+    "audio_s": 2.507,
+    "clients_max": 1,
+    "secs": 1.859,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22835648000,
+      "reserved": 24203231232,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_final": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24203231232,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793681309.067,
+    "loadavg": [
+     42.22,
+     30.55,
+     22.6
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 70
+   },
+   "server_after": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     10.31,
+     12.27,
+     14.16
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 32,
+      "mem_used_mib": 23471,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681309.082
+   }
+  },
+  {
+   "context": 8000,
+   "rep": 1,
+   "started": "2026-11-03T04:48:39Z",
+   "load_before": {
+    "host": "m4",
+    "at": 1793681319.814,
+    "loadavg": [
+     50.13,
+     32.62,
+     23.43
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 70
+   },
+   "server_before": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     14.07,
+     13.0,
+     14.37
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 23471,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681319.547
+   },
+   "gpu0_apps": {
+    "pids": [
+     1748669
+    ],
+    "used_mib": [
+     23416
+    ]
+   },
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24203231232,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "reasons": [],
+   "session": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_28be6a0b47fb43ff9177"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 2.5567,
+      "tokens": 9116
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 2.8034,
+      "audio_secs": 2.2661,
+      "chunks": 3,
+      "model_secs": 0.2449,
+      "item_id": "item_28be6a0b47fb43ff9177",
+      "utterance_secs": 2.2661,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 2.8012,
+      "response_id": "resp_a3e2e5b4314c43e397ca",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_a3e2e5b4314c43e397ca"
+     },
+     {
+      "stage": "first_text",
+      "secs": 3.6365,
+      "response_id": "resp_a3e2e5b4314c43e397ca"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 3.637,
+      "response_id": "resp_a3e2e5b4314c43e397ca"
+     },
+     {
+      "stage": "gpu_state_released",
+      "secs": 0.1788,
+      "job": "generate",
+      "allocated_before": 23294320640,
+      "allocated_after": 21923878912,
+      "response_id": "resp_a3e2e5b4314c43e397ca"
+     }
+    ],
+    "status": "failed",
+    "error": "CUDA out of memory. Tried to allocate 804.00 MiB. GPU 0 has a total capacity of 23.56 GiB of which 552.25 MiB is free. Process 1748669 has 22.96 GiB memory in use. Of the allocated memory 21.70 GiB is allocated by PyTorch, and 961.95 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)",
+    "text": "The platform repo is on the voice-mode branch.",
+    "audio_s": 1.785,
+    "clients_max": 1,
+    "secs": 4.924,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 21923878912,
+      "reserved": 21946695680,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": false,
+      "parked": 0
+     }
+    }
+   },
+   "health_after": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 21946695680,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "follow_up": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_0fafb29c3cd149a89850"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.1489,
+      "tokens": 305
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.2312,
+      "audio_secs": 1.2855,
+      "chunks": 2,
+      "model_secs": 0.0806,
+      "item_id": "item_0fafb29c3cd149a89850",
+      "utterance_secs": 1.2855,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.2298,
+      "response_id": "resp_412b7f2198bd4c6a9926",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_412b7f2198bd4c6a9926"
+     },
+     {
+      "stage": "first_text",
+      "secs": 0.9398,
+      "response_id": "resp_412b7f2198bd4c6a9926"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 0.9403,
+      "response_id": "resp_412b7f2198bd4c6a9926"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.2125,
+      "onset_secs": 0.2725,
+      "sound": true,
+      "response_id": "resp_412b7f2198bd4c6a9926"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I'm doing well. How about you?",
+    "audio_s": 2.107,
+    "clients_max": 1,
+    "secs": 2.257,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22835205632,
+      "reserved": 23567794176,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_final": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 23567794176,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793681327.221,
+    "loadavg": [
+     52.68,
+     33.44,
+     23.77
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 70
+   },
+   "server_after": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     13.98,
+     13.01,
+     14.36
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 17,
+      "mem_used_mib": 22865,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681327.236
+   }
+  },
+  {
+   "context": 8000,
+   "rep": 2,
+   "started": "2026-11-03T04:48:57Z",
+   "load_before": {
+    "host": "m4",
+    "at": 1793681337.835,
+    "loadavg": [
+     59.0,
+     35.43,
+     24.59
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 68
+   },
+   "server_before": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     16.41,
+     13.54,
+     14.52
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 22865,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681337.596
+   },
+   "gpu0_apps": {
+    "pids": [
+     1748669
+    ],
+    "used_mib": [
+     22810
+    ]
+   },
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 23567794176,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "reasons": [],
+   "session": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_327081c206a34ee09762"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 2.5496,
+      "tokens": 9116
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 2.7917,
+      "audio_secs": 2.2661,
+      "chunks": 3,
+      "model_secs": 0.2401,
+      "item_id": "item_327081c206a34ee09762",
+      "utterance_secs": 2.2661,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 2.7905,
+      "response_id": "resp_6c1bc45796bd46059688",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0,
+      "job": "generate",
+      "response_id": "resp_6c1bc45796bd46059688"
+     },
+     {
+      "stage": "first_text",
+      "secs": 3.5626,
+      "response_id": "resp_6c1bc45796bd46059688"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 3.5636,
+      "response_id": "resp_6c1bc45796bd46059688"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.23,
+      "onset_secs": 0.29,
+      "sound": true,
+      "response_id": "resp_6c1bc45796bd46059688"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "It's on the voice-mode branch.",
+    "audio_s": 1.77,
+    "clients_max": 1,
+    "secs": 4.24,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 23292715520,
+      "reserved": 24689770496,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_after": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24689770496,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "follow_up": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_90b0c73bfa6a4eaebfac"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.1292,
+      "tokens": 305
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.2103,
+      "audio_secs": 1.2855,
+      "chunks": 2,
+      "model_secs": 0.0796,
+      "item_id": "item_90b0c73bfa6a4eaebfac",
+      "utterance_secs": 1.2855,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.2091,
+      "response_id": "resp_007fc8ef5b244879b2e8",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_007fc8ef5b244879b2e8"
+     },
+     {
+      "stage": "first_text",
+      "secs": 0.7795,
+      "response_id": "resp_007fc8ef5b244879b2e8"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 0.7803,
+      "response_id": "resp_007fc8ef5b244879b2e8"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.205,
+      "onset_secs": 0.265,
+      "sound": true,
+      "response_id": "resp_007fc8ef5b244879b2e8"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I'm doing great, thank you for asking. How about you? How's your day going?",
+    "audio_s": 4.715,
+    "clients_max": 1,
+    "secs": 3.324,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22836827648,
+      "reserved": 24698159104,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_final": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24698159104,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793681345.461,
+    "loadavg": [
+     62.44,
+     36.95,
+     25.25
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 69
+   },
+   "server_after": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     15.66,
+     13.43,
+     14.48
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 40,
+      "mem_used_mib": 23943,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681345.478
+   }
+  },
+  {
+   "context": 8000,
+   "rep": 3,
+   "started": "2026-11-03T04:49:16Z",
+   "load_before": {
+    "host": "m4",
+    "at": 1793681356.13,
+    "loadavg": [
+     63.87,
+     38.09,
+     25.79
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 69
+   },
+   "server_before": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     14.74,
+     13.33,
+     14.43
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 0,
+      "mem_used_mib": 23943,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681355.84
+   },
+   "gpu0_apps": {
+    "pids": [
+     1748669
+    ],
+    "used_mib": [
+     23888
+    ]
+   },
+   "health_before": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 24698159104,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "reasons": [],
+   "session": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_e5caafc2b2f049338687"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 2.5675,
+      "tokens": 9116
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 2.8361,
+      "audio_secs": 2.2661,
+      "chunks": 3,
+      "model_secs": 0.2663,
+      "item_id": "item_e5caafc2b2f049338687",
+      "utterance_secs": 2.2661,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 2.8346,
+      "response_id": "resp_9ab4c5f8d21a435f998b",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_9ab4c5f8d21a435f998b"
+     },
+     {
+      "stage": "first_text",
+      "secs": 3.6386,
+      "response_id": "resp_9ab4c5f8d21a435f998b"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 3.6391,
+      "response_id": "resp_9ab4c5f8d21a435f998b"
+     },
+     {
+      "stage": "gpu_state_released",
+      "secs": 0.1436,
+      "job": "generate",
+      "allocated_before": 23294576640,
+      "allocated_after": 21923878912,
+      "response_id": "resp_9ab4c5f8d21a435f998b"
+     }
+    ],
+    "status": "failed",
+    "error": "CUDA out of memory. Tried to allocate 804.00 MiB. GPU 0 has a total capacity of 23.56 GiB of which 280.25 MiB is free. Process 1748669 has 23.23 GiB memory in use. Of the allocated memory 21.70 GiB is allocated by PyTorch, and 1.20 GiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://pytorch.org/docs/stable/notes/cuda.html#environment-variables)",
+    "text": "The platform repo is on the voice-mode branch.",
+    "audio_s": 1.762,
+    "clients_max": 1,
+    "secs": 5.118,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 21923878912,
+      "reserved": 21946695680,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": false,
+      "parked": 0
+     }
+    }
+   },
+   "health_after": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 21946695680,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "follow_up": {
+    "timings": [
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "commit",
+      "item_id": "item_e90096d2e2e9491ab36a"
+     },
+     {
+      "stage": "context_prefill",
+      "secs": 0.1455,
+      "tokens": 305
+     },
+     {
+      "stage": "commit_prefill",
+      "secs": 0.3233,
+      "audio_secs": 1.2855,
+      "chunks": 2,
+      "model_secs": 0.1762,
+      "item_id": "item_e90096d2e2e9491ab36a",
+      "utterance_secs": 1.2855,
+      "prefill": "commit"
+     },
+     {
+      "stage": "response_wait_pending",
+      "secs": 0.3224,
+      "response_id": "resp_0f46389c505f4a409241",
+      "jobs": 1
+     },
+     {
+      "stage": "queue_wait",
+      "secs": 0.0001,
+      "job": "generate",
+      "response_id": "resp_0f46389c505f4a409241"
+     },
+     {
+      "stage": "first_text",
+      "secs": 1.2587,
+      "response_id": "resp_0f46389c505f4a409241"
+     },
+     {
+      "stage": "first_audio",
+      "secs": 1.4851,
+      "response_id": "resp_0f46389c505f4a409241"
+     },
+     {
+      "stage": "leading_silence_trimmed",
+      "secs": 0.505,
+      "onset_secs": 0.565,
+      "sound": true,
+      "response_id": "resp_0f46389c505f4a409241"
+     }
+    ],
+    "status": "completed",
+    "error": null,
+    "text": "I'm doing pretty well, thank you for asking. How about you?",
+    "audio_s": 3.655,
+    "clients_max": 1,
+    "secs": 3.891,
+    "health_connected": {
+     "status": "ok",
+     "model": "minicpm-o-4.5",
+     "clients": 1,
+     "started": "2026-11-03T04:44:32Z",
+     "sources": {
+      "server.py": "625cb015679c",
+      "onset.py": "6f1693215755",
+      "minicpm.py": "d22bafb9012a"
+     },
+     "settings": {
+      "flow_steps": 5,
+      "tts_chunk": 1,
+      "first_chunk": 14,
+      "first_chunk_secs": 0.56,
+      "wav_chunk": 12,
+      "tts_fp16": false,
+      "trim": {
+       "rms": 100.0,
+       "window": 0.01,
+       "lookback": 0.06,
+       "max_trim": 2.0
+      }
+     },
+     "gpu_memory": {
+      "allocated": 22836090368,
+      "reserved": 23574085632,
+      "peak_allocated": 24307162112
+     },
+     "conversations": {
+      "held": true,
+      "parked": 0
+     }
+    }
+   },
+   "health_final": {
+    "status": "ok",
+    "model": "minicpm-o-4.5",
+    "clients": 0,
+    "started": "2026-11-03T04:44:32Z",
+    "sources": {
+     "server.py": "625cb015679c",
+     "onset.py": "6f1693215755",
+     "minicpm.py": "d22bafb9012a"
+    },
+    "settings": {
+     "flow_steps": 5,
+     "tts_chunk": 1,
+     "first_chunk": 14,
+     "first_chunk_secs": 0.56,
+     "wav_chunk": 12,
+     "tts_fp16": false,
+     "trim": {
+      "rms": 100.0,
+      "window": 0.01,
+      "lookback": 0.06,
+      "max_trim": 2.0
+     }
+    },
+    "gpu_memory": {
+     "allocated": 21923878912,
+     "reserved": 23574085632,
+     "peak_allocated": 24307162112
+    },
+    "conversations": {
+     "held": false,
+     "parked": 0
+    }
+   },
+   "load_after": {
+    "host": "m4",
+    "at": 1793681365.34,
+    "loadavg": [
+     68.31,
+     39.91,
+     26.58
+    ],
+    "ncpu": 16,
+    "memory_pressure": "normal",
+    "memory_free_pct": 69
+   },
+   "server_after": {
+    "host": "gpu-server-002",
+    "loadavg": [
+     14.6,
+     13.33,
+     14.42
+    ],
+    "ncpu": 24,
+    "gpus": [
+     {
+      "index": 0,
+      "util_pct": 13,
+      "mem_used_mib": 22871,
+      "mem_total_mib": 24576
+     },
+     {
+      "index": 1,
+      "util_pct": 0,
+      "mem_used_mib": 3682,
+      "mem_total_mib": 24576
+     }
+    ],
+    "compute_apps": 3,
+    "at": 1793681365.356
+   }
+  }
+ ],
+ "summary": {
+  "contexts": {
+   "2000": {
+    "runs": 3,
+    "answered": 3,
+    "oom": 0,
+    "clean": 3,
+    "follow_up_clean": 3,
+    "memory_back": 3,
+    "kv_tokens": 2828
+   },
+   "3000": {
+    "runs": 3,
+    "answered": 3,
+    "oom": 0,
+    "clean": 3,
+    "follow_up_clean": 3,
+    "memory_back": 3,
+    "kv_tokens": 3840
+   },
+   "4000": {
+    "runs": 3,
+    "answered": 3,
+    "oom": 0,
+    "clean": 3,
+    "follow_up_clean": 3,
+    "memory_back": 3,
+    "kv_tokens": 4824
+   },
+   "6000": {
+    "runs": 3,
+    "answered": 2,
+    "oom": 1,
+    "clean": 3,
+    "follow_up_clean": 3,
+    "memory_back": 3,
+    "kv_tokens": 6966
+   },
+   "8000": {
+    "runs": 3,
+    "answered": 1,
+    "oom": 2,
+    "clean": 3,
+    "follow_up_clean": 3,
+    "memory_back": 3,
+    "kv_tokens": 9116
+   }
+  },
+  "limit": 4000,
+  "first_failing": 6000,
+  "all_clean": true
+ }
+}

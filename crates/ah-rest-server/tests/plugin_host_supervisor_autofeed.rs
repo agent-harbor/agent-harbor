@@ -14,6 +14,8 @@
 //! into the shared `PluginFrameHub`, and a real SSE client reads them off the
 //! production `/api/v1/plugin/{frames,inbox}` routes over a live `axum::serve`.
 
+mod plugin_host_support;
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -34,10 +36,15 @@ fn repo_root() -> PathBuf {
 
 /// A supervisor config pointed at the real X5 fixture plugins + the real host.
 fn host_config() -> PluginHostConfig {
+    host_config_with(plugin_host_support::repo_tsx_bin())
+}
+
+/// [`host_config`] with the host run by `tsx_bin`.
+fn host_config_with(tsx_bin: PathBuf) -> PluginHostConfig {
     let root = repo_root();
     PluginHostConfig {
         plugins_dir: root.join("js-libs/plugin-host/tests/fixtures/plugins-live-x5"),
-        tsx_bin: root.join("node_modules/.bin/tsx"),
+        tsx_bin,
         serve_entry: root.join("js-libs/plugin-host/src/serve.ts"),
         commercial: false,
         backoff_base: Duration::from_millis(50),
@@ -48,12 +55,17 @@ fn host_config() -> PluginHostConfig {
 /// Point the server-side supervisor at the real fixtures/host via env, matching
 /// the config knobs `PluginHostConfig::from_env` reads.
 fn set_host_env() {
+    set_host_env_with(plugin_host_support::repo_tsx_bin());
+}
+
+/// [`set_host_env`] with the host run by `tsx_bin`.
+fn set_host_env_with(tsx_bin: PathBuf) {
     let root = repo_root();
     std::env::set_var(
         "AH_PLUGIN_HOST_PLUGINS_DIR",
         root.join("js-libs/plugin-host/tests/fixtures/plugins-live-x5"),
     );
-    std::env::set_var("AH_PLUGIN_HOST_TSX_BIN", root.join("node_modules/.bin/tsx"));
+    std::env::set_var("AH_PLUGIN_HOST_TSX_BIN", tsx_bin);
     std::env::set_var(
         "AH_PLUGIN_HOST_SERVE_ENTRY",
         root.join("js-libs/plugin-host/src/serve.ts"),
@@ -236,10 +248,13 @@ async fn test_deployed_server_auto_serves_plugin_frames() {
 #[tokio::test]
 async fn test_flag_off_spawns_no_host_and_routes_404() {
     std::env::set_var("AH_EXPERIMENTAL_PLUGINS", "0");
-    set_host_env();
+    // No host is started, so the runner need not be installed.
+    set_host_env_with(plugin_host_support::repo_tsx_path());
 
     // The supervisor entry the server calls returns None: NO child is spawned.
-    let sup = PluginHostSupervisor::spawn_if_enabled(host_config());
+    let sup = PluginHostSupervisor::spawn_if_enabled(host_config_with(
+        plugin_host_support::repo_tsx_path(),
+    ));
     assert!(
         sup.is_none(),
         "no host subprocess must be spawned when the gate is off"

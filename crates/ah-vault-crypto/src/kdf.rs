@@ -30,7 +30,7 @@
 //! - 1Password Two-Secret Key Derivation: <https://support.1password.com/secret-key-security/>
 
 use crate::error::{CryptoError, Result};
-use crate::hkdf_util::{INFO_RUK, hkdf_sha256};
+use crate::hkdf_util::{INFO_HISTORY_KEK, INFO_RUK, hkdf_sha256};
 use crate::key::{KEY_LEN, SymmetricKey};
 use argon2::{Algorithm, Argon2, Params, Version};
 use serde::{Deserialize, Serialize};
@@ -154,9 +154,114 @@ pub fn derive_root_unlock_key(
     Ok(SymmetricKey::from_bytes(ruk))
 }
 
+/// Derive a **single-secret** Key Encryption Key from a `passphrase` alone via
+/// Argon2id, for the Sensitive Data Sources lockable history key (SDS4).
+///
+/// Unlike [`derive_root_unlock_key`], there is no high-entropy Secret Key: the
+/// lockable history key defends an *at-rest* store against an offline guess of
+/// the disk, and `specs/Sensitive-Data-Sources.md` (§ "history-passphrase")
+/// accepts that a same-user process can read the wrapped blob and guess
+/// offline, so the passphrase is "only as strong as itself". Adding a
+/// client-stored Secret Key beside the wrapped blob would not change that
+/// threat (the same process reads both) — it would only mislead. So this
+/// derivation binds a single secret: the passphrase, stretched with the same
+/// memory-hard [`argon2id_stretch`] as the 2SKD, then run through HKDF with a
+/// distinct domain-separation label so a history KEK can never collide with a
+/// vault RUK derived from the same passphrase.
+///
+/// The Argon2id `params` (including the per-database salt) must be stored with
+/// the wrapped blob so the KEK can be re-derived and the cost raised later.
+///
+/// # Errors
+///
+/// Rejects sub-floor Argon2id parameters, exactly as [`derive_root_unlock_key`]
+/// does, so a downgraded wrap cannot be produced.
+pub fn derive_passphrase_kek(passphrase: &[u8], params: &Argon2Params) -> Result<SymmetricKey> {
+    params.validate()?;
+
+    // The memory-hard step. The same function the 2SKD uses, so the cost floor
+    // and the Argon2id variant/version are shared and cannot drift apart.
+    let stretched = argon2id_stretch(passphrase, params)?;
+
+    // One HKDF pass under a history-specific label. Domain separation is what
+    // keeps this KEK distinct from a vault RUK built from the same passphrase.
+    let kek = hkdf_sha256::<KEY_LEN>(&params.salt, &stretched, INFO_HISTORY_KEK)?;
+
+    use zeroize::Zeroize;
+    let mut stretched = stretched;
+    stretched.zeroize();
+
+    Ok(SymmetricKey::from_bytes(kek))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The single-secret history KEK is stable for fixed inputs, changes with
+    /// the passphrase and with every Argon2id parameter, is param-bound, and is
+    /// domain-separated from the 2SKD RUK derived from the same passphrase.
+    #[test]
+    fn test_passphrase_kek_stable_param_bound_and_domain_separated() {
+        let passphrase = b"correct horse battery staple";
+        let params = Argon2Params {
+            memory_kib: MIN_MEMORY_KIB,
+            iterations: MIN_ITERATIONS,
+            parallelism: 1,
+            salt: b"history-salt-0001".to_vec(),
+        };
+
+        // Stable.
+        let kek1 = derive_passphrase_kek(passphrase, &params).unwrap();
+        let kek2 = derive_passphrase_kek(passphrase, &params).unwrap();
+        assert_eq!(kek1.as_bytes(), kek2.as_bytes());
+
+        // Changing the passphrase changes the KEK.
+        let kek_pw = derive_passphrase_kek(b"a different passphrase", &params).unwrap();
+        assert_ne!(kek1.as_bytes(), kek_pw.as_bytes());
+
+        // Changing iterations, memory or salt changes the KEK.
+        let kek_t = derive_passphrase_kek(
+            passphrase,
+            &Argon2Params {
+                iterations: MIN_ITERATIONS + 1,
+                ..params.clone()
+            },
+        )
+        .unwrap();
+        assert_ne!(kek1.as_bytes(), kek_t.as_bytes());
+        let kek_m = derive_passphrase_kek(
+            passphrase,
+            &Argon2Params {
+                memory_kib: MIN_MEMORY_KIB * 2,
+                ..params.clone()
+            },
+        )
+        .unwrap();
+        assert_ne!(kek1.as_bytes(), kek_m.as_bytes());
+        let kek_s = derive_passphrase_kek(
+            passphrase,
+            &Argon2Params {
+                salt: b"history-salt-0002".to_vec(),
+                ..params.clone()
+            },
+        )
+        .unwrap();
+        assert_ne!(kek1.as_bytes(), kek_s.as_bytes());
+
+        // Param-bound: a sub-floor cost is refused.
+        let weak = Argon2Params {
+            memory_kib: MIN_MEMORY_KIB / 2,
+            ..params.clone()
+        };
+        assert!(derive_passphrase_kek(passphrase, &weak).is_err());
+
+        // Domain separation: the 2SKD RUK and the history KEK derived from the
+        // same passphrase and salt differ (distinct HKDF info labels), so a
+        // host that reuses a passphrase for both never reuses key material.
+        let ruk = derive_root_unlock_key(passphrase, &[0xA5u8; 16], &params).unwrap();
+        assert_ne!(kek1.as_bytes(), ruk.as_bytes());
+    }
 
     /// The derivation is deterministic for fixed inputs; it changes when the
     /// Secret Key or any Argon2id parameter changes; and it is param-bound

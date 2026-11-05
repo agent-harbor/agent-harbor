@@ -441,18 +441,18 @@ fn interpose_persistent_store_killed_during_writes_and_creation_reopens_consiste
     drop(second);
 }
 
-/// The median of `samples`.
-fn median(mut samples: Vec<Duration>) -> Duration {
-    samples.sort();
-    samples[samples.len() / 2]
+/// What `rounds` snapshot creations, and branch creations from them, cost.
+#[derive(Debug)]
+struct CreationCost {
+    /// The cheapest snapshot and branch creation: the cost of the operation
+    /// itself. Load on the host only ever adds to a sample, so the minimum is
+    /// the figure that can be compared across trees.
+    fastest: (Duration, Duration),
+    /// The median of each, reported as evidence only.
+    median: (Duration, Duration),
 }
 
-fn delta(before: (i64, i64), after: (i64, i64)) -> (i64, i64) {
-    (after.0 - before.0, after.1 - before.1)
-}
-
-/// Time `rounds` snapshot creations and branch creations from them.
-fn time_creation(client: &mut AgentHarborFsClient, rounds: usize) -> (Duration, Duration) {
+fn time_creation(client: &mut AgentHarborFsClient, rounds: usize) -> CreationCost {
     let mut snapshots = Vec::new();
     let mut branches = Vec::new();
     for _ in 0..rounds {
@@ -463,7 +463,16 @@ fn time_creation(client: &mut AgentHarborFsClient, rounds: usize) -> (Duration, 
         client.branch_create(&snapshot.id, None).expect("branch_create");
         branches.push(started.elapsed());
     }
-    (median(snapshots), median(branches))
+    snapshots.sort();
+    branches.sort();
+    CreationCost {
+        fastest: (snapshots[0], branches[0]),
+        median: (snapshots[rounds / 2], branches[rounds / 2]),
+    }
+}
+
+fn delta(before: (i64, i64), after: (i64, i64)) -> (i64, i64) {
+    (after.0 - before.0, after.1 - before.1)
 }
 
 /// The rows of a store's metadata (`meta.sqlite`, layout in
@@ -487,25 +496,42 @@ fn store_rows(store: &Path) -> (i64, i64) {
 }
 
 /// § Testing 3, over interpose: snapshot and branch creation through the
-/// daemon cost the same with 20 files in the branch as with 20 000. The
-/// store does not grow with the tree either: a creation adds a scope row and
-/// copies no object version (a snapshot takes over the branch's delta, a
-/// branch starts with an empty one), so the timed creations add the same
-/// rows to the store's metadata for both trees.
+/// daemon cost the same with 20 files in the branch as with 2 000 and 20 000.
+/// The store does not grow with the tree either: a creation adds a scope row
+/// and copies no object version (a snapshot takes over the branch's delta, a
+/// branch starts with an empty one), so the timed creations add the same rows
+/// to the store's metadata for every tree. The row counts are the exact half of
+/// the check; the timing half is what would catch an O(n) step that writes
+/// nothing, such as a walk of the tree.
+///
+/// The timing compares the FASTEST of `ROUNDS` creations, not the median. On
+/// the shared host a creation's wall time is bimodal: about 1.5-2 ms when the
+/// daemon runs undisturbed, and 20-100 ms when it is descheduled or its
+/// commit's fsync waits behind other I/O. Measured 2026-10-28 on hms at load
+/// 110-160 (agent-harbor `49397b6fd`, 9 rounds per point): the median at 20
+/// files ranged from 5 to 27 ms between three runs a few seconds apart, and
+/// at 20 000 files from 4 to 21 ms, while the fastest sample was 1.4-1.8 ms at
+/// every size. The median is noise from the host; the 1.7 ms -> 23 ms
+/// "growth" this test once reported, and passed only through a 3x + 100 ms
+/// slack, was that noise. The minimum is not, so the bound can be tight: 2x
+/// plus 5 ms. Positive control, same host and day: a walk of the branch's
+/// object table added to snapshot creation made the fastest 20 000-file
+/// snapshot 27 ms against 1.8 ms at 20 files, which this bound rejects and the
+/// old one accepted.
 ///
 /// The tree is written through the branch view (one FUSE create per file):
 /// what is measured is the creation, and a shell under the shim would take
-/// minutes to make 20 000 files on a loaded host. The timing bound is loose
-/// (3x plus 100 ms) because the host is shared; the row counts are exact.
+/// minutes to make 20 000 files on a loaded host. Writing the tree takes over a
+/// minute on a loaded host, so nextest gives this test its own slow-timeout
+/// (`.config/nextest.toml`, which says why).
 #[test]
 fn interpose_persistent_store_snapshot_and_branch_creation_is_o1() {
     let _lock = guard();
     if fuse_unavailable("interpose_persistent_store_snapshot_and_branch_creation_is_o1") {
         return;
     }
-    const SMALL: usize = 20;
-    const LARGE: usize = 20_000;
-    const ROUNDS: usize = 7;
+    const SIZES: [usize; 3] = [20, 2_000, 20_000];
+    const ROUNDS: usize = 15;
     let dir = tempfile::tempdir().unwrap();
     let workspace = dir.path().join("workspace");
     fs::create_dir(&workspace).unwrap();
@@ -523,48 +549,60 @@ fn interpose_persistent_store_snapshot_and_branch_creation_is_o1() {
     };
     let mut client = daemon.client();
 
-    populate(0, SMALL);
-    // One creation commits what the tree's writes left dirty; the timed
-    // ones then measure creation alone.
-    time_creation(&mut client, 1);
-    let small_before = store_rows(&store);
-    let (small_snapshot, small_branch) = time_creation(&mut client, ROUNDS);
-    let small_rows = delta(small_before, store_rows(&store));
+    let mut measured = Vec::new();
+    let mut written = 0;
+    for files in SIZES {
+        populate(written, files);
+        written = files;
+        // One creation commits what the tree's writes left dirty; the timed
+        // ones then measure creation alone.
+        time_creation(&mut client, 1);
+        let before = store_rows(&store);
+        let cost = time_creation(&mut client, ROUNDS);
+        let rows = delta(before, store_rows(&store));
+        measured.push((files, cost, rows));
+    }
 
-    populate(SMALL, LARGE);
-    time_creation(&mut client, 1);
-    let large_before = store_rows(&store);
-    let (large_snapshot, large_branch) = time_creation(&mut client, ROUNDS);
-    let large_rows = delta(large_before, store_rows(&store));
-
-    let evidence = format!(
-        "snapshot {small_snapshot:?} -> {large_snapshot:?}, branch {small_branch:?} -> \
-         {large_branch:?}, (object, scope) rows added {small_rows:?} -> {large_rows:?} \
-         ({SMALL} -> {LARGE} files, {ROUNDS} rounds)"
-    );
+    let evidence = measured
+        .iter()
+        .map(|(files, cost, rows)| {
+            format!(
+                "{files} files: fastest snapshot {:?} branch {:?}, median snapshot {:?} \
+                 branch {:?}, (object, scope) rows added {rows:?}",
+                cost.fastest.0, cost.fastest.1, cost.median.0, cost.median.1
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let evidence = format!("{evidence} ({ROUNDS} rounds each)");
     let _ = writeln!(std::io::stdout(), "creation cost: {evidence}");
-    let bound = |small: Duration| small * 3 + Duration::from_millis(100);
-    assert!(
-        large_snapshot <= bound(small_snapshot),
-        "snapshot creation grew with the tree: {evidence}"
-    );
-    assert!(
-        large_branch <= bound(small_branch),
-        "branch creation grew with the tree: {evidence}"
-    );
-    assert_eq!(
-        large_rows, small_rows,
-        "creation added metadata that grows with the tree: {evidence}"
-    );
-    assert_eq!(
-        large_rows.1,
-        2 * ROUNDS as i64,
-        "one scope per snapshot and per branch: {evidence}"
-    );
-    assert!(
-        large_rows.0 <= ROUNDS as i64,
-        "creation copied object versions: {evidence}"
-    );
+    let bound = |small: Duration| small * 2 + Duration::from_millis(5);
+    let (_, smallest, small_rows) = &measured[0];
+    for (files, cost, rows) in &measured[1..] {
+        assert!(
+            cost.fastest.0 <= bound(smallest.fastest.0),
+            "snapshot creation grew with the tree at {files} files: {evidence}"
+        );
+        assert!(
+            cost.fastest.1 <= bound(smallest.fastest.1),
+            "branch creation grew with the tree at {files} files: {evidence}"
+        );
+        assert_eq!(
+            rows, small_rows,
+            "creation added metadata that grows with the tree: {evidence}"
+        );
+    }
+    for (_, _, rows) in &measured {
+        assert_eq!(
+            rows.1,
+            2 * ROUNDS as i64,
+            "one scope per snapshot and per branch: {evidence}"
+        );
+        assert!(
+            rows.0 <= ROUNDS as i64,
+            "creation copied object versions: {evidence}"
+        );
+    }
     drop(daemon);
 }
 
@@ -675,6 +713,223 @@ fn interpose_persistent_store_reclaims_a_closed_sessions_content() {
         fs::read_to_string(workspace.join("lower.txt")).unwrap(),
         "from the host\n",
         "the session's write reached the workspace"
+    );
+    drop(daemon);
+}
+
+/// One extent of a file as `FS_IOC_FIEMAP` reports it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Extent {
+    logical: u64,
+    physical: u64,
+    length: u64,
+    shared: bool,
+}
+
+/// The extents of `path` (`FS_IOC_FIEMAP`, flushed first), or the error the
+/// filesystem gave.
+fn file_extents(path: &Path) -> std::io::Result<Vec<Extent>> {
+    use std::os::fd::AsRawFd as _;
+    // `struct fiemap` and `struct fiemap_extent`, linux/fiemap.h.
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct FiemapExtent {
+        fe_logical: u64,
+        fe_physical: u64,
+        fe_length: u64,
+        fe_reserved64: [u64; 2],
+        fe_flags: u32,
+        fe_reserved: [u32; 3],
+    }
+    const MAX_EXTENTS: usize = 64;
+    #[repr(C)]
+    struct Fiemap {
+        fm_start: u64,
+        fm_length: u64,
+        fm_flags: u32,
+        fm_mapped_extents: u32,
+        fm_extent_count: u32,
+        fm_reserved: u32,
+        fm_extents: [FiemapExtent; MAX_EXTENTS],
+    }
+    // _IOWR('f', 11, struct fiemap)
+    const FS_IOC_FIEMAP: libc::c_ulong = 0xC020_660B;
+    const FIEMAP_FLAG_SYNC: u32 = 0x1;
+    const FIEMAP_EXTENT_SHARED: u32 = 0x2000;
+
+    let file = fs::File::open(path)?;
+    let mut map = Fiemap {
+        fm_start: 0,
+        fm_length: u64::MAX,
+        fm_flags: FIEMAP_FLAG_SYNC,
+        fm_mapped_extents: 0,
+        fm_extent_count: MAX_EXTENTS as u32,
+        fm_reserved: 0,
+        fm_extents: [FiemapExtent {
+            fe_logical: 0,
+            fe_physical: 0,
+            fe_length: 0,
+            fe_reserved64: [0; 2],
+            fe_flags: 0,
+            fe_reserved: [0; 3],
+        }; MAX_EXTENTS],
+    };
+    let rc = unsafe {
+        libc::ioctl(
+            file.as_raw_fd(),
+            FS_IOC_FIEMAP as _,
+            &mut map as *mut Fiemap,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(map.fm_extents[..map.fm_mapped_extents as usize]
+        .iter()
+        .map(|e| Extent {
+            logical: e.fe_logical,
+            physical: e.fe_physical,
+            length: e.fe_length,
+            shared: e.fe_flags & FIEMAP_EXTENT_SHARED != 0,
+        })
+        .collect())
+}
+
+/// Where the reflink copy-up test runs: `AGENTHARBORFS_REFLINK_TEST_DIR`
+/// when set (a Btrfs or XFS mount, say, on a host whose temporary directory
+/// cannot clone), else the temporary directory; the reason to skip when
+/// that cannot clone a file or map its extents.
+fn reflink_test_dir() -> Result<tempfile::TempDir, String> {
+    let dir = match std::env::var_os("AGENTHARBORFS_REFLINK_TEST_DIR") {
+        Some(base) => tempfile::tempdir_in(base),
+        None => tempfile::tempdir(),
+    }
+    .map_err(|e| format!("cannot make the test directory: {e}"))?;
+    let src = dir.path().join("probe-src");
+    let dst = dir.path().join("probe-dst");
+    fs::write(&src, vec![7u8; 64 * 1024]).unwrap();
+    let cloned = agentharborfs_core::reflink::try_reflink(&src, &dst);
+    let mapped = file_extents(&src);
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&dst);
+    match (cloned, mapped) {
+        (Ok(()), Ok(_)) => Ok(dir),
+        (Err(e), _) => Err(format!(
+            "{} cannot reflink ({e:?}); set AGENTHARBORFS_REFLINK_TEST_DIR to a Btrfs or XFS directory",
+            dir.path().display()
+        )),
+        (_, Err(e)) => Err(format!(
+            "{} has no FIEMAP ({e}); set AGENTHARBORFS_REFLINK_TEST_DIR to a Btrfs or XFS directory",
+            dir.path().display()
+        )),
+    }
+}
+
+/// An interposed open of a lower-only file copies it up into the store by
+/// cloning it (`FsCore::copy_up_from_lower`'s reflink fast path) when the
+/// store and the workspace share a filesystem that clones. The blob the
+/// copy-up made has exactly the workspace file's physical extents, each
+/// marked shared: no byte was copied.
+///
+/// Regression: the clone's source used to be the interposed path (a host
+/// path) joined onto the workspace root, a file that does not exist, so
+/// every interposed copy-up silently fell back to the byte copy.
+#[test]
+fn interpose_copy_up_of_a_lower_file_reflinks_it_into_the_store() {
+    const TEST: &str = "interpose_copy_up_of_a_lower_file_reflinks_it_into_the_store";
+    let _lock = guard();
+    if fuse_unavailable(TEST) {
+        return;
+    }
+    let dir = match reflink_test_dir() {
+        Ok(dir) => dir,
+        Err(reason) => {
+            ci_skip_tracker::record_skipped_test(TEST, &reason);
+            return;
+        }
+    };
+    let workspace = dir.path().join("workspace");
+    fs::create_dir(&workspace).unwrap();
+    // Several MiB of content no two blocks of which agree, so a byte copy
+    // can never come out sharing the source's extents.
+    let content: Vec<u8> = (0..4u32 * 1024 * 1024 / 4)
+        .flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes())
+        .collect();
+    let lower = workspace.join("lower.bin");
+    fs::write(&lower, &content).unwrap();
+    fs::File::open(&lower).unwrap().sync_all().unwrap();
+    let lower_extents = file_extents(&lower).unwrap();
+    assert!(
+        !lower_extents.is_empty(),
+        "the workspace file has no extents"
+    );
+    assert!(
+        lower_extents.iter().all(|e| !e.shared),
+        "the workspace file shares extents before any copy-up: {lower_extents:?}"
+    );
+    let store = dir.path().join("store");
+
+    let daemon = StoreDaemon::start(dir.path(), "reflink", &workspace, &store);
+    let blob_files = |store: &Path| -> BTreeSet<PathBuf> {
+        fn walk(dir: &Path, out: &mut BTreeSet<PathBuf>) {
+            for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    walk(&entry.path(), out);
+                } else {
+                    out.insert(entry.path());
+                }
+            }
+        }
+        let mut out = BTreeSet::new();
+        walk(&store.join("blobs"), &mut out);
+        out
+    };
+    let before = blob_files(&store);
+    // A read: in a persistent store every interposed open of a workspace
+    // file is served from the branch, so the lower-only file is copied up.
+    daemon.run_bound(
+        &workspace,
+        DEFAULT_BRANCH,
+        "cmp lower.bin lower.bin; wc -c < lower.bin",
+    );
+    let new: Vec<PathBuf> = blob_files(&store).difference(&before).cloned().collect();
+    let copies: Vec<&PathBuf> = new
+        .iter()
+        .filter(|blob| fs::read(blob).map(|b| b == content).unwrap_or(false))
+        .collect();
+    assert_eq!(
+        copies.len(),
+        1,
+        "the copy-up did not leave exactly one blob holding the file: new blobs {}; daemon log: {}",
+        new.iter()
+            .map(|blob| format!(
+                "{}: {:?} bytes",
+                blob.display(),
+                fs::metadata(blob).map(|m| m.len())
+            ))
+            .collect::<Vec<_>>()
+            .join("; "),
+        daemon.log_text()
+    );
+    let blob_extents = file_extents(copies[0]).unwrap();
+    let lower_extents = file_extents(&lower).unwrap();
+    let physical = |extents: &[Extent]| -> Vec<(u64, u64, u64)> {
+        extents.iter().map(|e| (e.logical, e.physical, e.length)).collect()
+    };
+    assert_eq!(
+        physical(&blob_extents),
+        physical(&lower_extents),
+        "the copied-up blob does not share the workspace file's extents: the copy-up \
+         copied the bytes instead of cloning them"
+    );
+    assert!(
+        blob_extents.iter().chain(&lower_extents).all(|e| e.shared),
+        "the extents are not marked shared: blob {blob_extents:?}, workspace {lower_extents:?}"
+    );
+    assert_eq!(
+        fs::read(&lower).unwrap(),
+        content,
+        "the copy-up changed the workspace file"
     );
     drop(daemon);
 }

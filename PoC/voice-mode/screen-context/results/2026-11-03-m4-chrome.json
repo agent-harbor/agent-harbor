@@ -1,0 +1,99 @@
+{
+  "meta": {
+    "machine": "Apple M4 Max",
+    "macos": "26.5.1",
+    "load_at_start": [
+      5.6,
+      5.7,
+      6.1
+    ],
+    "reps": 5,
+    "permissions": {
+      "accessibility": true,
+      "screen_recording": true
+    },
+    "tokenizer": "tiktoken cl100k_base",
+    "load_at_end": [
+      5.3,
+      5.6,
+      6.0
+    ]
+  },
+  "chrome": {
+    "screen_recording": true,
+    "screen_locked": false,
+    "window_size_pt": [
+      1400.0,
+      1000.0
+    ],
+    "truth_lines": 29,
+    "capture_blank": false,
+    "SCScreenshotManager (Chrome window, in-memory CGImage)": {
+      "n": 5,
+      "wall_ms_median": 35.88,
+      "wall_ms_p90": 39.4,
+      "cpu_ms_median": 0.88,
+      "energy_mj_median": 2.22,
+      "pixels": [
+        2800,
+        2000
+      ]
+    },
+    "CGWindowListCreateImage (Chrome window, deprecated)": {
+      "n": 5,
+      "wall_ms_median": 13.07,
+      "wall_ms_p90": 13.47,
+      "cpu_ms_median": 0.39,
+      "energy_mj_median": 0.86,
+      "pixels": [
+        2800,
+        2000
+      ]
+    },
+    "OCR fast (Chrome window)": {
+      "n": 5,
+      "wall_ms_median": 34.73,
+      "wall_ms_p90": 37.09,
+      "cpu_ms_median": 33.6,
+      "energy_mj_median": 144.37,
+      "word_recall": 0.826,
+      "word_precision": 0.769,
+      "identifier_recall": 0.935,
+      "text_chars": 1563,
+      "output_tokens": 506,
+      "truth_tokens": 422
+    },
+    "OCR accurate (Chrome window)": {
+      "n": 5,
+      "wall_ms_median": 186.88,
+      "wall_ms_p90": 188.62,
+      "cpu_ms_median": 193.77,
+      "energy_mj_median": 806.1,
+      "word_recall": 0.968,
+      "word_precision": 0.963,
+      "identifier_recall": 1.0,
+      "text_chars": 1558,
+      "output_tokens": 482,
+      "truth_tokens": 422
+    },
+    "pipeline: Chrome window -> capture -> OCR fast -> summary": {
+      "n": 5,
+      "wall_ms_median": 79.7,
+      "wall_ms_p90": 90.53,
+      "cpu_ms_median": 37.85,
+      "energy_mj_median": 170.24,
+      "output_tokens": 107,
+      "summary_identifiers_correct": 0.6
+    },
+    "pipeline: Chrome window -> capture -> OCR accurate -> summary": {
+      "n": 5,
+      "wall_ms_median": 245.58,
+      "wall_ms_p90": 254.42,
+      "cpu_ms_median": 201.42,
+      "energy_mj_median": 830.06,
+      "output_tokens": 105,
+      "summary_identifiers_correct": 0.95
+    },
+    "example_summary": "app: Google Chrome\nwindow: screen.py \u2014 chrome-probe\nfocus: chrome-probe/screen.py:42\nvisible: seen limit ranked order STOP MAX_IDENT_CHARS title m.group screen.py chrome-probe Identifier-like code-like snake_case CamelCase a.b kebab-case commit-hash-like IDENT.findall m.lower m.isdigit HASHLIKE.match order.setdefault CODE_LIKE.search focus_from_title dir/file:line file.py re.match A-Za-z0-9 re.search ln.group tokens first than Counter Col strip identifiers deduplicated Rank occurrences"
+  }
+}

@@ -1,0 +1,1565 @@
+{
+ "schema": "voice-poc.latency.first-audio-sweep.v1",
+ "tool": "latency/first_audio.py (./run.sh first-audio)",
+ "talker": "ws://gpu-server-002.home.arpa:8770 (MiniCPM-o 4.5, GPU 0)",
+ "date": "2026-11-02",
+ "replies": "text user items, one conversation per setting after a warm-up reply; prompts first_audio.PROMPTS",
+ "fields": {
+  "server_first_audio": "response.create -> first audio delta sent (talker clock)",
+  "first_audible": "response.create -> first 20 ms window above RMS 300 (client clock)",
+  "leading_silence": "first audio delta -> first 20 ms window above RMS 300",
+  "preroll": "first audio delta -> first 2.5 ms window at RMS 100 (the trim threshold)",
+  "second_chunk_margin": "second chunk arrival minus the end of the first chunk's playback (positive: a stall)",
+  "stalls": "gaps a player started at the first delta would hit",
+  "wer": "voice-stt transcript of the reply audio vs the talker's side channel"
+ },
+ "settings": [
+  {
+   "label": "d0-m2deploy-flow5",
+   "valid": true,
+   "deploy_started": null,
+   "sources": null,
+   "settings": null,
+   "note": "the VMP-M2 deploy (talker redeployed 2026-11-02 19:24 UTC); its /health predates the settings report: flow 5, TTS chunk 25, chunks 25, no trim",
+   "load_before": {
+    "m4": 32.5,
+    "gpu-server-002": 11.3
+   },
+   "load_after": {
+    "m4": 31.93,
+    "gpu-server-002": 7.89
+   },
+   "n": 30,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.6627,
+     "p90": 0.704,
+     "min": 0.5483,
+     "max": 0.801,
+     "n": 30
+    },
+    "client_first_delta": {
+     "median": 0.676,
+     "p90": 0.7204,
+     "min": 0.5614,
+     "max": 0.8133,
+     "n": 30
+    },
+    "first_audible": {
+     "median": 1.0057,
+     "p90": 1.0859,
+     "min": 0.8961,
+     "max": 1.2598,
+     "n": 30
+    },
+    "leading_silence": {
+     "median": 0.32,
+     "p90": 0.42,
+     "min": 0.26,
+     "max": 0.56,
+     "n": 30
+    },
+    "trimmed": null,
+    "preroll": {
+     "median": 0.2812,
+     "min": 0.2675,
+     "max": 0.305,
+     "n": 30
+    },
+    "first_chunk_secs": {
+     "median": 1.0,
+     "p90": 1.0,
+     "min": 1.0,
+     "max": 1.0,
+     "n": 30
+    },
+    "stalls": 0,
+    "stall_s": 0.0,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.043,
+     "min": 0.0,
+     "max": 0.1,
+     "n": 30
+    },
+    "wer_mean": 0.011,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": -0.643,
+    "max": -0.32
+   }
+  },
+  {
+   "label": "d1-profile-flow5",
+   "valid": true,
+   "deploy_started": "2026-11-02T20:36:25Z",
+   "sources": {
+    "server.py": "272e0607f967",
+    "onset.py": "6f1693215755",
+    "minicpm.py": "987077f0d34d"
+   },
+   "settings": {
+    "flow_steps": 5,
+    "tts_chunk": 25,
+    "first_chunk": 25,
+    "first_chunk_secs": 1.0,
+    "tts_fp16": false,
+    "trim": {
+     "rms": 100.0,
+     "window": 0.01,
+     "lookback": 0.06,
+     "max_trim": 2.0
+    }
+   },
+   "note": "TALKER_PROFILE=1 (CUDA-synchronised split of the first chunk: LLM 0.29-0.32 s, TTS 25 tokens 0.24-0.27 s, token2wav 0.07-0.09 s)",
+   "load_before": {
+    "m4": 29.3,
+    "gpu-server-002": 6.79
+   },
+   "load_after": {
+    "m4": 27.62,
+    "gpu-server-002": 5.56
+   },
+   "n": 20,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.6724,
+     "p90": 0.6833,
+     "min": 0.5423,
+     "max": 0.6987,
+     "n": 20
+    },
+    "client_first_delta": {
+     "median": 0.6861,
+     "p90": 0.6971,
+     "min": 0.5555,
+     "max": 0.7191,
+     "n": 20
+    },
+    "first_audible": {
+     "median": 0.7637,
+     "p90": 0.8647,
+     "min": 0.6512,
+     "max": 0.8955,
+     "n": 20
+    },
+    "leading_silence": {
+     "median": 0.08,
+     "p90": 0.18,
+     "min": 0.06,
+     "max": 0.34,
+     "n": 20
+    },
+    "trimmed": {
+     "median": 0.22,
+     "p90": 0.23,
+     "min": 0.2075,
+     "max": 0.2475,
+     "n": 20
+    },
+    "preroll": {
+     "median": 0.0663,
+     "min": 0.0625,
+     "max": 0.0675,
+     "n": 20
+    },
+    "first_chunk_secs": {
+     "median": 0.78,
+     "p90": 0.7875,
+     "min": 0.7525,
+     "max": 0.7925,
+     "n": 20
+    },
+    "stalls": 0,
+    "stall_s": 0.0,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.026,
+     "min": 0.0,
+     "max": 0.091,
+     "n": 20
+    },
+    "wer_mean": 0.008,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": -0.394,
+    "max": -0.155
+   }
+  },
+  {
+   "label": "d2-flow3",
+   "valid": true,
+   "deploy_started": "2026-11-02T20:38:02Z",
+   "sources": {
+    "server.py": "272e0607f967",
+    "onset.py": "6f1693215755",
+    "minicpm.py": "987077f0d34d"
+   },
+   "settings": {
+    "flow_steps": 3,
+    "tts_chunk": 25,
+    "first_chunk": 25,
+    "first_chunk_secs": 1.0,
+    "tts_fp16": false,
+    "trim": {
+     "rms": 100.0,
+     "window": 0.01,
+     "lookback": 0.06,
+     "max_trim": 2.0
+    }
+   },
+   "note": null,
+   "load_before": {
+    "m4": 29.73,
+    "gpu-server-002": 4.43
+   },
+   "load_after": {
+    "m4": 26.92,
+    "gpu-server-002": 4.32
+   },
+   "n": 20,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.6519,
+     "p90": 0.7041,
+     "min": 0.5284,
+     "max": 0.8024,
+     "n": 20
+    },
+    "client_first_delta": {
+     "median": 0.6634,
+     "p90": 0.721,
+     "min": 0.5417,
+     "max": 0.814,
+     "n": 20
+    },
+    "first_audible": {
+     "median": 0.7424,
+     "p90": 0.8818,
+     "min": 0.6017,
+     "max": 0.927,
+     "n": 20
+    },
+    "leading_silence": {
+     "median": 0.08,
+     "p90": 0.2,
+     "min": 0.06,
+     "max": 0.34,
+     "n": 20
+    },
+    "trimmed": {
+     "median": 0.22,
+     "p90": 0.2325,
+     "min": 0.06,
+     "max": 0.3875,
+     "n": 20
+    },
+    "preroll": {
+     "median": 0.0663,
+     "min": 0.0625,
+     "max": 0.0675,
+     "n": 20
+    },
+    "first_chunk_secs": {
+     "median": 0.78,
+     "p90": 0.7875,
+     "min": 0.6125,
+     "max": 1.02,
+     "n": 20
+    },
+    "stalls": 1,
+    "stall_s": 0.033,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.1,
+     "min": 0.0,
+     "max": 0.25,
+     "n": 20
+    },
+    "wer_mean": 0.035,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": -0.208,
+    "max": 0.033
+   }
+  },
+  {
+   "label": "d3-flow10",
+   "valid": true,
+   "deploy_started": "2026-11-02T20:39:20Z",
+   "sources": {
+    "server.py": "272e0607f967",
+    "onset.py": "6f1693215755",
+    "minicpm.py": "987077f0d34d"
+   },
+   "settings": {
+    "flow_steps": 10,
+    "tts_chunk": 25,
+    "first_chunk": 25,
+    "first_chunk_secs": 1.0,
+    "tts_fp16": false,
+    "trim": {
+     "rms": 100.0,
+     "window": 0.01,
+     "lookback": 0.06,
+     "max_trim": 2.0
+    }
+   },
+   "note": null,
+   "load_before": {
+    "m4": 26.91,
+    "gpu-server-002": 11.01
+   },
+   "load_after": {
+    "m4": 28.84,
+    "gpu-server-002": 9.15
+   },
+   "n": 20,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.7204,
+     "p90": 0.7476,
+     "min": 0.606,
+     "max": 0.7807,
+     "n": 20
+    },
+    "client_first_delta": {
+     "median": 0.7328,
+     "p90": 0.7591,
+     "min": 0.6189,
+     "max": 0.7925,
+     "n": 20
+    },
+    "first_audible": {
+     "median": 0.8531,
+     "p90": 0.9725,
+     "min": 0.6989,
+     "max": 1.0092,
+     "n": 20
+    },
+    "leading_silence": {
+     "median": 0.18,
+     "p90": 0.3,
+     "min": 0.06,
+     "max": 0.34,
+     "n": 20
+    },
+    "trimmed": {
+     "median": 0.215,
+     "p90": 0.2225,
+     "min": 0.205,
+     "max": 0.2575,
+     "n": 20
+    },
+    "preroll": {
+     "median": 0.0663,
+     "min": 0.0225,
+     "max": 0.0675,
+     "n": 20
+    },
+    "first_chunk_secs": {
+     "median": 0.785,
+     "p90": 0.79,
+     "min": 0.7425,
+     "max": 0.795,
+     "n": 20
+    },
+    "stalls": 0,
+    "stall_s": 0.0,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.0,
+     "min": 0.0,
+     "max": 0.125,
+     "n": 20
+    },
+    "wer_mean": 0.006,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": -0.349,
+    "max": -0.207
+   }
+  },
+  {
+   "label": "d4-flow3-notrim",
+   "valid": true,
+   "deploy_started": "2026-11-02T20:40:54Z",
+   "sources": {
+    "server.py": "272e0607f967",
+    "onset.py": "6f1693215755",
+    "minicpm.py": "987077f0d34d"
+   },
+   "settings": {
+    "flow_steps": 3,
+    "tts_chunk": 25,
+    "first_chunk": 25,
+    "first_chunk_secs": 1.0,
+    "tts_fp16": false,
+    "trim": {
+     "rms": 0.0,
+     "window": 0.01,
+     "lookback": 0.06,
+     "max_trim": 2.0
+    }
+   },
+   "note": "trim disabled, to tell flow-3 audio from trimming in the WER",
+   "load_before": {
+    "m4": 42.18,
+    "gpu-server-002": 15.8
+   },
+   "load_after": {
+    "m4": 27.01,
+    "gpu-server-002": 12.36
+   },
+   "n": 20,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.6549,
+     "p90": 0.6905,
+     "min": 0.5414,
+     "max": 0.8367,
+     "n": 20
+    },
+    "client_first_delta": {
+     "median": 0.6701,
+     "p90": 0.711,
+     "min": 0.5554,
+     "max": 0.8487,
+     "n": 20
+    },
+    "first_audible": {
+     "median": 1.0011,
+     "p90": 1.1154,
+     "min": 0.8837,
+     "max": 1.3087,
+     "n": 20
+    },
+    "leading_silence": {
+     "median": 0.37,
+     "p90": 0.46,
+     "min": 0.28,
+     "max": 0.56,
+     "n": 20
+    },
+    "trimmed": null,
+    "preroll": {
+     "median": 0.285,
+     "min": 0.2725,
+     "max": 0.3025,
+     "n": 20
+    },
+    "first_chunk_secs": {
+     "median": 1.0,
+     "p90": 1.0,
+     "min": 1.0,
+     "max": 1.0,
+     "n": 20
+    },
+    "stalls": 0,
+    "stall_s": 0.0,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.04,
+     "min": 0.0,
+     "max": 0.08,
+     "n": 20
+    },
+    "wer_mean": 0.01,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": -0.616,
+    "max": -0.391
+   }
+  },
+  {
+   "label": "d5-ttschunk10",
+   "valid": true,
+   "deploy_started": "2026-11-02T20:43:27Z",
+   "sources": {
+    "server.py": "272e0607f967",
+    "onset.py": "6f1693215755",
+    "minicpm.py": "987077f0d34d"
+   },
+   "settings": {
+    "flow_steps": 5,
+    "tts_chunk": 10,
+    "first_chunk": 25,
+    "first_chunk_secs": 1.0,
+    "tts_fp16": false,
+    "trim": {
+     "rms": 100.0,
+     "window": 0.01,
+     "lookback": 0.06,
+     "max_trim": 2.0
+    }
+   },
+   "note": null,
+   "load_before": {
+    "m4": 9.32,
+    "gpu-server-002": 9.14
+   },
+   "load_after": {
+    "m4": 7.08,
+    "gpu-server-002": 7.26
+   },
+   "n": 20,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.6465,
+     "p90": 0.7505,
+     "min": 0.5745,
+     "max": 0.7649,
+     "n": 20
+    },
+    "client_first_delta": {
+     "median": 0.6614,
+     "p90": 0.7639,
+     "min": 0.587,
+     "max": 0.7772,
+     "n": 20
+    },
+    "first_audible": {
+     "median": 0.7449,
+     "p90": 0.956,
+     "min": 0.6637,
+     "max": 0.9772,
+     "n": 20
+    },
+    "leading_silence": {
+     "median": 0.08,
+     "p90": 0.2,
+     "min": 0.06,
+     "max": 0.24,
+     "n": 20
+    },
+    "trimmed": {
+     "median": 0.21,
+     "p90": 0.2225,
+     "min": 0.05,
+     "max": 0.2225,
+     "n": 20
+    },
+    "preroll": {
+     "median": 0.0675,
+     "min": 0.065,
+     "max": 0.0675,
+     "n": 20
+    },
+    "first_chunk_secs": {
+     "median": 0.79,
+     "p90": 1.06,
+     "min": 0.7775,
+     "max": 1.07,
+     "n": 20
+    },
+    "stalls": 0,
+    "stall_s": 0.0,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.0,
+     "min": 0.0,
+     "max": 0.5,
+     "n": 20
+    },
+    "wer_mean": 0.037,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": -0.494,
+    "max": -0.044
+   }
+  },
+  {
+   "label": "d6-first12",
+   "valid": true,
+   "deploy_started": "2026-11-02T20:44:32Z",
+   "sources": {
+    "server.py": "272e0607f967",
+    "onset.py": "6f1693215755",
+    "minicpm.py": "987077f0d34d"
+   },
+   "settings": {
+    "flow_steps": 5,
+    "tts_chunk": 25,
+    "first_chunk": 12,
+    "first_chunk_secs": 0.48,
+    "tts_fp16": false,
+    "trim": {
+     "rms": 100.0,
+     "window": 0.01,
+     "lookback": 0.06,
+     "max_trim": 2.0
+    }
+   },
+   "note": null,
+   "load_before": {
+    "m4": 5.66,
+    "gpu-server-002": 6.72
+   },
+   "load_after": {
+    "m4": 4.6,
+    "gpu-server-002": 10.25
+   },
+   "n": 20,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.6688,
+     "p90": 0.809,
+     "min": 0.5538,
+     "max": 0.8655,
+     "n": 20
+    },
+    "client_first_delta": {
+     "median": 0.678,
+     "p90": 0.8175,
+     "min": 0.56,
+     "max": 0.8755,
+     "n": 20
+    },
+    "first_audible": {
+     "median": 0.8212,
+     "p90": 0.9227,
+     "min": 0.6797,
+     "max": 0.9555,
+     "n": 20
+    },
+    "leading_silence": {
+     "median": 0.08,
+     "p90": 0.22,
+     "min": 0.06,
+     "max": 0.26,
+     "n": 20
+    },
+    "trimmed": {
+     "median": 0.215,
+     "p90": 0.2325,
+     "min": 0.0625,
+     "max": 0.26,
+     "n": 20
+    },
+    "preroll": {
+     "median": 0.065,
+     "min": 0.065,
+     "max": 0.0675,
+     "n": 20
+    },
+    "first_chunk_secs": {
+     "median": 0.265,
+     "p90": 0.2725,
+     "min": 0.22,
+     "max": 0.5375,
+     "n": 20
+    },
+    "stalls": 18,
+    "stall_s": 2.983,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.231,
+     "min": 0.0,
+     "max": 0.5,
+     "n": 20
+    },
+    "wer_mean": 0.048,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": 0.111,
+    "max": 0.45
+   }
+  },
+  {
+   "label": "d7-tts1",
+   "valid": true,
+   "deploy_started": "2026-11-02T20:46:19Z",
+   "sources": {
+    "server.py": "272e0607f967",
+    "onset.py": "6f1693215755",
+    "minicpm.py": "987077f0d34d"
+   },
+   "settings": {
+    "flow_steps": 5,
+    "tts_chunk": 1,
+    "first_chunk": 25,
+    "first_chunk_secs": 1.0,
+    "tts_fp16": false,
+    "trim": {
+     "rms": 100.0,
+     "window": 0.01,
+     "lookback": 0.06,
+     "max_trim": 2.0
+    }
+   },
+   "note": null,
+   "load_before": {
+    "m4": 8.36,
+    "gpu-server-002": 14.25
+   },
+   "load_after": {
+    "m4": 6.81,
+    "gpu-server-002": 15.58
+   },
+   "n": 20,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.6636,
+     "p90": 0.7542,
+     "min": 0.5383,
+     "max": 0.8289,
+     "n": 20
+    },
+    "client_first_delta": {
+     "median": 0.6835,
+     "p90": 0.7662,
+     "min": 0.548,
+     "max": 0.8408,
+     "n": 20
+    },
+    "first_audible": {
+     "median": 0.7631,
+     "p90": 0.9008,
+     "min": 0.608,
+     "max": 0.9483,
+     "n": 20
+    },
+    "leading_silence": {
+     "median": 0.06,
+     "p90": 0.18,
+     "min": 0.06,
+     "max": 0.24,
+     "n": 20
+    },
+    "trimmed": {
+     "median": 0.2175,
+     "p90": 0.2275,
+     "min": 0.205,
+     "max": 0.2375,
+     "n": 20
+    },
+    "preroll": {
+     "median": 0.0663,
+     "min": 0.06,
+     "max": 0.0675,
+     "n": 20
+    },
+    "first_chunk_secs": {
+     "median": 0.7825,
+     "p90": 0.79,
+     "min": 0.7625,
+     "max": 0.795,
+     "n": 20
+    },
+    "stalls": 0,
+    "stall_s": 0.0,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.0,
+     "min": 0.0,
+     "max": 0.029,
+     "n": 20
+    },
+    "wer_mean": 0.001,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": -0.331,
+    "max": -0.018
+   }
+  },
+  {
+   "label": "d8-tts1-first12",
+   "valid": true,
+   "deploy_started": "2026-11-02T20:47:41Z",
+   "sources": {
+    "server.py": "272e0607f967",
+    "onset.py": "6f1693215755",
+    "minicpm.py": "987077f0d34d"
+   },
+   "settings": {
+    "flow_steps": 5,
+    "tts_chunk": 1,
+    "first_chunk": 12,
+    "first_chunk_secs": 0.48,
+    "tts_fp16": false,
+    "trim": {
+     "rms": 100.0,
+     "window": 0.01,
+     "lookback": 0.06,
+     "max_trim": 2.0
+    }
+   },
+   "note": null,
+   "load_before": {
+    "m4": 5.54,
+    "gpu-server-002": 19.45
+   },
+   "load_after": {
+    "m4": 5.47,
+    "gpu-server-002": 13.54
+   },
+   "n": 20,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.5271,
+     "p90": 0.5483,
+     "min": 0.4217,
+     "max": 0.6365,
+     "n": 20
+    },
+    "client_first_delta": {
+     "median": 0.5335,
+     "p90": 0.5536,
+     "min": 0.4273,
+     "max": 0.6467,
+     "n": 20
+    },
+    "first_audible": {
+     "median": 0.6088,
+     "p90": 0.7661,
+     "min": 0.5073,
+     "max": 0.9067,
+     "n": 20
+    },
+    "leading_silence": {
+     "median": 0.09,
+     "p90": 0.22,
+     "min": 0.06,
+     "max": 0.26,
+     "n": 20
+    },
+    "trimmed": {
+     "median": 0.2225,
+     "p90": 0.2275,
+     "min": 0.2025,
+     "max": 0.2325,
+     "n": 20
+    },
+    "preroll": {
+     "median": 0.0675,
+     "min": 0.0575,
+     "max": 0.0675,
+     "n": 20
+    },
+    "first_chunk_secs": {
+     "median": 0.2575,
+     "p90": 0.27,
+     "min": 0.2475,
+     "max": 0.2775,
+     "n": 20
+    },
+    "stalls": 18,
+    "stall_s": 1.835,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.0,
+     "min": 0.0,
+     "max": 0.111,
+     "n": 20
+    },
+    "wer_mean": 0.006,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": 0.076,
+    "max": 0.225
+   }
+  },
+  {
+   "label": "d9-tts1-first16",
+   "valid": true,
+   "deploy_started": "2026-11-02T20:48:35Z",
+   "sources": {
+    "server.py": "272e0607f967",
+    "onset.py": "6f1693215755",
+    "minicpm.py": "987077f0d34d"
+   },
+   "settings": {
+    "flow_steps": 5,
+    "tts_chunk": 1,
+    "first_chunk": 16,
+    "first_chunk_secs": 0.64,
+    "tts_fp16": false,
+    "trim": {
+     "rms": 100.0,
+     "window": 0.01,
+     "lookback": 0.06,
+     "max_trim": 2.0
+    }
+   },
+   "note": null,
+   "load_before": {
+    "m4": 4.69,
+    "gpu-server-002": 12.6
+   },
+   "load_after": {
+    "m4": 4.25,
+    "gpu-server-002": 9.83
+   },
+   "n": 20,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.4759,
+     "p90": 0.5806,
+     "min": 0.4598,
+     "max": 0.5988,
+     "n": 20
+    },
+    "client_first_delta": {
+     "median": 0.4929,
+     "p90": 0.5877,
+     "min": 0.4684,
+     "max": 0.6056,
+     "n": 20
+    },
+    "first_audible": {
+     "median": 0.6302,
+     "p90": 0.7816,
+     "min": 0.5484,
+     "max": 0.873,
+     "n": 20
+    },
+    "leading_silence": {
+     "median": 0.11,
+     "p90": 0.22,
+     "min": 0.08,
+     "max": 0.3,
+     "n": 20
+    },
+    "trimmed": {
+     "median": 0.2188,
+     "p90": 0.225,
+     "min": 0.21,
+     "max": 0.2375,
+     "n": 20
+    },
+    "preroll": {
+     "median": 0.0675,
+     "min": 0.05,
+     "max": 0.0675,
+     "n": 20
+    },
+    "first_chunk_secs": {
+     "median": 0.4213,
+     "p90": 0.43,
+     "min": 0.4025,
+     "max": 0.43,
+     "n": 20
+    },
+    "stalls": 4,
+    "stall_s": 0.182,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.0,
+     "min": 0.0,
+     "max": 0.0,
+     "n": 20
+    },
+    "wer_mean": 0.0,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": -0.089,
+    "max": 0.064
+   }
+  },
+  {
+   "label": "d10-tts1-first12-wav12",
+   "valid": true,
+   "deploy_started": "2026-11-02T20:50:13Z",
+   "sources": {
+    "server.py": "272e0607f967",
+    "onset.py": "6f1693215755",
+    "minicpm.py": "90caad61f16b"
+   },
+   "settings": {
+    "flow_steps": 5,
+    "tts_chunk": 1,
+    "first_chunk": 12,
+    "first_chunk_secs": 0.48,
+    "wav_chunk": 12,
+    "tts_fp16": false,
+    "trim": {
+     "rms": 100.0,
+     "window": 0.01,
+     "lookback": 0.06,
+     "max_trim": 2.0
+    }
+   },
+   "note": null,
+   "load_before": {
+    "m4": 4.58,
+    "gpu-server-002": 5.56
+   },
+   "load_after": {
+    "m4": 4.36,
+    "gpu-server-002": 4.33
+   },
+   "n": 20,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.526,
+     "p90": 0.5366,
+     "min": 0.4152,
+     "max": 0.5379,
+     "n": 20
+    },
+    "client_first_delta": {
+     "median": 0.533,
+     "p90": 0.5437,
+     "min": 0.4203,
+     "max": 0.5452,
+     "n": 20
+    },
+    "first_audible": {
+     "median": 0.6245,
+     "p90": 0.7203,
+     "min": 0.491,
+     "max": 0.7953,
+     "n": 20
+    },
+    "leading_silence": {
+     "median": 0.11,
+     "p90": 0.26,
+     "min": 0.06,
+     "max": 0.3,
+     "n": 20
+    },
+    "trimmed": {
+     "median": 0.2137,
+     "p90": 0.2275,
+     "min": 0.205,
+     "max": 0.23,
+     "n": 20
+    },
+    "preroll": {
+     "median": 0.0663,
+     "min": 0.06,
+     "max": 0.0675,
+     "n": 20
+    },
+    "first_chunk_secs": {
+     "median": 0.2662,
+     "p90": 0.2725,
+     "min": 0.25,
+     "max": 0.275,
+     "n": 20
+    },
+    "stalls": 0,
+    "stall_s": 0.0,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.0,
+     "min": 0.0,
+     "max": 0.125,
+     "n": 20
+    },
+    "wer_mean": 0.006,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": -0.072,
+    "max": -0.057
+   }
+  },
+  {
+   "label": "d11-tts1-first8-wav12",
+   "valid": true,
+   "deploy_started": "2026-11-02T20:51:34Z",
+   "sources": {
+    "server.py": "272e0607f967",
+    "onset.py": "6f1693215755",
+    "minicpm.py": "90caad61f16b"
+   },
+   "settings": {
+    "flow_steps": 5,
+    "tts_chunk": 1,
+    "first_chunk": 8,
+    "first_chunk_secs": 0.32,
+    "wav_chunk": 12,
+    "tts_fp16": false,
+    "trim": {
+     "rms": 100.0,
+     "window": 0.01,
+     "lookback": 0.06,
+     "max_trim": 2.0
+    }
+   },
+   "note": null,
+   "load_before": {
+    "m4": 4.92,
+    "gpu-server-002": 3.9
+   },
+   "load_after": {
+    "m4": 4.58,
+    "gpu-server-002": 4.2
+   },
+   "n": 20,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.5003,
+     "p90": 0.5325,
+     "min": 0.3766,
+     "max": 0.6335,
+     "n": 20
+    },
+    "client_first_delta": {
+     "median": 0.5053,
+     "p90": 0.5373,
+     "min": 0.3888,
+     "max": 0.6389,
+     "n": 20
+    },
+    "first_audible": {
+     "median": 0.5952,
+     "p90": 0.7153,
+     "min": 0.4688,
+     "max": 0.7389,
+     "n": 20
+    },
+    "leading_silence": {
+     "median": 0.08,
+     "p90": 0.22,
+     "min": 0.06,
+     "max": 0.22,
+     "n": 20
+    },
+    "trimmed": {
+     "median": 0.2125,
+     "p90": 0.2225,
+     "min": 0.2,
+     "max": 0.235,
+     "n": 20
+    },
+    "preroll": {
+     "median": 0.0663,
+     "min": 0.0625,
+     "max": 0.0675,
+     "n": 20
+    },
+    "first_chunk_secs": {
+     "median": 0.1075,
+     "p90": 0.1125,
+     "min": 0.085,
+     "max": 0.12,
+     "n": 20
+    },
+    "stalls": 20,
+    "stall_s": 2.074,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.068,
+     "min": 0.0,
+     "max": 0.083,
+     "n": 20
+    },
+    "wer_mean": 0.019,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": 0.094,
+    "max": 0.17
+   }
+  },
+  {
+   "label": "d12-tts1-first8-wav8",
+   "valid": true,
+   "deploy_started": "2026-11-02T20:53:17Z",
+   "sources": {
+    "server.py": "272e0607f967",
+    "onset.py": "6f1693215755",
+    "minicpm.py": "90caad61f16b"
+   },
+   "settings": {
+    "flow_steps": 5,
+    "tts_chunk": 1,
+    "first_chunk": 8,
+    "first_chunk_secs": 0.32,
+    "wav_chunk": 8,
+    "tts_fp16": false,
+    "trim": {
+     "rms": 100.0,
+     "window": 0.01,
+     "lookback": 0.06,
+     "max_trim": 2.0
+    }
+   },
+   "note": null,
+   "load_before": {
+    "m4": 4.55,
+    "gpu-server-002": 3.86
+   },
+   "load_after": {
+    "m4": 4.27,
+    "gpu-server-002": 8.26
+   },
+   "n": 20,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.4949,
+     "p90": 0.5431,
+     "min": 0.3845,
+     "max": 0.7167,
+     "n": 20
+    },
+    "client_first_delta": {
+     "median": 0.499,
+     "p90": 0.5907,
+     "min": 0.3927,
+     "max": 0.7215,
+     "n": 20
+    },
+    "first_audible": {
+     "median": 0.5889,
+     "p90": 0.7198,
+     "min": 0.4527,
+     "max": 0.9615,
+     "n": 20
+    },
+    "leading_silence": {
+     "median": 0.1,
+     "p90": 0.18,
+     "min": 0.06,
+     "max": 0.24,
+     "n": 20
+    },
+    "trimmed": {
+     "median": 0.2188,
+     "p90": 0.24,
+     "min": 0.205,
+     "max": 0.26,
+     "n": 20
+    },
+    "preroll": {
+     "median": 0.0675,
+     "min": 0.02,
+     "max": 0.0675,
+     "n": 20
+    },
+    "first_chunk_secs": {
+     "median": 0.1037,
+     "p90": 0.1075,
+     "min": 0.0775,
+     "max": 0.38,
+     "n": 20
+    },
+    "stalls": 19,
+    "stall_s": 1.326,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.111,
+     "min": 0.0,
+     "max": 0.231,
+     "n": 20
+    },
+    "wer_mean": 0.029,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": 0.06,
+    "max": 0.134
+   }
+  },
+  {
+   "label": "d13-m3-defaults",
+   "valid": true,
+   "deploy_started": "2026-11-02T20:55:18Z",
+   "sources": {
+    "server.py": "272e0607f967",
+    "onset.py": "6f1693215755",
+    "minicpm.py": "0b27c0b6e0a8"
+   },
+   "settings": {
+    "flow_steps": 5,
+    "tts_chunk": 1,
+    "first_chunk": 12,
+    "first_chunk_secs": 0.48,
+    "wav_chunk": 12,
+    "tts_fp16": false,
+    "trim": {
+     "rms": 100.0,
+     "window": 0.01,
+     "lookback": 0.06,
+     "max_trim": 2.0
+    }
+   },
+   "note": "first 12 / later 12: one reply in 30 stalled 0.13 s (its second chunk came 0.13 s after the first had played)",
+   "load_before": {
+    "m4": 4.0,
+    "gpu-server-002": 7.78
+   },
+   "load_after": {
+    "m4": 4.11,
+    "gpu-server-002": 9.23
+   },
+   "n": 30,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.5344,
+     "p90": 0.6363,
+     "min": 0.3516,
+     "max": 0.7318,
+     "n": 30
+    },
+    "client_first_delta": {
+     "median": 0.5429,
+     "p90": 0.6427,
+     "min": 0.3577,
+     "max": 0.7387,
+     "n": 30
+    },
+    "first_audible": {
+     "median": 0.637,
+     "p90": 0.7928,
+     "min": 0.4654,
+     "max": 1.0187,
+     "n": 30
+    },
+    "leading_silence": {
+     "median": 0.09,
+     "p90": 0.26,
+     "min": 0.06,
+     "max": 0.46,
+     "n": 30
+    },
+    "trimmed": {
+     "median": 0.2125,
+     "p90": 0.225,
+     "min": 0.205,
+     "max": 0.26,
+     "n": 30
+    },
+    "preroll": {
+     "median": 0.065,
+     "min": 0.0225,
+     "max": 0.0675,
+     "n": 30
+    },
+    "first_chunk_secs": {
+     "median": 0.2675,
+     "p90": 0.275,
+     "min": 0.22,
+     "max": 0.275,
+     "n": 30
+    },
+    "stalls": 1,
+    "stall_s": 0.127,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.0,
+     "min": 0.0,
+     "max": 0.0,
+     "n": 30
+    },
+    "wer_mean": 0.0,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": -0.06,
+    "max": 0.127
+   }
+  },
+  {
+   "label": "d14-first14-wav12",
+   "valid": true,
+   "deploy_started": "2026-11-02T20:57:02Z",
+   "sources": {
+    "server.py": "272e0607f967",
+    "onset.py": "6f1693215755",
+    "minicpm.py": "0b27c0b6e0a8"
+   },
+   "settings": {
+    "flow_steps": 5,
+    "tts_chunk": 1,
+    "first_chunk": 14,
+    "first_chunk_secs": 0.56,
+    "wav_chunk": 12,
+    "tts_fp16": false,
+    "trim": {
+     "rms": 100.0,
+     "window": 0.01,
+     "lookback": 0.06,
+     "max_trim": 2.0
+    }
+   },
+   "note": "the second chunk came 0.07-0.25 s before the first had played (median 0.14 s)",
+   "load_before": {
+    "m4": 3.93,
+    "gpu-server-002": 5.52
+   },
+   "load_after": {
+    "m4": 4.85,
+    "gpu-server-002": 3.87
+   },
+   "n": 30,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.5563,
+     "p90": 0.581,
+     "min": 0.4363,
+     "max": 0.5883,
+     "n": 30
+    },
+    "client_first_delta": {
+     "median": 0.5671,
+     "p90": 0.5915,
+     "min": 0.4454,
+     "max": 0.6001,
+     "n": 30
+    },
+    "first_audible": {
+     "median": 0.6519,
+     "p90": 0.7696,
+     "min": 0.5356,
+     "max": 0.8428,
+     "n": 30
+    },
+    "leading_silence": {
+     "median": 0.08,
+     "p90": 0.2,
+     "min": 0.06,
+     "max": 0.38,
+     "n": 30
+    },
+    "trimmed": {
+     "median": 0.2188,
+     "p90": 0.2325,
+     "min": 0.205,
+     "max": 0.3175,
+     "n": 30
+    },
+    "preroll": {
+     "median": 0.0675,
+     "min": 0.0625,
+     "max": 0.0675,
+     "n": 30
+    },
+    "first_chunk_secs": {
+     "median": 0.3413,
+     "p90": 0.35,
+     "min": 0.2425,
+     "max": 0.355,
+     "n": 30
+    },
+    "stalls": 0,
+    "stall_s": 0.0,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.0,
+     "min": 0.0,
+     "max": 0.25,
+     "n": 30
+    },
+    "wer_mean": 0.017,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": -0.143,
+    "max": -0.071
+   }
+  },
+  {
+   "label": "d15-m3-final",
+   "valid": true,
+   "deploy_started": "2026-11-02T20:59:32Z",
+   "sources": {
+    "server.py": "272e0607f967",
+    "onset.py": "6f1693215755",
+    "minicpm.py": "38ccebbb903e"
+   },
+   "settings": {
+    "flow_steps": 5,
+    "tts_chunk": 1,
+    "first_chunk": 14,
+    "first_chunk_secs": 0.56,
+    "wav_chunk": 12,
+    "tts_fp16": false,
+    "trim": {
+     "rms": 100.0,
+     "window": 0.01,
+     "lookback": 0.06,
+     "max_trim": 2.0
+    }
+   },
+   "note": "the VMP-M3 defaults; the deploy the M3 bench ran on",
+   "load_before": {
+    "m4": 5.84,
+    "gpu-server-002": 6.67
+   },
+   "load_after": {
+    "m4": 4.77,
+    "gpu-server-002": 6.81
+   },
+   "n": 30,
+   "summary": {
+    "server_first_audio": {
+     "median": 0.4963,
+     "p90": 0.5727,
+     "min": 0.4461,
+     "max": 0.5988,
+     "n": 30
+    },
+    "client_first_delta": {
+     "median": 0.5041,
+     "p90": 0.5801,
+     "min": 0.4519,
+     "max": 0.6051,
+     "n": 30
+    },
+    "first_audible": {
+     "median": 0.6123,
+     "p90": 0.6867,
+     "min": 0.5131,
+     "max": 0.831,
+     "n": 30
+    },
+    "leading_silence": {
+     "median": 0.08,
+     "p90": 0.18,
+     "min": 0.06,
+     "max": 0.26,
+     "n": 30
+    },
+    "trimmed": {
+     "median": 0.215,
+     "p90": 0.225,
+     "min": 0.2025,
+     "max": 0.24,
+     "n": 30
+    },
+    "preroll": {
+     "median": 0.0675,
+     "p90": 0.0675,
+     "min": 0.0625,
+     "max": 0.0675,
+     "n": 30
+    },
+    "first_chunk_secs": {
+     "median": 0.345,
+     "p90": 0.3525,
+     "min": 0.32,
+     "max": 0.3575,
+     "n": 30
+    },
+    "stalls": 0,
+    "stall_s": 0.0,
+    "wer": {
+     "median": 0.0,
+     "p90": 0.0,
+     "min": 0.0,
+     "max": 0.0,
+     "n": 30
+    },
+    "wer_mean": 0.0,
+    "failed": 0
+   },
+   "second_chunk_margin": {
+    "median": -0.141,
+    "max": -0.07
+   }
+  }
+ ]
+}

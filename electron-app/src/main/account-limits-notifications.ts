@@ -23,6 +23,15 @@
  *   `fetch` (EventSource cannot send the `Authorization` header) that
  *   reconnects with backoff.
  *
+ * On the hub view (AL41; spec § Electron app, "On the hub view"): from AL40
+ * the daemon's stream relays the hub's fleet view, so a reading of another
+ * device (an executor, another workstation) notifies here too. When the hub
+ * is lost or comes back, the stream sends a `view` event and then a fresh
+ * `snapshot` of the other origin (the local copy, or the hub's view). That
+ * snapshot is a baseline, as the first snapshot of a new connection is: the
+ * two origins can disagree about an account (the copy lags the hub), and a
+ * switch between them is no change of the account, so it never notifies.
+ *
  * Privacy: a notification names the account by its display name and a window
  * by its kind, nothing else. It never carries a token, a credential detail,
  * a device id or a percentage the provider reported beyond the 90 % mark.
@@ -134,6 +143,14 @@ export class AccountLimitsNotifier {
   private readonly lastNotifiedAt = new Map<string, number>();
   private readonly now: () => number;
   private readonly debounceMs: number;
+  /**
+   * The origin of the data last applied (`view.origin`; AL41), `null` until
+   * an event said; an answer without `view` (a daemon older than AL40) reads
+   * as `local`.
+   */
+  private origin: string | null = null;
+  /** The next `snapshot` is a baseline: a new connection, or another origin. */
+  private baselineNext = false;
 
   constructor(options: { now?: () => number; debounceMs?: number } = {}) {
     this.now = options.now ?? Date.now;
@@ -147,6 +164,17 @@ export class AccountLimitsNotifier {
    */
   reset(): void {
     this.accounts.clear();
+    this.origin = null;
+    this.baselineNext = false;
+  }
+
+  /**
+   * The stream (re)connected: its first `snapshot` is a baseline (spec
+   * § Electron app: reconnecting the stream does not notify). The accounts
+   * are kept, so a change after it is still a transition.
+   */
+  rebaseline(): void {
+    this.baselineNext = true;
   }
 
   /** Apply one stream event; returns the notifications to show now. */
@@ -156,9 +184,26 @@ export class AccountLimitsNotifier {
   ): AccountLimitNotification[] {
     const candidates: AccountLimitNotification[] = [];
     switch (event.type) {
-      case 'snapshot':
-        this.applyList(event.data, candidates);
+      case 'view':
+        // AL41: the hub was lost or is back; the fresh `snapshot` that
+        // follows is of the other origin, and a baseline.
+        this.noteOrigin(event.data.origin);
         break;
+      case 'snapshot': {
+        // A snapshot whose own view names another origin than the data so
+        // far is a baseline too, whether or not a `view` event came first
+        // (a relayed subscriber's first snapshot comes from a list read).
+        this.noteOrigin(event.data.view?.origin ?? 'local');
+        if (this.baselineNext) {
+          this.baselineNext = false;
+          // Applied into a list that is dropped: the readings become the
+          // accounts' state, and no transition is reported.
+          this.applyList(event.data, []);
+        } else {
+          this.applyList(event.data, candidates);
+        }
+        break;
+      }
       case 'window_updated':
         this.applyAvailability(event.data.account_id, null, event.data.availability, candidates);
         this.applyWindow(event.data.account_id, event.data.window, candidates);
@@ -167,10 +212,17 @@ export class AccountLimitsNotifier {
         this.applyAvailability(event.data.account_id, null, event.data.availability, candidates);
         break;
       default:
-        // Refresh progress and sync status say nothing about availability.
+        // Refresh progress, sync and device status, and the hub's
+        // acknowledgement of a refresh say nothing about availability.
         break;
     }
     return this.admit(candidates, settings);
+  }
+
+  /** Record the data's origin; a change makes the next snapshot a baseline. */
+  private noteOrigin(origin: string): void {
+    if (this.origin !== null && this.origin !== origin) this.baselineNext = true;
+    this.origin = origin;
   }
 
   private applyList(list: AccountLimitsList, out: AccountLimitNotification[]): void {
@@ -359,6 +411,8 @@ const ACCOUNT_LIMITS_EVENT_TYPES = new Set<string>([
   'refresh_started',
   'refresh_finished',
   'sync_status',
+  // AL41: where the data comes from (the hub's view or a local copy).
+  'view',
 ]);
 
 /** A server-sent event as an account limits event, `null` for anything else. */
@@ -386,6 +440,12 @@ export interface AccountLimitsEventFeedOptions {
   /** The longest event held, in characters (default {@link MAX_EVENT_CHARS}). */
   maxEventChars?: number;
   logger?: Pick<Console, 'warn'>;
+  /**
+   * Called when a stream is open (the daemon answered `200`), before its
+   * first event: the notifier makes that stream's first `snapshot` a
+   * baseline ({@link AccountLimitsNotifier.rebaseline}).
+   */
+  onOpen?: () => void;
 }
 
 /**
@@ -403,6 +463,7 @@ export class AccountLimitsEventFeed {
   private readonly maxRetryMs: number;
   private readonly maxEventChars: number;
   private readonly logger: Pick<Console, 'warn'>;
+  private readonly onOpen: () => void;
 
   private credential: GuiCredential | null = null;
   private controller: AbortController | null = null;
@@ -422,6 +483,7 @@ export class AccountLimitsEventFeed {
     this.maxRetryMs = options.maxRetryMs ?? 5 * 60_000;
     this.maxEventChars = options.maxEventChars ?? MAX_EVENT_CHARS;
     this.logger = options.logger ?? console;
+    this.onOpen = options.onOpen ?? (() => {});
     this.nextRetryMs = this.retryMs;
   }
 
@@ -476,6 +538,7 @@ export class AccountLimitsEventFeed {
       if (!response.ok || response.body === null) {
         throw new Error(`the account limits stream answered ${response.status}`);
       }
+      if (generation === this.generation) this.onOpen();
       const parser = new ServerSentEventParser(this.maxEventChars);
       const decoder = new TextDecoder();
       const reader = response.body.getReader();

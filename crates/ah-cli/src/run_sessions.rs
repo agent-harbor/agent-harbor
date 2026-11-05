@@ -146,7 +146,28 @@ pub struct LaunchRunDescriptor<'a> {
     /// The priority the run's session starts at
     /// (`specs/Inbox-Prioritization.md`, Session Priority).
     pub priority: ah_domain_types::SessionPriority,
+    /// The launch's `--description`, stored in the row's runtime
+    /// configuration (`description`), where `ah session list` and `show` read
+    /// it and the daemon finds it to register with its servers.
+    pub description: Option<&'a str>,
 }
+
+/// How long a launch waits for another process's migration of the daemon
+/// database before going on without what it was opening (its session row,
+/// its workspace-feed mirror). The wait is otherwise unbounded, and a holder
+/// stuck behind a busy database kept fleet launches blank for minutes
+/// (issue `2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced`).
+///
+/// Five seconds per open. Before its recorder starts, a launch makes three
+/// bounded opens (the feed mirror twice, the session row once), and the
+/// recorded `ah <agent> --no-record` two more before it starts the agent
+/// (account affinity, the prompt snapshot); the limit check runs after the
+/// agent exits. These wait only when the database has work to do under a
+/// held lock: an open of a database already migrated by this build takes no
+/// lock (`docs/Database-Migrations.md` § Concurrent SQLite opens). Every
+/// `RunSessions::open` is bounded, `ah review`'s included: a first open whose
+/// genesis migration outlasts it goes on without the row and says so.
+pub(crate) const LAUNCH_DATABASE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl RunSessions {
     /// Open the caller's daemon database, creating and migrating it if needed.
@@ -179,7 +200,14 @@ impl RunSessions {
             }
         }
         let url = format!("sqlite:{}", path.display());
-        match DatabaseManager::with_path(&url).await {
+        // Bounded: the run goes on without its row rather than wait on another
+        // process's migration (`LAUNCH_DATABASE_LOCK_WAIT`).
+        match DatabaseManager::with_path_and_migration_lock_wait(
+            &url,
+            ah_local_db::MigrationLockWait::AtMost(LAUNCH_DATABASE_LOCK_WAIT),
+        )
+        .await
+        {
             Ok(db) => Some(Self {
                 db,
                 database_path: path.clone(),
@@ -268,6 +296,7 @@ impl RunSessions {
             workers: reviewers,
             // `ah review` takes no `--priority`; its run starts at the default.
             priority: ah_domain_types::SessionPriority::default(),
+            description: None,
         })
         .await;
     }
@@ -924,6 +953,84 @@ impl RunSessions {
         }
     }
 
+    /// Record the resolved workspace provider — and, for a namespaced clone
+    /// bound over the workspace path, its dataset and clone path — onto this
+    /// run's session row, at workspace-prep time.
+    ///
+    /// [`Self::register_launch`] writes the row BEFORE the workspace clone
+    /// exists, and sets a provider only for a `--branch` launch. So an
+    /// `auto`/isolated launch without `--branch` left the row with no provider,
+    /// and the REST read path defaulted it to `in_place` — a safe isolated run
+    /// (a ZFS clone of `/home` bound over the canonical path) was then
+    /// indistinguishable from one editing the host checkout
+    /// (`issues/2026-11-01-ah-session-show-labels-an-isolated-mount-over-clone-as-provider-in-place.org`).
+    /// The process that prepares the workspace is the first point the resolved
+    /// provider and clone are known, so it merges them into the row's
+    /// `runtime_config` `workspace` object here, preserving every other key the
+    /// launch already wrote. `in_place` is recorded only for a genuinely
+    /// in-place working copy; anything else records its real provider.
+    pub async fn record_workspace(
+        &self,
+        provider: &str,
+        mount_path: &Path,
+        bound_clone: Option<(&Path, &str)>,
+    ) {
+        let tenant = match self.session_tenant(&self.run_id).await {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                Self::complain(format_args!(
+                    "could not resolve the session tenant to record its workspace provider: \
+                     {error:#}"
+                ));
+                return;
+            }
+        };
+        let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
+        let Ok(Some(mut record)) = sessions.get(&self.run_id).await else {
+            return;
+        };
+        // Merge into the existing runtime_config, preserving its other keys
+        // (`unit`, `worker_noun`, the worker list). The `workspace` object is
+        // the shape `parse_persisted_runtime_config` reads back as
+        // `WorkspaceInfo` (`snapshotProvider`, `mountPath`, `boundClone`).
+        let mut map: serde_json::Map<String, serde_json::Value> = record
+            .runtime_config
+            .as_deref()
+            .and_then(|raw| serde_json::from_str(raw).ok())
+            .unwrap_or_default();
+        let mut workspace = serde_json::Map::new();
+        workspace.insert(
+            "snapshotProvider".to_string(),
+            serde_json::Value::String(provider.to_string()),
+        );
+        workspace.insert(
+            "mountPath".to_string(),
+            serde_json::Value::String(mount_path.to_string_lossy().into_owned()),
+        );
+        if let Some((clone_path, dataset)) = bound_clone {
+            workspace.insert(
+                "boundClone".to_string(),
+                serde_json::json!({
+                    "clonePath": clone_path.to_string_lossy(),
+                    "dataset": dataset,
+                }),
+            );
+        }
+        map.insert(
+            "workspace".to_string(),
+            serde_json::Value::Object(workspace),
+        );
+        record.runtime_config = Some(serde_json::Value::Object(map).to_string());
+        if let Err(error) = sessions.update(&record).await {
+            warn!(
+                component = "ah-cli",
+                operation = "review_session",
+                run_id = %self.run_id,
+                "could not record the resolved workspace provider: {error:#}"
+            );
+        }
+    }
+
     async fn upsert(&self, record: &SessionRecord, what: &str) {
         if let Err(error) = self.db.create_session(record).await {
             Self::complain(format_args!(
@@ -953,6 +1060,37 @@ impl RunSessions {
         }
     }
 
+    /// Append the badge attribution events a session's Git finalization
+    /// produced (`specs/Public-Telemetry-Badges.md`) to its durable event log,
+    /// in the canonical durable form every other session event uses, where
+    /// the analytics replay reads them.
+    async fn record_badge_attribution(
+        &self,
+        tenant: &TenantContext,
+        session_id: &str,
+        events: Vec<ah_rest_api_contract::SessionEvent>,
+    ) {
+        let log = ah_local_db::SessionEventStore::for_database(
+            self.db.database(),
+            tenant.org_id().as_str(),
+        );
+        for event in events {
+            let appended = match ah_rest_api_contract::durable_session_event(&event) {
+                Ok((kind, payload)) => log
+                    .append(session_id, &kind, Some(&payload))
+                    .await
+                    .map(|_| ())
+                    .map_err(anyhow::Error::from),
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = appended {
+                Self::complain(format_args!(
+                    "could not record the session's Git attribution: {error:#}"
+                ));
+            }
+        }
+    }
+
     async fn set_status(&self, session_id: &str, status: &str, ended: bool) {
         let tenant = match self.session_tenant(session_id).await {
             Ok(tenant) => tenant,
@@ -965,16 +1103,19 @@ impl RunSessions {
         if ended {
             if let Ok(Some(record)) = store.get(session_id).await {
                 if let Some(workspace) = record.workspace_path.as_deref() {
-                    if let Err(error) = ah_rest_server::session_git::record_end(
+                    match ah_rest_server::session_git::record_end(
                         &store,
                         Path::new(workspace),
                         session_id,
                     )
                     .await
                     {
-                        Self::complain(format_args!(
+                        Ok(events) => {
+                            self.record_badge_attribution(&tenant, session_id, events).await
+                        }
+                        Err(error) => Self::complain(format_args!(
                             "could not freeze the session's Git diff: {error:#}"
-                        ));
+                        )),
                     }
                 }
             }
@@ -1047,6 +1188,32 @@ pub fn session_status_for(outcome: TerminalOutcome) -> &'static str {
 /// the run's own `worker_noun` — `reviewers` for a review, which is byte for
 /// byte what this column has always held, and `workers` for a run with no
 /// fan-out of its own.
+/// Extract the dataset/subvolume identifier of the clone a provider bound,
+/// from its opaque cleanup token, for the session row's bound-clone record.
+///
+/// Pure (no provider, no filesystem), so it is unit-tested directly. Returns
+/// `None` for an in-place token (`zfs:inplace:…`, `btrfs:inplace:…`) or any
+/// token whose clone target cannot be parsed — the caller then records the run
+/// with no bound clone. For ZFS it reuses the provider's own tested token
+/// parser, whose first target is the clone dataset.
+pub(crate) fn clone_dataset_from_cleanup_token(token: &str) -> Option<String> {
+    if token.starts_with("zfs:") {
+        return ah_fs_snapshots::zfs_cleanup_targets(token)
+            .ok()
+            .and_then(|targets| targets.into_iter().next())
+            .filter(|dataset| !dataset.is_empty());
+    }
+    for prefix in ["btrfs:branch:", "btrfs:cow:", "btrfs:reuse:"] {
+        if let Some(rest) = token.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return Some(rest.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn run_runtime_config(descriptor: &LaunchRunDescriptor<'_>) -> String {
     let mut map = serde_json::Map::new();
     map.insert(
@@ -1067,6 +1234,12 @@ fn run_runtime_config(descriptor: &LaunchRunDescriptor<'_>) -> String {
                 .collect(),
         ),
     );
+    if let Some(description) = descriptor.description {
+        map.insert(
+            "description".to_string(),
+            serde_json::Value::String(description.to_string()),
+        );
+    }
     if let Some(provider) = descriptor.workspace_provider {
         // The shape `parse_persisted_runtime_config` reads back as the REST
         // session's `WorkspaceInfo` (`snapshotProvider`, `mountPath`).
@@ -1324,6 +1497,79 @@ mod tests {
 
     #[test]
     #[serial_test::parallel(env)]
+    fn clone_dataset_from_cleanup_token_parses_clones_and_skips_in_place() {
+        // ZFS CoW v2 token: `zfs:cow-v2:<snaplen>:<snapshot><clone>`; the clone
+        // dataset is the first cleanup target the provider's own parser yields.
+        let snapshot = "zfs_root/root/home@ah_snapshot_branch-abc";
+        let clone = "zfs_root/root/home-ah_branch_branch-abc";
+        let token = format!("zfs:cow-v2:{}:{snapshot}{clone}", snapshot.len());
+        assert_eq!(
+            clone_dataset_from_cleanup_token(&token).as_deref(),
+            Some(clone)
+        );
+        // `zfs:branch:` names the clone directly.
+        assert_eq!(
+            clone_dataset_from_cleanup_token("zfs:branch:pool/clone").as_deref(),
+            Some("pool/clone")
+        );
+        // Btrfs subvolume tokens.
+        assert_eq!(
+            clone_dataset_from_cleanup_token("btrfs:branch:/snaps/b").as_deref(),
+            Some("/snaps/b")
+        );
+        // In-place tokens carry no clone: the run is genuinely in-place.
+        assert_eq!(
+            clone_dataset_from_cleanup_token("zfs:inplace:/home/op/repo"),
+            None
+        );
+        assert_eq!(
+            clone_dataset_from_cleanup_token("btrfs:inplace:/home/op/repo"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn record_workspace_merges_provider_without_dropping_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.sqlite");
+        let run_id = "record-workspace-merge";
+        let runs = RunSessions::with_database_path(&path, run_id).await.unwrap();
+        // The launch registers the row (with `unit`/`worker_noun` keys) before
+        // any workspace clone exists and with no provider.
+        runs.register_run("merge test", dir.path(), AgentSoftware::Acp, &[]).await;
+        // The preparing process records the resolved provider + bound clone.
+        runs.record_workspace(
+            "zfs",
+            std::path::Path::new("/home/op/agent-harbor"),
+            Some((
+                std::path::Path::new("/home/op/agent-harbor"),
+                "zfs_root/root/home-ah_branch_branch-x",
+            )),
+        )
+        .await;
+        let tenant = TenantContext::default();
+        let store = ah_local_db::SessionStore::new(runs.db.database().pool(), &tenant);
+        let row = store.get(run_id).await.unwrap().unwrap();
+        let cfg: serde_json::Value =
+            serde_json::from_str(row.runtime_config.as_deref().unwrap()).unwrap();
+        // The launch's own runtime_config keys survive the merge.
+        assert!(cfg.get("unit").is_some(), "unit key preserved: {cfg}");
+        assert!(
+            cfg.get("worker_noun").is_some(),
+            "worker_noun key preserved: {cfg}"
+        );
+        // And the workspace is recorded in the shape the REST projection reads.
+        let ws: ah_rest_api_contract::WorkspaceInfo =
+            serde_json::from_value(cfg.get("workspace").unwrap().clone()).unwrap();
+        assert_eq!(ws.snapshot_provider, "zfs");
+        assert_eq!(ws.mount_path, "/home/op/agent-harbor");
+        let bound = ws.bound_clone.expect("bound clone recorded");
+        assert_eq!(bound.dataset, "zfs_root/root/home-ah_branch_branch-x");
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
     fn a_child_id_names_its_run_and_its_role() {
         let id =
             reviewer_child_session_id("6f1e5b0e-0000-4000-8000-000000000001", "security-injection");
@@ -1411,6 +1657,100 @@ mod tests {
         let state: serde_json::Value = serde_json::from_str(&saved).unwrap();
         assert_eq!(state["finalized"], true);
         assert!(state["repositories"][0]["end"].is_string());
+    }
+
+    /// Issue 2026-11-04 (an in-place launch's Git baseline re-hashes every
+    /// file), at the launch boundary `ah claude --working-copy in-place`
+    /// goes through: registering the launch logs that it captures the
+    /// baseline and hashes only what differs from the index, and the end
+    /// capture still records the agent's work.
+    ///
+    /// Real SQLite, Git and logging; nothing is mocked.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn in_place_launch_baseline_hashes_only_changed_files_and_logs_it() {
+        let directory = tempfile::tempdir().unwrap();
+        let log = directory.path().join("launch-baseline.log");
+        let writer = std::sync::Mutex::new(std::fs::File::create(&log).unwrap());
+        // Nextest runs each test in its own process, so this is the only
+        // subscriber; the capture logs from the blocking pool, not this thread.
+        tracing_subscriber::fmt()
+            .with_writer(writer)
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .try_init()
+            .unwrap();
+        let workspace = directory.path().join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&workspace)
+                .args(["-c", "user.email=test@example.org", "-c", "user.name=Test"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        git(&["init", "-q"]);
+        for index in 0..100 {
+            std::fs::write(workspace.join(format!("tracked-{index}")), "tracked\n").unwrap();
+        }
+        git(&["add", "."]);
+        git(&["commit", "-qm", "tracked"]);
+        // Host fingerprints refuse files changed within the last second.
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        std::fs::write(workspace.join("tracked-0"), "dirty at launch\n").unwrap();
+        let id = uuid::Uuid::new_v4().to_string();
+        let runs = RunSessions::with_database_path(&directory.path().join("db.sqlite"), &id)
+            .await
+            .unwrap();
+        runs.register_launch(&LaunchRunDescriptor {
+            unit: "claude",
+            role: "agent",
+            worker_noun: "workers",
+            prompt: "in-place launch".to_string(),
+            workspace_path: &workspace,
+            workspace_provider: None,
+            agent: Some(AgentSoftware::Claude),
+            workers: &[],
+            priority: ah_domain_types::SessionPriority::default(),
+            description: None,
+        })
+        .await;
+        let logged = std::fs::read_to_string(&log).unwrap();
+        assert!(
+            logged.contains("capturing the session's Git baseline"),
+            "{}",
+            log.display()
+        );
+        let captured = logged
+            .lines()
+            .find(|line| line.contains("captured the session's Git baseline"))
+            .unwrap_or_else(|| panic!("no capture summary in {}", log.display()));
+        assert!(
+            captured.contains("hashed_files=1 "),
+            "the launch hashed more than the one dirty file: {captured}"
+        );
+        std::fs::write(workspace.join("tracked-1"), "agent work\n").unwrap();
+        runs.set_status(&id, "completed", true).await;
+        use ah_local_db::session_git_state::Store;
+        let saved =
+            ah_local_db::SessionStore::new(runs.db.database().pool(), &TenantContext::default())
+                .inspection_load(&id)
+                .await
+                .unwrap()
+                .unwrap();
+        let state: serde_json::Value = serde_json::from_str(&saved).unwrap();
+        assert_eq!(state["finalized"], true);
+        let end = state["repositories"][0]["end"].as_str().unwrap();
+        let shown = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&workspace)
+            .args(["show", &format!("{end}:tracked-1")])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&shown.stdout), "agent work\n");
     }
 
     /// `RunSessions` registration calls the shared parentage helper
