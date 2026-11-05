@@ -54,9 +54,9 @@ test.describe('Fixed-Height Session Cards (M2)', () => {
     await expect(activeCard).toBeVisible();
 
     // ========== ASSERT ==========
-    // Check activity section exists in the DOM - current UI uses space-y-1.5 for activity rows
+    // Check activity section exists in the DOM - the activity rows have a test id
     // The section may be empty (hidden to Playwright) if no activity lines are populated yet
-    const activitySection = activeCard.locator('.space-y-1\\.5');
+    const activitySection = activeCard.locator('[data-testid="session-activity-rows"]');
     const sectionCount = await activitySection.count();
     // Activity section should exist in the DOM for running sessions
     expect(sectionCount).toBeGreaterThanOrEqual(1);
@@ -95,8 +95,8 @@ test.describe('Fixed-Height Session Cards (M2)', () => {
     const activeCard = page.locator('[data-testid="task-card"]').first();
     await expect(activeCard).toBeVisible();
 
-    // Current UI uses space-y-1.5 for activity section, may be empty or have rows
-    const activitySection = activeCard.locator('.space-y-1\\.5');
+    // The activity section has a test id, may be empty or have rows
+    const activitySection = activeCard.locator('[data-testid="session-activity-rows"]');
     // Activity section should exist in the DOM for running sessions
     const sectionCount = await activitySection.count();
     expect(sectionCount).toBeGreaterThanOrEqual(1);
@@ -130,8 +130,8 @@ test.describe('Fixed-Height Session Cards (M2)', () => {
 
     // ========== ASSERT ==========
     // Completed sessions should have a more compact view
-    // They may not show the activity area (space-y-1.5) or show it empty
-    const activityArea = completedCard.locator('.space-y-1\\.5');
+    // They may not show the activity area (the activity rows container) or show it empty
+    const activityArea = completedCard.locator('[data-testid="session-activity-rows"]');
     // Activity area might not be visible for completed sessions
     const activityCount = await activityArea.count();
     expect(activityCount).toBeLessThanOrEqual(1);
@@ -206,8 +206,8 @@ test.describe('Fixed-Height Session Cards (M2)', () => {
     const activeCard = page.locator('[data-testid="task-card"]').first();
     await expect(activeCard).toBeVisible();
 
-    // Activity section container - current UI uses space-y-1.5
-    const activitySection = activeCard.locator('.space-y-1\\.5');
+    // Activity section container - the container has a test id
+    const activitySection = activeCard.locator('[data-testid="session-activity-rows"]');
 
     // Check if activity section exists
     const sectionCount = await activitySection.count();

@@ -132,7 +132,7 @@
     - [x] S1: createDashboardPageVM owns what the route owns today (the tasks, sessions, drafts and agents reads, the org and project scope from the URL, the plugin inbox flags, the repository catalog); DashboardPageView renders what the route renders; the three routes (index.tsx, index.csr.tsx, index.ssr.tsx) only wire
     - [x] S2: DashboardServices gained the cards' services (the session event subscription and the finished-session diff read, provided to the cards through SessionCardServicesContext; a card with no provider keeps the app's); the live implementation per route; a fake over a fixture (stories/pages/dashboard-mock-services.ts) with StorybookProviders feeding the session and draft state the feed reads from the same fixture. The Pages/Dashboard story keeps its hand-composed layout until S3, so the design the operator reviews does not regress in between; the swap to DashboardPageView happens with the design adoption. Not yet behind a service: the card's share action (an apiClient call reached only by a click)
     - [x] S3a: the compact filters (FilterSelect pills with native selects inside) between the drafts and the sessions; sort kept; "Existing tasks" heading replaced by the labelled group "Task filters"
-    - [ ] S3b: sessions in the TaskCard look and grid, every datum and action of the session card kept (share, stop, cancel, priority and warmth chips, origin and host, reported outcome, account and rate-limit badges, feedback badge, change summary, three fixed activity rows); no invented fields
+    - [x] S3b: sessions in the TaskCard look and grid, every datum and action of the session card kept (share, stop, cancel, priority and warmth chips, origin and host, reported outcome, account and rate-limit badges, feedback badge, change summary, three fixed activity rows); no invented fields
     - [ ] S3c: the draft card's repository and branch selectors, Arena and model chips kept deliberately and restyled to the compact look
     - [ ] S3d: the Pages/Dashboard story renders DashboardPageView (the hand-composed layout deleted) and the parity test passes
     - [ ] S4: the dashboard routes and story are off the allowlist; each TDP and WTA requirement that names the dashboard is re-evaluated
@@ -168,7 +168,11 @@
       file: webui/app/src/components/layout/__tests__/FilterSelect.test.tsx
     - test_name: wta_areq9_session_card_keeps_every_datum_and_action_in_the_task_card_look
       description: S3b. The existing SessionCard tests keep their meaning against the restyled card: title link, chips, badges, actions, the three fixed activity rows
-      status: pending
+      status: passing
+      file: webui/app/src/components/task-feed/session/SessionCard.test.tsx
+    - test_name: test_session_card_layout_classes_per_status
+      description: S3b. The card shell of the TaskCard look is the same for active and completed cards; the PRD's fixed-height activity rows are pinned by test_session_card_activity_row_classes_invariant and test_session_card_active_always_three_rows, which now find the rows by a test id instead of a spacing class
+      status: passing
       file: webui/app/src/components/task-feed/session/SessionCard.test.tsx
     - test_name: wta_areq9_draft_card_keeps_repository_branch_arena_and_models_in_the_compact_look
       description: S3c. The draft card still offers the repository and branch selectors, Arena and the model chips

@@ -293,11 +293,19 @@ Line 2: Repository • Branch • Agent • Timestamp • Change summary (N file
 - Example: `3 files changed (+42 -18)`
 - Matches the TUI card display format
 
-**Active Task Card Layout (Full - 5 lines):**
+**Active Task Card Layout (the TaskCard look, adopted 2026-11-05):**
 
-Line 1: Status icon • Task title (clickable) • Action buttons
-Line 2: Repository • Branch • Agent • Timestamp (all on one compact line)
-Lines 3-5: **ALWAYS 3 fixed-height activity rows** (never empty, never more, never less)
+Line 1: Status icon • Task title (clickable, up to two lines)
+Line 2: Status pill • Agent • what to notice (awaiting input, priority, cache warmth, reported outcome, failure reason, origin or host)
+Line 3: Repository • Branch • Timestamp • delivery, change summary, account and feedback badges (one compact line)
+Lines 4-6: **ALWAYS 3 fixed-height activity rows** (never empty, never more, never less)
+Last row: the actions (Share, Stop, Cancel), right-aligned
+
+The card follows the reviewed dashboard design (the `TaskCard` of the Storybook
+`Pages/Dashboard` story). The agent moved from the metadata line to the status
+line, next to the status pill, and the action buttons moved from the title row to
+the foot of the card; every datum and action the card had is kept, and a field a
+session has no data for (a milestone, a summary) is not shown rather than invented.
 
 **Activity Row Requirements (Active Tasks Only):**
 
