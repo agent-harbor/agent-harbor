@@ -121,7 +121,7 @@ async fn recorded_substitution_refuses_a_session_whose_version_records_no_interv
         .await;
         log.check(
             opened.status == 201,
-            &format!("{label}: the session is issued"),
+            format!("{label}: the session is issued"),
         );
         let answer = call(&proxy, &ca_pem, &opened.auth()).await;
         let body: serde_json::Value = serde_json::from_slice(&answer.body).unwrap_or_default();
@@ -244,7 +244,7 @@ async fn borrowed_logins_off_keeps_opencode_off_a_held_codex_login() {
         .await;
         log.check(
             codex.status == 201,
-            &format!("{label}: Codex is served by its own login"),
+            format!("{label}: Codex is served by its own login"),
         );
     }
 }
