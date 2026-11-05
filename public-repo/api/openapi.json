@@ -8888,6 +8888,13 @@
               "type": "string"
             }
           },
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetServerExecutorSummary"
+            },
+            "description": "On a daemon connected to other servers (`[servers.<name>]`,\nSelf-Hosted-Fleet §3.8), each one's own summary, by catalog name.\nThe counts above include every entry that has no `error`\n(DAPP-AREQ3, `specs/Agent-Harbor-GUI.md`). Absent on a server\nconnected to no other."
+          },
           "total": {
             "type": "integer",
             "description": "Total number of registered executors.",
@@ -10676,6 +10683,48 @@
               "$ref": "#/components/schemas/UnmetRequirement"
             },
             "description": "Unmet requirements with reasons"
+          }
+        }
+      },
+      "FleetServerExecutorSummary": {
+        "type": "object",
+        "description": "One connected server's executor summary, as the daemon relays it in\n[`ExecutorSummaryResponse::servers`].",
+        "required": [
+          "server",
+          "total",
+          "available"
+        ],
+        "properties": {
+          "available": {
+            "type": "integer",
+            "description": "Its executors available for tasks (0 when it could not be asked).",
+            "minimum": 0
+          },
+          "byOs": {
+            "type": "object",
+            "description": "Its per-OS breakdown (empty when it could not be asked).",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/OsExecutorCount"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the server could not be asked; its counts are then not included."
+          },
+          "server": {
+            "type": "string",
+            "description": "The `[servers.<name>]` catalog name."
+          },
+          "total": {
+            "type": "integer",
+            "description": "Its executors (0 when it could not be asked).",
+            "minimum": 0
           }
         }
       },
