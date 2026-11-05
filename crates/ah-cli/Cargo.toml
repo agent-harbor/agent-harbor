@@ -86,6 +86,9 @@ sha1 = "0.10"
 
 # Platform-specific dependencies
 [target.'cfg(unix)'.dependencies]
+# Department SaaS Connectors M2: the credential broker whose relay `credentials::service_credentials::broker_bridge`
+# loads sealed connector credentials into (the broker crate is Unix-only).
+ah-credential-broker = { workspace = true }
 ah-fs-snapshots-daemon = { workspace = true }
 libc = "0.2"
 nix = { workspace = true, features = ["fs", "ioctl", "term", "user"] }

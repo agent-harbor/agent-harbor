@@ -597,6 +597,14 @@ top.
   the behavior [Organizational-Context §Manager Agent](Organizational-Context.md#manager-agent)
   already specifies for an under-granted instruction). An identity that does not
   resolve to a bound person is **untrusted** and may, at most, suggest.
+- **Observation is a weaker grant than Drive.** Seeing a session in the fleet
+  monitoring stream, in `list` or in `show` requires `session.observe`
+  ([Organizational-Context.md](Organizational-Context.md)) for every project and every
+  sensitive data source the session touches, on top of team membership at `viewer` or above
+  ([Fleet-Monitoring.md](Fleet-Monitoring.md) § Session visibility). `task.steer` still
+  gates Drive and does not imply `session.observe`. A session that touches no resource
+  is visible to every team member unless it is marked incognito. A hub with no
+  `session.observe` grant configured admits every team member as an observer.
 - **Drive is always authenticated.** A drive grant requires the grantee to sign in
   (so every steering message is attributable to a real identity in the record).
   _Anyone with the link_ applies to **view** (and, under policy, **suggest**) only.

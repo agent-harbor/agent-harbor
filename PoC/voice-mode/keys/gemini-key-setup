@@ -1,0 +1,382 @@
+#!/usr/bin/env bash
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# `just voice-gemini-key-setup`: get a Gemini API key for the voice PoC's
+# cloud talker (VMP-M8), verify it with one request to the Gemini API, and
+# seal it in the macOS login Keychain, where the bench reads it back
+# (with-gemini-key, conductor/run.sh). keys/README.md documents the flow and
+# why the Keychain is the store; the operator's decision is VMP-M8 in
+# milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org.
+#
+# Modelled on infra's scripts/cloudflare-ci-token-setup: explain, let the
+# operator create the credential, read it with hidden input, verify it, then
+# seal it. The key never appears in argv (visible to every user in `ps`), on
+# stdout or stderr, in a log or in a file: it moves only through bash
+# variables, builtins (`read`, `printf`) and pipes into curl's and
+# security's stdin. Bash 3.2 compatible (macOS's /bin/bash).
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=gemini-key.sh
+source "$HERE/gemini-key.sh"
+
+AISTUDIO_URL="https://aistudio.google.com/apikey"
+API_SERVICE="generativelanguage.googleapis.com"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  just voice-gemini-key-setup [options]
+  PoC/voice-mode/keys/gemini-key-setup [options]
+
+Options:
+  --route <gcloud|url>   Skip the route question.
+                         gcloud: create a key with `gcloud services api-keys
+                         create` in the project below, restricted to the
+                         Gemini API (generativelanguage.googleapis.com).
+                         url: open Google AI Studio's API key page, create a
+                         key there and paste it here.
+  --project <ID>         Google Cloud project for the gcloud route
+                         (default: zahary-sandbox).
+  --no-open              Print the AI Studio URL instead of opening a browser.
+
+The key is read with hidden input (the gcloud route takes it straight from
+gcloud), verified by listing one model with it in the x-goog-api-key header,
+and only then sealed in your login Keychain as the generic password
+"agent-harbor.voice-poc.gemini-api-key". A key Google rejects is not sealed.
+Read it back for one command with PoC/voice-mode/keys/with-gemini-key.
+EOF
+}
+
+fail() {
+  echo "error: $*" >&2
+  exit 1
+}
+
+need() {
+  command -v "$1" >/dev/null 2>&1 || fail "missing required command: $1"
+}
+
+route=""
+project="zahary-sandbox"
+open_browser=1
+# Overrides for the tests' local stub server and impatient retries; the
+# defaults are the real Gemini API and a minute for a new key to activate.
+api_base="${VOICE_GEMINI_API_BASE:-https://${API_SERVICE}}"
+verify_attempts_gcloud="${VOICE_GEMINI_VERIFY_ATTEMPTS:-6}"
+verify_delay="${VOICE_GEMINI_VERIFY_DELAY:-10}"
+paste_attempts=3
+
+while (($#)); do
+  case "$1" in
+  --route)
+    route="${2:-}"
+    shift 2 || fail "--route requires a value"
+    ;;
+  --route=*)
+    route="${1#--route=}"
+    shift
+    ;;
+  --project)
+    project="${2:-}"
+    shift 2 || fail "--project requires a value"
+    ;;
+  --project=*)
+    project="${1#--project=}"
+    shift
+    ;;
+  --no-open)
+    open_browser=0
+    shift
+    ;;
+  -h | --help)
+    usage
+    exit 0
+    ;;
+  *)
+    fail "unknown argument: $1 (see --help)"
+    ;;
+  esac
+done
+
+case "$route" in
+"" | gcloud | url) ;;
+*) fail "--route must be gcloud or url" ;;
+esac
+[[ "$project" =~ ^[a-z][a-z0-9-]{4,28}[a-z0-9]$ ]] || fail "--project is not a Google Cloud project ID: $project"
+# The key is sent to api_base, so anything but HTTPS or this host's loopback
+# (the tests' stub) is refused.
+[[ "$api_base" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?$ || "$api_base" =~ ^http://(127\.0\.0\.1|localhost)(:[0-9]+)?$ ]] ||
+  fail "VOICE_GEMINI_API_BASE must be https://<host> or http://127.0.0.1:<port>"
+[[ "$verify_attempts_gcloud" =~ ^[1-9][0-9]*$ ]] || fail "VOICE_GEMINI_VERIFY_ATTEMPTS must be a positive integer"
+[[ "$verify_delay" =~ ^[0-9]+$ ]] || fail "VOICE_GEMINI_VERIFY_DELAY must be a whole number of seconds"
+
+# A key piped in would sit in shell history or a file; hidden input needs a
+# terminal.
+[[ -t 0 ]] || fail "run this from a terminal: the key is read with hidden input"
+voice_gemini_key_store_available || fail "the key store is the macOS Keychain (security); this host has none"
+need curl
+
+# gcloud logs everything it prints, the key string included, to its log
+# files under ~/.config/gcloud/logs/ (googlecloudsdk/core/log.py,
+# _ConsoleWriter: "All strings will also be logged at DEBUG level so they can
+# be captured by the log file"). core/disable_file_logging turns that off for
+# every gcloud this script runs.
+export CLOUDSDK_CORE_DISABLE_FILE_LOGGING=true
+
+key=""
+
+# Replace anything after a keyString field with <redacted>, for printing
+# gcloud output that may carry a key.
+redact_key_strings() {
+  sed -E 's/("?keyString"?[[:space:]]*[:=][[:space:]]*"?)[^"[:space:],}]+/\1<redacted>/g'
+}
+
+# Print $1 with every occurrence of the current key replaced.
+print_redacted() {
+  local text="$1"
+  if [[ -n "$key" ]]; then
+    text="${text//"$key"/<redacted>}"
+  fi
+  printf '%s\n' "$text" >&2
+}
+
+# Verify $key with GET /v1beta/models?pageSize=1. The URL and the
+# x-goog-api-key header (the Gemini API's key header,
+# https://ai.google.dev/api#authentication) reach curl as a config file on
+# its stdin (`--config -`, https://curl.se/docs/manpage.html#-K), so the key
+# is in no argv; -q first skips ~/.curlrc. Returns 0 when accepted, 1 when
+# rejected, 2 when the request failed.
+verify_key() {
+  local response http_code body message
+  if ! response="$(
+    printf 'url = "%s/v1beta/models?pageSize=1"\nheader = "x-goog-api-key: %s"\n' "$api_base" "$key" |
+      curl -q --config - --silent --show-error --max-time 30 --write-out '\n%{http_code}' 2>&1
+  )"; then
+    echo "The verification request failed:" >&2
+    print_redacted "$response"
+    return 2
+  fi
+  http_code="${response##*$'\n'}"
+  body="${response%$'\n'*}"
+  if [[ "$http_code" == 200 ]]; then
+    return 0
+  fi
+  message="$(printf '%s\n' "$body" | sed -n 's/.*"message": *"\([^"]*\)".*/\1/p' | head -n 1)"
+  print_redacted "The Gemini API rejected the key (HTTP ${http_code}${message:+: $message})."
+  return 1
+}
+
+# Read a key with hidden input into $key. Returns 1 when the input closes.
+read_key() {
+  local value
+  while true; do
+    if ! IFS= read -r -s -p "Paste the Gemini API key (input hidden): " value; then
+      echo >&2
+      return 1
+    fi
+    echo >&2
+    value="${value//$'\r'/}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ -z "$value" ]]; then
+      echo "No key received. Paste it again, or press Ctrl-C to abort." >&2
+      continue
+    fi
+    # The charset of Google API keys; it also keeps quotes, spaces and
+    # backslashes out of the curl config and the `security -i` line below.
+    if [[ ! "$value" =~ ^[A-Za-z0-9._-]{20,255}$ ]]; then
+      echo "That does not look like an API key (20 or more letters, digits, '-', '_' or '.'). Paste it again, or press Ctrl-C." >&2
+      continue
+    fi
+    key="$value"
+    echo "Received a key of ${#key} characters. Verifying it with the Gemini API..."
+    return 0
+  done
+}
+
+# Seal $key as the Keychain item gemini-key.sh names, replacing any earlier
+# one (-U). `security -i` reads its command from stdin, so the key is in no
+# argv. Then read it back and compare.
+seal_key() {
+  local route_used="$1" replaced=0 err stored
+  if voice_gemini_key_read >/dev/null; then
+    replaced=1
+  fi
+  if ! err="$(
+    printf 'add-generic-password -U -s %s -a %s -l "%s" -j "%s" -w %s\n' \
+      "$VOICE_GEMINI_KEY_SERVICE" "$VOICE_GEMINI_KEY_ACCOUNT" "$VOICE_GEMINI_KEY_LABEL" \
+      "Sealed by just voice-gemini-key-setup on $(date -u +%Y-%m-%dT%H:%MZ), route ${route_used}" "$key" |
+      security -i 2>&1 >/dev/null
+  )"; then
+    echo "Sealing the key in the Keychain failed:" >&2
+    print_redacted "$err"
+    return 1
+  fi
+  if ! stored="$(voice_gemini_key_read)" || [[ "$stored" != "$key" ]]; then
+    echo "The Keychain item does not read back as the key just sealed." >&2
+    return 1
+  fi
+  if [[ "$replaced" == 1 ]]; then
+    echo "Replaced the Gemini API key sealed before."
+  fi
+  echo "Sealed in your login Keychain as \"${VOICE_GEMINI_KEY_SERVICE}\" (account ${VOICE_GEMINI_KEY_ACCOUNT})."
+}
+
+route_url() {
+  local attempt status
+  cat <<EOF
+
+URL route: create the key yourself in Google AI Studio.
+  1. Sign in with the Google account the key should belong to.
+  2. Choose "Create API key" and pick a Google Cloud project. A project
+     without billing stays on the free tier; a key in a project with
+     billing enabled can incur charges.
+  3. Copy the key and paste it at the prompt below.
+
+  ${AISTUDIO_URL}
+EOF
+  if [[ "$open_browser" == 1 ]]; then
+    if command -v open >/dev/null 2>&1 && open "$AISTUDIO_URL"; then
+      echo "Opened it in your browser."
+    else
+      echo "Could not open a browser; open the URL above yourself."
+    fi
+  fi
+  echo
+  for ((attempt = 1; attempt <= paste_attempts; attempt++)); do
+    read_key || fail "input closed before a key was given; nothing was sealed"
+    status=0
+    verify_key || status=$?
+    if [[ "$status" == 0 ]]; then
+      return 0
+    fi
+    key=""
+    if ((attempt < paste_attempts)); then
+      echo "The key was not accepted. Paste a fresh copy, or press Ctrl-C to abort." >&2
+    fi
+  done
+  fail "no key passed verification after ${paste_attempts} attempts; nothing was sealed"
+}
+
+route_gcloud() {
+  local account billing billing_state enabled answer key_id key_name out status attempt
+  need gcloud
+  account="$(gcloud config get-value account 2>/dev/null || true)"
+  [[ -n "$account" ]] || fail "gcloud has no active account (gcloud auth login), or choose --route url"
+  billing="$(gcloud billing projects describe "$project" --format='value(billingEnabled)' 2>/dev/null || true)"
+  case "$billing" in
+  True | true) billing_state="ENABLED" ;;
+  False | false) billing_state="not enabled" ;;
+  *) billing_state="unknown (could not read the project's billing info)" ;;
+  esac
+  cat <<EOF
+
+gcloud route: create an API key restricted to the Gemini API.
+  Active gcloud account: ${account}
+  Project:               ${project}
+  Billing:               ${billing_state}
+
+WARNING: a key in a project with billing enabled can incur charges. The
+Gemini API free tier applies only to projects without billing.
+
+EOF
+  if ! enabled="$(gcloud services list --enabled --project "$project" \
+    --filter="config.name=${API_SERVICE}" --format='value(config.name)' 2>&1)"; then
+    echo "$enabled" >&2
+    fail "could not list the enabled services of project ${project}"
+  fi
+  if [[ "$enabled" != *"$API_SERVICE"* ]]; then
+    cat >&2 <<EOF
+The Gemini API (${API_SERVICE}) is not enabled in project ${project}, so a
+key there could not call it. This recipe does not enable services. Enable it
+yourself, then run the recipe again (or choose --route url):
+
+  gcloud services enable ${API_SERVICE} --project ${project}
+EOF
+    exit 1
+  fi
+  if ! read -r -p "Create a Gemini API key in project ${project} as ${account}? Type yes to continue: " answer; then
+    echo >&2
+    fail "aborted without confirmation; nothing was created"
+  fi
+  case "$answer" in
+  yes | YES | Yes | y | Y) ;;
+  *) fail "aborted without confirmation; nothing was created" ;;
+  esac
+
+  key_id="ah-voice-poc-gemini-$(date -u +%Y%m%d%H%M%S)"
+  key_name="projects/${project}/locations/global/keys/${key_id}"
+  # create prints the finished operation's result, key string included, on
+  # stderr (googlecloudsdk/api_lib/services/services_util.py,
+  # PrintOperationWithResponse), so its output is captured and shown only
+  # on failure, redacted.
+  if ! out="$(gcloud services api-keys create --project "$project" --key-id "$key_id" \
+    --display-name "Agent Harbor voice PoC (VMP-M8)" \
+    --api-target="service=${API_SERVICE}" 2>&1)"; then
+    printf '%s\n' "$out" | redact_key_strings >&2
+    fail "gcloud could not create the key"
+  fi
+  out=""
+  echo "Created API key ${key_id} in project ${project}, restricted to ${API_SERVICE}."
+  if ! key="$(gcloud services api-keys get-key-string "$key_name" --format='value(keyString)' 2>/dev/null)" ||
+    [[ ! "$key" =~ ^[A-Za-z0-9._-]{20,255}$ ]]; then
+    key=""
+    fail "could not read the new key's string; nothing was sealed. Delete the key if you do not want it: gcloud services api-keys delete ${key_name}"
+  fi
+  echo "Read the new key from gcloud (${#key} characters). Verifying it with the Gemini API..."
+  for ((attempt = 1; attempt <= verify_attempts_gcloud; attempt++)); do
+    status=0
+    verify_key || status=$?
+    if [[ "$status" == 0 ]]; then
+      return 0
+    fi
+    if ((attempt < verify_attempts_gcloud)); then
+      echo "A new key can take a minute to work; retrying in ${verify_delay} s (${attempt}/${verify_attempts_gcloud})." >&2
+      sleep "$verify_delay"
+    fi
+  done
+  key=""
+  fail "the new key did not pass verification; nothing was sealed. It still exists in ${project}; delete it with: gcloud services api-keys delete ${key_name}"
+}
+
+cat <<EOF
+Gemini API key for the voice PoC's cloud talker (VMP-M8)
+
+This gets a Gemini API key, checks it with one request to the Gemini API
+(listing one model), and seals it in your macOS login Keychain as
+"${VOICE_GEMINI_KEY_SERVICE}". The bench reads it from there
+(PoC/voice-mode/keys/with-gemini-key; conductor/run.sh --talker gemini).
+The key is never printed, logged, written to a file or put on a command line.
+
+Two ways to get the key:
+  1) gcloud: create one in project ${project}, restricted to the Gemini API
+  2) url:    create one yourself at ${AISTUDIO_URL}
+EOF
+
+if [[ -z "$route" ]]; then
+  echo
+  if ! read -r -p "Route [1=gcloud, 2=url]: " answer; then
+    echo >&2
+    fail "aborted: no route chosen"
+  fi
+  case "$answer" in
+  1 | gcloud) route=gcloud ;;
+  2 | url) route=url ;;
+  *) fail "aborted: choose 1 (gcloud) or 2 (url)" ;;
+  esac
+fi
+
+case "$route" in
+gcloud) route_gcloud ;;
+url) route_url ;;
+esac
+echo "Gemini API key verified."
+seal_key "$route" || fail "the key was verified but not sealed"
+key=""
+cat <<EOF
+
+Done. Run a command with the key in its environment:
+  PoC/voice-mode/keys/with-gemini-key <command>
+conductor/run.sh --talker gemini loads it by itself.
+EOF

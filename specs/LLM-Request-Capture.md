@@ -1785,7 +1785,7 @@ reports are EP15 of the Enabled Practices plan.
 
 ## Live Usage, Session Cost and Context Occupancy
 
-☐ Proposed (2026-11-04). The session viewer shows a session's cost and context
+Approved (operator, 2026-11-05). The session viewer shows a session's cost and context
 occupancy while it runs ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md)),
 and the account-limits store calibrates plan capacity from served usage
 ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
@@ -1800,7 +1800,7 @@ daemon.
 
 <a id="lrc-areq1"></a>
 
-#### LRC-AREQ1: Every request yields one usage record, live, in every proxy mode `[status:proposed]`
+#### LRC-AREQ1: Every request yields one usage record, live, in every proxy mode
 
 Each LLM request a session makes yields exactly one usage record carrying the
 provider's usage (every `UsageBreakdown` category), the model, the provider
@@ -1828,7 +1828,7 @@ compaction delivers each record once, live.
 
 <a id="lrc-areq2"></a>
 
-#### LRC-AREQ2: The session cost counts every request once, across resets `[status:proposed]`
+#### LRC-AREQ2: The session cost counts every request once, across resets
 
 (Operator, 2026-11-04.) A session's cost is the sum over its usage records of
 each request's API-equivalent cost and of its plan cost
@@ -1844,7 +1844,7 @@ inherit a fork's parent; the proxy sees every request. _Observed_: a replayed
 session with a `/clear` and a resume reports one monotone total equal to the
 sum of its requests.
 
-**Spending rate** `[status:proposed]` (operator, 2026-11-05). A session's
+**Spending rate** (operator, 2026-11-05). A session's
 spending rate, in each of the two figures, is the cost it incurred in a
 trailing window of wall-clock time divided by the window, in dollars per hour.
 The window is at most 5 minutes: 5 by default, settable down to 1
@@ -1860,7 +1860,7 @@ rate history is kept in 1-minute buckets over the session's life, for the
 
 <a id="lrc-areq3"></a>
 
-#### LRC-AREQ3: Context occupancy is the last main request `[status:proposed]`
+#### LRC-AREQ3: Context occupancy is the last main request
 
 (Operator, 2026-11-04.) A session's context occupancy is its last `main`
 request's `input + cache_read + cache_write + output` tokens over the context
@@ -1874,7 +1874,7 @@ request differ shows the last request.
 
 <a id="lrc-areq4"></a>
 
-#### LRC-AREQ4: The context breakdown is computed where the plaintext is `[status:proposed]`
+#### LRC-AREQ4: The context breakdown is computed where the plaintext is
 
 For the last `main` request, the proxy that holds its plaintext computes a
 breakdown and emits it beside the usage record, never the bodies: the share of

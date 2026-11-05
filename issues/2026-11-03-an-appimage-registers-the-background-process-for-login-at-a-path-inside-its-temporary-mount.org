@@ -94,6 +94,19 @@
   - A Tier 1 started at login gets no =AH_BACKGROUND_AH_BIN= and uses the
     =ah= on =PATH=, which an AppImage does not provide (fact A5).
 
+* 2026-11-05: proposal revised (BPP-M2i)
+
+  At the operator's request the proposal now leads with a fourth option,
+  =AppRun= dispatch, and recommends it. The unit runs =$APPIMAGE
+  --background-process=; the program =AppRun= =exec=s, =agent-harbor-gui=,
+  becomes a dispatcher that =exec=s the bundled =ah-background= from the mount
+  without starting Electron, so nothing is copied. electron-builder 25.1.8 has
+  no option to supply =AppRun=, so the dispatcher is installed by
+  =afterPack.cjs= in place of the renamed Electron executable. The copy option
+  is kept as Option 3. The earlier finding about =203/EXEC= retries is
+  corrected: since commit 96aac56a6e the unit's start limit stops them after
+  five starts at each login.
+
 * Related
 
   - milestones/2026-11-02-Background-Process-Packaging.milestones.org, BPP-M2
