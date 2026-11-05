@@ -1,0 +1,1797 @@
+{
+ "server": "macbook-2012",
+ "repos": [
+  {
+   "repo": "GuiAssert",
+   "agentsAhead": 70,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 18.5,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stabilising",
+   "session": {
+    "window": "promote-gui-assert@promotions",
+    "host": "nixos-ci-bare-001",
+    "id": null
+   }
+  },
+  {
+   "repo": "GuiAssert-Did",
+   "agentsAhead": 4,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-04",
+     "tipAgeHours": 740.9,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-gui-assert@promotions",
+    "host": "nixos-ci-bare-001",
+    "id": null
+   }
+  },
+  {
+   "repo": "GuiAssert-ElevenLabs",
+   "agentsAhead": 4,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-04",
+     "tipAgeHours": 726.2,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-gui-assert@promotions",
+    "host": "nixos-ci-bare-001",
+    "id": null
+   }
+  },
+  {
+   "repo": "GuiAssert-HeyGen",
+   "agentsAhead": 4,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-04",
+     "tipAgeHours": 740.9,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-gui-assert@promotions",
+    "host": "nixos-ci-bare-001",
+    "id": null
+   }
+  },
+  {
+   "repo": "GuiAssert-MuseTalk",
+   "agentsAhead": 3,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-04",
+     "tipAgeHours": 757.5,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-gui-assert@promotions",
+    "host": "nixos-ci-bare-001",
+    "id": null
+   }
+  },
+  {
+   "repo": "GuiAssert-SadTalker",
+   "agentsAhead": 4,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-04",
+     "tipAgeHours": 757.5,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-gui-assert@promotions",
+    "host": "nixos-ci-bare-001",
+    "id": null
+   }
+  },
+  {
+   "repo": "GuiAssert-Synthesia",
+   "agentsAhead": 4,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-04",
+     "tipAgeHours": 740.9,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-gui-assert@promotions",
+    "host": "nixos-ci-bare-001",
+    "id": null
+   }
+  },
+  {
+   "repo": "GuiAssert-Tavus",
+   "agentsAhead": 4,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-04",
+     "tipAgeHours": 740.9,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-gui-assert@promotions",
+    "host": "nixos-ci-bare-001",
+    "id": null
+   }
+  },
+  {
+   "repo": "GuiAssert-Wav2Lip",
+   "agentsAhead": 3,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-04",
+     "tipAgeHours": 757.5,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-gui-assert@promotions",
+    "host": "nixos-ci-bare-001",
+    "id": null
+   }
+  },
+  {
+   "repo": "TermAssert",
+   "agentsAhead": 12,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-03",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-03",
+     "tipAgeHours": 789.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-gui-assert@promotions",
+    "host": "nixos-ci-bare-001",
+    "id": null
+   }
+  },
+  {
+   "repo": "TermAssertClient",
+   "agentsAhead": 5,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": {
+    "number": 9,
+    "state": "OPEN",
+    "url": "https://github.com/metacraft-labs/TermAssertClient/pull/9",
+    "checks": "FAILURE"
+   },
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 21.3,
+     "landed": false,
+     "pr": {
+      "number": 9,
+      "state": "OPEN",
+      "url": "https://github.com/metacraft-labs/TermAssertClient/pull/9",
+      "checks": "FAILURE"
+     }
+    }
+   ],
+   "phase": "pr-red",
+   "session": {
+    "window": "promote-small-libs@promotions",
+    "host": "nixos-ci-bare-002",
+    "id": null
+   }
+  },
+  {
+   "repo": "aztec-avm-runtime",
+   "agentsAhead": 64,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-03",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-03",
+     "tipAgeHours": 640.8,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-nim-libs@promotions",
+    "host": "nixos-ci-bare-004",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-agent-evals",
+   "agentsAhead": 3,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-24",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-24",
+     "tipAgeHours": 277.6,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-ct-tools@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-beam-recorder",
+   "agentsAhead": 35,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-03",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-03",
+     "tipAgeHours": 757.0,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-recorders-2@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-browser-extension",
+   "agentsAhead": 4,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 11.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stabilising",
+   "session": {
+    "window": "promote-ct-tools@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-cairo-recorder",
+   "agentsAhead": 44,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": {
+    "number": 20,
+    "state": "OPEN",
+    "url": "https://github.com/metacraft-labs/codetracer-cairo-recorder/pull/20",
+    "checks": "FAILURE"
+   },
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 13.1,
+     "landed": false,
+     "pr": {
+      "number": 20,
+      "state": "OPEN",
+      "url": "https://github.com/metacraft-labs/codetracer-cairo-recorder/pull/20",
+      "checks": "FAILURE"
+     }
+    }
+   ],
+   "phase": "pr-red",
+   "session": {
+    "window": "promote-recorders-3@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-cardano-recorder",
+   "agentsAhead": 1,
+   "devAhead": 0,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "to-promote",
+   "session": {
+    "window": "promote-recorders-3@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-ci",
+   "agentsAhead": 199,
+   "devAhead": 0,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "to-promote",
+   "session": {
+    "window": "promote-ct-core@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-circom-recorder",
+   "agentsAhead": 5,
+   "devAhead": 0,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "to-promote",
+   "session": {
+    "window": "promote-recorders-3@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-design-system",
+   "agentsAhead": 2,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-20",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-20",
+     "tipAgeHours": 368.5,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-ct-tools@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-evm-recorder",
+   "agentsAhead": 59,
+   "devAhead": 0,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "to-promote",
+   "session": {
+    "window": "promote-recorders@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-example-recordings",
+   "agentsAhead": 40,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-03",
+   "pr": {
+    "number": 2,
+    "state": "MERGED",
+    "url": "https://github.com/metacraft-labs/codetracer-example-recordings/pull/2",
+    "checks": null
+   },
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-03",
+     "tipAgeHours": 764.8,
+     "landed": false,
+     "pr": {
+      "number": 2,
+      "state": "MERGED",
+      "url": "https://github.com/metacraft-labs/codetracer-example-recordings/pull/2",
+      "checks": null
+     }
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-ct-tools@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-flow-recorder",
+   "agentsAhead": 15,
+   "devAhead": 0,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "to-promote",
+   "session": {
+    "window": "promote-recorders@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-fuel-recorder",
+   "agentsAhead": 3,
+   "devAhead": 0,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "to-promote",
+   "session": {
+    "window": "promote-recorders-3@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-image-diff",
+   "agentsAhead": 3,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 21.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stabilising",
+   "session": {
+    "window": "promote-ct-core@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-js-recorder",
+   "agentsAhead": 94,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": {
+    "number": 24,
+    "state": "OPEN",
+    "url": "https://github.com/metacraft-labs/codetracer-js-recorder/pull/24",
+    "checks": "FAILURE"
+   },
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 19.0,
+     "landed": false,
+     "pr": {
+      "number": 24,
+      "state": "OPEN",
+      "url": "https://github.com/metacraft-labs/codetracer-js-recorder/pull/24",
+      "checks": "FAILURE"
+     }
+    }
+   ],
+   "phase": "pr-red",
+   "session": {
+    "window": "promote-recorders-2@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-leo-recorder",
+   "agentsAhead": 6,
+   "devAhead": 0,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "to-promote",
+   "session": {
+    "window": "promote-recorders-3@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-marketing",
+   "agentsAhead": 7,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-04",
+     "tipAgeHours": 726.0,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-ct-tools@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-miden-recorder",
+   "agentsAhead": 2,
+   "devAhead": 0,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "to-promote",
+   "session": {
+    "window": "promote-recorders-3@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-move-recorder",
+   "agentsAhead": 25,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-03",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-03",
+     "tipAgeHours": 770.7,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-recorders-2@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-native-backend",
+   "agentsAhead": 110,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 14.7,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stabilising",
+   "session": {
+    "window": "promote-ct-heavy@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-native-recorder",
+   "agentsAhead": 1186,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 13.1,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stabilising",
+   "session": {
+    "window": "promote-ct-heavy@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-observability-cli",
+   "agentsAhead": 2,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-16",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-16",
+     "tipAgeHours": 463.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-ct-tools@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-observability-e2e",
+   "agentsAhead": 64,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-03",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-03",
+     "tipAgeHours": 789.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-ct-tools@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-observability-grafana",
+   "agentsAhead": 8,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-03",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-03",
+     "tipAgeHours": 722.1,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-ct-tools@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-observability-jaeger",
+   "agentsAhead": 16,
+   "devAhead": 0,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "to-promote",
+   "session": {
+    "window": "promote-small-libs@promotions",
+    "host": "nixos-ci-bare-002",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-php-recorder",
+   "agentsAhead": 25,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": {
+    "number": 12,
+    "state": "OPEN",
+    "url": "https://github.com/metacraft-labs/codetracer-php-recorder/pull/12",
+    "checks": "SUCCESS"
+   },
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 6.9,
+     "landed": false,
+     "pr": {
+      "number": 12,
+      "state": "OPEN",
+      "url": "https://github.com/metacraft-labs/codetracer-php-recorder/pull/12",
+      "checks": "SUCCESS"
+     }
+    }
+   ],
+   "phase": "pr-green",
+   "session": {
+    "window": "promote-recorders-3@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-polkavm-recorder",
+   "agentsAhead": 3,
+   "devAhead": 0,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "to-promote",
+   "session": {
+    "window": "promote-recorders-3@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-private-recordings",
+   "agentsAhead": 2,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-13",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-13",
+     "tipAgeHours": 539.7,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-ct-tools@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-python-recorder",
+   "agentsAhead": 47,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 18.7,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stabilising",
+   "session": {
+    "window": "promote-recorders-2@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-ruby-recorder",
+   "agentsAhead": 17,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 21.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stabilising",
+   "session": {
+    "window": "promote-recorders@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-shell-recorders",
+   "agentsAhead": 11,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-03",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-03",
+     "tipAgeHours": 771.7,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-recorders-2@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-snapshot-codecs",
+   "agentsAhead": 2,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 21.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stabilising",
+   "session": {
+    "window": "promote-ct-core@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-solana-recorder",
+   "agentsAhead": 20,
+   "devAhead": 0,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "to-promote",
+   "session": {
+    "window": "promote-recorders@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-ton-recorder",
+   "agentsAhead": 5,
+   "devAhead": 6,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-03",
+     "tipAgeHours": 763.5,
+     "landed": true,
+     "pr": {
+      "number": 18,
+      "state": "MERGED",
+      "url": "https://github.com/metacraft-labs/codetracer-ton-recorder/pull/18",
+      "checks": "FAILURE"
+     }
+    }
+   ],
+   "phase": "step5-owed",
+   "session": {
+    "window": "promote-recorders@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-trace-format",
+   "agentsAhead": 159,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 20.2,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stabilising",
+   "session": {
+    "window": "promote-ct-heavy@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-trace-format-nim",
+   "agentsAhead": 149,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 0.5,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stabilising",
+   "session": {
+    "window": "promote-ct-core@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-visual-replay",
+   "agentsAhead": 9,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-04",
+     "tipAgeHours": 754.5,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-ct-tools@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-vscode-extension",
+   "agentsAhead": 20,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 21.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stabilising",
+   "session": {
+    "window": "promote-ct-tools@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-wasm-instrumenter",
+   "agentsAhead": 5,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-03",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-03",
+     "tipAgeHours": 770.7,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-recorders-2@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "codetracer-wasm-recorder",
+   "agentsAhead": 26,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-03",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-03",
+     "tipAgeHours": 789.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-recorders-2@promotions",
+    "host": "nixos-ci-bare-003",
+    "id": null
+   }
+  },
+  {
+   "repo": "ctfs-poc",
+   "agentsAhead": 3,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-04",
+     "tipAgeHours": 758.5,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-ct-tools@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "grip-lang",
+   "agentsAhead": 1,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-15",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-15",
+     "tipAgeHours": 501.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-nim-libs@promotions",
+    "host": "nixos-ci-bare-004",
+    "id": null
+   }
+  },
+  {
+   "repo": "grip-lang-pre-bootstrap",
+   "agentsAhead": 7,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-15",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-15",
+     "tipAgeHours": 501.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-nim-libs@promotions",
+    "host": "nixos-ci-bare-004",
+    "id": null
+   }
+  },
+  {
+   "repo": "io-mon",
+   "agentsAhead": 1,
+   "devAhead": 0,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "to-promote",
+   "session": {
+    "window": "promote-small-libs@promotions",
+    "host": "nixos-ci-bare-002",
+    "id": null
+   }
+  },
+  {
+   "repo": "isonim",
+   "agentsAhead": 179,
+   "devAhead": 23,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "step5-owed",
+   "session": {
+    "window": "promote-isonim@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "isonim-android",
+   "agentsAhead": 2,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-15",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-15",
+     "tipAgeHours": 501.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-isonim@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "isonim-cocoa",
+   "agentsAhead": 2,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-15",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-15",
+     "tipAgeHours": 501.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-isonim@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "isonim-docs",
+   "agentsAhead": 9,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-23",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-23",
+     "tipAgeHours": 309.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-isonim@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "isonim-examples",
+   "agentsAhead": 8,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-14",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-14",
+     "tipAgeHours": 525.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-isonim@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "isonim-freya",
+   "agentsAhead": 4,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-15",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-15",
+     "tipAgeHours": 501.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-isonim@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "isonim-gpui",
+   "agentsAhead": 51,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-03",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-03",
+     "tipAgeHours": 788.8,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-isonim@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "isonim-platform",
+   "agentsAhead": 120,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-15",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-15",
+     "tipAgeHours": 489.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-isonim@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "isonim-render-serve",
+   "agentsAhead": 10,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-14",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-14",
+     "tipAgeHours": 525.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-isonim@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "isonim-tui",
+   "agentsAhead": 27,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-03",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-03",
+     "tipAgeHours": 756.1,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-isonim@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "isonim-tui-serve",
+   "agentsAhead": 6,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-03",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-03",
+     "tipAgeHours": 773.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-isonim@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "metacraft-github-actions",
+   "agentsAhead": 0,
+   "devAhead": 0,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "in-sync",
+   "session": {
+    "window": "promote-small-libs@promotions",
+    "host": "nixos-ci-bare-002",
+    "id": null
+   }
+  },
+  {
+   "repo": "ngx-isonim",
+   "agentsAhead": 22,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-15",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-15",
+     "tipAgeHours": 501.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-isonim@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "nim-acp",
+   "agentsAhead": 67,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": {
+    "number": 15,
+    "state": "OPEN",
+    "url": "https://github.com/metacraft-labs/nim-acp/pull/15",
+    "checks": "FAILURE"
+   },
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 2.0,
+     "landed": false,
+     "pr": {
+      "number": 15,
+      "state": "OPEN",
+      "url": "https://github.com/metacraft-labs/nim-acp/pull/15",
+      "checks": "FAILURE"
+     }
+    }
+   ],
+   "phase": "pr-red",
+   "session": {
+    "window": "promote-nim-libs@promotions",
+    "host": "nixos-ci-bare-004",
+    "id": null
+   }
+  },
+  {
+   "repo": "nim-agent-harbor",
+   "agentsAhead": 30,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": {
+    "number": 13,
+    "state": "OPEN",
+    "url": "https://github.com/metacraft-labs/nim-agent-harbor/pull/13",
+    "checks": "FAILURE"
+   },
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 1.8,
+     "landed": false,
+     "pr": {
+      "number": 13,
+      "state": "OPEN",
+      "url": "https://github.com/metacraft-labs/nim-agent-harbor/pull/13",
+      "checks": "FAILURE"
+     }
+    }
+   ],
+   "phase": "pr-red",
+   "session": {
+    "window": "promote-nim-libs@promotions",
+    "host": "nixos-ci-bare-004",
+    "id": null
+   }
+  },
+  {
+   "repo": "nim-everywhere",
+   "agentsAhead": 13,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": {
+    "number": 14,
+    "state": "OPEN",
+    "url": "https://github.com/metacraft-labs/nim-everywhere/pull/14",
+    "checks": "FAILURE"
+   },
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 0.9,
+     "landed": false,
+     "pr": {
+      "number": 14,
+      "state": "OPEN",
+      "url": "https://github.com/metacraft-labs/nim-everywhere/pull/14",
+      "checks": "FAILURE"
+     }
+    }
+   ],
+   "phase": "pr-red",
+   "session": {
+    "window": "promote-nim-libs@promotions",
+    "host": "nixos-ci-bare-004",
+    "id": null
+   }
+  },
+  {
+   "repo": "nim-libvterm",
+   "agentsAhead": 53,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": {
+    "number": 12,
+    "state": "OPEN",
+    "url": "https://github.com/metacraft-labs/nim-libvterm/pull/12",
+    "checks": "FAILURE"
+   },
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 16.7,
+     "landed": false,
+     "pr": {
+      "number": 12,
+      "state": "OPEN",
+      "url": "https://github.com/metacraft-labs/nim-libvterm/pull/12",
+      "checks": "FAILURE"
+     }
+    }
+   ],
+   "phase": "pr-red",
+   "session": {
+    "window": "promote-nim-libs@promotions",
+    "host": "nixos-ci-bare-004",
+    "id": null
+   }
+  },
+  {
+   "repo": "nim-shm-queue",
+   "agentsAhead": 1,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": {
+    "number": 7,
+    "state": "OPEN",
+    "url": "https://github.com/metacraft-labs/nim-shm-queue/pull/7",
+    "checks": "FAILURE"
+   },
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 21.3,
+     "landed": false,
+     "pr": {
+      "number": 7,
+      "state": "OPEN",
+      "url": "https://github.com/metacraft-labs/nim-shm-queue/pull/7",
+      "checks": "FAILURE"
+     }
+    }
+   ],
+   "phase": "pr-red",
+   "session": {
+    "window": "promote-small-libs@promotions",
+    "host": "nixos-ci-bare-002",
+    "id": null
+   }
+  },
+  {
+   "repo": "nix-blockchain-development",
+   "agentsAhead": 11,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": {
+    "number": 728,
+    "state": "OPEN",
+    "url": "https://github.com/metacraft-labs/nix-blockchain-development/pull/728",
+    "checks": "SUCCESS"
+   },
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 7.3,
+     "landed": false,
+     "pr": {
+      "number": 728,
+      "state": "OPEN",
+      "url": "https://github.com/metacraft-labs/nix-blockchain-development/pull/728",
+      "checks": "SUCCESS"
+     }
+    }
+   ],
+   "phase": "pr-green",
+   "session": {
+    "window": "promote-nim-libs@promotions",
+    "host": "nixos-ci-bare-004",
+    "id": null
+   }
+  },
+  {
+   "repo": "nix-codetracer-toolchains",
+   "agentsAhead": 3,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 21.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stabilising",
+   "session": {
+    "window": "promote-small-libs@promotions",
+    "host": "nixos-ci-bare-002",
+    "id": null
+   }
+  },
+  {
+   "repo": "nix-nim-development",
+   "agentsAhead": 3,
+   "devAhead": 0,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "to-promote",
+   "session": {
+    "window": "promote-small-libs@promotions",
+    "host": "nixos-ci-bare-002",
+    "id": null
+   }
+  },
+  {
+   "repo": "nixos-modules",
+   "agentsAhead": 6,
+   "devAhead": 0,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-03",
+     "tipAgeHours": 3.0,
+     "landed": false,
+     "pr": {
+      "number": 802,
+      "state": "OPEN",
+      "url": "https://github.com/metacraft-labs/devops-modules/pull/802",
+      "checks": "FAILURE"
+     }
+    },
+    {
+     "name": "agents-to-dev-2026-11-04-nix-diff",
+     "tipAgeHours": 14.9,
+     "landed": false,
+     "pr": {
+      "number": 803,
+      "state": "OPEN",
+      "url": "https://github.com/metacraft-labs/devops-modules/pull/803",
+      "checks": "FAILURE"
+     }
+    }
+   ],
+   "phase": "anomaly-several-open",
+   "session": {
+    "window": "promote-small-libs@promotions",
+    "host": "nixos-ci-bare-002",
+    "id": null
+   }
+  },
+  {
+   "repo": "reprobuild-test-adapters",
+   "agentsAhead": 4,
+   "devAhead": 13,
+   "stabilisation": "agents-to-dev-2026-10-20",
+   "pr": {
+    "number": 6,
+    "state": "OPEN",
+    "url": "https://github.com/metacraft-labs/reprobuild-test-adapters/pull/6",
+    "checks": null
+   },
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-20",
+     "tipAgeHours": 381.3,
+     "landed": false,
+     "pr": {
+      "number": 6,
+      "state": "OPEN",
+      "url": "https://github.com/metacraft-labs/reprobuild-test-adapters/pull/6",
+      "checks": null
+     }
+    }
+   ],
+   "phase": "pr-pending",
+   "session": {
+    "window": "promote-nim-libs@promotions",
+    "host": "nixos-ci-bare-004",
+    "id": null
+   }
+  },
+  {
+   "repo": "runquota",
+   "agentsAhead": 30,
+   "devAhead": 6,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": {
+    "number": 48,
+    "state": "OPEN",
+    "url": "https://github.com/metacraft-labs/runquota/pull/48",
+    "checks": "FAILURE"
+   },
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 2.6,
+     "landed": false,
+     "pr": {
+      "number": 48,
+      "state": "OPEN",
+      "url": "https://github.com/metacraft-labs/runquota/pull/48",
+      "checks": "FAILURE"
+     }
+    }
+   ],
+   "phase": "pr-red",
+   "session": {
+    "window": "promote-nim-libs@promotions",
+    "host": "nixos-ci-bare-004",
+    "id": null
+   }
+  },
+  {
+   "repo": "term-assert-cmd",
+   "agentsAhead": 7,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-11-04",
+   "pr": {
+    "number": 10,
+    "state": "OPEN",
+    "url": "https://github.com/metacraft-labs/term-assert-cmd/pull/10",
+    "checks": "FAILURE"
+   },
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-11-04",
+     "tipAgeHours": 21.3,
+     "landed": false,
+     "pr": {
+      "number": 10,
+      "state": "OPEN",
+      "url": "https://github.com/metacraft-labs/term-assert-cmd/pull/10",
+      "checks": "FAILURE"
+     }
+    }
+   ],
+   "phase": "pr-red",
+   "session": {
+    "window": "promote-gui-assert@promotions",
+    "host": "nixos-ci-bare-001",
+    "id": null
+   }
+  },
+  {
+   "repo": "tracing-formats-benchmarks",
+   "agentsAhead": 86,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-04",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-04",
+     "tipAgeHours": 765.2,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-ct-tools@promotions",
+    "host": "xps-nixos",
+    "id": null
+   }
+  },
+  {
+   "repo": "vivafolio/vivafolio-manifests",
+   "agentsAhead": 1,
+   "devAhead": 0,
+   "stabilisation": "agents-to-dev-2026-10-15",
+   "pr": null,
+   "branches": [
+    {
+     "name": "agents-to-dev-2026-10-15",
+     "tipAgeHours": 501.3,
+     "landed": false,
+     "pr": null
+    }
+   ],
+   "phase": "stale-stabilising",
+   "session": {
+    "window": "promote-nim-libs@promotions",
+    "host": "nixos-ci-bare-004",
+    "id": null
+   }
+  },
+  {
+   "repo": "vm-harness",
+   "agentsAhead": 7,
+   "devAhead": 4,
+   "stabilisation": null,
+   "pr": null,
+   "branches": [],
+   "phase": "step5-owed",
+   "session": {
+    "window": "promote-small-libs@promotions",
+    "host": "nixos-ci-bare-002",
+    "id": null
+   }
+  }
+ ]
+}

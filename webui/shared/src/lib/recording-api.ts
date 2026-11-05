@@ -96,6 +96,12 @@ export interface RecordingSeekResponse {
   rows: number;
   /** Rendered plain-text grid lines (scrollback + screen), when requested. */
   grid?: string[];
+  /**
+   * Absolute line index (the numbering of `RecordingMoment.terminalLine`) of
+   * `grid[0]`: 0 until the replay passes its scrollback cap. Older servers omit
+   * it, which reads as 0.
+   */
+  firstLineIndex?: number;
   /** Minimal AHR event range needed to render the state, when requested. */
   events?: RecordingHistoryEvent[];
 }

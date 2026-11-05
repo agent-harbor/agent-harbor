@@ -1149,10 +1149,10 @@ struct TimelineData {
 }
 
 #[derive(Debug, Clone, Default)]
-struct LoadedSessionEvents {
-    events: Vec<SessionEvent>,
-    ahr_event_count: usize,
-    ahr_events_path: Option<PathBuf>,
+pub(crate) struct LoadedSessionEvents {
+    pub(crate) events: Vec<SessionEvent>,
+    pub(crate) ahr_event_count: usize,
+    pub(crate) ahr_events_path: Option<PathBuf>,
 }
 
 fn parse_timeline_metadata(record: &FsSnapshotRecord) -> TimelineSnapshotMetadata {
@@ -3001,7 +3001,10 @@ fn session_ids_from_event_maps(
     left.keys().chain(right.keys()).cloned().collect()
 }
 
-async fn load_session_events_with_ahr(state: &AppState, session_id: &str) -> LoadedSessionEvents {
+pub(crate) async fn load_session_events_with_ahr(
+    state: &AppState,
+    session_id: &str,
+) -> LoadedSessionEvents {
     load_session_events_from(
         state.session_store.as_ref(),
         state.config.recordings_dir.as_deref(),
@@ -10291,12 +10294,9 @@ fn direct_session_answer<T: serde::de::DeserializeOwned>(
 /// neither holds output; an unreadable recording is logged and skipped.
 async fn load_terminal_log_entries(state: &AppState, session_id: &str) -> Vec<LogEntry> {
     let mut candidates: Vec<PathBuf> = live_agent_record_out_file(session_id).into_iter().collect();
-    if let Some(dir) = state.config.recordings_dir.as_deref() {
-        if let Ok(Some(path)) = crate::handlers::recording_rpc::held_recording_path(dir, session_id)
-        {
-            if !candidates.contains(&path) {
-                candidates.push(path);
-            }
+    if let Ok(Some(path)) = session_recording_path(state, session_id) {
+        if !candidates.contains(&path) {
+            candidates.push(path);
         }
     }
     if candidates.is_empty() {
@@ -12675,15 +12675,12 @@ pub async fn stream_session_terminal(
     }))
 }
 
-/// The session's `recording.ahr` this server holds, if any — the source of
-/// what precedes the in-memory backlog (`/pty`, the screen snapshot).
+/// The session's `recording.ahr` on this server, if any — the source of what
+/// precedes the in-memory backlog (`/pty`, the screen snapshot): one it holds
+/// in its `recordings_dir`, or one its own session's recorder wrote
+/// ([`crate::handlers::recording_rpc::session_recording_ahr`]).
 fn session_recording_path(state: &AppState, session_id: &str) -> ServerResult<Option<PathBuf>> {
-    match state.config.recordings_dir.as_ref() {
-        Some(recordings_dir) => {
-            crate::handlers::recording_rpc::held_recording_path(recordings_dir, session_id)
-        }
-        None => Ok(None),
-    }
+    crate::handlers::recording_rpc::session_recording_on(state, session_id)
 }
 
 /// How a JSON follower that fell behind the live stream is brought back: a
@@ -13687,7 +13684,7 @@ fn legacy_ahr_tail_stream(
 }
 
 /// Check if the history contains a terminal status event (completed, failed, cancelled, stopped).
-fn history_has_terminal_status(history: &[SessionEvent]) -> bool {
+pub(crate) fn history_has_terminal_status(history: &[SessionEvent]) -> bool {
     history.iter().any(session_event_is_terminal)
 }
 

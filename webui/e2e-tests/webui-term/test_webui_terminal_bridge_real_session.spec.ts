@@ -186,7 +186,11 @@ test('test_webui_terminal_bridge_real_session', async ({ page }) => {
       );
     }, 'pasted-one\npasted-two');
     await page.keyboard.press('Enter');
-    await expect(screen).toContainText('got:^[[200~pasted-one', { timeout: 60_000 });
+    // The stand-in answers each line on the same row, so the paste's first
+    // line (`ESC [200~pasted-one`) is on screen only until the Enter's line
+    // replaces it: wait for that last line, which ends with the closing
+    // marker. The bytes below show both markers, in order.
+    await expect(screen).toContainText('got:pasted-two^[[201~', { timeout: 60_000 });
 
     // Server side: the bytes the session read, exactly.
     const bytes = await waitFor('the session to record the paste', 60_000, log, async () => {

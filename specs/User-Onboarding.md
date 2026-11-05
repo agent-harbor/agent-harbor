@@ -83,10 +83,18 @@ version = "0.1.0"
 ```
 
 `ah_core::onboard::is_onboarding_completed()` returns `true` when `[onboarding].completed == true`
-in the resolved configuration. For backwards compatibility with configurations written before the
+in the user configuration file. For backwards compatibility with configurations written before the
 `[onboarding]` table was persisted, if `[general].agents` is non-empty and `[onboarding].completed`
 is absent, the configuration is treated as already onboarded unless the user explicitly invokes
 `ah onboard`.
+
+Only the wizard's final save (`ah onboard` completing, which persists the selections together with
+the record) and `POST /api/onboard/complete` record completion. `POST /api/onboard/select-tools`
+saves selections mid-wizard without recording completion, so a wizard abandoned after that save is
+offered again on the next launch. Such a save writes `[onboarding].completed = false` when the file
+has no completion record and was not already onboarded: otherwise the backwards-compatibility rule
+above would read the agents it just wrote as a finished run. A save never changes a record that is
+already present.
 
 ### Automatic CLI Trigger
 
@@ -98,7 +106,7 @@ When a user invokes `ah` with an interactive user-facing entrypoint:
 
 and **all** of the following hold:
 
-1. `is_onboarding_completed(&config_result)` is `false`,
+1. `is_onboarding_completed()` is `false`,
 2. `stdin` and `stdout` are interactive terminals (`std::io::IsTerminal`),
 3. `--non-interactive` and `--json` are **not** passed, and
 4. `AH_SKIP_ONBOARDING` is not set to a truthy value (`1` or `true`),

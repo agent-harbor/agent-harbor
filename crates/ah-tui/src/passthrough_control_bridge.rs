@@ -18,7 +18,9 @@
 //! it reads — output with its PTY byte offset (the socket's `BacklogFloor`
 //! says where its backlog starts), resizes and command output — to the link,
 //! which keeps the task manager stitched to `recording.ahr` across
-//! reconnects. Input and resizes the task manager sends back over the link
+//! reconnects. Output waits for room on the link rather than being dropped
+//! ([`RecorderControlLink::send_pty`]); a bridge that falls behind is dropped
+//! by the recorder as a slow follower and resumes from the socket's floor. Input and resizes the task manager sends back over the link
 //! are written to the session socket, the same path every other follower's
 //! keystrokes take. A follower of the session socket does not take part in
 //! sizing the PTY, so the bridge changes nothing for the agent.
@@ -26,7 +28,9 @@
 //! Signals are not carried: the passthrough recorder takes none from
 //! followers, and the task manager stops such a session by other means.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ah_core::task_manager_wire::TaskManagerMessage;
@@ -61,7 +65,7 @@ pub async fn run(config: BridgeConfig) {
     let (inject_tx, mut inject_rx) = mpsc::unbounded_channel();
     let (signal_tx, mut signal_rx) = mpsc::unbounded_channel();
     let (resize_tx, mut resize_rx) = mpsc::unbounded_channel();
-    let link = RecorderControlLink::spawn(
+    let link = Arc::new(RecorderControlLink::spawn(
         LinkConfig {
             socket: config.task_manager_socket.clone(),
             session_id: config.session_id.clone(),
@@ -75,8 +79,14 @@ pub async fn run(config: BridgeConfig) {
             signal: signal_tx,
             resize: resize_tx,
         },
-    );
+    ));
 
+    // What has been handed to the link, kept across connections so a
+    // reconnect's resent backlog is not forwarded twice.
+    let delivered = Arc::new(Mutex::new(Delivered::default()));
+    // Input from the task manager not yet written to a session socket: the
+    // connection it was meant for closed under it.
+    let mut pending: VecDeque<TaskManagerMessage> = VecDeque::new();
     let mut first = true;
     loop {
         // The recorder binds its socket before it spawns the agent; a first
@@ -91,46 +101,164 @@ pub async fn run(config: BridgeConfig) {
             break;
         };
         first = false;
-        let (mut reader, mut writer) = tokio::io::split(stream);
-        // PTY offset of the next output byte; the socket opens with a floor.
-        let mut offset: u64 = 0;
-        loop {
+        let (reader, mut writer) = tokio::io::split(stream);
+        // Output is read and forwarded in its own task: forwarding may wait
+        // for room on the link, and input must not wait behind it; reading
+        // a frame there is also never cut short by another branch.
+        let mut output = tokio::spawn(forward_output(
+            reader,
+            Arc::clone(&link),
+            Arc::clone(&delivered),
+        ));
+        let mut output_ended = false;
+
+        let mut connected = write_pending(&mut writer, &mut pending).await;
+        while connected && !output_ended {
             tokio::select! {
-                frame = TaskManagerMessage::read_from(&mut reader) => match frame {
-                    Ok(TaskManagerMessage::BacklogFloor(floor)) => offset = floor,
-                    Ok(TaskManagerMessage::PtyData(bytes)) => {
-                        link.forward_pty(offset, &bytes);
-                        offset += bytes.len() as u64;
-                    }
-                    Ok(frame @ (TaskManagerMessage::PtyResize(_)
-                    | TaskManagerMessage::CommandChunk(_))) => link.forward_frame(frame),
-                    // The recorder reports the exit to the task manager itself.
-                    Ok(_) => {}
-                    Err(_) => break,
-                },
+                _ = &mut output => output_ended = true,
                 Some((_origin, bytes)) = inject_rx.recv() => {
-                    let frame = TaskManagerMessage::InjectInput(bytes).to_length_prefixed_bytes();
-                    if writer.write_all(&frame).await.is_err() {
-                        break;
-                    }
+                    pending.push_back(TaskManagerMessage::InjectInput(bytes));
+                    connected = write_pending(&mut writer, &mut pending).await;
                 }
                 Some((cols, rows)) = resize_rx.recv() => {
-                    let frame = TaskManagerMessage::PtyResize((cols, rows)).to_length_prefixed_bytes();
-                    if writer.write_all(&frame).await.is_err() {
-                        break;
-                    }
+                    pending.push_back(TaskManagerMessage::PtyResize((cols, rows)));
+                    connected = write_pending(&mut writer, &mut pending).await;
                 }
                 Some(signal) = signal_rx.recv() => {
                     debug!(signal, "a headless passthrough recording takes no signals over its link");
                 }
             }
         }
+        // A write failed (the recorder dropped this follower) or the reader
+        // ended. A reader still forwarding what the socket had buffered is
+        // stopped rather than awaited, so input waits for no output: the next
+        // connection's backlog resends whatever it had not handed over, and
+        // `delivered` records only what it had.
+        if !output_ended {
+            output.abort();
+            let _ = output.await;
+        }
+        drop(writer);
         // The socket closed: the recording ended, or the recorder dropped
         // this follower for falling behind. Reconnecting tells them apart.
         debug!(session_id = %config.session_id, "session socket closed; reconnecting");
     }
     info!(session_id = %config.session_id, "headless recording ended; closing its control link");
-    link.close(CLOSE_TIMEOUT).await;
+    match Arc::try_unwrap(link) {
+        Ok(link) => link.close(CLOSE_TIMEOUT).await,
+        Err(_) => debug!("the control link is still shared; it closes when dropped"),
+    }
+}
+
+/// What the bridge has handed to the link, across session-socket
+/// connections.
+#[derive(Debug, Default, Clone, Copy)]
+struct Delivered {
+    /// PTY offset just past the last output handed over (where the last
+    /// resize or command output stood, before any output).
+    offset: Option<u64>,
+    /// Resizes and command output handed over at `offset`, after its output.
+    /// A reconnect's backlog repeats them there; they carry no offset of
+    /// their own, so they are told apart by count.
+    frames_at_offset: usize,
+}
+
+fn lock(delivered: &Mutex<Delivered>) -> std::sync::MutexGuard<'_, Delivered> {
+    delivered.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Read one session-socket connection's frames and forward them to `link`
+/// until the connection ends, recording in `delivered` what was handed over.
+///
+/// A follower is served the socket's backlog when it connects, so after the
+/// recorder dropped this one for falling behind, the backlog repeats what an
+/// earlier connection forwarded. Output below `delivered` is skipped, and so
+/// are the resizes and command output that came with it, so the task manager
+/// sees each byte and each command chunk once, and a gap only where one is.
+/// `delivered` is updated right after each hand-over, with no await between,
+/// so a task aborted at any point leaves it true.
+async fn forward_output(
+    mut reader: tokio::io::ReadHalf<ah_core::task_manager_ipc::BoxedIpcStream>,
+    link: Arc<RecorderControlLink>,
+    delivered: Arc<Mutex<Delivered>>,
+) {
+    // Where the previous connection left off: the frames it forwarded at
+    // that offset come again in this connection's backlog.
+    let resume = *lock(&delivered);
+    let mut repeated = 0usize;
+    // PTY offset of the next output byte; the socket opens with a floor.
+    let mut offset: u64 = 0;
+    loop {
+        match TaskManagerMessage::read_from(&mut reader).await {
+            Ok(TaskManagerMessage::BacklogFloor(floor)) => offset = floor,
+            Ok(TaskManagerMessage::PtyData(bytes)) => {
+                let end = offset + bytes.len() as u64;
+                let at = lock(&delivered).offset;
+                let start = at.map_or(offset, |at| at.clamp(offset, end));
+                if start < end {
+                    // Waits while the link's queue is full instead of
+                    // dropping: a dropped end of a burst would leave the task
+                    // manager's screen stale until the agent wrote again.
+                    // Falling behind here makes the recorder drop this
+                    // follower; the reconnect resumes from the socket's floor.
+                    let skip = usize::try_from(start - offset).unwrap_or(bytes.len());
+                    link.send_pty(start, &bytes[skip..]).await;
+                    *lock(&delivered) = Delivered {
+                        offset: Some(end),
+                        frames_at_offset: 0,
+                    };
+                }
+                offset = end;
+            }
+            Ok(
+                frame @ (TaskManagerMessage::PtyResize(_) | TaskManagerMessage::CommandChunk(_)),
+            ) => {
+                let mut state = lock(&delivered);
+                match state.offset {
+                    // Inside the resent part of the backlog: already sent.
+                    Some(at) if offset < at => continue,
+                    // At the previous connection's end: the first of these
+                    // were sent by it.
+                    Some(at)
+                        if at == offset
+                            && resume.offset == Some(at)
+                            && repeated < resume.frames_at_offset =>
+                    {
+                        repeated += 1;
+                        continue;
+                    }
+                    Some(at) if at == offset => state.frames_at_offset += 1,
+                    _ => {
+                        *state = Delivered {
+                            offset: Some(offset),
+                            frames_at_offset: 1,
+                        }
+                    }
+                }
+                drop(state);
+                link.forward_frame(frame);
+            }
+            // The recorder reports the exit to the task manager itself.
+            Ok(_) => {}
+            Err(_) => return,
+        }
+    }
+}
+
+/// Write the queued input to the session socket, oldest first; what cannot
+/// be written stays queued for the next connection. Whether the connection
+/// still takes writes.
+async fn write_pending(
+    writer: &mut tokio::io::WriteHalf<ah_core::task_manager_ipc::BoxedIpcStream>,
+    pending: &mut VecDeque<TaskManagerMessage>,
+) -> bool {
+    while let Some(frame) = pending.front() {
+        if writer.write_all(&frame.to_length_prefixed_bytes()).await.is_err() {
+            return false;
+        }
+        pending.pop_front();
+    }
+    true
 }
 
 /// Connect to `path`, retrying until `wait` has passed.
@@ -265,5 +393,159 @@ mod tests {
             .await
             .expect("the bridge ends with the session socket")
             .expect("join");
+    }
+
+    /// Register the bridge's control connection at `tm`, as the task manager
+    /// does, and read what the link announces first (its floor, the size).
+    async fn accept_control(
+        tm: &mut ah_core::task_manager_ipc::IpcListener,
+    ) -> ah_core::task_manager_ipc::BoxedIpcStream {
+        let mut control = accept(tm).await;
+        let TaskManagerMessage::RegisterRecorderControl(_) = next_frame(&mut control).await else {
+            panic!("the first frame must be the registration");
+        };
+        TaskManagerMessage::RecorderControlVerdict(RECORDER_CONTROL_ACCEPTED)
+            .write_to(&mut control)
+            .await
+            .expect("verdict");
+        assert_eq!(
+            next_frame(&mut control).await,
+            TaskManagerMessage::BacklogFloor(0)
+        );
+        assert_eq!(
+            next_frame(&mut control).await,
+            TaskManagerMessage::PtyResize((80, 24))
+        );
+        control
+    }
+
+    fn command_output(text: &[u8]) -> TaskManagerMessage {
+        TaskManagerMessage::CommandChunk(ah_core::task_manager_wire::CommandChunkPayload {
+            execution_id: b"cmd".to_vec(),
+            stream: 0,
+            data: text.to_vec(),
+        })
+    }
+
+    /// The recorder drops a follower that falls behind, and the bridge's
+    /// reconnect is served the socket's whole backlog again. What the task
+    /// manager already has is not sent twice — output, nor the command
+    /// output that followed it, which carries no offset — and only what is
+    /// new follows, with no gap announced. A real gap (the backlog moved past
+    /// what was delivered) is announced at its own offset.
+    #[tokio::test]
+    async fn a_reconnect_forwards_only_what_the_task_manager_has_not_had() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tm_path = dir.path().join("tm.sock");
+        let session_path = dir.path().join("sess.sock");
+        let mut tm = ah_core::task_manager_ipc::IpcListener::bind(&tm_path).expect("bind tm");
+        let mut session =
+            ah_core::task_manager_ipc::IpcListener::bind(&session_path).expect("bind session");
+        let _bridge = tokio::spawn(run(BridgeConfig {
+            task_manager_socket: tm_path.clone(),
+            session_id: "ses-resend".into(),
+            session_socket: session_path.clone(),
+            pty_size: (80, 24),
+        }));
+        let mut control = accept_control(&mut tm).await;
+
+        let mut follower = accept(&mut session).await;
+        for frame in [
+            TaskManagerMessage::BacklogFloor(0),
+            TaskManagerMessage::PtyData(b"abc".to_vec()),
+            command_output(b"first command"),
+        ] {
+            frame.write_to(&mut follower).await.expect("serve");
+        }
+        assert_eq!(
+            next_frame(&mut control).await,
+            TaskManagerMessage::PtyData(b"abc".to_vec())
+        );
+        assert_eq!(
+            next_frame(&mut control).await,
+            command_output(b"first command")
+        );
+
+        // Evicted; the reconnect is served the backlog from its start again.
+        drop(follower);
+        let mut follower = accept(&mut session).await;
+        for frame in [
+            TaskManagerMessage::BacklogFloor(0),
+            TaskManagerMessage::PtyResize((80, 24)),
+            TaskManagerMessage::PtyData(b"ab".to_vec()),
+            TaskManagerMessage::PtyData(b"c".to_vec()),
+            command_output(b"first command"),
+            TaskManagerMessage::PtyData(b"def".to_vec()),
+            command_output(b"second command"),
+        ] {
+            frame.write_to(&mut follower).await.expect("serve");
+        }
+        assert_eq!(
+            next_frame(&mut control).await,
+            TaskManagerMessage::PtyData(b"def".to_vec()),
+            "only the bytes past what was delivered, contiguous: no floor, no resent \
+             resize, no resent command output"
+        );
+        assert_eq!(
+            next_frame(&mut control).await,
+            command_output(b"second command")
+        );
+
+        // Evicted again, and the backlog has moved past what was delivered.
+        drop(follower);
+        let mut follower = accept(&mut session).await;
+        for frame in [
+            TaskManagerMessage::BacklogFloor(20),
+            TaskManagerMessage::PtyData(b"xyz".to_vec()),
+        ] {
+            frame.write_to(&mut follower).await.expect("serve");
+        }
+        assert_eq!(
+            next_frame(&mut control).await,
+            TaskManagerMessage::BacklogFloor(20)
+        );
+        assert_eq!(
+            next_frame(&mut control).await,
+            TaskManagerMessage::PtyData(b"xyz".to_vec())
+        );
+    }
+
+    /// Input that arrives while the session socket is gone (the recorder just
+    /// dropped this follower) is written on the next connection, not lost.
+    #[tokio::test]
+    async fn input_waits_for_the_next_session_socket_connection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let tm_path = dir.path().join("tm.sock");
+        let session_path = dir.path().join("sess.sock");
+        let mut tm = ah_core::task_manager_ipc::IpcListener::bind(&tm_path).expect("bind tm");
+        let mut session =
+            ah_core::task_manager_ipc::IpcListener::bind(&session_path).expect("bind session");
+        let _bridge = tokio::spawn(run(BridgeConfig {
+            task_manager_socket: tm_path.clone(),
+            session_id: "ses-input".into(),
+            session_socket: session_path.clone(),
+            pty_size: (80, 24),
+        }));
+        let mut control = accept_control(&mut tm).await;
+        let follower = accept(&mut session).await;
+        // The recorder drops this follower, and its socket is not there to
+        // reconnect to when the input arrives. (A write that fails on a
+        // connection closing under it takes the same path, but a test cannot
+        // hold a socket half-closed to force it.)
+        drop(follower);
+        drop(session);
+        let _ = std::fs::remove_file(&session_path);
+        TaskManagerMessage::InjectInput(b"kept".to_vec())
+            .write_to(&mut control)
+            .await
+            .expect("inject");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let mut session =
+            ah_core::task_manager_ipc::IpcListener::bind(&session_path).expect("rebind session");
+        let mut follower = accept(&mut session).await;
+        assert_eq!(
+            next_frame(&mut follower).await,
+            TaskManagerMessage::InjectInput(b"kept".to_vec())
+        );
     }
 }

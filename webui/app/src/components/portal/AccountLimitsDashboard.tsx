@@ -285,7 +285,9 @@ function ProviderIcon(props: { mark: ProviderMarkModel; testId: string }) {
  * assistive technology and on hover, when the account has no such window,
  * and an empty ETA line named "No ETA" when the window states no share,
  * reset or length (an older server's account included: the ETA is
- * evaluated from `windows`, never read from `limit_eta` alone).
+ * evaluated from `windows`, never read from `limit_eta` alone). A window
+ * whose reset passed since it was last read (AL51) holds its reset time
+ * only ("reset at 14:05"), named "5h limit reset at 14:05; not read since".
  */
 function LimitBar(props: {
   bar: LimitBarModel | null;
@@ -330,47 +332,64 @@ function LimitBar(props: {
       }
     >
       {bar => (
-        <div
-          class="flex w-28 flex-col gap-1"
-          data-testid={props.testId}
-          data-pace={bar().pace}
-          title={bar().description}
+        <Show
+          when={bar().kind === 'bar'}
+          fallback={
+            // AL51 (Open Question 23, Option B): a rolled-over window is its
+            // reset time only: no meter, no dashed track, no marker, no ETA.
+            <span
+              class="whitespace-nowrap text-[11px] text-secondary"
+              role="img"
+              aria-label={bar().description}
+              title={bar().description}
+              data-testid={`${props.testId}-reset`}
+            >
+              <span aria-hidden="true">{bar().resetLabel}</span>
+            </span>
+          }
         >
           <div
-            role="meter"
-            aria-label={`${bar().label} used`}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            aria-valuenow={bar().percent ?? undefined}
-            aria-valuetext={bar().description}
-            class="relative h-1.5 w-full overflow-hidden rounded-full bg-surface-inset ring-1 ring-bdr-subtle"
-            data-testid={`${props.testId}-meter`}
+            class="flex w-28 flex-col gap-1"
+            data-testid={props.testId}
+            data-pace={bar().pace}
+            title={bar().description}
           >
-            <Show when={bar().percent !== null}>
-              <div
-                class={`h-full rounded-full ${PACE_FILL[bar().pace]}`}
-                data-testid={`${props.testId}-fill`}
-                style={{ width: `${bar().percent ?? 0}%` }}
-              />
-            </Show>
-            <Show when={bar().expectedPercent !== null}>
-              <div
-                aria-hidden="true"
-                class="absolute inset-y-0 w-px -translate-x-1/2 bg-text-heading"
-                data-testid={`${props.testId}-marker`}
-                style={{ left: `${bar().expectedPercent ?? 0}%` }}
-              />
-            </Show>
+            <div
+              role="meter"
+              aria-label={`${bar().label} used`}
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={bar().percent ?? undefined}
+              aria-valuetext={bar().description}
+              class="relative h-1.5 w-full overflow-hidden rounded-full bg-surface-inset ring-1 ring-bdr-subtle"
+              data-testid={`${props.testId}-meter`}
+            >
+              <Show when={bar().percent !== null}>
+                <div
+                  class={`h-full rounded-full ${PACE_FILL[bar().pace]}`}
+                  data-testid={`${props.testId}-fill`}
+                  style={{ width: `${bar().percent ?? 0}%` }}
+                />
+              </Show>
+              <Show when={bar().expectedPercent !== null}>
+                <div
+                  aria-hidden="true"
+                  class="absolute inset-y-0 w-px -translate-x-1/2 bg-text-heading"
+                  data-testid={`${props.testId}-marker`}
+                  style={{ left: `${bar().expectedPercent ?? 0}%` }}
+                />
+              </Show>
+            </div>
+            <span
+              class={`truncate text-[10px] leading-none ${ETA_TEXT[bar().eta?.state ?? 'unknown']}`}
+              title={bar().eta?.title ?? NO_ETA_TITLE}
+              data-testid={`${props.testId}-eta`}
+              data-state={bar().eta?.state ?? 'unknown'}
+            >
+              {bar().eta?.label ?? <span class="sr-only">No ETA</span>}
+            </span>
           </div>
-          <span
-            class={`truncate text-[10px] leading-none ${ETA_TEXT[bar().eta.state]}`}
-            title={bar().eta.title ?? NO_ETA_TITLE}
-            data-testid={`${props.testId}-eta`}
-            data-state={bar().eta.state}
-          >
-            {bar().eta.label ?? <span class="sr-only">No ETA</span>}
-          </span>
-        </div>
+        </Show>
       )}
     </Show>
   );
@@ -621,14 +640,12 @@ function Meter(props: { meter: WindowMeterModel; accountTestId: string }) {
             </span>
           </Show>
         </span>
-        <Show
-          when={props.meter.display === 'meter'}
-          fallback={
-            <span class="font-mono text-primary" data-testid={`${testId()}-balance`}>
-              {props.meter.balanceLabel}
-            </span>
-          }
-        >
+        <Show when={props.meter.display === 'balance'}>
+          <span class="font-mono text-primary" data-testid={`${testId()}-balance`}>
+            {props.meter.balanceLabel}
+          </span>
+        </Show>
+        <Show when={props.meter.display === 'meter'}>
           <span class="font-mono text-primary" data-testid={`${testId()}-percent`}>
             {props.meter.percentLabel}
             <Show when={props.meter.usedLabel}>
@@ -645,13 +662,9 @@ function Meter(props: { meter: WindowMeterModel; accountTestId: string }) {
           aria-valuemax={100}
           aria-valuenow={props.meter.barPercent ?? undefined}
           aria-valuetext={props.meter.percentLabel}
-          class={`h-1.5 w-full overflow-hidden rounded-full bg-surface-inset ring-1 ring-bdr-subtle ${
-            props.meter.freshness === 'rolled_over'
-              ? 'border border-dashed border-bdr-interactive'
-              : ''
-          }`}
+          class="h-1.5 w-full overflow-hidden rounded-full bg-surface-inset ring-1 ring-bdr-subtle"
         >
-          <Show when={props.meter.barPercent !== null && props.meter.freshness !== 'rolled_over'}>
+          <Show when={props.meter.barPercent !== null}>
             <div
               class={`h-full rounded-full ${TONE_BAR[props.meter.tone]}`}
               style={{ width: `${props.meter.barPercent ?? 0}%` }}

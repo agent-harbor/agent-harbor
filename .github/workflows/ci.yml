@@ -2682,9 +2682,11 @@ jobs:
           substituters: ${{ vars.ATTIC_SUBSTITUTER }}
           devshell: default
 
-      # The unified packages include the Electron app. Match the release
-      # workflow's prerequisite order so this job validates a hermetic package
-      # build instead of relying on stale runner output.
+      # The unified packages include the Electron app. Build the WebUI embed
+      # and the Electron app here so this job validates a hermetic package
+      # build instead of relying on stale runner output. Unlike release.yml's
+      # build-linux, this dev-channel job may embed first: only the
+      # release-channel outputs refuse the tree the embed's `git add` dirties.
       - name: Build WebUI CSR assets for embedding
         run: just build-webui-csr-embed
 

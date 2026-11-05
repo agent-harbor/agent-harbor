@@ -52,6 +52,9 @@
  * fallback and a profile with no account are the same dense table
  * (`expectOneLayout`); the full state matrix is
  * `webui/app/src/__tests__/account-limits-one-layout.test.tsx`.
+ *
+ * AL51 — a rolled-over window shows its reset time only (Open Question 23,
+ * Option B), with the account still available now.
  */
 
 import { tmpdir } from 'node:os';
@@ -571,6 +574,69 @@ test.describe('Account limits dashboard', () => {
     // The capped account keeps its 5-hour bar in the same column.
     await expect(page.getByTestId('account-limits-5h-claude-capped-e2e-meter')).toBeVisible();
     await expectOneLayout(page, 2);
+  });
+
+  test('e2e_webui_account_limits_a_rolled_over_window_shows_its_reset_only', async ({
+    page,
+    baseURL,
+  }) => {
+    // AL51 (Open Question 23, Option B; spec § Staleness and presumed
+    // resets): a 5-hour window read before its reset, which has passed, is
+    // served rolled over (used_percent 0, status unknown); the cell shows
+    // its reset time only, named, with no meter, and the account is still
+    // available now.
+    const now = Date.now();
+    await seedAccountLimits({
+      registry: [{ agent: 'claude', name: 'rolled-e2e' }],
+      windows: [
+        claudeWindow('rolled-e2e', {
+          status: 'warning',
+          used_percent: 85,
+          reset_at_ms: now - 55 * MINUTE,
+          window_seconds: 18_000,
+          observed_at_ms: now - 150 * MINUTE,
+        }),
+        claudeWindow('rolled-e2e', {
+          window_kind: 'weekly',
+          used_percent: 40,
+          reset_at_ms: now + 3 * DAY,
+          window_seconds: 604_800,
+        }),
+      ],
+    });
+    await signInWebUi(page.context(), baseURL!);
+    await page.goto('/portal/account-limits');
+    await expect(page.getByTestId('account-limits-live')).toHaveAttribute('data-live', 'live', {
+      timeout: 30_000,
+    });
+    const reset = page.getByTestId('account-limits-5h-claude-rolled-e2e-reset');
+    await expect(reset).toHaveText(/^reset at \S/);
+    const text = (await reset.textContent()) ?? '';
+    const name = `5h limit ${text}; not read since`;
+    await expect(reset).toHaveAttribute('title', name);
+    await expect(page.getByRole('img', { name })).toHaveCount(1);
+    const cell = page.locator('td', { has: reset });
+    await expect(cell.locator('[role="meter"], [role="progressbar"]')).toHaveCount(0);
+    await expect(cell.locator('[class*="dashed"]')).toHaveCount(0);
+    await expect(cell).not.toContainText('%');
+    await expect(page.getByTestId('account-limits-5h-claude-rolled-e2e-eta')).toHaveCount(0);
+    await expect(page.getByTestId('account-limits-weekly-claude-rolled-e2e-meter')).toBeVisible();
+    // Still available now: the availability keeps the presumed reset.
+    await openRow(page, 'claude-rolled-e2e');
+    await expect(page.getByTestId('account-limits-availability-claude-rolled-e2e')).toHaveText(
+      'Available now',
+    );
+    await expect(page.getByTestId('limit-window-claude-rolled-e2e-rolling_5h-')).toHaveAttribute(
+      'data-freshness',
+      'rolled_over',
+    );
+    await expect(page.getByTestId('limit-window-claude-rolled-e2e-rolling_5h--reset')).toHaveText(
+      / — not observed since$/,
+    );
+    await expect(
+      page.getByTestId('limit-window-claude-rolled-e2e-rolling_5h--percent'),
+    ).toHaveCount(0);
+    await expectOneLayout(page, 1);
   });
 
   test('e2e_webui_credentials_page_shows_sign_in_notice_on_401', async ({ page }) => {

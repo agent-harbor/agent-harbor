@@ -46,7 +46,7 @@ use crate::handlers::sessions::{
 };
 use crate::state::AppState;
 use ah_local_db::{RecordingsIndexStore, TenantContext};
-use ah_recorder::{AhrEvent, InMemoryLineIndex, ReplayResult, TerminalState, replay_ahr_file};
+use ah_recorder::{AhrEvent, LineIndex, ReplayResult, TerminalState, replay_ahr_file};
 use ah_rest_api_contract::redaction::{RedactionPolicy, redact_text, redact_value};
 use ah_rest_api_contract::{
     RecordingHistoryEvent, RecordingHistoryQuery, RecordingHistoryResponse, RecordingMoment,
@@ -124,6 +124,9 @@ struct ReplayedRecording {
     total_bytes: u64,
     /// `(event_index, moment)` for each terminal snapshot, in recording order.
     moments: Vec<(usize, RecordingMoment)>,
+    /// Scrollback the replays hold above the screen. The moments and every
+    /// seek are replayed with the same cap, so their line numbers agree.
+    scrollback: usize,
 }
 
 /// Where to stop a replay when rendering terminal state for a seek.
@@ -190,8 +193,15 @@ fn load_recording_from_path(path: &Path) -> ServerResult<LocalRecording> {
             path.display()
         ))
     })?;
-    Ok(LocalRecording::Held(replay_recording(replay)?))
+    Ok(LocalRecording::Held(replay_recording(
+        replay,
+        RECORDING_RPC_SCROLLBACK,
+    )?))
 }
+
+/// Scrollback held while replaying a recording for the follower RPCs: the cap
+/// the live recorder uses (specs/ah-agent-record.md section 7.7).
+const RECORDING_RPC_SCROLLBACK: usize = 1_000_000;
 
 /// Path of `session_id`'s held `recording.ahr`, or `None` when this server
 /// does not hold one.
@@ -203,18 +213,66 @@ pub fn held_recording_path(
     Ok(path.exists().then_some(path))
 }
 
-/// Resolve a session's recording from the server's configured `recordings_dir`.
+/// Path of `session_id`'s `recording.ahr` on this server, or `None` when it
+/// has none: the recording it holds in `recordings_dir` (an executor's upload,
+/// or a local session's when the two directories are one), else the one a
+/// local session's recorder writes in the canonical local-session layout
+/// under `local_recordings` (`<dir>/<id>/recording.ahr`,
+/// [`ah_core::AgentExecutor::get_recordings_dir`]).
+///
+/// The daemon's `recordings_dir` (`--recordings-dir`, where it keeps each
+/// session's `events.ahr`; by default the platform data directory) and the
+/// recorders' directory (`AH_HOME/recordings`, else the platform state
+/// directory) are resolved separately and differ on a daemon without
+/// `AH_HOME` on Linux and Windows. A reader that looked in only the first
+/// found no terminal recording for the sessions the daemon itself launches.
+pub fn session_recording_ahr(
+    recordings_dir: Option<&Path>,
+    local_recordings: Option<&Path>,
+    session_id: &str,
+) -> ServerResult<Option<std::path::PathBuf>> {
+    for root in [recordings_dir, local_recordings].into_iter().flatten() {
+        if let Some(path) = held_recording_path(root, session_id)? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
+/// [`session_recording_ahr`] over the directories `state`'s server is
+/// configured with.
+pub fn session_recording_on(
+    state: &AppState,
+    session_id: &str,
+) -> ServerResult<Option<std::path::PathBuf>> {
+    session_recording_ahr(
+        state.config.recordings_dir.as_deref(),
+        state.config.local_recordings_dir.as_deref(),
+        session_id,
+    )
+}
+
+/// Resolve a session's recording from the directories this server is
+/// configured with ([`session_recording_on`]).
 fn load_local_recording(state: &AppState, session_id: &str) -> ServerResult<LocalRecording> {
-    let recordings_dir = state.config.recordings_dir.as_ref().ok_or_else(|| {
-        ServerError::NotImplemented("recordings_dir not configured on this server".into())
-    })?;
-    load_recording_from_dir(recordings_dir, session_id)
+    if state.config.recordings_dir.is_none() && state.config.local_recordings_dir.is_none() {
+        return Err(ServerError::NotImplemented(
+            "recordings_dir not configured on this server".into(),
+        ));
+    }
+    match session_recording_on(state, session_id)? {
+        Some(path) => load_recording_from_path(&path),
+        None => Ok(LocalRecording::NotHeld),
+    }
 }
 
 /// Replay AHR events through a [`TerminalState`], recording each terminal
 /// snapshot the same way `crates/ah-tui/src/replay.rs` does, and capture the
 /// resulting snapshot-moments (line index, column, byte anchor).
-fn replay_recording(replay: ReplayResult) -> ServerResult<ReplayedRecording> {
+///
+/// The cap is a parameter so tests can pass it with a short recording;
+/// production always uses [`RECORDING_RPC_SCROLLBACK`].
+fn replay_recording(replay: ReplayResult, scrollback: usize) -> ServerResult<ReplayedRecording> {
     let ReplayResult {
         events,
         initial_cols,
@@ -222,7 +280,7 @@ fn replay_recording(replay: ReplayResult) -> ServerResult<ReplayedRecording> {
         total_bytes,
     } = replay;
 
-    let mut terminal = TerminalState::new_with_scrollback(initial_rows, initial_cols, 1_000_000);
+    let mut terminal = TerminalState::new_with_scrollback(initial_rows, initial_cols, scrollback);
     let mut moments = Vec::new();
     let mut ordinal = 0usize;
     for (idx, event) in events.iter().enumerate() {
@@ -272,6 +330,7 @@ fn replay_recording(replay: ReplayResult) -> ServerResult<ReplayedRecording> {
         initial_rows,
         total_bytes,
         moments,
+        scrollback,
     })
 }
 
@@ -279,7 +338,7 @@ fn replay_recording(replay: ReplayResult) -> ServerResult<ReplayedRecording> {
 /// offset actually reached.
 fn render_up_to(rec: &ReplayedRecording, stop: &Stop) -> (TerminalState, u64) {
     let mut terminal =
-        TerminalState::new_with_scrollback(rec.initial_rows, rec.initial_cols, 1_000_000);
+        TerminalState::new_with_scrollback(rec.initial_rows, rec.initial_cols, rec.scrollback);
     let mut byte_pos = 0u64;
     for (idx, event) in rec.events.iter().enumerate() {
         if let Stop::EventIndex(target) = stop {
@@ -335,15 +394,23 @@ fn render_up_to(rec: &ReplayedRecording, stop: &Stop) -> (TerminalState, u64) {
 /// Render the full plain-text grid (scrollback + screen) of a terminal state,
 /// one `String` per line, matching `interleave_with_terminal_state`.
 ///
+/// The grid holds the lines still in memory, oldest to newest. They are walked
+/// in the absolute numbering that moments carry and only `TerminalState`
+/// converts to its in-memory index (specs/ah-agent-record.md section 7.7):
+/// past the scrollback cap `grid[0]` is absolute line
+/// `first_line_index_in_memory()`, which the seek response reports.
+///
 /// Each already-rendered terminal line is scrubbed with [`redact_text`] under
 /// `policy` (safe: these are decoded text lines, not raw ANSI bytes). Under
 /// [`RedactionPolicy::None`] the owner path is untouched — a borrowed (non-match)
 /// scrub reuses the line's own `String` with no extra allocation.
 fn render_grid(terminal: &TerminalState, policy: RedactionPolicy) -> Vec<String> {
-    let total_lines = terminal.total_output_lines_in_memory();
-    (0..total_lines)
+    let first_held = terminal.first_line_index_in_memory().as_usize();
+    (first_held..terminal.total_output_lines())
         .map(|line| {
-            let content = terminal.line_content(InMemoryLineIndex(line));
+            // Every index in the held range has content; the fallback only
+            // guards against the range and the accessor ever disagreeing.
+            let content = terminal.line_content_by_line_index(LineIndex(line)).unwrap_or_default();
             match redact_text(&content, policy) {
                 // None (owner) or a redacting policy with no match: reuse the
                 // line's own allocation unchanged.
@@ -568,6 +635,7 @@ fn build_seek_response(
         cols,
         rows,
         grid,
+        first_line_index: terminal.first_line_index_in_memory().as_usize(),
         events,
     })
 }
@@ -1144,4 +1212,213 @@ fn recording_not_held(session_id: &str) -> ServerError {
         "recording for session {session_id} is not held on this server \
          (executor delegation is Session-Sharing M15)"
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_recorder::{AhrSnapshot, replay_ahr_events};
+
+    fn write_recording(root: &Path, session_id: &str) -> std::path::PathBuf {
+        let path = root.join(session_id).join(ah_core::SESSION_RECORDING_AHR_FILE_NAME);
+        std::fs::create_dir_all(path.parent().expect("a session directory")).expect("mkdir");
+        std::fs::write(&path, b"recording").expect("write");
+        path
+    }
+
+    #[test]
+    fn a_local_sessions_recording_is_found_where_its_recorder_wrote_it() {
+        // The daemon keeps `events.ahr` in its own `--recordings-dir`; the
+        // session's recorder wrote `recording.ahr` under AH_HOME/recordings.
+        let daemon = tempfile::tempdir().expect("tempdir");
+        let local = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(daemon.path().join("s-local")).expect("mkdir");
+        let written = write_recording(local.path(), "s-local");
+        assert_eq!(
+            session_recording_ahr(Some(daemon.path()), Some(local.path()), "s-local")
+                .expect("resolves"),
+            Some(written)
+        );
+    }
+
+    #[test]
+    fn the_recording_this_server_holds_comes_first() {
+        let daemon = tempfile::tempdir().expect("tempdir");
+        let local = tempfile::tempdir().expect("tempdir");
+        let held = write_recording(daemon.path(), "s-both");
+        write_recording(local.path(), "s-both");
+        assert_eq!(
+            session_recording_ahr(Some(daemon.path()), Some(local.path()), "s-both")
+                .expect("resolves"),
+            Some(held)
+        );
+    }
+
+    #[test]
+    fn no_recording_anywhere_is_none_and_an_unsafe_id_is_refused() {
+        let daemon = tempfile::tempdir().expect("tempdir");
+        let local = tempfile::tempdir().expect("tempdir");
+        assert_eq!(
+            session_recording_ahr(Some(daemon.path()), Some(local.path()), "s-none")
+                .expect("resolves"),
+            None
+        );
+        assert_eq!(
+            session_recording_ahr(None, None, "s-none").expect("resolves"),
+            None
+        );
+        assert!(session_recording_ahr(None, Some(local.path()), "../escape").is_err());
+    }
+
+    fn write_test_log(test_name: &str, contents: &str) -> std::path::PathBuf {
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("ah-rest-server crate must be inside the workspace");
+        let dir = workspace_root.join("target").join("test-logs").join("ah-rest-recording-rpc");
+        std::fs::create_dir_all(&dir).expect("create test log dir");
+        let path = dir.join(format!("{test_name}-{}.log", uuid::Uuid::new_v4()));
+        std::fs::write(&path, contents).expect("write test log");
+        path
+    }
+
+    fn hint(path: &Path) -> String {
+        let size = std::fs::metadata(path).map(|metadata| metadata.len()).unwrap_or(0);
+        format!("test log: {} ({size} bytes)", path.display())
+    }
+
+    /// The grid line holding absolute line `line`, or `None` when the grid
+    /// does not hold it: `grid[0]` is absolute line `first_line_index`.
+    fn grid_line(seek: &RecordingSeekResponse, line: usize) -> Option<&str> {
+        let grid = seek.grid.as_ref()?;
+        let offset = line.checked_sub(seek.first_line_index)?;
+        grid.get(offset).map(String::as_str)
+    }
+
+    /// Past the scrollback cap, a seek's grid still finds each moment's line
+    /// by the moment's absolute `terminal_line`, both when seeking the moment
+    /// and when seeking the end of the recording: the response's
+    /// `first_line_index` is the absolute index of `grid[0]`
+    /// (specs/ah-agent-record.md section 7.7).
+    #[test]
+    fn seek_grid_holds_a_moments_line_past_the_scrollback_cap() {
+        const SCROLLBACK: usize = 5;
+        const ROWS: u16 = 4;
+        const LINES: usize = 30;
+        const EARLY_LINE: usize = 2;
+        const MOMENT_LINE: usize = 25;
+
+        // One data record of `line N\r\n` lines; each moment is anchored after
+        // the text of its line, so its cursor sits on that line. The early
+        // moment's line drops off the top before the recording ends.
+        let mut stream = Vec::new();
+        let mut early_anchor = 0;
+        let mut anchor = 0;
+        for line in 0..LINES {
+            stream.extend_from_slice(format!("line {line}").as_bytes());
+            if line == EARLY_LINE {
+                early_anchor = stream.len() as u64;
+            }
+            if line == MOMENT_LINE {
+                anchor = stream.len() as u64;
+            }
+            stream.extend_from_slice(b"\r\n");
+        }
+        let events = vec![
+            AhrEvent::Resize {
+                ts_ns: 1,
+                cols: 20,
+                rows: ROWS,
+            },
+            AhrEvent::Data {
+                ts_ns: 2,
+                start_byte_off: 0,
+                data: stream,
+            },
+            AhrEvent::Snapshot(
+                AhrSnapshot::new(3)
+                    .with_pty_byte_offset(early_anchor)
+                    .with_label("before-cap".into()),
+            ),
+            AhrEvent::Snapshot(
+                AhrSnapshot::new(4).with_pty_byte_offset(anchor).with_label("after-cap".into()),
+            ),
+        ];
+        let replay = replay_ahr_events(events).expect("valid replay timeline");
+        let rec = replay_recording(replay, SCROLLBACK).expect("replayed recording");
+        let log = write_test_log(
+            "seek-grid-past-scrollback-cap",
+            &format!(
+                "replays {LINES} lines with scrollback {SCROLLBACK} and {ROWS} rows; moments: {:?}\n",
+                rec.moments
+            ),
+        );
+
+        assert_eq!(rec.moments.len(), 2, "{}", hint(&log));
+        let early = &rec.moments[0].1;
+        let moment = &rec.moments[1].1;
+        assert_eq!(early.label.as_deref(), Some("before-cap"), "{}", hint(&log));
+        assert_eq!(moment.label.as_deref(), Some("after-cap"), "{}", hint(&log));
+        assert_eq!(early.terminal_line, EARLY_LINE, "{}", hint(&log));
+        assert_eq!(moment.terminal_line, MOMENT_LINE, "{}", hint(&log));
+        let expected = format!("line {MOMENT_LINE}");
+
+        let at_moment = build_seek_response(
+            "s".into(),
+            &rec,
+            &RecordingSeekRequest {
+                moment_index: Some(moment.index),
+                ..RecordingSeekRequest::default()
+            },
+            RedactionPolicy::None,
+        )
+        .expect("seek at the moment");
+        assert_eq!(
+            grid_line(&at_moment, moment.terminal_line).map(str::trim_end),
+            Some(expected.as_str()),
+            "seeking the moment: grid {:?}; {}",
+            at_moment.grid,
+            hint(&log)
+        );
+
+        let at_end = build_seek_response(
+            "s".into(),
+            &rec,
+            &RecordingSeekRequest::default(),
+            RedactionPolicy::None,
+        )
+        .expect("seek at the end");
+        assert_eq!(
+            grid_line(&at_end, moment.terminal_line).map(str::trim_end),
+            Some(expected.as_str()),
+            "seeking the end: grid {:?}; {}",
+            at_end.grid,
+            hint(&log)
+        );
+
+        // Each replay holds SCROLLBACK + ROWS lines, so `grid[0]` is the
+        // first of those: lines 0..=25 at the moment (cursor on line 25), and
+        // lines 0..=30 at the end (the stream ends with a newline).
+        let held = SCROLLBACK + usize::from(ROWS);
+        assert_eq!(
+            at_moment.first_line_index,
+            MOMENT_LINE + 1 - held,
+            "{}",
+            hint(&log)
+        );
+        assert_eq!(at_end.first_line_index, LINES + 1 - held, "{}", hint(&log));
+        // The early moment keeps its absolute line, which the end's grid no
+        // longer holds: a client sees it below `first_line_index`.
+        assert!(
+            early.terminal_line < at_end.first_line_index,
+            "{}",
+            hint(&log)
+        );
+        assert_eq!(
+            grid_line(&at_end, early.terminal_line),
+            None,
+            "a moment whose line dropped off is not in the grid; {}",
+            hint(&log)
+        );
+    }
 }

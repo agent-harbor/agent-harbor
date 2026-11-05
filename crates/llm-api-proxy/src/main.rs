@@ -441,9 +441,15 @@ fn check_sub_agent_boundary(
     }
 }
 
+/// `llm-api-proxy --version`: the version and the source commit
+/// ([`llm_api_proxy::build_info`]), so a deployed proxy names its build.
+static VERSION_LINE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| llm_api_proxy::build_info::BuildInfo::current().version_line());
+
 #[derive(Parser)]
 #[command(name = "llm-api-proxy")]
 #[command(about = "LLM API Proxy for testing and development")]
+#[command(version = VERSION_LINE.as_str())]
 struct Cli {
     #[command(subcommand)]
     command: Commands,

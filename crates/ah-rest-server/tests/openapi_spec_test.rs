@@ -342,3 +342,116 @@ fn test_openapi_spec_includes_login_mailbox_routes() {
         assert!(schemas.contains_key(schema), "{schema} schema missing");
     }
 }
+
+/// The LLM traffic visualizer's routes and their response types are in the
+/// OpenAPI document (`specs/LLM-Traffic-Visualizer.md` § "REST API").
+#[test]
+fn test_openapi_spec_documents_the_llm_traffic_routes() {
+    let openapi = ApiDoc::openapi();
+    let base = "/api/v1/sessions/{id}/llm-traffic";
+    for path in [
+        base.to_string(),
+        format!("{base}/exchanges/{{exchangeId}}"),
+        format!("{base}/stream"),
+        format!("{base}/export"),
+    ] {
+        let item = openapi
+            .paths
+            .paths
+            .get(&path)
+            .unwrap_or_else(|| panic!("{path} is not documented"));
+        assert!(item.get.is_some(), "{path} documents its GET");
+    }
+    let json = serde_json::to_value(&openapi).expect("OpenAPI JSON");
+    let list = &json["paths"][base]["get"];
+    let parameters: Vec<&str> = list["parameters"]
+        .as_array()
+        .expect("list parameters")
+        .iter()
+        .filter_map(|parameter| parameter["name"].as_str())
+        .collect();
+    for name in [
+        "id",
+        "q",
+        "model",
+        "thread",
+        "state",
+        "tool",
+        "inference",
+        "errors",
+    ] {
+        assert!(
+            parameters.contains(&name),
+            "the list documents `{name}`: {parameters:?}"
+        );
+    }
+    assert_eq!(
+        list["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/TrafficList"
+    );
+    assert_eq!(
+        json["paths"][format!("{base}/exchanges/{{exchangeId}}")]["get"]["responses"]["200"]["content"]
+            ["application/json"]["schema"]["$ref"],
+        "#/components/schemas/ExchangeDetail"
+    );
+    assert!(
+        json["paths"][format!("{base}/stream")]["get"]["responses"]["200"]["content"]
+            .get("text/event-stream")
+            .is_some(),
+        "the stream is documented as SSE"
+    );
+    assert!(
+        json["paths"][base]["get"]["responses"].get("403").is_some(),
+        "the shared-scope refusal"
+    );
+    let schemas = &json["components"]["schemas"];
+    for schema in [
+        "TrafficList",
+        "ExchangeSummary",
+        "ExchangeDetail",
+        "TrafficThread",
+        "Conversation",
+        "ParsedResponse",
+        "PartView",
+        "Block",
+        "Usage",
+        "CapNotice",
+        "TrafficLinks",
+    ] {
+        assert!(
+            schemas.get(schema).is_some(),
+            "schema {schema} is in the document"
+        );
+    }
+    // Field names are the wire's camelCase.
+    assert!(schemas["ExchangeSummary"]["properties"].get("startedAtMs").is_some());
+    assert!(schemas["ExchangeSummary"]["properties"].get("threadId").is_some());
+}
+
+/// The traffic routes document their refusal body, the `inference` default,
+/// and the `400` a malformed filter gets.
+#[test]
+fn test_openapi_spec_documents_the_llm_traffic_errors_and_defaults() {
+    let json = serde_json::to_value(ApiDoc::openapi()).expect("OpenAPI JSON");
+    let list = &json["paths"]["/api/v1/sessions/{id}/llm-traffic"]["get"];
+    assert_eq!(
+        list["responses"]["403"]["content"]["application/json"]["schema"]["$ref"],
+        "#/components/schemas/LlmTrafficOwnerOnly"
+    );
+    assert!(
+        list["responses"].get("400").is_some(),
+        "a malformed filter is a 400"
+    );
+    let inference = list["parameters"]
+        .as_array()
+        .expect("parameters")
+        .iter()
+        .find(|parameter| parameter["name"] == "inference")
+        .expect("inference");
+    assert_eq!(inference["schema"]["default"], true, "{inference}");
+    let refusal = &json["components"]["schemas"]["LlmTrafficOwnerOnly"];
+    assert!(
+        refusal["properties"].get("code").is_some()
+            && refusal["properties"].get("detail").is_some()
+    );
+}

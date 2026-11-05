@@ -93,6 +93,56 @@
   enough to act on; the choice of remedy belongs to whoever owns § Foreground
   reconnection.
 
+* Diagnosis and fix (2026-11-05)
+
+  A probe of the recording at three points (before the restart, after the
+  restarted daemon's stop, after the returning registration) read
+  =latest_status: Stopped, stopped_by_startup_reconciliation_at: None= at
+  all three. The session was already stopped before the restart, and not by
+  the start, so step 3 of the adoption rule correctly refused it.
+
+  Two defects were behind it.
+
+  1. *A shutting-down daemon wrote the disconnect marker.* The test stops
+     its in-process daemon (SIGTERM, then abort) and then drops the
+     recorder stream. The old daemon's connection handler outlives it, sees
+     the EOF, and writes =stopped= after the 2 s grace. A real daemon whose
+     shutdown runs longer than that grace does the same to every recorder
+     that disconnects while it shuts down. The successor then cannot adopt
+     those sessions.
+
+     Fix: the aggregator is told when the shutdown begins
+     (=RecordingAggregator::begin_shutdown=). From then on it writes the
+     disconnect marker only for a session whose agent exit is recorded: that
+     session has ended, and a hot-upgrade successor would not stop it. A
+     drop guard covers an embedding process that drops the daemon without
+     running its shutdown. The amendment is in specs/Auto-Daemonization.md
+     § Foreground reconnection, after "Adoption".
+
+  2. *The test could not fail after 15 s.* The SIGTERM arms the in-process
+     daemon's shutdown watchdog. Its thread then ended the test process with
+     status 0 15 s later, even though the sequence had long finished, and
+     nextest counts that as a pass. The run that passed with the probe's
+     extra sleeps passed this way ("shutdown exceeded its drain deadline of
+     15s in phase runtime-teardown").
+
+     Fix: only a process that exits after its daemon (the =ah= binary,
+     =daemon::this_process_exits_after_the_daemon=) keeps the watchdog
+     through runtime teardown. Any other process disarms it, either once the
+     sequence has finished or when the watchdog is dropped (an aborted
+     daemon, which is how this test stops its first daemon after a 3 s wait).
+     A shutdown that is stuck in such a process ends it with status 70, not
+     0, so the test fails.
+
+  Tests:
+  - this test, which now finishes and passes on its own merits;
+  - =a_finished_shutdown_does_not_end_a_process_that_goes_on= and
+    =a_dropped_watchdog_does_not_end_a_process_that_goes_on= in
+    =crates/ah-cli/src/daemon/shutdown.rs=. They run the watchdog in a child
+    process, because an exit with status 0 cannot fail from inside.
+
+  Each test was red with its fix disabled in place.
+
 * For whoever picks this up
 
   The question to answer first: should =RegisterSession= on a session the

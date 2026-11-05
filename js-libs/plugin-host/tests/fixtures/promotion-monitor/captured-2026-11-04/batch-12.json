@@ -1,0 +1,293 @@
+{
+  "data": {
+    "r0": {
+      "dev": {
+        "compare": {
+          "aheadBy": 5,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "57a620b1a88b36320c0fa70b26e4a5d5c295d24a"
+        }
+      },
+      "a2d": {
+        "nodes": []
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 8,
+            "headRefName": "agents-to-dev-2026-10-03",
+            "state": "MERGED",
+            "mergedAt": "2026-10-26T21:29:25Z",
+            "url": "https://github.com/metacraft-labs/TermAssertClient/pull/8",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 7,
+            "headRefName": "ci/remove-agents-branch-ci",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T01:25:48Z",
+            "url": "https://github.com/metacraft-labs/TermAssertClient/pull/7",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 6,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T11:40:54Z",
+            "url": "https://github.com/metacraft-labs/TermAssertClient/pull/6",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 5,
+            "headRefName": "chore/devops-modules-rename",
+            "state": "MERGED",
+            "mergedAt": "2026-09-14T07:10:48Z",
+            "url": "https://github.com/metacraft-labs/TermAssertClient/pull/5",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 4,
+            "headRefName": "ci/rc4-capability-labels",
+            "state": "MERGED",
+            "mergedAt": "2026-09-13T23:05:46Z",
+            "url": "https://github.com/metacraft-labs/TermAssertClient/pull/4",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r1": {
+      "dev": {
+        "compare": {
+          "aheadBy": 86,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "8dfcf88ace954bb6d7891aca76cc2e7eb6d83d12"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-04",
+            "target": {
+              "oid": "427b493cde7be15e0da569f4998e001935923866",
+              "committedDate": "2026-10-04T00:03:19Z"
+            },
+            "toDev": {
+              "behindBy": 3
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 10,
+            "headRefName": "agents-to-dev-2026-10-03",
+            "state": "MERGED",
+            "mergedAt": "2026-10-03T12:24:23Z",
+            "url": "https://github.com/metacraft-labs/tracing-formats-benchmarks/pull/10",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "SUCCESS"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 9,
+            "headRefName": "cas-d1-read-page-cas-traces",
+            "state": "MERGED",
+            "mergedAt": "2026-10-01T04:32:33Z",
+            "url": "https://github.com/metacraft-labs/tracing-formats-benchmarks/pull/9",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 8,
+            "headRefName": "size-parity/split-writers",
+            "state": "CLOSED",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/tracing-formats-benchmarks/pull/8",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 7,
+            "headRefName": "bump/trace-format-tips",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T18:33:22Z",
+            "url": "https://github.com/metacraft-labs/tracing-formats-benchmarks/pull/7",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "SUCCESS"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 6,
+            "headRefName": "ci/remove-agents-branch-ci",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T01:20:27Z",
+            "url": "https://github.com/metacraft-labs/tracing-formats-benchmarks/pull/6",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r2": {
+      "dev": {
+        "compare": null
+      },
+      "agents": null,
+      "a2d": {
+        "nodes": []
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 2,
+            "headRefName": "ci/remove-agents-branch-ci",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T01:22:22Z",
+            "url": "https://github.com/metacraft-labs/tree-sitter-nim/pull/2",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 1,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T20:35:42Z",
+            "url": "https://github.com/metacraft-labs/tree-sitter-nim/pull/1",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "errors": [
+    {
+      "type": "NOT_FOUND",
+      "path": [
+        "r2",
+        "dev",
+        "compare"
+      ],
+      "locations": [
+        {
+          "line": 22,
+          "column": 46
+        }
+      ],
+      "message": "Could not resolve head ref 'agents'."
+    }
+  ]
+}

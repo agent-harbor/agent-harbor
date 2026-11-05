@@ -36,7 +36,7 @@
 
 ```
 Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
-       ah agent replay [--session <session-id|file.ahr>] [--fast] [--no-colors] [--print-meta] [--print-llm-traffic [--json]]
+       ah agent replay [--session <session-id|file.ahr>] [--fast [--at <TIME>]] [--no-colors] [--print-meta] [--print-llm-traffic [--json]]
        ah agent branch-points [--session <session-id|file.ahr>]
        ah show-sandbox-execution "<CMD...>" --id <execution-id> [--session <session-id|file.ahr>] [--follow]
 ```
@@ -75,6 +75,13 @@ Usage: ah agent record [OPTIONS] -- <CMD> [ARGS...]
 - The final state is every line the replay still holds, oldest to newest, one per output line: the scrollback above the screen and then every row of the screen, a row the agent never wrote printing as an empty line. The lines are walked in the absolute numbering of §7.7, so past the scrollback cap printing starts at the oldest held line.
 - Each line is the row as the terminal formats it: the agent's colors and attributes (bold, dim, italic, underline, inverse) as SGR escapes, starting from default attributes; a run of cells the agent skipped as a cursor-forward (`ESC[<n>C`); and cells that hold only a background color as an erase (`ESC[<n>X`, or `ESC[K` to the end of the row). Every line ends with an SGR reset (`ESC[0m`), so an attribute a line ends in reaches neither the next line nor the shell prompt after the output. Colors are printed whether or not stdout is a terminal; `--no-colors` turns them off.
 - When stdout's reader closes early (`ah agent replay --fast | head -1`), the replay ends silently by `SIGPIPE`, as other `ah` commands do.
+
+#### `--at <TIME>`
+
+- With `--fast`: print the state as it was at `TIME` instead of at the end. Every output and resize record whose time is at or before `TIME` is replayed, and later ones are not.
+- `TIME` is Unix milliseconds (as the LLM traffic views show an exchange's start) or an RFC 3339 time. Anything else is refused with a message that names `--at`.
+- Replay stops at the first record later than `TIME`, so a clock that stepped back mid-recording cannot apply later output after a gap. `--at` does not combine with `--viewer`.
+- The LLM traffic views use the same replay for their Terminal tab ([LLM-Traffic-Visualizer.md § Terminal at an exchange](LLM-Traffic-Visualizer.md#terminal-at-an-exchange)).
 
 #### `--no-colors`
 
@@ -1226,6 +1233,30 @@ cap the oldest frame lines are discarded first. They count among the lines
 that have dropped off the top, so only the oldest lines are ever discarded and
 no held line's absolute index shifts.
 
+A full reset (RIS, `ESC c`) clears the screen the agent sees, as it does on a
+terminal, but not what the recording holds. The lines above the screen and the
+screen's rows at the moment of the reset stay held at their absolute indices,
+the lines that had already dropped off the top stay counted, and the first line
+after the reset is numbered after the last line before it, so the absolute
+numbering keeps growing across any number of resets. The kept lines join the
+frame scrollback: the reset leaves the scrollback empty, so they are older than
+every line that follows, and they count toward the cap like any held line, the
+oldest discarded first. A moment recorded before a reset therefore finds its
+own line, or once the cap has discarded that line is reported as no longer
+held, as for any line past the cap. The screen's rows are kept as they stand,
+blank ones included, without the compaction a full-screen redraw's frame gets.
+A reset is recognised exactly where the terminal parser performs one: `ESC c`
+cut between two PTY reads is a reset, and so is `ESC c` after an `ESC` that
+ended a sequence or a string, while a `c` inside an OSC, DCS or APC string,
+ending another sequence (`CSI c`, `ESC # c`), or after `CAN`, `SUB` or an
+8-bit CSI is not. A frame the agent draws after a reset is captured as usual,
+whether or not it shares a PTY read with the reset. A reset also returns the
+terminal to its main screen, so a later leave of the alternate screen does not
+redraw the main screen saved before the reset. The modes the terminal parser
+tracks (the mouse tracking mode, bracketed paste, application cursor keys) are
+reset with it; the ones the recorder tracks itself (the mouse encodings, focus
+reporting, the cursor shape) keep their last setting.
+
 The SessionViewer works in the absolute numbering end to end: its scroll
 position, the window it renders, the moment it lands on, the click-to-open line
 map and the scroll indicator (§6) are all absolute, and only `TerminalState`
@@ -1253,6 +1284,17 @@ top is not lost: it is printed before the oldest held line, ahead of every
 line, in recording order, and its `line` field in the JSON, Markdown and CSV
 output still reports the absolute line it was recorded at (1-based in
 Markdown and CSV).
+
+The follower recording RPCs (Session-Sharing M13) follow it too. They replay
+the recording with the live recorder's cap, and a moment's `terminalLine` in
+the `recording/moments` index and in a `recording/seek` response is its
+absolute line. The seek's `grid` holds the lines the replay still holds,
+oldest to newest, and its `firstLineIndex` is the absolute index of `grid[0]`:
+0 below the cap, the number of lines that have dropped off the top past it.
+Absolute line `n` is therefore `grid[n - firstLineIndex]`, and a moment whose
+`terminalLine` is below `firstLineIndex` has dropped off and is not in the
+grid. A response from a server that predates the field omits it, and a client
+reads that as 0.
 
 ---
 
