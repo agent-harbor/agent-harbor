@@ -820,7 +820,8 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 
 - **Definition**: The per-user server process that runs tasks, sessions and
   the REST/SSE API. Started on demand (by the Background Process, the CLI or
-  the GUI) and idles out when unused.
+  the GUI) and idles out when unused (`daemon.idle-timeout-secs`), but not
+  while it keeps this machine enrolled in the user's fleet.
 - **Code**: `ah daemon serve`; `crates/ah-rest-server`.
 - **Notes**: Distinct from the Background Process; the two have separate login
   registrations so either can be disabled alone.

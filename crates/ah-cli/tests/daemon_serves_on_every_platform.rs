@@ -116,7 +116,7 @@ fn append_log(path: &Path, line: &str) {
 /// ACP / recording listeners would only add startup cost here.
 fn control_socket_only_serve_args(pid_file: &Path, control_sock: &Path) -> ServeArgs {
     ServeArgs {
-        idle_timeout: 300,
+        idle_timeout: Some(300),
         daemon_child: false,
         pid_file: Some(pid_file.to_path_buf()),
         control_sock: Some(control_sock.to_path_buf()),

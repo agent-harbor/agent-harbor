@@ -4,9 +4,11 @@
 
 ---
 
-> **Status:** ☐ Proposed (2026-10-23). Nothing here is implemented. Behaviour is
-> specified in [Inbox-Prioritization.md](../Inbox-Prioritization.md); this page is
-> the command surface (FM-AREQ16 in
+> **Status:** ☐ Proposed (2026-10-23). `ah inbox list` is implemented (Inbox
+> Prioritization M4, 2026-11-04) without `--executor` and `--launched-by`;
+> `watch`, `next` and `prev` are not. Behaviour is specified in
+> [Inbox-Prioritization.md](../Inbox-Prioritization.md); this page is the command
+> surface (FM-AREQ16 in
 > [Manager-Agent.md](../Manager-Agent.md#fm-areq16-cli-and-streaming-access-to-the-inbox)).
 
 The inbox is the server's ordered list of items waiting for the operator: blocked
@@ -28,17 +30,24 @@ ah inbox list [OPTIONS]
 
 DESCRIPTION
   The inbox in selector order: one row per item with its position, kind, session
-  (alias, else id), priority, boost and its one-line explanation.
+  (title, else id, with its host), its id and its one-line explanation; a
+  blocked question's text follows on its own line.
 
 OPTIONS
-  --executor <NAME|ID>       Only items of sessions running on that executor (globs on names; repeatable)
   --status <STATUS>          Only items of sessions in that lifecycle status
-  --launched-by <ALIAS|ID>   Only items of sessions that session launched,
-                             directly or transitively (a manager's campaign)
   --kind <KIND>              Only items of this kind (repeatable)
-  --json                     One object per item (shape below)
+  --json                     A JSON array of the item objects (shape below)
   --server <NAME|URL>        Target server
+
+  NOT IMPLEMENTED: `--executor <NAME|ID>` (only items of sessions running on
+  that executor, globs on names, repeatable) and `--launched-by <ALIAS|ID>`
+  (only items of sessions that session launched, directly or transitively). The
+  inbox item names its session's host but not its executor or its launcher, so
+  neither can be filtered on yet; FM9 adds them with `ah inbox watch`.
 ```
+
+A filtered list keeps each item's `position` in the whole inbox. With nothing
+waiting the list is empty and stderr says so.
 
 ## ah inbox watch
 
@@ -77,19 +86,35 @@ Event shape (the item object is the same as `ah inbox list --json`):
   "event": "item.added",
   "eventId": 4182,
   "item": {
-    "id": "inb-91c2",
+    "id": "0b6f…@1793826065000",
     "kind": "blocked_question",
-    "session": { "id": "…", "alias": "@vault-rework", "server": "hub" },
+    "session": {
+      "id": "0b6f…",
+      "title": "Rework the vault unsealing",
+      "host": "nixos-ci-bare-002",
+      "agent": "Claude",
+      "status": "running"
+    },
     "priority": "normal",
     "effectivePriority": "high",
-    "boost": { "reason": "cache_warm", "deadline": "2026-10-23T14:02:11Z" },
+    "boost": {
+      "reason": "cache_warm",
+      "reasons": ["cache_warm"],
+      "deadline": "2026-10-23T14:02:11Z"
+    },
     "position": 2,
     "explanation": "Normal priority, raised · cache warm, 3:12 left",
-    "draft": false,
-    "enteredAt": "2026-10-23T13:41:05Z"
+    "question": "Which branch should I rebase onto?",
+    "enteredAt": "2026-10-23T13:41:05Z",
+    "cacheWarmth": { "state": "warm", "deadline": "2026-10-23T14:05:11Z", "...": "..." }
   }
 }
 ```
+
+The item object is the one `GET /api/v1/inbox` serves
+([REST-Service/API.md](../REST-Service/API.md#inbox)). Still to come with the
+stream: the session's `alias` and `server` (for a federated inbox) and `draft`
+([Drafts on the item](../Inbox-Prioritization.md#drafts-on-the-item)).
 
 Stdout carries only events; diagnostics go to the log file
 ([Logging-Guidelines.md](../Logging-Guidelines.md)).

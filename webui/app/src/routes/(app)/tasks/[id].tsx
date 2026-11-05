@@ -93,6 +93,7 @@ import {
   sessionPtyUrlFromEventsUrl,
   type TerminalGridSize,
 } from '../../../components/task-details/TerminalPanel';
+import { InboxItemStrip } from '../../../components/task-details/InboxItemStrip';
 import { computeTerminalViewLayout, type CellMetrics } from '../../../lib/terminal-layout';
 import { InstructionsCard } from '../../../components/task-details/InstructionsCard';
 import { FileDiff, type FilePreviewState } from '../../../components/task-details/FileDiff';
@@ -915,7 +916,7 @@ function TaskDetailsPageInner() {
     const id = browserTaskId();
     if (!id || taskSessionsResolving()) return undefined;
     const taskSessions = taskSessionsData.latest;
-    if (taskSessions != null && taskSessions.sessions.length > 0) return undefined;
+    if ((taskSessions?.sessions?.length ?? 0) > 0) return undefined;
     return id;
   });
 
@@ -943,7 +944,7 @@ function TaskDetailsPageInner() {
 
   const taskSessionGraph = createMemo(() => {
     const taskSessions = taskSessionsData.latest;
-    if (taskSessions != null && taskSessions.sessions.length > 0) return taskSessions;
+    if ((taskSessions?.sessions?.length ?? 0) > 0) return taskSessions;
     return standaloneSessionGraphData.latest;
   });
 
@@ -952,9 +953,9 @@ function TaskDetailsPageInner() {
     if (!id) return undefined;
     if (taskSessionsResolving()) return undefined;
     const taskSessions = taskSessionsData.latest;
-    if (taskSessions != null && taskSessions.sessions.length > 0) return undefined;
+    if ((taskSessions?.sessions?.length ?? 0) > 0) return undefined;
     const fallbackSessions = standaloneSessionGraphData.latest;
-    if (fallbackSessions != null && fallbackSessions.sessions.length > 0) return undefined;
+    if ((fallbackSessions?.sessions?.length ?? 0) > 0) return undefined;
     return id;
   });
 
@@ -985,7 +986,7 @@ function TaskDetailsPageInner() {
       return undefined;
     }
 
-    if (taskSessions != null && taskSessions.sessions.length > 0) {
+    if (taskSessions?.sessions?.length) {
       const id = taskId();
       return (
         resolveSelectedLeafSessionId({
@@ -1224,7 +1225,9 @@ function TaskDetailsPageInner() {
 
   const scrubberTimeline = createMemo<ScrubberTimeline | null>(() => {
     const timeline: SessionTimelineResponse | null | undefined = sessionTimelineData.latest;
-    if (!timeline || timeline.moments.length === 0) return null;
+    // A timeline without moments (a session with none recorded yet, or a
+    // server that answered without the field) has nothing to scrub.
+    if (!timeline?.moments?.length) return null;
     const currentMomentId =
       timelineSeek()?.momentId ?? timeline.moments[timeline.moments.length - 1]?.id ?? '';
     return {
@@ -2044,7 +2047,7 @@ function TaskDetailsPageInner() {
     const timeline = scrubberTimeline();
     const position = Math.max(
       1,
-      (timeline?.moments.findIndex(moment => moment.id === momentId) ?? 0) + 1,
+      (timeline?.moments?.findIndex(moment => moment.id === momentId) ?? 0) + 1,
     );
     setPendingBranchPoint({ position, momentId });
     setSelectedBranchId(null);
@@ -2347,7 +2350,9 @@ function TaskDetailsPageInner() {
     if (hasLiveFiles()) {
       // Use SSE-driven VM data (already filtered and sorted by the VM)
       modifiedFilesResult.updateTrigger(); // reactive dependency
-      return modifiedFilesResult.modifiedFiles().filteredFiles;
+      // The VM can report files before it has a filtered list (seen when a
+      // task page is opened for a second session); treat that as none yet.
+      return modifiedFilesResult.modifiedFiles().filteredFiles ?? [];
     }
 
     // Fallback: use diff-derived files or empty list
@@ -2727,6 +2732,18 @@ function TaskDetailsPageInner() {
           </div>
         </div>
 
+        {/* Inbox Prioritization M5: the focused session's priority and
+            warmth, and its inbox explanation while it waits. */}
+        <Show when={focusedSessionId()} keyed>
+          {sessionId => (
+            <InboxItemStrip
+              sessionId={sessionId}
+              priority={task()?.priority}
+              cacheWarmth={task()?.cacheWarmth}
+            />
+          )}
+        </Show>
+
         {/* Semantic search panel overlay */}
         <SemanticSearchPanel
           isOpen={showSemanticSearch()}
@@ -3047,7 +3064,11 @@ function TaskDetailsPageInner() {
                             onAnswerQuestion={answerOwnedQuestion(
                               ownerSessionId,
                               focusedSessionId,
-                              focusedSessionIsTerminal,
+                              // A stopped (dormant) session's question is still
+                              // answered here; answering resumes it
+                              // (Agent-Question-Automation, inbox-on-stop).
+                              () =>
+                                focusedSessionIsTerminal() && focusedSessionStatus() !== 'stopped',
                               (session, request, answer) =>
                                 apiClient.answerQuestion(session, request, answer),
                             )}

@@ -34,8 +34,9 @@ pub use autostart::{
     AUTOSTART_ENV_DENYLIST, AUTOSTART_HEALABLE_ENV, AutostartAction, AutostartApp, AutostartEngine,
     AutostartError, AutostartOutcome, AutostartPaths, AutostartPlatform, AutostartSpec,
     AutostartState, AutostartStatus, BACKGROUND_APP, CommandOutput, CommandRunner, CommandSpec,
-    DAEMON_APP, DAEMON_IDENTITY_ENV, DAEMON_PROFILE_ENV, LingerState, SYSTEM_COMMAND_RUNNER,
-    StartScope, SystemCommandRunner, WINDOWS_RUN_KEY_PATH, daemon_identity_environment,
+    DAEMON_APP, DAEMON_IDENTITY_ENV, DAEMON_PROFILE_ENV, LINUX_SYSTEM_USER_UNIT_DIRS, LingerState,
+    STARTUP_SERVICE_MANAGER_ENV, SYSTEM_COMMAND_RUNNER, ServiceRun, StartScope,
+    SystemCommandRunner, WINDOWS_RUN_KEY_PATH, daemon_identity_environment,
     daemon_identity_environment_from, daemon_profile_environment, elevation_reason,
     render_linux_systemd_unit, render_macos_launchd_plist, render_windows_run_value,
 };

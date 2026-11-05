@@ -195,6 +195,12 @@ const COMMANDS: &[DocumentedCommand] = &[
         heading: "ah agent kill",
         argv: &["agent", "kill"],
     },
+    // Workspace Templates M5: the terminal org-chart. Pinned so `--json` (the
+    // REST projection) is the flag the document promises and the binary accepts.
+    DocumentedCommand {
+        heading: "ah workspace org-chart",
+        argv: &["workspace", "org-chart"],
+    },
     // Account Limits AL4, AL11 and AL18. Pinned so the documented flags (AL11
     // adds `--refresh` and `--timeout-seconds`, AL18 `--history`, `--since`,
     // `--scope` and `--limit`) are the ones the binary accepts.
@@ -519,12 +525,10 @@ const DOCUMENTED_BUT_UNIMPLEMENTED: &[&str] = &[
     // Local-State-Isolation milestones build it.
     "ah db repair",
     "ah db import",
-    // Scripted and streaming access to the inbox, specified in
-    // specs/CLI/inbox.md ("☐ Proposed (2026-10-23). Nothing here is
-    // implemented.") and not implemented yet; FM9 of
-    // milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org builds
-    // all four verbs.
-    "ah inbox list",
+    // Streaming access to the inbox and its cursors, specified in
+    // specs/CLI/inbox.md ("☐ Proposed (2026-10-23)") and not implemented yet;
+    // FM9 of milestones/2026-10-28-Fleet-and-Campaign-Manager.milestones.org
+    // builds them (`ah inbox list` shipped with Inbox Prioritization M4).
     "ah inbox watch",
     "ah inbox next",
     "ah inbox prev",

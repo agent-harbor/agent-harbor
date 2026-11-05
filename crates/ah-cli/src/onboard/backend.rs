@@ -316,13 +316,13 @@ impl OnboardingBackend for CliOnboardingBackend<'_> {
     }
 
     async fn detect_modes(&self) -> Result<ResidentModes> {
-        let autostart = run_autostart(ModeVerb::Status)
-            .map(|report| ModeStatus::from(&report.status))
+        let config = self.config()?;
+        let autostart = run_autostart(ModeVerb::Status, &config)
+            .map(|report| report.mode_status)
             // A machine whose platform has no non-elevating mechanism is not a
             // failed probe; it is a mode that cannot be offered.
             .unwrap_or_else(|_| ModeStatus::unavailable(ModeUnavailable::UnsupportedPlatform));
 
-        let config = self.config()?;
         let accept_remote_tasks = run_remote_tasks(ModeVerb::Status, &config)
             .await
             .map(|report| report.mode_status)
@@ -346,7 +346,14 @@ impl OnboardingBackend for CliOnboardingBackend<'_> {
         };
         match mode {
             ResidentMode::Autostart => {
-                run_autostart(verb).context("apply the autostart mode")?;
+                let config = self.config()?;
+                let report = run_autostart(verb, &config).context("apply the autostart mode")?;
+                // A borrowed configuration was resolved before this write, so
+                // a fresh `detect_modes` would read the setting as it was; the
+                // mutation's own report is what the machine looks like now.
+                let mut modes = self.detect_modes().await?;
+                modes.set(ResidentMode::Autostart, report.mode_status);
+                return Ok(modes);
             }
             ResidentMode::AcceptRemoteTasks => {
                 let config = self.config()?;

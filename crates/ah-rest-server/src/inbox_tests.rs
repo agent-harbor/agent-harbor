@@ -1,0 +1,289 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Unit tests of the inbox's wait fold, its tracker's hydration and its
+//! settings. Nothing is mocked: events are built with the contract's own
+//! constructors, as recorders report them.
+
+use std::time::Duration;
+
+use ah_inbox::InboxItemKind as Kind;
+use ah_rest_api_contract::{
+    AwaitingInputKind, SessionAgentQuestionKind, SessionDeliverer, SessionEvent, SessionStatus,
+};
+
+use super::*;
+
+const T0: u64 = 1_800_000_000_000;
+
+fn at(offset_secs: u64) -> u64 {
+    T0 + offset_secs * 1000
+}
+
+fn time(offset_secs: u64) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(i64::try_from(at(offset_secs)).expect("time")).expect("time")
+}
+
+fn parked(offset: u64) -> SessionEvent {
+    SessionEvent::session_awaiting_input("claude-stop-hook", at(offset))
+}
+
+fn question(offset: u64, text: &str) -> SessionEvent {
+    SessionEvent::agent_question(
+        "q-1",
+        SessionAgentQuestionKind::FreeForm,
+        text,
+        &[],
+        at(offset),
+    )
+}
+
+fn status(offset: u64, status: SessionStatus) -> SessionEvent {
+    SessionEvent::status(status, at(offset))
+}
+
+/// Each park starts a wait at its time, each release ends it, and a wait
+/// keeps its start while later reports make it more specific.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#inbox-items
+#[test]
+fn test_wait_fold_parks_and_releases() {
+    // An ended turn.
+    let fold = WaitFold::of(&[parked(10)]);
+    let waiting = fold.waiting().expect("waits");
+    assert_eq!(
+        (waiting.kind, waiting.since, waiting.question.clone()),
+        (Kind::EndedTurn, time(10), None)
+    );
+    assert_eq!(waiting.item_id("s1"), format!("s1@{}", at(10)));
+
+    // A question, whichever of the pair is reported first; the wait starts
+    // at the first and carries the question's text.
+    for events in [
+        vec![question(20, "Rebase?"), parked(21)],
+        vec![parked(20), question(21, "Rebase?")],
+    ] {
+        let fold = WaitFold::of(&events);
+        let waiting = fold.waiting().expect("waits");
+        assert_eq!(waiting.kind, Kind::BlockedQuestion);
+        assert_eq!(waiting.since, time(20));
+        assert_eq!(waiting.question.as_deref(), Some("Rebase?"));
+    }
+
+    // Delivered out of time order (the later-stamped report first, as two
+    // live sources can), the wait still starts at the earlier report: the
+    // same item as a history replay in time order gives.
+    let out_of_order = WaitFold::of(&[parked(21), question(20, "Rebase?")]);
+    assert_eq!(out_of_order.waiting().map(|w| w.since), Some(time(20)));
+    assert_eq!(
+        out_of_order.waiting().map(|w| w.item_id("s1")),
+        WaitFold::of(&[question(20, "Rebase?"), parked(21)])
+            .waiting()
+            .map(|w| w.item_id("s1"))
+    );
+
+    // The refinement event: a pending question; a turn end does not
+    // downgrade a question.
+    let refined =
+        SessionEvent::session_awaiting_input_kind("r", AwaitingInputKind::QuestionPending, at(31));
+    assert_eq!(
+        WaitFold::of(&[parked(30), refined]).waiting().map(|w| w.kind),
+        Some(Kind::BlockedQuestion)
+    );
+    let turn_end =
+        SessionEvent::session_awaiting_input_kind("r", AwaitingInputKind::TurnEnded, at(32));
+    assert_eq!(
+        WaitFold::of(&[question(30, "?"), turn_end]).waiting().map(|w| w.kind),
+        Some(Kind::BlockedQuestion)
+    );
+
+    // A login request.
+    let login = SessionEvent::login_required("l-1", "anthropic", "cli", at(40));
+    assert_eq!(
+        WaitFold::of(&[parked(40), login]).waiting().map(|w| w.kind),
+        Some(Kind::LoginRequest)
+    );
+
+    // Released by a resume, user input, a tool call or a terminal status;
+    // a non-terminal status changes nothing.
+    let resumed = SessionEvent::session_resumed(SessionDeliverer::Human, at(51));
+    assert_eq!(WaitFold::of(&[parked(50), resumed]).waiting(), None);
+    assert_eq!(
+        WaitFold::of(&[parked(50), status(51, SessionStatus::Completed)]).waiting(),
+        None
+    );
+    assert_eq!(
+        WaitFold::of(&[parked(50), status(51, SessionStatus::Failed)]).waiting(),
+        None
+    );
+    assert!(
+        WaitFold::of(&[parked(50), status(51, SessionStatus::Running)])
+            .waiting()
+            .is_some()
+    );
+    // A session that stops (goes dormant) on a question stays in the inbox:
+    // answering resumes it (Agent-Question-Automation, inbox-on-stop).
+    let stopped = WaitFold::of(&[question(50, "?"), status(51, SessionStatus::Stopped)]);
+    assert_eq!(
+        stopped.waiting().map(|w| w.kind),
+        Some(Kind::BlockedQuestion)
+    );
+    assert!(WaitFold::is_relevant(&status(51, SessionStatus::Completed)));
+    assert!(!WaitFold::is_relevant(&status(51, SessionStatus::Stopped)));
+
+    // A second wait after a release starts at its own time (a new item).
+    let resumed = SessionEvent::session_resumed(SessionDeliverer::Human, at(61));
+    let fold = WaitFold::of(&[parked(60), resumed, parked(70)]);
+    assert_eq!(fold.waiting().map(|w| w.since), Some(time(70)));
+
+    // Replaying the last events again, as a hydration racing a live event
+    // does, leaves the state as it was.
+    let events = [parked(80), question(81, "?")];
+    let mut fold = WaitFold::of(&events);
+    for event in &events {
+        fold.apply(event);
+    }
+    assert_eq!(fold, WaitFold::of(&events));
+}
+
+/// Events seen before a session is hydrated are applied after its history,
+/// and a hydrated session follows live events.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#inbox-items
+#[tokio::test]
+async fn test_inbox_tracker_hydrates_then_follows_live_events() {
+    // An unwired tracker (no store reports to it) keeps nothing: each read
+    // folds the history it is handed.
+    let unwired = InboxTracker::default();
+    assert!(unwired.waiting("s0", || async { vec![parked(5)] }).await.is_some());
+    assert_eq!(
+        unwired.waiting("s0", || async { Vec::new() }).await,
+        None,
+        "re-read, not cached"
+    );
+    assert!(unwired.waiting_sessions().is_empty());
+
+    // A tracker a store reports to (as `watch_store` marks it).
+    let tracker = InboxTracker::default();
+    tracker.watching.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(tracker.needs_history("s1"));
+    // Before any read and with no load in flight nothing is kept: the
+    // history the first read loads holds the event.
+    tracker.observe("s0", &parked(1));
+    assert!(tracker.sessions.lock().expect("lock").get("s0").is_none());
+    // A resume arrives while the history (which ends with the park) is
+    // being loaded and was read before it: the session does not wait.
+    let racing = tracker.clone();
+    let waiting = tracker
+        .waiting("s1", || async move {
+            racing.observe(
+                "s1",
+                &SessionEvent::session_resumed(SessionDeliverer::Human, at(11)),
+            );
+            vec![parked(10)]
+        })
+        .await;
+    assert_eq!(
+        waiting, None,
+        "the buffered resume is applied after the history"
+    );
+    assert!(!tracker.needs_history("s1"));
+
+    // Hydrated: the next park is applied at once, and the history is not
+    // loaded again.
+    tracker.observe("s1", &parked(20));
+    let waiting = tracker.waiting("s1", || async { panic!("hydrated once") }).await;
+    assert_eq!(waiting.map(|w| w.since), Some(time(20)));
+    assert_eq!(tracker.waiting_sessions().len(), 1);
+
+    // Events that cannot change the fold are not buffered.
+    tracker.observe("s2", &SessionEvent::status(SessionStatus::Running, at(1)));
+    assert!(tracker.sessions.lock().expect("lock").get("s2").is_none());
+}
+
+/// The `[inbox]` keys resolve to the selector's options; a malformed value
+/// is refused naming its key.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#configuration
+#[test]
+fn test_inbox_settings_resolve_from_config() {
+    let defaults = InboxSettings::from_config(&InboxConfig::default()).expect("defaults");
+    assert_eq!(defaults, InboxSettings::default());
+    assert_eq!(
+        defaults.selector.recency_window,
+        Some(Duration::from_secs(600))
+    );
+    assert_eq!(defaults.notify_before, None);
+
+    let config = InboxConfig {
+        cache_boost: Some(false),
+        boost_threshold: Some(1000),
+        local_boost_threshold: Some("30s".into()),
+        recency_window: Some("off".into()),
+        reach_margin: Some("2m".into()),
+        notify_before: Some("90s".into()),
+        ..InboxConfig::default()
+    };
+    let settings = InboxSettings::from_config(&config).expect("valid");
+    assert!(!settings.selector.cache_boost);
+    assert_eq!(settings.selector.boost_threshold, 1000);
+    assert_eq!(
+        settings.selector.local_boost_threshold,
+        Duration::from_secs(30)
+    );
+    assert_eq!(settings.selector.recency_window, None);
+    assert_eq!(settings.selector.reach_margin, ReachMargin::Fixed(120));
+    assert_eq!(settings.notify_before, Some(Duration::from_secs(90)));
+    let auto = InboxConfig {
+        reach_margin: Some("auto".into()),
+        ..InboxConfig::default()
+    };
+    assert_eq!(
+        InboxSettings::from_config(&auto).expect("auto").selector.reach_margin,
+        ReachMargin::Auto
+    );
+
+    for (config, key) in [
+        (
+            InboxConfig {
+                recency_window: Some("10 minutes".into()),
+                ..InboxConfig::default()
+            },
+            "recency-window",
+        ),
+        (
+            InboxConfig {
+                reach_margin: Some("soon".into()),
+                ..InboxConfig::default()
+            },
+            "reach-margin",
+        ),
+        (
+            InboxConfig {
+                notify_before: Some("-1m".into()),
+                ..InboxConfig::default()
+            },
+            "notify-before",
+        ),
+        (
+            InboxConfig {
+                local_boost_threshold: Some("off".into()),
+                ..InboxConfig::default()
+            },
+            "local-boost-threshold",
+        ),
+    ] {
+        let error = InboxSettings::from_config(&config).expect_err("malformed");
+        assert_eq!(error.key, key);
+        assert!(
+            error.to_string().starts_with(&format!("invalid inbox.{key} = ")),
+            "{error}"
+        );
+    }
+}

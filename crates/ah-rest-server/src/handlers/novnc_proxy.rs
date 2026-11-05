@@ -105,6 +105,7 @@ async fn proxy_scoped(
     tenant_ctx: &TenantContext,
     request_id: &str,
     ws: Option<WebSocketUpgrade>,
+    upgrade_activity: Option<Extension<crate::request_activity::UpgradeActivity>>,
     path: String,
     query: Option<String>,
 ) -> Response {
@@ -119,7 +120,13 @@ async fn proxy_scoped(
         }
         ScopedUpstream::Unavailable => service_unavailable(),
         ScopedUpstream::Ready(authority) => match ws {
-            Some(upgrade) => proxy_websocket(upgrade, authority, path, query),
+            Some(upgrade) => proxy_websocket(
+                upgrade,
+                crate::request_activity::hold_upgraded(upgrade_activity),
+                authority,
+                path,
+                query,
+            ),
             None => proxy_http(authority, path, query).await,
         },
     }
@@ -206,10 +213,19 @@ async fn proxy_path(
     Path(path): Path<String>,
     RawQuery(query): RawQuery,
     ws: Option<WebSocketUpgrade>,
+    upgrade_activity: Option<Extension<crate::request_activity::UpgradeActivity>>,
 ) -> Response {
     let (head, rest) = split_leading_segment(&path);
     if login_surface::load_entry(head).is_some() {
-        return proxy_scoped(&tenant_ctx, head, ws, rest.to_string(), query).await;
+        return proxy_scoped(
+            &tenant_ctx,
+            head,
+            ws,
+            upgrade_activity,
+            rest.to_string(),
+            query,
+        )
+        .await;
     }
     // No request-scoped surface for this id, and no legacy global session to
     // fall back to. Nothing to forward.
@@ -479,6 +495,7 @@ import UI from './app/ui.js';
 /// noVNC `ws://<authority>/<path>` endpoint.
 fn proxy_websocket(
     upgrade: WebSocketUpgrade,
+    held: Option<crate::request_activity::ActivityToken>,
     authority: String,
     path: String,
     query: Option<String>,
@@ -491,6 +508,8 @@ fn proxy_websocket(
     // advertised as `binary`; websockify accepts a missing/!binary subprotocol
     // too, so we don't force one here and let the client negotiate.
     upgrade.on_upgrade(move |socket| async move {
+        // Activity for as long as the relay runs (`crate::request_activity`).
+        let _held = held;
         if let Err(err) = relay_websocket(socket, &upstream_url).await {
             debug!(%upstream_url, %err, "novnc proxy: websocket relay ended");
         }
