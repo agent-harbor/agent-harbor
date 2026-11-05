@@ -104,6 +104,13 @@ const config: StorybookConfig = {
         __dirname,
         '../../../electron-app/src/main/tray-activity.ts',
       ),
+      // EXPERIMENTAL Plugin Framework: the browser-safe mini-LiveView client
+      // runtime (mirrors app.config.ts / vitest.config.ts), so plugin panel
+      // stories mount frames exactly as LivePluginPanels does.
+      '@agent-harbor/plugin-host/client-runtime': resolve(
+        __dirname,
+        '../../../js-libs/plugin-host/src/client-runtime.ts',
+      ),
     };
 
     // Vite accepts either object or array alias form; normalise to the array
