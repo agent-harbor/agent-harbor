@@ -116,6 +116,17 @@ have been failing, run just that test on `origin/agents` with
   guest isolation for a known reason.
 - Lint the codebase with `just lint-rust`. Don't disable lints just to
   make the linter happy. ALWAYS try to fix the code first.
+- Clippy runs at three scopes. The pre-commit `clippy` hook lints only the
+  workspace packages the staged paths belong to, plus every package that
+  compiles them through `#[path]`/`include!`, plus every workspace package
+  that depends on those (`scripts/hooks/clippy-scope.py`). It lints the whole
+  workspace instead when a staged path affects every crate (the root
+  `Cargo.toml`, `Cargo.lock`, `.cargo/config*`, `clippy.toml`,
+  `rust-toolchain*`, `scripts/rustc-workspace-wrapper.sh`, the selector
+  itself) or is a Rust source no package owns. The pre-push `clippy-workspace`
+  hook and CI lint the whole workspace, so a green commit can still be refused
+  at push; fix the lint, do not skip the hook. Details:
+  `docs/contributors/how-to-fix-pre-commit-issues.md`.
 - Once tests and lints pass, run the single cross-platform hook configuration
   inside the development environment (`repro exec -- prek run --files ...` on
   Windows), including every changed and untracked file in the explicit list.
