@@ -431,9 +431,10 @@ Amp by `host_home_launch_composition_matrix`
 
 A recorded launch with a terminal, and without `--non-interactive` or
 `--no-viewer`, shows the agent's own TUI inside the session viewer, with
-Agent Harbor's status row at the bottom. The status row names the leader
-key that reaches Agent Harbor's commands at its right edge
-(" Ctrl+^ to execute AH commands "). With
+Agent Harbor's status bar at the bottom
+([Session-Viewer-Status-Bar.md](../Session-Viewer-Status-Bar.md)), which names
+the leader key that reaches Agent Harbor's commands
+(`Ctrl+6 to execute AH commands`). With
 `--no-viewer`, or with no terminal, the session is recorded headless and the
 agent's TUI draws on the terminal directly.
 
@@ -441,12 +442,12 @@ The viewer is the agent's terminal first
 ([ah-agent-record.md § Keys in the live recorder](../ah-agent-record.md)):
 
 - **Every key goes to the agent unless it follows the leader**
-  (`keys:ah-leader`, default `Ctrl+^`;
+  (`keys:ah-leader`, default `Ctrl+6`;
   [ah-agent-record.md §6.0.5](../ah-agent-record.md#605-leader-key-command-palette-and-mouse-in-the-live-recorder)),
   among them `Enter` (it confirms the agent's dialogs and submits its prompt),
   the arrows, `Tab`, `Ctrl+C`, `?`, the function keys and pasted text. The
   leader followed by `?` opens a command palette listing every Agent Harbor
-  command; the leader twice writes one `Ctrl+^` to the agent.
+  command; the leader twice writes one leader (0x1E) to the agent.
 - **`Esc` is always the agent's** while the agent runs, every press, so the
   agent's own `Esc` behaviour applies: interrupt a turn, close a dialog or a
   startup review, and Claude Code's and Codex's own double-`Esc` gestures.

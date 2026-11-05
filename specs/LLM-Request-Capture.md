@@ -1710,8 +1710,10 @@ each provider's fields, lifetimes and prices are in
   pay a full write.
 - **Prices.** A versioned price table per provider and model, including cache write
   multipliers by lifetime tier and cache read multipliers. Subscription traffic is
-  reported as API-equivalent cost alongside the plan quota it consumed. USD budgets
-  remain refused until this exists.
+  reported as API-equivalent cost alongside the plan quota it consumed, and as plan
+  cost where the plan's capacity is estimated
+  ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
+  USD budgets remain refused until this exists.
 - **Reports.** Per request, session, fork, alias and practice: tokens by category,
   cache hit rate, cost, and the misses that should have been hits.
 
@@ -1780,6 +1782,121 @@ reports are EP15 of the Enabled Practices plan.
   cache reads and writes by tier per session (`Metric::Tokens` buckets
   `cache_read`, `cache_write_5m`, `cache_write_1h`, `cache_write_default`).
 - **USD budgets.** See [Task Orchestration SDK → Spend budget](Task-Orchestration-SDK.md#spend-budget).
+
+## Live Usage, Session Cost and Context Occupancy
+
+☐ Proposed (2026-11-04). The session viewer shows a session's cost and context
+occupancy while it runs ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md)),
+and the account-limits store calibrates plan capacity from served usage
+([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
+Both need every request's usage live, in every proxy mode. In remote-proxy mode,
+the mode `ai` launches use, the device's relay is a CONNECT tunnel
+(`run_remote_relay_launch`) and the remote proxy that holds the plaintext captures
+nothing for the session, so no usage exists on the device; in local-MITM mode the
+recorder writes `LlmRequest` events to the `.ahr` but not to the live view or the
+daemon.
+
+### Requirements
+
+<a id="lrc-areq1"></a>
+
+#### LRC-AREQ1: Every request yields one usage record, live, in every proxy mode `[status:proposed]`
+
+Each LLM request a session makes yields exactly one usage record carrying the
+provider's usage (every `UsageBreakdown` category), the model, the provider
+request id, the request's role (`main`, `subagent`, `compaction`, `auxiliary`),
+the account, the window headers and the time. It reaches the live viewer, the
+`.ahr` and the local daemon while the session runs, whichever proxy serves it:
+
+- **local MITM**: the recorder forwards the `LlmApiCall` notifications it
+  already receives to the live view and the daemon, not only to the `.ahr`;
+- **remote proxy**: the proxy host emits a usage record (no request or
+  response body) for each request of a registered capture session, and the
+  device receives it through the hub's session event stream;
+- **fallback**: while neither is available, the recorder reads the agent's
+  transcript usage (Claude Code `message.usage`, de-duplicated by `requestId`,
+  since every content block repeats it) and marks the figures derived from it
+  as partial (the transcript omits the compaction call itself).
+
+Records are de-duplicated by provider request id, so a held, replayed or
+retried request is counted once. A stream cut before its final usage is
+counted from its first usage event (Anthropic `message_start`) plus output
+estimated from the streamed text, and marked estimated. _Why_: the cost and
+occupancy figures must not depend on the agent or on the proxy mode.
+_Observed_: a remote-proxy Claude Code session with one subagent call and one
+compaction delivers each record once, live.
+
+<a id="lrc-areq2"></a>
+
+#### LRC-AREQ2: The session cost counts every request once, across resets `[status:proposed]`
+
+(Operator, 2026-11-04.) A session's cost is the sum over its usage records of
+each request's API-equivalent cost and of its plan cost
+([Plan cost](Credentials-Management.md#mas-plan-cost)), kept as two figures. It
+includes the main conversation, subagents, compaction calls and auxiliary
+calls (titles, summaries), from the session's start, across compactions,
+`/clear`, agent crashes and restarts, and never decreases. A conversation
+resumed from an earlier session (`--resume`) also has a lineage total: the sum
+over the chain of sessions it continues. It never reads the agent's own
+counter. _Why_: Claude Code's ledger resets on `/clear` and restores on
+`--resume` only from `cost-state` transcript entries, and Codex's totals
+inherit a fork's parent; the proxy sees every request. _Observed_: a replayed
+session with a `/clear` and a resume reports one monotone total equal to the
+sum of its requests.
+
+<a id="lrc-areq3"></a>
+
+#### LRC-AREQ3: Context occupancy is the last main request `[status:proposed]`
+
+(Operator, 2026-11-04.) A session's context occupancy is its last `main`
+request's `input + cache_read + cache_write + output` tokens over the context
+window of the model that served it (the `[1m]` variants' 1M window included;
+per-model windows from the model catalog, 200K when unknown). Subagent,
+compaction and auxiliary requests do not change it; after a compaction it is
+the size of the first request that follows. It replaces the sum of per-turn
+`TurnComplete` counts, which over-counts across turns and, for Anthropic,
+omits the cached prompt. _Observed_: a fixture where the turn sum and the last
+request differ shows the last request.
+
+<a id="lrc-areq4"></a>
+
+#### LRC-AREQ4: The context breakdown is computed where the plaintext is `[status:proposed]`
+
+For the last `main` request, the proxy that holds its plaintext computes a
+breakdown and emits it beside the usage record, never the bodies: the share of
+each part of the prompt (system prompt, tool definitions per built-in set and
+per MCP server, memory files such as `CLAUDE.md` / `AGENTS.md` and other
+injected reminders, conversation messages, and the largest tool results and
+attachments, each with its token count), estimated with a local tokenizer and
+scaled so the parts sum to the provider's total; the cached, written and
+uncached shares from the usage; the cache lifetime and its expiry at the
+current idle time (from the cache observation of
+[Implementation status (EP14)](#implementation-status-ep14)); and the
+API-equivalent cost of the next request if the cache went cold. The
+session's compactions are listed with the occupancy before and after each.
+_Observed_: captured Claude Code and Codex requests yield breakdowns whose
+parts sum to the provider total.
+
+### What can be trusted
+
+| Source                                                                             | Gives                                                                                                                                                                                       | Use                                                                                                                                                                                                                                                                                                          |
+| ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Provider `usage` per response, read by the proxy holding the plaintext             | Anthropic: uncached input, cache reads, 5-minute and 1-hour cache writes, output, server tool use, `service_tier`, `inference_geo`, `speed`. OpenAI: input, cached input, reasoning, output | **Ground truth** for tokens and billing. What was cached never has to be inferred: the response states what was read from and written to the cache. ChatGPT-plan traffic reports 0 cache writes; OpenAI bills no write premium, so cost is unaffected ([Prompt Caching](3rd-Party-Agents/Prompt-Caching.md)) |
+| Provider-reported dollars                                                          | OpenRouter `usage.cost`; Codex's server-side thread estimates                                                                                                                               | Used verbatim as the API-equivalent cost where present. Anthropic and OpenAI return no dollar amount                                                                                                                                                                                                         |
+| Price table × usage                                                                | API-equivalent cost                                                                                                                                                                         | Exact for API-key accounts, given the multipliers below                                                                                                                                                                                                                                                      |
+| The agent's own counters (Claude Code `total_cost_usd`, Codex `total_token_usage`) | client-side totals                                                                                                                                                                          | A cross-check only (LRC-AREQ2)                                                                                                                                                                                                                                                                               |
+| Local tokenizer counts                                                             | estimated sizes of prompt parts                                                                                                                                                             | Never billed; apportions the provider's total (LRC-AREQ4) and estimates a cut stream's output (LRC-AREQ1)                                                                                                                                                                                                    |
+| Agent transcripts                                                                  | provider usage per `requestId`                                                                                                                                                              | Trusted counts, incomplete; the fallback of LRC-AREQ1                                                                                                                                                                                                                                                        |
+| Window headers (`anthropic-ratelimit-unified-*`, `x-codex-*`)                      | per-account `used_percent`                                                                                                                                                                  | Ground truth for limits, per account, not per session ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md))                                                                                                                                                                                           |
+
+### Pricing parity
+
+The price table and `PriceTable::cost` apply every multiplier Claude Code's own
+pricer applies (Claude Code 2.1.312), so the API-equivalent figure and the
+agent's cross-check agree: 1-hour versus 5-minute cache-write rates, the
+long-prompt tier above a prompt-size threshold, `inference_geo = "us"` at 1.1×,
+fast-mode rates, and web-search requests per request. A row that cannot price a
+request leaves it unpriced (absent, never 0), as above.
 
 ## References
 

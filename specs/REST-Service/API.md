@@ -1517,6 +1517,16 @@ the machine and its last-seen time).
 - `POST /api/v1/sessions/{id}/pause`
 - `POST /api/v1/sessions/{id}/resume`
 
+#### Switch Session Account
+
+`[status:proposed]` (2026-11-04).
+
+- `POST /api/v1/sessions/{id}/account-switch` with `{ "target_account"?: string }`
+  → `200 { "previous_account", "account" }`. Switches the session's LLM
+  account now; `409 { "reason": "pinned" | "no_alternate" | "target_not_permitted" }`.
+  Semantics in
+  [Remote-LLM-Proxy-Account-Selection.md § Operator-initiated switch](../Remote-LLM-Proxy-Account-Selection.md#operator-initiated-switch).
+
 #### Update Session
 
 - `PATCH /api/v1/sessions/{id}` with `UpdateSessionRequest` → the updated session (`200`, the same shape as `GET /api/v1/sessions/{id}`). `PUT` on the same path is accepted as an alias.

@@ -747,10 +747,10 @@ Clicking on any task card navigates to a task-specific details page (route-linke
         - **Components**: Text area for instructions, Agents selector (inherited from task, can override), Send button, Options button
         - **Forking behavior**: Dragging/positioning the card between events sets the fork point; events below fork point become "dimmed" (discarded timeline)
         - **CONTEXT indicator displayed within the instructions card**: Displays context window usage metrics
-          - **Visual Progress**: Circular progress indicator showing percentage used
+          - **Visual Progress**: Circular progress indicator showing percentage used: the session's context occupancy as [LLM-Request-Capture.md § LRC-AREQ3](LLM-Request-Capture.md#lrc-areq3) defines it, the figure the session viewer's status bar shows
           - **Token Breakdown**: Shows input tokens, output tokens, and total used vs limit
           - **Warning States**: Yellow at 60-80% usage, red at 80%+ usage
-          - **Hover Detail**: Tooltip with full breakdown and cost estimates
+          - **Hover Detail**: Tooltip with full breakdown and cost estimates: the context breakdown of [LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4) and the session cost of [LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2)
       - **Chat box** (bottom 20% of panel): Chat box for sending agent instructions/prompts
         - **Context Window Indicator** (upper right corner): Advanced token usage tracking
           - **Visual Indicator**: Circular progress indicator with percentage display

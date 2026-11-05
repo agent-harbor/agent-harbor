@@ -24,8 +24,8 @@ deliberately **no** `HaltingPreventionEvent`: the count is a _projection_ of the
 stream.
 
 The count is the primary session-health indicator surfaced in the session viewer status bar
-and the WebUI Task Details page (see [`ah-agent-record.md`](ah-agent-record.md),
-[`Agent-Activity-TUI-PRD.md`](Agent-Activity-TUI-PRD.md), and [`WebUI-PRD.md`](WebUI-PRD.md)),
+and the WebUI Task Details page (see [`Session-Viewer-Status-Bar.md`](Session-Viewer-Status-Bar.md)
+and [`WebUI-PRD.md`](WebUI-PRD.md)),
 and it is one of the metrics rolled up by [`Session-Analytics.md`](Session-Analytics.md).
 
 ## Goals

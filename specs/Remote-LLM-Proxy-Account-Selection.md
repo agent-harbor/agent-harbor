@@ -553,6 +553,34 @@ single-account view prints a "Health" block (state and since when, why, the
 `401`s and the window, the second channel), and `--json` gives each such
 account a `health` object (the record, `state` as of now, and `why`).
 
+### Operator-initiated switch
+
+`[status:proposed]` (2026-11-04). Serves:
+[SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7).
+
+The operator may switch a session's account before any fault, from the session
+viewer's account popup or `POST /api/v1/sessions/{id}/account-switch`
+([REST API](REST-Service/API.md#switch-session-account)) with an optional
+`target_account`:
+
+- the device's daemon forwards the request through the hub to the proxy host
+  that holds the session's capture session; that proxy performs it;
+- without a target, the account is the scored selection of
+  [§ Which account a session gets](#which-account-a-session-gets) step 4 under
+  the session's policy, excluding the current and the limited accounts; a
+  target must be one the policy permits and not limited;
+- the capture session and its affinity record are re-bound as for **switch**
+  above (`account_switched`, reason `operator`, recorded as the session event
+  `SessionAccountSwitched`); a request in flight finishes on the old account
+  and every connection uses the new one from its next request;
+- a named session (`--account`) refuses with `409` and the reason
+  `pinned`; no permitted alternate is `409` with `no_alternate`.
+
+The first request after the switch reads no cache the old account wrote
+([Prompt Caching](3rd-Party-Agents/Prompt-Caching.md)), so it rewrites the
+whole prefix; the account popup states that price before the operator
+confirms.
+
 ## Auxiliary calls
 
 Serves: RAR-AREQ4.
