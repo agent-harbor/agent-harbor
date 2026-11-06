@@ -528,10 +528,11 @@ repos:
       # staged paths belong to plus their reverse dependencies in the
       # workspace, chosen by scripts/hooks/clippy-scope.py, which falls back
       # to the whole workspace for paths that affect every crate. Pre-push
-      # (`clippy-workspace`) lints the whole workspace, except that a retry
-      # of a tree that passed, or of its clean merge with the remote tip,
-      # reuses that pass (scripts/hooks/clippy-push-gate.py). CI lints the
-      # whole workspace.
+      # (`clippy-workspace`) lints the whole workspace, except that a push
+      # changing no file a crate compiles lints nothing, and a retry of a
+      # tree that passed, or of its clean merge with the remote tip, reuses
+      # that pass (scripts/hooks/clippy-push-gate.py). CI lints the whole
+      # workspace.
       # docs/contributors/how-to-fix-pre-commit-issues.md states the rule.
       - id: clippy
         name: clippy (touched packages and their dependents)
@@ -668,11 +669,13 @@ repos:
         entry: *clippy-entry
         args: [workspace]
         language: system
-        files: (\.rs|(^|/)Cargo\.toml|^Cargo\.lock|^\.cargo/config(\.toml)?|^\.?clippy\.toml|^rust-toolchain(\.toml)?|^scripts/rustc-workspace-wrapper\.sh|^scripts/hooks/clippy-scope\.py)$
-        exclude: (^vendor/|^third_party/)
+        # Every push runs the entry, and clippy-push-gate.py decides from the
+        # pushed range whether anything a crate compiles changed. A `files`
+        # pattern cannot: crates also compile non-Rust files (include_str!,
+        # build-script inputs), and prek passes a hook no deleted path.
+        always_run: true
         pass_filenames: false
         stages: [pre-push, manual]
-        types: [file]
 
       - id: verify-clippy-scope
         name: verify the pre-commit clippy package selection
@@ -691,8 +694,10 @@ repos:
         # A cached pass that is reused wrongly lets a lint reach the branch.
         # The tests push through the real hook to a local bare remote: a
         # retry of a passed tree skips, a clean rebase lints only what came
-        # in (and its lints still block), and a hand-resolved conflict, a
-        # changed lint input or a corrupted cache lints the whole workspace.
+        # in (and its lints still block), a push of only a file a crate
+        # compiles lints, one of nothing a crate compiles does not, and a
+        # hand-resolved conflict, a changed lint input or a corrupted cache
+        # lints the whole workspace.
         entry: python3 -m unittest scripts/test_clippy_push_gate.py
         language: system
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|test_clippy_push_gate|hook_test_env)\.py)$
