@@ -3673,6 +3673,9 @@ Endpoints for querying registered executor hosts and fleet availability.
     on its server, which the daemon opens with the catalog entry's credential
     (the transport `ah session attach` uses through the daemon); the session
     is raised to its full event and PTY stream while the socket is open.
+    The daemon sends a WebSocket Ping every 20 s and closes a socket that
+    has sent nothing (a Pong included) for 45 s, so a half-open connection
+    does not keep the session raised.
     `mode=observer` is passed on and enforced by the daemon too. Both
     framings are served (the JSON envelope the WebUI panel reads, and
     `framing=binary`). A failure to open is answered before the upgrade
