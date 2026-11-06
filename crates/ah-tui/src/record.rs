@@ -18047,6 +18047,7 @@ mod daemon_session_client_migration_tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
+            database: None,
             build: None,
             commit: None,
             log_file: None,

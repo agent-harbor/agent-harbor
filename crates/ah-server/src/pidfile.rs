@@ -38,6 +38,15 @@ pub struct DaemonPidFile {
     /// that logs to stderr only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub log_file: Option<PathBuf>,
+    /// The daemon database the server opened (`AH_DAEMON_DB_PATH`, else
+    /// `<AH_HOME>/daemon.sqlite`, else the platform default). Files of the
+    /// server's state sit beside it, the WebUI password among them, so a
+    /// command acting on the running server (`ah server set-password`) finds
+    /// them here instead of recomputing a path from its own environment. It is
+    /// not the access point's fleet database (`--db-path`). `None` in a file
+    /// written by a server that predates the field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub database: Option<PathBuf>,
     /// The build channel and checkout id of the daemon that wrote the file
     /// ([Local-State-Channels.md § Runtime endpoints and the handshake](../../../specs/Local-State-Channels.md#runtime-endpoints-and-the-handshake)),
     /// stored flat as `"channel"` and `"checkout_id"`. A daemon writes its own
@@ -474,6 +483,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            database: None,
             build: None,
             commit: None,
             log_file: None,
@@ -500,6 +510,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            database: None,
             build: None,
             commit: None,
             log_file: None,
@@ -528,6 +539,7 @@ mod tests {
             }),
             acp_sock: None,
             task_manager_sock: None,
+            database: None,
             build: None,
             commit: None,
             log_file: None,
@@ -550,6 +562,7 @@ mod tests {
             fleet: None,
             acp_sock: Some(PathBuf::from("/tmp/acp.sock")),
             task_manager_sock: None,
+            database: None,
             build: None,
             commit: None,
             log_file: None,
@@ -572,6 +585,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: Some(PathBuf::from("/tmp/task-manager.sock")),
+            database: None,
             build: None,
             commit: None,
             log_file: None,
@@ -667,6 +681,7 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: Some(build.clone()),
                 commit: None,
                 log_file: None,
