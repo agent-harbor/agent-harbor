@@ -152,6 +152,24 @@ pub(crate) fn all_monitoring_capabilities(events: &[SessionEvent]) -> Vec<serde_
         .collect()
 }
 
+/// The session's sources declaration: the LAST `llm_traffic_sources` event
+/// (`specs/LLM-Traffic-Sources.md` § "The sources declaration"), which is the
+/// one a reader applies.
+pub(crate) fn sources_declaration(
+    events: &[SessionEvent],
+) -> ah_rest_api_contract::llm_traffic_sources::SourcesDeclaration {
+    use ah_rest_api_contract::llm_traffic_sources::TrafficSourceEvent;
+    events
+        .iter()
+        .rev()
+        .filter_map(|event| match TrafficSourceEvent::from_event(event) {
+            Some(TrafficSourceEvent::Sources(declaration)) => Some(declaration),
+            _ => None,
+        })
+        .next()
+        .expect("AHR did not contain a sources declaration")
+}
+
 pub(crate) fn llm_request_events(
     events: &[SessionEvent],
 ) -> Vec<&ah_rest_api_contract::types::SessionLlmRequestEvent> {

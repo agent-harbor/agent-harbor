@@ -32,9 +32,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ah_rest_api_contract::llm_traffic_sources::{
-    ProxyCaptureSource, ProxyRequestsBatch, RelayTunnelsBatch, RelayTunnelsSource,
-    SOURCE_PROXY_CAPTURE, SOURCES_SCHEMA, SessionEventsSource, SourceStatus, SourcesDeclaration,
-    TrafficSourceEvent,
+    CAPTURE_REMOTE_RELAY, ProxyCaptureSource, ProxyRequestsBatch, RelayTunnelsBatch,
+    RelayTunnelsSource, SOURCE_PROXY_CAPTURE, SOURCES_SCHEMA, SessionEventsSource, SourceStatus,
+    SourcesDeclaration, TrafficSourceEvent,
 };
 use tokio::sync::broadcast;
 use tokio_util::task::TaskTracker;
@@ -202,7 +202,7 @@ impl TrafficReporter {
             recording: "on".to_string(),
             off_reason: None,
             session_events: SessionEventsSource {
-                capture: "remote-relay".to_string(),
+                capture: CAPTURE_REMOTE_RELAY.to_string(),
                 bodies: false,
             },
             proxy_capture: self.reader.as_ref().map(|_| ProxyCaptureSource {
