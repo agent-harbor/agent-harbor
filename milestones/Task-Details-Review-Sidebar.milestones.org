@@ -31,7 +31,7 @@
     - [X] Path classification, wide-blast-radius rules, `--name-status` parsing,
       AREQ card extraction and diff, and the record builder in
       =crates/ah-rest-server/src/review_record.rs= (RS-AREQ1..RS-AREQ8 data half).
-    - [ ] Commit id: pending the commit that lands this milestone file.
+    - [X] Landed in `43414d4a043` (on `agents`, merged as `59fb98e66da`).
 
 *** Verification
     - test_name: classify_routes_specs_tests_implementation_and_other

@@ -130,7 +130,10 @@ have been failing, run just that test on `origin/agents` with
   tree holds differently, a parse error, a lock `version` change, a changed
   entry no member reaches). The pre-push `clippy-workspace`
   hook and CI lint the whole workspace, so a green commit can still be refused
-  at push; fix the lint, do not skip the hook. Details:
+  at push; fix the lint, do not skip the hook. A push retried after losing the
+  race reuses the earlier pass (`scripts/hooks/clippy-push-gate.py`): the same
+  tree lints nothing, and a merge or rebase onto the new remote tip without
+  hand edits lints only the crates the incoming change reaches. Details:
   `docs/contributors/how-to-fix-pre-commit-issues.md`.
 - Once tests and lints pass, run the single cross-platform hook configuration
   inside the development environment (`repro exec -- prek run --files ...` on

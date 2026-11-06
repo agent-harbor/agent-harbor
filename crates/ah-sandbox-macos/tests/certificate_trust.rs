@@ -4,6 +4,8 @@
 //! Exercise Security.framework offline: curl can pass using a file CA bundle even
 //! when the Mach lookups required by SecTrust (and .NET) are denied.
 #![cfg(target_os = "macos")]
+// The failure path names the full log on stderr, as the test guidelines ask.
+#![allow(clippy::disallowed_methods)]
 
 use std::fs;
 use std::process::Command;
