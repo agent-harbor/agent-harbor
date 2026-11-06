@@ -6,8 +6,9 @@
  * TLINK-AREQ2), shaped for {@link TerminalLinkResolverDeps}.
  *
  * The one rule here is telling an answer from a failure: a `404` means "the
- * hub does not know this session" or "the workspace has no such file", which
- * the resolver caches as a "no"; anything else (a network error, a `5xx`, a
+ * hub does not know this session" or "the workspace has no such file", and a
+ * `409` that a handle is claimed by two live sessions (TLINK-AREQ9); the
+ * resolver caches either as a "no". Anything else (a network error, a `5xx`, a
  * refused step-up) is a failure, thrown so the resolver asks again later.
  *
  * `fileExists` reads `GET /sessions/{id}/files/{path}`, which the hub relays to a
@@ -45,6 +46,10 @@ function isNotFound(error: unknown): boolean {
   return error instanceof ApiClientError && error.status === 404;
 }
 
+function isAmbiguousHandle(error: unknown): boolean {
+  return error instanceof ApiClientError && error.status === 409;
+}
+
 /** The resolver's network dependencies, answered by `api`. */
 export function terminalLinkLookups(
   api: TerminalLinkApi,
@@ -52,12 +57,17 @@ export function terminalLinkLookups(
   return {
     async lookupSession(id) {
       try {
-        const session = await api.getSession(id);
+        // A handle (`<host>:<name>`) goes in the path as a segment, so its
+        // `:` and `@` are percent-encoded; a UUID is unchanged by it.
+        const session = await api.getSession(encodeURIComponent(id));
         if (!session.id) return null;
         const label = session.description?.trim();
-        return { id: session.id, ...(label ? { label } : {}) };
+        const handle = session.handle?.trim();
+        return { id: session.id, ...(label ? { label } : {}), ...(handle ? { handle } : {}) };
       } catch (error) {
-        if (isNotFound(error)) return null;
+        // `409 ambiguous_handle`: two live sessions claim the handle, so it
+        // names neither (TLINK-AREQ9); an answer, like `404`.
+        if (isNotFound(error) || isAmbiguousHandle(error)) return null;
         throw error;
       }
     },
