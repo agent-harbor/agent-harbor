@@ -40,10 +40,11 @@
  */
 
 import { describe, it, expect, vi, afterEach } from 'vitest';
-import { render, screen, cleanup } from '@solidjs/testing-library';
+import { render, screen, cleanup, fireEvent, waitFor } from '@solidjs/testing-library';
 import { createSignal } from 'solid-js';
 import type { Session } from '../../../lib/api';
 import { SessionCard } from './SessionCard';
+import { SessionCardServicesProvider } from '../../../contexts/SessionCardServicesContext';
 
 const mockApiClient = vi.hoisted(() => ({
   diffSession: vi.fn(),
@@ -853,6 +854,29 @@ describe('M7: Session Card Component Tests', () => {
       const timeElement = card.querySelector('time[datetime]');
       expect(timeElement).toBeTruthy();
       expect(timeElement!.getAttribute('datetime')).toBe('2025-01-26T10:00:00Z');
+    });
+  });
+
+  describe('Share action (WTA-AREQ9: no request of its own)', () => {
+    it('wtaareq9_share_dialog_mints_its_link_through_the_card_services', async () => {
+      const session = createSession({ agentharborfsBranchId: 'branch-7' } as Partial<Session>);
+      setupMocks({ sessions: [session] });
+      const createShare = vi.fn(async () => ({ url: 'agent-harbor://fs/from-services' }) as never);
+      render(() => (
+        <SessionCardServicesProvider services={{ createShare }}>
+          <SessionCard session={session} />
+        </SessionCardServicesProvider>
+      ));
+      fireEvent.click(screen.getByLabelText('Share task'));
+      fireEvent.click(await screen.findByTestId('share-create-button'));
+      await waitFor(() => expect(screen.getByTestId('share-url-output')).toBeTruthy());
+      expect(createShare).toHaveBeenCalledWith({
+        identifier: 'branch-7',
+        scope: 'branch',
+        ttl: '24h',
+      });
+      // The app's API client was never reached.
+      expect(mockApiClient.createAgentHarborFsShare).not.toHaveBeenCalled();
     });
   });
 });

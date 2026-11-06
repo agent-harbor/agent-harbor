@@ -284,7 +284,12 @@ impl<'a> BadgeLedgerStore<'a> {
     ) -> Result<CommitLedgerOutcome> {
         let observed_at = to_i64(commit.observed_at, "observation time")?;
         for _ in 0..LEDGER_WRITE_ATTEMPTS {
-            // 1. The same commit id.
+            // 1. The same commit id. A row recorded before its patch id was
+            // known gains it here: the patch id arrives in an event of its
+            // own after the commit event (`specs/Live-Upgrades.md` LU-AREQ7),
+            // so a replay can see the commit first. It is not copied onto this
+            // row when another row of the repository already holds it, which
+            // the unique index would refuse.
             let sql = portable(
                 self.pool,
                 r#"
@@ -292,23 +297,44 @@ impl<'a> BadgeLedgerStore<'a> {
                     first_observed_at = CASE WHEN first_observed_at > ? THEN ?
                                              ELSE first_observed_at END,
                     last_observed_at = CASE WHEN last_observed_at < ? THEN ?
-                                            ELSE last_observed_at END
+                                            ELSE last_observed_at END,
+                    patch_id_sha256 = CASE
+                        WHEN patch_id_sha256 IS NULL AND ? IS NOT NULL AND NOT EXISTS (
+                            SELECT 1 FROM badge_attributed_commits AS holder
+                            WHERE holder.user_id = ? AND holder.repo_fingerprint = ?
+                              AND holder.patch_id_sha256 = ?
+                        ) THEN ?
+                        ELSE patch_id_sha256 END
                 WHERE user_id = ? AND repo_fingerprint = ? AND commit_sha = ?
                 "#,
             )
             .await?;
+            let patch_id = commit.patch_id_sha256.as_deref();
             let touched = sqlx::query(&sql)
                 .bind(observed_at)
                 .bind(observed_at)
                 .bind(observed_at)
                 .bind(observed_at)
+                .bind(patch_id)
+                .bind(user_id)
+                .bind(&commit.repo_fingerprint)
+                .bind(patch_id)
+                .bind(patch_id)
                 .bind(user_id)
                 .bind(&commit.repo_fingerprint)
                 .bind(&commit.commit_sha)
                 .execute(self.pool)
-                .await?;
-            if touched.rows_affected() > 0 {
-                return Ok(CommitLedgerOutcome::SameCommit);
+                .await;
+            match touched {
+                Ok(done) if done.rows_affected() > 0 => {
+                    return Ok(CommitLedgerOutcome::SameCommit);
+                }
+                Ok(_) => {}
+                // Another writer gave a row of the repository this patch id
+                // meanwhile: start over, where the check sees it and leaves
+                // this row's patch id alone.
+                Err(error) if is_unique_violation(&error) => continue,
+                Err(error) => return Err(error.into()),
             }
 
             // 2. The same change under another id. Every right-hand side

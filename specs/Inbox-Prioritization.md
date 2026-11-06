@@ -491,7 +491,11 @@ Instead, the header carries two buttons immediately beside the notifications ico
 
 - **Next** opens the top item of the selector's order (excluding the one on screen)
   on its own page: the task-details page of the waiting session, focused on the
-  waiting session and scrolled to the question card; or, for an async feedback
+  waiting session and scrolled to the question card in the Activity view (a coding
+  session opens on its Terminal, where the agent's own TUI shows the question and
+  takes the answer; see
+  [TDP-AREQ4](WebUI-Task-Details-Page.md#tdp-areq4-no-instructions-card-under-the-terminal));
+  or, for an async feedback
   request with prepared content, the feedback request screen
   ([Agent-Feedback.md](Agent-Feedback.md)).
 - **Prev** walks back through the items visited in this inbox session, as before.

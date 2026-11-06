@@ -92,6 +92,19 @@ async function firstVisible(app: ElectronApplication): Promise<Visibility> {
   throw new Error('no window became visible within 30 s');
 }
 
+/** The loading page's status line in the visible window's current document, or null. */
+async function loadingStatusOnScreen(app: ElectronApplication): Promise<string | null> {
+  return app.evaluate(async ({ BrowserWindow }) => {
+    const window = BrowserWindow.getAllWindows().find(w => w.isVisible());
+    if (!window) return null;
+    // The frame's, not webContents.executeJavaScript, which waits for a
+    // pending navigation to finish.
+    return window.webContents.mainFrame.executeJavaScript(
+      'document.querySelector(\'[data-testid="app-loading-status"]\')?.textContent ?? null',
+    );
+  });
+}
+
 /** The share of sampled pixels of the visible window that are bright and bluish (the mark's dots). */
 async function markPixelShare(app: ElectronApplication): Promise<number> {
   return app.evaluate(async ({ BrowserWindow }) => {
@@ -122,10 +135,12 @@ async function assertLoadingStateThenWebui(app: ElectronApplication, name: strin
   expect(visible.uptimeMs).toBeLessThan(VISIBLE_WITHIN_MS);
   // It shows the loading page, not a blank window waiting for the WebUI.
   expect(visible.url.startsWith('data:text/html')).toBe(true);
-  const page: Page = await app.firstWindow();
-  await expect(page.getByTestId('app-loading-status')).toHaveText(
-    /Starting Agent Harbor…|Connecting…|Loading…/,
-  );
+  // Read the status from the document on screen. A Playwright locator would
+  // first wait for the WebUI navigation the app has already started (the
+  // packaged case loads WEBUI_URL at once), and the loading page is gone by then.
+  const status = await loadingStatusOnScreen(app);
+  log(name, `loading status on screen: ${JSON.stringify(status)}`);
+  expect(status).toMatch(/Starting Agent Harbor…|Connecting…|Loading…/);
   // A capture right after the window appears can come back before its first
   // frame; retry briefly (the loading page is on screen for seconds here).
   let share = 0;
@@ -137,6 +152,7 @@ async function assertLoadingStateThenWebui(app: ElectronApplication, name: strin
   expect(share).toBeGreaterThan(0.001);
 
   // The WebUI replaces it once it is ready: its top bar has rendered.
+  const page: Page = await app.firstWindow();
   await expect(page.getByRole('navigation', { name: 'Primary' })).toBeVisible({ timeout: 30_000 });
   const ready = await app.evaluate(() => Math.round(process.uptime() * 1000));
   log(name, `WebUI top bar at main-process uptime ${ready} ms`);

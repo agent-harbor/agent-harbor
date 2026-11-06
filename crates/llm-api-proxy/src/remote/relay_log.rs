@@ -160,6 +160,12 @@ pub struct TunnelEvent {
     /// What went wrong, in more detail than the code (a dial error), never a
     /// secret.
     pub detail: Option<String>,
+    /// The refusal's cause in a few words: the step that failed and the OS
+    /// error class (`No route to host (EHOSTUNREACH)`), without addresses
+    /// (decision Q115). The detail can be cut at [`MAX_FIELD_CHARS`] before
+    /// its last failure; the cause cannot. It is what the end-of-session
+    /// line counts refusals by, beside the host and the code.
+    pub cause: Option<String>,
 }
 
 impl TunnelEvent {
@@ -174,7 +180,14 @@ impl TunnelEvent {
             status,
             code: None,
             detail: None,
+            cause: None,
         }
+    }
+
+    /// This event with a cause ([`TunnelEvent::cause`]).
+    pub fn cause(mut self, cause: impl Into<String>) -> Self {
+        self.cause = Some(loggable(&cause.into()));
+        self
     }
 
     /// This event with the target's host.
@@ -211,6 +224,7 @@ impl TunnelEvent {
             "outcome": if self.refused() { "refused" } else { "tunnelled" },
             "status": self.status,
             "code": self.code,
+            "cause": self.cause,
             "detail": self.detail,
         })
         .to_string()
@@ -222,7 +236,25 @@ impl TunnelEvent {
 #[derive(Default)]
 pub struct TunnelLog {
     file: OnceLock<(PathBuf, Mutex<LogFile>)>,
-    refusals: Mutex<BTreeMap<(String, String), usize>>,
+    /// Refusals by `(host or target, code, cause)`.
+    refusals: Mutex<BTreeMap<RefusalKey, usize>>,
+}
+
+/// What the tally counts refusals by: the host (or target), the code and the
+/// cause (empty when the event has none).
+type RefusalKey = (String, String, String);
+
+/// One entry of the tally ([`TunnelLog::refusals`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefusalCount {
+    /// The host, or the target when the request named no host.
+    pub host: String,
+    /// The refusal's code.
+    pub code: String,
+    /// Its cause, when it had one ([`TunnelEvent::cause`]).
+    pub cause: Option<String>,
+    /// How many refusals.
+    pub count: usize,
 }
 
 impl std::fmt::Debug for TunnelLog {
@@ -275,19 +307,25 @@ impl TunnelLog {
                 route = event.route.as_str(),
                 status = event.status,
                 code = %code,
+                cause = %event.cause.as_deref().unwrap_or(""),
                 detail = %detail,
                 "device relay: refused a request"
             );
             let key = (
                 event.host.clone().unwrap_or_else(|| event.target.clone()),
                 event.code.clone().unwrap_or_else(|| format!("status {}", event.status)),
+                event.cause.clone().unwrap_or_default(),
             );
             let mut refusals =
                 self.refusals.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let key = if refusals.contains_key(&key) || refusals.len() < MAX_TALLIED_REFUSALS {
                 key
             } else {
-                (OTHER_REFUSALS.0.to_string(), OTHER_REFUSALS.1.to_string())
+                (
+                    OTHER_REFUSALS.0.to_string(),
+                    OTHER_REFUSALS.1.to_string(),
+                    String::new(),
+                )
             };
             *refusals.entry(key).or_default() += 1;
         } else {
@@ -336,29 +374,67 @@ impl TunnelLog {
         }
     }
 
-    /// The refusals recorded so far: `(host or target, code, count)`, by host.
-    pub fn refusals(&self) -> Vec<(String, String, usize)> {
-        self.refusals
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .iter()
-            .map(|((host, code), count)| (host.clone(), code.clone(), *count))
+    /// The refusals recorded so far, most frequent first: hosts by their
+    /// total, and within a host its `(code, cause)` pairs by their count
+    /// (ties by name, so the order is stable).
+    pub fn refusals(&self) -> Vec<RefusalCount> {
+        let tally = self.refusals.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut host_totals: BTreeMap<&str, usize> = BTreeMap::new();
+        for ((host, _, _), count) in tally.iter() {
+            *host_totals.entry(host.as_str()).or_default() += count;
+        }
+        let mut entries: Vec<(&RefusalKey, usize)> =
+            tally.iter().map(|(key, count)| (key, *count)).collect();
+        entries.sort_by(|(a, a_count), (b, b_count)| {
+            host_totals[b.0.as_str()]
+                .cmp(&host_totals[a.0.as_str()])
+                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| b_count.cmp(a_count))
+                .then_with(|| a.cmp(b))
+        });
+        entries
+            .into_iter()
+            .map(|((host, code, cause), count)| RefusalCount {
+                host: host.clone(),
+                code: code.clone(),
+                cause: (!cause.is_empty()).then(|| cause.clone()),
+                count,
+            })
             .collect()
     }
 
     /// The line the relay prints once the agent has exited, when it refused
     /// anything: how many requests, which hosts and why, and where the log
     /// is. `None` when nothing was refused.
+    ///
+    /// Each host is named once, followed by its refusals counted by code and
+    /// cause, most frequent first (decision Q115), for example
+    /// `api.anthropic.com: 254 remote_relay_proxy_unreachable (No route to
+    /// host (EHOSTUNREACH)), 1 remote_relay_proxy_lookup_failed (…)`. Before
+    /// Q115 the entries were in the order of their codes' names, so a single
+    /// lookup failure was named before 254 unreachable dials and read as the
+    /// cause of all of them.
     pub fn summary_line(&self) -> Option<String> {
         let refusals = self.refusals();
         if refusals.is_empty() {
             return None;
         }
-        let total: usize = refusals.iter().map(|(_, _, count)| count).sum();
-        let mut named: Vec<String> = refusals
-            .iter()
-            .take(SUMMARY_NAMED_REFUSALS)
-            .map(|(host, code, count)| format!("{host} ({code}) x{count}"))
+        let total: usize = refusals.iter().map(|refusal| refusal.count).sum();
+        let named_count = refusals.len().min(SUMMARY_NAMED_REFUSALS);
+        let mut hosts: Vec<(String, Vec<String>)> = Vec::new();
+        for refusal in &refusals[..named_count] {
+            let entry = match &refusal.cause {
+                Some(cause) => format!("{} {} ({cause})", refusal.count, refusal.code),
+                None => format!("{} {}", refusal.count, refusal.code),
+            };
+            match hosts.last_mut() {
+                Some((host, entries)) if *host == refusal.host => entries.push(entry),
+                _ => hosts.push((refusal.host.clone(), vec![entry])),
+            }
+        }
+        let mut named: Vec<String> = hosts
+            .into_iter()
+            .map(|(host, entries)| format!("{host}: {}", entries.join(", ")))
             .collect();
         if refusals.len() > SUMMARY_NAMED_REFUSALS {
             named.push(format!(
@@ -368,7 +444,7 @@ impl TunnelLog {
         }
         let mut line = format!(
             "[llm-api-proxy] device relay: refused {total} request(s) the agent made: {}",
-            named.join(", ")
+            named.join("; ")
         );
         if let Some(path) = self.path() {
             line.push_str(&format!("; every tunnel is logged in {}", path.display()));
@@ -507,11 +583,12 @@ mod tests {
         }
         let refusals = log.refusals();
         assert_eq!(refusals.len(), MAX_TALLIED_REFUSALS + 1);
-        assert!(refusals.contains(&(
-            OTHER_REFUSALS.0.to_string(),
-            OTHER_REFUSALS.1.to_string(),
-            50
-        )));
+        assert!(refusals.contains(&RefusalCount {
+            host: OTHER_REFUSALS.0.to_string(),
+            code: OTHER_REFUSALS.1.to_string(),
+            cause: None,
+            count: 50
+        }));
     }
 
     /// The file is not opened through a symbolic link, is made owner-only in
@@ -617,16 +694,17 @@ mod tests {
         assert_eq!(lines[1]["detail"], "connection refused");
         assert_eq!(
             log.refusals(),
-            vec![(
-                "statsig.example.test".to_string(),
-                "remote_relay_tunnel_failed".to_string(),
-                2
-            )]
+            vec![RefusalCount {
+                host: "statsig.example.test".to_string(),
+                code: "remote_relay_tunnel_failed".to_string(),
+                cause: None,
+                count: 2
+            }]
         );
         let summary = log.summary_line().expect("a refusal was recorded");
         assert!(summary.contains("refused 2 request(s)"), "{summary}");
         assert!(
-            summary.contains("statsig.example.test (remote_relay_tunnel_failed) x2"),
+            summary.contains("statsig.example.test: 2 remote_relay_tunnel_failed;"),
             "{summary}"
         );
         assert!(summary.contains(&path.display().to_string()), "{summary}");
@@ -636,6 +714,97 @@ mod tests {
             let mode = std::fs::metadata(&path).expect("meta").permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    /// Decision Q115: the end-of-session line counts each host's refusals by
+    /// code and cause, most frequent first. The fleet's line for one session
+    /// held 1 `remote_relay_proxy_lookup_failed` and 254
+    /// `remote_relay_proxy_unreachable` for the same host; before Q115 the
+    /// single lookup failure came first (the codes' alphabetical order) and
+    /// was read as the cause of all 255.
+    #[test]
+    fn the_summary_puts_the_most_frequent_cause_first() {
+        let log = TunnelLog::default();
+        let refuse = |host: &str, code: &str, cause: &str| {
+            log.record(
+                &TunnelEvent::new(
+                    "CONNECT",
+                    &format!("{host}:443"),
+                    TunnelRoute::RemoteProxy,
+                    502,
+                )
+                .host(host)
+                .code(code)
+                .cause(cause),
+            );
+        };
+        refuse(
+            "api.anthropic.com",
+            "remote_relay_proxy_lookup_failed",
+            "proxy lookup failed: Too many open files in system (ENFILE)",
+        );
+        for _ in 0..254 {
+            refuse(
+                "api.anthropic.com",
+                "remote_relay_proxy_unreachable",
+                "No route to host (EHOSTUNREACH)",
+            );
+        }
+        for _ in 0..3 {
+            refuse(
+                "a-first-by-name.example.com",
+                "remote_relay_proxy_unreachable",
+                "No route to host (EHOSTUNREACH)",
+            );
+        }
+        let summary = log.summary_line().expect("summary");
+        assert!(
+            summary.ends_with(
+                "refused 258 request(s) the agent made: api.anthropic.com: 254 \
+                 remote_relay_proxy_unreachable (No route to host (EHOSTUNREACH)), 1 \
+                 remote_relay_proxy_lookup_failed (proxy lookup failed: Too many open files in \
+                 system (ENFILE)); a-first-by-name.example.com: 3 remote_relay_proxy_unreachable \
+                 (No route to host (EHOSTUNREACH))"
+            ),
+            "{summary}"
+        );
+        let refusals = log.refusals();
+        assert_eq!(refusals[0].count, 254);
+        assert_eq!(
+            refusals[0].cause.as_deref(),
+            Some("No route to host (EHOSTUNREACH)")
+        );
+    }
+
+    /// The cause is a field of the file's line too, so a detail cut at
+    /// [`MAX_FIELD_CHARS`] does not lose the error class.
+    #[test]
+    fn the_file_records_the_cause_beside_a_long_detail() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = dir.path().join(TUNNEL_LOG_FILE_NAME);
+        let log = TunnelLog::default();
+        log.open_file(&path).expect("open");
+        log.record(
+            &TunnelEvent::new(
+                "CONNECT",
+                "api.anthropic.com:443",
+                TunnelRoute::RemoteProxy,
+                502,
+            )
+            .host("api.anthropic.com")
+            .code("remote_relay_proxy_lookup_failed")
+            .cause("proxy lookup failed: x; last working address: Too many open files (EMFILE)")
+            .detail("d".repeat(1000)),
+        );
+        let line: serde_json::Value = serde_json::from_str(
+            std::fs::read_to_string(&path).expect("read").lines().next().expect("a line"),
+        )
+        .expect("json");
+        assert_eq!(line["detail"].as_str().map(str::len), Some(MAX_FIELD_CHARS));
+        assert!(
+            line["cause"].as_str().is_some_and(|cause| cause.ends_with("(EMFILE)")),
+            "{line}"
+        );
     }
 
     #[test]

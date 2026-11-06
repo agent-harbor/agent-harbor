@@ -27,7 +27,7 @@
 use ah_analytics::PublicBadgeRollup;
 use ah_badge_attribution::{
     CommitStats, Inventory, PullRequestAttribution, RepoFingerprints, commit_event,
-    inventory_event, pull_request_event,
+    commit_patch_id_event, inventory_event, pull_request_event,
 };
 use ah_domain_types::telemetry_badge::{
     BadgeWindow, TelemetryBadgeConfig, TelemetryBadgeVisibility,
@@ -110,6 +110,17 @@ fn commit(id: char, patch: char, lines: (u64, u64)) -> CommitStats {
         doc_lines_delta: 0,
         patch_id_sha256: Some(std::iter::repeat_n(patch, 64).collect()),
     }
+}
+
+/// The `SessionGitCommitPatchId` event producers emit after [`commit_event`]'s
+/// event for a commit with a patch.
+fn patch_id_event(
+    session_id: &str,
+    fingerprints: &RepoFingerprints,
+    commit: &CommitStats,
+    at: u64,
+) -> SessionEvent {
+    commit_patch_id_event(session_id, fingerprints, commit, at).expect("the commit has a patch")
 }
 
 fn llm(input: u64, output: u64, cached: u64, at: u64) -> SessionEvent {
@@ -236,7 +247,9 @@ async fn test_telemetry_badge_config_default_off_and_category_redaction() {
     let first = session_with_events(&store, Some(task_id), SessionStatus::Completed, |id| {
         vec![
             commit_event(id, &widgets, &commit('1', 'd', (10, 2)), at),
+            patch_id_event(id, &widgets, &commit('1', 'd', (10, 2)), at),
             commit_event(id, &widgets, &commit('2', 'e', (5, 0)), at),
+            patch_id_event(id, &widgets, &commit('2', 'e', (5, 0)), at),
             pull_request_event(
                 id,
                 &PullRequestAttribution {
@@ -274,7 +287,9 @@ async fn test_telemetry_badge_config_default_off_and_category_redaction() {
     let second = session_with_events(&store, Some(task_id), SessionStatus::Running, |id| {
         vec![
             commit_event(id, &widgets, &commit('3', 'd', (10, 2)), at + 60),
+            patch_id_event(id, &widgets, &commit('3', 'd', (10, 2)), at + 60),
             commit_event(id, &widgets, &commit('2', 'e', (5, 0)), at + 60),
+            patch_id_event(id, &widgets, &commit('2', 'e', (5, 0)), at + 60),
         ]
     })
     .await;
@@ -282,6 +297,7 @@ async fn test_telemetry_badge_config_default_off_and_category_redaction() {
     let foreign = session_with_events(&store, None, SessionStatus::Completed, |id| {
         vec![
             commit_event(id, &fingerprints('c'), &commit('9', 'c', (999, 999)), at),
+            patch_id_event(id, &fingerprints('c'), &commit('9', 'c', (999, 999)), at),
             llm(77_777, 0, 0, at),
         ]
     })
@@ -475,9 +491,12 @@ async fn analytics_endpoint_counts_a_session_s_badge_attribution() {
     let session_id = session_with_events(store, None, SessionStatus::Completed, |id| {
         vec![
             commit_event(id, &widgets, &commit('1', 'd', (10, 2)), at),
+            patch_id_event(id, &widgets, &commit('1', 'd', (10, 2)), at),
             // The command trace and the finalization both recorded it.
             commit_event(id, &widgets, &commit('1', 'd', (10, 2)), at + 1),
+            patch_id_event(id, &widgets, &commit('1', 'd', (10, 2)), at + 1),
             commit_event("another-session", &widgets, &commit('2', 'e', (99, 99)), at),
+            patch_id_event("another-session", &widgets, &commit('2', 'e', (99, 99)), at),
             SessionEvent::session_deep_research_completed(
                 id,
                 DeepResearchProvider::Perplexity,

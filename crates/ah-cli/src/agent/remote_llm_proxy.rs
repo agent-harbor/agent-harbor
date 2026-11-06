@@ -1513,6 +1513,10 @@ pub async fn prepare_agent_command(
         }
     }
     let out_dir = crate::agent_launchers::request_capture_out_dir(agent_software, &session_id);
+    // Created owner-only before anything is written into it (a held login's
+    // placeholder, cursor-agent's configuration), decision Q115.
+    llm_api_proxy::capture_dir::create_private_dir_all(&out_dir)
+        .with_context(|| format!("create the launch's directory {}", out_dir.display()))?;
     // The session home, for an agent whose login lives in it.
     let session_home = config.uses_isolated_home().then(|| config.home_dir.clone());
     // Claude Code's placeholder lives in a directory of its own (its
@@ -2086,7 +2090,7 @@ fn wrap_in_relay(
         credential_shim,
         bridged,
     } = placeholder;
-    std::fs::create_dir_all(out_dir)
+    llm_api_proxy::capture_dir::create_private_dir_all(out_dir)
         .with_context(|| format!("create the relay's directory {}", out_dir.display()))?;
     // The relay and the agent read the CA from the launch's directory, which
     // every substrate makes visible; the relay re-checks its fingerprint.

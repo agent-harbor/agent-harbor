@@ -22,6 +22,7 @@ import type { SessionsResponse, TasksResponse } from '../../lib/server-data.js';
 import type { RepositoryCatalog } from '../../state/repository-catalog';
 import type {
   SessionDiffRead,
+  SessionShareCreate,
   SessionEventsSubscribe,
 } from '../../contexts/SessionCardServicesContext';
 
@@ -73,6 +74,8 @@ export interface DashboardServices {
   events?: SessionEventsSubscribe;
   /** A finished session card's change summary read. */
   diffSession?: SessionDiffRead;
+  /** The share dialog's link minting. */
+  createShare?: SessionShareCreate;
 }
 
 /** Builds a route's services. Called once, in the route's component body. */

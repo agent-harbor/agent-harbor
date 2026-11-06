@@ -137,6 +137,19 @@ In the Terminal view the Instructions Card is not rendered.
   test id is absent in Terminal and present with the same draft in Activity.
   A Playwright test checks the terminal element's bottom edge reaches the
   footer edge.
+- _Questions:_ the Terminal is the default view of every coding session, a
+  session that waits on a question included (decided 2026-11-05 by the manager:
+  "keep Terminal as the default, questions included"). With the terminal
+  displayed the agent's native TUI owns input, its own question menu or input
+  box, so a question is answered in the terminal and the page makes no special
+  case that opens on Activity for a waiting session. The structured question
+  card lives in the Activity view and is there when the viewer chooses it. If the
+  operator later wants waiting questions to open on Activity, it is a one-line
+  change of the default in `centerViewFor` (`viewmodel/center-view-vm.ts`).
+  _Observed:_ a Playwright test against a real daemon and a real session on a
+  PTY: the page opens on the Terminal without a click, a stand-in agent asks its
+  question in its TUI, the answer is typed into the terminal and the agent
+  receives it, and the Instructions Card offers no second input.
 
 ### TDP-AREQ5: Priority is a light with a menu in the top bar
 
@@ -486,16 +499,22 @@ and ViewModel be shared by production and Storybook
 WTA-AREQ3 to WTA-AREQ9). What the `Pages/TaskDetailsPage` story already shows,
 checked in `stories/Pages.stories.tsx` on 2026-11-05:
 
-| Requirement                            | In the story today                                                          | Status after adoption                                                            |
-| -------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| TDP-AREQ2 one top bar                  | One header row: toggle, account menu, one breadcrumb, inbox, search, toggle | Closed by adopting the story header in the shared View                           |
-| TDP-AREQ3 story is reference           | It is the reference                                                         | Closed by WTA-AREQ8 (the story becomes the production View)                      |
-| TDP-AREQ6, 8 menu                      | No hamburger; the account menu holds account items                          | Open: the hamburger menu (built) joins the shared header                         |
-| TDP-AREQ9 chip overlap                 | The overlap is in the story itself (the operator saw it)                    | Open: the fix lands once, in the shared header; its test runs on the story too   |
-| TDP-AREQ5 priority light               | No priority control at all                                                  | Open                                                                             |
-| TDP-AREQ7 activity strip               | No timeline scrubber in the page story                                      | Open                                                                             |
-| TDP-AREQ4, 10, 11 terminal             | No terminal in the page story                                               | Open: built in the live page (AREQ4 and AREQ11 done), moved into the shared View |
-| TDP-AREQ1, 12, 13, 14 Next and sidebar | No inbox strip, Next or live session list                                   | Open: live behaviour, built in the shared View's ViewModel                       |
+| Requirement                                         | In the story on 2026-11-05          | Status on 2026-11-06                                                                                                                                                                                 |
+| --------------------------------------------------- | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| TDP-AREQ1 instant Next                              | No inbox strip or Next              | **Closed.** Warm pages, hidden and inert, mounted beside the page on screen; passes in a real browser (one frame, no request, same element). The warm terminal follows and takes input when shown    |
+| TDP-AREQ2 one top bar                               | One header row                      | **Closed.** One control row and one info row, one breadcrumb, no global navbar on the page                                                                                                           |
+| TDP-AREQ3 story is the reference                    | It is the reference                 | **Closed.** The story renders the production View; a parity test fails if they differ                                                                                                                |
+| TDP-AREQ4 no card under the terminal                | No terminal                         | **Closed.** The card is hidden and inert in Terminal and back in Activity, a question is answered in the terminal, and the terminal's bottom edge is the footer's top edge (real daemon)             |
+| TDP-AREQ5 priority light                            | No priority control                 | **Closed.** The light, its menu and the keys 1 to 4 are in the shared header                                                                                                                         |
+| TDP-AREQ6, 8 menu                                   | No hamburger                        | **Closed.** The hamburger menu holds every destination in the shared header; the portal navigation spec follows it                                                                                   |
+| TDP-AREQ7 activity strip                            | No timeline scrubber                | **Open.** Not started: the idle spans, the nearest-event lookup and the popup                                                                                                                        |
+| TDP-AREQ9 chip overlap                              | The overlap was in the story itself | **Closed.** No header control overlaps at 360, 768, 1280 and 1920 px, checked on the story in a real browser                                                                                         |
+| TDP-AREQ10 sidebars and the terminal                | No terminal                         | **Closed.** The font is fixed, the pane follows its column, the viewer's cols by rows are reported; checked on a real session                                                                        |
+| TDP-AREQ11 view switch                              | No terminal                         | **Closed.** Same xterm, socket and timeline nodes in a component test, and in a real browser three round trips create no WebSocket and bring back the same nodes                                     |
+| TDP-AREQ12 sessions list never empties              | No live session list                | **Closed.** The last good list survives refused and failed reads with a stale notice and Retry (component tests), and after fifty rapid Next presses the sidebar still lists its sessions (real app) |
+| TDP-AREQ13 highlight follows the route              | No live session list                | **Closed.** The highlight is derived from the route parameter and moves with it (component test); after fifty presses the current item is the one the URL names (real app)                           |
+| TDP-AREQ14 Next is a route change                   | No Next                             | **Closed.** Next is a client-side route change: forty presses are one document load, checked in a real app                                                                                           |
+| TDP-AREQ15 no infinite animation under the terminal | No terminal                         | **Open.** The scoped CSS rule is in; the terminal cursor blink and the bench job with the 15 ms budget are the terminal work's                                                                       |
 
 So adoption closes the header composition (`AREQ2`, `AREQ3`) and removes the
 second implementation that let the designs drift; everything the story does not

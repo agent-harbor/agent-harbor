@@ -88,19 +88,20 @@ static REFUSAL_WRITTEN: AtomicBool = AtomicBool::new(false);
 
 /// The veto's configuration, or `None` when this process is not running under
 /// it. Read from the environment on first use and latched for the lifetime of
-/// the process.
+/// the process. The shim's constructor makes that first use, so an exec hook
+/// in a forked child finds it latched instead of initialising it there.
 pub fn config() -> Option<&'static VetoConfig> {
     CONFIG
         .get_or_init(|| {
-            let enabled = std::env::var(EXEC_VETO_ENV)
+            let enabled = crate::fork_window::var(EXEC_VETO_ENV)
                 .map(|value| veto_enabled_by(&value))
                 .unwrap_or(false);
             if !enabled {
                 return None;
             }
-            let socket_path = std::env::var(crate::core::ENV_SOCKET).ok().filter(|p| !p.is_empty());
-            let timeout = std::env::var(EXEC_VETO_TIMEOUT_ENV)
-                .ok()
+            let socket_path =
+                crate::fork_window::var(crate::core::ENV_SOCKET).filter(|p| !p.is_empty());
+            let timeout = crate::fork_window::var(EXEC_VETO_TIMEOUT_ENV)
                 .and_then(|value| value.trim().parse::<u64>().ok())
                 .filter(|millis| *millis > 0)
                 .map_or(DEFAULT_EXEC_VETO_TIMEOUT, Duration::from_millis);
@@ -110,7 +111,7 @@ pub fn config() -> Option<&'static VetoConfig> {
                 // empty path keeps that path through the same code.
                 socket_path: socket_path.unwrap_or_default(),
                 timeout,
-                session_id: std::env::var("AH_SESSION_ID")
+                session_id: crate::fork_window::var("AH_SESSION_ID")
                     .map(String::into_bytes)
                     .unwrap_or_default(),
             })

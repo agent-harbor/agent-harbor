@@ -144,6 +144,7 @@ export function createDefaultDashboardServices(): DashboardServices {
     data: { tasks, sessions, drafts, agents },
     events: subscribeToSession,
     diffSession: id => apiClient.diffSession(id),
+    createShare: request => apiClient.createAgentHarborFsShare(request),
     ...(repositoryCatalog ? { repositoryCatalog } : {}),
     // Gate the EXPERIMENTAL plugin inbox surface on `experimental.plugins`. Off by
     // default in every deployment: with the flag off no plugin inbox runtime is
@@ -226,6 +227,7 @@ export function createCsrDashboardServices(): DashboardServices {
     data: { tasks, sessions, drafts, agents },
     events: subscribeToSession,
     diffSession: id => apiClient.diffSession(id),
+    createShare: request => apiClient.createAgentHarborFsShare(request),
     ...(repositoryCatalog ? { repositoryCatalog } : {}),
     teams: {
       allowAll: false,
@@ -272,6 +274,7 @@ export function createSsrDashboardServices(): DashboardServices {
     data: { tasks, sessions, drafts },
     events: subscribeToSession,
     diffSession: id => apiClient.diffSession(id),
+    createShare: request => apiClient.createAgentHarborFsShare(request),
     teams: {
       allowAll: true,
       options: () => (teams() ?? []).map(team => ({ id: team.teamId ?? '', label: team.label })),

@@ -89,6 +89,7 @@ function SessionCardServices(props: { vm: DashboardPageVM; children: JSX.Element
       services={{
         ...(props.vm.events ? { subscribe: props.vm.events } : {}),
         ...(props.vm.diffSession ? { diffSession: props.vm.diffSession } : {}),
+        ...(props.vm.createShare ? { createShare: props.vm.createShare } : {}),
       }}
     >
       {props.children}

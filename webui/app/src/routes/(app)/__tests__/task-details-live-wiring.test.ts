@@ -223,15 +223,13 @@ describe('Task details live wiring', () => {
       'task-details-mobile-activity-priority',
       [
         `route=${routePath}`,
-        `scrubber_secondary=${source.includes('class="hidden border-b border-bdr px-3 py-3 sm:block"')}`,
+        `strip_secondary=${source.includes('class="hidden px-0 sm:block"')}`,
         `composer_secondary=${source.includes("'hidden sm:block': centerView() !== 'terminal'")}`,
         `activity_still_flex=${source.includes('class="min-h-0 flex-1"')}`,
       ].join('\n'),
     );
 
-    expect(source, `log: ${logPath}`).toContain(
-      'class="hidden border-b border-bdr px-3 py-3 sm:block"',
-    );
+    expect(source, `log: ${logPath}`).toContain('class="hidden px-0 sm:block"');
     expect(source, `log: ${logPath}`).toContain("'hidden sm:block': centerView() !== 'terminal'");
     expect(source, `log: ${logPath}`).toContain('class="min-h-0 flex-1"');
   });

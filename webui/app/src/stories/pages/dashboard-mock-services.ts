@@ -23,6 +23,7 @@ import type { SessionsResponse, TasksResponse } from '../../lib/server-data.js';
 import type { AgentsResponse, DashboardServices } from '../../pages/dashboard/services';
 import type {
   SessionDiffRead,
+  SessionShareCreate,
   SessionEventsSubscribe,
 } from '../../contexts/SessionCardServicesContext';
 import { mockSession } from '../fixtures/task-details';
@@ -37,6 +38,8 @@ export interface DashboardFixture {
   events?: SessionEventsSubscribe;
   /** A finished session card's change summary; the default is a small one. */
   diffSession?: SessionDiffRead;
+  /** The share dialog's link minting; the default mints a fixed link. */
+  createShare?: SessionShareCreate;
   /** Offered when the fixture has teams (the switcher). */
   teams?: NonNullable<DashboardServices['teams']>;
   /** Offered when the fixture turns the plugin inbox on. */
@@ -166,6 +169,8 @@ export function createMockDashboardServices(
     diffSession:
       fixture.diffSession ??
       (async () => ({ filesChanged: 3, linesAdded: 42, linesRemoved: 18 }) as never),
+    createShare:
+      fixture.createShare ?? (async () => ({ url: 'agent-harbor://fs/story-share' }) as never),
     ...(fixture.teams ? { teams: fixture.teams } : {}),
     ...(fixture.pluginInbox ? { pluginInbox: fixture.pluginInbox } : {}),
   };

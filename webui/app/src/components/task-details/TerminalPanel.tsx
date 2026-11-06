@@ -519,13 +519,16 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         props.onViewerSize?.(size);
       };
       let fitObserver: ResizeObserver | undefined;
+      // The pending resize frame: cancelled on dispose so it cannot report after the viewer is gone.
+      let fitFrame = 0;
       if (typeof ResizeObserver !== 'undefined') {
-        fitObserver = new ResizeObserver(() =>
-          requestAnimationFrame(() => {
+        fitObserver = new ResizeObserver(() => {
+          cancelAnimationFrame(fitFrame);
+          fitFrame = requestAnimationFrame(() => {
             reportViewerSize();
             paneResized();
-          }),
-        );
+          });
+        });
         fitObserver.observe(host);
       }
       // An interactive terminal is ready to type into as soon as it shows.
@@ -834,6 +837,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       cleanup = () => {
         closedForGood = true;
         fitObserver?.disconnect();
+        cancelAnimationFrame(fitFrame);
         reporter.dispose();
         host.removeEventListener('focusin', onActivity);
         host.removeEventListener('pointerdown', onActivity);

@@ -516,15 +516,28 @@ fn rebased_and_cherry_picked_commits_keep_their_patch_id() {
         None
     );
 
-    // The event carries the digest, never the raw `git patch-id` output.
+    // The commit's events are the commit, in the layout older builds
+    // decode, then its patch id as the digest, never the raw `git patch-id`
+    // output (`specs/Live-Upgrades.md` LU-AREQ7).
     let fingerprints = RepoFingerprints {
         repo: "a".repeat(64),
         project: "b".repeat(64),
     };
-    let SessionEvent::SessionGitCommitAttributed(event) =
-        ah_badge_attribution::commit_event("ses", &fingerprints, &rebased_stats, 4_000)
+    let events = ah_badge_attribution::commit_events("ses", &fingerprints, &rebased_stats, 4_000);
+    let [
+        SessionEvent::SessionGitCommitAttributed(commit),
+        SessionEvent::SessionGitCommitPatchId(patch_id),
+    ] = events.as_slice()
     else {
-        panic!("a commit event");
+        panic!("a commit event, then its patch id: {events:?}");
     };
-    assert_eq!(event.patch_id_sha256, patch.as_bytes());
+    assert_eq!(patch_id.commit_sha, commit.commit_sha);
+    assert_eq!(patch_id.repo_fingerprint, commit.repo_fingerprint);
+    assert_eq!(patch_id.patch_id_sha256, patch.as_bytes());
+    let merge_stats = git::commit_stats(&repo, &merge).expect("merge");
+    assert_eq!(
+        ah_badge_attribution::commit_events("ses", &fingerprints, &merge_stats, 4_000).len(),
+        1,
+        "a commit without a patch has no patch id event"
+    );
 }

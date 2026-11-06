@@ -287,6 +287,52 @@ async fn commit_ledger(log: &mut TestLog, db: &Database) {
     assert_eq!(ledger.commits(&bob).await.unwrap().len(), 1);
 }
 
+/// A commit first recorded without its patch id gains it later: the patch id
+/// travels in an event of its own after the commit event
+/// (`specs/Live-Upgrades.md` LU-AREQ7), so a materialization can run between
+/// the two, and a build that predates patch ids never sends it. Once known, the
+/// patch id lets a rebase of that commit match it by change.
+async fn late_patch_id(log: &mut TestLog, db: &Database) {
+    let ledger = BadgeLedgerStore::new(db.pool());
+    let alice = user();
+    let bare = commit("s1", 'a', '1', None, (10, 3), 1_000);
+    assert_eq!(
+        ledger.record_commit(&alice, &bare).await.unwrap(),
+        CommitLedgerOutcome::Counted
+    );
+    let with_patch = commit("s1", 'a', '1', Some('p'), (10, 3), 1_000);
+    assert_eq!(
+        ledger.record_commit(&alice, &with_patch).await.unwrap(),
+        CommitLedgerOutcome::SameCommit
+    );
+    let rebased = commit("s2", 'a', '2', Some('p'), (10, 3), 2_000);
+    assert_eq!(
+        ledger.record_commit(&alice, &rebased).await.unwrap(),
+        CommitLedgerOutcome::SameChange,
+        "the late patch id was kept, so the rebase is the same change"
+    );
+
+    // A patch id another row of the repository already holds is not copied
+    // onto a second row, which the unique index would refuse.
+    let other = commit("s3", 'a', '3', None, (1, 0), 3_000);
+    assert_eq!(
+        ledger.record_commit(&alice, &other).await.unwrap(),
+        CommitLedgerOutcome::Counted
+    );
+    let clash = commit("s3", 'a', '3', Some('p'), (1, 0), 3_000);
+    assert_eq!(
+        ledger.record_commit(&alice, &clash).await.unwrap(),
+        CommitLedgerOutcome::SameCommit
+    );
+    let rows = ledger.commits(&alice).await.unwrap();
+    log.record(format!("late patch id ledger: {rows:#?}"));
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        rows.iter().filter(|row| row.patch_id_sha256 == Some(hex('p'))).count(),
+        1
+    );
+}
+
 /// The request ledger: opened then merged folds into one row; an update of a
 /// request no session opened is not admitted; heads move to the newest.
 async fn request_ledger(log: &mut TestLog, db: &Database) {
@@ -435,6 +481,7 @@ async fn concurrent_commit_writers(log: &mut TestLog, db: &Database) {
 async fn all(log: &mut TestLog, db: &Database) {
     settings(log, db).await;
     commit_ledger(log, db).await;
+    late_patch_id(log, db).await;
     concurrent_commit_writers(log, db).await;
     request_ledger(log, db).await;
     user_sessions(db).await;

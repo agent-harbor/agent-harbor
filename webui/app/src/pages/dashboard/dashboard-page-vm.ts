@@ -46,6 +46,7 @@ export function createDashboardPageVM(services: DashboardServices) {
     repositoryCatalog: services.repositoryCatalog,
     events: services.events,
     diffSession: services.diffSession,
+    createShare: services.createShare,
     pluginInbox: services.pluginInbox,
     /** The team switcher's state, or `undefined` when there is nothing to switch. */
     teamSwitcher: createMemo(() => {

@@ -4,7 +4,7 @@
   :PROPERTIES:
   :next_steps: M1 is in place (enforcement check, allowlist, structural signature). M2 extracts the task details page, M3 the dashboard, M4 re-evaluates the task details requirements.
   :last_updated: 2026-11-05
-  :current_milestone: M1
+  :current_milestone: M4
   :END:
 
 * Introduction
@@ -41,14 +41,14 @@
 
 ** M1: Enforcement check and parity harness, red first
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
     - [x] page-architecture test with the three rules, the shrink-only allowlist and one failing fixture per rule
     - [x] The structural signature of the DOM with its negative controls
-    - [ ] PageServicesProvider (arrives with the first page View, M2)
+    - [x] The services provider (TaskDetailsServicesProvider and DashboardServicesProvider, each with the live implementation as the default)
 
 *** Verification
     - test_name: wta_areq6_route_rule_fails_on_a_route_that_calls_services
@@ -124,7 +124,7 @@
 
 ** M3: Dashboard page View and ViewModel
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M1
    :END:
 
@@ -136,7 +136,7 @@
     - [x] S3c: the draft card's repository and branch selectors, Arena and model chips kept deliberately and restyled to the compact look
     - [x] S3d: the Pages/Dashboard story renders DashboardPageView (Default and Empty, over a fixture with activity, a paused session awaiting input and finished sessions); the hand-composed DashboardPage story is deleted from Pages.stories.tsx (1048 to 850 lines) and the parity test passes
     - [x] S3e: the Linux visual-regression baselines of the UI slice 3 and the task details page changed (task feed light and dark, mobile and tablet, draft card, active and completed session card, keyboard selection, save status, session details) are regenerated from the real production page. Still to do on their own platforms: the macOS and Windows baselines of the same ten tests. The toast, footer and diff-viewer baselines were already stale on Linux before this work and are left as they are
-    - [ ] S4: each TDP and WTA requirement that names the dashboard is re-evaluated; the dashboard routes left the allowlist with S1, and Pages.stories.tsx stays on it for the other pages it still hand-composes
+    - [x] S4: each TDP and WTA requirement that names the dashboard is re-evaluated (the table in WebUI-Task-Details-Page.md, 2026-11-06); the dashboard routes left the allowlist with S1, and Pages.stories.tsx stays on it for the other pages it still hand-composes
 
 *** Verification
     - test_name: wta_areq9_dashboard_view_model_reads_only_through_its_services
@@ -198,13 +198,13 @@
 
 ** M4: Task details and dashboard off the allowlist; requirements re-evaluated
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M2, M3
    :END:
 
 *** Deliverables
-    - [ ] Neither the task details page nor the dashboard (route or story) is on the allowlist; the other pages migrate under their owners
-    - [ ] Each TDP-AREQ re-evaluated against the shared View and recorded as closed or still open in WebUI-Task-Details-Page.md
+    - [ ] Neither the task details page nor the dashboard is on the allowlist: the routes, Views and ViewModels are off it; Pages.stories.tsx stays on it for the pages it still hand-composes, which migrate under their owners
+    - [x] Each TDP-AREQ re-evaluated against the shared View and recorded as closed or still open in WebUI-Task-Details-Page.md (2026-11-06)
 
 *** Verification
     - test_name: wta_areq6_allowlist_holds_no_task_details_or_dashboard_entry
