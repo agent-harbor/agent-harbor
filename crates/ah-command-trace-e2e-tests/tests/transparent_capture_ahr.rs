@@ -894,21 +894,27 @@ async fn capture_wrapper_unavailable_records_degraded_capability() {
     assert_uncaptured_recording(&launch, &STAND_IN_CLAUDE, "configured-proxy-missing");
 }
 
-/// HL3 (G4): amp has no production capture route (`ampcode.com` speaks amp's
-/// own wire and is `HermeticTestOnly`), so an amp launch with capture on (the
-/// default) and every capture helper available runs without a wrapper. Its
-/// AHR must report exactly that: either it records a captured `LlmRequest`,
-/// or it records the degraded capability; it never claims capture without
-/// events. The stand-in sends no request, so the recording is degraded.
+/// HL3 (G4): an amp launch reports its capture capability truthfully. HL3's
+/// rule (milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org,
+/// HL3) is that the AHR claims `llm_request_capture: true` only when a
+/// capture wrapper actually ran, and never reports capture off beside
+/// captured requests. A wrapper that ran while its agent sent nothing keeps
+/// the claim: the recorder connected to its socket.
 ///
-/// Before the fix the recording claimed `llm_request_capture: true` with no
-/// event behind it.
+/// When this test was written, `ampcode.com` was `HermeticTestOnly`, amp had
+/// no capture route, and the launch ran unwrapped, so it asserted the degraded
+/// profile. Remote-LLM-Proxy-Coverage G6 (commit 624b2f01e) made `ampcode.com`
+/// a `Production` provider host, and that table also drives local capture
+/// routes, so with every capture helper available amp now runs under the
+/// wrapper. The stand-in sends no request, so the truthful recording claims
+/// capture with no `LlmRequest`, which the old assertion rejected (issue
+/// 2026-11-06-two-request-capture-e2e-tests-fail-on-agents-...).
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), ignore)]
 #[tokio::test]
 async fn amp_launch_reports_capture_capability_truthfully() {
     let ah = ah_path();
-    // Make the proxy and shim discoverable as in a dev tree, so the only
-    // reason capture does not run is amp's missing route.
+    // Make the proxy and shim discoverable as in a dev tree, so nothing but
+    // amp's capture route decides whether capture runs.
     let proxy = llm_api_proxy_path();
     let shim = ah_command_trace_e2e_tests::find_shim_path();
     let launch = run_recorded_host_home_launch(
@@ -926,15 +932,29 @@ async fn amp_launch_reports_capture_capability_truthfully() {
 
     let monitoring = monitoring_capabilities(&launch.events);
     let captured_requests = llm_request_events(&launch.events).len();
-    assert_eq!(
-        monitoring["llm_request_capture"] == true,
-        captured_requests > 0,
-        "amp's recording claims request capture exactly when it holds captured requests \
-         (claim={}, requests={captured_requests}); log={}",
-        monitoring["llm_request_capture"],
+    let claimed = monitoring["llm_request_capture"] == true;
+    // `ah agent start` hands the agent the captured profile only once it has
+    // built the capture wrapper around it.
+    let wrapped = launch.agent_capabilities["llm_request_capture"] == true;
+    let context = format!(
+        "claim={claimed}, wrapped={wrapped}, requests={captured_requests}; log={}",
         launch.log_path.display()
     );
-    assert_uncaptured_recording(&launch, &STAND_IN_AMP, "amp-capture-requested");
+    // G6: amp has a production capture route, so it runs wrapped.
+    assert!(wrapped, "amp runs under the capture wrapper; {context}");
+    assert!(
+        !claimed || wrapped,
+        "the recording claims request capture, but the agent did not run under the \
+         capture wrapper; {context}"
+    );
+    assert!(
+        claimed || captured_requests == 0,
+        "the recording holds captured requests but reports capture off; {context}"
+    );
+    assert!(
+        claimed,
+        "a wrapper the recorder attached to keeps the claim though amp sent nothing; {context}"
+    );
 }
 
 /// HL4 (G1): request capture is on by default. `ah claude` with no capture
