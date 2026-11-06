@@ -17,6 +17,12 @@
  */
 
 import { createSignal, onCleanup, onMount, type Accessor } from 'solid-js';
+import {
+  POLL_HIDDEN_MS,
+  POLL_IDLE_MS,
+  startBackedOffPoll,
+  type BackedOffPoll,
+} from '../lib/backed-off-poll';
 import { apiClient } from '~/lib/api';
 import { SuggestionVM } from '~/viewmodel/suggestion-vm';
 import type {
@@ -176,25 +182,26 @@ export function useSuggestions(opts: UseSuggestionsOptions): UseSuggestionsResul
     }
   }
 
-  let pollTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function schedulePoll(): void {
-    if (pollMs === 0) return;
-    if (pollTimer) clearTimeout(pollTimer);
-    pollTimer = setTimeout(async () => {
-      await refresh();
-      schedulePoll();
-    }, pollMs);
-  }
+  let poller: BackedOffPoll | undefined;
 
   onMount(() => {
-    void refresh();
-    schedulePoll();
+    if (pollMs === 0) {
+      void refresh();
+      return;
+    }
+    // Polls at once, then backs off while nothing is pending (PLB-AREQ10).
+    poller = startBackedOffPoll({
+      poll: async () => {
+        await refresh();
+        return hasPending() ? 'busy' : 'quiet';
+      },
+      activeMs: pollMs,
+      idleMs: POLL_IDLE_MS,
+      hiddenMs: POLL_HIDDEN_MS,
+    });
   });
 
-  onCleanup(() => {
-    if (pollTimer) clearTimeout(pollTimer);
-  });
+  onCleanup(() => poller?.stop());
 
   return {
     vm,
