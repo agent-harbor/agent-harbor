@@ -90,7 +90,7 @@ and pushing them to an OpenTelemetry collector.
 
 ### FOBS-AREQ4: No credential in a log, a status document or a metric
 
-☐ Planned (✓ for the events landed in [§8](#8-implementation)).
+⚠ Partial: logs and the status documents are scrubbed ([§8](#8-implementation)); the metrics of [§5](#5-metrics) are not implemented yet.
 Non-negotiable constraint, from the operator's task rules: "Logs must never
 contain them; the spec must say so and tests must check it." Operator
 decision, 2026-11-04 (D8): text another process sent is kept and scrubbed.
@@ -99,9 +99,13 @@ No log record, introspection answer or metric of the four processes carries
 a token, API key, password, cookie, `Authorization` or `Cookie` header, or
 any value starting `ahpx_`, `ahps_` or `ahct_`. Every error text that came
 from another process passes through
-`ah_rest_api_contract::redaction::redact_secrets` before it is logged or
+`ah_rest_api_contract::redaction::redact_secrets` before it is stored or
 reported; the text is kept, so a hub's explanation of a refusal still
-reaches the operator.
+reaches the operator. Every log record, whatever its call site, passes
+`ah_rest_api_contract::redaction::redact_secret_tokens` on its way to the
+log: that scrub replaces only secrets recognised by their own shape, because
+the key/value patterns of `redact_secrets` would run past a field to the end
+of a JSON record and corrupt it.
 
 - _Rationale:_ logs and status are copied into issues, chats and agent
   context; a credential there is disclosed.
@@ -360,8 +364,9 @@ Serves [FOBS-AREQ1](#fobs-areq1-key-transitions-are-named-events) and
   two, and the operator's description is free text that may hold anything).
   A credential is identified only by its digest prefix, and only where a
   refusal must name which one. Error text another process sent, in any of the
-  four processes, is logged only after
-  `ah_rest_api_contract::redaction::redact_secrets`
+  four processes, is stored and reported only after
+  `ah_rest_api_contract::redaction::redact_secrets`, and every log record
+  passes `redact_secret_tokens` at the log's writer
   ([FOBS-AREQ4](#fobs-areq4-no-credential-in-a-log-a-status-document-or-a-metric)).
   Tests check this ([§6](#6-tests)).
 
@@ -726,6 +731,19 @@ marked ✓:
   `ah_rest_api_contract::redaction::redact_secrets` matches `ahpx_`, `ahps_`
   and `ahct_` tokens, which also masks them in what an external viewer of a
   shared session sees.
+- **[FOBS-AREQ4](#fobs-areq4-no-credential-in-a-log-a-status-document-or-a-metric):**
+  every record a process writes through `ah_logging` passes
+  `redact_secret_tokens` at its writer (`ah_logging::RedactingMakeWriter`, installed
+  by `init_with_writer`, which every `ah_logging` entry point uses); the LLM
+  proxy, which installs its own subscriber, wraps its writer in the same
+  type. So the daemon, the hub and the executor (the `ah` and `ah-rest-server`
+  binaries) and the proxy log no token of a recognised shape, whichever call
+  site logs it. The status
+  documents keep a remote error scrubbed too: `last_error` of an upstream
+  server (`ah_server::server_pool`), of an enrollment
+  (`EnrollmentRuntimeStatus::record_error`) and of a fleet's registry row
+  (`ah_cli::fleet`), and every description `describe_error` and the session
+  router's `describe_failure` give of a server's answer.
 - **[FOBS-AREQ5](#fobs-areq5-the-hub-knows-which-daemon-records-each-session):**
   `ah_rest_api_contract::DirectSessionDaemon` in every registration, filled
   by `registered_daemon` in [runtime.rs](../crates/ah-cli/src/daemon/runtime.rs);

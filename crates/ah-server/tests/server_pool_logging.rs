@@ -415,3 +415,37 @@ async fn a_local_network_refusal_is_reported_once_at_error_with_its_remedy() {
         "the server list names the cause: {last_error}"
     );
 }
+
+/// A server's error text reaches the status document (`ah server list`'s
+/// `last_error`) scrubbed, as it reaches the log (FOBS-AREQ4): the
+/// explanation is kept, the credential it quotes is not.
+#[tokio::test(flavor = "current_thread")]
+async fn a_servers_error_text_is_scrubbed_in_the_status() {
+    let _log = TestLog::new("status-scrub");
+    let url = start_server(
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicUsize::new(0)),
+    )
+    .await;
+    let pool = pool_for(&url);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let last_error = loop {
+        if let Some(error) = pool.status_of("hub").and_then(|status| status.last_error) {
+            break error;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no failure was recorded"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    pool.shutdown();
+    assert!(
+        last_error.contains("maintenance"),
+        "the text is kept: {last_error}"
+    );
+    assert!(
+        !last_error.contains(LEAKED),
+        "the credential is scrubbed: {last_error}"
+    );
+}

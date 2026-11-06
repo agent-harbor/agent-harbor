@@ -2181,6 +2181,9 @@ fn run_rotate_ca(
 const CREDENTIAL_BEARING_LOG_TARGETS: &[&str] = &["tungstenite::handshake::client=debug"];
 
 /// Install the log subscriber: on stdout, or on stderr with `to_stderr`.
+/// Every record passes `redact_secrets` on its way out, so an upstream's
+/// error text that quotes a credential is scrubbed (specs/Fleet-Observability.md
+/// FOBS-AREQ4).
 fn init_tracing(to_stderr: bool) {
     let mut env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,llm_api_proxy=debug"));
@@ -2194,9 +2197,13 @@ fn init_tracing(to_stderr: bool) {
 
     let builder = tracing_subscriber::fmt().with_env_filter(env_filter).with_target(true);
     let _ = if to_stderr {
-        builder.with_writer(std::io::stderr).try_init()
+        builder
+            .with_writer(ah_logging::RedactingMakeWriter::new(std::io::stderr))
+            .try_init()
     } else {
-        builder.try_init()
+        builder
+            .with_writer(ah_logging::RedactingMakeWriter::new(std::io::stdout))
+            .try_init()
     };
 }
 

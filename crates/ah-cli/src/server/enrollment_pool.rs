@@ -99,6 +99,18 @@ pub struct EnrollmentRuntimeStatus {
     pub remints_succeeded: u64,
 }
 
+impl EnrollmentRuntimeStatus {
+    /// Record why the last attempt failed. The text often comes from the
+    /// hub (a refusal) and may quote the credential it was sent, so it is
+    /// scrubbed before it reaches `ah enroll status` and the daemon's status
+    /// (specs/Fleet-Observability.md FOBS-AREQ4); the explanation is kept.
+    fn record_error(&mut self, text: impl AsRef<str>) {
+        self.last_error = Some(ah_rest_api_contract::redaction::redact_secrets(
+            text.as_ref(),
+        ));
+    }
+}
+
 /// Lifecycle state of a per-enrollment task. Maps loosely to
 /// Executor-Enrollment.md §6.7.1 (`Available` / `Degraded` / `Lost`)
 /// with one M10-specific addition (`Paused`) so the status surface
@@ -978,7 +990,7 @@ impl EnrollmentPool {
                     );
                     let mut s = task_status.write().await;
                     s.state = RuntimeState::Lost;
-                    s.last_error = Some(format!("panic: {msg}"));
+                    s.record_error(format!("panic: {msg}"));
                     drop(s);
                     format!("panic: {msg}")
                 }
@@ -1256,7 +1268,7 @@ async fn run_enrollment_task(
                     );
                     let mut s = status.write().await;
                     s.state = RuntimeState::Lost;
-                    s.last_error = Some(err_chain);
+                    s.record_error(err_chain);
                     s.reconnect_attempts = s.reconnect_attempts.saturating_add(1);
                     attempt = attempt.saturating_add(1);
                 }
@@ -1346,7 +1358,7 @@ async fn recover_refused_identity(
             s.state = RuntimeState::Lost;
         }
         s.stable_id = None;
-        s.last_error = Some(format!("svid revoked: {reason}"));
+        s.record_error(format!("svid revoked: {reason}"));
         s.svid_revoked = true;
     }
 
@@ -1448,7 +1460,7 @@ async fn recover_refused_identity(
                      is terminal and no further mint will be attempted"
                 );
                 let mut s = status.write().await;
-                s.last_error = Some(format!(
+                s.record_error(format!(
                     "self-enrollment is withheld by organization policy `{policy}`: {detail}"
                 ));
                 drop(s);
@@ -1464,7 +1476,7 @@ async fn recover_refused_identity(
                     "self-enroll re-mint failed; will retry under the mint rate limit"
                 );
                 let mut s = status.write().await;
-                s.last_error = Some(format!("re-mint failed: {err_chain}"));
+                s.record_error(format!("re-mint failed: {err_chain}"));
             }
         }
     }
