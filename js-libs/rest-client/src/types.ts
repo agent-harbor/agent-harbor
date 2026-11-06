@@ -1045,6 +1045,13 @@ export interface Session {
    */
   description?: string | undefined;
   /**
+   * The session's handle, `<host>:<name>`: the host it runs on and the tmux
+   * window name it was launched as (`nixos-ci-bare-002:hub-session-identity@agent-upgrades`).
+   * Every route that takes a session id also takes it. Absent for a session
+   * launched without a name. Hosts compare case-insensitively, names exactly.
+   */
+  handle?: string | undefined;
+  /**
    * The fields this server does not know because the machine running the
    * session withholds them (`workspace`, `prompt`, `vcs`): a withheld field
    * reads back empty, never as a placeholder. Absent when nothing is withheld.

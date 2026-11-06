@@ -46,6 +46,18 @@ It prints, per case, the leading silence, the talker's response.created →
 first audible audio and the end of speech → first audible reply, before
 and after.
 
+With --host-mode m1-mini (the operator's decision of 2026-11-04, by Zahary
+Karadjov: these benches run on m1-mini under its everyday load) the
+threshold must be guard.EverydayThreshold's instead: every run still records
+the conductor host's load and memory pressure before and after (on m1-mini)
+and its feed lag, but no limit applies to them; only a run that failed
+outright, or failed a talker-side condition, may not count. The export must
+say it is m1-mini's, the markdown must carry guard.EVERYDAY_LABEL (everyday-use
+figures, not comparable in absolute terms with the m4 VMP-M2 baseline), and
+a --baseline must itself be an m1-mini export. Without the option (m4, the
+default) nothing changes: an m1-mini export fails, since its threshold is not
+guard.IdleThreshold's.
+
 Standard library only (bench.py and guard.py are imported for the matrix and
 the threshold; neither needs the conductor's venv at import time).
 """
@@ -115,13 +127,16 @@ def _has_load(snap, server: bool) -> bool:
     return ok
 
 
-def check_runs(doc: dict, repeat: int, excluded: set[str] | None = None) -> list[str]:
+def check_runs(doc: dict, repeat: int, excluded: set[str] | None = None, host_mode: str = "m4") -> list[str]:
     problems = []
     if doc.get("schema") != bench.RESULTS_SCHEMA:
         problems.append(f"schema {doc.get('schema')!r}, expected {bench.RESULTS_SCHEMA!r}")
-    threshold = guard.IdleThreshold()
+    threshold = guard.threshold_for(host_mode)
     if doc.get("threshold") != threshold.as_dict():
-        problems.append(f"threshold {doc.get('threshold')} is not guard.IdleThreshold() {threshold.as_dict()}")
+        problems.append(f"threshold {doc.get('threshold')} is not guard.{type(threshold).__name__}() "
+                        f"{threshold.as_dict()} (--host-mode {host_mode})")
+    if doc.get("host_mode", "m4") != host_mode:
+        problems.append(f"the export is an {doc.get('host_mode')} export, checked with --host-mode {host_mode}")
     runs = doc.get("runs") or []
     seen = {}
     for r in runs:
@@ -206,11 +221,14 @@ def check_breakdown(doc: dict, excluded: set[str] | None = None) -> list[str]:
     return problems
 
 
-def check_markdown(doc: dict, md: Path, readme: Path, excluded: set[str] | None = None) -> list[str]:
+def check_markdown(doc: dict, md: Path, readme: Path, excluded: set[str] | None = None,
+                   host_mode: str = "m4") -> list[str]:
     problems = []
     if not md.exists():
         return [f"{md}: missing"]
     text = md.read_text()
+    if host_mode == "m1-mini" and guard.EVERYDAY_LABEL not in " ".join(text.split()):
+        problems.append(f"{md.name}: does not say these are everyday-use figures (guard.EVERYDAY_LABEL)")
     for needle in ("## Measurement validity", "conductor load before", "talker host load before",
                    "## End of speech → first audible reply, per stage"):
         if needle not in text:
@@ -258,13 +276,13 @@ def exclusions(doc: dict, allow: bool) -> tuple[set[str], list[str]]:
     return cases, problems
 
 
-def check(path: Path, repeat: int, readme: Path, comparison: bool = False) -> list[str]:
+def check(path: Path, repeat: int, readme: Path, comparison: bool = False, host_mode: str = "m4") -> list[str]:
     doc, problems = load(path)
     if doc is None:
         return problems
     excluded, problems = exclusions(doc, comparison)
-    return (problems + check_runs(doc, repeat, excluded) + check_breakdown(doc, excluded)
-            + check_markdown(doc, path.with_suffix(".md"), readme, excluded))
+    return (problems + check_runs(doc, repeat, excluded, host_mode) + check_breakdown(doc, excluded)
+            + check_markdown(doc, path.with_suffix(".md"), readme, excluded, host_mode))
 
 
 def check_deploys(doc: dict) -> list[str]:
@@ -331,11 +349,15 @@ def main(argv=None) -> int:
     ap.add_argument("--baseline", type=Path, help="compare with this earlier export (VMP-M3 against VMP-M2)")
     ap.add_argument("--talker-readme", type=Path, default=HERE.parent / "talker" / "README.md",
                     help="with --baseline: this README must link the export too")
+    ap.add_argument("--host-mode", choices=guard.HOST_MODES, default="m4",
+                    help="m4 (idle host, guard.IdleThreshold; the default) or m1-mini (everyday load, "
+                         "guard.EverydayThreshold); a --baseline is checked in the same mode")
     args = ap.parse_args(argv)
-    problems = check(args.results, args.repeat, args.readme, comparison=args.baseline is not None)
+    problems = check(args.results, args.repeat, args.readme, comparison=args.baseline is not None,
+                     host_mode=args.host_mode)
     rows = []
     if args.baseline is not None:
-        old_problems = check(args.baseline, args.repeat, args.readme)
+        old_problems = check(args.baseline, args.repeat, args.readme, host_mode=args.host_mode)
         problems += [f"baseline: {p}" for p in old_problems]
         new, _ = load(args.results)
         old, _ = load(args.baseline)
@@ -354,6 +376,8 @@ def main(argv=None) -> int:
         return 1
     doc = json.loads(args.results.read_text())
     excluded = set((doc.get("excluded") or {}).get("cases") or [])
+    if args.host_mode == "m1-mini":
+        print(f"m1-mini mode: {guard.EVERYDAY_LABEL}")
     print(f"ok: {len(doc['runs'])} accepted runs ({len(required_groups(excluded))} cases × {args.repeat}"
           f"{f', {len(excluded)} left out: ' + (doc['excluded'].get('why') or '') if excluded else ''}), "
           f"{len(doc.get('rejected') or [])} rejected attempts recorded, breakdown for "

@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { createMemo, createRenderEffect, createSignal, onCleanup } from 'solid-js';
+import { createRenderEffect, createSignal, onCleanup } from 'solid-js';
 import { isServer } from 'solid-js/web';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 
@@ -101,10 +101,11 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
 
   let timelineVM = createTimelineVM();
 
-  const timeline = createMemo(() => {
-    updateTrigger();
-    return timelineVM;
-  });
+  // A signal holding the session's VM, not a memo over it: the View dereferences it while it
+  // renders (`timeline.hasFork`), and a memo can be read before it has run or after its owner
+  // went. A signal always answers a VM, and readers are told when the VM is replaced (a new
+  // session), as the memo did; card changes reach the View through `updateTrigger`.
+  const [timeline, setTimeline] = createSignal<ActivityTimelineVM>(timelineVM);
 
   const heroVM = new HeroCardVM({
     onStop: () => {
@@ -342,6 +343,7 @@ export function ActivityTimeline(props: ReadOnlyActivityTimelineProps) {
     lastActivityCardId = null;
     lastLiveActivityCardId = null;
     timelineVM = createTimelineVM();
+    setTimeline(timelineVM);
     setIsAutoFollowPaused(false);
     heroVM.clearCard();
     setHeroCardId(null);

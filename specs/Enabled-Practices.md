@@ -13,8 +13,13 @@
 > paths and sessions placed on an organization's executors, assembled when
 > they are placed; resumes and continuations of archived sessions on enrolled
 > executors reuse the snapshot; admin `ah-db://` fragments on server sessions
-> and on local launches with no server configured). The other consuming
-> subsystems below are not implemented.
+> and on local launches with no server configured). ✓ The standard practice
+> content is implemented (milestone EP3: the default-enabled
+> `spec-driven-development`, which carries the spec-driven guidance the base
+> and role prompts held before, and the opt-in `feature-branches`,
+> `agents-branch-workflow` and `reprobuild`, with the pinned branching-policy
+> snapshot their agreement test reads; the promotion schedule is planned in
+> EP9). The other consuming subsystems below are not implemented.
 
 ## Overview
 
@@ -340,6 +345,13 @@ Agent Harbor ships these as built-in Extensions under `ah-lib/extensions/<name>/
 resolved as `ah-lib://extensions/<name>`, installed by default and replaceable
 through the ah-lib overlay mechanism like any other ah-lib asset.
 
+✓ `spec-driven-development`, `feature-branches`, `agents-branch-workflow` and
+`reprobuild` ship (EP3) with their options and prompt fragments; the promotion
+schedule of `agents-branch-workflow` is added with the promotion workflow (EP9),
+and so are its landing-branch rules, once EP6 adds the rule schema and the
+landing-branch validation. `spec-index`
+is planned (EP13).
+
 | Extension                 | Slot              | Default  | Contributes                                                                                                                      |
 | ------------------------- | ----------------- | -------- | -------------------------------------------------------------------------------------------------------------------------------- |
 | `spec-driven-development` | —                 | enabled  | Prompt fragments: the spec-first workflow, and the `specs/` and `.milestones.org` authoring conventions.                         |
@@ -358,7 +370,11 @@ selection, so users who never select them see no change.
 and are consulted or updated before code, specs describe target reality, specs and
 milestone files stay separate, plans carry greppable milestone IDs, the research →
 spec → plan workflow, and the
-`ah-lib/guides/Spec-Driven-Development.md` reference. The milestone closure gate
+`ah-lib/guides/Spec-Driven-Development.md` reference. Each piece of guidance
+keeps its position in the assembled prompt: what the base prompts carried is a
+`target = "base"` fragment of the same tier, and what the `implementation` and
+`planning` role prompts carried is a `target = "role"` fragment of that role
+and tier. The milestone closure gate
 is not part of it. It is a workflow protocol rule of Agent Harbor's own milestone
 tooling, so it stays in the base prompt (see
 [Prompt assembly](#prompt-assembly)). Disabling the practice removes the
@@ -393,22 +409,35 @@ provider that defines the class. `feature-branches` declares no rules.
 
 `agents-branch-workflow` adds `repository-class` (enum `product`,
 `specification`, `infrastructure`, `third-party-fork`; required) and
-`promotion-check-interval` (duration, default `30m`). Its landing-branch rules
+`promotion-check-interval` (duration, default `30m`). Its `landing-branch`
+defaults to `agents`, a product repository's agent landing branch; a repository
+of another class sets it to its mainline (a fork, to its product-named branch).
+`feature-branches` gives `landing-branch` no default, because the branch its
+reviews merge into differs between repositories, so a dispatch with no
+designation requests one. Both default `publish-landing-branch-on-start` to
+`false`. Both contribute their rules to the `implementation` and `reviewer`
+roles. Its landing-branch rules
 follow the branch rules listed below: `product` allows `agents` and the PR-gated
 `dev`; `specification` allows `latest`; `infrastructure` allows `live`;
 `third-party-fork` allows the branch its `landing-branch` option names. Every
 class denies `stable`, which changes only by promotion, and the
-`agents-to-dev-*` branches the promotion workflow owns. Its rules restate the
+`agents-to-dev-*` branches the promotion workflow owns. Every class but
+`product` also denies `agents`, which the policy forbids there, so the
+`agents` default of `landing-branch` is refused, not accepted, in a repository
+of another class that has not set the option (a `third-party-fork` rule allows
+the option's value, which would otherwise be that default). Its rules restate the
 Metacraft
 [branching policy](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/branching-policy.md)
 and its
 [promotion procedure](https://github.com/metacraft-labs/metacraft-dev-guidelines/blob/latest/policies/how-to-promote-agents-to-dev.md).
 They are written by hand and tested for agreement with a pinned snapshot of both
 documents committed in the Agent Harbor repository, together with the source
-commit and a content hash per file. The test reads only the snapshot, so it needs
+commit and a content hash per file (`fixtures/metacraft-branching-policy/` and
+its `SOURCE.toml`). The test reads only the snapshot, so it needs
 no `metacraft-dev-guidelines` checkout and runs the same in CI. Refreshing the
-snapshot is an explicit, reviewed change: a recipe copies both files from a
-`metacraft-dev-guidelines` checkout on `latest` and rewrites the provenance, and
+snapshot is an explicit, reviewed change: `just refresh-branching-policy-snapshot
+[<checkout>]` (default `../metacraft-dev-guidelines`) refuses a checkout that is
+dirty or not on `latest`, copies both files and rewrites the provenance, and
 a policy change then fails the agreement test until the fragment follows it. The
 rules are:
 
@@ -422,7 +451,7 @@ rules are:
   merging the mainline, never by rebasing reviewed work. Direct-push branches
   land by fast-forward. No gate bypass, no destructive force-push.
 
-For a `product` repository the practice owns one schedule: every
+☐ Planned (EP9). For a `product` repository the practice owns one schedule: every
 `promotion-check-interval`, run the [promotion workflow](Server-Initiated-Workflows.md#agents-to-dev-promotion)
 if `agents` has commits that `dev` lacks or a promotion is unfinished. The
 schedule uses the `Forbid` concurrency policy, so a running promotion is never
@@ -431,7 +460,8 @@ harmless. Other repository classes own no schedule.
 
 ### The reprobuild practice
 
-Supplies environment, build, and verification instructions using `repro`. It is
+Supplies environment, build, and verification instructions using `repro` to the
+`implementation`, `reviewer` and `auditor` roles. It has no options. It is
 independent of the branching model. A project overlay may provide a different
 `build-tool` practice; two build-tool providers in one scope are a conflict.
 

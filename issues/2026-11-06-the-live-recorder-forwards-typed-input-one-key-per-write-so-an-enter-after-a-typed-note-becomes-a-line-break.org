@@ -1,0 +1,92 @@
+#+TITLE: The live recorder forwards typed input one key per write, so the Enter after a typed note becomes a line break in Claude Code
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-11-06, see "Fix")
+  :recorded: 2026-11-06
+  :observed_in: fleet ah 0.6.16-dev, agent-harbor bcedd9708 (cwz4pa7y) and de4b88fa8 (pin 12, yhlm2c95)
+  :area: crates/ah-tui/src/record.rs (live viewer input arm, terminal input reader)
+  :END:
+
+* Observed
+
+  =fleet-campaign send= types an operator note into an =ai --ah-lite claude=
+  pane with =tmux send-keys -l=, presses Enter 0.3 s later, then C-m and
+  Enter again if the note is still in the composer. Three panes kept the
+  note in Claude Code's composer:
+
+  - gpu-server-002 =m-dev-manager@main-manager= (2026-11-06, a 16-hour
+    session, 250 695 rows of scrollback): the recording shows the note
+    reaching Claude Code between 07:58:10 and 07:58:24, about 100 keys a
+    second, and two line breaks added after it. Enter and C-m became line
+    breaks. Later Enters changed nothing on screen. At inspection the
+    recorder's PTY input queue was empty, and Claude Code's terminal reader
+    was armed in its epoll set.
+  - The earlier reports in dotfiles
+    =issues/2026-11-04-fleet-campaign-send-leaves-a-note-unsubmitted-in-an-ah-lite-claude-pane.md=.
+
+* Cause
+
+  Claude Code tells a paste from typing by how its input arrives: a read
+  of several characters that holds a carriage return is a paste, and the
+  return becomes a line break. Measured on Claude Code 2.1.312 without
+  Agent Harbor: the note, Enter and C-m in one read leave
+  "[Pasted text #1 +5 lines]" unsent, while the note in one read and the
+  Enter in another submit.
+
+  tmux hands a typed note to the pane in one piece. A stand-in agent that
+  logs every read(2) receives:
+
+  | path                         | reads | the Enter                       |
+  |------------------------------+-------+---------------------------------|
+  | tmux, no recorder            |     2 | a read of its own, 0.3 s later  |
+  | recorder, bcedd9708          |   432 | in a 35-byte read with the tail |
+  | recorder, de4b88fa8 (pin 12) |   379 | in a 5-byte read with the tail  |
+
+  Two defects combine.
+  - crossterm 0.28.1's Unix event source (=src/event/source/unix/mio.rs=)
+    reads the terminal into a 1 KiB buffer, returns the first event as soon
+    as one is parsed, and waits on an edge-triggered registration. The rest
+    of a burst over 1 KiB stays unread until new input arrives, so the Enter
+    pressed after a long typed note releases the note's tail and travels
+    with it. 0.29.0 has the same loop.
+  - The live viewer read one key at a time (=crossterm::event::read=) and
+    wrote one PTY write per key. The agent got the note in hundreds of
+    pieces, so even a note under 1 KiB could share a read with the Enter
+    whenever the agent fell behind (a long session redrawing its composer
+    after every key).
+
+  Not causes, each checked on both builds with a real Claude Code against
+  the LLM API Proxy test server: a bracketed paste, 30 minutes idle,
+  250 695 rows of scrollback, and the daemon replaced by pin 12's while the
+  recorder ran. In each case Enter submitted.
+
+* Fix
+
+  =specs/ah-agent-record.md= §4.1 "Input keeps the pieces the terminal
+  sent".
+  - The workspace patches crossterm 0.28.1 (=vendor/crossterm=,
+    =[patch.crates-io]=): after a read that filled its buffer, the source
+    reads the terminal again before it next polls. The rest of a burst is
+    therefore taken in the same pass. Upstream has not been told yet: the
+    report to crossterm-rs/crossterm waits for the operator's go-ahead.
+    Drop the patch once a release carries the fix.
+  - The terminal reader hands over every event already available as one
+    burst.
+  - The live viewer collects the bytes of the burst's forwarded keys and
+    writes them in one PTY write. A paste, a mouse event or a resize first
+    writes what was collected before it; so do closing the recorder and
+    launching a task from the instruction overlay.
+  Regression test:
+  =crates/ah-cli/tests/recorder_terminal_input_e2e.rs=
+  =recorder_forwards_a_typed_burst_in_one_write=.
+
+  An agent that is not reading yet still receives what was queued in one
+  read, as it would from any terminal. Claude Code 2.1.312 (measured
+  without Agent Harbor) submits a bracketed paste (=tmux paste-buffer -p=)
+  when the Enter arrives in the same tmux command, so a sender that pastes
+  instead of typing avoids the line-break case.
+
+  Notes that stay unsent right after a =--resume= (hub-launch on
+  2026-11-05, ah-live-upgrades on 2026-11-06) have a different cause, still
+  open: =2026-11-06-after-a-resume-claude-code-leaves-a-dequeued-background-task-notice-unrun-and-a-pasted-note-waits-in-the-composer.org=.

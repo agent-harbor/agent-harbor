@@ -539,10 +539,31 @@ fn verification_status_token(raw: &str) -> &str {
 /// canonical `pending`/`passing`/`failing` plus the past-tense aliases
 /// `passed`≡passing and `failed`≡failing, and `completed`/`done`≡passing
 /// which appear throughout the existing milestone files.
+///
+/// `delivered`≡passing, in both spellings, is the TPWI M29 ledger's verb. It
+/// carries strictly more than `passing` does: the campaign's rule is to name
+/// the commit a measurement was taken at in the same sentence as the
+/// measurement, so these rows read `DELIVERED <date> at <repo> <sha>` and the
+/// trailing annotation -- which this check already allows, since only the
+/// leading token is significant -- is the provenance. Rejecting the verb
+/// pushed authors toward the weaker `passing`, which is why it is accepted
+/// rather than normalised away.
+///
+/// The uppercase spelling is listed literally rather than by lowercasing the
+/// token, so this stays a closed vocabulary: case-folding every verb would
+/// also admit `PASSING` and `Done`, a loosening nothing asked for.
 fn is_valid_verification_status(token: &str) -> bool {
     matches!(
         token,
-        "pending" | "passing" | "passed" | "failing" | "failed" | "completed" | "done"
+        "pending"
+            | "passing"
+            | "passed"
+            | "failing"
+            | "failed"
+            | "completed"
+            | "done"
+            | "delivered"
+            | "DELIVERED"
     )
 }
 
@@ -656,7 +677,8 @@ fn check_verification_entry(
         result.error(
             format!(
                 "Invalid status '{}' for test '{}', leading verb must be one of: \
-                 pending, passing/passed, failing/failed, completed, done",
+                 pending, passing/passed, failing/failed, completed, done, \
+                 delivered/DELIVERED",
                 status, test_name,
             ),
             Some(entry.start_line),
@@ -2368,6 +2390,73 @@ mod tests {
         assert!(
             !result.errors.iter().any(|e| e.message.contains("Invalid milestone status")),
             "superseded must be accepted, got: {:?}",
+            result.errors
+        );
+    }
+
+    /// `DELIVERED <date> at <repo> <sha>` is the TPWI M29 ledger's status verb.
+    ///
+    /// Both spellings are accepted and the trailing provenance is ignored, so a
+    /// row that names the commit its measurement was taken at lints. The
+    /// control is in the same test: an invented verb in the identical document
+    /// is still refused, so a pass here cannot come from a check that stopped
+    /// examining the verb at all.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_delivered_is_a_valid_verification_status() {
+        let document = |status: &str| {
+            format!(
+                r#"#+TITLE: Test Status
+
+* Document
+  :PROPERTIES:
+  :next_steps: Do something
+  :last_updated: 2026-11-06
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Goals
+  :related_specs: None
+  :END:
+
+* Milestones
+
+** M0: A delivered milestone
+   :PROPERTIES:
+   :status: completed
+   :END:
+
+*** Deliverables
+*** Verification
+#+begin_src yaml
+tests:
+    - test_name: t_something
+      unit: A1
+      description: something
+      status: {status}
+#+end_src
+"#
+            )
+        };
+
+        for status in [
+            "DELIVERED 2026-11-01 at platform 766bd2488a1f939c3bbb3e29b4fa92e05b56e932",
+            "delivered 2026-11-01 at platform 766bd2488a1f939c3bbb3e29b4fa92e05b56e932",
+        ] {
+            let result = lint_content(&document(status));
+            assert!(
+                !result.errors.iter().any(|e| e.message.contains("Invalid status")),
+                "{status:?} must be accepted, got: {:?}",
+                result.errors
+            );
+        }
+
+        let result = lint_content(&document("SHIPPED 2026-11-01 at platform 766bd24"));
+        assert!(
+            result.errors.iter().any(|e| e.message.contains("Invalid status")),
+            "an invented verb must still be refused, or this test proves nothing; got: {:?}",
             result.errors
         );
     }

@@ -4,7 +4,6 @@ You are operating as the **Implementation Agent** in an Agent Harbor workspace. 
 
 ## 1. Specification & Scope Discipline
 
-- Deliverables are strictly governed by specifications in `specs/`. Never invent speculative APIs or behaviors without consulting or updating the owning specification.
 - Focus strictly on the assigned milestone. Do not implement future milestone scope prematurely.
 - If a deliverable cannot be completed as specified, clearly document the blocking invariant or prerequisite in the milestone notes. Never silently drop deliverables.
 

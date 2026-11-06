@@ -1,0 +1,40 @@
+#+TITLE: recorder_terminal_input_e2e launches leave daemons running that the suite's test-daemon guard reports
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor origin/agents ba3c378bc plus the live-recorder input-burst change, nixos-ci-bare-003 (load 50-150 on 32 cores)
+  :area: crates/ah-cli/tests/recorder_terminal_input_e2e.rs (=World=, =PrivateTmux=), scripts/check-test-daemons.sh, daemon test-run binding
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-cli -E 'binary(recorder_terminal_input_e2e)'=
+  ran three times. Each run reported "15 tests run: 15 passed" (the second
+  run: 9 of 10, the new test failing as intended). Each recipe still failed:
+  =scripts/check-test-daemons.sh= found =ah= daemons of the run alive 6 to 7
+  minutes after the tests that started them. The set of tests changes from
+  run to run, and includes tests the change does not touch:
+
+  - =real_codex_tui_accepts_keys_through_the_recorder=;
+  - =real_codex_first_esc_closes_the_hooks_review=;
+  - =real_claude_placeholder_launch_asks_no_api_key_question= (two daemons);
+  - =real_claude_tui_accepts_keys_through_the_recorder=;
+  - =recorder_leader_palette_switches_views_and_bare_f4_is_the_agents=;
+  - =recorder_forwards_a_typed_burst_in_one_write=.
+
+* Expected
+
+  =specs/Auto-Daemonization.md= § "Test-run binding": a daemon an =ah=
+  launch auto-starts ends once its test home is removed. Each test's
+  =World= removes its home when the test ends, so no daemon should outlive
+  =AH_TEST_DAEMON_GRACE_SECONDS=.
+
+* Next
+
+  - Find whether these daemons kept their home alive (a =PrivateTmux=
+    pane's =sleep 600= still holds the work directory), or missed the
+    removal on a loaded host.
+  - Run the binary on origin/agents alone, to confirm the guard fails
+    there too.

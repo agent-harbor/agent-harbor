@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M4's browser test; M3b (the recorder decides, terminal clients report); M5's page animations with webui-taskpage.
-  :last_updated: 2026-11-05
+  :next_steps: M3b (the recorder decides, terminal clients report); M5's page animations with webui-taskpage.
+  :last_updated: 2026-11-06
   :current_milestone: M3b
   :END:
 
@@ -127,22 +127,27 @@
 
 ** M4: The panel at a fixed font (TSIZE-AREQ1, TSIZE-AREQ3)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M3
    :END:
 
 *** Deliverables
     - [X] The panel's grid from its pixels at a fixed font; no fit-scaling; Fit agent to window removed; visibility and focus/input activity reported
     - [X] The terminal column no longer widens to the session's grid
+    - [X] A locally spawned session's recorder applies the viewers' resize to its PTY. The browser test found it logging "PTY resize requested but not yet implemented" and dropping the size, so the agent never got SIGWINCH.
 
 *** Verification
     - test_name: terminal-viewer grid from pixels at a fixed font, activity from visibility and input
       description: Reports on connect and on change only, inactive when hidden, idle or unmeasurable, a burst of resizes once
       status: passed
-      file: webui/shared/src/lib/__tests__/terminal-viewer.test.ts
+      file: webui/shared/src/lib/terminal-viewer.test.ts
+    - test_name: a_follower_resize_reaches_the_spawned_pty
+      description: A follower's resize sets the spawned PTY's size, which the shell reads after SIGWINCH
+      status: passed
+      file: crates/ah-recorder/tests/passthrough_resize_reaches_pty.rs
     - test_name: test_webui_terminal_sizes_to_the_smallest_active_viewer
       description: two pages of different sizes on one real session; hiding the smaller one grows the PTY back
-      status: pending
+      status: passed
       file: webui/e2e-tests/webui-term/test_webui_terminal_sizes_to_the_smallest_active_viewer.spec.ts
 
 ** M5: Keystroke latency (TSIZE-AREQ8)

@@ -6,7 +6,7 @@
 
 The operator uses the hub WebUI on the real fleet and judged the task details
 page "very user-unfriendly". This spec turns their feedback into numbered
-requirements (`TDP-AREQ1` to `TDP-AREQ15`), each with a design and an observable
+requirements (`TDP-AREQ1` to `TDP-AREQ16`), each with a design and an observable
 check, so a reviewer can tell from a test whether it holds. The quoted words
 are the operator's, verbatim. The Storybook design the operator made in April
 2026 (`Pages.stories.tsx` `TaskDetailsPage` at `c82ebc612f1`, plus the
@@ -502,6 +502,44 @@ animation, so a typed key is echoed in the DOM without waiting for the next
   `TERMINAL_LATENCY_P95_BUDGET_MS=15`: the keydown-to-DOM p95 must stay under
   15 ms. The bench needs a built `ah`, Chromium and a hub, so it runs in the
   terminal work's bench job, not in the unit suite.
+
+### TDP-AREQ16: Switching the center view leaves the sidebars alone
+
+☐ Planned (operator decision of 2026-11-06).
+
+The operator: "Switching between 'Activity' and 'Terminal' doesn't preserve the
+state of the changes sidebar. I'm switching just the central column, so the
+sidebar should stay in its current state."
+
+Switching Activity and Terminal changes the center column and nothing else. The
+sidebars (the changes/files panel and the task list) keep their open or closed
+state, their width, the selected file, the open read-only file and the scroll
+position of their lists across the switch. The state lives in the page
+ViewModel, and the switch does not write to it. Nothing the sidebars show is
+fetched again by a switch.
+
+- _Supersedes:_ the 2026-11-04 amendment of [WebUI-PRD.md](WebUI-PRD.md) ("View
+  switch") and TDP-AREQ11's silence on sidebars, which let Terminal collapse the
+  files sidebar to widen the center column and restore it on the way back. That
+  collapse is removed. The terminal pane follows its column at the fixed font
+  (TDP-AREQ10), so a narrow column letterboxes or scrolls the grid and does not
+  close the sidebar.
+- _Design:_ `applyCenterView` changes `centerView` only. The files visibility
+  it saved and restored (`filesVisibleBeforeTerminal`) and its
+  `setFilesVisible` calls go. The sidebar panel is still unmounted when hidden
+  (the shared shell's `Show`), which is a deliberate toggle by the viewer and
+  not a side effect of the switch.
+- _Observed:_ a page ViewModel test
+  (`task-details-sidebar-state.test.tsx`) opens a read-only file in the files
+  sidebar, switches to Terminal, back to Activity and to Terminal again, and
+  asserts that the files panel is still visible and the opened file is the same
+  object. A second test counts the API calls the switches make, after checking
+  that the recorder saw the page's own loading calls, and expects none except
+  the terminal socket URL. A route test (`task-details-terminal-switch.test.tsx`)
+  checks that the files panel is still in the DOM after the switch to Terminal.
+  A Playwright test through the UI on the hub is planned and not yet written
+  (milestone M2 in
+  [`2026-11-06-WebUI-Task-Page-Perf.milestones.org`](../milestones/2026-11-06-WebUI-Task-Page-Perf.milestones.org)).
 
 ## Re-evaluation against the story design (2026-11-05)
 

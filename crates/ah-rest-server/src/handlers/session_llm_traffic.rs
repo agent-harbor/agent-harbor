@@ -88,8 +88,44 @@ async fn owned_view(
 ) -> ServerResult<(TrafficView, Vec<SessionEvent>, Option<std::path::PathBuf>)> {
     require_tenant_session(state, tenant_ctx, session_id).await?;
     let loaded = load_session_events_with_ahr(state, session_id).await;
-    let view = TrafficView::from_event_list(&loaded.events);
+    let mut view = TrafficView::from_event_list(&loaded.events);
+    view.set_session_ended(history_has_terminal_status(&loaded.events));
     Ok((view, loaded.events, loaded.ahr_events_path))
+}
+
+/// `GET /api/v1/sessions/{id}/llm-traffic/availability`
+///
+/// What every source of the session's traffic held
+/// (`specs/LLM-Traffic-Sources.md` § "Availability"). It reads the events in
+/// one pass that parses no body, so the task page can ask it on load to
+/// decide whether its "LLM traffic" button is enabled (LTS-AREQ2).
+#[utoipa::path(
+    get,
+    path = "/api/v1/sessions/{id}/llm-traffic/availability",
+    params(("id" = String, Path, description = "The session")),
+    responses(
+        (status = 200, description = "Per source, whether it was read and what it held; `none` only when it is established that there is no traffic", body = ah_llm_traffic::TrafficAvailability),
+        (status = 403, description = "A shared-viewer scope", body = LlmTrafficOwnerOnly),
+        (status = 404, description = "No such session for the caller")
+    ),
+    tag = "llm-traffic"
+)]
+pub async fn get_llm_traffic_availability(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    State(state): State<AppState>,
+    Path(session_id): Path<String>,
+    Query(scope): Query<HashMap<String, String>>,
+) -> ServerResult<Response> {
+    if let Some(refusal) = shared_scope_refusal(&scope) {
+        return Ok(refusal);
+    }
+    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let loaded = load_session_events_with_ahr(&state, &session_id).await;
+    let report = ah_llm_traffic::sources::SourceTally::of_events(&loaded.events).report(
+        history_has_terminal_status(&loaded.events),
+        &ah_credentials::traffic_redaction::TrafficRedactor::default(),
+    );
+    Ok(Json(report).into_response())
 }
 
 /// The WebUI pages of a session, absolute against the server's public origin.
@@ -313,6 +349,8 @@ pub async fn stream_llm_traffic(
     let live = state.session_store.subscribe_session_events(&session_id).await;
     let loaded = load_session_events_with_ahr(&state, &session_id).await;
     let mut view = TrafficView::from_event_list(&loaded.events);
+    // As the list route does, so the snapshot's availability agrees with it.
+    view.set_session_ended(history_has_terminal_status(&loaded.events));
     let snapshot = view.list(
         &session_id,
         &TrafficFilter::everything(),
@@ -381,12 +419,13 @@ fn end_event() -> Event {
 /// The hash a traffic event is deduplicated by; `None` for every other
 /// event, which the view ignores.
 fn traffic_event_hash(event: &SessionEvent) -> Option<u64> {
-    matches!(
+    (matches!(
         event,
         SessionEvent::LlmTraffic(_)
             | SessionEvent::LlmRequest(_)
             | SessionEvent::LlmTrafficCapReached(_)
-    )
+    ) || ah_rest_api_contract::llm_traffic_sources::TrafficSourceEvent::from_event(event)
+        .is_some())
     .then(|| serde_json::to_vec(event).ok())
     .flatten()
     .map(|json| ah_llm_traffic::threads::stable_hash(&json))

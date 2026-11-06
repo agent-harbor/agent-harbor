@@ -333,8 +333,8 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     expect(screen.getByTestId('center-view-tab-terminal').getAttribute('aria-selected')).toBe(
       'true',
     );
-    // Opening on the terminal collapses the files sidebar, as switching to it does.
-    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+    // TDP-AREQ16: opening on the terminal leaves the files sidebar as the viewer has it.
+    expect(screen.queryByTestId('task-details-files-panel')).not.toBeNull();
     // The real terminal panel (xterm mounted) is present and interactive
     // (running session => not observer/read-only).
     const panel = screen.getByTestId('terminal-panel');
@@ -490,13 +490,12 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     // Files sidebar is visible in the default Activity view.
     await waitFor(() => expect(screen.queryByTestId('task-details-files-panel')).not.toBeNull());
 
-    // Switch to Terminal: the files sidebar collapses to widen the center
-    // column, and the center sizes itself to the agent's fixed 80x24 grid.
+    // Switch to Terminal: the center sizes itself to the agent's fixed 80x24
+    // grid. The files sidebar stays as it is (TDP-AREQ16).
     fireEvent.click(screen.getByTestId('center-view-tab-terminal'));
 
     await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
-    // Sidebar collapsed (column widened for the grid).
-    expect(screen.queryByTestId('task-details-files-panel')).toBeNull();
+    expect(screen.queryByTestId('task-details-files-panel')).not.toBeNull();
 
     const terminalHost = screen.getByTestId('center-view-terminal');
     expect(terminalHost.getAttribute('data-terminal-grid-cols')).toBe('80');
@@ -511,7 +510,7 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     // no keystroke/resize (no WebSocket opened in jsdom; nothing written back).
     expect(terminalWriteMock).not.toHaveBeenCalled();
 
-    // Switch back to Activity: the files sidebar is restored.
+    // Switch back to Activity: the files sidebar was never closed by the switch.
     fireEvent.click(screen.getByTestId('center-view-tab-activity'));
     await waitFor(() => expect(screen.queryByTestId('task-details-files-panel')).not.toBeNull());
   });

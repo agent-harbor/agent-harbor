@@ -1,0 +1,23 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `reprobuild` practice
+# (specs/Enabled-Practices.md, "The reprobuild practice").
+#
+# Environment, build and verification instructions using `repro`. It fills the
+# exclusive `build-tool` slot (whose contract is empty) and is independent of
+# the branching model; a project overlay may provide another build-tool
+# practice instead.
+name = "reprobuild"
+title = "Reprobuild"
+version = "1.0.0"
+description = "Enter the environment, build and verify with repro."
+readme = "README.md"
+categories = ["practice"]
+provides = ["build-tool"]
+
+[[prompt_fragments]]
+id = "build-rules"
+target = "base"
+roles = ["implementation", "reviewer", "auditor"]
+order = 300
+path = "prompts/build-rules.md"
