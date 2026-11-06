@@ -504,15 +504,16 @@ process slot**:
 
 A viewer that is gone (crashed, or the pane's process was killed) is not an
 upgrade: the session runs on. Reopening it in the same pane needs an
-in-place respawn, which the `Multiplexer` trait (`crates/ah-mux-core`) does
-not have today: `run_command` types into the pane's shell on tmux, zellij
-and screen, and is `NotAvailable` on the native multiplexer. LU-M4 adds a
-respawn operation to the trait ([OD-3](#od-3-in-place-respawn-on-multiplexers-without-one)) and implements it on every backend
-that can replace a pane's process in place: `tmux respawn-pane -k`, and
-kill-then-spawn in the same `AhPane` on the native multiplexer. Zellij,
-screen, WezTerm and kitty implement it where their control interface
-allows, and each backend's spec records the primitive it uses or why it has
-none. A backend without one reopens a crashed viewer in a new window with
+in-place respawn (`run_command` is no substitute: it types into the pane's
+shell on tmux, zellij and screen, and is `NotAvailable` on the native
+multiplexer). The `Multiplexer` trait (`crates/ah-mux-core`) has it as
+`respawn_pane` ([OD-3](#od-3-in-place-respawn-on-multiplexers-without-one)), `NotAvailable` by default and implemented on every
+backend that can replace a pane's process in place: `tmux respawn-pane -k`
+([tmux.md § Replacing a Pane's Process](Terminal-Multiplexers/tmux.md#replacing-a-panes-process-respawn)), and kill-then-spawn in the same
+`AhPane` on the native multiplexer (`AhMultiplexer::respawn_pane`, whose
+trait method cannot mutate it). Zellij, screen, WezTerm and kitty implement
+it where their control interface allows, and each backend's spec records the
+primitive it uses or why it has none. A backend without one reopens a crashed viewer in a new window with
 `ah session attach --running`. Upgrades use `execve` in place on every
 backend, and the respawn is the crash path, because `execve` keeps the
 process, the terminal and the pane, and is the faster and smoother of the

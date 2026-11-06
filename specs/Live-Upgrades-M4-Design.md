@@ -54,8 +54,9 @@ is the placeholder, not the agent's screen.
 ## Respawn (crashed viewer)
 
 A viewer that is gone is not an upgrade: the session keeps running. Reopening it
-in the same pane needs a respawn operation on the `Multiplexer` trait
-(`crates/ah-mux-core/src/lib.rs`), which has `run_command` but no respawn today.
+in the same pane uses the `Multiplexer` trait's `respawn_pane`
+(`crates/ah-mux-core/src/lib.rs`), added for this (tmux and the native
+multiplexer so far).
 
 - tmux: `respawn-pane -k -t <pane> <command>`.
 - native multiplexer: kill the pane's process, then spawn in the same pane slot.
