@@ -1,0 +1,247 @@
+# Session Handles: the Name a Session Is Quoted By
+
+> **Status:** Operator request R32 of 2026-11-06, relayed by the
+> `agent-upgrades` manager and quoted verbatim under [Source](#source). The
+> manager settled the design choices D1 to D4 under [Decisions](#decisions)
+> the same day, under R32; the operator may revisit D4. The requirements were
+> drafted by the implementing agent and carry `[status:proposed]` until a
+> human confirms their wording.
+> Milestones: [`2026-11-06-Session-Handles.milestones.org`](../milestones/2026-11-06-Session-Handles.milestones.org).
+> Related: [CLI/session.md § Session id prefixes](CLI/session.md#session-id-prefixes),
+> [CLI/session.md § Which description](CLI/session.md#ah-session-new),
+> [Auto-Daemonization.md](Auto-Daemonization.md) AD-AREQ6,
+> [WebUI-Terminal-Links.md](WebUI-Terminal-Links.md) TLINK-AREQ1 and TLINK-AREQ2,
+> [Persistent-Agents.md § Session Identity](Persistent-Agents.md#session-identity-aliases-and-descriptions).
+
+A session has a UUID, which nobody quotes, and an optional one-line
+description, which is free text. Neither is the name people use. On a home
+fleet that name is the tmux window's, qualified by the host it runs on:
+`nixos-ci-bare-002:webui-term-links@agent-upgrades`. Agents print it,
+managers address sessions by it, and the operator types it. This spec makes
+that name a first-class field of the session, the **handle**. Every surface
+that names a session shows the handle, and every command and route that takes
+a session id accepts it.
+
+## Source
+
+Operator, 2026-11-06: "Read the specs that govern how tasks and sessions are
+to be given names in agent harbor. Perhaps we need to update the ~/dotfiles
+manager guide (and agent harbor and ah-lib potentially), so we end up in a
+state where the tmux host:window slugs are also the session identifiers I see
+in the agent harbor webui. These are the identifiers that are quoted by agents
+in the output text and which I requested to be transferred in the agent
+harbor's terminal rendered to clickable links that switch sessions."
+
+Refinement, the same day: "the host:name identifier will work great for
+anyone who is carefully managing their home fleet ... It would work less well
+for someone creating hundreds of sessions on the kind of server-side substrate
+that the agent harbor commercial platform offers itself (the server name will
+be meaningless there)."
+
+## Terms
+
+- **Name**: a slug a session is given at launch or generated for it.
+- **Scope**: the set of sessions within which a name is unique. It has a
+  **kind** (`host`, `workspace`, `project` or `org`) and a **qualifier** that
+  names the instance: the device name for `host`, the slug of the workspace,
+  project or organization otherwise.
+- **Handle**: the name together with its scope. It is written in full as
+  `<qualifier>:<name>` and in short as `@<name>`.
+- **Description**: the existing free-text label (`--description`). It is a
+  separate field and is unchanged by this spec.
+
+## Authoritative Requirements
+
+Namespace `SH`.
+
+### SH-AREQ1: Every session has a handle `[status:proposed]`
+
+A session's handle is fixed when it is registered: the launch's `--name`
+when one is given, otherwise a generated name (SH-AREQ3). The handle is
+stored on the session's record next to its description. It travels in the
+daemon's registration with every server (AD-AREQ6), and the server stores
+the same handle. The description stays an optional free-text field. Nothing
+derives the handle from it or the description from the handle.
+
+A child session (`<parent>.<suffix>`, such as an `ah review` reviewer) has no
+handle of its own. It is named and addressed as its parent's handle followed
+by its suffix (`nixos-ci-bare-002:review-2.corner-cases`). Generating a name
+for every reviewer would fill the scope with names nobody chose.
+
+_Why:_ the operator wants "the tmux host:window slugs" to be "the session
+identifiers I see in the agent harbor webui". A field that only some
+sessions carry would leave the rest unnamed on the same pages.
+_Observed by:_ `sh_areq1_named_launch_registers_its_handle`,
+`sh_areq1_unnamed_launch_registers_a_generated_handle`.
+
+### SH-AREQ2: A name is a slug `[status:proposed]`
+
+A name is 1 to 64 characters. It starts with `[a-z0-9]`, continues with
+`[a-z0-9._-]`, and may contain one `@` that is neither its first nor its
+last character. `webui-term-links@agent-upgrades` and `review-2` are
+names. `@x`, `Foo`, `a b`, `a:b` and `a/b` are not. `ah` refuses an
+invalid `--name` before the launch starts and names the rule it broke. It
+never rewrites the name. Callers that derive a name from other text, such as
+`ai` from a tmux window name, normalize the text themselves.
+
+_Why:_ `:` separates the qualifier, `/` and `~` would collide with paths in
+terminal output (TLINK-AREQ1), and a leading `@` is the short spelling. The
+inner `@` keeps the fleet's `<base>@<manager>` window names whole (D3, D4).
+_Observed by:_ `sh_areq2_name_grammar_accepts_and_refuses`.
+
+### SH-AREQ3: An unnamed session is given a memorable name `[status:proposed]`
+
+A launch without `--name` is given a name of the form
+`<adjective>-<noun>-<nn>` (for example `brisk-otter-42`), drawn from fixed
+word lists. The draw is retried until the name is free in its scope. The
+server that owns the scope checks the name and may replace a colliding
+proposal. The daemon then adopts the name the server returns.
+
+_Why:_ the refinement asks for a scheme that works for "hundreds of
+sessions" where a server name means nothing.
+_Observed by:_ `sh_areq3_generated_names_are_unique_in_scope`.
+
+### SH-AREQ4: Configuration picks the scope `[status:proposed]`
+
+The configuration key `session.handle-scope` takes `host`, `workspace`,
+`project` or `org`. It defaults to `host` on a daemon and on a single-user
+hub, and to `project` on a multi-tenant server. The server that registers a
+session decides its scope, so every session it stores has exactly one.
+
+_Why:_ the refinement: host:name "will work great" for a home fleet and
+"less well" on the hosted platform.
+_Observed by:_ `sh_areq4_scope_follows_configuration`.
+
+### SH-AREQ5: A name is unique among the live sessions of its scope `[status:proposed]`
+
+Two sessions that have not ended never share a handle. A launch whose
+`--name` is held by a live session in the same scope is refused, and the
+refusal names that session, unless the launch passes `--replace`. With
+`--replace` the server ends nothing. The handle moves to the new session,
+and the old one keeps it in its record marked **superseded**. A session
+that has ended releases its handle in the same way. Every move of a handle
+is recorded with its time, and `ah session show` prints it.
+
+A session's own store (the daemon of the machine it runs on) applies this
+rule at launch. A server that a daemon registers the session with applies it
+again in its own scope, so it never refuses a registration over a name:
+
+- The registration may carry the launch's `--replace`. The server then moves
+  the handle to the registered session.
+- Without `--replace`, a name that a live session of the same scope holds
+  is not taken over. The registered session gets a generated name instead.
+
+The registration's answer carries the name the server gave the session.
+Two daemons on one machine (an isolated daemon beside the primary one) can
+each choose the same name, and this rule is what keeps their sessions apart.
+
+_Why:_ a tmux window outlives the sessions run in it, and the window's name
+must reach its current session. Persistent agents re-point their identity
+in the same way when they are rebuilt (Persistent-Agents.md).
+_Observed by:_ `sh_areq5_live_duplicate_is_refused`,
+`sh_areq5_handle_moves_to_the_replacement_session`.
+
+### SH-AREQ6: The handle is shown wherever a session is named `[status:proposed]`
+
+The following show the handle. Each shows it in full when the viewer can
+see sessions of more than one scope, and in short otherwise:
+
+- the WebUI dashboard session cards, the task page header, and the inbox;
+- `ah session list` (a `NAME` column) and `ah session show` (`Name:`);
+- the TUI dashboard.
+
+The REST `Session` and `InboxSessionSummary` carry it as
+`handle: { scope, qualifier, name, display }`, where `display` is the full
+form.
+
+_Observed by:_ `sh_areq6_list_and_show_print_the_handle`,
+`sh_areq6_rest_session_carries_the_handle`, plus the WebUI and TUI tests
+named in the milestone.
+
+### SH-AREQ7: A handle is accepted wherever a session id is `[status:proposed]`
+
+Every `SESSION_ID` argument (CLI/session.md) and every `{id}` path parameter
+of the REST session routes accepts, in this order:
+
+1. an exact session id;
+2. a full handle `<qualifier>:<name>`;
+3. a short handle `@<name>`, or a bare name that contains `@`, matched
+   against the scopes the caller can see;
+4. an id prefix, as § Session id prefixes already specifies.
+
+The hub resolves the reference, through
+`GET /api/v1/sessions/resolve?ref=<reference>`, and the `{id}` routes resolve
+it in the same way. A reference that names more than one live session is
+**ambiguous**. The route answers `409` with every candidate's full handle and
+id, and the CLI prints that list and exits with an error. A handle with no
+live holder resolves to the session that held it last, flagged as
+superseded.
+
+_Why:_ these are "the identifiers that are quoted by agents in the output
+text"; a link or a command given one must reach the same session.
+_Observed by:_ `sh_areq7_cli_resolves_full_and_short_handles`,
+`sh_areq7_ambiguous_short_handle_lists_candidates`,
+`sh_areq7_rest_routes_accept_a_handle`.
+
+### SH-AREQ8: A session can be renamed `[status:proposed]`
+
+`ah session rename <SESSION_ID> <NAME>` and `PATCH /api/v1/sessions/{id}`
+with `name` change a live session's name under the rules of SH-AREQ2 and
+SH-AREQ5. The old name is kept in the record's history. `ai` renames its
+session when its tmux window is renamed.
+
+_Observed by:_ `sh_areq8_rename_moves_the_handle`.
+
+## Interfaces
+
+### CLI
+
+```text
+ah session new / ah <agent> ...
+  --name <NAME>               The session's name, unique in its scope (SH-AREQ2)
+  --replace                   Take the name over from the live session holding it
+
+ah session rename <SESSION_ID> <NAME>
+
+DESCRIPTION: Rename a live session
+```
+
+`ai --ah-lite` passes the tmux window name, normalized to SH-AREQ2, as
+`--name`. It no longer fills `--description` from `--as` or `-w`.
+`fleet-campaign launch` passes `--ah-name=<window>@<manager>` in place of
+`--ah-description`. The manager guide in `~/dotfiles/docs/main-manager.md`
+names the handle as the identifier to quote.
+
+### Changes to other specs
+
+- **WebUI-Terminal-Links.md, TLINK-AREQ1 and TLINK-AREQ2:** a session name
+  is the handle, not the description. Resolution goes through the hub
+  (SH-AREQ7).
+- **Auto-Daemonization.md, AD-AREQ6:** the registration carries the handle.
+  The description remains the disclosed label.
+- **CLI/session.md:** `--name`, `rename`, the `NAME` column, and the
+  resolution order of SH-AREQ7.
+- **Persistent-Agents.md, CLI/session.md § Planned aliases:** an alias is the
+  handle written in short. `--alias` becomes `--name` (D1).
+
+## Decisions
+
+The `agent-upgrades` manager decided these on 2026-11-06, under the
+operator's request R32. Each takes the implementing agent's recommendation
+("answers to Q1-Q4 (your recommendations, all yes)"). The operator may
+revisit D4.
+
+- **D1. The handle replaces the planned `--alias`, in Persistent-Agents.md
+  too.** "--name replaces the planned --alias, including
+  Persistent-Agents.md." `@NAME` is the handle written short. A persistent
+  agent's alias re-pointing becomes the handle moving to its replacement
+  (SH-AREQ5), so one naming concept serves both.
+- **D2. Every unnamed session gets a generated name, in every scope.**
+  "every unnamed session gets a generated slug, in every scope."
+  (SH-AREQ3.)
+- **D3. Names are lowercase with at most one inner `@`.** "the slug grammar
+  is lowercase with one inner @." (SH-AREQ2.)
+- **D4. `@<manager>` is part of the name.** "@manager stays in the name (it
+  keeps handles unique across managers on one host)." It is also what the
+  window is called and what agents quote. Re-parenting a session renames it
+  (SH-AREQ8).

@@ -141,6 +141,16 @@ characters; anything else is refused before the launch starts. A launch without
 it has no description, here or on a server: none is derived from the working
 directory or the prompt.
 
+**Which name.** `--name <NAME>` gives the session its name, the slug its
+handle is made of ([Session-Handles.md](../Session-Handles.md)). Without
+`--name` the session is given a generated name (`brisk-otter-42`). The name
+must match SH-AREQ2 (lowercase, at most one inner `@`, at most 64 characters).
+Anything else is refused before the launch starts, and the name is never
+rewritten. A name held by another live session of the same scope is refused,
+and the refusal names that session, unless `--replace` is also given; then the
+handle moves to the new session. The name and the description are independent:
+neither is derived from the other.
+
 ### ah session priority
 
 ```text
@@ -2041,33 +2051,41 @@ When branching or forking an `agent_native` session discovered via federated sea
 local-only ideas tied to a terminal multiplexer or namespace launcher. They do
 not currently have REST endpoints or implemented top-level CLI commands.
 
-### Planned Changes: Session Aliases, Descriptions, and Questions
+### Planned Changes: Session Names, Descriptions, and Questions
 
-☐ **Aliases and descriptions.** `ah session new` (and every launcher sharing its
+☐ **Names and descriptions.** `ah session new` (and every launcher sharing its
 options) accepts:
 
 ```text
-  --alias <NAME>              Address this session as @NAME
+  --name <NAME>               The session's name, unique in its scope (Session-Handles.md SH-AREQ2)
+  --replace                   Take the name over from the live session holding it
   --description <TEXT>        One-line description shown by `ah session list`
   --prompt-mode <turn|fork>   How prompts from others are handled (default: turn)
-  --seed-from <ALIAS|ID>      Start with a fork of that session's history (`ah session new` only)
+  --seed-from <SESSION_ID>    Start with a fork of that session's history (`ah session new` only)
 ```
 
 ✓ `--description` is implemented (2026-10-31) for `ah session new` and every
 direct launcher, with `list` and `show` printing it; see
-[Which description](#ah-session-new). The rest of this item is planned.
+[Which description](#ah-session-new). `--name`, `--replace`, `ah session
+rename` and handle resolution are specified in
+[Session-Handles.md](../Session-Handles.md) and tracked by its milestone.
+The rest of this item is planned.
 
-An alias is unique among a workspace's sessions and is written `@NAME` wherever a
-`SESSION_ID` is accepted (`prompt`, `show`, `logs`, `attach`, `branch`, …). An
-argument beginning with `@` is always resolved as an alias; a session whose derived
-ID would begin with `@` is addressed by its `<repo>/<branch>` form. The server may
-re-point an alias atomically to a replacement session — persistent agents do this on
-rebuild — and records every binding change; `ah session show @NAME` names the current
-binding and when it was bound. `ah session list` gains `ALIAS` and `DESCRIPTION`
-columns and an `--alias <NAME>` filter. [Persistent agents](../Persistent-Agents.md)
-always have both, and `list` and `show` mark them "managed by practice <title>";
-`ah session pause` and `resume` work on them, while `stop` and `cancel` are refused
-with the owning practice named
+The handle replaces the alias this item first planned (Session-Handles.md D1,
+decided 2026-11-06). Every session has a name: the launch's `--name`, or a
+generated one. A name is unique among the live sessions of its scope, and
+together with the scope it is the session's **handle**, written
+`<qualifier>:<name>` in full and `@<name>` short. A handle is accepted wherever
+a `SESSION_ID` is (`prompt`, `show`, `logs`, `attach`, `branch`, …), resolved by
+the hub in the order SH-AREQ7 gives: an exact id, then a full handle, then a
+short handle, then an id prefix. An argument that begins with `@` is always a
+short handle. The server moves a handle atomically to a replacement session, as
+persistent agents need on rebuild, and records every move; `ah session show`
+names the session's handle and its history. `ah session list` gains a `NAME`
+column and a `--name <NAME>` filter. [Persistent agents](../Persistent-Agents.md)
+always have a name and a description, and `list` and `show` mark them "managed
+by practice <title>"; `ah session pause` and `resume` work on them, while `stop`
+and `cancel` are refused with the owning practice named
 ([Persistent Agents → Lifecycle](../Persistent-Agents.md#lifecycle)).
 
 `--seed-from` starts the new session from a fork of the named session's history at

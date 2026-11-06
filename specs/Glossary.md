@@ -221,7 +221,7 @@ refer to the canonical term and include the legacy name in parentheses.
 
 - **Definition**: A long-lived agent session whose accumulated context is its product, consulted by questions that are answered in short-lived forks. Either **accumulating** (context is the history of a feed, bounded by compaction) or **materialized** (a synthetic session that read one artifact plus an edit log, rebuilt periodically).
 - **Code**: Planned; declared by an Extension's `[[persistent_agents]]` part. No code yet.
-- **Notes**: See [Persistent-Agents.md](Persistent-Agents.md). Addressed by a **Session Alias**. Instances: **Fleet Manager**, **Spec Index Agent**, and ad-hoc oracles a fleet manager starts. The **Coordinator** was specified as one and is superseded.
+- **Notes**: See [Persistent-Agents.md](Persistent-Agents.md). Addressed by its **Session Handle**. Instances: **Fleet Manager**, **Spec Index Agent**, and ad-hoc oracles a fleet manager starts. The **Coordinator** was specified as one and is superseded.
 
 **Fleet Manager**
 
@@ -259,11 +259,11 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Code**: Planned; `ah session prompt --btw`, or any prompt to a session started with `--prompt-mode fork`. Built on `crates/ah-core/src/session_forker.rs` or the agent's native fork.
 - **Notes**: Cheap only when its first request reproduces the parent's prompt-cache prefix; see [Prompt-Caching.md](3rd-Party-Agents/Prompt-Caching.md).
 
-**Session Alias**
+**Session Handle**
 
-- **Definition**: A workspace-unique name, written `@NAME`, that resolves to a session wherever a session ID is accepted, and that the server can re-point atomically to a replacement session.
-- **Code**: Planned; `ah session new --alias`. No code yet.
-- **Notes**: See [CLI/session.md](CLI/session.md#planned-changes-session-aliases-descriptions-and-questions). Distinct from the branch-derived session ID.
+- **Definition**: A session's name (a lowercase slug, unique among the live sessions of its scope) together with that scope: written `<qualifier>:<name>` in full (`nixos-ci-bare-002:webui-term-links@agent-upgrades`) and `@<name>` short. It resolves wherever a session ID is accepted and moves atomically to a replacement session. Formerly planned as the **Session Alias**.
+- **Code**: `ah session new --name`, `ah session rename`; `crates/ah-domain-types/src/session_handle.rs`.
+- **Notes**: See [Session-Handles.md](Session-Handles.md). Distinct from the session ID and from the free-text description.
 
 **Enabled Practice**
 
