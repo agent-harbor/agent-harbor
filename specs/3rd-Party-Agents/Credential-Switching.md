@@ -273,13 +273,84 @@ From the operator's decision Q4 (2026-11-03).
 - **ACS-M2: Flags.** What the proxy does today, put behind configuration flags:
   agent-side switching, substitution under a source study or a blessing,
   cloaking (off by default, with its disclaimer, Q3), and stop and resume.
+  ◐ The remote proxy host's part is done (`ac993d8e0f`, 2026-11-05); the
+  device's part is open (§ Handoff).
 - **ACS-M3: The gaps.** Whatever ACS-M1 finds missing, so that every
   combination the flags allow works: the source studies, the blessings
-  (Q5), stop and resume, and the cloaking opt-in.
+  (Q5), stop and resume, and the cloaking opt-in (with its host default and
+  per-account override, Q8). When stop and resume works, the default of
+  `substitution` becomes `recorded` (Q7).
 - **ACS-M4: The matrix under test.** Each agent's rows in
   `agent-credential-switching/strategy.toml` carry their rule and evidence,
   and `just check-agent-credential-switch-coverage` fails for a version
   with neither.
+
+### Handoff (2026-11-06)
+
+For the session that continues ACS after the one that wrote ACS-M1 and the
+remote part of ACS-M2.
+
+**Done.**
+
+- ACS-M1: [Credential-Substitution-Review.md](Credential-Substitution-Review.md)
+  (`7626401ae8`).
+- ACS-M2, remote proxy host (`ac993d8e0f`): `[credentials.interventions]`
+  `substitution`, `borrowed-logins`, `answer-auth` (§ Configuration flags
+  (ACS-M2)); the `intervention` field of
+  `agent-credential-switching/strategy.toml` (`kind` source-study or
+  blessing, `record`), recorded on no row yet. Tests:
+  `crates/llm-api-proxy/tests/remote_interventions.rs`, and unit tests in
+  `ah_credentials::switch_strategy`, `remote::switch_coordinator` and
+  `remote::selection`.
+- The operator's decisions Q6, Q7 and Q8 (`34bc6c0076`, § Decisions).
+- The nested-shim fix that the session's tests needed (`0d108c7e86`,
+  stackable-hooks; issue
+  `issues/2026-11-02-a-second-command-trace-shim-preloaded-under-an-agent-harbor-session-overflows-the-stack-so-mitm-tests-run-from-a-session-fail.org`).
+  The operator decided there (2026-11-05) that a nested launch reuses the
+  command-trace shim already loaded instead of adding a second copy; not
+  built.
+
+**Next, in order.**
+
+1. ACS-M2, the device's part:
+   - the local base-URL proxy (`crates/llm-api-proxy/src/proxy.rs`,
+     `send_provider_request`) forwards the agent's own headers and replaces
+     only the credential (Q6; review row 10);
+   - its forged identities (`send_subscription_request`,
+     `subscription_mode.rs`; review row 9) run only under
+     `cloaking = "on"` with `cloaking-risk-acknowledged = true`, and `ah`
+     prints the disclaimer; off, a subscription credential on that path is
+     refused before the agent starts (`llm_proxy_cloaking_disabled`);
+   - both cloaking keys are honoured from trusted layers only: add them to
+     `ah_config_types::policy_floor::SecurityCriticalKey` (an independent
+     review found they are settable from a repository's
+     `.agents/config.toml` today; nothing reads them yet).
+2. ACS-M3 (source studies, blessings, stop and resume, the cloaking opt-in's
+   host default and per-account override, then the `recorded` default).
+3. ACS-M4.
+
+Each milestone: a failing test first, an independent adversarial reviewer,
+then a push to `agents`.
+
+**Open tests and their issues.**
+
+- `llm-api-proxy::remote_claude claude_api_keys_and_setup_tokens_are_presented_without_custody`
+  and `llm-api-proxy::remote_cursor an_unrouted_exchange_is_refused_by_the_outbound_guard`
+  fail on `agents` with or without ACS-M2:
+  `issues/2026-11-02-two-remote-proxy-tests-fail-on-agents-for-reasons-older-than-q111.org`.
+- `llm-api-proxy::codex_overload_absorption`, run from inside an `ah`
+  session, is the verification still to do for the nested-shim issue above.
+  Run it only in a memory-capped unit: before `0d108c7e86` it exhausted the
+  host's memory twice.
+- `ah-command-trace-e2e-tests::transparent_capture_ahr amp_launch_reports_capture_capability_truthfully`
+  failed once in a full run of that package on 2026-11-03 (claim `true`,
+  zero captured requests). A baseline without the shim change was not
+  obtained (the focused recipe lacks its `fake_agent_cli` helper), so
+  whether it fails on `agents` is not established; no issue filed.
+
+**On xps-nixos**, run builds and tests in memory-capped `systemd-run`
+units with `CARGO_BUILD_JOBS=4` (infra `docs/dossiers/xps-nixos.md`
+§ 3.4).
 
 ## Configuration flags (ACS-M2)
 
