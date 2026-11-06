@@ -398,6 +398,20 @@
       (§ Display). The policy and the agent upgrade state follow LU-M6.
     - [ ] =ah upgrade apply= and =ah upgrade <agent>… [--asap | --now]
       [--no-probe]= (OD-13); the =UPGRADE= column; WebUI and hub fields.
+      - [X] The =UPGRADE= column's =runner behind=: judged by the daemon as
+        =ah upgrade status= judges a runner, carried as =runner_behind= beside
+        =reconnecting= on list and detail responses, printed by =ah
+        session list=, and =--runner-behind= filters every running session
+        on the client.
+      - [X] =ah upgrade apply= step (1): a daemon =behind= (or =unknown=
+        under an installed version) is handed over by repeating the
+        activation the current pointer records, which now records its
+        runtime pin; steps (2) and (3) print =not available in this build=
+        until LU-M4 and LU-M6.
+      - [ ] Steps (2) and (3) of =apply=, =--policy=, the agent forms, the
+        agent upgrade states in the column, =--upgrade-pending=, and the
+        WebUI and hub fields (the hub needs the state uploaded with the
+        session row).
     - [ ] dotfiles: the per-user activation on =home-switch= (once the pin has
       LU-M1 and LU-M2), then =ah upgrade apply=.
     - [ ] The fleet procedure in dotfiles =docs/agent-harbor-deployment.md=.
@@ -413,6 +427,14 @@
       file: crates/ah-server/tests/daemon_restart_adoption.rs
       description: After a hot hand-over, which reconciles nothing, only a session whose recorder process runs reads reconnecting, and it stops once that process exits.
       status: passing (failed with the fix disabled, 2026-11-05)
+    - test_name: session_list_marks_and_filters_the_sessions_whose_runner_is_behind
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
+      description: Against a real daemon and runners, the session whose live reference names a root outside the installed version reads runner_behind on list and detail, ah session list prints runner behind after the status, and --runner-behind lists it alone.
+      status: passing (failed with the fix disabled, 2026-11-06)
+    - test_name: upgrade_apply_hands_an_older_daemon_over_to_the_installed_version
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
+      description: With no daemon apply hands nothing over; a daemon of an older build is handed over by repeating the recorded activation, its pin recorded; a second apply keeps the successor.
+      status: passing (failed with the fix disabled, 2026-11-06)
     - test_name: session_list_and_show_render_a_reconnecting_session
       file: crates/ah-cli/src/session_cmd.rs
       description: ah session list prints reconnecting after the unchanged status and show prints a Recorder: line.

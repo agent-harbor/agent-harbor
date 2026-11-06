@@ -612,3 +612,271 @@ async fn llm_traffic_rest_stream_of_an_ended_session_ends() {
     assert_eq!(next_frame(&mut sse, &mut log).await.event, "snapshot");
     assert_eq!(next_frame(&mut sse, &mut log).await.event, "end");
 }
+
+/// The events a remote-relay launch's device delivers
+/// (`specs/LLM-Traffic-Sources.md` § "Sources"): its declaration, a batch of
+/// the remote proxy's request records and a batch of the relay's tunnel
+/// records. One proxy path keeps a planted key in its query, as an older
+/// proxy line could.
+fn remote_relay_events() -> Vec<SessionEvent> {
+    use ah_rest_api_contract::llm_traffic_sources::{
+        ProxyCaptureSource, ProxyRequestRecord, ProxyRequestsBatch, RelayTunnelRecord,
+        RelayTunnelsBatch, RelayTunnelsSource, SOURCES_SCHEMA, SessionEventsSource,
+        SourcesDeclaration, TrafficSourceEvent,
+    };
+    let record = |seq: u64, path: String| ProxyRequestRecord {
+        seq,
+        at: "2026-11-06T10:00:01.000Z".to_string(),
+        method: "POST".to_string(),
+        host: "api.anthropic.com".to_string(),
+        path,
+        status: 200,
+        request_bytes: 10,
+        response_bytes: 20,
+        latency_ms: 300,
+        account: "work".to_string(),
+    };
+    [
+        TrafficSourceEvent::Sources(SourcesDeclaration {
+            schema: SOURCES_SCHEMA,
+            recording: "on".to_string(),
+            session_events: SessionEventsSource {
+                capture: "remote-relay".to_string(),
+                bodies: false,
+            },
+            proxy_capture: Some(ProxyCaptureSource {
+                origin: "https://proxy.test:8443".to_string(),
+                capture_session_id: "cs-9".to_string(),
+            }),
+            relay_tunnels: Some(RelayTunnelsSource { declared: true }),
+            off_reason: None,
+        }),
+        TrafficSourceEvent::ProxyRequests(ProxyRequestsBatch {
+            capture_session_id: "cs-9".to_string(),
+            records: vec![
+                record(1, "/v1/messages".to_string()),
+                record(2, format!("/v1/messages?key={FAKE_ANTHROPIC_KEY}")),
+            ],
+            is_final: true,
+        }),
+        TrafficSourceEvent::RelayTunnels(RelayTunnelsBatch {
+            capture_session_id: "cs-9".to_string(),
+            is_final: true,
+            records: vec![RelayTunnelRecord {
+                seq: 1,
+                time: "2026-11-06T10:00:00.000Z".to_string(),
+                method: "CONNECT".to_string(),
+                target: "api.anthropic.com:443".to_string(),
+                host: Some("api.anthropic.com".to_string()),
+                route: "remote_proxy".to_string(),
+                outcome: "tunnelled".to_string(),
+                status: 200,
+                ..RelayTunnelRecord::default()
+            }],
+        }),
+    ]
+    .iter()
+    .map(|source| source.to_event(None, 1_762_423_200))
+    .collect()
+}
+
+/// LTS-AREQ1 and LTS-AREQ3: a session whose traffic only the remote proxy and
+/// the device relay hold is listed by a server that has no access to any
+/// proxy host's files, with `availability` `metadata`, and with the planted
+/// key in a proxy path redacted.
+///
+/// @tag llm-traffic
+/// @tag rest
+/// @spec specs/LLM-Traffic-Sources.md#availability
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn llm_traffic_rest_lists_proxy_records_without_proxy_files() {
+    let mut log = TestLog::new("proxy-records");
+    let harness = RestHarness::start(Arc::new(TestTaskController::new())).await;
+    let session_id = harness.create_session().await;
+    store_all(&harness, &session_id, remote_relay_events()).await;
+
+    let http = Client::new();
+    let base = format!(
+        "{}/api/v1/sessions/{session_id}/llm-traffic",
+        harness.rest_url
+    );
+    let text = http
+        .get(format!("{base}?inference=false"))
+        .send()
+        .await
+        .expect("GET list")
+        .text()
+        .await
+        .expect("list body");
+    log.record(format!("list: {text}"));
+    assert_no_planted_secret("the list", &text);
+    let list: Value = serde_json::from_str(&text).expect("list JSON");
+    let ids: Vec<&str> = list["exchanges"]
+        .as_array()
+        .expect("exchanges")
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["proxy-cs-9-1", "proxy-cs-9-2"]);
+    assert_eq!(list["exchanges"][0]["origin"], "remote-proxy");
+    assert_eq!(list["exchanges"][0]["bodies"], "absent");
+    assert_eq!(list["availability"]["state"], "metadata");
+    assert_eq!(list["availability"]["reason"], "proxy_metadata_only");
+    assert_eq!(list["tunnels"].as_array().expect("tunnels").len(), 1);
+
+    let availability: Value = http
+        .get(format!("{base}/availability"))
+        .send()
+        .await
+        .expect("GET availability")
+        .json()
+        .await
+        .expect("availability JSON");
+    log.record(format!("availability: {availability}"));
+    assert_eq!(availability["state"], "metadata");
+    let proxy = availability["sources"]
+        .as_array()
+        .expect("sources")
+        .iter()
+        .find(|source| source["kind"] == "proxy-capture")
+        .expect("the proxy source is reported");
+    assert_eq!(proxy["state"], "read");
+    assert_eq!(proxy["records"], 2);
+
+    let detail = http
+        .get(format!("{base}/exchanges/proxy-cs-9-2"))
+        .send()
+        .await
+        .expect("GET detail")
+        .text()
+        .await
+        .expect("detail body");
+    assert_no_planted_secret("the proxy record's detail", &detail);
+}
+
+/// LTS-AREQ2's server half: the availability route answers `none` with
+/// `recording_off` for a recording whose monitoring was disabled, and refuses
+/// a shared-viewer scope like the other traffic routes.
+///
+/// @tag llm-traffic
+/// @tag rest
+/// @spec specs/LLM-Traffic-Sources.md#availability
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn llm_traffic_rest_availability_reports_recording_off() {
+    use ah_rest_api_contract::llm_traffic_sources::TrafficSourceEvent;
+    let mut log = TestLog::new("availability-off");
+    let harness = RestHarness::start(Arc::new(TestTaskController::new())).await;
+    let session_id = harness.create_session().await;
+    let base = format!(
+        "{}/api/v1/sessions/{session_id}/llm-traffic",
+        harness.rest_url
+    );
+    let http = Client::new();
+
+    // Nothing recorded and nothing to settle it: unknown, never none.
+    let before: Value = http
+        .get(format!("{base}/availability"))
+        .send()
+        .await
+        .expect("GET availability")
+        .json()
+        .await
+        .expect("availability JSON");
+    log.record(format!("before: {before}"));
+    assert_eq!(before["state"], "unknown");
+    assert_eq!(before["reason"], "sources_not_declared");
+
+    // The recorder's monitoring record, as it writes it with monitoring off.
+    let monitoring = TrafficSourceEvent::Monitoring(serde_json::json!({
+        "enabled": false, "transport": "none", "llm_request_capture": false,
+    }));
+    store_all(
+        &harness,
+        &session_id,
+        vec![monitoring.to_event(None, 1_762_423_200)],
+    )
+    .await;
+    let after: Value = http
+        .get(format!("{base}/availability"))
+        .send()
+        .await
+        .expect("GET availability")
+        .json()
+        .await
+        .expect("availability JSON");
+    log.record(format!("after: {after}"));
+    assert_eq!(after["state"], "none");
+    assert_eq!(after["reason"], "recording_off");
+    assert!(
+        after["detail"].as_str().expect("detail").contains("Monitoring was disabled"),
+        "{after}"
+    );
+
+    let shared = http
+        .get(format!("{base}/availability?view=shared"))
+        .send()
+        .await
+        .expect("GET shared");
+    assert_eq!(shared.status(), StatusCode::FORBIDDEN);
+}
+
+/// The live stream carries a proxy batch the device delivers while the
+/// session runs as `exchange` upserts, and its snapshot's availability
+/// agrees with the list route's.
+///
+/// @tag llm-traffic
+/// @tag rest
+/// @spec specs/LLM-Traffic-Sources.md#the-view
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn llm_traffic_rest_stream_sends_proxy_records_live() {
+    use ah_rest_api_contract::llm_traffic_sources::{
+        ProxyRequestRecord, ProxyRequestsBatch, TrafficSourceEvent,
+    };
+    let mut log = TestLog::new("stream-proxy");
+    let harness = RestHarness::start(Arc::new(TestTaskController::new())).await;
+    let session_id = harness.create_session().await;
+    let mut events = remote_relay_events();
+    // Only the declaration up front: the records arrive live.
+    events.truncate(1);
+    store_all(&harness, &session_id, events).await;
+
+    let http = Client::new();
+    let base = format!(
+        "{}/api/v1/sessions/{session_id}/llm-traffic",
+        harness.rest_url
+    );
+    let mut sse = subscribe(&http, &format!("{base}/stream")).await;
+    let snapshot = next_frame(&mut sse, &mut log).await;
+    assert_eq!(snapshot.event, "snapshot");
+    let listed: Value =
+        http.get(&base).send().await.expect("GET list").json().await.expect("list JSON");
+    assert_eq!(snapshot.data["availability"], listed["availability"]);
+    assert_eq!(snapshot.data["availability"]["reason"], "source_pending");
+
+    let batch = TrafficSourceEvent::ProxyRequests(ProxyRequestsBatch {
+        capture_session_id: "cs-9".to_string(),
+        records: vec![ProxyRequestRecord {
+            seq: 1,
+            at: "2026-11-06T10:00:01.000Z".to_string(),
+            method: "POST".to_string(),
+            host: "api.anthropic.com".to_string(),
+            path: "/v1/messages".to_string(),
+            status: 200,
+            ..ProxyRequestRecord::default()
+        }],
+        is_final: false,
+    });
+    store_all(
+        &harness,
+        &session_id,
+        vec![batch.to_event(None, 1_793_959_201)],
+    )
+    .await;
+    loop {
+        let frame = next_frame(&mut sse, &mut log).await;
+        if frame.event == "exchange" && frame.data["id"] == "proxy-cs-9-1" {
+            assert_eq!(frame.data["origin"], "remote-proxy");
+            break;
+        }
+    }
+}

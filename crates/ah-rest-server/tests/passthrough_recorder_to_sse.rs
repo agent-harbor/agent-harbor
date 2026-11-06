@@ -141,6 +141,7 @@ impl PassthroughRecorderTestHarness {
             side_effects: Default::default(),
             cache_warmth: Default::default(),
             reconnect_window: Default::default(),
+            runner_builds: Default::default(),
             inbox: Default::default(),
             voice_always_on: Arc::new(ah_rest_server::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(ah_rest_server::state::VoiceCallStore::new()),

@@ -29,6 +29,8 @@ import {
   responseFacts,
   stateLabel,
   timelineHref,
+  trafficEmptyState,
+  tunnelPanel,
   visibleExchanges,
   type ConversationSection,
   type LaneCell,
@@ -474,10 +476,19 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
           JSONL
         </a>
       </header>
-      <Show when={!props.data.list.captured}>
+      <Show when={!props.data.list.captured && props.data.list.exchanges.length > 0}>
         <p class="border-b border-bdr bg-warning/20 px-3 py-1 text-xs" role="note">
-          Only call metadata was recorded for this session. Request and response bodies are captured
-          with <code>[monitoring] record-llm-traffic-in-ahr = true</code>.
+          <Show
+            when={props.data.list.availability?.reason === 'proxy_metadata_only'}
+            fallback={
+              <>
+                Only call metadata was recorded for this session. Request and response bodies are
+                captured with <code>[monitoring] record-llm-traffic-in-ahr = true</code>.
+              </>
+            }
+          >
+            {props.data.list.availability?.detail}
+          </Show>
         </p>
       </Show>
       <Show when={props.data.list.capReached}>
@@ -488,15 +499,44 @@ export function LlmTrafficView(props: LlmTrafficViewProps): JSX.Element {
           </p>
         )}
       </Show>
+      {/* LTS-AREQ4: the device relay's tunnels, refusals first. */}
+      <Show when={tunnelPanel(props.data.list.tunnels)}>
+        {panel => (
+          <details class="border-b border-bdr px-3 py-1 text-xs" data-testid="llm-traffic-tunnels">
+            <summary class="cursor-pointer">
+              Connections: {panel().opened} opened, {panel().refused} refused
+            </summary>
+            <ul class="max-h-40 overflow-auto font-mono" aria-label="Connections">
+              <For each={panel().rows}>
+                {tunnel => (
+                  <li class={tunnel.refused ? 'text-status-error' : 'text-muted'}>
+                    {tunnel.method} {tunnel.target} → {tunnel.status}
+                    {tunnel.code ? ` ${tunnel.code}` : ''}
+                    {tunnel.cause ? `: ${tunnel.cause}` : ''}
+                    {tunnel.detail ? ` (${tunnel.detail})` : ''}
+                  </li>
+                )}
+              </For>
+            </ul>
+          </details>
+        )}
+      </Show>
       <div class="flex min-h-0 flex-1">
         <ol class="min-w-0 flex-1 overflow-auto border-r border-bdr" aria-label="Exchanges">
           <Show
             when={visible().length > 0}
             fallback={
-              <li class="p-3 text-sm text-muted">
-                {props.data.list.exchanges.length === 0
-                  ? 'No LLM traffic recorded for this session yet.'
-                  : 'No exchange matches the filters.'}
+              <li class="p-3 text-sm text-muted" data-testid="llm-traffic-empty">
+                {/* LTS-AREQ1: "none" only when every source was looked in. */}
+                <Show
+                  when={props.data.list.exchanges.length === 0}
+                  fallback={'No exchange matches the filters.'}
+                >
+                  <p>{trafficEmptyState(props.data.list.availability).message}</p>
+                  <For each={trafficEmptyState(props.data.list.availability).sources}>
+                    {line => <p class="mt-1 text-xs">{line}</p>}
+                  </For>
+                </Show>
               </li>
             }
           >

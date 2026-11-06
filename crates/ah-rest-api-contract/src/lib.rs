@@ -21,6 +21,7 @@ pub mod fleet_servers;
 pub mod link_map;
 pub mod llm_proxy;
 pub mod llm_traffic_chunks;
+pub mod llm_traffic_sources;
 pub mod login_mailboxes;
 pub mod org;
 pub mod recording;
