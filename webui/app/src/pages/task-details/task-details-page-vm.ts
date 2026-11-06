@@ -68,7 +68,10 @@ import { useModifiedFiles } from '../../hooks/useModifiedFiles';
 import { useContextFiles } from '../../hooks/useContextFiles';
 import { useTokenUsage } from '../../hooks/useTokenUsage';
 import { useManagerFollowup } from '../../hooks/useManagerFollowup';
-import { fileInspectionEmptyState } from '../../lib/session-inspection-errors';
+import {
+  fileInspectionEmptyState,
+  sessionFilesErrorText,
+} from '../../lib/session-inspection-errors';
 import { timelineMomentsToSessionEvents } from '../../lib/session-timeline-events';
 import { useSudoApprovals } from '../../hooks/useSudoApprovals';
 import { useDomainApprovals } from '../../hooks/useDomainApprovals';
@@ -1305,9 +1308,13 @@ export function createTaskDetailsPageVM(
         ...(target.snapshotId ? { snapshotId: target.snapshotId } : {}),
       }),
     error =>
-      relayedPanelErrorText(
-        errorStatus(error),
-        describeApiError(error, 'Failed to inspect session files'),
+      // A fleet session's files are not relayed by this daemon (404): say where they are
+      // instead of reporting the missing relay as "Session not found".
+      sessionFilesErrorText(errorStatus(error), task()?.labels, () =>
+        relayedPanelErrorText(
+          errorStatus(error),
+          describeApiError(error, 'Failed to inspect session files'),
+        ),
       ),
   );
   const sessionFilesError = () => sessionFilesData.error;

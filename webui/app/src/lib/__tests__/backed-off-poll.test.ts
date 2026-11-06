@@ -10,6 +10,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  isEndpointMissing,
   nextPollDelay,
   startBackedOffPoll,
   type BackedOffPoll,
@@ -132,5 +133,28 @@ describe('backed-off poll (PLB-AREQ10)', () => {
     expect(nextPollDelay(OPTIONS, 15_000, 'quiet', false)).toBe(15_000);
     expect(nextPollDelay(OPTIONS, 15_000, 'busy', false)).toBe(2_000);
     expect(nextPollDelay(OPTIONS, 2_000, 'busy', true)).toBe(30_000);
+  });
+});
+
+describe('a source that answers 404 (hub sessions)', () => {
+  it('plb_areq10_a_missing_endpoint_is_asked_once_until_the_key_changes', async () => {
+    const poll = source(() => 'gone');
+    await vi.advanceTimersByTimeAsync(60_000);
+    // A hub session's daemon does not relay the list: one request, then silence.
+    expect(poll.mock.calls.length).toBe(1);
+
+    // The focused session changed: asked once for the new one.
+    running?.pollNow();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(poll.mock.calls.length).toBe(2);
+  });
+});
+
+describe('isEndpointMissing', () => {
+  it('is true for an error carrying HTTP status 404 and for nothing else', () => {
+    expect(isEndpointMissing(Object.assign(new Error('x'), { status: 404 }))).toBe(true);
+    expect(isEndpointMissing(Object.assign(new Error('x'), { status: 500 }))).toBe(false);
+    expect(isEndpointMissing(new Error('network'))).toBe(false);
+    expect(isEndpointMissing(null)).toBe(false);
   });
 });

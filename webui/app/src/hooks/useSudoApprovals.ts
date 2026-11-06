@@ -22,8 +22,9 @@
  * seam).
  */
 
-import { createSignal, onCleanup, onMount, type Accessor } from 'solid-js';
+import { createEffect, createSignal, on, onCleanup, onMount, type Accessor } from 'solid-js';
 import {
+  isEndpointMissing,
   POLL_HIDDEN_MS,
   APPROVAL_POLL_IDLE_MS,
   startBackedOffPoll,
@@ -132,12 +133,16 @@ export function useSudoApprovals(opts: UseSudoApprovalsOptions): UseSudoApproval
     setHasPending(vm.hasPending);
   }
 
+  // The endpoint answered 404 for the current session (a hub session the daemon does not
+  // relay it for): the poll parks until the session changes.
+  let missing = false;
   async function refresh(): Promise<void> {
     const id = opts.sessionId();
     // Focused session changed: drop the previous session's pending requests
     // before fetching, so a stale card never lingers on the new session.
     if (id !== lastSessionId) {
       lastSessionId = id;
+      missing = false;
       vm.setApprovals([]);
       syncFromVm();
     }
@@ -151,8 +156,10 @@ export function useSudoApprovals(opts: UseSudoApprovalsOptions): UseSudoApproval
     }
     try {
       await vm.refresh();
+      missing = false;
       syncFromVm();
-    } catch {
+    } catch (error) {
+      missing = isEndpointMissing(error);
       // Silent — leaving the last-known pending state is better than crashing
       // the task view on a transient list-endpoint failure.
     }
@@ -169,6 +176,7 @@ export function useSudoApprovals(opts: UseSudoApprovalsOptions): UseSudoApproval
     poller = startBackedOffPoll({
       poll: async () => {
         await refresh();
+        if (missing) return 'gone';
         return hasPending() ? 'busy' : 'quiet';
       },
       activeMs: pollMs,
@@ -176,6 +184,17 @@ export function useSudoApprovals(opts: UseSudoApprovalsOptions): UseSudoApproval
       hiddenMs: POLL_HIDDEN_MS,
     });
   });
+
+  // A new session is asked once, even when the last one was parked on a 404.
+  createEffect(
+    on(
+      opts.sessionId,
+      () => {
+        poller?.pollNow();
+      },
+      { defer: true },
+    ),
+  );
 
   onCleanup(() => poller?.stop());
 

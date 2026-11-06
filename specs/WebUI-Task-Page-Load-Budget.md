@@ -166,6 +166,12 @@ this session did not answer'}`. The page waits on them."
   not 30 s. The relay is the daemon channel, introduced by commit `b774f8b1c`
   (Self-Hosted-Fleet M20); its author is the hub maintainer, so the change is
   made there and this spec is the place the value is stated.
+- _Fleet sessions:_ the changed files of a session that runs on another machine of the
+  fleet (task label `agentHarbor.server`) are not relayed by the daemon the WebUI talks
+  to, and `GET /sessions/{id}/files` answers 404. The Modified Files panel then says
+  "The files of a session on another machine are not available through this daemon." as
+  a muted notice, not the yellow "Session with ID ... not found"; a 404 on a local
+  session keeps the server's message. Observed: `session-inspection-errors.test.ts`.
 - _Page:_ each panel is a relayed panel (`lib/relayed-panel.ts`), a plain signal
   and not a `createResource`. A resource registers with the route's Suspense
   boundary, which holds the whole page while any registered resource is pending;
@@ -241,5 +247,13 @@ lists were each polled every 2 s whether or not anything was waiting.
 - _Observed:_ `lib/__tests__/backed-off-poll.test.ts` runs the real poll on fake
   timers: an idle source is polled at most six times in 30 s, a busy one sixteen
   times, a hidden document once in 30 s, and visibility restores the cadence.
+- _A missing endpoint is asked once:_ for a hub session (task label
+  `agentHarbor.server`) the daemon does not relay the sudo-approval, domain-approval and
+  suggestion lists, and each answers 404 (live check on macOS, 2026-11-06: about three
+  requests a second for nothing, for the focused session and the warmed next item). A
+  poll that gets a 404 reports `gone`, and the helper parks it: nothing is sent until the
+  focused session changes or the tab becomes visible again. Observed:
+  `hooks/__tests__/useApprovalPollsMissingEndpoint.test.tsx` runs the three real hooks over a 404
+  for 60 s and expects one request per session.
 - _Not yet:_ the `/sessions/{id}/events` poll the operator saw about once a
   second has not been located in the task page code; it is outstanding.
