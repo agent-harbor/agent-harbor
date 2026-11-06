@@ -198,6 +198,7 @@ enum ActivationPublication {
     },
     Managed {
         version: ah_activation_store::VersionId,
+        metadata: BTreeMap<String, String>,
     },
 }
 
@@ -222,13 +223,119 @@ impl ActivationPublication {
                         )
                     })?;
             }
-            Self::Managed { version } => {
+            Self::Managed { version, metadata } => {
                 store
-                    .activate_version(version)
+                    .activate_version_with_metadata(version, metadata.clone())
                     .with_context(|| format!("activating managed installed version {version}"))?;
             }
         }
         Ok(())
+    }
+}
+
+/// The current pointer's metadata key for the activation's `--runtime-pin`.
+pub const RUNTIME_PIN_METADATA_KEY: &str = "runtime_pin";
+
+impl ActivationRequest {
+    /// The activation that published `current`, repeated for the daemon whose
+    /// PID file is `pid_file` (`ah upgrade apply`, `specs/Live-Upgrades.md`
+    /// § CLI): the installed-version directory, storage mode, version id,
+    /// channel, daemon executable and runtime pin it recorded in the
+    /// pointer's metadata, each falling back to what the pointer itself says
+    /// (its root and source) when an older activation did not record it.
+    ///
+    /// The second value says whether the pointer recorded a runtime pin; one
+    /// that predates the record is repeated without a pin.
+    pub fn repeating(
+        current: &ah_activation_store::CurrentRuntime,
+        activation_store: &Path,
+        pid_file: &Path,
+    ) -> Result<(Self, bool)> {
+        use ah_activation_store::RuntimeRootSource;
+
+        let recorded = |key: &str| current.metadata.get(key).filter(|value| !value.is_empty());
+        let storage_mode = match recorded("storage_mode").map(String::as_str) {
+            Some("managed") => InstalledVersionStorageMode::Managed,
+            Some("external-immutable") => InstalledVersionStorageMode::ExternalImmutable,
+            Some(other) => bail!("the current pointer records an unknown storage mode `{other}`"),
+            None => match current.source {
+                RuntimeRootSource::ActivationStoreVersion { .. } => {
+                    InstalledVersionStorageMode::Managed
+                }
+                RuntimeRootSource::ImmutablePackageRoot { .. }
+                | RuntimeRootSource::NixStorePath
+                | RuntimeRootSource::ExternalDependency => {
+                    InstalledVersionStorageMode::ExternalImmutable
+                }
+            },
+        };
+        let version_id = recorded("version_id").cloned().or_else(|| match &current.source {
+            RuntimeRootSource::ActivationStoreVersion { version } => {
+                Some(version.as_str().to_string())
+            }
+            _ => None,
+        });
+        let runtime_channel = recorded("runtime_channel")
+            .cloned()
+            .or_else(|| match &current.source {
+                RuntimeRootSource::ImmutablePackageRoot { channel } => Some(channel.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| "package".to_string());
+        let runtime_pin = recorded(RUNTIME_PIN_METADATA_KEY).map(PathBuf::from);
+        let pin_recorded = runtime_pin.is_some();
+        // A Nix-managed daemon cannot launch sessions without its GC root
+        // (`ah_session_supervision`'s runtime), so an unpinned repeat would
+        // hand over to a daemon that fails every launch.
+        if !pin_recorded && runtime_channel == "nix" {
+            bail!(
+                "the current pointer records no runtime pin for its nix installation; \
+                 run its activation again (home-switch) instead"
+            );
+        }
+        // What runs is the installed version's: the pointer's metadata may name
+        // only its own root and an executable under it.
+        let installed_version_dir = recorded("installed_version_dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| current.root.clone());
+        let same_root = |path: &Path| match (path.canonicalize(), current.root.canonicalize()) {
+            (Ok(path), Ok(root)) => path == root,
+            _ => path == current.root,
+        };
+        if !same_root(&installed_version_dir) {
+            bail!(
+                "the current pointer's installed_version_dir {} is not its root {}",
+                installed_version_dir.display(),
+                current.root.display()
+            );
+        }
+        let daemon_bin = recorded("daemon_bin").map(PathBuf::from);
+        if let Some(daemon_bin) = daemon_bin.as_ref() {
+            let under_root = daemon_bin.is_absolute()
+                && (daemon_bin.starts_with(&current.root)
+                    || current.root.canonicalize().is_ok_and(|root| daemon_bin.starts_with(root)));
+            if !under_root {
+                bail!(
+                    "the current pointer's daemon_bin {} is not under its root {}",
+                    daemon_bin.display(),
+                    current.root.display()
+                );
+            }
+        }
+        Ok((
+            Self {
+                installed_version_dir,
+                storage_mode,
+                version_id,
+                daemon_bin,
+                activation_store: activation_store.to_path_buf(),
+                runtime_channel,
+                runtime_pin,
+                pid_file: Some(pid_file.to_path_buf()),
+                control_sock: None,
+            },
+            pin_recorded,
+        ))
     }
 }
 
@@ -265,6 +372,23 @@ impl From<ActivateRootArgs> for ActivationRequest {
 }
 
 pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
+    let primary_pid_file = resolve_pid_file_path(args.pid_file.as_deref());
+    let installed_version_dir = absolutize(&args.installed_version_dir);
+    activate_primary(args)?;
+    // The primary is on the installed version: stop the user's idle isolated
+    // daemons of older release builds and report the busy ones
+    // (specs/Live-Upgrades.md § Daemon replacement, "A rollout's activation
+    // and isolated daemons"). This step only reports; it never fails the
+    // activation.
+    let roots = super::isolated::IsolatedRoots::for_primary(&primary_pid_file);
+    let current = ah_server::current_build::CurrentBuild::from_root(&installed_version_dir);
+    super::isolated::retire_idle_isolated_daemons(&roots, &primary_pid_file, current.as_ref());
+    Ok(())
+}
+
+/// Hand the primary daemon over to the installed version (or keep it, when it
+/// already runs that version) and publish the activation pointer.
+fn activate_primary(args: ActivationRequest) -> Result<()> {
     let installed_version_dir = absolutize(&args.installed_version_dir);
     let activation_store = absolutize(&args.activation_store);
     let runtime_pin = args.runtime_pin.as_ref().map(|path| absolutize(path));
@@ -302,6 +426,14 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
     if let Some(version_id) = args.version_id.as_ref() {
         metadata.insert("version_id".to_string(), version_id.clone());
     }
+    // With the keys above, what `ah upgrade apply` needs to repeat this
+    // activation ([`ActivationRequest::repeating`]).
+    if let Some(runtime_pin) = runtime_pin.as_ref() {
+        metadata.insert(
+            RUNTIME_PIN_METADATA_KEY.to_string(),
+            runtime_pin.to_string_lossy().into_owned(),
+        );
+    }
     // The daemon this activation hands over: clients apply the current build
     // only to it (`ah_server::current_build::CurrentBuild::governs`).
     metadata.insert(
@@ -337,7 +469,7 @@ pub fn run_activate_installed_version(args: ActivationRequest) -> Result<()> {
                     expected_dir.display()
                 );
             }
-            ActivationPublication::Managed { version }
+            ActivationPublication::Managed { version, metadata }
         }
     };
 
@@ -745,7 +877,7 @@ fn restore_previous_current_runtime(
     )?;
     match &previous_current.source {
         ah_activation_store::RuntimeRootSource::ActivationStoreVersion { version } => store
-            .activate_version(version)
+            .activate_version_with_metadata(version, previous_current.metadata.clone())
             .with_context(|| format!("restoring managed current version {version}"))?,
         ah_activation_store::RuntimeRootSource::ImmutablePackageRoot { channel } => {
             store
@@ -802,4 +934,102 @@ fn restored_root_display(previous_current: Option<&ah_activation_store::CurrentR
         || "an unknown root".to_string(),
         |current| current.root.display().to_string(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_activation_store::{CurrentRuntime, VersionId};
+
+    /// `ah upgrade apply` repeats what the activation recorded, as the Home
+    /// Manager module ran it, pin included; a pointer an older activation
+    /// wrote, with no metadata, is repeated from its root and source, with no
+    /// pin.
+    #[test]
+    fn repeating_an_activation_takes_what_the_pointer_recorded() {
+        let store = Path::new("/state/activation");
+        let pid_file = Path::new("/state/daemon.pid");
+        let recorded = CurrentRuntime::immutable_package_root(
+            "nix",
+            "/nix/store/new-ah",
+            BTreeMap::from([
+                ("runtime_channel".to_string(), "nix".to_string()),
+                (
+                    "installed_version_dir".to_string(),
+                    "/nix/store/new-ah".to_string(),
+                ),
+                (
+                    "daemon_bin".to_string(),
+                    "/nix/store/new-ah/bin/ah".to_string(),
+                ),
+                ("storage_mode".to_string(), "external-immutable".to_string()),
+                (
+                    RUNTIME_PIN_METADATA_KEY.to_string(),
+                    "/state/gcroots/daemon".to_string(),
+                ),
+            ]),
+        );
+        let (request, pinned) = ActivationRequest::repeating(&recorded, store, pid_file).unwrap();
+        assert!(pinned);
+        assert_eq!(
+            request.installed_version_dir,
+            Path::new("/nix/store/new-ah")
+        );
+        assert_eq!(
+            request.storage_mode,
+            InstalledVersionStorageMode::ExternalImmutable
+        );
+        assert_eq!(request.version_id, None);
+        assert_eq!(
+            request.daemon_bin.as_deref(),
+            Some(Path::new("/nix/store/new-ah/bin/ah"))
+        );
+        assert_eq!(request.activation_store, store);
+        assert_eq!(request.runtime_channel, "nix");
+        assert_eq!(
+            request.runtime_pin.as_deref(),
+            Some(Path::new("/state/gcroots/daemon"))
+        );
+        assert_eq!(request.pid_file.as_deref(), Some(pid_file));
+        assert_eq!(request.control_sock, None);
+
+        let bare = CurrentRuntime::activation_store_version(
+            VersionId::new("v12").unwrap(),
+            "/state/activation/versions/v12",
+            BTreeMap::new(),
+        );
+        let (request, pinned) = ActivationRequest::repeating(&bare, store, pid_file).unwrap();
+        assert!(!pinned);
+        assert_eq!(
+            request.installed_version_dir,
+            Path::new("/state/activation/versions/v12")
+        );
+        assert_eq!(request.storage_mode, InstalledVersionStorageMode::Managed);
+        assert_eq!(request.version_id.as_deref(), Some("v12"));
+        assert_eq!(request.daemon_bin, None);
+        assert_eq!(request.runtime_channel, "package");
+        assert_eq!(request.runtime_pin, None);
+
+        let mut unknown = bare.clone();
+        unknown.metadata.insert("storage_mode".to_string(), "borrowed".to_string());
+        assert!(ActivationRequest::repeating(&unknown, store, pid_file).is_err());
+
+        // Only the pointer's own root and an executable under it run, and a
+        // nix installation is never repeated without its pin.
+        let mut elsewhere = bare.clone();
+        elsewhere
+            .metadata
+            .insert("daemon_bin".to_string(), "/tmp/other/bin/ah".to_string());
+        assert!(ActivationRequest::repeating(&elsewhere, store, pid_file).is_err());
+        let mut other_dir = bare;
+        other_dir.metadata.insert(
+            "installed_version_dir".to_string(),
+            "/state/activation/versions/v11".to_string(),
+        );
+        assert!(ActivationRequest::repeating(&other_dir, store, pid_file).is_err());
+        let mut unpinned_nix = recorded;
+        unpinned_nix.metadata.remove(RUNTIME_PIN_METADATA_KEY);
+        let error = ActivationRequest::repeating(&unpinned_nix, store, pid_file).unwrap_err();
+        assert!(error.to_string().contains("no runtime pin"), "{error}");
+    }
 }

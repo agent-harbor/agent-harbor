@@ -49,6 +49,9 @@ ah-hang-diag = { workspace = true }
 # The recorder's request-capture notification sink listens on it.
 ah-ipc = { workspace = true }
 ah-llm-cost = { workspace = true }
+# `ah session traffic`: the LLM traffic visualizer's model, which the terminal
+# view renders (`specs/LLM-Traffic-Visualizer.md`).
+ah-llm-traffic = { workspace = true }
 # Agent Notification Channel M6 (TUI injection): the recorder claims its
 # session's queued events (`ah-notification-routing`) in the daemon database
 # its environment names (`ah-local-db`).
@@ -103,6 +106,8 @@ shell-words = "1.1"
 # expanded before it becomes a sandbox carve-out.
 shellexpand = "3"
 similar = "2.5"
+# Session and exchange ids in the traffic routes' paths.
+urlencoding = "2.1"
 
 # Aliases for SSZ crates (matching recorder pattern)
 ssz = { package = "ethereum_ssz", version = "0.8" }
@@ -151,6 +156,7 @@ portable-pty = "0.8"
 proptest = "1.6"
 regex = "1.0"
 reqwest = { workspace = true }
+serde_yaml = { workspace = true }
 # `session_safety`'s cwd test moves the process into a directory of its own;
 # nextest already isolates it, and this keeps a plain `cargo test` honest.
 serial_test = { workspace = true }

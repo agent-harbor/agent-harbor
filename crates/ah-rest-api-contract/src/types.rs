@@ -3285,6 +3285,27 @@ pub struct SessionActivity {
         skip_serializing_if = "Option::is_none"
     )]
     pub cache_warmth: Option<SessionCacheWarmth>,
+    /// The session is `running`, but the daemon that answered restarted and
+    /// has not heard from the session's recorder since: the recorder still
+    /// runs and is expected to reconnect. Clients show it as `reconnecting`,
+    /// never as `stopped`. It is a field beside the status rather than a
+    /// `SessionStatus`, because older clients and servers reject a status they
+    /// do not know. Absent (false) otherwise, and from servers that predate
+    /// it.
+    // specs/Live-Upgrades.md § Display, OD-5.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reconnecting: bool,
+    /// The session is `running`, and its runner (the process that owns the
+    /// agent's terminal) is on an older Agent Harbor build than the one
+    /// installed on its host. This is information, not a pending upgrade:
+    /// an Agent Harbor update alone never restarts an agent, so the runner
+    /// moves to the installed build the next time its agent restarts anyway.
+    /// Clients show it as `runner behind`. Absent (false) otherwise, when the
+    /// host has no installed version to compare with, and from servers that
+    /// predate it.
+    // specs/Live-Upgrades.md § Display, § Detecting a pending upgrade (OD-14).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runner_behind: bool,
 }
 
 /// The state of a session's prompt-cache warmth estimate.
@@ -3387,6 +3408,173 @@ pub struct SessionCacheWarmthEvent {
 
 /// The SSE event type of a [`SessionCacheWarmthEvent`] frame.
 pub const CACHE_WARMTH_SSE_EVENT: &str = "cache_warmth";
+
+/// What an inbox item waits on (`specs/Inbox-Prioritization.md`
+/// § "Inbox Items"). The spelling of `ah inbox list --kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InboxItemKind {
+    /// The agent asked a question (or showed a menu or permission prompt)
+    /// and waits on the answer.
+    BlockedQuestion,
+    /// The agent's turn ended and it waits for instructions.
+    EndedTurn,
+    /// The agent waits on a permission decision.
+    PermissionGate,
+    /// The agent waits on a login.
+    LoginRequest,
+    /// The agent asked for feedback and keeps working.
+    AsyncFeedback,
+}
+
+/// Why an inbox item is boosted one priority level
+/// (`specs/Inbox-Prioritization.md` § "Order").
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum InboxBoostReason {
+    /// The prompt cache is warm and expiring would make the next turn
+    /// expensive.
+    CacheWarm,
+    /// The agent stopped within the recency window.
+    Recent,
+}
+
+/// An item's boost: every reason that applies and when the boost ends.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxBoost {
+    /// The reason whose end is [`Self::deadline`] (the later one, when both
+    /// apply).
+    pub reason: InboxBoostReason,
+    /// Every reason that applies, cache first.
+    pub reasons: Vec<InboxBoostReason>,
+    /// When the boost ends: the cache deadline minus the reach margin, or
+    /// the stop time plus the recency window, whichever is later. Absent for
+    /// a cache boost on local inference, which has no deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<DateTime<Utc>>,
+}
+
+/// The session an inbox item belongs to, as much of it as a client needs to
+/// label the item and open the session's page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxSessionSummary {
+    pub id: String,
+    /// The task's title (its prompt's first line), when the server knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The host the session runs on (`workspace.host`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// The agent software (`agent.agent.software`).
+    pub agent: ah_domain_types::AgentSoftware,
+    pub status: SessionStatus,
+    /// How clients name the session, filled by the server from the fields
+    /// above ([`InboxSessionSummary::label`]), so every client shows the same
+    /// words. Absent from a server that predates it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+}
+
+impl InboxSessionSummary {
+    /// How every client names the item's session: its title (with the host,
+    /// when known), else the agent, the host and the short id, so a session
+    /// the server knows no title for still says whose and where it is
+    /// (`Claude Code on gpu-server-001 · 420a67fa`). How long it has waited is
+    /// the item's `explanation`, shown beside the label.
+    pub fn label(&self) -> String {
+        let short = self.short_id();
+        match (&self.title, &self.host) {
+            (Some(title), Some(host)) => format!("{title} ({host})"),
+            (Some(title), None) => title.clone(),
+            (None, Some(host)) => format!("{} on {host} · {short}", self.agent.display_name()),
+            (None, None) => format!("{} · {short}", self.agent.display_name()),
+        }
+    }
+
+    /// The first segment of a UUID-shaped id, enough to tell sessions apart.
+    pub fn short_id(&self) -> &str {
+        self.id.split('-').next().filter(|first| first.len() >= 6).unwrap_or(&self.id)
+    }
+}
+
+/// One item of `GET /api/v1/inbox`, in the next-item selector's order
+/// (`specs/Inbox-Prioritization.md` § "Next-Item Selector"). Carries no
+/// stake: the ranking weight is internal and never leaves the server.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxItem {
+    /// The item's id, stable while it waits.
+    pub id: String,
+    pub kind: InboxItemKind,
+    pub session: InboxSessionSummary,
+    /// The session's user-set level.
+    pub priority: ah_domain_types::SessionPriority,
+    /// The level the item is ordered at: its priority, raised one step while
+    /// boosted, never to `urgent`.
+    pub effective_priority: ah_domain_types::SessionPriority,
+    /// Present while the item is boosted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boost: Option<InboxBoost>,
+    /// 1-based position in the order.
+    pub position: u32,
+    /// Why the item is where it is, in one line ("High priority · cache
+    /// warm, 3:12 left"). Never mentions money.
+    pub explanation: String,
+    /// When the item entered the inbox: when its agent stopped, or when the
+    /// feedback was requested.
+    pub entered_at: DateTime<Utc>,
+    /// The question's text, for a blocked question.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// The session's warmth estimate, as on the session list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_warmth: Option<SessionCacheWarmth>,
+    /// The connected server the item lives on, on a daemon that merges its
+    /// fleet's inboxes into its own (the `[servers.<name>]` name); absent for
+    /// the daemon's own items. The pair (`server`, `id`) identifies an item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+}
+
+/// `GET /api/v1/inbox`: every item waiting for the operator, in order.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxResponse {
+    pub items: Vec<InboxItem>,
+    /// The server time the order was computed at; clients count down from
+    /// each deadline relative to it.
+    pub generated_at: DateTime<Utc>,
+    /// The next instant the order or an explanation changes on its own (a
+    /// boost ends, a cache starts expiring or goes cold), so a client knows
+    /// when to fetch again without polling. Absent when nothing is timed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_change_at: Option<DateTime<Utc>>,
+    /// The connected servers whose inbox could not be read, on a daemon that
+    /// merges its fleet's inboxes into its own: their items are left out,
+    /// not answered (`specs/Inbox-Prioritization.md` § "A fleet's inbox
+    /// through the local daemon"). Empty on a server with no fleet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<InboxDegradedServer>,
+}
+
+/// A connected server missing from a merged inbox, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxDegradedServer {
+    /// The `[servers.<name>]` name.
+    pub server: String,
+    /// Why its inbox could not be read, credential-free.
+    pub reason: String,
+}
 
 /// Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may
 /// change. Today that is only the priority.
@@ -4838,6 +5026,19 @@ pub struct LlmTrafficHead {
     /// The body was not text and was not stored; `body` says what it was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub body_omitted: bool,
+    /// When the proxy opened the exchange (Unix milliseconds). The chunk
+    /// timestamps have whole-second resolution, too coarse to show which
+    /// calls overlapped (`specs/LLM-Traffic-Visualizer.md` § "Timing").
+    /// Absent on recordings made before it was added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    /// When the response head arrived (Unix milliseconds); absent when no
+    /// response came.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub responded_at_ms: Option<u64>,
+    /// When the exchange finished or broke off (Unix milliseconds).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_at_ms: Option<u64>,
 }
 
 /// The session's LLM traffic reached `monitoring.llm-traffic-max-bytes`: the
@@ -6309,6 +6510,55 @@ pub struct SessionGitCommitAttributedEvent {
     pub timestamp: u64,
 }
 
+/// Badge attribution: the blinded patch id of a commit that a
+/// [`SessionGitCommitAttributedEvent`] attributed, carried by
+/// [`SessionEvent::SessionGitCommitPatchId`].
+///
+/// Emitted right after the commit event it refines, and only for a commit
+/// that has a patch of its own. A reader that does not know this event still
+/// counts the commit, without the rebase/cherry-pick deduplication the patch
+/// id adds.
+//
+// A variant of its own, not a field of the commit event: runners send events
+// to the daemon as raw SSZ, and a build must decode what the previous fleet
+// pin's build writes and the reverse (specs/Live-Upgrades.md LU-AREQ7), so the
+// commit event keeps the layout it had before patch ids existed.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionGitCommitPatchIdEvent {
+    /// The session of the commit event this refines. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub session_id: Vec<u8>,
+    /// The commit event's `repo_fingerprint`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub repo_fingerprint: Vec<u8>,
+    /// The commit event's `commit_sha`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub commit_sha: Vec<u8>,
+    /// The commit's blinded patch id, 64 lowercase hex chars:
+    /// `SHA256("ah-badge-patch-v1:" || git patch-id --stable)`. Stable across
+    /// a rebase or cherry-pick that leaves the change itself unchanged, so
+    /// the per-user ledger counts such a commit once.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub patch_id_sha256: Vec<u8>,
+    /// The commit event's `timestamp`.
+    pub timestamp: u64,
+}
+
 /// Badge attribution: a pull/merge request a session created, updated or
 /// merged through the forge CLI (`gh pr …`, `glab mr …`).
 #[derive(
@@ -6376,10 +6626,28 @@ pub struct SessionRepoInventorySampleEvent {
     /// Tracked non-blank documentation lines (`docs/`, `specs/`,
     /// `milestones/`, `*.md`, `*.org`).
     pub tracked_doc_loc: u64,
-    /// Discovered test count.
-    pub tracked_test_count: u64,
+    /// The repository's test count as a test catalog or the session's test
+    /// runner reported it; `None` when neither reported one. Unknown is not
+    /// zero: a reader shows no test count for it rather than `0`, and JSON
+    /// omits the field. SSZ carries it as `Union[None, uint64]`, the
+    /// encoding every other optional field of this crate uses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tracked_test_count: Option<u64>,
     /// Unix timestamp (seconds) of the sample.
     pub timestamp: u64,
+}
+
+impl SessionRepoInventorySampleEvent {
+    /// The test count as the human-readable renderings of this event show
+    /// it: `"<n> tests"` for a reported count (including `"0 tests"`) and
+    /// `"tests unknown"` when none was reported, so no view renders an
+    /// unknown count as zero.
+    pub fn test_count_label(&self) -> String {
+        match self.tracked_test_count {
+            Some(count) => format!("{count} tests"),
+            None => "tests unknown".to_string(),
+        }
+    }
 }
 
 /// Badge attribution: a deep-research run of the session produced a brief.
@@ -6561,6 +6829,11 @@ pub enum SessionEvent {
     SessionRepoInventorySample(SessionRepoInventorySampleEvent),
     /// Badge attribution: a deep-research brief the session produced.
     SessionDeepResearchCompleted(SessionDeepResearchCompletedEvent),
+    /// Badge attribution: the patch id of the commit the preceding
+    /// `SessionGitCommitAttributed` named. Appended last so every earlier SSZ
+    /// union index is unchanged; a reader that does not know it drops it and
+    /// keeps the commit.
+    SessionGitCommitPatchId(SessionGitCommitPatchIdEvent),
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -6683,6 +6956,7 @@ impl SessionEvent {
             SessionEvent::SessionPullRequestAttributed(event) => event.timestamp,
             SessionEvent::SessionRepoInventorySample(event) => event.timestamp,
             SessionEvent::SessionDeepResearchCompleted(event) => event.timestamp,
+            SessionEvent::SessionGitCommitPatchId(event) => event.timestamp,
         }
     }
 
@@ -8659,6 +8933,35 @@ pub struct ManagerRequest {
     /// The set of categories Agent Harbor may auto-answer for this task.
     #[serde(default)]
     pub auto_answer: Vec<ah_domain_types::AutoAnswerCategory>,
+    /// Who answers a blocking question when its category is auto-answerable
+    /// (`question_automation.mode`). `oracle-consensus` (the zero-human mode)
+    /// forces `questions` into the answerable set server-side so no clarifying
+    /// question waits in the human Inbox. Omitted means the default `manager`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question_automation: Option<ah_domain_types::QuestionAutomationMode>,
+    /// When the Manager evaluates a waiting item (`--auto-answer-timing`,
+    /// `specs/Inbox-Prioritization.md` § "Deadline-anchored timing").
+    /// Omitted means the default `elapsed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_answer_timing: Option<ah_domain_types::AutoAnswerTiming>,
+}
+
+impl ManagerRequest {
+    /// The auto-answer set the server hands the Manager: [`auto_answer`]
+    /// compiled through [`question_automation`].
+    ///
+    /// An empty set means "no explicit set on this surface" and stays empty
+    /// whatever the mode, so the engine-derived default applies; that default
+    /// is `all` for the orchestrated engines, which already covers `questions`.
+    ///
+    /// [`auto_answer`]: Self::auto_answer
+    /// [`question_automation`]: Self::question_automation
+    pub fn effective_auto_answer(&self) -> Vec<ah_domain_types::AutoAnswerCategory> {
+        if self.auto_answer.is_empty() {
+            return Vec::new();
+        }
+        self.question_automation.unwrap_or_default().apply_to(self.auto_answer.clone())
+    }
 }
 
 /// Per-task Extra overrides — the REST surface of the `--with` / `--without`
@@ -12560,10 +12863,37 @@ pub struct ExecutorSummaryResponse {
     pub available: usize,
     /// Per-OS breakdown of executor counts.
     pub by_os: HashMap<String, OsExecutorCount>,
+    /// On a daemon connected to other servers (`[servers.<name>]`,
+    /// Self-Hosted-Fleet §3.8), each one's own summary, by catalog name.
+    /// The counts above include every entry that has no `error`
+    /// (DAPP-AREQ3, `specs/Agent-Harbor-GUI.md`). Absent on a server
+    /// connected to no other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<FleetServerExecutorSummary>,
+}
+
+/// One connected server's executor summary, as the daemon relays it in
+/// [`ExecutorSummaryResponse::servers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct FleetServerExecutorSummary {
+    /// The `[servers.<name>]` catalog name.
+    pub server: String,
+    /// Its executors (0 when it could not be asked).
+    pub total: usize,
+    /// Its executors available for tasks (0 when it could not be asked).
+    pub available: usize,
+    /// Its per-OS breakdown (empty when it could not be asked).
+    #[serde(default)]
+    pub by_os: HashMap<String, OsExecutorCount>,
+    /// Why the server could not be asked; its counts are then not included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Per-OS executor count for the summary badge.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct OsExecutorCount {
     /// Total executors registered for this OS.
@@ -14134,9 +14464,17 @@ pub struct RecordingSeekResponse {
     /// Terminal dimensions of the rendered state.
     pub cols: u16,
     pub rows: u16,
-    /// Rendered plain-text grid lines (scrollback + screen), when requested.
+    /// Rendered plain-text grid lines (scrollback + screen), when requested:
+    /// the lines the replay still holds, oldest to newest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub grid: Option<Vec<String>>,
+    /// Absolute line index (the numbering of [`RecordingMoment::terminal_line`])
+    /// of `grid[0]`: 0 until the replay passes its scrollback cap, then the
+    /// number of lines that have dropped off the top. Absolute line `n` is
+    /// `grid[n - firstLineIndex]` (specs/ah-agent-record.md section 7.7).
+    /// Servers that predate the field omit it, which reads as 0.
+    #[serde(default)]
+    pub first_line_index: usize,
     /// Minimal AHR `Data`/`Resize` event range needed to render the state,
     /// when requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -16531,5 +16869,73 @@ mod tests {
             database: None,
         };
         assert_eq!(bare.launcher_env().len(), 2);
+    }
+
+    /// `manager.questionAutomation` round-trips as camelCase JSON, is omitted
+    /// when unset (older clients see an unchanged payload), and compiles into
+    /// the effective auto-answer set the server hands the Manager.
+    #[test]
+    fn manager_request_question_automation_wire_shape_and_effective_set() {
+        use ah_domain_types::{AutoAnswerCategory as C, QuestionAutomationMode as M};
+
+        let plain: ManagerRequest =
+            serde_json::from_value(serde_json::json!({ "autoAnswer": ["none"] })).unwrap();
+        assert_eq!(plain.question_automation, None);
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({ "autoAnswer": ["none"] })
+        );
+        assert_eq!(plain.effective_auto_answer(), vec![C::None]);
+
+        let oracle: ManagerRequest = serde_json::from_value(serde_json::json!({
+            "autoAnswer": ["none"], "questionAutomation": "oracle-consensus"
+        }))
+        .unwrap();
+        assert_eq!(oracle.question_automation, Some(M::OracleConsensus));
+        assert_eq!(oracle.effective_auto_answer(), vec![C::Questions]);
+
+        // No explicit set stays empty so the engine default (`all`) applies.
+        let empty = ManagerRequest {
+            auto_answer: vec![],
+            question_automation: Some(M::OracleConsensus),
+            auto_answer_timing: None,
+        };
+        assert!(empty.effective_auto_answer().is_empty());
+    }
+
+    /// An inbox item's label: the title (with the host), else the agent, the
+    /// host and the short id, never a bare full id.
+    #[test]
+    fn test_inbox_session_label_falls_back_to_agent_host_and_short_id() {
+        let summary = |title: Option<&str>, host: Option<&str>| InboxSessionSummary {
+            id: "420a67fa-1c2d-4e5f-8a9b-0c1d2e3f4a5b".to_string(),
+            title: title.map(str::to_string),
+            host: host.map(str::to_string),
+            agent: ah_domain_types::AgentSoftware::Claude,
+            status: SessionStatus::Running,
+            label: String::new(),
+        };
+        assert_eq!(
+            summary(None, Some("gpu-server-001")).label(),
+            "Claude Code on gpu-server-001 · 420a67fa"
+        );
+        assert_eq!(summary(None, None).label(), "Claude Code · 420a67fa");
+        assert_eq!(
+            summary(Some("Fix the parser"), Some("gpu-server-001")).label(),
+            "Fix the parser (gpu-server-001)"
+        );
+        assert_eq!(
+            summary(Some("Fix the parser"), None).label(),
+            "Fix the parser"
+        );
+        let odd = InboxSessionSummary {
+            id: "abc".to_string(),
+            ..summary(None, None)
+        };
+        assert_eq!(
+            odd.short_id(),
+            "abc",
+            "an id that is not UUID-shaped is kept whole"
+        );
     }
 }

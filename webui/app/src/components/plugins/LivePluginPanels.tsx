@@ -60,6 +60,22 @@ export interface LivePluginPanelsProps {
 
 const DEFAULT_TIME_RANGES = ['24h', '7d', '30d'];
 
+/**
+ * The panel-container CSS grid: each plugin `panel` contribution is morphed
+ * into its own box (created lazily by the runtime, keyed by
+ * `data-ah-contribution`). Exported so StoryBook prototypes of a plugin panel
+ * mount its frames in the same box the Analytics screen gives it.
+ */
+export function PluginPanelGrid(props: { ref: (el: HTMLDivElement) => void }) {
+  return (
+    <div
+      ref={props.ref}
+      class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"
+      data-testid="plugin-panel-container"
+    />
+  );
+}
+
 export default function LivePluginPanels(props: LivePluginPanelsProps) {
   const scopes = () =>
     props.scopes.length > 0 ? props.scopes : [{ tier: 'global', label: 'Global' } as const];
@@ -193,13 +209,10 @@ export default function LivePluginPanels(props: LivePluginPanelsProps) {
         </div>
       </div>
 
-      {/* The panel-container CSS grid: each plugin `panel` contribution is
-          morphed into its own box (created lazily by the runtime, keyed by
-          `data-ah-contribution`). */}
-      <div
-        ref={container}
-        class="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3"
-        data-testid="plugin-panel-container"
+      <PluginPanelGrid
+        ref={el => {
+          container = el;
+        }}
       />
     </section>
   );

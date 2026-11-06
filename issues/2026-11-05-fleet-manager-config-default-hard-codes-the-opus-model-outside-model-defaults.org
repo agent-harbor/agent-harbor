@@ -1,0 +1,39 @@
+#+title: FleetManagerConfig's default hard-codes the "opus" model outside model_defaults
+#+date: 2026-11-05
+#+status: open
+
+* Summary
+
+=FleetManagerConfig::default()= (=crates/ah-config-types/src/manager.rs=,
+line 115 on =origin/agents=, added by =a52db5fb6= "feat(config): add fleet and
+campaign manager settings") sets =model: "opus".into()=. This literal
+bypasses the single source of model defaults, so
+=ah-domain-types model_defaults::tests::default_model_ids_have_one_source_of_truth=
+fails on =origin/agents=.
+
+* Observed
+
+=env -u LD_PRELOAD just test-rust-package-focused ah-domain-types=, 2026-11-05,
+on =origin/agents= merged into =badges-launchers= (merge =7deafd11f=):
+
+#+begin_example
+FAIL ah-domain-types model_defaults::tests::default_model_ids_have_one_source_of_truth
+scattered model defaults: [
+    ".../crates/ah-config-types/src/manager.rs: opus",
+]
+#+end_example
+
+The same package passed 312 of 312 on the same branch before the merge brought in =a52db5fb6=.
+
+* Expected
+
+=crates/ah-domain-types/src/model_defaults.rs= is the one source of
+default model ids. Its guard test, named above, holds that rule, and it
+rejects a default model literal anywhere else. The fleet manager's default
+model should come from =model_defaults= (or be left unset so that policy
+applies), not from a string literal.
+
+* Acceptance
+
+- =FleetManagerConfig::default()= takes its model from =model_defaults=.
+- =default_model_ids_have_one_source_of_truth= passes on =agents=.

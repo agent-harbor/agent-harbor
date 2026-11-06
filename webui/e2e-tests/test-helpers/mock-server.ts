@@ -63,6 +63,8 @@ export interface MockSessionInput {
   labels?: Record<string, string>;
   links?: { self: string; events: string; logs: string };
   recent_events?: unknown[];
+  /** The session's priority (`urgent`, `high`, `normal`, `low`; the server defaults to `normal`). */
+  priority?: string;
   /** Wire format fields (not in canonical Session type) */
   task?: { prompt: string; attachments?: Record<string, unknown>; labels?: Record<string, string> };
   workspace?: { snapshotProvider?: string; mountPath?: string };
@@ -432,6 +434,7 @@ export class TestContext {
         },
         // Pass through recent_events for activity row pre-population
         ...(session.recent_events ? { recent_events: session.recent_events } : {}),
+        ...(session.priority ? { priority: session.priority } : {}),
       };
     });
 
@@ -453,6 +456,32 @@ export class TestContext {
       const errorText = await response.text();
       throw new Error(
         `Failed to set sessions state: ${response.status} ${response.statusText}\n${errorText}`,
+      );
+    }
+  }
+
+  /**
+   * Append timeline events to a seeded session, in order, as its recorder
+   * would report them (Inbox Prioritization M5). The server's own inbox fold
+   * and warmth estimate read them like any session's history, so a test drives
+   * the inbox order through the real code. Events use the session-event wire
+   * shape (`{ type: 'session_awaiting_input', request, timestamp }`, ...).
+   */
+  async pushEvents(sessionId: string, events: unknown[]): Promise<void> {
+    const response = await this.fetchWithRetry(`${this.baseUrl}/__mock__/push-events`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        org_id: this.tenantId,
+        project_id: this.projectId,
+        session_id: sessionId,
+        events,
+      }),
+    });
+    if (!response.ok) {
+      const errorText = await response.text();
+      throw new Error(
+        `Failed to push events: ${response.status} ${response.statusText}\n${errorText}`,
       );
     }
   }

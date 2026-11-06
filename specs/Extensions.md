@@ -1510,11 +1510,20 @@ cache_lifetime = "long"               # long | short; optional, default long
 
 ### Categories
 
-✓ `categories` is a list of presentation labels. The registered category is
-`practice`; the WebUI and TUI list `practice` Extensions in their Practices view
-and the CLI filters with `ah extensions list --category <c>`. A category grants no
-authority and changes no resolution rule. Unknown categories are rejected at
-manifest validation, so the set stays curated; a list may not repeat a category.
+✓ `categories` is a list of presentation labels. The registered categories are
+`practice`, `workspace-template`
+([Workspace Templates](Workspace-Templates.md)), `saas-connector` and
+`department-preset`
+([Department SaaS Connectors](Department-SaaS-Connectors.md)). The WebUI and TUI
+list `practice` Extensions in their Practices view and the CLI filters with
+`ah extensions list --category <c>`. A category grants no authority and changes
+no enablement rule, with one launch-time exception: naming a `saas-connector` or
+`department-preset` Extension with `--with` also selects its transitive
+`depends_on` Extensions (see
+[Department SaaS Connectors → `--with`](Department-SaaS-Connectors.md#with-selection)),
+whereas `--with` of any other Extension leaves an unmet `depends_on` to the final
+enablement-resolution step below. Unknown categories are rejected at manifest
+validation, so the set stays curated; a list may not repeat a category.
 
 ### Slots
 

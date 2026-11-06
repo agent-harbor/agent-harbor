@@ -441,9 +441,15 @@ fn check_sub_agent_boundary(
     }
 }
 
+/// `llm-api-proxy --version`: the version and the source commit
+/// ([`llm_api_proxy::build_info`]), so a deployed proxy names its build.
+static VERSION_LINE: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| llm_api_proxy::build_info::BuildInfo::current().version_line());
+
 #[derive(Parser)]
 #[command(name = "llm-api-proxy")]
 #[command(about = "LLM API Proxy for testing and development")]
+#[command(version = VERSION_LINE.as_str())]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -2175,6 +2181,9 @@ fn run_rotate_ca(
 const CREDENTIAL_BEARING_LOG_TARGETS: &[&str] = &["tungstenite::handshake::client=debug"];
 
 /// Install the log subscriber: on stdout, or on stderr with `to_stderr`.
+/// Every record passes `redact_secrets` on its way out, so an upstream's
+/// error text that quotes a credential is scrubbed (specs/Fleet-Observability.md
+/// FOBS-AREQ4).
 fn init_tracing(to_stderr: bool) {
     let mut env_filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,llm_api_proxy=debug"));
@@ -2188,9 +2197,13 @@ fn init_tracing(to_stderr: bool) {
 
     let builder = tracing_subscriber::fmt().with_env_filter(env_filter).with_target(true);
     let _ = if to_stderr {
-        builder.with_writer(std::io::stderr).try_init()
+        builder
+            .with_writer(ah_logging::RedactingMakeWriter::new(std::io::stderr))
+            .try_init()
     } else {
-        builder.try_init()
+        builder
+            .with_writer(ah_logging::RedactingMakeWriter::new(std::io::stdout))
+            .try_init()
     };
 }
 
@@ -3264,7 +3277,8 @@ async fn run_raw_tls_mitm_launch(
     }
     let routes = parse_mitm_routes(route_args)?;
 
-    std::fs::create_dir_all(&out_dir)?;
+    // Owner-only from the capture root down (decision Q115).
+    llm_api_proxy::capture_dir::create_private_dir_all(&out_dir)?;
     // RAR1: profiles are validated before any CA material is written, so a bad
     // `--account-credential` refuses the launch without side effects.
     let account_cache = build_account_cache_capture(&account_cache_args, &out_dir)?;

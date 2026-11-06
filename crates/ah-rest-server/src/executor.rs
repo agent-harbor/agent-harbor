@@ -999,6 +999,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
+        SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
     }
 }
 
@@ -3707,6 +3708,19 @@ impl TaskExecutor {
         } else {
             AgentProcessOwnership::NotRunning
         }
+    }
+
+    /// How many sessions this executor launched whose agent process is still
+    /// running. An owner that has finished (or panicked) stays registered
+    /// until the completion sweep or an explicit stop claims it, so being
+    /// registered is not enough; its task must not have finished.
+    pub async fn running_session_count(&self) -> usize {
+        self.running_tasks
+            .read()
+            .await
+            .values()
+            .filter(|handle| !handle.is_finished())
+            .count()
     }
 
     /// Pause a running task through the runtime controller boundary.

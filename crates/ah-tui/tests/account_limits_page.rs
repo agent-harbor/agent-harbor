@@ -15,6 +15,11 @@
 //!   addendum's one adaptive layout: loading, an unreadable list and a list
 //!   without accounts draw the same header line and column headers, with
 //!   the state's notice in the rows' place.
+//! * `tui_al51_a_rolled_over_window_draws_reset_at_and_no_bar`: the golden
+//!   frame `al51_rolled_over_100` (milestone AL51): a rolled-over 5-hour and
+//!   a rolled-over weekly window each draw `reset at …` in place of the bar,
+//!   with no marker, word or ETA; the order still reads them at the presumed
+//!   0 %, and the open detail names the reset with no share.
 //! * `tui_al43_limits_page_frames_carry_no_secret`: seeded secrets in the
 //!   scenario's credential fields never reach a rendered frame, at any width,
 //!   in any order, with any row's detail open, under either view.
@@ -689,6 +694,163 @@ fn tui_al48_an_account_with_no_five_hour_limit_draws_no_5h_cap() {
     assert!(text.contains("5-hour limit: signals disagree"), "{text}");
     assert!(text.contains("5h: 60% used"), "{text}");
     insta::assert_snapshot!("al48_no_five_hour_cap_100", frame(&view, 100).0);
+}
+
+// ---------------------------------------------------------------------------
+// A rolled-over window shows its reset time only (AL51)
+// ---------------------------------------------------------------------------
+
+/// AL51's scenario at 12:00 UTC: an account whose 5-hour window reset at
+/// 11:05 and was last read at 09:30 (85 % then), one whose weekly window
+/// reset on Monday at 09:30 (100 %, limited then) beside a fresh 5-hour
+/// window, and a fresh account beside them.
+fn al51_list(now: i64) -> AccountLimitsList {
+    let window = |kind: &str, used: f64, status: &str, reset: i64, seconds: i64, observed: i64| {
+        AccountLimitWindow {
+            window_kind: kind.into(),
+            scope: String::new(),
+            label: None,
+            used_percent: Some(used),
+            used: Some(used / 2.0),
+            limit_value: Some(50.0),
+            unit: Some("messages".into()),
+            status: status.into(),
+            reset_at_ms: Some(now + reset),
+            window_seconds: Some(seconds),
+            observed_at_ms: now - observed,
+            freshness: "fresh".into(),
+            source: "provider_api".into(),
+            source_detail: None,
+            device_id: "dev-al51-a".into(),
+        }
+    };
+    let day = 24 * HOUR;
+    // The hub served these before their resets; the page's clock rolls
+    // them over (the client-side transition every surface applies).
+    let five_rolled = account(
+        "claude:five-rolled",
+        "anthropic",
+        vec![
+            window(
+                "rolling_5h",
+                85.0,
+                "warning",
+                -55 * MINUTE,
+                18_000,
+                150 * MINUTE,
+            ),
+            window("weekly", 40.0, "ok", 3 * day, 604_800, 150 * MINUTE),
+        ],
+    );
+    let weekly_rolled = account(
+        "claude:weekly-rolled",
+        "anthropic",
+        vec![
+            window("rolling_5h", 30.0, "ok", 150 * MINUTE, 18_000, 2 * MINUTE),
+            window(
+                "weekly",
+                100.0,
+                "limited",
+                -(2 * day + 150 * MINUTE),
+                604_800,
+                3 * day,
+            ),
+        ],
+    );
+    let fresh = account(
+        "claude:fresh",
+        "anthropic",
+        vec![
+            window("rolling_5h", 60.0, "ok", 150 * MINUTE, 18_000, 2 * MINUTE),
+            window("weekly", 20.0, "ok", 3 * day, 604_800, 2 * MINUTE),
+        ],
+    );
+    AccountLimitsList {
+        now_ms: now,
+        accounts: vec![fresh, weekly_rolled, five_rolled],
+        sync_status: None,
+        view: Some(hub_view(now)),
+    }
+}
+
+/// AL51 (Open Question 23, Option B): a rolled-over 5-hour window and a
+/// rolled-over weekly window each draw `reset at …` in their cell, with no
+/// bar, marker, pace word or ETA, while the fresh windows beside them keep
+/// their bars; the order still reads them at the presumed 0 % (the rolled
+/// accounts are the most underutilized); the open detail names the reset
+/// with no presumed share.
+#[test]
+fn tui_al51_a_rolled_over_window_draws_reset_at_and_no_bar() {
+    let (mut log, log_path) = log_file("al51_rolled_over");
+    let (now, _) = vectors();
+    let zone = ClockZone::Fixed(chrono::FixedOffset::east_opt(0).expect("UTC"));
+    let mut model = AccountLimitsPageModel::new(DenseOrder::Underutilization);
+    assert!(model.apply(PageMsg::Snapshot(al51_list(now)), now));
+    assert!(model.apply(PageMsg::Live, now));
+    let order: Vec<String> = project(&model, now, zone)
+        .rows
+        .iter()
+        .map(|row| row.account_id.clone())
+        .collect();
+    // The rolled 5-hour window paces at its presumed 0 (first); the weekly
+    // reset does not deplete its account, paced on its 5-hour window (0.6),
+    // ahead of the fresh account's 1.2.
+    assert_eq!(
+        order,
+        ["claude:five-rolled", "claude:weekly-rolled", "claude:fresh"]
+    );
+    model.toggle_detail(now);
+    let view = project(&model, now, zone);
+    let (text, _) = frame(&view, 100);
+    writeln!(log, "{text}").expect("log");
+    let rows = table_lines(&text);
+    let row = |id: &str| {
+        rows.iter()
+            .position(|line| line.contains(id))
+            .unwrap_or_else(|| panic!("the {id} row (log: {})", log_path.display()))
+    };
+    // The rolled 5-hour cell: its reset time; the weekly bar beside it.
+    let five = row("claude:five-rolled");
+    assert!(rows[five].contains("reset at 11:05"), "{}", rows[five]);
+    let weekly = row("claude:weekly-rolled");
+    assert!(
+        rows[weekly].contains("reset at Mon 09:30"),
+        "{}",
+        rows[weekly]
+    );
+    for index in [five, weekly] {
+        // Each rolled row keeps exactly one bar (its other window) with its
+        // marker, and the rolled cell's ETA line under it is empty: one ETA.
+        assert_eq!(rows[index].matches('│').count(), 1, "{}", rows[index]);
+    }
+    let etas = |line: &str| {
+        ["idle", "ok until reset", "limit in ~", "limited"]
+            .iter()
+            .filter(|eta| line.contains(*eta))
+            .count()
+    };
+    assert_eq!(etas(&rows[weekly + 1]), 1, "{}", rows[weekly + 1]);
+    // No presumed share anywhere, in a row or the detail.
+    assert!(!text.contains("presumed"), "{text}");
+    let zero_share = text
+        .split(|c: char| !(c.is_ascii_digit() || c == '%'))
+        .any(|token| token == "0%");
+    assert!(!zero_share, "no 0 % share:\n{text}");
+    // The detail of the rolled 5-hour account: the reset, no share, no counts.
+    assert!(
+        text.contains("5h: reset 11:05 — not observed since"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("42.5 / 50"),
+        "the old reading's counts:
+{text}"
+    );
+    assert!(text.contains("Weekly: 40% used"), "{text}");
+    // The fresh account keeps both bars.
+    let fresh = row("claude:fresh");
+    assert_eq!(rows[fresh].matches('│').count(), 2, "{}", rows[fresh]);
+    insta::assert_snapshot!("al51_rolled_over_100", text);
 }
 
 // ---------------------------------------------------------------------------

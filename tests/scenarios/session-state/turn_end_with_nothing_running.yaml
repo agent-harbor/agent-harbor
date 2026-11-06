@@ -1,0 +1,27 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: turn_end_with_nothing_running
+agent: claude-code
+description: A plain turn end with nothing running needs input and is a safe checkpoint.
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working, needsInput: false, checkpoint: false }
+  - transcript: { assistantText: { text: Done. } }
+    expect: { state: working }
+  - hook: Stop
+    expect:
+      {
+        state: waiting_on_operator,
+        needsInput: true,
+        checkpoint: true,
+        subAgents: 0,
+        background: 0,
+        watchers: 0,
+      }
+  - advance: 10m
+    expect: { state: waiting_on_operator, needsInput: true, checkpoint: true }
+  - hook: UserPromptSubmit
+    expect: { state: working, needsInput: false }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true, checkpoint: true }

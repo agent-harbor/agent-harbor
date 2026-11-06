@@ -1,0 +1,98 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The dashboard page (specs/WebUI-Testing-Architecture.md, WTA-AREQ9). One View
+ * for the three dashboard routes and for the Storybook story: it renders only
+ * from its ViewModel and from components.
+ */
+
+import { Meta, Title } from '@solidjs/meta';
+import { For, Show, type JSX } from 'solid-js';
+
+import { DashboardLoading } from '../../components/dashboard/DashboardLoading';
+import LivePluginInbox from '../../components/plugins/LivePluginInbox';
+import { SessionCardServicesProvider } from '../../contexts/SessionCardServicesContext';
+import { TaskFeed } from '../../components/task-feed/TaskFeed';
+import type { DashboardPageVM } from './dashboard-page-vm';
+
+export function DashboardPageView(props: { vm: DashboardPageVM }) {
+  const vm = props.vm;
+  return (
+    <>
+      <Title>Agent Harbor — Dashboard</Title>
+      <Meta
+        name="description"
+        content="Create and manage AI agent coding sessions with real-time monitoring"
+      />
+      {/* Experimental: with the flag off no plugin inbox runtime is loaded, no
+          stream is opened and no card is rendered, so the default dashboard is
+          unchanged. */}
+      <Show when={vm.pluginInbox?.enabled()}>
+        <LivePluginInbox
+          inboxUrl={vm.pluginInbox!.inboxUrl()}
+          eventsUrl={vm.pluginInbox!.eventsUrl()}
+          tenant={vm.pluginInbox!.tenant()}
+        />
+      </Show>
+      {/* Org-Team OT4: the team switcher, rendered only when the user belongs to
+          teams. Selecting an option scopes the dashboard to that team. */}
+      <Show when={vm.teamSwitcher()}>
+        {switcher => (
+          <nav aria-label="Team switcher" data-testid="team-switcher">
+            <Show when={switcher().allowAll}>
+              <button
+                type="button"
+                data-testid="team-option"
+                aria-pressed={!switcher().active}
+                onClick={() => switcher().select(undefined)}
+              >
+                All teams
+              </button>
+            </Show>
+            <For each={switcher().options}>
+              {team => (
+                <button
+                  type="button"
+                  data-testid="team-option"
+                  data-team-id={team.id}
+                  aria-pressed={switcher().active === team.id}
+                  onClick={() => switcher().select(team.id)}
+                >
+                  {team.label}
+                </button>
+              )}
+            </For>
+          </nav>
+        )}
+      </Show>
+      <Show when={vm.ready()} fallback={<DashboardLoading />}>
+        <SessionCardServices vm={vm}>
+          <TaskFeed
+            initialTasks={vm.tasks()!}
+            initialSessions={vm.sessions()!}
+            initialDrafts={vm.drafts()!}
+            {...(vm.availableModels() ? { availableModels: vm.availableModels()! } : {})}
+            {...(vm.repositoryCatalog ? { repositoryCatalog: vm.repositoryCatalog } : {})}
+            onDraftTaskCreated={vm.onDraftTaskCreated}
+          />
+        </SessionCardServices>
+      </Show>
+    </>
+  );
+}
+
+/** Provides the services' event subscription and diff read to the session cards, for those the services name. */
+function SessionCardServices(props: { vm: DashboardPageVM; children: JSX.Element }) {
+  return (
+    <SessionCardServicesProvider
+      services={{
+        ...(props.vm.events ? { subscribe: props.vm.events } : {}),
+        ...(props.vm.diffSession ? { diffSession: props.vm.diffSession } : {}),
+        ...(props.vm.createShare ? { createShare: props.vm.createShare } : {}),
+      }}
+    >
+      {props.children}
+    </SessionCardServicesProvider>
+  );
+}

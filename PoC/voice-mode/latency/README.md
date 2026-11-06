@@ -108,6 +108,48 @@ current threshold too, so a run accepted before a condition existed is
 rejected and run again; attempt numbers continue after the ones already in
 `runs/rejected/`.
 
+**m1-mini: everyday-use figures** (`--host-mode m1-mini`,
+`guard.EverydayThreshold`; decided 2026-11-04 by Zahary Karadjov). The
+operator moved the VMP-M3, M4, M5 and M6 (STT prompt) benches to m1-mini,
+"where I plan to use the feature anyway", under its everyday load, with a
+VMP-M2 baseline taken there for comparisons. In this mode:
+
+- every run (every round, for the STT prompt bench) records m1-mini's load
+  average, memory pressure, free memory and swap use before and after
+  (`guard.host_load()`), and its feed lag, and the run must have been taken on
+  m1-mini; no load limit applies: neither the 4.0 threshold nor a load
+  control;
+- only a run that fails outright is discarded (the conductor's exit, a
+  timeout); the talker-host, client-count and clean-talker conditions above
+  stay as they are, because they are not about m1-mini's load;
+- configurations alternate within each run: `bench.py` and `turn_bench.py`
+  interleave every configuration within each repeat, and the STT prompt
+  bench puts the three conditions of each utterance back to back, the first
+  one rotating (`stt_prompt_bench.alternating_plan`, checked from each
+  request's `seq`);
+- the bench stops rather than waits when m1-mini's memory pressure turns
+  critical (`stop_reasons`): the desktop visibly suffers (`bench.py` and
+  `turn_bench.py` exit 3, `stt_prompt_bench.py` exits 1 with the reason);
+- the checkers take the mode explicitly (`check_results.py`,
+  `check_turn_results.py`, `check_stt_prompt_results.py --host-mode m1-mini`)
+  and require the export to be m1-mini's and its markdown to say that these
+  are everyday-use figures, not idle-host figures, and not comparable in
+  absolute terms with the m4 VMP-M2 baseline (`guard.EVERYDAY_LABEL`); an
+  m1-mini comparison needs an m1-mini baseline.
+
+The default stays m4 and `guard.IdleThreshold` is unchanged
+(`tests/test_host_modes.py` pins it, and every checker rejects an m1-mini
+export in its default mode).
+
+Status of the m1-mini runs (2026-11-06): the turn-end bench is measured
+("Turn end on m1-mini" below). The m1-mini VMP-M2 baseline and the VMP-M3
+rerun alternate the two talker deploys repeat by repeat (A/B); they stopped
+at repeat 1 of 5 because gpu-server-002, shared with CI runners, stayed
+above its talker-host load limit for most of the night, and the STT prompt
+rerun waits behind them. The VMP-M5 brain bench was not run there: every
+run starts a Claude Code session on the conductor host. The plan's VMP-M3,
+M5 and M6 sections have the details and the interim figures.
+
 ## Talker connections during the 2026-11-02 runs
 
 The talker's log on gpu-server-002 (journald keeps the container's output:
@@ -686,6 +728,57 @@ provisional until its latency is measured on an idle m4
 same rate (0.355): veto wins on its 33 ms lower diagnostic latency alone. `say` speech is not
 real speech, and Smart Turn was trained on real speech: these rates hold
 for this synthetic set; how it does on recorded speech is not measured.
+
+### Turn end on m1-mini: everyday-use figures (2026-11-05)
+
+Everyday-use figures: measured on m1-mini, the operator's desktop, under its
+everyday load (decided 2026-11-04 by Zahary Karadjov). They are not
+idle-host figures and are not comparable in absolute terms with the m4
+VMP-M2 baseline. Results:
+[results/2026-11-05-m1-mini-turn-end.md](results/2026-11-05-m1-mini-turn-end.md)
+(`check_turn_results.py --host-mode m1-mini`). The bench ran from a checkout
+at the VMP-M4 commit `c62a0e56b` (with this mode's harness changes), 18 runs,
+two per configuration, the configurations interleaved within each repeat.
+m1-mini (M1 Pro, 10 CPUs, 16 GB) was at a 1-min load of 6.5-15.6 before
+the runs (below its usual 50-94 that evening), memory pressure "warning"
+before and after every run, swap 19.7-20.6 GB used.
+
+```bash
+./run.sh turn-end --repeat 2 --stamp 20261105-m1-turn --idle-wait 1800 --host-mode m1-mini --export results/2026-11-05-m1-mini-turn-end
+python3 check_turn_results.py results/2026-11-05-m1-mini-turn-end.json --host-mode m1-mini
+```
+
+| Configuration | false cut-offs (of 44) | fallback ends (of 50) | latency median / p90 / max (s) | Smart Turn step median / p90 (s) | retraction lag p90 (s) | load before (r1, r2) |
+| ------------- | ---------------------- | --------------------- | ------------------------------ | -------------------------------- | ---------------------- | -------------------- |
+| vad0.2-off    | 44                     | 0                     | 0.20 / 0.24 / 0.30             | –                                | –                      | 14.3, 9.9            |
+| vad0.2-gate   | 24 (r1) / 25 (r2)      | 6                     | 0.29 / 3.16 / 3.18             | 0.082 / 0.108                    | –                      | 13.1, 9.4            |
+| vad0.2-veto   | 25                     | 6                     | 0.21 / 3.16 / 3.19             | 0.083 / 0.116                    | 0.118                  | 7.9, 11.1            |
+| vad0.4-off    | 36                     | 0                     | 0.40 / 0.44 / 0.48             | –                                | –                      | 12.3, 7.5            |
+| vad0.4-gate   | 20                     | 2                     | 0.48 / 0.55 / 3.38             | 0.084 / 0.110                    | –                      | 12.7, 8.1            |
+| vad0.4-veto   | 20                     | 2                     | 0.40 / 0.46 / 3.38             | 0.081 / 0.108                    | 0.103                  | 8.1, 8.8             |
+| vad0.6-off    | 26                     | 0                     | 0.62 / 0.66 / 0.70             | –                                | –                      | 6.5, 6.9             |
+| vad0.6-gate   | 13                     | 3                     | 0.71 / 0.78 / 3.60             | 0.083 / 0.112                    | –                      | 15.6, 9.5            |
+| vad0.6-veto   | 13                     | 3                     | 0.62 / 0.68 / 3.61             | 0.088 / 0.121                    | 0.174                  | 6.7, 9.9             |
+
+- Smart Turn's step (pause → verdict applied) takes 81-88 ms (median) on
+  m1-mini, against 33 ms on m4, so the veto saves 0.08-0.09 s over the gate
+  here (0.21 / 0.40 / 0.62 s against 0.29 / 0.48 / 0.71 s). Every retraction
+  still landed well before the talker's first audible audio (lag at most
+  0.19 s against 0.61 s).
+- The gate's decisions are not load-independent. In vad0.2-gate r1 the event
+  loop stalled for 0.44 s (feed lag 0.42 s) while Smart Turn judged the
+  300 ms pause of h300a; its verdict ("complete", p 0.908, the same as in r2)
+  arrived after speech had resumed, so it was stale and the pause was held,
+  where r2 cut it (24 against 25 cut-offs). The m4 runs never stalled that
+  long, so this did not show there. Every other configuration, the veto ones
+  included, decided identically in both runs. `check_turn_results.py`
+  therefore fails this export ("vad0.2-gate: decisions differ between runs
+  (h300a)"): the determinism rule is not one this mode was given to drop.
+- Decisions otherwise equal m4's (same cut-offs, fallbacks and retractions
+  per configuration), and the criterion picks `vad0.6-veto` again: no
+  configuration is eligible, vad0.6-gate and vad0.6-veto share the lowest
+  false cut-off + fallback rate (0.355), and veto has the lower median
+  latency (0.620 against 0.709 s).
 
 ## Browser voice (VMP-M7)
 

@@ -99,6 +99,18 @@ pub struct EnrollmentRuntimeStatus {
     pub remints_succeeded: u64,
 }
 
+impl EnrollmentRuntimeStatus {
+    /// Record why the last attempt failed. The text often comes from the
+    /// hub (a refusal) and may quote the credential it was sent, so it is
+    /// scrubbed before it reaches `ah enroll status` and the daemon's status
+    /// (specs/Fleet-Observability.md FOBS-AREQ4); the explanation is kept.
+    fn record_error(&mut self, text: impl AsRef<str>) {
+        self.last_error = Some(ah_rest_api_contract::redaction::redact_secrets(
+            text.as_ref(),
+        ));
+    }
+}
+
 /// Lifecycle state of a per-enrollment task. Maps loosely to
 /// Executor-Enrollment.md §6.7.1 (`Available` / `Degraded` / `Lost`)
 /// with one M10-specific addition (`Paused`) so the status surface
@@ -868,6 +880,25 @@ impl EnrollmentPool {
         out
     }
 
+    /// Whether any enrollment in this pool keeps the per-user daemon up past
+    /// its idle timer (Auto-Daemonization.md §_Activity and idle shutdown_):
+    /// its connection loop is still running and it is not paused. A loop that
+    /// has ended for good (an identity refused with no recovery, a self-enroll
+    /// withheld by policy) leaves its handle in the map with its last state,
+    /// so the state alone cannot answer this; whether the task has finished
+    /// can.
+    pub async fn has_active_enrollment(&self) -> bool {
+        for (_, handle) in self.list().await {
+            if handle.abort.is_finished() {
+                continue;
+            }
+            if handle.current_status().await.state != RuntimeState::Paused {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Current default enrollment name. The IPC router consults this
     /// when an incoming record has no `X-AH-Enrollment` header.
     pub async fn current_default(&self) -> Option<String> {
@@ -959,7 +990,7 @@ impl EnrollmentPool {
                     );
                     let mut s = task_status.write().await;
                     s.state = RuntimeState::Lost;
-                    s.last_error = Some(format!("panic: {msg}"));
+                    s.record_error(format!("panic: {msg}"));
                     drop(s);
                     format!("panic: {msg}")
                 }
@@ -1237,7 +1268,7 @@ async fn run_enrollment_task(
                     );
                     let mut s = status.write().await;
                     s.state = RuntimeState::Lost;
-                    s.last_error = Some(err_chain);
+                    s.record_error(err_chain);
                     s.reconnect_attempts = s.reconnect_attempts.saturating_add(1);
                     attempt = attempt.saturating_add(1);
                 }
@@ -1327,7 +1358,7 @@ async fn recover_refused_identity(
             s.state = RuntimeState::Lost;
         }
         s.stable_id = None;
-        s.last_error = Some(format!("svid revoked: {reason}"));
+        s.record_error(format!("svid revoked: {reason}"));
         s.svid_revoked = true;
     }
 
@@ -1429,7 +1460,7 @@ async fn recover_refused_identity(
                      is terminal and no further mint will be attempted"
                 );
                 let mut s = status.write().await;
-                s.last_error = Some(format!(
+                s.record_error(format!(
                     "self-enrollment is withheld by organization policy `{policy}`: {detail}"
                 ));
                 drop(s);
@@ -1445,7 +1476,7 @@ async fn recover_refused_identity(
                     "self-enroll re-mint failed; will retry under the mint rate limit"
                 );
                 let mut s = status.write().await;
-                s.last_error = Some(format!("re-mint failed: {err_chain}"));
+                s.record_error(format!("re-mint failed: {err_chain}"));
             }
         }
     }
@@ -2788,6 +2819,41 @@ pub mod production_connector {
     /// to decide whether to keep retrying or exit gracefully.
     pub const REVOKED_TAG: &str = "svid_revoked";
 
+    /// How long a QUIC handshake to the fleet endpoint may take before the
+    /// attempt fails and is retried with the pool's back-off
+    /// (specs/Fleet-Observability.md FOBS-AREQ12, 15 s by default). Without a
+    /// bound, a handshake to an address that drops every packet waited for
+    /// QUIC's idle timeout: an executor hung for six hours.
+    pub const QUIC_HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+    /// Await a QUIC handshake for at most `timeout`. A handshake that gets no
+    /// answer in time fails, so the caller retries it, and is logged at WARN
+    /// (`executor_handshake_timed_out`) with the address that was dialed.
+    pub async fn bounded_handshake(
+        connecting: quinn::Connecting,
+        timeout: std::time::Duration,
+        enrollment: &str,
+        dialed_address: &str,
+    ) -> Result<quinn::Connection> {
+        match tokio::time::timeout(timeout, connecting).await {
+            Ok(connected) => connected.context("QUIC handshake"),
+            Err(_) => {
+                warn!(
+                    component = "ah-enrollment-pool",
+                    event = "executor_handshake_timed_out",
+                    enrollment = %enrollment,
+                    dialed_address = %dialed_address,
+                    timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    "the QUIC handshake got no answer in time; retrying"
+                );
+                anyhow::bail!(
+                    "QUIC handshake to {dialed_address} timed out after {} ms",
+                    timeout.as_millis()
+                )
+            }
+        }
+    }
+
     /// Production connector. Production wiring: file/SPIFFE identity
     /// provider + real QUIC dial. The stub the M10 daemon installed
     /// has been replaced (M14) by this real connector.
@@ -3079,7 +3145,13 @@ pub mod production_connector {
                 .context("invalid TLS ServerName from remote_server")?;
             let connecting =
                 endpoint.connect(target.addr, &server_name).context("initiate QUIC connect")?;
-            let conn = connecting.await.context("QUIC handshake")?;
+            let conn = bounded_handshake(
+                connecting,
+                QUIC_HANDSHAKE_TIMEOUT,
+                entry.name.as_str(),
+                &target.addr.to_string(),
+            )
+            .await?;
 
             // The endpoint must outlive the connection. The daemon
             // task loops here every reconnect, so leaking is bounded
@@ -3583,6 +3655,55 @@ pub mod production_connector {
             "LR4: redeemed bootstrap JWT and persisted SVID"
         );
         Ok(())
+    }
+
+    #[cfg(test)]
+    mod handshake_tests {
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        use super::bounded_handshake;
+
+        /// A QUIC handshake to an address that never answers (a UDP socket that is
+        /// bound but never read: the packets are dropped, as on the unreachable
+        /// fleet URL an executor dialed for six hours) fails at the bound, so the
+        /// pool retries it, instead of waiting for QUIC's idle timeout.
+        #[tokio::test]
+        async fn an_unanswered_handshake_fails_at_its_bound() {
+            let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+            let silent = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind a silent socket");
+            let addr = silent.local_addr().unwrap();
+            let crypto = rustls::ClientConfig::builder()
+                .with_root_certificates(rustls::RootCertStore::empty())
+                .with_no_client_auth();
+            let client = quinn::ClientConfig::new(Arc::new(
+                quinn::crypto::rustls::QuicClientConfig::try_from(crypto).expect("client config"),
+            ));
+            let mut endpoint =
+                quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).expect("client endpoint");
+            endpoint.set_default_client_config(client);
+            let connecting = endpoint.connect(addr, "localhost").expect("initiate the dial");
+            let bound = Duration::from_millis(400);
+            let started = Instant::now();
+            // The guard only stops a hung test; the bound must fire long before.
+            let outcome = tokio::time::timeout(
+                Duration::from_secs(10),
+                bounded_handshake(connecting, bound, "test-enrollment", &addr.to_string()),
+            )
+            .await
+            .expect("the handshake is bounded, not left to QUIC's idle timeout");
+            let elapsed = started.elapsed();
+            let error = outcome.expect_err("an unanswered handshake fails");
+            assert!(
+                format!("{error:#}").contains("timed out"),
+                "the error says the handshake timed out: {error:#}"
+            );
+            assert!(
+                elapsed >= bound && elapsed < Duration::from_secs(5),
+                "{elapsed:?}"
+            );
+            drop(silent);
+        }
     }
 
     #[cfg(test)]

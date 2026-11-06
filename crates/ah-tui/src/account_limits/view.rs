@@ -149,6 +149,8 @@ impl Columns {
                     long.width()
                 }
             }
+            // AL51: `reset at Oct 31, 09:30` is wider than a bar and its word.
+            BarView::RolledOver { text } => text.width(),
             _ => 0,
         };
         let bar = (layout.bar + 1 + WORD_WIDTH)
@@ -316,6 +318,13 @@ fn bar_spans(bar: &BarView, columns: &Columns, theme: &Theme) -> Vec<Span<'stati
             cell(ah_account_limits_hub::dense::NO_FIVE_HOUR_CAP, width),
             tone_style(Tone::Muted, theme),
         )],
+        // Milestone AL51: a rolled-over window is its reset time, no bar.
+        BarView::RolledOver { text } => {
+            vec![Span::styled(
+                cell(text, width),
+                tone_style(Tone::Muted, theme),
+            )]
+        }
         BarView::Bar {
             fill,
             marker,

@@ -169,6 +169,7 @@ members = [
   "crates/ah-identity-provider",
   # Cloud-VM base-image credential leak guard (BI4 — Cloud-VM-Bootstrap-Wire)
   "crates/ah-image-credential-guard",
+  "crates/ah-inbox",
   "crates/ah-ipc",
   # TPWI M24: `browser_iwa_operator_private` — the Signed Web Bundle format, the
   # `isolated-app://` origin derived from the signing key, content-addressed
@@ -184,6 +185,7 @@ members = [
   # cache directives, prefix fingerprints, cache-hit classification and the
   # versioned price table. Leaf library shared by the proxy, recorder and server.
   "crates/ah-llm-cost",
+  "crates/ah-llm-traffic",
   "crates/ah-local-db",
   "crates/ah-logging",
   # Agent loop detection for anti-halting system
@@ -570,11 +572,13 @@ ah-history-adapters = { path = "./crates/ah-history-adapters" }
 ah-hosted-catalog = { path = "./crates/ah-hosted-catalog" }
 ah-identity-provider = { path = "./crates/ah-identity-provider" }
 ah-image-credential-guard = { path = "./crates/ah-image-credential-guard" }
+ah-inbox = { path = "./crates/ah-inbox" }
 ah-ipc = { path = "./crates/ah-ipc" }
 ah-iwa-executor = { path = "./crates/ah-iwa-executor" }
 ah-key-custody = { path = "./crates/ah-key-custody" }
 ah-lib-loader = { path = "./crates/ah-lib-loader" }
 ah-llm-cost = { path = "./crates/ah-llm-cost" }
+ah-llm-traffic = { path = "./crates/ah-llm-traffic" }
 ah-local-db = { path = "./crates/ah-local-db" }
 ah-logging = { path = "./crates/ah-logging" }
 ah-loop-detector = { path = "./crates/ah-loop-detector" }

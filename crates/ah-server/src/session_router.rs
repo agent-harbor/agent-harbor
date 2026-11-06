@@ -492,7 +492,11 @@ fn describe_failure(error: &RestClientError) -> (Option<u16>, String) {
             } else {
                 details.detail.clone()
             };
-            (Some(status.as_u16()), message)
+            // The server's own words may quote a credential (FOBS-AREQ4).
+            (
+                Some(status.as_u16()),
+                ah_rest_api_contract::redaction::redact_secrets(&message),
+            )
         }
         other => (None, describe_error(other)),
     }
@@ -592,5 +596,28 @@ mod tests {
             describe_failure(&error),
             (Some(409), "the session already ended".to_string())
         );
+    }
+
+    /// A server's explanation that quotes a credential reaches the caller
+    /// scrubbed (specs/Fleet-Observability.md FOBS-AREQ4); the rest is kept.
+    #[test]
+    fn a_server_error_quoting_a_token_is_scrubbed() {
+        let error = RestClientError::ServerError {
+            status: reqwest::StatusCode::UNAUTHORIZED,
+            details: Box::new(ah_rest_api_contract::ProblemDetails {
+                problem_type: "about:blank".to_string(),
+                title: "Unauthorized".to_string(),
+                status: Some(401),
+                detail: "credential ahpx_canary0123456789 is revoked".to_string(),
+                errors: Default::default(),
+            }),
+        };
+        let (status, message) = describe_failure(&error);
+        assert_eq!(status, Some(401));
+        assert!(
+            message.starts_with("credential ") && message.ends_with(" is revoked"),
+            "{message}"
+        );
+        assert!(!message.contains("ahpx_"), "{message}");
     }
 }

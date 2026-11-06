@@ -580,7 +580,11 @@ When the canonical Manager session's accumulated context reaches
    [Fleet-Monitoring.md](Fleet-Monitoring.md): the replacement is also recorded as the
    **successor** of the retired session, so a selector on the alias expands to the
    whole successor chain and the sessions the retired manager launched stay in the
-   replacement's `--launched-by` scope.)
+   replacement's `--launched-by` scope. The server records the successor on behalf of
+   the principal the retired session ran as, and a record made by any other principal
+   is ignored for that chain. Recording it, like the alias re-point, changes which
+   existing sessions a monitor's scope covers, so it bumps the visibility generation of
+   the scope of the sessions it moves.)
 3. No LLM summarization tokens are ever spent on compaction, no facts are distorted by
    lossy summarization, and the system pays only an occasional uncached input read at
    rollover boundaries.
@@ -1206,7 +1210,7 @@ signals measured by the server and injected into every Manager decision fork:
      resolve questions on the operator's behalf whenever the answer is derivable from
      or consistent with the `AREQs`.
 2. **Concurrent Session Count (`concurrent_user_sessions` — scale signal)**:
-   - The server injects the count of concurrent active and stalled sessions owned by
+   - The server injects the count of concurrent active and stalled sessions launched by
      the operator across the workspace/fleet.
    - **1–3 concurrent sessions**: Hands-on collaborative posture — the operator has the
      attention bandwidth to steer individual implementation choices.
@@ -1259,6 +1263,15 @@ CLI / env / TOML / REST surfaces, its precedence, and the engine-derived default
 [`Agent-Question-Automation.md`](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
 The **autonomy curve** above is the orthogonal timing refinement: `--auto-answer` decides
 _whether_ a category may be auto-answered; the curve may still defer an enabled category early.
+
+A fifth flag outside the four decision cases, `allow_session_complete`, bounds an agent caller of
+`ah session complete` ([Fleet-Monitoring.md](Fleet-Monitoring.md) § Completing a session). Its value is
+`launched` (the default: the agent may complete only sessions it launched, transitively), `none`, or
+`any`. It is set with `--allow-session-complete <launched|none|any>` / `AH_ALLOW_SESSION_COMPLETE`
+and takes part in configuration precedence like the `--auto-answer` knob, but it is not part of that
+knob and not of `all`. The effective permission is the intersection of the flag and the grants of
+the person the agent acts for (`session.complete`,
+[Organizational-Context.md](Organizational-Context.md)).
 
 When an [organizational context](Organizational-Context.md) is configured, a third input joins
 the intersection: instructions arriving from a specific person are honored only for the request

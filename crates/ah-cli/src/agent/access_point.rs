@@ -1946,12 +1946,13 @@ pub struct AccessPointArgs {
     #[arg(long = "no-access-point-loop", hide = true)]
     pub no_access_point_loop: bool,
 
-    /// Idle-shutdown timer in seconds, forwarded to the unified
-    /// server's accept loop (matches `ah daemon serve --idle-timeout`).
-    /// Hidden — only the auto-daemonization spawner sets this; end
-    /// users hit the 24-hour default.
-    #[arg(long = "idle-timeout", default_value = "86400", hide = true)]
-    pub idle_timeout: u64,
+    /// Idle-shutdown timer in seconds of the per-user daemon
+    /// (`--no-access-point-loop`), overriding `daemon.idle-timeout-secs`
+    /// (matches `ah daemon serve --idle-timeout`; `0` disables idle
+    /// shutdown). Ignored by the full server, which never idles out.
+    /// Hidden — `ah acp --idle-timeout` and tests set it.
+    #[arg(long = "idle-timeout", hide = true)]
+    pub idle_timeout: Option<u64>,
 
     /// Upstream URL the daemon's ACP gateway forwards to when
     /// `--no-access-point-loop` is set (matches
@@ -1964,6 +1965,14 @@ pub struct AccessPointArgs {
     /// the auto-daemonize path or hot upgrade.
     #[arg(long = "daemon-child", hide = true)]
     pub daemon_child: bool,
+
+    /// Internal: set only by the per-user startup service (`ah server
+    /// autostart`). The run-at-startup setting (`daemon.autostart`) is read
+    /// first, and unless it is true the process exits 0 without starting a
+    /// daemon (CLI/server.md § `ah server start`). On-demand spawns and
+    /// hot-upgrade successors never pass it.
+    #[arg(long = "at-startup", hide = true)]
+    pub at_startup: bool,
 
     /// Override the PID file path (test/dev helper). When unset, the
     /// platform-specific default from `ah_server::paths` is used.
@@ -2469,7 +2478,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
-            idle_timeout_secs: self.idle_timeout,
+            idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
@@ -2589,7 +2598,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
-            idle_timeout_secs: self.idle_timeout,
+            idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
@@ -3290,6 +3299,31 @@ impl AccessPointArgs {
             return Ok(None);
         }
         default_token_signing_key_path().map(Some)
+    }
+
+    /// Whether this process idles out (Auto-Daemonization.md §_Activity and
+    /// idle shutdown_).
+    ///
+    /// The per-user daemon (`--no-access-point-loop`) does, after
+    /// `--idle-timeout` or `daemon.idle-timeout-secs`, with or without
+    /// `--fleet-listen` (the VM-session path adds it); a tracked executor on
+    /// its fleet listener holds it up instead. Only the full server, the fleet
+    /// access point, never idles out, and an `--idle-timeout` given to it is
+    /// reported as ignored rather than silently dropped.
+    fn idle_shutdown_policy(&self) -> crate::daemon::idle::IdleShutdownPolicy {
+        if self.no_access_point_loop {
+            return crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: self.idle_timeout,
+            };
+        }
+        if let Some(secs) = self.idle_timeout {
+            warn!(
+                idle_timeout_secs = secs,
+                "--idle-timeout is ignored without --no-access-point-loop: the full server \
+                 never idles out"
+            );
+        }
+        crate::daemon::idle::IdleShutdownPolicy::Never
     }
 
     async fn load_token_signing_key(
@@ -7412,6 +7446,8 @@ mod tests {
             acp_sock: None,
             task_manager_sock: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -7446,6 +7482,8 @@ mod tests {
             acp_sock: None,
             task_manager_sock: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -7619,6 +7657,50 @@ mod tests {
         }
     }
 
+    /// The full server never idles out, whatever `--idle-timeout` says; the
+    /// per-user daemon (`--no-access-point-loop`, with or without a fleet
+    /// listener) takes the flag as its override, and without it reads
+    /// `daemon.idle-timeout-secs`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_the_per_user_daemon_idles_out() {
+        use crate::daemon::idle::IdleShutdownPolicy;
+        let policy = |args: &[&str]| {
+            let mut argv = vec!["test"];
+            argv.extend_from_slice(args);
+            TestCli::parse_from(argv).args.idle_shutdown_policy()
+        };
+        assert_eq!(policy(&[]), IdleShutdownPolicy::Never);
+        assert_eq!(policy(&["--idle-timeout", "5"]), IdleShutdownPolicy::Never);
+        assert_eq!(
+            policy(&["--no-access-point-loop"]),
+            IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: None
+            }
+        );
+        assert_eq!(
+            policy(&["--no-access-point-loop", "--idle-timeout", "5"]),
+            IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: Some(5)
+            }
+        );
+        // The VM-session path starts the per-user daemon with a fleet
+        // listener; it is still the per-user daemon and still idles out (its
+        // tracked executors hold it instead).
+        assert_eq!(
+            policy(&[
+                "--no-access-point-loop",
+                "--fleet-listen",
+                "127.0.0.1:0",
+                "--idle-timeout",
+                "5"
+            ]),
+            IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: Some(5)
+            }
+        );
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn test_parse_acp_uds_with_fleet() {
@@ -7688,9 +7770,10 @@ mod tests {
             rest_port: None,
             no_rest: true,
             no_access_point_loop: false,
-            idle_timeout: 86_400,
+            idle_timeout: None,
             remote_server: None,
             daemon_child: false,
+            at_startup: false,
             pid_file: None,
             control_sock: None,
             webui_pid_file: None,
@@ -7745,9 +7828,10 @@ mod tests {
             rest_port: None,
             no_rest: true,
             no_access_point_loop: false,
-            idle_timeout: 86_400,
+            idle_timeout: None,
             remote_server: None,
             daemon_child: false,
+            at_startup: false,
             pid_file: None,
             control_sock: None,
             webui_pid_file: None,

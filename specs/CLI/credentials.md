@@ -1,4 +1,4 @@
-<!-- cspell:ignore credstatus underutilization -->
+<!-- cspell:ignore credstatus underutilization quickbooks xero hubspot -->
 
 # AH CLI: Credential Management
 
@@ -573,6 +573,75 @@ EXAMPLES
   ah credentials import amp work-amp
 ```
 
+### ah credentials add / import --service
+
+```text
+ah credentials add    --service <SERVICE> --credential <NAME> --kind <bearer_token|oauth_subscription|api_key>
+                      [--secret <S>] [--egress-host <HOST>]... [--vault-passphrase <P>]
+                      [--oauth-flow <pkce|device-code>] [--client-id <ID>] [--client-secret <S>] [--scope <SCOPE>]...
+                      [--redirect-port <PORT>]
+ah credentials import --service <SERVICE> --credential <NAME> --kind <KIND> [--secret-file <FILE>] [same options]
+
+DESCRIPTION
+  Seal a **named service credential** (a secret beyond the agent logins) into the vault, keyed by
+  `(--credential, --service)`, under its own per-secret DEK (no new crypto). Re-adding rotates in
+  place. The secret comes from `--secret`, `--secret-file` (import), `AH_SERVICE_SECRET`, or a prompt.
+
+  `--egress-host` (repeatable) records the exact hosts the credential may be released to: each an
+  exact lowercase DNS name (no scheme, path, port, userinfo or wildcard, `xn--` for internationalized
+  names). The out-of-process credential broker releases the secret only to the hosts in both this
+  list and the connector manifest's `allowed_egress_hosts`
+  ([Department-SaaS-Connectors](../Department-SaaS-Connectors.md#credential-vault-acquisition-and-egress-brokering)).
+
+  **OAuth connectors.** For `--service` one of `quickbooks`, `xero`, `hubspot`, `salesforce`,
+  `google-workspace`, `google-analytics`, `docusign` with `--kind oauth_subscription` and no secret
+  supplied, the command signs in at the provider and seals a token **bundle**: the access token as the
+  credential's secret, and, beside it, the refresh token, expiry, OAuth client, token endpoint and
+  egress hosts. The refresh token is only ever used by the broker, which refreshes the access token
+  itself and re-seals the rotated set; the agent sandbox is given the placeholder
+  `ah_broker_ref:<service>:<name>`, never a token. A bundle obtained elsewhere is imported as JSON
+  (`--secret` or `--secret-file`); a bare token for one of these services is refused.
+
+  There is no built-in OAuth client: register an application with the provider and pass its
+  `--client-id`. `--oauth-flow pkce` (the default when a browser is available) opens the browser and
+  listens on a loopback redirect (Authorization Code + PKCE, RFC 7636 / RFC 8252); `device-code`
+  prints a code to enter at the provider (RFC 8628; Google and Salesforce only). Scopes default to
+  read-only; `--scope` replaces them. Salesforce and DocuSign serve the API from a per-tenant host, so
+  `--egress-host` is required for them.
+
+  **The prompt never blocks headlessly.** With a terminal attached the sign-in runs inline (also
+  inside tmux) and its prompts go to stderr, never stdout. With **no terminal and `$TMUX` set**
+  (an agent started the command in the operator's tmux session) the command does not start and does
+  not wait: it exits non-zero with `operator_prompt_required_tmux` and the `tmux split-window`
+  command to run in a new split of your own window, so the sign-in and the vault passphrase prompt
+  happen in your pane. With no terminal and no tmux it exits with `operator_prompt_required`.
+
+OPTIONS
+  --service <NAME>              The service the credential is for (e.g. `figma`, `stripe`, `quickbooks`)
+  --credential <NAME>           The credential's name (e.g. `figma-pat`). For an OAuth connector:
+                                1-64 letters, digits, `_` or `-` (it appears in the placeholder)
+  --kind <KIND>                 `bearer_token`, `oauth_subscription` or `api_key`
+  --secret <S>                  The secret, inline (also `AH_SERVICE_SECRET`; prompts if omitted)
+  --secret-file <FILE>          `import`: read the secret (or an OAuth bundle as JSON) from a file
+  --vault-passphrase <P>        Vault passphrase (flag, then `AH_VAULT_PASSPHRASE`, then a prompt)
+  --egress-host <HOST>          An exact host the credential may be sent to (repeatable)
+  --oauth-flow <FLOW>           OAuth connectors: `pkce` or `device-code`
+  --client-id <ID>              OAuth connectors: the OAuth client id of your registered application
+  --client-secret <S>           OAuth connectors: the client secret of a confidential application
+                                (prefer the `AH_OAUTH_CLIENT_SECRET` environment variable)
+  --scope <SCOPE>               OAuth connectors: a scope to request, replacing the read-only defaults (repeatable)
+  --redirect-port <PORT>        OAuth connectors, PKCE: a fixed loopback port for the redirect URI
+                                (`http://127.0.0.1:<PORT>/callback`), for providers that require the
+                                redirect URI to be registered exactly (default: any free port)
+  --json                        Output JSON (never contains a token)
+
+EXAMPLES
+  ah credentials add --service stripe --credential stripe-restricted-key --kind api_key --egress-host api.stripe.com
+  ah credentials add --service quickbooks --credential qbo-oauth --kind oauth_subscription --client-id <ID>
+  ah credentials add --service salesforce --credential sf-oauth --kind oauth_subscription --client-id <ID> \
+      --egress-host acme.my.salesforce.com --oauth-flow device-code
+```
+
 ### ah credentials list
 
 ```text
@@ -804,7 +873,11 @@ OUTPUT
 
   5H and WEEKLY are the account-wide windows as "72% ↺1h12m" (used share,
   time until reset); a window whose reset passed since it was last observed
-  prints "reset 14:05 (not observed since)" and counts as 0 %. OTHER is any
+  prints its reset time only, "reset at 14:05" (the friendly local clock:
+  "Thu 15:00", "Oct 31, 09:30"), with no share (milestone AL51), and still
+  counts as 0 % for AVAILABLE and the order; the single-account view prints
+  "reset 14:05 — not observed since". `--json` serves the window unchanged
+  (`used_percent` 0, `status` `unknown`). OTHER is any
   other window ("opus 88% ↺3d4h", "2 windows ≤35%") or a credits balance
   ("credits 50.00", "credits 12.50 usd", "credits unlimited"; a balance,
   never a percentage). A window the account does not have prints "-".

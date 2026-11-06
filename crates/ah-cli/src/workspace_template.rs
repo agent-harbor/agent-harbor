@@ -996,6 +996,49 @@ pub fn plan_workspace_template(
     })
 }
 
+/// The `--with` names to plan: the requested ones in order, followed by the
+/// transitive `depends_on` Extensions of every requested SaaS connector or
+/// department preset that resolves (`--with finance-suite` plans the preset's
+/// whole stack), by the same expansion every other `--with` surface applies
+/// ([`crate::extras_resolve::expand_connector_selection`]).
+///
+/// A requested name that does not resolve is left in place untouched: whether
+/// it is a recommended-but-not-yet-installed connector or a typo is
+/// [`plan_connectors`]'s decision. A dependency that does not resolve is an
+/// error naming the preset that needs it.
+fn with_dependencies_expanded(
+    context: &PlanContext<'_>,
+    requested: &[String],
+) -> Result<Vec<String>> {
+    let layered = context.store.layered();
+    let mut resolvable: Vec<String> = Vec::new();
+    for name in requested {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let resolves = layered
+            .manifest(name)
+            .map_err(|error| anyhow::anyhow!("--with {name}: {error:#}"))?
+            .is_some();
+        if resolves {
+            resolvable.push(name.to_string());
+        }
+    }
+    let expanded = crate::extras_resolve::expand_connector_selection(
+        &resolvable,
+        |name| layered.manifest(name).map_err(|error| format!("{error:#}")),
+        || ah_extras::store::ExtensionStore::extension_names(&layered),
+    )?;
+    let mut names: Vec<String> = requested.to_vec();
+    for name in expanded {
+        if !names.iter().any(|existing| existing.trim() == name) {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
 /// Resolve the `--with` connectors: an Extension that resolves is enabled and
 /// its vault credentials are checked; one that does not is accepted only when
 /// the template recommends it (those are not all shipped yet) and is then only
@@ -1006,8 +1049,9 @@ fn plan_connectors(
     requested: &[String],
     hints: &mut Vec<String>,
 ) -> Result<Vec<ConnectorPlan>> {
+    let requested = with_dependencies_expanded(context, requested)?;
     let mut plans: Vec<ConnectorPlan> = Vec::new();
-    for name in requested {
+    for name in &requested {
         let name = name.trim();
         if name.is_empty() {
             bail!("--with expects a connector Extension name");

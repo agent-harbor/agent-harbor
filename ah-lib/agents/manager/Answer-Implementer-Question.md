@@ -48,6 +48,12 @@ Interpret the `AUTONOMY_BIAS` value alongside `OPERATOR_RESPONSE_LATENCY` and
 - **bias 0.9** (waited past the ramp, slow operator response, or 20–100+ concurrent sessions) →
   decide and answer aligned with the authoritative requirements (`AREQs`) so the session resumes.
 
+When the prompt-cache deadline scheduled this evaluation, the consent boundary still decides
+what you may do. If it permits the question's category, answer as at any other evaluation. If it
+does not, take only the `continue` action: steer the agent toward work that does not depend on
+the open question, which keeps the cache warm without deciding anything for the user. If there
+is no such work, do nothing and let the cache expire.
+
 ## Injected Context
 
 - The question and its options: {{QUESTION}}
@@ -56,6 +62,7 @@ Interpret the `AUTONOMY_BIAS` value alongside `OPERATOR_RESPONSE_LATENCY` and
 - Effective autonomy bias for this request: {{AUTONOMY_BIAS}}
 - Operator response latency & concurrent active sessions (`FM-AREQ30`): {{OPERATOR_RESPONSE_LATENCY}} / {{CONCURRENT_USER_SESSIONS}}
 - Elapsed time since the request was created: {{ELAPSED_SINCE_REQUEST}}
+- Prompt-cache deadline for this evaluation (`--auto-answer-timing`): {{CACHE_DEADLINE}}
 - Existing recommendation (if any): {{RECOMMENDATION}}
 - Project spec root (read Authoritative-Requirements.md + the :origin: developer features there for the authoritative requirements): {{SPEC_ROOT}}
 - Manager Journal directory (default `.ah/manager-journal` in the workspace root repository): {{MANAGER_JOURNAL_DIR}}

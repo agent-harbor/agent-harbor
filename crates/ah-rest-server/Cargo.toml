@@ -112,6 +112,8 @@ ah-fs-snapshots-daemon = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 # SDS9: the history adapters the daemon runs (`history_sync`).
 ah-history-adapters = { workspace = true }
+# The next-item selector that orders `GET /api/v1/inbox`.
+ah-inbox = { workspace = true }
 ah-ipc = { workspace = true }
 # Base and role prompts resolve through the ah-lib chain; prompt programs run
 # under the workflow-command contract (EP2).
@@ -137,6 +139,9 @@ config-core = { workspace = true }
 ah-auth = { path = "../../platform/crates/ah-auth" }
 ah-badge-attribution = { workspace = true }
 ah-device-id = { workspace = true }
+# The LLM traffic visualizer's model behind `/sessions/{id}/llm-traffic`
+# (`specs/LLM-Traffic-Visualizer.md`).
+ah-llm-traffic = { workspace = true, features = ["utoipa"] }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 # Manager-Decision-Making M1: the delivery layer that carries out a Manager
@@ -432,6 +437,8 @@ ah-migrate = { path = "../ah-migrate" }
 # handlers run (the rest-server can't impersonate a second tenant via
 # HTTP in single-user mode).
 ah-notification-routing = { workspace = true }
+# NI-M1: the session-state scenario files, replayed through the shipped inbox fold.
+ah-scenario-format = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
 ah-test-paths = { workspace = true }
 # Stand-in executables the tests write and then run are written without the

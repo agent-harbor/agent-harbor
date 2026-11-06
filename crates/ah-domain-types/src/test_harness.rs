@@ -83,6 +83,45 @@ pub fn is_test_zfs_dataset(name: &str, test_dataset_override: Option<&str>) -> b
         })
 }
 
+/// Whether a **host-wide periodic ZFS pass** whose on/off switch is the
+/// environment variable `switch` may run in this process.
+///
+/// Two passes of the `ah` daemon read every dataset and snapshot on the host:
+/// the leak GC (`AH_LEAK_GC_ENABLED`: a host-wide `zfs get -s local` and
+/// `zfs list` every ten minutes) and the local resource reconciler's ZFS
+/// inventory (`AH_FS_RECONCILE_ENABLED`: a host-wide `zfs list` plus two
+/// `zfs get` per Agent Harbor object every five minutes). Both are on by
+/// default, which is right for the user's own daemon and wrong for the daemon
+/// of a test: a test daemon that outlived its test polled the host's ZFS for
+/// as long as it lived, and 133 of them on one host piled up 601 `zfs`
+/// processes in uninterruptible sleep until the OOM killer took the user's
+/// session (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Tests never
+/// reach a real dataset").
+///
+/// So: outside a test harness, `true` (the caller's own default applies).
+/// Under the test harness ([`under_test_harness_with`]), `true` only when the
+/// test turned the pass on **explicitly** (`switch` set to `1`, `true`, `yes`
+/// or `on`); unset, or any other value, keeps it off.
+pub fn host_wide_zfs_pass_allowed_with(
+    switch: &str,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> bool {
+    if !under_test_harness_with(&env) {
+        return true;
+    }
+    env(switch).is_some_and(|value| {
+        matches!(
+            value.to_string_lossy().trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+/// [`host_wide_zfs_pass_allowed_with`] read from the process environment.
+pub fn host_wide_zfs_pass_allowed(switch: &str) -> bool {
+    host_wide_zfs_pass_allowed_with(switch, |name| std::env::var_os(name))
+}
+
 /// Whether `socket` is the machine-wide snapshots daemon socket (Linux
 /// `/run/agentharborfsd/…`), whose daemon serves the host's real datasets.
 pub fn is_machine_wide_snapshots_socket(socket: &Path) -> bool {
@@ -178,6 +217,36 @@ mod tests {
         assert!(under_test_harness_with(env(&[("AH_TEST_HARNESS", "1")])));
         assert!(!under_test_harness_with(env(&[("AH_TEST_HARNESS", "0")])));
         assert!(!under_test_harness_with(env(&[])));
+    }
+
+    /// A test daemon runs no host-wide ZFS pass unless its test asks for one;
+    /// a daemon outside the harness keeps its own default.
+    #[test]
+    fn host_wide_zfs_passes_are_off_under_the_harness_unless_turned_on() {
+        const SWITCH: &str = "AH_LEAK_GC_ENABLED";
+        assert!(host_wide_zfs_pass_allowed_with(SWITCH, env(&[])));
+        assert!(host_wide_zfs_pass_allowed_with(
+            SWITCH,
+            env(&[(SWITCH, "0")])
+        ));
+        for marker in ["NEXTEST", "AH_TEST_HARNESS"] {
+            assert!(!host_wide_zfs_pass_allowed_with(
+                SWITCH,
+                env(&[(marker, "1")])
+            ));
+            for off in ["0", "", "off", "maybe"] {
+                assert!(
+                    !host_wide_zfs_pass_allowed_with(SWITCH, env(&[(marker, "1"), (SWITCH, off)])),
+                    "{marker} with {SWITCH}={off:?}"
+                );
+            }
+            for on in ["1", "true", "YES", " on "] {
+                assert!(
+                    host_wide_zfs_pass_allowed_with(SWITCH, env(&[(marker, "1"), (SWITCH, on)])),
+                    "{marker} with {SWITCH}={on:?}"
+                );
+            }
+        }
     }
 
     #[test]

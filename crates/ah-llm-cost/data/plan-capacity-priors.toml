@@ -1,0 +1,331 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Subscription plan capacity priors (`specs/Credentials-Management.md`
+# § "Plan cost and the dollar capacity K", anchor `mas-plan-cost`).
+# PROPOSED DATA, awaiting operator approval of that section.
+#
+# Each row gives K_prior: the API-EQUIVALENT USD (list prices of
+# `price-table.toml`, cache-aware) that ONE FULL WINDOW of the plan holds,
+# for one (provider, plan, model class, window kind). It seeds the
+# estimate of K before Agent Harbor has measured the account; measurements
+# move the estimate away from it (the update rule is in the spec).
+#
+# How a row is read:
+#   * `low` / `median` / `high`: the prior's 5th, 50th and 95th
+#     percentiles. The width includes the ~20% account-to-account spread
+#     observed for identical plans, on top of the sources' disagreement.
+#   * `cache_mix` / `model_mix`: the traffic the sources measured. K depends
+#     on both (cache reads are cheap on the meter, so a high cache share
+#     raises K), and the spec rescales by the account's own mix.
+#   * `basis`: "reported" (a source measured it) or "inferred" (derived
+#     from other rows or published ratios); `confidence`: very-low, low,
+#     low-medium, medium, medium-high, high; `n`: accounts behind the
+#     reported figure, when a source states it.
+#   * `effective_from`: a plan rename or a limit change is a NEW row with a
+#     later date, never an edit, so history stays and a measurement is
+#     compared with the prior that was in force.
+#   * Monthly worth derives from the weekly row (week x 4.35); a 5-hour row
+#     never caps a month on its own when a weekly window exists.
+#   * API credits bundled with a plan that the coding agent cannot spend
+#     (Anthropic's monthly Platform credits on Max and Ultra) are NOT worth.
+#
+# Model-class weights (how much of a window a token of one class uses,
+# relative to the row's model class) are under [weights].
+
+version = "2026-11-04.1"
+researched = "2026-11-04"
+
+[sources]
+wokey = "https://wokey.ai/claude-usage-limits"
+semianalysis = "https://explainx.ai/blog/semianalysis-claude-vs-chatgpt-subscription-api-value-limit-testing-2026"
+botfarm = "https://botfarm.run/blog/claude-max-true-price/"
+ultra-rename-1 = "https://pasqualepillitteri.it/en/news/28617/claude-ultra-replaces-max-20x-no-5-hour-limit"
+ultra-rename-2 = "https://aicatchup.com/news/claude-max-ultra-plan-renaming"
+heybento = "https://heybento.ai/blog/claude-code-pricing"
+smartscope = "https://smartscope.blog/en/blog/claude-opus-5-5-weekly-limit-max-plan-2026/"
+kahn = "https://www.taxheal.com/?p=132163"
+inventivehq = "https://inventivehq.com/blog/codex-subscription-usage-measured"
+chatgpt-pricing = "https://learn.chatgpt.com/docs/pricing"
+tokensave = "https://tokensave.app/blog/codex-usage-limits"
+openai-forum = "https://community.openai.com/t/codex-rate-limits-discussion-thread/1378553"
+gemini-quotas = "https://developers.google.com/gemini-code-assist/resources/quotas"
+tracecheck = "https://tracecheck.dev/grok-build/usage-limits/"
+xai-faq = "https://docs.x.ai/grok/faq"
+
+# ── Anthropic ──────────────────────────────────────────────────────────────
+
+[[prior]]
+provider = "anthropic"
+plan = "claude-pro"
+plan_price_usd_month = 20
+model_class = "opus"
+window = "rolling_5h"
+low = 8
+median = 12
+high = 21
+basis = "inferred"
+confidence = "medium-high"
+cache_mix = "~92% cache reads (wokey, real mixed traffic)"
+model_mix = "mixed Claude Code traffic"
+effective_from = "2026-09-22"
+sources = ["wokey", "semianalysis"]
+note = "wokey reports $12 per 5h window; low/high scaled from the weekly range."
+
+[[prior]]
+provider = "anthropic"
+plan = "claude-pro"
+plan_price_usd_month = 20
+model_class = "opus"
+window = "weekly"
+low = 125
+median = 155
+high = 271
+basis = "reported"
+confidence = "medium-high"
+n = 79
+cache_mix = "~92% cache reads (wokey); 96.6% (SemiAnalysis, high end)"
+model_mix = "mixed (wokey); Opus 5.5 only (SemiAnalysis)"
+effective_from = "2026-09-22"
+sources = ["wokey", "semianalysis"]
+note = "wokey 2026-10-26..11-02 $146-173/wk; low = wokey 2026-09-24; high = SemiAnalysis Oct 2026 $1,178/mo."
+
+[[prior]]
+provider = "anthropic"
+plan = "claude-max"
+plan_price_usd_month = 100
+model_class = "opus"
+window = "rolling_5h"
+low = 40
+median = 60
+high = 105
+basis = "inferred"
+confidence = "low-medium"
+cache_mix = "as claude-pro"
+model_mix = "as claude-pro"
+effective_from = "2026-10-30"
+sources = ["ultra-rename-1", "ultra-rename-2", "heybento"]
+note = "Formerly Max 5x. 5h window = 5x Pro (published ratio)."
+
+[[prior]]
+provider = "anthropic"
+plan = "claude-max"
+plan_price_usd_month = 100
+model_class = "opus"
+window = "weekly"
+low = 520
+median = 775
+high = 1316
+basis = "inferred"
+confidence = "low-medium"
+cache_mix = "as claude-pro"
+model_mix = "Opus 4.6 (Botfarm, low); Opus 5.5 (SemiAnalysis, high)"
+effective_from = "2026-10-30"
+sources = ["botfarm", "semianalysis", "kahn"]
+note = "Formerly Max 5x. median = 5x Pro; low = Botfarm Feb 2026 lower bound; high = SemiAnalysis $5,725/mo. Kahn v. Anthropic alleges ~3.5x Pro, so skewed down."
+
+[[prior]]
+provider = "anthropic"
+plan = "claude-ultra"
+plan_price_usd_month = 200
+model_class = "opus"
+window = "weekly"
+low = 1100
+median = 1550
+high = 2700
+basis = "reported"
+confidence = "medium-high"
+n = 18
+cache_mix = "~92% cache reads (wokey); 96.6% (SemiAnalysis, high end)"
+model_mix = "mixed (wokey); Opus 5.5 only (SemiAnalysis)"
+effective_from = "2026-10-30"
+sources = [
+  "wokey",
+  "semianalysis",
+  "botfarm",
+  "ultra-rename-1",
+  "ultra-rename-2",
+]
+note = "Formerly Max 20x; weekly = 10x Pro. Verified Ultra accounts have no 5-hour window. wokey Max 20x $1,216-1,697/wk; low = Botfarm; high = SemiAnalysis $11,726/mo."
+
+[[prior]]
+provider = "anthropic"
+plan = "claude-ultra-unverified"
+plan_price_usd_month = 200
+model_class = "opus"
+window = "rolling_5h"
+low = 200
+median = 272
+high = 380
+basis = "reported"
+confidence = "medium"
+n = 18
+cache_mix = "~92% cache reads (wokey)"
+model_mix = "mixed"
+effective_from = "2026-10-30"
+sources = ["wokey", "ultra-rename-1"]
+note = "Unverified Ultra accounts keep a temporary 5h limit; value is the old Max 20x per-window figure."
+
+# ── OpenAI (Codex on ChatGPT plans) ────────────────────────────────────────
+
+[[prior]]
+provider = "openai"
+plan = "chatgpt-plus"
+plan_price_usd_month = 20
+model_class = "sol"
+window = "rolling_5h"
+low = 8
+median = 10
+high = 15
+basis = "inferred"
+confidence = "low-medium"
+cache_mix = "~96% cached input"
+model_mix = "GPT-6 Sol"
+effective_from = "2026-08-25"
+sources = ["chatgpt-pricing", "tokensave"]
+note = "From published messages per 5h x per-message cost."
+
+[[prior]]
+provider = "openai"
+plan = "chatgpt-plus"
+plan_price_usd_month = 20
+model_class = "sol"
+window = "weekly"
+low = 49
+median = 60
+high = 66
+basis = "inferred"
+confidence = "low-medium"
+cache_mix = "~96% cached input"
+model_mix = "~94% GPT-6 Sol"
+effective_from = "2026-08-25"
+sources = ["inventivehq", "semianalysis"]
+note = "inventivehq projects ~$66/wk; SemiAnalysis $211/mo (Sol 6.1)."
+
+[[prior]]
+provider = "openai"
+plan = "chatgpt-pro-100"
+plan_price_usd_month = 100
+model_class = "sol"
+window = "weekly"
+low = 243
+median = 350
+high = 380
+basis = "reported"
+confidence = "medium"
+n = 1
+cache_mix = "~96% cached input"
+model_mix = "~94% GPT-6 Sol"
+effective_from = "2026-09-30"
+sources = ["inventivehq", "semianalysis"]
+note = "inventivehq $331-377/wk (two clean windows); low = SemiAnalysis $1,055/mo. No 5-hour window."
+
+[[prior]]
+provider = "openai"
+plan = "chatgpt-pro-200"
+plan_price_usd_month = 200
+model_class = "sol"
+window = "weekly"
+low = 480
+median = 650
+high = 670
+basis = "reported"
+confidence = "medium"
+n = 1
+cache_mix = "~96% cached input"
+model_mix = "~94% GPT-6 Sol"
+effective_from = "2026-10-29"
+sources = ["inventivehq", "semianalysis", "openai-forum"]
+note = "10x Plus for new subscriptions; grandfathered 20x ended 2026-10-29 (a separate earlier row would carry ~1,300/wk). inventivehq $641-670/wk; low = SemiAnalysis $2,084/mo."
+
+[[prior]]
+provider = "openai"
+plan = "chatgpt-pro-500"
+plan_price_usd_month = 500
+model_class = "sol"
+window = "weekly"
+low = 1200
+median = 1640
+high = 2000
+basis = "inferred"
+confidence = "low"
+cache_mix = "~96% cached input"
+model_mix = "GPT-6 Sol"
+effective_from = "2026-10-29"
+sources = ["inventivehq"]
+note = "Projected (~25x Plus)."
+
+# ── Google ─────────────────────────────────────────────────────────────────
+
+[[prior]]
+provider = "google"
+plan = "google-ai-pro"
+plan_price_usd_month = 20
+model_class = "gemini-pro"
+window = "weekly"
+low = 130
+median = 200
+high = 400
+basis = "inferred"
+confidence = "low"
+cache_mix = "assumed ~75% cached context"
+model_mix = "Gemini 3.1 Pro with Flash fallback"
+effective_from = "2026-05-01"
+sources = ["gemini-quotas"]
+note = "Quota model unclear (1,500 requests/day vs compute-based since May 2026); high = all-Pro ceiling."
+
+[[prior]]
+provider = "google"
+plan = "google-ai-ultra"
+plan_price_usd_month = 200
+model_class = "gemini-pro"
+window = "weekly"
+low = 180
+median = 300
+high = 530
+basis = "inferred"
+confidence = "very-low"
+cache_mix = "assumed ~75% cached context"
+model_mix = "Gemini 3.1 Pro"
+effective_from = "2026-05-01"
+sources = ["gemini-quotas"]
+note = "2,000 requests/day ceiling if request-based; no measurement."
+
+# ── xAI ────────────────────────────────────────────────────────────────────
+
+[[prior]]
+provider = "xai"
+plan = "supergrok"
+plan_price_usd_month = 30
+model_class = "grok-build"
+window = "weekly"
+low = 70
+median = 90
+high = 110
+basis = "inferred"
+confidence = "very-low"
+cache_mix = "unknown"
+model_mix = "grok-build-0.1"
+effective_from = "2026-06-01"
+sources = ["tracecheck", "xai-faq"]
+note = "One shared weekly pool across Chat, Imagine, Voice and Build; size unpublished. A guess by analogy with Codex (10-15x price)."
+
+# ── Model-class weights ────────────────────────────────────────────────────
+# How much of a window one TOKEN of a class uses, relative to the plan rows'
+# model class (`limit_per_token`), as the sources report it. They derive a
+# prior for a class that has no row of its own: K_class = K_row x
+# (price per token of the class / price per token of the row's class) /
+# limit_per_token. `cap` limits the class's share of the window.
+
+[weights.anthropic]
+opus = { limit_per_token = 1.0 }
+"opus-5.5" = { limit_per_token = 0.6 }             # vs other Opus and Fable (wokey)
+fable = { limit_per_token = 1.0, cap = 0.5 }       # Max/Ultra: up to half the weekly limit
+"sonnet-5.5" = { value_per_limit_as = "opus-5.5" } # same API-equivalent per window (SemiAnalysis)
+
+[weights.openai]
+sol = { limit_per_token = 1.0 }
+astra = { limit_per_token = 5.0 }       # credit rates (chatgpt-pricing)
+terra = { limit_per_token = 0.5 }
+luna = { limit_per_token = 0.05 }
+speed = { fast = 2.5, ultrafast = 8.0 } # included-usage multipliers

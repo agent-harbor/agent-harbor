@@ -34,7 +34,14 @@
  * ```
  */
 
-import type { Session, SessionOrigin, SessionStatus, MilestoneProgressResponse } from '../api.js';
+import type {
+  Session,
+  SessionCacheWarmth,
+  SessionOrigin,
+  SessionPriority,
+  SessionStatus,
+  MilestoneProgressResponse,
+} from '../api.js';
 import { sessionOrigin } from '../api.js';
 
 /** The closed vocabulary of a report's `outcome:` line (specs/Sub-Session-Reporting.md). */
@@ -228,12 +235,22 @@ export interface SessionCardViewProps {
    */
   origin?: SessionOrigin | undefined;
 
+  /**
+   * The machine the session runs on, when the server knows it (a direct
+   * session another machine registered names its host).
+   */
+  host?: string | undefined;
+
   // -- Status display --
 
   /** Current session status (enum). View layer maps this to icons/colors. */
   sessionStatus: string;
   awaitingInput?: boolean | undefined;
   awaitingInputSource?: string | undefined;
+  /** The session's priority; the card shows a chip for every level but normal. */
+  priority?: SessionPriority | undefined;
+  /** The prompt-cache estimate; the card shows it while the agent is stopped. */
+  cacheWarmth?: SessionCacheWarmth | undefined;
   failureReason?: string | undefined;
   /**
    * The agent's own `outcome:` word from its report (done | partial | blocked
@@ -446,15 +463,31 @@ export class SessionCardVM {
   }
 
   /**
-   * Prompt text truncated for card display. A fleet session listed from the
-   * daemon's lifecycle index carries no prompt; it is titled by where it runs.
+   * Prompt text truncated for card display. A session whose prompt this
+   * server does not know is titled instead: by the operator's description of
+   * the launch; a fleet session listed from the daemon's lifecycle index by
+   * where it runs; a direct session another machine registered (it carries
+   * its agent and host, never its prompt) by its agent and host.
    */
   get truncatedPrompt(): string {
+    if (this.config.session.prompt) {
+      return truncatePrompt(this.config.session.prompt);
+    }
+    const description = this.config.session.description?.trim();
+    if (description) {
+      return truncatePrompt(description);
+    }
     const origin = this.origin;
-    if (!this.config.session.prompt && origin) {
+    if (origin) {
       return `Session on ${origin.server}`;
     }
-    return truncatePrompt(this.config.session.prompt);
+    const host = this.host;
+    return host ? `${this.agentType} on ${host}` : `${this.agentType} session`;
+  }
+
+  /** The machine the session runs on, when the server knows it. */
+  get host(): string | undefined {
+    return this.config.session.workspace?.host?.trim() || undefined;
   }
 
   /** Where the session runs, for a fleet session (see {@link sessionOrigin}). */
@@ -587,9 +620,12 @@ export class SessionCardVM {
       truncatedPrompt: this.truncatedPrompt,
       detailHref: this.detailHref,
       ...(this.origin ? { origin: this.origin } : {}),
+      ...(this.host ? { host: this.host } : {}),
       sessionStatus: this.sessionStatus,
       awaitingInput: this.config.session.awaiting_input,
       awaitingInputSource: this.config.session.awaiting_input_source,
+      priority: this.config.session.priority,
+      cacheWarmth: this.config.session.cacheWarmth,
       failureReason: this.config.session.failure_reason,
       reportedOutcome: reportedOutcome(this.config.session.reported_outcome),
       repoName: this.repoName,

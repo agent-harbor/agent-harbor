@@ -20,6 +20,8 @@ pub mod fleet;
 pub mod fleet_servers;
 pub mod link_map;
 pub mod llm_proxy;
+pub mod llm_traffic_chunks;
+pub mod llm_traffic_sources;
 pub mod login_mailboxes;
 pub mod org;
 pub mod recording;
@@ -179,7 +181,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAwaitingInputEvent,
             SessionAwaitingInputKindEvent,
             SessionActivityObservationEvent,
-            SessionGitCommitAttributedEvent,
+            SessionGitCommitAttributedEvent, SessionGitCommitPatchIdEvent,
             SessionPullRequestAttributedEvent,
             SessionRepoInventorySampleEvent,
             SessionDeepResearchCompletedEvent,
@@ -213,6 +215,13 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             CacheWarmthSource,
             SessionCacheWarmth,
             SessionCacheWarmthEvent,
+            InboxItemKind,
+            InboxBoostReason,
+            InboxBoost,
+            InboxSessionSummary,
+            InboxItem,
+            InboxResponse,
+            InboxDegradedServer,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,
@@ -395,6 +404,34 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             suggestions::ResolveSuggestionResponse,
             suggestions::BatchResolveRequest,
             suggestions::BatchResolveResponse,
+            org::WorkspaceOrgChartResponse,
+            org::ExtensionCatalogSource,
+            org::TemplateOptionNode,
+            org::TemplateDirectoryNode,
+            org::TemplateRoleNode,
+            org::TemplateScheduleNode,
+            org::TemplateTriggerNode,
+            org::TemplateEscalationNode,
+            org::WorkspaceTemplateExtension,
+            org::WorkspaceTemplateCatalogResponse,
+            org::OrgRoleNode,
+            org::OrgPersonNode,
+            org::SpendEnvelopeNode,
+            org::EscalationChainProjection,
+            org::EscalationChainSource,
+            org::OracleHeartbeatNode,
+            org::OracleKind,
+            org::OracleLiveStatus,
+            org::OracleSessionStatus,
+            org::DepartmentScheduleHeartbeat,
+            org::HeartbeatKind,
+            org::HeartbeatLiveStatus,
+            org::HeartbeatRunStatus,
+            org::CircuitBreakerStatus,
+            org::CircuitBreakerStateNode,
+            org::BreakerWindowStatus,
+            org::OrgChartLiveSources,
+            org::OrgAutonomyMode,
             suggestions::BatchFailure,
             // Interactive login request types
             LoginStatus,
@@ -442,6 +479,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FleetAvailabilityCheckResponse,
             // Executor summary types (M12)
             ExecutorSummaryResponse,
+            FleetServerExecutorSummary,
             OsExecutorCount,
             // Milestone progress types (M13)
             MilestoneProgressResponse,

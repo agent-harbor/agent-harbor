@@ -26,6 +26,11 @@ import type {
 } from '@agent-harbor/rest-client';
 
 export interface UseSuggestionsOptions {
+  /**
+   * The REST client. Defaults to the app's; the task details page passes its
+   * services' client (WTA-AREQ4) so a story or a test can supply a fake.
+   */
+  api?: typeof apiClient;
   /** The session whose pending proposal queue we surface. */
   sessionId: Accessor<string | undefined>;
   /**
@@ -72,12 +77,13 @@ export interface UseSuggestionsResult {
 const DEFAULT_POLL_MS = 2_000;
 
 export function useSuggestions(opts: UseSuggestionsOptions): UseSuggestionsResult {
+  const api = opts.api ?? apiClient;
   const pollMs = opts.pollMs ?? DEFAULT_POLL_MS;
 
   const fetcher =
     opts.fetcher ??
     (async (sessionId: string): Promise<Suggestion[]> => {
-      const resp = await apiClient.listSuggestions(sessionId);
+      const resp = await api.listSuggestions(sessionId);
       return resp.suggestions;
     });
 
@@ -88,7 +94,7 @@ export function useSuggestions(opts: UseSuggestionsOptions): UseSuggestionsResul
       suggestionId: string,
       editedBody: string | undefined,
     ): Promise<Suggestion> => {
-      const resp = await apiClient.approveSuggestion(
+      const resp = await api.approveSuggestion(
         sessionId,
         suggestionId,
         editedBody !== undefined ? { editedBody } : {},
@@ -103,7 +109,7 @@ export function useSuggestions(opts: UseSuggestionsOptions): UseSuggestionsResul
       suggestionId: string,
       reason: string | undefined,
     ): Promise<Suggestion> => {
-      const resp = await apiClient.dismissSuggestion(
+      const resp = await api.dismissSuggestion(
         sessionId,
         suggestionId,
         reason !== undefined ? { reason } : {},
@@ -114,7 +120,7 @@ export function useSuggestions(opts: UseSuggestionsOptions): UseSuggestionsResul
   const submitter =
     opts.submitter ??
     ((sessionId: string, body: SubmitSuggestionRequest): Promise<SubmitSuggestionResponse> =>
-      apiClient.submitSuggestion(sessionId, body));
+      api.submitSuggestion(sessionId, body));
 
   // A single VM across the hook's lifetime. Every seam ignores the VM's
   // construction-time session id and targets the LIVE focused session, so

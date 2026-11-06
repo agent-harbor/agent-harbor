@@ -201,9 +201,16 @@ pub async fn limit_met_at_start(
     if !database.is_file() {
         return Ok(None);
     }
-    let db = Database::open_sqlite_path(database, &PoolConfig::default())
-        .await
-        .with_context(|| format!("opening {}", database.display()))?;
+    // Bounded (`crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT`): a launch
+    // goes on without this answer rather than wait on another process's
+    // migration of the database.
+    let db = Database::open_sqlite_path_with_migration_lock_wait(
+        database,
+        &PoolConfig::default(),
+        ah_local_db::MigrationLockWait::AtMost(crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT),
+    )
+    .await
+    .with_context(|| format!("opening {}", database.display()))?;
     let result = limit_met_at_start_in(
         &AccountLimitStore::new(db.pool()),
         account_id,

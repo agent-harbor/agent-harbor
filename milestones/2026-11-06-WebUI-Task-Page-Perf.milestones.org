@@ -1,0 +1,169 @@
+#+TITLE: WebUI Task Page: load budget and sidebar state across the view switch
+
+* Document
+  :PROPERTIES:
+  :next_steps: M2 (failing test, then the fix) is done in this checkout; M1 needs the operator's one-time sign-in link for pin11 before the real waterfall can be taken; M3 and M4 follow the measurement.
+  :last_updated: 2026-11-06
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Give the task details page a measured load budget (first meaningful content within 300 ms on the LAN), render it progressively, cache session data in memory and over HTTP, and keep the sidebars' state across the Activity and Terminal switch.
+  :related_specs: [[file:../specs/WebUI-Task-Page-Load-Budget.md][WebUI-Task-Page-Load-Budget.md]], [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]]
+  :END:
+
+  Operator reports of 2026-11-06. The page took too long to show session data,
+  and "Try again" after an error was slow too; both are PLB-AREQ1 to PLB-AREQ6
+  in the load-budget spec, with the operator's words quoted there. Switching
+  Activity and Terminal lost the changes sidebar's state; that is TDP-AREQ16 in
+  the task-details spec.
+
+  The work moved here from `nixos-ci-bare-004:webui-taskpage@agent-upgrades`,
+  which keeps the Next crash fix, the dashboard extraction and the activity
+  strip. The same files are touched, so this checkout merges `agents` often.
+
+* Milestones
+
+** M0: Requirements
+   :PROPERTIES:
+   :status: done
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] TDP-AREQ16 (sidebars keep their state across the view switch) in specs/WebUI-Task-Details-Page.md
+    - [X] PLB-AREQ1 to PLB-AREQ6 (load budget, progressive order, ETag, client cache, retry, step-up) in specs/WebUI-Task-Page-Load-Budget.md
+    - [X] Baseline recorded as "not yet measured" with the known code facts (no ETag on session or history reads, no client cache)
+
+*** Verification
+    - test_name: just lint-specs
+      description: Markdown, spelling and prose lint of the specs passes
+      status: pending
+
+** M1: Measure the real waterfall on the hub
+   :PROPERTIES:
+   :status: blocked
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Sign-in on pin11 (the hub root URL recorded in the spec) by a one-time link, read-only
+    - [ ] Waterfall for opening a session, a revisit and Next, recorded in the spec's baseline section
+    - [ ] The worst three offenders named, each with its request, size and start time
+
+*** Verification
+    - test_name: plb_areq1_baseline_waterfall_recorded
+      description: The baseline section of the load-budget spec carries the measured numbers and the trace file that produced them
+      status: pending
+      file: webui/e2e-tests/tpwi-m22/task-page-waterfall.spec.ts
+
+*** Outstanding Tasks
+    - Blocked on the operator: a one-time sign-in link for pin11. The hub
+      answers `GET /` (200) from this workstation, but the session routes need
+      a signed-in session. Nothing in this milestone is faked in its place.
+    - The fleet sessions must not be driven. The measurement uses the operator's
+      read-only hub session only.
+
+** M2: The sidebar state survives the view switch
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [X] Failing component test: the files sidebar keeps its opened file, its visibility and its layout across Activity, Terminal, Activity and Terminal
+    - [X] Fix: `applyCenterView` changes only the centre view; the files-visibility save and restore and the collapse are removed
+    - [X] The collapse policy is retired from `lib/terminal-layout.ts` (fits, fit-scales or scrolls within the width the sidebars leave); stale comments corrected
+
+*** Verification
+    - test_name: tdp_areq16_switching_the_center_view_keeps_the_files_sidebar
+      description: Opens a read-only file in the files sidebar, switches Terminal, Activity, Terminal and asserts the sidebar is still visible, the opened file is the same object, and the layout did not collapse
+      status: pending
+      file: webui/app/src/pages/__tests__/task-details-sidebar-state.test.tsx
+    - test_name: tdp_areq16_switching_the_center_view_refetches_nothing
+      description: Counts the sidebar reads (session files, diffs, history) across three switches; the count is zero
+      status: pending
+      file: webui/app/src/pages/__tests__/task-details-sidebar-state.test.tsx
+    - test_name: tdp_areq16_browser_three_switches_keep_the_sidebar
+      description: Real browser against a daemon-free fixture hub; the changes sidebar keeps its selected file and scroll across Activity, Terminal, Activity
+      status: pending
+      file: webui/e2e-tests/tpwi-m22/sidebar-across-view-switch.spec.ts
+
+*** Implementation Details
+    - `pages/task-details/task-details-page-vm.ts`: `applyCenterView` sets the
+      centre view only. `filesVisibleBeforeTerminal` and its `setFilesVisible`
+      calls are removed.
+    - `shared/src/components/task-details/TaskDetailsShell.tsx` keeps its
+      `Show` for the files panel; a viewer's own toggle still unmounts it.
+
+*** Key Source Files
+    - webui/app/src/pages/task-details/task-details-page-vm.ts
+    - webui/app/src/lib/terminal-layout.ts
+    - webui/shared/src/components/task-details/TaskDetailsShell.tsx
+
+*** Outstanding Tasks
+    - Whether the narrow centre column in Terminal needs the fit-scale rule
+      without the collapse; to be judged on the real hub, not in a unit test.
+
+** M3: Playwright perf test enforces the budget
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] Perf test loads a session, records the first meaningful content, and fails above 300 ms (p75 of five loads)
+    - [ ] Test records the stage order (shell, terminal or activity, sidebars) and fails if the centre waits on a sidebar request
+    - [ ] Test counts 304 responses on a revisit
+
+*** Verification
+    - test_name: plb_areq1_first_meaningful_content_within_budget
+      description: p75 of five loads of a session on the test hub is under 300 ms from navigation start
+      status: pending
+      file: webui/e2e-tests/tpwi-m22/task-page-load-budget.spec.ts
+    - test_name: plb_areq2_centre_does_not_wait_for_sidebars
+      description: The first centre paint precedes every sidebar request's completion
+      status: pending
+      file: webui/e2e-tests/tpwi-m22/task-page-load-budget.spec.ts
+
+** M4: HTTP caching and the in-memory client cache
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [ ] Strong ETag on session detail and history responses; 304 on If-None-Match with a matching tag
+    - [ ] Client cache keyed by session and query, bounded, cleared on sign-out, revalidated in the background
+    - [ ] Retry after an error reissues only the failed reads
+
+*** Verification
+    - test_name: plb_areq3_if_none_match_returns_304_then_200_on_change
+      description: Server test: the second read with the tag is 304 with no body; a changed session is 200 with a new tag
+      status: pending
+      file: crates/ah-rest-server/tests/session_etag.rs
+    - test_name: plb_areq4_revisit_paints_from_cache_with_one_conditional_request
+      description: Visit A, B, A; the second visit to A paints within one frame and sends one conditional request
+      status: pending
+      file: webui/e2e-tests/tpwi-m22/task-page-load-budget.spec.ts
+    - test_name: plb_areq5_try_again_repeats_only_the_failed_read
+      description: The failed read is repeated alone and the header returns within the budget
+      status: pending
+      file: webui/app/src/pages/__tests__/task-details-retry.test.tsx
+
+** M5: History step-up latency
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [ ] Measured step-up share of the sidebar load on the hub, recorded in the spec
+    - [ ] If the step-up is on the centre's critical path, it moves to the sidebar
+
+*** Verification
+    - test_name: plb_areq6_step_up_does_not_delay_first_content
+      description: With the step-up forced, the first centre paint is unchanged
+      status: pending
+      file: webui/e2e-tests/tpwi-m22/task-page-load-budget.spec.ts

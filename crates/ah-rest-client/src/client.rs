@@ -1980,6 +1980,12 @@ impl RestClient {
         self.get(&url).await
     }
 
+    /// The items waiting for the operator, in the server's next-item
+    /// selector order (`GET /api/v1/inbox`).
+    pub async fn get_inbox(&self) -> RestClientResult<ah_rest_api_contract::InboxResponse> {
+        self.get("/api/v1/inbox").await
+    }
+
     /// Change a session's priority (`PATCH /api/v1/sessions/{id}`).
     ///
     /// The server records a `priority_changed` timeline event when the level
@@ -2582,6 +2588,17 @@ impl RestClient {
         self.get(&format!("/api/v1/executors/{executor_id}/features")).await
     }
 
+    /// The server's own executor summary, without the executors of servers
+    /// it is connected to (`GET /api/v1/executors/summary?scope=local`):
+    /// what a daemon adds to its own badge (DAPP-AREQ3). Asking for the local
+    /// scope keeps two daemons connected to each other from asking each
+    /// other in a loop.
+    pub async fn get_executor_summary(
+        &self,
+    ) -> RestClientResult<ah_rest_api_contract::ExecutorSummaryResponse> {
+        self.get("/api/v1/executors/summary?scope=local").await
+    }
+
     /// `GET /api/v1/executors` — the full discovery envelope.
     ///
     /// Distinct from [`Self::list_executors`], which throws away everything but
@@ -2737,6 +2754,15 @@ impl RestClient {
         workspace_id: &str,
     ) -> RestClientResult<ah_rest_api_contract::WorkspaceConfiguration> {
         self.get(&format!("/api/v1/workspaces/{workspace_id}/configuration")).await
+    }
+
+    /// Read the Org-Chart & Heartbeat projection of workspace `workspace_id`
+    /// (`GET /api/v1/workspaces/{id}/org-chart`).
+    pub async fn get_workspace_org_chart(
+        &self,
+        workspace_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::org::WorkspaceOrgChartResponse> {
+        self.get(&format!("/api/v1/workspaces/{workspace_id}/org-chart")).await
     }
 
     /// Preview a launch's execution contract

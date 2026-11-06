@@ -23,7 +23,6 @@ use tokio::net::TcpListener;
 use tracing::warn;
 
 use super::default_webui_pid_shim_path;
-use super::is_pid_alive;
 
 /// Default REST port. Mirrors the convention webui used historically.
 const DEFAULT_REST_PORT: u16 = 3001;
@@ -34,10 +33,12 @@ const DAEMON_SERVE_DEPRECATION_BANNER: &str = "`ah daemon serve` is deprecated; 
 /// Arguments for `ah daemon serve`.
 #[derive(Args, Debug, Clone)]
 pub struct ServeArgs {
-    /// Idle shutdown timer in seconds. The daemon exits after this many
-    /// seconds without any activity on the control socket.
-    #[arg(long, default_value = "86400")]
-    pub idle_timeout: u64,
+    /// Idle shutdown timer in seconds, overriding `daemon.idle-timeout-secs`
+    /// (default 86400; `0` disables idle shutdown). The daemon exits after
+    /// this long without a client, a request or a running session, and never
+    /// while it holds an active fleet enrollment.
+    #[arg(long)]
+    pub idle_timeout: Option<u64>,
 
     /// Internal: marks the process as a detached daemon child spawned by
     /// the auto-daemonize path. Currently a placeholder; M3 wires the
@@ -188,7 +189,9 @@ async fn run_serve(args: ServeArgs) -> Result<()> {
         recordings_dir: args.recordings_dir.clone(),
         remote_server: args.remote_server.clone(),
         target_tokens_per_sec,
-        idle_timeout_secs: args.idle_timeout,
+        idle_shutdown: crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
+            timeout_override_secs: args.idle_timeout,
+        },
         upgrade_from: args.upgrade_from.clone(),
         // `ah daemon serve` runs the REST stack on its own; there is
         // no peer subsystem in this process that needs to share the
@@ -255,11 +258,13 @@ pub(super) fn should_reconcile_stale_recordings_on_startup(upgrade_from: Option<
         }
     };
 
+    // A leftover reference of a runner that was killed outright does not
+    // count (`specs/Live-Upgrades.md` § Defects, "Stale runner references").
     !references.iter().any(|reference| {
         matches!(
             &reference.kind,
             ah_activation_store::LiveReferenceKind::Runner
-        ) && reference.pid.is_none_or(is_pid_alive)
+        ) && !super::upgrade::runner_reference_process_gone(reference)
     })
 }
 
@@ -331,6 +336,29 @@ fn runtime_root_from_env(legacy_fallback: &str) -> Option<PathBuf> {
     std::env::var_os("AH_RUNTIME_ROOT")
         .or_else(|| std::env::var_os(legacy_fallback))
         .map(PathBuf::from)
+}
+
+/// The `[inbox]` options the daemon's server orders the inbox with
+/// (`specs/Inbox-Prioritization.md` § "Configuration"). A section or value
+/// that cannot be used is reported, naming the key, and the defaults apply:
+/// a typo in an ordering preference must not keep the daemon from starting.
+pub(super) fn configured_inbox_settings() -> ah_rest_server::inbox::InboxSettings {
+    let resolved = match crate::config::load_config(None, None, None) {
+        Ok(config) => config.resolved_json,
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "could not load configuration; [inbox] ordering uses its defaults");
+            return ah_rest_server::inbox::InboxSettings::default();
+        }
+    };
+    let settings =
+        ah_config_types::inbox::InboxConfig::from_resolved(&resolved).and_then(|section| {
+            ah_rest_server::inbox::InboxSettings::from_config(&section)
+                .map_err(|error| error.to_string())
+        });
+    settings.unwrap_or_else(|error| {
+        warn!(%error, "[inbox] ordering uses its defaults");
+        ah_rest_server::inbox::InboxSettings::default()
+    })
 }
 
 pub(super) fn load_daemon_rendezvous_url() -> Option<String> {

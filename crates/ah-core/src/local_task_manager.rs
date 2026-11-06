@@ -2687,6 +2687,9 @@ impl GenericLocalTaskManager {
                         ah_rest_api_contract::types::SessionEvent::SessionDeepResearchCompleted(_) => {
                             "SessionDeepResearchCompleted".to_string()
                         }
+                        ah_rest_api_contract::types::SessionEvent::SessionGitCommitPatchId(_) => {
+                            "SessionGitCommitPatchId".to_string()
+                        }
                     };
                     tracing::trace!(
                         "Received session event from recorder for session {}: {}",
@@ -4221,6 +4224,7 @@ fn convert_api_session_event(
         | ApiSessionEvent::SessionGitCommitAttributed(_)
         | ApiSessionEvent::SessionPullRequestAttributed(_)
         | ApiSessionEvent::SessionRepoInventorySample(_)
+        | ApiSessionEvent::SessionGitCommitPatchId(_)
         | ApiSessionEvent::SessionDeepResearchCompleted(_) => None,
         // Bridged 1:1 so in-process consumers (the TUI) see priority changes
         // the same way the REST SSE stream does.

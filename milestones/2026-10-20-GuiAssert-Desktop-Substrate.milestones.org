@@ -1258,7 +1258,7 @@ Proposed, unclaimed (recommended owner: the CLI/health owner working with the GA
 - [X] Grant service seam (=grants.rs=): =DaemonGrants= (control socket, read-only, never starts), =NotApplicableGrants=, debug-only =ScriptedGrants= (=scripted_grants.rs=, =AH_TEST_HEALTH_FAKE_GRANTS=); daemon =RequestGrant= wire message and =DesktopBackend::request_grant= (ah-core, ah-server; user's own client only).
 - [X] =ah health fix-accessibility=, =fix-screen-recording= (=grant_fix.rs=), =fix-daemon= (=daemon_fix.rs=): dry-run, =--json=, =--yes=, =--no-open-settings=, idempotence, not-applicable exit 0, exit codes 0/1/2, root refusal on macOS.
 - [X] =ah desktop doctor= alias: same stdout and exit codes, notice on stderr; =--request-permissions= runs the =fix-accessibility= request.
-- [~] =cli_doc_flag_parity= for the three commands: they are documented and accepted. The test still FAILS on =ah session attach --launched= (not GA8; see Test results). Awaiting an operator decision; not exempted.
+- [X] =cli_doc_flag_parity= for the three commands: they are documented and accepted, and the test is green. The one earlier failure, =ah session attach --launched=, is closed: the flag is documented in =CLI/session.md= (the operator's choice, not an exemption; see Test results).
 - [~] Screen Recording probe and request in =NativeMacBackend= (=daemon/desktop_input.rs=): written, NOT compiled on macOS here; verify with =cargo check -p ah-cli= on macOS.
 - [ ] =ah health fix-daemon= on macOS through launchd: NOT built (no per-user LaunchAgent exists); the restart is stop-then-start on every platform.
 - [ ] Daemon hand-over (=Daemon-Hot-Upgrades.md=) before restart: NOT built; =--yes= is required to stop a running daemon.
@@ -1270,7 +1270,7 @@ Proposed, unclaimed (recommended owner: the CLI/health owner working with the GA
 - [X] =fix-daemon= on Linux and Windows is not-applicable (exit 0, no daemon touched); regression test =fix_daemon_is_not_applicable_on_linux= (operator review, 2026-11-04).
 
 Test results (2026-11-04, this worktree, after merging origin/agents 94a9a852b91; nextest through =scripts/run-test-suite.sh=, since =cargo test= is disabled in this dev shell):
-- =health_registry_json=, =health_desktop_grants=, =desktop_doctor_alias=, =cli_doc_flag_parity=, =desktop_substrate_selection=: 33 of 34 pass. The one failure is =cli_doc_flag_parity= on =ah session attach --launched=: the binary accepts =--launched= (added by 03e88e29fb4 on origin/agents, =crates/ah-cli/src/session_cmd.rs=), the spec block does not document it. Not caused by GA8, not touched by GA8, and not exempted. OPEN, owned outside GA8: awaiting an operator decision (document the flag, or take it off the command). The parity test is therefore NOT green for GA8's commit.
+- =health_registry_json=, =health_desktop_grants=, =desktop_doctor_alias=, =cli_doc_flag_parity=: 33 of 33 pass (re-run 2026-11-04 on the GA8 commits with the =CLI/session.md= documentation of =ah session attach --launched= in place; the earlier =--launched= failure is closed). The flag was added by 03e88e29fb4 on origin/agents (=crates/ah-cli/src/session_cmd.rs=) and is now documented in =CLI/session.md=, the parity test's source of truth.
 - =ah health= and =ah desktop= lib filters (=health doctor grant desktop=): 509 of 509 pass.
 - ah-core (=desktop grant=): 13 of 13 pass. ah-server =desktop_rpc_authorization=: 35 of 35 pass. ah-server lib (=desktop=): 1 of 1 pass.
 - clippy =-D warnings= (ah-core, ah-server, ah-cli, all targets): clean. =cargo fmt --check=: clean.

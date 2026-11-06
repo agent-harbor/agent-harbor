@@ -6,7 +6,28 @@
 import { createSignal, createMemo, For, onMount, Show } from 'solid-js';
 
 import { useSession } from '../../contexts/SessionContext';
+import { FilterSelect } from '../layout/FilterSelect';
 import { type SessionsResponse } from '../../lib/server-data';
+
+/** The status filter's dot: the story's colours, one per state. */
+const STATUS_DOT: Record<string, string> = {
+  running: 'bg-orange-400',
+  completed: 'bg-green-400',
+  failed: 'bg-red-400',
+  paused: 'bg-yellow-400',
+};
+const statusDot = (value: string): string => STATUS_DOT[value] ?? 'bg-gray-400';
+
+/** A repository's one-letter mark in its filter pill, from the last path segment of its URL. */
+const repoMark = (url: string): string => {
+  const name =
+    url
+      .replace(/\.git$/, '')
+      .split(/[/:]/)
+      .filter(Boolean)
+      .pop() ?? '';
+  return (name[0] ?? '✱').toUpperCase();
+};
 
 type TaskFeedHeaderProps = {
   /** Initial sessions for SSR rendering so filter options match hydrated client state. */
@@ -14,8 +35,16 @@ type TaskFeedHeaderProps = {
 };
 
 export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
-  const { statusFilter, setStatusFilter, statusOptions, sessionsData, repoFilter, setRepoFilter } =
-    useSession();
+  const {
+    statusFilter,
+    setStatusFilter,
+    statusOptions,
+    sessionsData,
+    repoFilter,
+    setRepoFilter,
+    sortOrder,
+    setSortOrder,
+  } = useSession();
 
   const sessionsInfo = createMemo<SessionsResponse>(() => {
     const propData = props.initialSessions;
@@ -62,58 +91,51 @@ export const TaskFeedHeader = (props: TaskFeedHeaderProps) => {
   };
 
   return (
-    <div class="flex items-center gap-4 border-b border-bdr/60 px-4 py-2 text-xs">
-      <span class="font-bold text-secondary uppercase tracking-wide">Existing tasks</span>
+    <div
+      class="mb-2 mt-1 flex items-center gap-1 text-[10px]"
+      role="group"
+      aria-label="Task filters"
+      data-testid="task-feed-filters"
+    >
+      <FilterSelect
+        testId="repo-filter"
+        ariaLabel="Filter sessions by repository"
+        value={currentRepoFilter()}
+        onChange={setRepoFilter}
+        indicator={
+          <span class="flex h-4 w-4 items-center justify-center rounded bg-brand/20 text-[7px] font-bold text-brand">
+            {currentRepoFilter() ? repoMark(currentRepoFilter()) : '✱'}
+          </span>
+        }
+      >
+        <option value="">All repos</option>
+        <Show when={hydrated()}>
+          <For each={repoOptions()}>{repo => <option value={repo.url}>{repo.name}</option>}</For>
+        </Show>
+      </FilterSelect>
 
-      <div class="flex items-center gap-3 text-muted" role="group" aria-label="Task filters">
-        <label class="flex items-center gap-1.5">
-          <span class="text-muted">Repo</span>
-          <select
-            data-testid="repo-filter"
-            class="cursor-pointer appearance-none rounded-md border border-bdr bg-surface-overlay px-3 py-1.5 pr-8 text-sm text-primary focus:border-cyan-400/50 focus:ring-1 focus:ring-cyan-400/30 focus:outline-none"
-            style={{
-              'background-image': `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E")`,
-              'background-repeat': 'no-repeat',
-              'background-position': 'right 0.5rem center',
-            }}
-            aria-label="Filter sessions by repository"
-            value={currentRepoFilter()}
-            onInput={event => {
-              setRepoFilter(event.currentTarget.value);
-            }}
-          >
-            <option value="">All</option>
-            <Show when={hydrated()}>
-              <For each={repoOptions()}>
-                {repo => <option value={repo.url}>{repo.name}</option>}
-              </For>
-            </Show>
-          </select>
-        </label>
+      <FilterSelect
+        id="status-filter"
+        testId="status-filter"
+        ariaLabel="Filter sessions by status"
+        value={statusFilter()}
+        onChange={setStatusFilter}
+        indicator={<span class={`h-1.5 w-1.5 rounded-full ${statusDot(statusFilter())}`} />}
+      >
+        <For each={statusOptions}>
+          {option => <option value={option.value}>{option.label}</option>}
+        </For>
+      </FilterSelect>
 
-        <label class="flex items-center gap-1.5">
-          <span class="text-muted">Status</span>
-          <select
-            id="status-filter"
-            data-testid="status-filter"
-            class="cursor-pointer appearance-none rounded-md border border-bdr bg-surface-overlay px-3 py-1.5 pr-8 text-sm text-primary focus:border-cyan-400/50 focus:ring-1 focus:ring-cyan-400/30 focus:outline-none"
-            style={{
-              'background-image': `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%239ca3af' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M6 9l6 6 6-6'/%3E%3C/svg%3E")`,
-              'background-repeat': 'no-repeat',
-              'background-position': 'right 0.5rem center',
-            }}
-            aria-label="Filter sessions by status"
-            value={statusFilter()}
-            onInput={event => {
-              setStatusFilter(event.currentTarget.value);
-            }}
-          >
-            <For each={statusOptions}>
-              {option => <option value={option.value}>{option.label}</option>}
-            </For>
-          </select>
-        </label>
-      </div>
+      <FilterSelect
+        testId="sort-order"
+        ariaLabel="Order the sessions"
+        value={sortOrder()}
+        onChange={value => setSortOrder(value === 'inbox' ? 'inbox' : 'newest')}
+      >
+        <option value="newest">Newest</option>
+        <option value="inbox">Inbox order</option>
+      </FilterSelect>
     </div>
   );
 };

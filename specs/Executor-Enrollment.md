@@ -465,10 +465,19 @@ used only for that one exchange and is never written into the session store.
 #### 2.4.1 What "as long as the daemon is running" means
 
 The auto-enrollment's lifetime is the **daemon's** lifetime, not the disk's.
-When the daemon idles out, is killed, or the machine sleeps or shuts down, the
+When the daemon stops or is killed, or the machine sleeps or shuts down, the
 executor stops heartbeating and the server walks it through the normal presence
 state machine (§6.7.1) to `Lost` and then `Reaped`. Nothing is left behind
-claiming the machine is available. When the daemon comes back — because the
+claiming the machine is available.
+
+The daemon does **not** idle out while it holds an active auto-enrollment
+([Auto-Daemonization.md](Auto-Daemonization.md) §_Activity and idle shutdown_;
+approved by the product owner on 2026-11-04, "Enrolled stays up"). Keeping the
+machine reachable is what the enrollment is for, so the enrollment is itself
+the activity that keeps the daemon up. The daemon's idle timeout
+(`daemon.idle-timeout-secs`) therefore never ends an enrollment: the enrollment
+ends first (`ah logout`, "start tasks from anywhere" turned off), and only then
+can the daemon idle out. When the daemon comes back — because the
 user ran another `ah` command, opened the GUI, or the machine booted with
 the "start automatically" mode enabled — it re-enrolls and the executor
 reappears.
@@ -490,12 +499,13 @@ during onboarding as two checkboxes, **both checked by default**:
 The first governs whether the daemon is resident, and therefore whether the
 enrollment comes back after a reboot; the second governs whether an automatic
 enrollment is kept at all. They are independent: a machine can be resident but
-decline remote work, or accept remote work only while the user is actively
-using Agent Harbor.
+decline remote work, or accept remote work only once the user has started
+Agent Harbor since the computer last started.
 
 Neither checkbox installs anything. The service artifacts are laid down once by
 the installer or the OS package with the privileges that step already has;
-"start at startup" activates a **per-user login registration** and "start tasks
+"start at startup" sets the **run-at-startup setting** (`daemon.autostart`) that
+the always-installed per-user startup service reads at login, and "start tasks
 from anywhere" sets a **config key plus a data row** in `enrollments.toml`. That
 is why onboarding can offer both without an admin prompt. The CLI equivalents
 are `ah server autostart` and `ah server remote-tasks`
@@ -1889,6 +1899,13 @@ State machine the server tracks per executor:
    (Hello received)→ │   Available    │ ─── heartbeat 5s ──┐
                      └────────────────┘                    │
                             │                              │
+            ≥1 missed       │                              │
+            heartbeat       ▼                              │
+                     ┌────────────────┐                    │
+                     │ Stale (display │ ── heartbeat ─────┤
+                     │ only, 5s)      │   resumes          │
+                     └────────────────┘                    │
+                            │                              │
             ≥3 missed       │                              │
             heartbeats      ▼                              │
                      ┌────────────────┐                    │
@@ -1913,10 +1930,29 @@ State machine the server tracks per executor:
 
 - **`Available`** — last Heartbeat within 5 s. Eligible for new
   `LaunchSession` placement.
+- **`Stale`** — 1 or 2 missed heartbeats (5-10 s at the default
+  interval). A display state only: the executor is still eligible for
+  placement, nothing is raised, and the UI and `ah hubs` may mark the
+  executor as "not heard from just now". A heartbeat restores `Available`.
 - **`Degraded`** — between 3 and 6 missed heartbeats (15-30 s).
   Existing sessions continue to be billed; no new placements; UI
   surfaces "executor degraded". A heartbeat arriving in this
   window restores `Available` without affecting running sessions.
+  Entering `Degraded` is the moment the fleet monitor's
+  `executor.unreachable` is raised for the executor's sessions, and leaving
+  it (by a heartbeat, or after `Lost` by a reattach) raises
+  `executor.recovered`
+  ([Fleet-Observability.md](Fleet-Observability.md) FOBS-AREQ11,
+  [Fleet-Monitoring.md](Fleet-Monitoring.md) § Events). There is no separate
+  `offline` state.
+- **Thresholds are counts of missed heartbeats, not seconds.** `Stale` at
+  `stale_after_missed` (default 1), `Degraded` at `degraded_after_missed`
+  (default 3) and `Lost` at `lost_after_missed` (default 6), each counted at the
+  executor's configured heartbeat interval. They are fleet-wide hub settings
+  kept next to the interval, and the seconds quoted in this section are the
+  derived defaults for the 5 s interval (at a 30 s interval: 30 s, 90 s and
+  180 s). The counts are a manager decision (relayed 2026-11-06) that the
+  operator can override.
 - **`Lost`** — 6+ missed heartbeats. Server stops trusting the
   executor's "alive" claim but keeps the executor row and its
   session graph in memory for the `reattach_window` (default

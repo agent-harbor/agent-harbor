@@ -25,6 +25,11 @@ import type { LoginRequest, LoginStatus, TransitionLoginRequest } from '@agent-h
 
 export interface UseLoginRequestsOptions {
   /**
+   * The REST client. Defaults to the app's; the task details page passes its
+   * services' client (WTA-AREQ4) so a story or a test can supply a fake.
+   */
+  api?: typeof apiClient;
+  /**
    * Optional task whose login blockers we surface. When provided, only requests
    * whose `taskId` matches are shown; when omitted, every pending (and
    * just-completed) request is surfaced.
@@ -57,6 +62,7 @@ export interface UseLoginRequestsResult {
 const DEFAULT_POLL_MS = 2_000;
 
 export function useLoginRequests(opts: UseLoginRequestsOptions = {}): UseLoginRequestsResult {
+  const api = opts.api ?? apiClient;
   const pollMs = opts.pollMs ?? DEFAULT_POLL_MS;
 
   const fetcher =
@@ -65,14 +71,14 @@ export function useLoginRequests(opts: UseLoginRequestsOptions = {}): UseLoginRe
       // Fetch pending requests. Completed ones are surfaced transiently by the
       // VM (kept from the previous poll) so the ✓ success state can render; the
       // list endpoint only needs to return the live/pending ones.
-      const resp = await apiClient.listLoginRequests('pending');
+      const resp = await api.listLoginRequests('pending');
       return resp.items;
     });
 
   const transitioner =
     opts.transitioner ??
     (async (requestId: string, request: TransitionLoginRequest): Promise<LoginStatus> => {
-      const resp = await apiClient.transitionLoginRequest(requestId, request);
+      const resp = await api.transitionLoginRequest(requestId, request);
       return resp.status;
     });
 

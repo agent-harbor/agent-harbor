@@ -180,6 +180,8 @@ OPTIONS
   --page <N>                  Select a 1-based result page (default: 1)
   --per-page <N>              Sessions per page (default: 50)
   --all                       Request the full unbounded session list
+  --runner-behind             Only running sessions whose runner is on an older
+                              Agent Harbor build (Live-Upgrades.md § Display)
   --workspace <...>           Filter by workspace
   --repo <...>                Filter by repository
   --server <NAME|URL>         Target server (catalog name or URL); wins over --remote-server
@@ -207,8 +209,9 @@ SESSION IDENTIFIERS:
   complete REST response.
 - In single-user local daemon mode, `ah session list` also includes
   foreground launcher sessions that have durable daemon event recordings.
-- Each row is the session's short id and status, then, when known, the
-  agent's reported outcome, whether it awaits input, `host: <name>` when the
+- Each row is the session's short id and status, then, when known,
+  `reconnecting`, the agent's reported outcome, whether it awaits input,
+  `runner behind` (Live-Upgrades.md § Display), `host: <name>` when the
   session names the machine it runs on, and the session's `--description`;
   `--json` carries them as `workspace.host` and `description`.
 - **Sub-sessions fold under their parent.** A session whose parent
@@ -328,6 +331,7 @@ ah session attach <SESSION_ID> [--read-only] [--server <NAME|URL>]
 ah session attach --running [--executor <ID>] [--server <NAME|URL>]
                             [--split <MODE>] [--multiplexer <MULTIPLEXER>]
                             [--read-only] [--backlog <screen|N|none>]
+ah session attach --launched <SESSION_ID>
 
 OPTIONS
   --read-only            Watch without typing. Enforced on the machine running
@@ -339,6 +343,11 @@ OPTIONS
   --backlog <screen|N|none>
                          How much of the current screen to repaint before live
                          output resumes. Default `screen`.
+  --launched <SESSION_ID>
+                         Internal: the viewer a launch replaces itself with, so
+                         the terminal it ran in shows the run from now on.
+                         Conflicts with --running, --split and --title. Attaching
+                         does not restart the session's own process.
   --token <TOKEN>        Capability token, when the id names a session shared
                          from outside your fleet. Alias: `--st`. Not accepted
                          with --split or --running (see PLACEMENT).
@@ -766,6 +775,45 @@ OPTIONS
                           window, else its 5-hour window); defaults to the
                           daemon database
   --json                  (global) Print the report as JSON
+```
+
+### ah session traffic
+
+```text
+ah session traffic <SESSION_ID> [OPTIONS]
+
+DESCRIPTION
+  A session's LLM traffic: every request and response the agent exchanged
+  with its provider, in time order. Sub-agents and side calls branch off the
+  main conversation in lanes and rejoin it, and each exchange is open for
+  inspection: system prompt, tools, messages, tool calls and results,
+  response, headers, raw bodies, timing, account and route. Credentials are
+  never shown. See LLM-Traffic-Visualizer.md.
+
+  With no mode flag it opens a live terminal view, which follows the session
+  while it runs. Without a server named, it uses the local daemon and starts
+  it if needed. The tmux side-by-side button runs this command.
+
+ARGS
+  SESSION_ID   The session (a unique prefix is accepted); ignored with --ahr
+
+OPTIONS
+  --ahr <PATH>               Read this AHR recording instead of the server
+  --list                     Print the exchange list and exit
+  --export <har|jsonl>       Write a HAR 1.2 or claude-trace-shaped JSONL
+                             export to stdout and exit
+  --url                      Print the WebUI page's address and exit
+  --open                     Open the WebUI page in the browser and exit
+  --query <TEXT>             Search the requests and responses first
+  --all                      Include non-inference traffic (model lists,
+                             telemetry)
+  --server, --remote-server  The REST target, as for the other session
+                             commands
+  --json                     (global) With --list: print the list as JSON
+
+KEYS (terminal view)
+  j/k ↑/↓ move · Enter/Tab detail · Space fold · 1-5 tabs (5: the terminal at the exchange; r reads it again) · / search ·
+  e errors · a all traffic · t thread · f follow · o timeline · q quit
 ```
 
 ### ah session migrate
@@ -1792,6 +1840,31 @@ Capture batches Git attribute queries and object hashing rather than spawning
 Git per file. Agent-writable index flags and stat data cannot suppress inspection.
 Repository clean/process commands are never executed.
 
+**Capture cost.** The launch baseline covers every repository in the workspace,
+and the launch waits for it, so it costs about what `git status` costs in each
+repository plus hashing the files that differ from the index, never a read of
+every file. At launch the agent has not run, so the user's index is not
+agent-written: a file whose current stat data (mtime, ctime, inode, owner and
+size) matches its stage-0 index entry, and which was not modified in the same
+tick the index was written, takes that entry's blob. The entry's
+assume-unchanged, skip-worktree and filesystem-monitor flags are ignored, so no
+flag can hide a change. Because capture records unconverted bytes and the index records
+Git's check-in conversion, the index blob is taken only when no clean filter or
+`working-tree-encoding` applies to the path and the blob's size equals the
+file's (Git's remaining check-in conversions, line endings and `ident`, only ever
+shrink content). Every other file is hashed. The user's index is read, never
+written. An overlapping in-place session's agent may have written that index;
+overlapping sessions already share attribution (below). The launch records the
+host fingerprints of the resulting baseline in the repository's object database as a blob whose id is kept in the host store
+beside the tree id and pinned by a private ref like the endpoints. Every later
+capture, in whichever process runs it, treats the index as agent-written and
+re-reads only files whose fingerprint differs from the recorded one; the blob
+is re-hashed and checked against the stored id before use, and a missing or
+altered blob only costs a full re-read. The launch logs that it is capturing
+the baseline, its progress at least every five seconds while it runs, and the
+number of files it hashed and reused, so an operator can tell a long capture
+from a hang. The end capture logs its start and duration likewise.
+
 Concurrent in-place sessions share attribution: both include changes made during
 their overlapping interval, regardless of which session wrote them. A session
 launched during another run includes that run's in-flight work in its baseline.
@@ -2112,7 +2185,7 @@ agent-written sections of `ah session report`.
 
 ```text
   --waiting              Only sessions with an open inbox item, oldest first
-  --launched-by <ALIAS|ID>  Only sessions that session launched, directly or transitively (a manager's campaign)
+  --launched-by <ALIAS|ID>  Only sessions that session launched, directly or transitively, including what its continuations launched (a manager's campaign)
   --executor <NAME|ID>   Only sessions placed on that executor (globs on names; repeatable, OR). Extends
                          `ah session attach --executor <ID>`, which takes one id
   --managers             Only manager sessions (fleet and campaign managers)
@@ -2176,23 +2249,24 @@ same meaning in each. `--launched-by` and `--executor` are defined once, in the
 `awaiting_input` stays and equals `attention.state == input`.
 
 ```text
-ah session complete <SESSION_ID>...
+ah session complete [--undo] <SESSION_ID>...
 ah session prompt <SESSION_ID> --answer <OPTION_ID> [--text <TEXT>]
 ah session prompt <SESSION_ID> --keys <KEY>... --question <QUESTION_ID>
 ```
 
 `complete` marks an `ended` session complete (the `session.complete` grant for a human; for
-an agent, the consent-boundary flag `allow_session_complete`, default launcher chain only):
-its attention ends, it leaves the standard views at once, and the reaper is told the owner
-has finished. It destroys nothing: an in-place `ah session resume` of a dormant session reverses it,
-while `ah session resume --agent` registers a continuation (a new session, `continuesFrom`;
-its launcher and incognito flag are copied from the original and the caller is recorded as
-`resumed_by`) and leaves the original completed. A session whose ending is only `lost` is
+an agent, the consent-boundary flag `allow_session_complete`, default launcher chain only): on a running session it first stops it with the semantics of `ah agent kill` and marks it once it has ended (a refused or failed stop marks nothing);
+its attention ends, it leaves the standard views at once, and the reaper is told the session's
+work is finished. It destroys nothing. `ah session complete --undo` clears the mark (same permission; it restores the ending's attention and, within `view_clear_after`, the standard views, and is refused with exit 3 once the reaper has cleaned up the session's resources, or when the session is not marked). `ah session resume --agent` registers a
+continuation (a new session, `continuesFrom`; its launcher and incognito flag are copied from
+the original and the caller is recorded as `resumed_by`, but only when the caller is the
+principal the original ran as; for anyone else the continuation is registered with no
+launcher) and leaves the original marked complete. A session whose ending is only `lost` is
 refused until the reconciler confirms it. An ended session otherwise leaves the standard views after `view_clear_after`
 ([Fleet-Monitoring.md](../Fleet-Monitoring.md) § After a session ends). A refused call changes nothing and exits 3 (a session the caller may not see is "no such session", exit 1); the exit-status tables are in Fleet-Monitoring.md § The command.
 `prompt --answer` answers a question or modal menu a text prompt cannot dismiss. The
 monitor line (or `ah session show`) lists the options as software-issued ids
-(`opt=a1:Yes a2:No`); the agent gives one id, and no question id, position or keys.
+(`opt=a1.1:"Yes" a1.2:"No"`, the ids carrying the session's epoch); the agent gives one id, and no question id, position or keys.
 The daemon on the session's executor remembers the question it detected, translates the
 option into keystrokes through the agent's TUI adapter (navigating from the live
 highlight), and takes the session's input lock (which an attached person's input also

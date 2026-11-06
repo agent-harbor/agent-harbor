@@ -28,6 +28,9 @@ use ah_ipc::IpcListener;
 use ah_local_db::{Database, SessionRecord, SessionStore, TenantContext};
 use ah_rest_api_contract::{SessionEvent, SessionLogLevel, SessionStatus};
 use ah_rest_server::ahr_events::{events_ahr_path, reconstruct_session_events};
+use ah_rest_server::reconnect_window::ReconnectWindow;
+use ah_rest_server::test_harness::rest_harness::RestHarness;
+use ah_rest_server::test_harness::test_controller::TestTaskController;
 use ah_server::recorder::RecordingAggregator;
 
 struct TestLog {
@@ -69,17 +72,28 @@ struct Host {
     _tmp: tempfile::TempDir,
     root: PathBuf,
     recordings: PathBuf,
-    db: Database,
+    db: std::sync::Arc<Database>,
 }
 
 impl Host {
     async fn new() -> Self {
+        Self::with_database(None).await
+    }
+
+    /// A host whose daemon database is `db` (a REST server's, for a scenario
+    /// that reads the sessions over REST), or a new one.
+    async fn with_database(db: Option<std::sync::Arc<Database>>) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
         let recordings = root.join("recordings");
         std::fs::create_dir_all(&recordings).unwrap();
-        let db_url = format!("sqlite:{}", root.join("daemon.sqlite").display());
-        let db = Database::open(&db_url, &Default::default()).await.unwrap();
+        let db = match db {
+            Some(db) => db,
+            None => {
+                let db_url = format!("sqlite:{}", root.join("daemon.sqlite").display());
+                std::sync::Arc::new(Database::open(&db_url, &Default::default()).await.unwrap())
+            }
+        };
         Self {
             _tmp: tmp,
             root,
@@ -118,6 +132,29 @@ impl Host {
     /// aggregator over the same recordings and database whose grace-aware
     /// reconciliation starts with it. Returns the aggregator's socket.
     async fn restart_daemon(&self, startup_grace: Duration) -> Daemon {
+        self.restart_daemon_with_window(Some(startup_grace), ReconnectWindow::default())
+            .await
+    }
+
+    /// The same, with the REST server's reconnect window handed to the
+    /// aggregator as the daemon hands it (`crates/ah-cli/src/daemon/runtime.rs`).
+    /// Without a grace the start reconciles nothing, as a hot hand-over's
+    /// successor does (`should_reconcile_stale_recordings_on_startup`).
+    async fn restart_daemon_with_window(
+        &self,
+        startup_grace: Option<Duration>,
+        window: ReconnectWindow,
+    ) -> Daemon {
+        let Some(startup_grace) = startup_grace else {
+            let aggregator = RecordingAggregator::with_recordings_index_and_graces_for_tests(
+                self.recordings.clone(),
+                Some(self.db.pool().clone()),
+                Duration::from_millis(200),
+                Duration::ZERO,
+            )
+            .with_reconnect_window(window);
+            return self.serve(aggregator);
+        };
         let tenant = TenantContext::default();
         let ended_at = chrono::Utc::now().to_rfc3339();
         ah_rest_server::startup_reconciliation::settle_running_sessions_whose_events_ended(
@@ -139,8 +176,14 @@ impl Host {
             Some(self.db.pool().clone()),
             Duration::from_millis(200),
             startup_grace,
-        );
+        )
+        .with_reconnect_window(window);
         aggregator.spawn_startup_stale_recording_reconciliation();
+        self.serve(aggregator)
+    }
+
+    /// Accept recorder connections for `aggregator` on a new socket.
+    fn serve(&self, aggregator: RecordingAggregator) -> Daemon {
         let socket = self.root.join(format!("tm-{}.sock", now_ms()));
         let mut listener = IpcListener::bind(&socket).unwrap();
         let accept = tokio::spawn(async move {
@@ -547,4 +590,185 @@ async fn daemon_restart_keeps_live_sessions_running() {
     log.write(format!("after the recorder exited: statuses={statuses:?}"));
     assert!(stopped, "a session whose recorder is gone is stopped");
     assert_eq!(statuses.last(), Some(&SessionStatus::Stopped));
+}
+
+/// What `GET /api/v1/sessions/{id}` and the session list say of `session_id`:
+/// its status and whether it is `reconnecting`, from each.
+async fn rest_view(
+    http: &reqwest::Client,
+    harness: &RestHarness,
+    session_id: &str,
+) -> ((String, bool), (String, bool)) {
+    let of = |session: &serde_json::Value| {
+        (
+            session["status"].as_str().unwrap_or_default().to_string(),
+            session["reconnecting"].as_bool().unwrap_or(false),
+        )
+    };
+    let detail: serde_json::Value = http
+        .get(format!("{}/api/v1/sessions/{session_id}", harness.rest_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let list: serde_json::Value = http
+        .get(format!("{}/api/v1/sessions", harness.rest_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let listed = list["items"]
+        .as_array()
+        .and_then(|items| items.iter().find(|item| item["id"] == session_id))
+        .map(of)
+        .unwrap_or_default();
+    (of(&detail), listed)
+}
+
+/// `specs/Live-Upgrades.md` § Display, OD-5 ("a new `reconnecting` state,
+/// shown as such, never `stopped`"): after a daemon restart, a session whose
+/// recorder lives but has not reconnected reads `running` and `reconnecting`
+/// over REST, on its own and in the list, until its control link is back.
+/// A session whose recorder is gone is stopped and is not `reconnecting`.
+///
+/// The REST server is a real one ([`RestHarness`]) over the same database as
+/// the aggregator, holding the reconnect window the aggregator is handed, as
+/// in the daemon.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_awaiting_its_live_recorder_reads_reconnecting() {
+    let mut log = TestLog::new("reconnecting");
+    let harness = RestHarness::start(std::sync::Arc::new(TestTaskController::default())).await;
+    let host = Host::with_database(Some(harness.db.clone())).await;
+    let live = "sess-reconnecting-live";
+    let gone = "sess-reconnecting-gone";
+    host.previous_daemon_left(live, &[]).await;
+    host.previous_daemon_left(gone, &[]).await;
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let recorder = KillOnDrop(std::process::Command::new("sleep").arg("120").spawn().unwrap());
+    ah_server::session_adoption::record_recorder_process(&host.recordings, live, recorder.0.id())
+        .unwrap();
+
+    let daemon = host
+        .restart_daemon_with_window(
+            Some(Duration::from_millis(300)),
+            harness.reconnect_window.clone(),
+        )
+        .await;
+    let http = reqwest::Client::new();
+    let gone_stopped = wait_until(Duration::from_secs(15), || async {
+        host.row(gone).await.0 == "stopped"
+    })
+    .await;
+    let live_view = rest_view(&http, &harness, live).await;
+    let gone_view = rest_view(&http, &harness, gone).await;
+    log.write(format!(
+        "past the grace: live={live_view:?} gone={gone_view:?} gone_stopped={gone_stopped}"
+    ));
+    assert!(gone_stopped, "a session whose recorder is gone is stopped");
+    let reconnecting = ("running".to_string(), true);
+    assert_eq!(
+        live_view,
+        (reconnecting.clone(), reconnecting),
+        "a live recorder's session reads running and reconnecting, on its own and in the list"
+    );
+    let stopped = ("stopped".to_string(), false);
+    assert_eq!(
+        gone_view,
+        (stopped.clone(), stopped),
+        "a stopped session is not reconnecting"
+    );
+
+    // Its control link is back: it reads plain `running`.
+    let _control = control_link_reconnects(&daemon.socket, live).await;
+    let running = ("running".to_string(), false);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let view = loop {
+        let view = rest_view(&http, &harness, live).await;
+        if view == (running.clone(), running.clone()) || tokio::time::Instant::now() >= deadline {
+            break view;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    log.write(format!("after the control link reconnected: live={view:?}"));
+    assert_eq!(
+        view,
+        (running.clone(), running),
+        "a session whose recorder reconnected reads plain running"
+    );
+}
+
+/// The same after a hot hand-over, whose successor reconciles nothing at its
+/// start: only a session whose recorder process still runs reads
+/// `reconnecting`. One whose recorder had already exited does not (it will
+/// never reconnect), and a recorder that exits while awaited takes its
+/// session out of `reconnecting` though nothing stops the session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_startup_reconciliation_only_a_live_recorder_reads_reconnecting() {
+    let mut log = TestLog::new("reconnecting-handover");
+    let harness = RestHarness::start(std::sync::Arc::new(TestTaskController::default())).await;
+    let host = Host::with_database(Some(harness.db.clone())).await;
+    let live = "sess-handover-live";
+    let exited = "sess-handover-exited";
+    host.previous_daemon_left(live, &[]).await;
+    host.previous_daemon_left(exited, &[]).await;
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut recorder = KillOnDrop(std::process::Command::new("sleep").arg("120").spawn().unwrap());
+    ah_server::session_adoption::record_recorder_process(&host.recordings, live, recorder.0.id())
+        .unwrap();
+    // A recorder that registered with the previous daemon and has exited.
+    let mut gone = std::process::Command::new("true").spawn().unwrap();
+    let gone_pid = gone.id();
+    gone.wait().unwrap();
+    ah_server::session_adoption::record_recorder_process(&host.recordings, exited, gone_pid)
+        .unwrap();
+
+    let _daemon = host.restart_daemon_with_window(None, harness.reconnect_window.clone()).await;
+    let http = reqwest::Client::new();
+    let live_view = rest_view(&http, &harness, live).await;
+    let exited_view = rest_view(&http, &harness, exited).await;
+    log.write(format!(
+        "after the hand-over: live={live_view:?} exited={exited_view:?}"
+    ));
+    let reconnecting = ("running".to_string(), true);
+    let running = ("running".to_string(), false);
+    assert_eq!(live_view, (reconnecting.clone(), reconnecting));
+    assert_eq!(
+        exited_view,
+        (running.clone(), running.clone()),
+        "a session whose recorder has exited is not shown as reconnecting"
+    );
+
+    // The live recorder exits without reconnecting.
+    recorder.0.kill().unwrap();
+    recorder.0.wait().unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    let view = loop {
+        let view = rest_view(&http, &harness, live).await;
+        if view == (running.clone(), running.clone()) || tokio::time::Instant::now() >= deadline {
+            break view;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    log.write(format!("after the recorder exited: live={view:?}"));
+    assert_eq!(
+        view,
+        (running.clone(), running),
+        "a session whose recorder exited while awaited is no longer reconnecting"
+    );
 }

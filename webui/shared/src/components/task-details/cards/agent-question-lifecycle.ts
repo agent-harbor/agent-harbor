@@ -40,7 +40,11 @@ export class AgentQuestionLifecycle {
     if (
       event.type === 'agent_question' ||
       event.type === 'session_resumed' ||
-      (event.type === 'status' && isTerminalStatus(event.status))
+      // A final status retires a question; `stopped` does not: a session that
+      // stops (goes dormant) on a question is answered from its page, which
+      // resumes it (specs/Agent-Question-Automation.md § "Human Fallback:
+      // Inline Card + Inbox-on-Stop"; the server's inbox fold agrees).
+      (event.type === 'status' && isTerminalStatus(event.status) && event.status !== 'stopped')
     ) {
       const timestamp = this.timestampOrderKey(event);
       if (timestamp !== null && (this.watermark === null || timestamp > this.watermark)) {

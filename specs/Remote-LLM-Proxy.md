@@ -405,14 +405,25 @@ socket instead.
 
 ### The `serve-remote` status document
 
-| Field       | Holds                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ca`        | `sha256`, `not_after`, `rotated_at`, `key_source` (`systemd-credential`, `os-store`, `file`), `permitted_optional_hosts`                                                                                                                                                                                                                                                                                                   |
-| `traffic`   | Completed upstream exchanges (`requests_total`, by outcome), authenticated listener requests in flight (an open tunnel counts while open), summed latency, credential-rotation and rate-limit wait (ms)                                                                                                                                                                                                                    |
-| `sessions`  | Open, unexpired capture sessions; the live load per (session agent, account) within `LIVE_SESSION_WINDOW`; distinct live device tokens and the authenticated connections holding them (counted, never listed); attached credential shims                                                                                                                                                                                   |
-| `accounts`  | Per account the proxy holds state about: health (`healthy`/`suspect`/`unhealthy`, decision Q95) with the latest episode's `failure_class`, `failures` and `second_channel`; `limited_until_ms` from the `LimitBook`; live sessions (mapped to the account itself, Q39); the latest reading of each limit window (`window_kind`, `scope`, `status`, `utilization` = used share as a ratio, `reset_at_ms`, `observed_at_ms`) |
-| `switching` | Attached shims; the `(agent, version)` pairs demoted to substitution (`not_adopted`); `switches`, the sessions moved to another account, per (session agent, `reason`); `shim_outcomes`, how the switch coordinator answered those switches and what it saw after, per (session agent, `outcome`, `reason`) ([§ Switching counters](#switching-counters))                                                                  |
-| `ingest`    | With a server link, the limit reporter's buffer: `buffered`, `capacity`, `dropped`, `rejected`; `null` otherwise                                                                                                                                                                                                                                                                                                           |
+| Field       | Holds                                                                                                                                                                                                                                                                                                                                                                                                                                            |
+| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `build`     | The running build: `version` (the package version) and `commit` (the source commit, a short hash with `-dirty` for an uncommitted tree, from the build's `GIT_SHA`/`GIT_DIRTY`; `unknown` when the build was given none), decision Q114                                                                                                                                                                                                          |
+| `ca`        | `sha256`, `not_after`, `rotated_at`, `key_source` (`systemd-credential`, `os-store`, `file`), `permitted_optional_hosts`                                                                                                                                                                                                                                                                                                                         |
+| `traffic`   | Completed upstream exchanges (`requests_total`, by outcome), authenticated listener requests in flight (an open tunnel counts while open), summed latency, credential-rotation and rate-limit wait (ms)                                                                                                                                                                                                                                          |
+| `sessions`  | Open, unexpired capture sessions; the live load per (session agent, account) within `LIVE_SESSION_WINDOW`; distinct live device tokens and the authenticated connections holding them (counted, never listed); attached credential shims                                                                                                                                                                                                         |
+| `accounts`  | Per account the proxy holds state about: health (`healthy`/`suspect`/`unhealthy`, decision Q95) with the latest episode's `failure_class`, `failures` and `second_channel`; `limited_until_ms` from the `LimitBook`; live sessions (mapped to the account itself, Q39); the latest reading of each limit window (`window_kind`, `scope`, `status`, `utilization` = used share as a ratio, `reset_at_ms`, `observed_at_ms`)                       |
+| `switching` | Attached shims; the `(agent, version)` pairs demoted to substitution (`not_adopted`); `switches`, the sessions moved to another account, per (session agent, `reason`); `shim_outcomes`, how the switch coordinator answered those switches and what it saw after, per (session agent, `outcome`, `reason`); `passed_on`, the provider `429`s passed on to the agent, per (session agent, `cause`) ([§ Switching counters](#switching-counters)) |
+| `ingest`    | With a server link, the limit reporter's buffer: `buffered`, `capacity`, `dropped`, `rejected`; `null` otherwise                                                                                                                                                                                                                                                                                                                                 |
+
+`llm-api-proxy --version` prints the same build as
+`llm-api-proxy <version> (commit <commit>)`, and `ah --version` names the
+commit of its own build from the same `GIT_SHA`/`GIT_DIRTY` variables
+(`crates/ah-cli/src/version.rs`); no git command runs at build time. The Nix
+packages set neither and report the commit `unknown`: by the operator's
+decision of 2026-11-04 a packaged build embeds no commit, and every fleet
+build bumps the version instead, so `version` is what tells a proxy host and
+a device running different builds apart
+([issue](../issues/2026-11-04-a-release-build-embeds-no-commit-so-a-hub-cannot-tell-fleet-pins-apart.org)).
 
 ### Switching counters
 
@@ -458,12 +469,34 @@ Prometheus' `rate()` absorbs):
   versions are listed in `switching.not_adopted`, and a version label would
   grow with every release.
 
-Every label value comes from a closed set (agent names and the reasons and
-outcomes above), so the number of series is bounded. No account name, capture
-session id or device id labels these counters. The status document lists the
-same counts (`switching.switches`: `agent`, `reason`, `count`;
-`switching.shim_outcomes`: `agent`, `outcome`, `reason`, `count`; only the
-keys counted at least once).
+- **Limits passed on** (decision Q114), one per provider `429` that runtime
+  switching passed on to the agent instead of holding the request or
+  switching the session, by the session's agent and a `cause`:
+
+  | `cause`                  | Counted when                                                                                                                                                                                      |
+  | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `no_permitted_alternate` | an unnamed session's limit could not be held within the agent's hold limit and no permitted account was left untried and unlimited (every account limited, or the policy or health excludes them) |
+  | `named`                  | a named session's limit could not be held within the agent's hold limit (a named session never switches, Q37)                                                                                     |
+  | `replay_bound`           | the request had reached its safety bound of upstream attempts (Q94)                                                                                                                               |
+  | `detour`                 | the `429` answered the one detour of a request after a `401` (Q95)                                                                                                                                |
+  | `not_classified`         | the `429` was not classified as a limit (an overload, or neither a rejected window nor a usage-limit body) and was passed on untouched                                                            |
+
+  Each is also logged at `info` ("passed a 429 on to the agent", with the
+  capture session, the bound account and the cause), and so is the
+  selection's "no permitted alternate account" with its code. A `429`
+  passed on untouched because its body exceeds 64 KiB never reaches the
+  decision and is not counted. An operator reads a session that met a limit
+  without a switch here first: a `passed_on` count names why, and its
+  absence while `switches` stays flat means the limit never reached the
+  decision (or the build predates it: see `build`).
+
+Every label value comes from a closed set (agent names and the reasons,
+outcomes and causes above), so the number of series is bounded. No account
+name, capture session id or device id labels these counters. The status
+document lists the same counts (`switching.switches`: `agent`, `reason`,
+`count`; `switching.shim_outcomes`: `agent`, `outcome`, `reason`, `count`;
+`switching.passed_on`: `agent`, `cause`, `count`; only the keys counted at
+least once).
 
 ### The `proxy` status document
 
@@ -477,8 +510,8 @@ response time, tokens, credential and rate-limit wait), `backends` (per
 
 Every metric is prefixed `ah_llm_proxy_`. Labels are agent names, account
 names, window kinds and scopes, request outcomes, health states, switch
-reasons and shim outcomes, and backend names; no token, token digest,
-credential, device id or capture session id is exported.
+reasons, shim outcomes, pass-on causes and backend names; no token, token
+digest, credential, device id or capture session id is exported.
 
 | Metric                                                                                          | Type           | Served by    |
 | ----------------------------------------------------------------------------------------------- | -------------- | ------------ |
@@ -493,6 +526,7 @@ credential, device id or capture session id is exported.
 | `capture_sessions_active`, `account_live_sessions{agent,account}`                               | gauge          | serve-remote |
 | `live_tokens_active`, `live_connections`, `attached_shims`, `switch_not_adopted_versions`       | gauge          | serve-remote |
 | `account_switches_total{agent,reason}`, `switch_shim_outcomes_total{agent,outcome,reason}`      | counter        | serve-remote |
+| `limits_passed_on_total{agent,cause}`                                                           | counter        | serve-remote |
 | `ingest_buffer_entries`; `ingest_dropped_total`, `ingest_rejected_total`                        | gauge; counter | serve-remote |
 | `ca_not_after_timestamp_seconds`                                                                | gauge          | serve-remote |
 | `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                           | gauge; counter | proxy        |
@@ -641,6 +675,8 @@ in the file named.
 | Q111 | A refusal the proxy decides from its own registry (no account, not served host, inactive, locked, …) is a final `403`; `502` only relays a provider verdict | [Held logins § Decisions](Remote-LLM-Proxy-Held-Logins.md#decisions)                             |
 | Q112 | The relay dials the proxy's last working address when a lookup fails, and retries a transient dial per tunnel (Q103's schedule)                             | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 | Q113 | Operator decision, 2026-10-30: a second, narrowly-scoped CA (not a widened fleet CA) signs for agy's Unleash host, selected per connection by SNI           | [Trust § Per-host CA selection](Remote-LLM-Proxy-Trust.md#per-host-ca-selection)                 |
+| Q114 | A wait-out the agent's hold limit cannot serve switches to a permitted alternate; a `429` passed on is counted by cause; the build is in `/status`          | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q115 | The relay also dials its proven address when a lookup answers without it; refusals name their cause; capture directories are `0700`                         | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 
 ## Open Questions
 

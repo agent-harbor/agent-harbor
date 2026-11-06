@@ -386,7 +386,7 @@ describe('account-limits view model groups, sorts by availability and presumes r
       expect(meter.resetLabel).toBe('limited until 12:22 (in 22m 00s)');
     });
 
-    it('presents a served rolled-over window as a presumed 0 not observed since its reset', () => {
+    it('presents a served rolled-over window by its reset alone, not observed since (AL51)', () => {
       const rolled = window({
         used_percent: 0,
         status: 'unknown',
@@ -396,9 +396,10 @@ describe('account-limits view model groups, sorts by availability and presumes r
       });
       const meter = toWindowMeterModel(rolled, NOW, UTC);
       expect(meter.freshness).toBe('rolled_over');
+      expect(meter.display).toBe('reset');
       expect(meter.tone).toBe('unknown');
-      expect(meter.barPercent).toBe(0);
-      expect(meter.percentLabel).toBe('0% (presumed)');
+      expect(meter.barPercent).toBeNull();
+      expect(meter.percentLabel).toBe('');
       expect(meter.resetLabel).toBe('reset 11:50 — not observed since');
       expect(meter.usedLabel).toBeNull();
     });
@@ -418,7 +419,8 @@ describe('account-limits view model groups, sorts by availability and presumes r
       expect(toWindowMeterModel(held, NOW, UTC).usedLabel).toBe('50 / 50 messages');
       const after = toWindowMeterModel(held, NOW + 2 * MINUTE, UTC);
       expect(after.freshness).toBe('rolled_over');
-      expect(after.percentLabel).toBe('0% (presumed)');
+      expect(after.display).toBe('reset');
+      expect(after.percentLabel).toBe('');
       expect(after.tone).toBe('unknown');
       expect(after.usedLabel).toBeNull();
     });
@@ -2440,12 +2442,15 @@ describe('account-limits view model sorts by 5h underutilization and draws the i
       resetIn: null,
     });
     expect(noReset.weekly).toBeNull();
-    // A rolled-over window: presumed 0, and no marker (the next window's start is unknown).
+    // A rolled-over window: its reset time only (AL51), and no marker.
     const rolled = card([fiveHour(80, 5 * HOUR + MINUTE, { observed_at_ms: NOW - HOUR })]);
     expect(rolled.fiveHour).toMatchObject({
-      percent: 0,
-      percentLabel: '0% (presumed)',
+      kind: 'reset',
+      percent: null,
+      percentLabel: null,
+      resetLabel: 'reset at 11:59',
       expectedPercent: null,
+      eta: null,
     });
     // A scoped window is the detail's, not the row's.
     expect(card([fiveHour(10, HOUR, { scope: 'opus' })]).fiveHour).toBeNull();
@@ -2745,7 +2750,7 @@ describe('account-limits view model polishes the dense table (AL44)', () => {
     });
     // The bar carries it, and keeps the share for assistive technology only.
     const bar = toLimitBarModel([over], 'rolling_5h', NOW, UTC)!;
-    expect(bar.eta.label).toBe('limit in ~1h00m');
+    expect(bar.eta?.label).toBe('limit in ~1h00m');
     expect(bar.percent).toBe(50);
     expect(bar.description).toContain('50% used');
   });
@@ -3821,5 +3826,203 @@ describe('account-limits view model binds a verified account on its weekly limit
     const { state: older } = applyCredentialsUpdated(updated, update, NOW);
     expect(older.accounts[0]?.plan).toBeUndefined();
     expect(toAccountCardModel(older.accounts[0]!, NOW).planLabel).toBeNull();
+  });
+});
+
+// =============================================================================
+// AL51: a rolled-over window shows its reset time only
+// =============================================================================
+
+describe('a rolled-over window shows its reset time only (AL51)', () => {
+  const orderFile = resolve(
+    process.cwd(),
+    '../../crates/ah-account-limits/tests/fixtures/pacing/order_vectors.json',
+  );
+  const orderVectors = JSON.parse(readFileSync(orderFile, 'utf8')) as {
+    now_ms: number;
+    vectors: Array<{
+      name: string;
+      accounts: Array<{
+        account_id: string;
+        limit_provider: string;
+        windows: Array<Partial<AccountLimitWindow>>;
+      }>;
+      expected: {
+        underutilization: string[];
+        provider: Array<{ provider: string; accounts: string[] }>;
+      };
+    }>;
+  };
+
+  // 12:00 UTC; the 5-hour window reset at 11:05 and was read at 09:30 (85 % then).
+  const rolled5h = (overrides: Partial<AccountLimitWindow> = {}) =>
+    window({
+      used_percent: 85,
+      status: 'warning',
+      used: 42.5,
+      limit_value: 50,
+      unit: 'messages',
+      reset_at_ms: NOW - 55 * MINUTE,
+      observed_at_ms: NOW - 150 * MINUTE,
+      ...overrides,
+    });
+
+  it('gives a reset-only bar model with no share, no marker and no ETA', () => {
+    const fresh = window({
+      window_kind: 'weekly',
+      used_percent: 40,
+      reset_at_ms: NOW + 3 * DAY,
+      window_seconds: 604_800,
+    });
+    const rolledAccount = account(
+      'claude:rolled-a',
+      {
+        // Held by the 5-hour window until its reset, which has passed.
+        availability: {
+          state: 'at',
+          available_at_ms: NOW - 55 * MINUTE,
+          reason: null,
+          stale: false,
+        },
+      },
+      [rolled5h(), fresh],
+    );
+    const card = toAccountCardModel(rolledAccount, NOW, UTC);
+    expect(card.fiveHour).toEqual({
+      kind: 'reset',
+      key: 'rolling_5h',
+      label: '5h',
+      percent: null,
+      percentLabel: null,
+      resetLabel: 'reset at 11:05',
+      expectedPercent: null,
+      pace: 'unknown',
+      tone: 'unknown',
+      resetIn: null,
+      resetAt: '11:05',
+      description: '5h limit reset at 11:05; not read since',
+      eta: null,
+    });
+    // The fresh weekly window beside it keeps its bar.
+    expect(card.weekly).toMatchObject({ kind: 'bar', percent: 40, resetLabel: null });
+    expect(card.weekly?.eta).not.toBeNull();
+    // Nothing on the card shows a presumed share.
+    expect(JSON.stringify(card)).not.toContain('presumed');
+    // The detail keeps the reset line, with no share and no counts.
+    const meter = card.meters.find(m => m.key === 'rolling_5h:')!;
+    expect(meter).toMatchObject({
+      display: 'reset',
+      percentLabel: '',
+      barPercent: null,
+      usedLabel: null,
+      resetLabel: 'reset 11:05 — not observed since',
+    });
+    // The account is still available now: the availability keeps the presumed reset.
+    expect(availabilityAt(rolledAccount, NOW).state).toBe('now');
+    expect(card.availability.label).toBe('Available now');
+    // An earlier day reads the friendly weekday form.
+    const weekly = toLimitBarModel(
+      [
+        window({
+          window_kind: 'weekly',
+          used_percent: 100,
+          status: 'limited',
+          reset_at_ms: NOW - 2 * DAY - 150 * MINUTE,
+          observed_at_ms: NOW - 3 * DAY,
+          window_seconds: 604_800,
+        }),
+      ],
+      'weekly',
+      NOW,
+      UTC,
+    )!;
+    expect(weekly.resetLabel).toBe('reset at Mon 09:30');
+    expect(weekly.description).toBe('Weekly limit reset at Mon 09:30; not read since');
+    // A server that said rolled_over without a reset time.
+    expect(
+      toLimitBarModel(
+        [window({ freshness: 'rolled_over', reset_at_ms: null, used_percent: 0 })],
+        'rolling_5h',
+        NOW,
+        UTC,
+      ),
+    ).toMatchObject({ kind: 'reset', resetLabel: 'reset since' });
+    // The Credentials page's summary says the same words.
+    expect(
+      toLimitsSummaryModel(
+        {
+          account_id: 'claude:rolled-a',
+          availability: { state: 'now', available_at_ms: null, reason: null, stale: false },
+          worst_window: rolled5h({ freshness: 'rolled_over', used_percent: 0, status: 'unknown' }),
+          no_limit_source: false,
+        },
+        NOW,
+        UTC,
+      ).worstWindow,
+    ).toMatchObject({ label: '5-hour', percentLabel: 'reset at 11:05' });
+  });
+
+  it('turns a window that rolls over while the page is open into the reset-only cell', () => {
+    const open = window({ used_percent: 85, reset_at_ms: NOW + MINUTE });
+    const before = toLimitBarModel([open], 'rolling_5h', NOW, UTC)!;
+    expect(before).toMatchObject({ kind: 'bar', percent: 85, resetLabel: null });
+    const after = toLimitBarModel([open], 'rolling_5h', NOW + 2 * MINUTE, UTC)!;
+    expect(after).toMatchObject({
+      kind: 'reset',
+      percent: null,
+      percentLabel: null,
+      eta: null,
+      resetLabel: 'reset at 12:01',
+      description: '5h limit reset at 12:01; not read since',
+    });
+  });
+
+  it('keeps the presumed 0 for the availability and every order', () => {
+    // The pacing reads the rolled window at 0 %: the most underutilized.
+    expect(pacingOf([rolled5h()], NOW)).toMatchObject({ state: 'paced', score: 0 });
+    const rolled = account('claude:rolled', {}, [rolled5h()]);
+    const paced = account('claude:a-paced', {}, [
+      window({ used_percent: 10, reset_at_ms: NOW + 150 * MINUTE }),
+    ]);
+    const unread = account('claude:b-unread', {}, [
+      window({ window_kind: 'weekly', used_percent: null, status: 'unknown', reset_at_ms: null }),
+    ]);
+    expect(
+      sortAccounts([unread, paced, rolled], 'underutilization', NOW).map(a => a.account_id),
+    ).toEqual(['claude:rolled', 'claude:a-paced', 'claude:b-unread']);
+    // Every shared order vector keeps its order, its rolled-over windows
+    // drawn as reset-only cells.
+    expect(orderVectors.now_ms).toBe(NOW);
+    let rolledSeen = 0;
+    for (const vector of orderVectors.vectors) {
+      const accounts = vector.accounts.map(row =>
+        account(
+          row.account_id,
+          { limit_provider: row.limit_provider },
+          row.windows.map(fields => window({ label: null, ...fields })),
+        ),
+      );
+      for (const listed of accounts) {
+        const card = toAccountCardModel(listed, NOW, UTC);
+        for (const bar of [card.fiveHour, card.weekly]) {
+          if (bar === null) continue;
+          const shown = listed.windows.find(w => w.window_kind === bar.key && w.scope === '')!;
+          const rolledOver = windowFreshnessAt(shown, NOW) === 'rolled_over';
+          if (rolledOver) rolledSeen += 1;
+          expect(bar.kind, `${vector.name}: ${listed.account_id}`).toBe(
+            rolledOver ? 'reset' : 'bar',
+          );
+        }
+      }
+      expect(
+        sortAccounts(accounts, 'underutilization', NOW).map(a => a.account_id),
+        vector.name,
+      ).toEqual(vector.expected.underutilization);
+      expect(
+        sortAccounts(accounts, 'provider', NOW).map(a => a.account_id),
+        vector.name,
+      ).toEqual(vector.expected.provider.flatMap(group => group.accounts));
+    }
+    expect(rolledSeen).toBeGreaterThan(0);
   });
 });

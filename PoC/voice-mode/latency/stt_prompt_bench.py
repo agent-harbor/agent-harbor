@@ -46,6 +46,16 @@ whose m4 and gpu-server-002 load before and after meet guard.IdleThreshold
 busy before); with fewer than MIN_LATENCY_ROUNDS such rounds the latency
 part of the export is "blocked", with its numbers kept as diagnostics.
 
+With --host-mode m1-mini (the operator's decision of 2026-11-04, by Zahary
+Karadjov) the conductor host is m1-mini under its everyday load: its load
+and memory pressure are recorded for every round and request, no load limit
+applies (guard.EverydayThreshold; gpu-server-002's conditions are unchanged),
+and each round's requests alternate the conditions: utterance by utterance
+(in a seeded shuffled order), all three conditions back to back, the first
+one rotating, so every comparison against `none` sees the same load. Each
+request records its place in the round (`seq`). The figures are everyday-use
+figures (guard.EVERYDAY_LABEL).
+
 check_stt_prompt_results.py checks an export against all of this.
 """
 
@@ -81,7 +91,8 @@ SEED = 20261103
 BOOTSTRAP = 10000
 MIN_LATENCY_ROUNDS = 3
 GPU_SETTLE = 5.0  # seconds between the last request and a round's "before" probe
-BENCH_LOCK = Path.home() / ".cache/agent-harbor/voice-poc/latency/bench.lock"  # bench.BENCH_CACHE / "bench.lock"
+# bench.BENCH_CACHE / "bench.lock" (LATENCY_CACHE moves it, as it moves the other benches' lock)
+BENCH_LOCK = Path(os.environ.get("LATENCY_CACHE", Path.home() / ".cache/agent-harbor/voice-poc/latency")) / "bench.lock"
 CACHE = Path(os.environ.get("STT_PROMPT_CACHE", Path.home() / ".cache/agent-harbor/voice-poc/latency/stt-prompt"))
 
 CRITERION = {
@@ -385,6 +396,43 @@ def summarize(records: list[dict]) -> dict:
     return out
 
 
+def alternating_plan(utts: list[dict], rng: random.Random) -> list[tuple[str, str]]:
+    """m1-mini mode's request order for one round: the utterances in a
+    shuffled order, each with its three conditions back to back, the first
+    condition rotating from one utterance to the next."""
+    ids = [u["id"] for u in utts]
+    rng.shuffle(ids)
+    n = len(CONDITIONS)
+    return [(uid, CONDITIONS[(i + j) % n]) for i, uid in enumerate(ids) for j in range(n)]
+
+
+def alternation_problems(records: list[dict], rounds: int) -> list[str]:
+    """Why the requests of each round were not made in alternating_plan's shape
+    (from each request's `seq`): every run of len(CONDITIONS) consecutive
+    requests is one utterance under every condition, and each condition comes
+    first in a share of those runs."""
+    problems = []
+    n = len(CONDITIONS)
+    for rnd in range(1, rounds + 1):
+        reqs = sorted(((q.get("seq"), rec["id"], rec["condition"]) for rec in records
+                       for q in rec.get("requests") or [] if q.get("round") == rnd),
+                      key=lambda x: (x[0] is None, x[0] if x[0] is not None else 0))
+        if any(q[0] is None for q in reqs) or [q[0] for q in reqs] != list(range(len(reqs))):
+            problems.append(f"round {rnd}: requests without a complete seq 0..{len(reqs) - 1}")
+            continue
+        firsts = {c: 0 for c in CONDITIONS}
+        for i in range(0, len(reqs), n):
+            group = reqs[i:i + n]
+            if len({g[1] for g in group}) != 1 or sorted(g[2] for g in group) != sorted(CONDITIONS):
+                problems.append(f"round {rnd}: requests {i}-{i + n - 1} are not one utterance under every condition")
+                break
+            firsts[group[0][2]] += 1
+        else:
+            if min(firsts.values()) < len(reqs) // n // n:
+                problems.append(f"round {rnd}: the first condition does not rotate ({firsts})")
+    return problems
+
+
 def round_reasons(rnd: dict, threshold: guard.IdleThreshold) -> list[str]:
     """Why a round's latency does not count (guard.IdleThreshold on both hosts, before and after)."""
     return (threshold.host_reasons(rnd.get("load_before"), "before") + threshold.host_reasons(rnd.get("load_after"), "after")
@@ -441,7 +489,7 @@ def pcm_of(path: Path) -> tuple[bytes, float]:
         return frames, w.getnframes() / w.getframerate()
 
 
-async def run(args) -> dict:
+async def run(args, threshold: guard.IdleThreshold | None = None) -> dict:
     from stt import HttpSTT
 
     stt = HttpSTT(args.stt_url, args.stt_model)
@@ -453,6 +501,7 @@ async def run(args) -> dict:
                for u in utts for c in CONDITIONS}
     rounds = []
     rng = random.Random(SEED)
+    alternate = isinstance(threshold, guard.EverydayThreshold)
     try:
         await stt.warm()
         for rnd in range(1, args.repeat + 1):
@@ -462,19 +511,27 @@ async def run(args) -> dict:
             await asyncio.sleep(GPU_SETTLE)
             info = {"round": rnd, "load_before": guard.host_load(), "server_before": guard.server_load(SERVER_HOST),
                     "started": round(time.time(), 3)}
+            stop = threshold.stop_reasons(info["load_before"]) if threshold is not None else []
+            if stop:
+                raise SystemExit(f"stopped before round {rnd}: {'; '.join(stop)}")
             print(f"round {rnd}: m4 load {info['load_before']['loadavg'][0]:.2f}, "
                   f"{SERVER_HOST} {info['server_before'].get('loadavg', ['?'])[0]}", flush=True)
-            plan = [(u["id"], c) for u in utts for c in CONDITIONS]
-            rng.shuffle(plan)  # interleaved: no condition always runs first, or warm
-            for uid, c in plan:
+            if alternate:
+                plan = alternating_plan(utts, rng)  # m1-mini: A/B/C back to back under the same load
+            else:
+                plan = [(u["id"], c) for u in utts for c in CONDITIONS]
+                rng.shuffle(plan)  # interleaved: no condition always runs first, or warm
+            for seq, (uid, c) in enumerate(plan):
                 rec = records[(uid, c)]
                 load1 = os.getloadavg()[0]
                 t0 = time.perf_counter()
                 text = await (stt.transcribe(audio[uid][0], prompt=rec["prompt"]) if rec["prompt"]
                               else stt.transcribe(audio[uid][0]))
                 secs = time.perf_counter() - t0
-                rec["requests"].append({"round": rnd, "secs": round(secs, 4), "text": text,
-                                        "m4_load1": round(load1, 2)})
+                req = {"round": rnd, "secs": round(secs, 4), "text": text, "m4_load1": round(load1, 2)}
+                if alternate:
+                    req["seq"] = seq  # the field keeps its name: it is the conductor host's 1-min load
+                rec["requests"].append(req)
             info.update(load_after=guard.host_load(), server_after=guard.server_load(SERVER_HOST),
                         finished=round(time.time(), 3))
             rounds.append(info)
@@ -490,9 +547,12 @@ async def run(args) -> dict:
     return {"records": out, "rounds": rounds}
 
 
-def build_export(records: list[dict], rounds: list[dict], meta: dict) -> dict:
-    threshold = guard.IdleThreshold()
+def build_export(records: list[dict], rounds: list[dict], meta: dict,
+                 threshold: guard.IdleThreshold | None = None) -> dict:
+    threshold = threshold or guard.IdleThreshold()
+    everyday = isinstance(threshold, guard.EverydayThreshold)
     return {"schema": SCHEMA, "meta": meta, "criterion": CRITERION, "threshold": threshold.as_dict(),
+            "host_mode": "m1-mini" if everyday else "m4", "order": "alternating" if everyday else "shuffled",
             "screens": [{"name": s["name"], "app": s["app"], "title": s["title"], "lines": s["lines"],
                          "prompt": screen_prompt(s)} for s in SCREENS],
             "conditions": list(CONDITIONS), "rounds": rounds, "records": records,
@@ -503,19 +563,29 @@ def build_export(records: list[dict], rounds: list[dict], meta: dict) -> dict:
 def markdown(export: dict, stem: str) -> str:
     s, lat = export["summary"], export["latency"]
     m = export["meta"]
+    everyday = export.get("host_mode") == "m1-mini"
     # The transcripts quoted below are STT output, misheard words included: not for the spell checker.
     lines = ["<!-- cspell:disable -->", "", f"# STT prompt: on-screen identifiers ({stem})", "",
              f"voice-stt `{m['stt_url']}` ({m['stt_model']}), {s['utterances']} identifier-heavy utterances "
              f"(macOS say, voices Samantha and Daniel) over {len(export['screens'])} screens, "
              f"{len(export['rounds'])} rounds; bench: stt_prompt_bench.py; check: check_stt_prompt_results.py.", "",
+             *([f"**{guard.EVERYDAY_LABEL}**", ""] if everyday else []),
              "## Validity", "",
-             "WER comes from the server's transcripts (greedy decoding at temperature 0 on gpu-server-002's GPU), "
-             "which m4's CPU load cannot change, so the WER rounds count at any m4 load; it is recorded below. "
-             f"Latency counts only from rounds that meet guard.IdleThreshold on both hosts (m4 ≤ "
-             f"{export['threshold']['load_fraction']} × CPUs), at least {MIN_LATENCY_ROUNDS} of them.", "",
-             "| round | m4 load before | m4 load after | m4 memory | gpu-server-002 load before | after | GPUs busy before | "
-             "latency counts |", "|-|-|-|-|-|-|-|-|"]
-    thr = guard.IdleThreshold(**export["threshold"])
+             ("WER comes from the server's transcripts (greedy decoding at temperature 0 on gpu-server-002's GPU), "
+              "which the conductor host's CPU load cannot change. m1-mini everyday mode: its load and memory pressure "
+              "are recorded for every round (and its 1-min load for every request), no load limit applies, and "
+              "gpu-server-002 must meet guard.IdleThreshold's talker-host part; each round alternates the "
+              "conditions utterance by utterance (the first one rotating), so they see the same load. At least "
+              f"{MIN_LATENCY_ROUNDS} such rounds give the latency." if everyday else
+              "WER comes from the server's transcripts (greedy decoding at temperature 0 on gpu-server-002's GPU), "
+              "which m4's CPU load cannot change, so the WER rounds count at any m4 load; it is recorded below. "
+              f"Latency counts only from rounds that meet guard.IdleThreshold on both hosts (m4 ≤ "
+              f"{export['threshold']['load_fraction']} × CPUs), at least {MIN_LATENCY_ROUNDS} of them."), "",
+             ("| round | m1-mini load before | m1-mini load after | m1-mini memory | gpu-server-002 load before | "
+              "after | GPUs busy before | latency counts |" if everyday else
+              "| round | m4 load before | m4 load after | m4 memory | gpu-server-002 load before | after | "
+              "GPUs busy before | latency counts |"), "|-|-|-|-|-|-|-|-|"]
+    thr = guard.threshold_from_dict(export["threshold"])
     for r in export["rounds"]:
         sb, sa = r["server_before"], r["server_after"]
         gpus = " ".join(f"{g['index']}:{g['util_pct']}%" for g in sb.get("gpus", []))
@@ -571,14 +641,18 @@ def main(argv=None) -> int:
     ap.add_argument("--stt-url", default=STT_URL)
     ap.add_argument("--stt-model", default=STT_MODEL)
     ap.add_argument("--export", required=True, metavar="STEM", help="write STEM.json and STEM.md")
+    ap.add_argument("--host-mode", choices=guard.HOST_MODES, default="m4",
+                    help="m4 (idle host, guard.IdleThreshold; the default) or m1-mini (everyday load, "
+                         "guard.EverydayThreshold; the conditions alternate within each round)")
     args = ap.parse_args(argv)
+    threshold = guard.threshold_for(args.host_mode)
     # One bench per host: the latency benches' lock (they share voice-stt and m4).
     with guard.BenchLock(BENCH_LOCK, sys.argv):
         started = time.time()
-        res = asyncio.run(run(args))
+        res = asyncio.run(run(args, threshold))
         meta = {"host": os.uname().nodename, "started": round(started, 3), "finished": round(time.time(), 3),
                 "stt_url": args.stt_url, "stt_model": args.stt_model, "repeat": args.repeat, "argv": sys.argv[1:]}
-        export = build_export(res["records"], res["rounds"], meta)
+        export = build_export(res["records"], res["rounds"], meta, threshold)
         write_export(export, Path(args.export))
     s = export["summary"]
     for c, v in s["conditions"].items():

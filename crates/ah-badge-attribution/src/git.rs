@@ -14,7 +14,7 @@
 //! Commit messages, author names, branch names and file contents are never
 //! read into a returned value.
 
-use crate::identity::{RepoIdentity, canonicalize_remote, is_object_id};
+use crate::identity::{RepoIdentity, canonicalize_remote, is_object_id, patch_id_digest};
 use crate::paths::{
     INVENTORY_DOC_PATHSPECS, VENDORED_EXCLUDE_PATHSPECS, inventory_doc_exclusions,
     is_commit_doc_path,
@@ -240,6 +240,9 @@ pub struct CommitStats {
     pub lines_removed: u64,
     /// Net added minus removed lines in documentation paths.
     pub doc_lines_delta: i64,
+    /// The blinded patch id of the commit's change ([`patch_id`]); `None`
+    /// for a merge or a commit that changes nothing.
+    pub patch_id_sha256: Option<String>,
 }
 
 /// Read one commit's metadata and `git diff-tree --numstat` line counts.
@@ -290,7 +293,13 @@ pub fn commit_stats(repo: &Path, sha: &str) -> Result<CommitStats, GitError> {
         lines_added: 0,
         lines_removed: 0,
         doc_lines_delta: 0,
+        patch_id_sha256: None,
     };
+    // A merge has no patch of its own (see above): no patch id, so the
+    // ledger never matches two merges by an empty change.
+    if stats.parents.len() <= 1 {
+        stats.patch_id_sha256 = patch_id(repo, sha)?;
+    }
     let numstat = checked(
         repo,
         &[
@@ -341,6 +350,57 @@ pub fn commit_stats(repo: &Path, sha: &str) -> Result<CommitStats, GitError> {
         }
     }
     Ok(stats)
+}
+
+/// The blinded patch id of a non-merge commit's change:
+/// [`patch_id_digest`] of what `git patch-id --stable` prints for the
+/// commit's `git diff-tree -p -M --root` patch, or `None` when the commit
+/// changes nothing (no patch, no id).
+///
+/// `--stable` makes the id independent of the order of files within the
+/// patch, and `patch-id` ignores whitespace and line numbers, so the same
+/// change replayed onto another parent — `git rebase`, `git cherry-pick`,
+/// `git am` — keeps its id while its commit id changes
+/// (<https://git-scm.com/docs/git-patch-id>). Only the id leaves this
+/// function; the patch itself is read and dropped.
+pub fn patch_id(repo: &Path, sha: &str) -> Result<Option<String>, GitError> {
+    if !is_object_id(sha) {
+        return Err(GitError::Parse {
+            command: "diff-tree".into(),
+            detail: "not an object id".into(),
+        });
+    }
+    let patch = checked(
+        repo,
+        &[
+            "diff-tree",
+            "--no-commit-id",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=all",
+            "-r",
+            "-M",
+            "--root",
+            "-p",
+            sha,
+            "--",
+        ],
+        None,
+    )?;
+    if patch.trim().is_empty() {
+        return Ok(None);
+    }
+    // `patch-id` prints one short `<patch id> <commit id>` line once its
+    // input ends, so writing the whole patch first cannot deadlock.
+    let printed = checked(repo, &["patch-id", "--stable"], Some(patch.as_bytes()))?;
+    let Some(id) = printed.split_whitespace().next().filter(|id| is_object_id(id)) else {
+        return Err(GitError::Parse {
+            command: "patch-id".into(),
+            detail: "no patch id printed".into(),
+        });
+    };
+    Ok(Some(patch_id_digest(id)))
 }
 
 /// The commits reachable from `include` and from none of `exclude`, oldest
@@ -420,26 +480,19 @@ pub struct Inventory {
     pub code_loc: u64,
     /// Non-blank documentation lines (outside vendored paths).
     pub doc_loc: u64,
-    /// Test definitions found by [`TEST_MARKER_PATTERN`] in code paths.
-    pub test_count: u64,
+    /// The repository's test count, when a test catalog or the session's
+    /// test runner reported one. [`inventory`] never fills it: a count read
+    /// off the source text (lines that look like test declarations) would be
+    /// a guess presented as a measurement, so until one of those producers
+    /// reports a real count it is unknown (`None`), which is not zero
+    /// (`specs/Public-Telemetry-Badges.md` § "Recorded `.ahr` Event
+    /// Payloads").
+    pub test_count: Option<u64>,
 }
 
-/// One extended regular expression (POSIX ERE, as `git grep -E` takes it)
-/// matching the line that declares one test in the languages most sessions
-/// touch: Rust `#[test]` / `#[tokio::test]` / `#[rstest]`, Python
-/// `def test_…`, Go `func Test…`, and JavaScript/TypeScript `it(`/`test(`.
-/// This is the discovered test count when no test runner reported one
-/// (`specs/Public-Telemetry-Badges.md` § "Recorded `.ahr` Event Payloads").
-pub const TEST_MARKER_PATTERN: &str = concat!(
-    r"^[[:space:]]*#\[(tokio::|async_std::)?test([^[:alnum:]_]|$)|",
-    r"^[[:space:]]*#\[rstest([^[:alnum:]_]|$)|",
-    r"^[[:space:]]*(async[[:space:]]+)?def[[:space:]]+test_|",
-    r"^func[[:space:]]+Test[A-Z_0-9]|",
-    r#"^[[:space:]]*(it|test)\([[:space:]]*['"`]"#
-);
-
 /// Measure the tree `tree` of `repo`: non-blank tracked lines in code and in
-/// documentation, and test definitions. Binary files are skipped (`-I`).
+/// documentation. Binary files are skipped (`-I`). The test count is left
+/// unknown ([`Inventory::test_count`]).
 pub fn inventory(repo: &Path, tree: &str) -> Result<Inventory, GitError> {
     if !is_object_id(tree) {
         return Err(GitError::Parse {
@@ -457,7 +510,7 @@ pub fn inventory(repo: &Path, tree: &str) -> Result<Inventory, GitError> {
     Ok(Inventory {
         code_loc: grep_count(repo, tree, non_blank, &code_specs)?,
         doc_loc: grep_count(repo, tree, non_blank, &doc_specs)?,
-        test_count: grep_count(repo, tree, TEST_MARKER_PATTERN, &code_specs)?,
+        test_count: None,
     })
 }
 

@@ -14,8 +14,8 @@ use ah_db_migrations::{
     DEFAULT_TRACKING_TABLE, Error, LegacyEvidence, MigrationConfig, RawChecksumTransition,
     SQLITE_SIBLING_SUFFIXES, SchemaGeneration, TransitionPolicy, checksum,
     delete_legacy_sqlite_database, postgres_schema_generation, recreate_legacy_postgres_database,
-    run_postgres_migrations, run_sqlite_migrations, sqlite_schema_generation,
-    sqlite_schema_markers,
+    run_postgres_migrations, run_sqlite_migrations, sqlite_migrations_are_current,
+    sqlite_schema_generation, sqlite_schema_markers,
 };
 use sqlx::migrate::{Migration, MigrationType, Migrator};
 use sqlx::postgres::PgConnectOptions;
@@ -182,6 +182,71 @@ async fn sqlite_records_in_the_configured_tracking_table_and_is_idempotent() {
     assert_eq!(
         sqlite_history(&mut connection, "billing_schema_migrations").await,
         expected
+    );
+}
+
+/// Class `ahead` (`specs/Local-State-Classes.md`): a database a newer build
+/// migrated past this build's newest migration opens without applying or
+/// rewriting anything, and stays writable, so the previous fleet pin's build
+/// can take a daemon over again after a failed hand-over
+/// (`specs/Live-Upgrades.md` LU-AREQ7).
+#[tokio::test]
+async fn sqlite_opens_a_database_a_newer_build_migrated() {
+    let mut log = TestLog::new("sqlite-newer-build");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("billing.sqlite");
+    let mut connection = sqlite_connect(&path).await;
+    let older = billing_migrator();
+    let newer = migrator(&[
+        (
+            1,
+            "customers",
+            "CREATE TABLE customers (id TEXT PRIMARY KEY); -- billing genesis\n",
+        ),
+        (
+            2,
+            "subscriptions",
+            "CREATE TABLE subscriptions (id TEXT PRIMARY KEY, customer_id TEXT NOT NULL);\n",
+        ),
+        (
+            3,
+            "invoices",
+            "CREATE TABLE invoices (id TEXT PRIMARY KEY);\n",
+        ),
+    ]);
+    run_sqlite_migrations(&mut connection, &newer, &BILLING)
+        .await
+        .expect("the newer build migrates");
+    let migrated = sqlite_history(&mut connection, "billing_schema_migrations").await;
+
+    // The older build: nothing to do, so its unserialized opens skip the lock,
+    // and the run changes nothing.
+    assert!(
+        sqlite_migrations_are_current(&mut connection, &older, &BILLING)
+            .await
+            .expect("classify"),
+        "a newer build's database needs nothing from the older build"
+    );
+    run_sqlite_migrations(&mut connection, &older, &BILLING)
+        .await
+        .expect("the older build opens the newer build's database");
+    assert_eq!(
+        sqlite_history(&mut connection, "billing_schema_migrations").await,
+        migrated
+    );
+    sqlx::query("INSERT INTO customers (id) VALUES ('written-by-the-older-build')")
+        .execute(&mut connection)
+        .await
+        .expect("the older build writes");
+    log.record("older build opened and wrote the newer build's database");
+
+    // And the newer build opens it again.
+    run_sqlite_migrations(&mut connection, &newer, &BILLING)
+        .await
+        .expect("the newer build again");
+    assert_eq!(
+        sqlite_history(&mut connection, "billing_schema_migrations").await,
+        migrated
     );
 }
 

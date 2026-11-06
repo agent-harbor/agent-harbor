@@ -1,0 +1,362 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The session events that carry a session's LLM traffic sources
+//! (`specs/LLM-Traffic-Sources.md`).
+//!
+//! A session's traffic can be held in three places: its own events
+//! (`LlmRequest`, `LlmTraffic`), the remote LLM proxy's capture-session log on
+//! the proxy host, and the device relay's tunnel log. The device records the
+//! last two, and which sources it uses, as `SessionEvent::Orchestration`
+//! events with a JSON payload, so they travel wherever the session's events
+//! go (the daemon's `events.ahr`, and from it the hub) and no SSZ layout
+//! changes (`specs/Live-Upgrades.md` LU-AREQ7).
+//!
+//! The payload types live here, beside the event types, so the producers (the
+//! relay wrapper in `llm-api-proxy`, the recorder) and the reader (the
+//! `ah-llm-traffic` visualizer model) share one definition without depending
+//! on each other.
+
+use serde::{Deserialize, Serialize};
+
+use crate::types::{SessionEvent, SessionOrchestrationEvent};
+
+/// `kind` of the sources declaration ([`SourcesDeclaration`]).
+pub const KIND_SOURCES: &str = "llm_traffic_sources";
+/// `kind` of a batch of the remote proxy's request records ([`ProxyRequestsBatch`]).
+pub const KIND_PROXY_REQUESTS: &str = "llm_proxy_requests";
+/// `kind` of a batch of the relay's tunnel records ([`RelayTunnelsBatch`]).
+pub const KIND_RELAY_TUNNELS: &str = "relay_tunnels";
+/// `kind` of a source's status report ([`SourceStatus`]).
+pub const KIND_SOURCE_STATUS: &str = "llm_traffic_source_status";
+/// `kind` of the recorder's monitoring capability record, whose
+/// `payload.monitoring` settles availability for a launch that declares no
+/// sources.
+pub const KIND_MONITORING_CAPABILITIES: &str = "monitoring_capabilities";
+
+/// The declaration's current schema version.
+pub const SOURCES_SCHEMA: u32 = 1;
+
+/// Source names, as [`SourceStatus::source`] and the availability report
+/// spell them.
+pub const SOURCE_SESSION_EVENTS: &str = "session-events";
+/// The remote proxy's capture-session log.
+pub const SOURCE_PROXY_CAPTURE: &str = "proxy-capture";
+/// The device relay's tunnel log.
+pub const SOURCE_RELAY_TUNNELS: &str = "relay-tunnels";
+
+/// Longest capture-session id a reader accepts. The proxy issues UUIDs (36
+/// characters); the bound only keeps a malformed producer from growing ids.
+pub const MAX_CAPTURE_SESSION_ID_LEN: usize = 64;
+
+/// Whether `id` is a well-formed capture-session id: 1 to
+/// [`MAX_CAPTURE_SESSION_ID_LEN`] ASCII letters, digits and `-`. Readers
+/// build exchange ids and URLs from it, so anything else is ignored.
+pub fn is_valid_capture_session_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_CAPTURE_SESSION_ID_LEN
+        && id.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+/// Which sources a launch uses (`kind` [`KIND_SOURCES`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourcesDeclaration {
+    /// [`SOURCES_SCHEMA`].
+    pub schema: u32,
+    /// `on`, or `off` when monitoring or request capture was turned off.
+    pub recording: String,
+    /// With `recording: off`: `monitoring_disabled` or `capture_not_requested`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_reason: Option<String>,
+    /// What the session's own events capture.
+    #[serde(default)]
+    pub session_events: SessionEventsSource,
+    /// The remote proxy's capture session, for a remote-relay launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_capture: Option<ProxyCaptureSource>,
+    /// The relay's tunnel log, for a remote-relay launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_tunnels: Option<RelayTunnelsSource>,
+}
+
+/// The session-events source of a [`SourcesDeclaration`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionEventsSource {
+    /// `local-mitm`, `remote-relay` (the device sees only tunnels) or `none`.
+    pub capture: String,
+    /// Whether `LlmTraffic` bodies are recorded.
+    #[serde(default)]
+    pub bodies: bool,
+}
+
+/// The proxy-capture source of a [`SourcesDeclaration`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyCaptureSource {
+    /// The remote proxy's origin (`https://host:port`).
+    pub origin: String,
+    /// The capture session that holds the session's requests.
+    pub capture_session_id: String,
+}
+
+/// The relay-tunnels source of a [`SourcesDeclaration`].
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayTunnelsSource {
+    /// Always true when present.
+    pub declared: bool,
+}
+
+/// One request the remote proxy served for a capture session: a line of its
+/// `requests.jsonl`, as its read route serves it. Metadata only: no body and
+/// no header value is ever logged.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyRequestRecord {
+    /// 1-based line number in the capture session's log.
+    pub seq: u64,
+    /// When the exchange finished (RFC 3339).
+    pub at: String,
+    /// The request method.
+    pub method: String,
+    /// The provider host.
+    pub host: String,
+    /// The request path, without its query.
+    pub path: String,
+    /// The upstream status.
+    pub status: u16,
+    /// Request body size.
+    #[serde(default)]
+    pub request_bytes: u64,
+    /// Response body size.
+    #[serde(default)]
+    pub response_bytes: u64,
+    /// Upstream latency.
+    #[serde(default)]
+    pub latency_ms: u64,
+    /// The proxy-host account the request was presented as.
+    #[serde(default)]
+    pub account: String,
+}
+
+/// A batch of [`ProxyRequestRecord`]s (`kind` [`KIND_PROXY_REQUESTS`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProxyRequestsBatch {
+    /// The capture session the records are from.
+    pub capture_session_id: String,
+    /// The records, in `seq` order.
+    pub records: Vec<ProxyRequestRecord>,
+    /// The batch the wrapper sends after the agent exited: the source was
+    /// read to its end. Until a final batch arrives, a source that sent only
+    /// empty batches is still `pending`, never `empty`.
+    #[serde(default, rename = "final")]
+    pub is_final: bool,
+}
+
+/// One request the device relay answered: a line of its tunnel log
+/// (`relay-tunnels.jsonl`), numbered.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayTunnelRecord {
+    /// 1-based order in which the relay recorded it.
+    pub seq: u64,
+    /// When (RFC 3339, milliseconds).
+    pub time: String,
+    /// `CONNECT` for every tunnel.
+    pub method: String,
+    /// `host:port`, or a scheme and authority.
+    pub target: String,
+    /// The target's host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// `remote_proxy`, `device` or `none`.
+    pub route: String,
+    /// `tunnelled` or `refused`.
+    pub outcome: String,
+    /// The status the agent was answered.
+    pub status: u16,
+    /// The refusal's error code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// The refusal's cause in a few words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// More detail on a refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// A batch of [`RelayTunnelRecord`]s (`kind` [`KIND_RELAY_TUNNELS`]).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelayTunnelsBatch {
+    /// The capture session of the relay launch that logged them: `seq`
+    /// restarts at 1 in each launch, so records are told apart by both.
+    #[serde(default)]
+    pub capture_session_id: String,
+    /// The records, in `seq` order.
+    pub records: Vec<RelayTunnelRecord>,
+    /// The batch sent after the agent exited ([`ProxyRequestsBatch::is_final`]).
+    #[serde(default, rename = "final")]
+    pub is_final: bool,
+}
+
+/// A source's status (`kind` [`KIND_SOURCE_STATUS`]): sent when a source
+/// could not be read. A later record from the same source supersedes it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceStatus {
+    /// [`SOURCE_PROXY_CAPTURE`] or [`SOURCE_RELAY_TUNNELS`].
+    pub source: String,
+    /// The capture session (relay launch) the status is about.
+    #[serde(default)]
+    pub capture_session_id: String,
+    /// `unreachable` (the only state a producer reports today).
+    pub state: String,
+    /// A stable code (`proxy_log_unreachable`, `proxy_log_refused`, …).
+    pub reason: String,
+    /// One sentence; carries no secret (redacted again when served).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// One traffic-source event, decoded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrafficSourceEvent {
+    /// [`KIND_SOURCES`].
+    Sources(SourcesDeclaration),
+    /// [`KIND_PROXY_REQUESTS`].
+    ProxyRequests(ProxyRequestsBatch),
+    /// [`KIND_RELAY_TUNNELS`].
+    RelayTunnels(RelayTunnelsBatch),
+    /// [`KIND_SOURCE_STATUS`].
+    Status(SourceStatus),
+    /// [`KIND_MONITORING_CAPABILITIES`]: `payload.monitoring`.
+    Monitoring(serde_json::Value),
+}
+
+impl TrafficSourceEvent {
+    /// The event's `kind`.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Sources(_) => KIND_SOURCES,
+            Self::ProxyRequests(_) => KIND_PROXY_REQUESTS,
+            Self::RelayTunnels(_) => KIND_RELAY_TUNNELS,
+            Self::Status(_) => KIND_SOURCE_STATUS,
+            Self::Monitoring(_) => KIND_MONITORING_CAPABILITIES,
+        }
+    }
+
+    /// Decode a session event; `None` for any other event, and for a
+    /// traffic-source event whose payload does not parse (a newer schema
+    /// this build cannot read is skipped, never misread).
+    pub fn from_event(event: &SessionEvent) -> Option<Self> {
+        let SessionEvent::Orchestration(orchestration) = event else {
+            return None;
+        };
+        let payload = orchestration.payload.as_deref()?;
+        match orchestration.kind.as_slice() {
+            kind if kind == KIND_SOURCES.as_bytes() => {
+                serde_json::from_slice(payload).ok().map(Self::Sources)
+            }
+            kind if kind == KIND_PROXY_REQUESTS.as_bytes() => {
+                serde_json::from_slice(payload).ok().map(Self::ProxyRequests)
+            }
+            kind if kind == KIND_RELAY_TUNNELS.as_bytes() => {
+                serde_json::from_slice(payload).ok().map(Self::RelayTunnels)
+            }
+            kind if kind == KIND_SOURCE_STATUS.as_bytes() => {
+                serde_json::from_slice(payload).ok().map(Self::Status)
+            }
+            kind if kind == KIND_MONITORING_CAPABILITIES.as_bytes() => {
+                let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
+                value.get("monitoring").cloned().map(Self::Monitoring)
+            }
+            _ => None,
+        }
+    }
+
+    /// The session event carrying this payload, stamped `timestamp` (Unix
+    /// seconds, as every recorder event).
+    pub fn to_event(&self, session_id: Option<&str>, timestamp: u64) -> SessionEvent {
+        let payload = match self {
+            Self::Sources(value) => serde_json::to_vec(value),
+            Self::ProxyRequests(value) => serde_json::to_vec(value),
+            Self::RelayTunnels(value) => serde_json::to_vec(value),
+            Self::Status(value) => serde_json::to_vec(value),
+            Self::Monitoring(value) => {
+                serde_json::to_vec(&serde_json::json!({ "monitoring": value }))
+            }
+        }
+        // Plain structs of strings and numbers always serialize.
+        .unwrap_or_default();
+        SessionEvent::Orchestration(SessionOrchestrationEvent {
+            kind: self.kind().as_bytes().to_vec(),
+            target_session_id: session_id.map(|id| id.as_bytes().to_vec()),
+            description: None,
+            payload: Some(payload),
+            timestamp,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn traffic_source_events_round_trip_through_orchestration() {
+        let events = [
+            TrafficSourceEvent::Sources(SourcesDeclaration {
+                schema: SOURCES_SCHEMA,
+                recording: "on".to_string(),
+                session_events: SessionEventsSource {
+                    capture: "remote-relay".to_string(),
+                    bodies: false,
+                },
+                proxy_capture: Some(ProxyCaptureSource {
+                    origin: "https://proxy.test:8443".to_string(),
+                    capture_session_id: "cs-1".to_string(),
+                }),
+                relay_tunnels: Some(RelayTunnelsSource { declared: true }),
+                ..SourcesDeclaration::default()
+            }),
+            TrafficSourceEvent::ProxyRequests(ProxyRequestsBatch {
+                capture_session_id: "cs-1".to_string(),
+                records: vec![ProxyRequestRecord {
+                    seq: 1,
+                    path: "/v1/messages".to_string(),
+                    ..ProxyRequestRecord::default()
+                }],
+                is_final: true,
+            }),
+            TrafficSourceEvent::Status(SourceStatus {
+                source: SOURCE_PROXY_CAPTURE.to_string(),
+                capture_session_id: "cs-1".to_string(),
+                state: "unreachable".to_string(),
+                reason: "proxy_log_unreachable".to_string(),
+                detail: None,
+            }),
+            TrafficSourceEvent::Monitoring(serde_json::json!({ "enabled": false })),
+        ];
+        for event in events {
+            let session_event = event.to_event(Some("s-1"), 7);
+            assert_eq!(TrafficSourceEvent::from_event(&session_event), Some(event));
+        }
+    }
+
+    #[test]
+    fn an_unparseable_traffic_source_payload_is_skipped() {
+        let event = SessionEvent::Orchestration(SessionOrchestrationEvent {
+            kind: KIND_PROXY_REQUESTS.as_bytes().to_vec(),
+            target_session_id: None,
+            description: None,
+            payload: Some(b"{\"records\": 3}".to_vec()),
+            timestamp: 0,
+        });
+        assert_eq!(TrafficSourceEvent::from_event(&event), None);
+    }
+}

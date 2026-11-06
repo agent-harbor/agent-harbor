@@ -328,6 +328,14 @@ fn range_excludes_pre_existing_and_fetched_history_and_counts_lines() {
     // src/lib.rs: 2 non-blank, src/up.rs: 1, old.txt: 1; docs/renamed.md: 3.
     assert_eq!(inventory.tracked_code_loc, 4);
     assert_eq!(inventory.tracked_doc_loc, 3);
+    // No test catalog or runner reported a count: the sample says unknown,
+    // and its JSON carries no `tracked_test_count` (absent, not 0).
+    assert_eq!(inventory.tracked_test_count, None);
+    let sample_json = serde_json::to_value(&inventory).expect("inventory json");
+    assert!(
+        sample_json.get("tracked_test_count").is_none(),
+        "unknown test count must not serialize as a number: {sample_json}"
+    );
 
     // No raw names anywhere in the encoded frames.
     for event in &events {
@@ -407,7 +415,7 @@ fn commits_created_since_stops_at_history_older_than_the_command() {
 }
 
 #[test]
-fn inventory_counts_tests_and_skips_vendored_trees() {
+fn inventory_counts_lines_skips_vendored_trees_and_leaves_tests_unknown() {
     let sandbox = Sandbox::new("inventory");
     let repo = sandbox.init("inv");
     std::fs::create_dir_all(repo.join("src")).expect("mkdir");
@@ -428,8 +436,108 @@ fn inventory_counts_tests_and_skips_vendored_trees() {
     let inventory = git::inventory(&repo, &tree).expect("inventory");
     assert_eq!(inventory.code_loc, 6, "src only; vendor excluded");
     assert_eq!(inventory.doc_loc, 3, "milestones/ and *.org");
+    // The tree declares three tests, but no test catalog or test runner
+    // reported a count, so the count is unknown, not three (a guess from the
+    // source text) and not zero.
+    assert_eq!(inventory.test_count, None, "no reported count: unknown");
+}
+
+/// The blinded patch id the per-user ledger deduplicates rebases and
+/// cherry-picks on (`specs/Public-Telemetry-Badges.md` § "Commit & PR
+/// Deduplication Ledger"): a change replayed onto another parent keeps its
+/// patch id while its commit id changes; a different change, a merge and an
+/// empty commit do not share it.
+#[test]
+fn rebased_and_cherry_picked_commits_keep_their_patch_id() {
+    let sandbox = Sandbox::new("rebased_and_cherry_picked_commits_keep_their_patch_id");
+    let repo = sandbox.init("repo");
+    sandbox.commit_file(&repo, 1_000, "base.txt", "base\n");
+    sandbox.git_at(&repo, 1_000, &["checkout", "-q", "-b", "feature"]);
+    let original = sandbox.commit_file(&repo, 2_000, "lib.rs", "fn a() {}\nfn b() {}\n");
+    sandbox.git_at(&repo, 2_000, &["checkout", "-q", "main"]);
+    sandbox.commit_file(&repo, 3_000, "other.txt", "upstream moved on\n");
+    // Rebase the feature onto the new main: same change, new parent.
+    sandbox.git_at(&repo, 4_000, &["checkout", "-q", "feature"]);
+    sandbox.git_at(&repo, 4_000, &["rebase", "-q", "main"]);
+    let rebased = sandbox.git_at(&repo, 4_000, &["rev-parse", "HEAD"]);
+    assert_ne!(original, rebased, "a rebase changes the commit id");
+
+    let original_stats = git::commit_stats(&repo, &original).expect("original stats");
+    let rebased_stats = git::commit_stats(&repo, &rebased).expect("rebased stats");
+    let patch = original_stats.patch_id_sha256.clone().expect("a change has a patch id");
+    assert!(is_fingerprint(&patch), "64 lowercase hex: {patch}");
     assert_eq!(
-        inventory.test_count, 3,
-        "two Rust tests and one Python test"
+        rebased_stats.patch_id_sha256.as_deref(),
+        Some(patch.as_str())
+    );
+    assert_eq!(
+        (rebased_stats.lines_added, rebased_stats.lines_removed),
+        (original_stats.lines_added, original_stats.lines_removed)
+    );
+
+    // A cherry-pick onto another branch keeps it too.
+    sandbox.git_at(&repo, 5_000, &["checkout", "-q", "-b", "picked", "main"]);
+    sandbox.git_at(&repo, 5_000, &["cherry-pick", &original]);
+    let picked = sandbox.git_at(&repo, 5_000, &["rev-parse", "HEAD"]);
+    let picked_stats = git::commit_stats(&repo, &picked).expect("picked stats");
+    assert_ne!(picked, original);
+    assert_eq!(
+        picked_stats.patch_id_sha256.as_deref(),
+        Some(patch.as_str())
+    );
+
+    // A different change has a different id.
+    let other = sandbox.commit_file(&repo, 6_000, "lib.rs", "fn a() {}\nfn c() {}\n");
+    let other_stats = git::commit_stats(&repo, &other).expect("other stats");
+    assert_ne!(other_stats.patch_id_sha256.as_deref(), Some(patch.as_str()));
+
+    // A merge and an empty commit have none.
+    sandbox.git_at(&repo, 6_500, &["checkout", "-q", "-b", "side", "main"]);
+    sandbox.commit_file(&repo, 6_500, "side.txt", "side\n");
+    sandbox.git_at(&repo, 7_000, &["checkout", "-q", "picked"]);
+    sandbox.git_at(
+        &repo,
+        7_000,
+        &["merge", "-q", "--no-ff", "-m", "merge", "side"],
+    );
+    let merge = sandbox.git_at(&repo, 7_000, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git::commit_stats(&repo, &merge).expect("merge").patch_id_sha256,
+        None
+    );
+    sandbox.git_at(
+        &repo,
+        8_000,
+        &["commit", "-q", "--allow-empty", "-m", "empty"],
+    );
+    let empty = sandbox.git_at(&repo, 8_000, &["rev-parse", "HEAD"]);
+    assert_eq!(
+        git::commit_stats(&repo, &empty).expect("empty").patch_id_sha256,
+        None
+    );
+
+    // The commit's events are the commit, in the layout older builds
+    // decode, then its patch id as the digest, never the raw `git patch-id`
+    // output (`specs/Live-Upgrades.md` LU-AREQ7).
+    let fingerprints = RepoFingerprints {
+        repo: "a".repeat(64),
+        project: "b".repeat(64),
+    };
+    let events = ah_badge_attribution::commit_events("ses", &fingerprints, &rebased_stats, 4_000);
+    let [
+        SessionEvent::SessionGitCommitAttributed(commit),
+        SessionEvent::SessionGitCommitPatchId(patch_id),
+    ] = events.as_slice()
+    else {
+        panic!("a commit event, then its patch id: {events:?}");
+    };
+    assert_eq!(patch_id.commit_sha, commit.commit_sha);
+    assert_eq!(patch_id.repo_fingerprint, commit.repo_fingerprint);
+    assert_eq!(patch_id.patch_id_sha256, patch.as_bytes());
+    let merge_stats = git::commit_stats(&repo, &merge).expect("merge");
+    assert_eq!(
+        ah_badge_attribution::commit_events("ses", &fingerprints, &merge_stats, 4_000).len(),
+        1,
+        "a commit without a patch has no patch id event"
     );
 }

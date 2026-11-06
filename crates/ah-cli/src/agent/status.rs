@@ -609,6 +609,14 @@ impl AgentStatusArgs {
                     e.lines_removed
                 );
             }
+            SessionEvent::SessionGitCommitPatchId(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] COMMIT PATCH ID: {}",
+                    timestamp,
+                    String::from_utf8_lossy(&e.commit_sha)
+                );
+            }
             SessionEvent::SessionPullRequestAttributed(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
@@ -622,8 +630,11 @@ impl AgentStatusArgs {
             SessionEvent::SessionRepoInventorySample(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(
-                    "[{}] REPOSITORY INVENTORY: {} code / {} doc lines, {} tests",
-                    timestamp, e.tracked_code_loc, e.tracked_doc_loc, e.tracked_test_count
+                    "[{}] REPOSITORY INVENTORY: {} code / {} doc lines, {}",
+                    timestamp,
+                    e.tracked_code_loc,
+                    e.tracked_doc_loc,
+                    e.test_count_label()
                 );
             }
             SessionEvent::SessionDeepResearchCompleted(e) => {

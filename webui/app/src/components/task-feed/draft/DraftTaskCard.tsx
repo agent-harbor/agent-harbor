@@ -108,6 +108,7 @@ const DraftTaskCardContent = (props: {
       agentSelections: state.AgentSelections(),
       canSubmit: state.canSubmit(),
       isSubmitting: state.isSubmitting(),
+      interaction: state.interaction(),
       onPromptInput: state.schedulePromptSave,
       onPromptKeyDown: state.onPromptKeyDown,
       onPromptFocus: state.onPromptFocus,

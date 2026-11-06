@@ -268,3 +268,374 @@
   under all day (m3 reached eleven free file descriptors of 491520, and its
   own disk twice went under 20 GB), now reaching the CI runners. It is one
   condition, not six incidents.
+
+* A seventh, and the darwin shard's last word (run 41886276407)
+
+  The =aarch64-darwin= shard's only failing step was =Run gosti binding gate=,
+  and it failed with exit *78* (=EX_CONFIG=) before running anything: the
+  suite's own disk-floor guard refused the host. The log prints the guard's
+  advice -- =just free-disk-space=, and =AH_TEST_MIN_FREE_DISK_GB=none= "to
+  proceed anyway (the suite may still fail opaquely)".
+
+  That guard is right, and worth praising in a file otherwise full of gates
+  that said nothing useful: it declined to run rather than produce a failure
+  nobody could read, and it named both the remedy and the override. Exit 78 is
+  the correct exit for an unconfigured host.
+
+  Everything else on that shard passed:
+
+  | step                                    | outcome |
+  |-----------------------------------------+---------|
+  | Run complete Extras package tests       | success |
+  | Run complete plugin-host package tests  | success |
+  | Run library-unit tests (shard 1/1)      | success |
+  | Post steps, Complete runner             | success |
+
+  =Run library-unit tests= passing is two of this campaign's fixes confirmed
+  at once: the three =ah-extensions= template tests that a stale
+  =ah-lib-loader= was failing (=e9a8a0203e=), and the snapshot fixture that
+  timed out 22 ms past a 60-second bound (=9d9876bd8f=). The shard has no
+  failing test left. It has a full disk.
+
+* The ledger, closed at seven
+
+  | run        | gate              | shape                                      |
+  |------------+-------------------+--------------------------------------------|
+  | 4174204517 | lint              | host stopped mid-step                      |
+  | 4174204517 | Postgres          | same host, same minute                     |
+  | 4177287744 | Sandbox isolation | runner stopped mid-step                    |
+  | 4180258196 | lint              | store GC deleted the step's own derivation |
+  | 4180258196 | darwin shard      | runner missing its fs-snapshots daemon     |
+  | 4188627640 | lint              | runner filled its disk (0 MB free)         |
+  | 4188627640 | darwin shard      | disk-floor guard refused the host          |
+
+  Seven failures of required gates across five runs, on three hosts, from four
+  distinct resource faults. None about the tree. Six of the seven rendered as
+  a failing test on the checks page; only the seventh, the guard, said what
+  was actually wrong -- which is the difference this campaign has been about.
+
+* An eighth, same cause, different step (run 41926765841)
+
+  The =aarch64-darwin= shard failed again at exit *78*, this time on
+  =test-rust-unit-shard= rather than the gosti gate. Same guard, same reason:
+  the host is under the suite's free-disk floor, and the step prints the
+  sweep-and-reclaim guidance instead of running.
+
+  Every suite that *did* run on that shard passed:
+
+  | suite                        | result            |
+  |------------------------------+-------------------|
+  | Extras package tests         | 182 of 182 passed |
+  | plugin-host package tests    | 150 of 150 passed |
+  | (third suite)                | 146 of 146 passed |
+  | (fourth)                     | 27 of 27 passed   |
+  | (fifth)                      | 10 of 10 passed   |
+  | (sixth)                      | 1 of 1 passed     |
+
+  Two consecutive runs now where this shard has *no failing test* and is
+  stopped by free space. =Sandbox isolation | x86_64-linux= passed in the same
+  run, its third consecutive green.
+
+  Eight failures of required gates across six runs, from five resource faults
+  on three hosts. The disk is now the only thing between the darwin shard and
+  a green verdict, and it is the same disk pressure recorded at the top of
+  this file -- which is why these entries are one condition and not eight
+  incidents.
+
+* Ninth entry: auto-GC collected a live derivation under =lint= (run 41947949632)
+
+  =lint= failed at =Verify Cargo registry policy= after 59.6 minutes, on
+  =agent-harbor-001=. It reads as a contract violation and is not one:
+
+  #+begin_example
+    ContractError: offline buildRustPackage compile/install failed:
+    don't know how to build these paths:
+      /nix/store/gdrb33q8rxsw9b69j69rn4awb6gvr8r5-cargo-registry-contract-0.1.0.drv
+    running auto-GC to free 56637915136 bytes
+    waiting for the big garbage collector lock...
+    error: failed to obtain derivation of '/nix/store/gdrb...-cargo-registry-contract-0.1.0.drv'
+  #+end_example
+
+  Nix's =min-free= auto-GC fired *during the test* and collected the very
+  derivation the test had instantiated minutes earlier. =56637915136= bytes is
+  56.6 GB it was trying to free, so the runner's disk was critically tight --
+  the same disk-pressure story as the rest of this ledger, on a third host.
+
+  This is the ninth required-gate failure traced to a resource fault rather
+  than to the tree, and the seventh that rendered as a failing test. Disk
+  relief on these hosts is the operator's; nothing was collected or deleted
+  from here.
+
+** The latent hazard it exposed, which is NOT infrastructure
+
+   The fault was environmental, but the test gave it a window to land in.
+   Every =nix build= in =tests/cargo_registry_contract.py= (lines 1420, 1441,
+   1490) and =tests/cargo_registry_fod_contract.py= (347, 357) passes
+   =--no-link=, which registers *no GC root*. And =main()= instantiates
+   =package_drv= via =inspect_helper(expression)= near its start, then does not
+   build it until =build_offline_package= -- after
+   =require_semantic_mutations_rejected=, a second =nix_expression=, another
+   =inspect_helper= and =build_exact_fod=. On a cold runner that gap is tens of
+   minutes, and for all of it the derivation is unrooted garbage by Nix's
+   reckoning. Any GC in that window takes the gate down.
+
+   So this will recur whenever a runner is near its disk floor, and the
+   step costs ~60 minutes before it reports.
+
+*** What I did not do, and why
+
+    The obvious shrink -- call =build_offline_package= right after
+    =inspect_helper= -- was rejected. That sequence is deliberate: the suite
+    checks non-substituted realization and forced =--rebuild= comparisons, and
+    building the package early could warm caches that make a later
+    =substitute false= assertion vacuous. Trading a known intermittent failure
+    for a silently weakened contract is not a repair.
+
+*** The deciding question
+
+    Which of these is wanted, by whoever owns the contract?
+
+    1. *Root the derivation.* Pin =package_drv= and =crate_drv= against GC for
+       the run -- an indirect GC root under the existing
+       =tempfile.TemporaryDirectory= in =main()=, released when it is removed.
+       Narrowest fix, touches no ordering and no assertion. Needs care that
+       the root is on the =.drv= itself, since that is what the error names.
+    2. *Disable auto-GC for these invocations* (=--option min-free 0=).
+       One flag, but =min-free= is a daemon setting; whether a client override
+       takes effect depends on the CI user being a trusted user on that host,
+       which is an infrastructure fact, not a test one.
+    3. *Treat it as purely the runner's disk.* Defensible -- a host that must
+       free 56.6 GB mid-build has a problem this test merely reveals -- but it
+       leaves a required gate failing on a timer for ~60 minutes a time.
+
+    I did not pick for the same reason I did not reorder: the fix is cheap and
+    the ways to get it subtly wrong are not, and it cannot be validated from
+    here (the step needs Nix plus a 60-minute run, and auto-GC under disk
+    pressure is not reproducible on demand). My own reading is (1), with (3)
+    as the real cure.
+
+* Tenth entry: m3 killed the darwin gate mid-job at its disk floor (run 41947949632)
+
+  =Rust tests | aarch64-darwin= concluded =failure= on =m3-agent-harbor-001=
+  having failed *no test*. Its steps:
+
+  | 1--20 | =success= / =skipped= | SQLCipher spike, complete plugin-host package, gosti binding gate, GuiAssert binding gate, =Check compilation= -- every suite that ran, passed |
+  | 21    | =in_progress=, conclusion *NULL* | =Install Node.js dependencies= |
+  | 22--28, 53--56 | =pending=, conclusion *NULL* | through =Complete runner= |
+
+  That is the lost-host signature this ledger established: a killed job leaves
+  null conclusions through its post-steps and =Complete runner=, where a failed
+  test leaves its own step =failure= and its post-steps =success=.
+
+  The host is m3, and it was at its disk floor at the time -- independently
+  observed from the same machine: the local test guard refused with
+  =free=16GiB required=20GiB=, =df= read 13 GiB of 1.9 TB (100% used), and
+  shortly after, this session's own tooling hit ENOSPC. The two observations
+  corroborate each other; neither depends on the other's reading.
+
+  Darwin's third consecutive run with no failing test of its own, and the
+  tenth required-gate failure in this ledger traced to a resource fault
+  rather than to the tree. Nothing was collected or deleted from here: disk
+  relief on m3 is the operator's.
+
+* Eleventh entry: the Linux shard's seven failures are one loaded host
+
+  =Rust tests | x86_64-linux= concluded =failure= on
+  =gpu-server-001-agent-harbor-002= -- this ledger's titular host -- with
+  =21409 tests run: 21402 passed, 3 failed, 4 timed out=. The step ran 70.6
+  minutes. Unlike the darwin job this *is* the failed-test signature (step 23
+  =failure=, post-steps =success=), so the failures are real events; the
+  question is their cause.
+
+** The distribution, which is the evidence
+
+   | observation                   | value                                      |
+   |-------------------------------+--------------------------------------------|
+   | tests marked =SLOW= (>30 s)   | 23, of which 16 *passed* at 30--64 s       |
+   | the four timeouts             | 60.070, 60.502, 61.066, 61.455 s           |
+   | =hostile_markup= overshoot    | 2.364645073 s against a 2 s budget (+18%)  |
+
+   Four independently slow tests do not cluster within 1.5 s of the 60 s kill;
+   a load-shifted distribution does exactly that. And sixteen unrelated tests
+   running 10--50x their usual duration -- =session_git_*=, =vm::recipe::*=,
+   =session_priority_round_trips= -- is contention observed *without* reference
+   to the failures, so the reasoning is not circular.
+
+** Why the host was loaded is documented in the workflow
+
+   =ci.yml='s own =test-matrix= job says it:
+
+   #+begin_quote
+   The current one-shot GARM scale set is backed by one 32-core host. A
+   workspace build happens in every nextest partition, so launching three
+   partitions together triples compilation and oversubscribes the host without
+   increasing test coverage. Scale this back out once the ephemeral pool spans
+   multiple capacity providers.
+   #+end_quote
+
+   Hence =LINUX_SHARDS=1=, =MACOS_SHARDS=1=. And the bare-metal pool that
+   =lint= requires (=[self-hosted, linux, x64, bare-metal]=) is four runners
+   across *two* physical hosts, two apiece -- =gpu-server-001= and
+   =gpu-server-002= -- shared between =lint=, =Sandbox isolation=, the
+   Postgres leg and the Rust Linux shard. Two runners on one machine contend
+   for its cores by construction.
+
+   So the capacity model is known and already compensated for once. The seven
+   failures are what is left of that compensation being insufficient.
+
+** What I did NOT do
+
+   No =slow-timeout= overrides were added for the four timeouts. An override
+   is the right instrument for a test that is *inherently* slower than the
+   budget -- as for =ah-source-snapshot= earlier in this campaign, where the
+   recursive case genuinely needed longer. It is the wrong instrument for a
+   test that is fast on a quiet host, because it hides the capacity problem
+   and buys nothing when the next contended run pushes a different four tests
+   over the line. Papering over a measured host problem with seven per-test
+   exemptions would make the gate quieter and less truthful.
+
+** The deciding experiment, and the question
+
+   A re-run of this shard on an uncontended runner. If the seven pass, the
+   reading above holds and nothing in the tree needs changing.
+
+   The question for whoever owns the fleet: the workflow's own comment names
+   the fix ("scale this back out once the ephemeral pool spans multiple
+   capacity providers"). Until then, is one 32-core ephemeral host plus two
+   doubled-up bare-metal hosts enough to run a 21,409-test gate with
+   wall-clock assertions in it? The alternative reading -- that the budgets
+   themselves are too tight for the fleet as it exists -- is also actionable,
+   and cheaper, but it means accepting that =hostile_markup='s 2 s is a
+   statement about the host and not about the algorithm.
+
+* Twelfth entry: m3's disk floor again, this time as exit 78 inside the gate
+
+  =Rust tests | aarch64-darwin= on =m3-agent-harbor-002= in run 41980483455
+  failed two steps. One is the fleet:
+
+  | step                          | annotation | meaning                       |
+  |-------------------------------+------------+-------------------------------|
+  | Run gosti binding gate        | exit *78*  | =EX_CONFIG= -- the suite refused to start: "not enough free disk space" |
+  | Run library-unit tests        | exit 100   | a genuine nextest failure (one test, below) |
+
+  Exit 78 at 0 m is the same disk-floor guard that refused this session's own
+  local runs (=free=16GiB required=20GiB=) and the same host that was killed
+  mid-job in the tenth entry. m3's free space moved between 11 GiB and 44 GiB
+  across this run. Nothing was collected or deleted from here.
+
+* A pattern behind four of this campaign's "flaky" failures
+
+  Four assertions have now failed on contended hosts, and they share a shape
+  worth naming, because it says the remedy is not a bigger budget.
+
+  | test                                        | the question it means to ask | how it asks                 | observed        |
+  |---------------------------------------------+------------------------------+-----------------------------+-----------------|
+  | =lima_own_missing_instance_is_not_retried=  | was it retried?              | =elapsed < initial_delay*20= (2 s) | 2.133625834 s |
+  | =hostile_markup_converts_in_linear_time=    | is the algorithm linear?     | =elapsed < 2 s= per case    | 2.364645073 s   |
+  | =test_remaining_decreases=                  | does remaining time shrink?  | a wall-clock deadline       | =second.is_some()= false |
+  | =a_live_monitor_keeps_warning...=           | does it keep warning?        | log lines within a window   | 0 warnings      |
+
+  Each has a structural answer available -- how many =limactl= invocations
+  happened, what the growth rate is across two input sizes, whether the
+  remaining value decreased between two reads, how many warnings arrived
+  before the condition cleared -- and each measures elapsed time instead,
+  which makes the host a term in the result. =lima_own_missing_instance_is_not_retried=
+  is the clearest: its budget is =initial_delay * 20=, so it is *already*
+  reasoning about retries, and counting invocations would answer exactly what
+  it asks without a clock.
+
+  Raising these budgets would buy a quieter gate and a weaker one: a budget
+  wide enough for the worst contended host is wide enough to let a real
+  regression through. That is why no =slow-timeout= override was added for the
+  four timeouts in the eleventh entry, and it is the same argument.
+
+** A fifth instance, and the clearest of them (run 42014450537)
+
+   =ah-hang-diag progress::macos::tests::test_cpu_delta= failed on darwin:
+
+   #+begin_src rust
+     while started.elapsed() < Duration::from_millis(120) {
+         acc = std::hint::black_box(acc.wrapping_mul(...).wrapping_add(1));
+     }
+     let delta = after.delta_from(&before);
+     assert!((80_000..5_000_000).contains(&delta.cpu_time_us), "...");
+   #+end_src
+
+   It busy-loops for *120 ms of wall time* and then requires the process to
+   have accrued *at least 80 ms of CPU time*. On a host at load 32--69 the
+   thread is descheduled for much of that window, so the CPU accrued falls
+   under the floor and the *lower* bound fails. The quantity measured is CPU
+   time; the quantity bounding the measurement is the wall clock. Nothing
+   about the sampler is wrong.
+
+   The fix is structural and obvious here: loop until =delta.cpu_time_us=
+   reaches the target (with a generous wall-clock backstop to fail rather than
+   hang), instead of looping until the clock says 120 ms. That measures the
+   thing the test is about.
+
+   For the record, since this is in a crate this campaign changed: the EWMA
+   fix touched =progress/scoring.rs= and =progress/window.rs= only, not
+   =progress/macos/mod.rs=, and =test_cpu_delta= was among the 451 that passed
+   locally on aarch64-darwin after that change. Different mechanism, different
+   file, and it fails on load.
+
+** The question
+
+   Is it worth converting these five to structural assertions? It is more work
+   than widening a budget and it is the only version that is both quiet and
+   truthful. The owners of each test should decide; the measurements above are
+   what they need, and the margins (6.7%, 18%) show how little headroom the
+   current form has. =test_cpu_delta= is the one to start with, because its
+   structural form is a two-line change and it is already measuring the right
+   quantity -- it just lets the wall clock decide when to stop looking.
+
+* Thirteenth entry: a segfaulting linker ended Sandbox isolation's green streak
+
+  =Sandbox isolation | x86_64-linux= had been green five consecutive runs. In
+  run 42014450537 it failed on =Run Linux sandbox isolation suites= at 12.1 min,
+  on the ephemeral runner =garm-jhu9wl6u1q0i=, and not on a test:
+
+  #+begin_example
+    ld.lld: line 292: 77921 Segmentation fault      (core dumped)
+    collect2: error: ld returned 139 exit status
+    error: could not compile `aws-lc-rs` (build script) due to 1 previous error
+    error: Recipe `build-sandbox-isolation-tests` failed on line 3359 with exit code 101
+  #+end_example
+
+  Exit 139 is SIGSEGV: the *linker itself* crashed. Exit 101 at the recipe is
+  the build failing, not a test -- nextest reports a test failure as 100, and
+  the log carries no =FAIL= line and no nextest summary for the suite.
+
+  Nothing on this tree touches it. The only code change between the previous
+  run and this one is the Windows job's cargo-cache key
+  (=hashFiles('**/Cargo.lock')= -> named lock files), which this job does not
+  run; everything else was documentation.
+
+  A linker that segfaults is the fleet, and this one is the ephemeral pool the
+  =test-matrix= comment already describes as one 32-core host. It is the
+  thirteenth required-gate failure in this ledger that is not about the tree.
+
+  Re-run requested, which is the standing remedy for a demonstrated non-code
+  failure. If it recurs on the same runner, the next question is memory
+  pressure during linking on that host rather than anything in this
+  repository.
+
+* Fourteenth entry: a 504 from a third-party release page took the Windows shard
+
+  =Rust tests | windows-x64 (1/3)= in run 42051550984 failed at 13.2 min in
+  =Set up the Reprobuild dev environment= -- not the 90-minute cap, a refusal:
+
+  #+begin_example
+  curl: (22) The requested URL returned error: 504
+  repro exec: error: could not provision the C compiler that compiles the recipe
+  route: the pinned gcc-winlibs@16.1.0 archive
+     https://github.com/brechtsanders/winlibs_mingw/releases/download/...
+  failure: tool-resolution failed: all tarball archive URLs failed for gcc-winlibs@16.1.0
+  #+end_example
+
+  An upstream HTTP 504 while fetching a third-party MinGW-w64 archive. The
+  first network fault in this ledger, and the fourteenth required-gate failure
+  that is not about the tree.
+
+  Nothing on this tree touches it: the only Windows change in the run is the
+  Playwright step's bound, and that step was skipped.

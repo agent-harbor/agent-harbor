@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-10-25
+  :resolved: 2026-11-05
   :observed_in: agent-harbor @ 19397038a5b (origin/agents); present since 9d9e27cca62
   :area: crates/ah-tui/src/session_safety.rs (=HeadlessGate=, =serve_headless_gate=, the =serve_unix= import)
   :END:
@@ -49,6 +50,15 @@
   - =git log -S serve_unix -- crates/ah-tui/src/session_safety.rs= names
     9d9e27cca62 (=feat(agent-start): the sandbox posture, the in-sandbox safety
     preflight and the agent's home=).
+
+* Resolution
+
+  Fixed by 9a1e79456 (=fix(windows): restore the hook-exact clippy on Windows
+  again=), as proposed: the headless gate and its =serve_unix= import are
+  =cfg(unix)=, and off unix =serve_headless_gate= only warns, so a headless
+  agent's safety prompts are denied, as when binding fails. Verified on
+  2026-11-05: =cargo check --workspace --all-targets= on native Windows
+  reports no error in =ah-tui=.
 
 * Related
 

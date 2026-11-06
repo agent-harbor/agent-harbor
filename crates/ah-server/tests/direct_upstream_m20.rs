@@ -36,6 +36,7 @@ use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post, put};
+use futures_util::StreamExt as _;
 
 struct TestLog {
     path: PathBuf,
@@ -434,12 +435,22 @@ fn channel_response(
     match behaviour {
         ChannelBehaviour::Registry => {
             let opened = channels.open("org", "device-a");
-            // Nothing is sent down the stream here, so it only ends when a newer
-            // stream of the origin replaces it.
+            // The hello the real hub sends first, then nothing, so the stream
+            // only ends when a newer stream of the origin replaces it.
+            let hello = Event::default()
+                .event(ah_rest_api_contract::DAEMON_CHANNEL_HELLO_EVENT)
+                .json_data(ah_rest_api_contract::DaemonChannelHello {
+                    hub_id: "stand-in-hub".to_string(),
+                    generation: opened.guard.generation(),
+                })
+                .unwrap();
             let requests = futures_util::stream::unfold(opened, |mut opened| async move {
                 let _request = opened.requests.recv().await?;
                 Some((Ok::<Event, Infallible>(Event::default()), opened))
             });
+            let requests =
+                futures_util::stream::once(async move { Ok::<Event, Infallible>(hello) })
+                    .chain(requests);
             Sse::new(requests)
                 .keep_alive(KeepAlive::new().interval(Duration::from_millis(200)))
                 .into_response()
@@ -618,6 +629,60 @@ async fn two_catalog_entries_for_one_server_hold_one_reverse_stream() {
     assert_eq!(hub.opens(), 1, "one server, one reverse stream");
     upstream.shutdown();
     pool.shutdown();
+}
+
+/// Two catalog entries that reach one server by different addresses (a LAN
+/// name and a VPN address, as on a fleet host on 2026-11-04) still hold one
+/// reverse stream to it, which stays connected, and the daemon stops logging
+/// about it once it settled. With a
+/// stream per address, each open evicted the other's and the daemon logged
+/// "reverse stream open" about 50 times a second.
+#[tokio::test(flavor = "current_thread")]
+async fn two_addresses_of_one_server_hold_one_reverse_stream_logged_once() {
+    let log = TestLog::new("channel-two-addresses-one-server");
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::start(ChannelBehaviour::Registry).await;
+    let by_name = hub.url.replace("127.0.0.1", "localhost");
+    let pool = pool_with_servers(&[("hub", hub.url.as_str()), ("hub-vpn", by_name.as_str())]);
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || hub.opens() >= 1).await);
+    // Two entries opening at once settle within a few opens: the second
+    // learns from the hello that the hub is held, and stands by.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let settled_opens = hub.opens();
+    let settled_lines = log.lines_with(&["INFO", "event=\"upstream_reverse_stream_opened\""]).len();
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    let opens = hub.opens() - settled_opens;
+    let lines =
+        log.lines_with(&["INFO", "event=\"upstream_reverse_stream_opened\""]).len() - settled_lines;
+    let first_opens = log.lines_with(&["reverse stream open "]).len();
+    upstream.shutdown();
+    pool.shutdown();
+    assert!(
+        settled_opens <= 4,
+        "the two entries settled only after {settled_opens} opens; log: {}",
+        log.path.display()
+    );
+    assert_eq!(
+        opens,
+        0,
+        "the one reverse stream stays connected: it was opened {opens} more times in 3 s; log: {}",
+        log.path.display()
+    );
+    assert_eq!(
+        lines, 0,
+        "nothing more about the stream is logged at INFO once it settled"
+    );
+    assert!(
+        first_opens <= 2,
+        "each entry announces its first open at most once"
+    );
 }
 
 /// A daemon that does not hold the machine's reverse stream (a secondary daemon

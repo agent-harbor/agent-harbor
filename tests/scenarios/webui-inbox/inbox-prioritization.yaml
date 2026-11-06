@@ -1,0 +1,186 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Inbox Prioritization M5 scenario (webui/app/src/test/__tests__/
+# inbox-prioritization-scenario.test.ts): sessions arrive, stop and expire.
+#
+# Each step happens at `at` seconds after the start, by this clock; the server
+# runs 2 s ahead. An `inbox` step is a GET /api/v1/inbox response the server
+# would send at that moment (`left` is seconds to the cache deadline by the
+# server's clock, `entered` seconds before the server's now). An `action` is
+# what the operator does. An `expect` block is what the header and the
+# task-details strip must show then.
+
+serverAheadSecs: 2
+timeline:
+  # A high-priority session parks; it is the only item.
+  - at: 0
+    inbox:
+      - {
+          session: alpha,
+          priority: high,
+          effective: high,
+          entered: 120,
+          explanation: 'High priority · waiting 2 minutes',
+        }
+    expect: { count: 1, current: null, canPrev: false, next: alpha }
+
+  - at: 1
+    action: next
+    expect:
+      {
+        current: alpha,
+        position: '1 of 1',
+        explanation: 'High priority · waiting 2 minutes',
+        priorityChip: High,
+      }
+
+  # A normal session with a warm 5-minute cache stops: the server raises it
+  # to high and puts it first (boosted, earliest deadline). The item on
+  # screen stays alpha.
+  - at: 10
+    inbox:
+      - {
+          session: beta,
+          priority: normal,
+          effective: high,
+          entered: 5,
+          left: 280,
+          confidence: exact,
+          explanation: 'Normal priority, raised · cache warm, 4:40 left · stopped just now',
+        }
+      - {
+          session: alpha,
+          priority: high,
+          effective: high,
+          entered: 130,
+          explanation: 'High priority · waiting 2 minutes',
+        }
+    expect: { count: 2, current: alpha, position: '2 of 2', next: beta }
+
+  # Next goes to the new top; the countdown runs on the client.
+  - at: 11
+    action: next
+    expect:
+      {
+        current: beta,
+        position: '1 of 2',
+        warmth: 'warm 4:39',
+        explanation: 'Normal priority, raised · cache warm, 4:39 left · stopped just now',
+        priorityChip: null,
+      }
+
+  - at: 71
+    expect:
+      {
+        current: beta,
+        warmth: 'warm 3:39',
+        explanation: 'Normal priority, raised · cache warm, 3:39 left · stopped just now',
+      }
+
+  # A low session with a learned estimate arrives last; its chip says
+  # "likely warm" and never counts down.
+  - at: 80
+    inbox:
+      - {
+          session: beta,
+          priority: normal,
+          effective: high,
+          entered: 75,
+          left: 210,
+          confidence: exact,
+          explanation: 'Normal priority, raised · cache warm, 3:30 left · stopped 1 minute ago',
+        }
+      - {
+          session: alpha,
+          priority: high,
+          effective: high,
+          entered: 200,
+          explanation: 'High priority · waiting 3 minutes',
+        }
+      - {
+          session: gamma,
+          priority: low,
+          effective: low,
+          entered: 30,
+          left: 1500,
+          confidence: learned,
+          explanation: 'Low priority · cache likely warm',
+        }
+    expect: { count: 3, current: beta, position: '1 of 3' }
+
+  - at: 81
+    action: next
+    expect: { current: alpha, position: '2 of 3' }
+
+  # Next is the top of the order without the item on screen (the spec's
+  # rule), so from alpha it goes back to beta, not on to the unvisited gamma.
+  - at: 82
+    action: next
+    expect: { current: beta, position: '1 of 3' }
+
+  # The operator opens gamma from its card: it is the item on screen.
+  - at: 83
+    action: show
+    session: gamma
+    expect:
+      {
+        current: gamma,
+        position: '3 of 3',
+        warmth: 'likely warm',
+        explanation: 'Low priority · cache likely warm',
+        priorityChip: Low,
+        next: beta,
+      }
+
+  # Prev walks the visited items back, not the order.
+  - at: 84
+    action: prev
+    expect: { current: beta }
+  - at: 85
+    action: prev
+    expect: { current: alpha, canPrev: true }
+  - at: 86
+    action: prev
+    expect: { current: beta, canPrev: true }
+
+  # beta's cache expires while it is on screen: past the deadline the chip
+  # and the line read cold before the server says so.
+  - at: 300
+    expect:
+      {
+        current: beta,
+        warmth: cold,
+        explanation: 'Normal priority, raised · cache cold · stopped 1 minute ago',
+      }
+
+  # The operator answered alpha elsewhere: it leaves the inbox. beta, still
+  # on screen, stays; the order no longer counts alpha.
+  - at: 310
+    inbox:
+      - {
+          session: gamma,
+          priority: low,
+          effective: low,
+          entered: 260,
+          left: 1270,
+          confidence: learned,
+          explanation: 'Low priority · cache likely warm',
+        }
+      - {
+          session: beta,
+          priority: normal,
+          effective: normal,
+          entered: 305,
+          cold: true,
+          explanation: 'Normal priority · cache cold',
+        }
+    expect:
+      {
+        count: 2,
+        current: beta,
+        position: '2 of 2',
+        warmth: cold,
+        explanation: 'Normal priority · cache cold',
+        next: gamma,
+      }

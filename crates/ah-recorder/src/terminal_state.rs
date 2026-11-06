@@ -359,6 +359,56 @@ pub struct TerminalState {
     /// They are the oldest lines of the session, so they count among the lines
     /// that dropped off the top (see [`Self::lines_dropped`]).
     frame_lines_dropped: usize,
+    /// Finds each full reset (`ESC c`) in the bytes the parser is fed, so the
+    /// held lines can be kept across it ([`Self::keep_held_lines_across_full_reset`]).
+    full_reset_scan: FullResetScan,
+}
+
+/// Finds a full reset (RIS, `ESC c`) where the parser performs one, across
+/// the PTY reads that split it.
+///
+/// The parser (`vte`) enters its escape state on every `ESC`, whatever it was
+/// parsing: an `ESC` ends a CSI or DCS sequence and an OSC or APC string. In
+/// the escape state it executes C0 controls and ignores `DEL` and bytes from
+/// 0x80 without leaving it, `CAN` and `SUB` cancel it, and any other byte ends
+/// it; `c` ends it as RIS, which the vt100 fork performs by replacing its
+/// screen (and its count of dropped lines) with a new one. A `c` that follows
+/// an intermediate byte (`ESC # c`), or that is a sequence's final byte or a
+/// string's content, is not a reset. Nor is a `c` after an 8-bit CSI (0x9b):
+/// `vte` executes 0x9b as a C1 control and stays in its ground state.
+/// (<https://vt100.net/emu/dec_ansi_parser>,
+/// <https://vt100.net/docs/vt510-rm/RIS.html>)
+#[derive(Debug, Clone, Default)]
+struct FullResetScan {
+    /// The parser is in its escape state, with no intermediate bytes.
+    escape: bool,
+}
+
+impl FullResetScan {
+    /// Scan one byte the parser is about to be fed; `true` when the parser
+    /// will perform a full reset on it.
+    fn completes_full_reset(&mut self, byte: u8) -> bool {
+        match byte {
+            0x1b => {
+                self.escape = true;
+                false
+            }
+            _ if !self.escape => false,
+            b'c' => {
+                self.escape = false;
+                true
+            }
+            0x18 | 0x1a => {
+                self.escape = false;
+                false
+            }
+            0x00..=0x1f | 0x7f..=0xff => false,
+            _ => {
+                self.escape = false;
+                false
+            }
+        }
+    }
 }
 
 /// The mouse report encodings `?1005` (UTF-8) and `?1006` (SGR) a program has
@@ -502,6 +552,7 @@ impl TerminalState {
             mouse_encodings: MouseEncodingModes::default(),
             scrollback_cap: scrollback,
             frame_lines_dropped: 0,
+            full_reset_scan: FullResetScan::default(),
         }
     }
 
@@ -530,7 +581,7 @@ impl TerminalState {
         self.mouse_encodings.scan(data);
         for segment in split_alternate_screen_sequences(data) {
             match segment {
-                AlternateScreenSegment::Data(bytes) => self.process_main_screen_data(bytes),
+                AlternateScreenSegment::Data(bytes) => self.process_program_data(bytes),
                 AlternateScreenSegment::Enter => self.enter_alternate_screen(),
                 AlternateScreenSegment::Leave => self.leave_alternate_screen(),
             }
@@ -556,6 +607,74 @@ impl TerminalState {
         self.frame_scrollback_plain.drain(..excess);
         self.frame_scrollback_formatted.drain(..excess);
         self.frame_lines_dropped += excess;
+    }
+
+    /// [`Self::process_data`] for bytes without alternate-screen switches:
+    /// split them at each full reset (`ESC c`) and keep the held lines across
+    /// it before the parser performs it. Each piece then goes through the
+    /// frame capture on its own, so a reset starts it afresh (the parser's
+    /// scrollback is empty again) wherever the PTY reads were split.
+    fn process_program_data(&mut self, data: &[u8]) {
+        if !self.full_reset_scan.escape && !data.contains(&0x1b) {
+            self.process_main_screen_data(data);
+            return;
+        }
+        let mut start = 0;
+        for (i, &byte) in data.iter().enumerate() {
+            if self.full_reset_scan.completes_full_reset(byte) {
+                // `data[start..i]` ends with the reset's `ESC` (or it came
+                // in an earlier read); the parser performs the reset on `c`,
+                // which it is fed alone: the frame capture of the bytes after
+                // it must see the blank screen the reset leaves, not copy the
+                // screen kept here a second time.
+                self.process_main_screen_data(&data[start..i]);
+                self.keep_held_lines_across_full_reset();
+                self.process_main_screen_data(&data[i..=i]);
+                start = i + 1;
+            }
+        }
+        self.process_main_screen_data(&data[start..]);
+    }
+
+    /// A full reset is about to reach the parser, which replaces its screen
+    /// with a new one: an empty scrollback, a blank screen and no count of
+    /// dropped lines. Keep what the reset would discard from the recording
+    /// (`specs/ah-agent-record.md` section 7.7): the parser's scrollback and
+    /// screen rows move to the end of the frame scrollback, where they keep
+    /// their absolute indices, and its dropped lines are counted among
+    /// [`Self::frame_lines_dropped`], so [`Self::lines_dropped`] does not move
+    /// back and the first line after the reset follows the last one before it.
+    ///
+    /// Every screen row is kept, blank or not: a moment recorded on a blank
+    /// row (the cursor on an empty prompt line) keeps a line of its own. The
+    /// parser's scrollback is empty after the reset, so the kept lines are
+    /// older than every line that follows, the order
+    /// [`Self::enforce_scrollback_cap`] relies on.
+    ///
+    /// The reset also returns a terminal to its main screen, so a later leave
+    /// of the alternate screen has no main screen to redraw, and the next
+    /// frame captured is compared with nothing before it: it must not be
+    /// compacted into the lines kept here.
+    fn keep_held_lines_across_full_reset(&mut self) {
+        // A model nothing was drawn on has no lines to keep: its rows are the
+        // blank grid it was made with, and no moment stands on them. A
+        // terminal follower (`ah session view`) starts every attach this way:
+        // the screen snapshot it is painted from begins with a full reset, and
+        // keeping its blank grid put a screenful of empty "history" above the
+        // agent's screen, where the view then opened (2026-11-05).
+        if self.is_pristine() {
+            return;
+        }
+        let screen = self.parser.screen();
+        let parser_lines = screen.used_scrollback_lines() + screen.size().0 as usize;
+        for row in 0..parser_lines {
+            self.frame_scrollback_plain.push(screen.row_by_global_index(row));
+            self.frame_scrollback_formatted.push(screen.row_by_global_index_formatted(row));
+        }
+        self.frame_lines_dropped += screen.dropped_off_scrollback_lines();
+        self.last_captured_frame_plain = None;
+        self.last_captured_frame_formatted = None;
+        self.main_screen_before_alternate = None;
     }
 
     /// Lines that have dropped off the top: frame scrollback lines discarded
@@ -591,13 +710,18 @@ impl TerminalState {
         }
         let redraw = saved.redraw(self.parser.screen());
         self.parser.process(&redraw);
+        // The redraw ends with a complete sequence, so whatever escape the
+        // program's last bytes left open is over: a `c` next is printed.
+        self.full_reset_scan = FullResetScan::default();
         self.indicator_lines_computed = false;
         for snapshot in &mut self.snapshots {
             snapshot.indicator_line = None;
         }
     }
 
-    /// [`Self::process_data`] for bytes without alternate-screen switches.
+    /// [`Self::process_program_data`] for a piece of the program's bytes with
+    /// no full reset in it, or for the `c` that completes one, fed alone once
+    /// the held lines have been kept across it.
     fn process_main_screen_data(&mut self, filtered: &[u8]) {
         if !filtered.is_empty() {
             // Later PTY output can write a tool marker onto the same line where
@@ -759,6 +883,17 @@ impl TerminalState {
 
     /// Check if the current screen is blank (all rows empty or whitespace-only).
     /// Used to avoid capturing empty frames before the TUI app has written any content.
+    /// Whether nothing has been drawn on this model or recorded against it:
+    /// a blank screen, no scrollback (the parser's or the frame
+    /// scrollback), no line dropped and no snapshot.
+    fn is_pristine(&self) -> bool {
+        self.snapshots.is_empty()
+            && self.frame_scrollback_plain.is_empty()
+            && self.parser.screen().used_scrollback_lines() == 0
+            && self.lines_dropped() == 0
+            && self.is_screen_blank()
+    }
+
     fn is_screen_blank(&self) -> bool {
         let screen = self.parser.screen();
         let rows = screen.size().0 as usize;
@@ -7564,6 +7699,424 @@ mod tests {
             held,
             trimmed(&two_chunks),
             "the held lines do not depend on how the output was split into reads"
+        );
+    }
+
+    // ── Full reset (RIS, `ESC c`) (§7.7) ────────────────────────────────
+
+    /// [`held_lines_by_absolute_index`] with each line's trailing blanks trimmed.
+    fn trimmed_held_lines(state: &TerminalState) -> Vec<(usize, String)> {
+        held_lines_by_absolute_index(state)
+            .into_iter()
+            .map(|(abs, content)| (abs, content.trim_end().to_string()))
+            .collect()
+    }
+
+    /// The absolute index of the held line whose content is `text`.
+    fn absolute_index_of(state: &TerminalState, text: &str) -> usize {
+        trimmed_held_lines(state)
+            .into_iter()
+            .find(|(_, content)| content == text)
+            .map(|(abs, _)| abs)
+            .unwrap_or_else(|| panic!("no held line is {text:?}"))
+    }
+
+    /// Feed `data` to `state` and fail if the absolute numbering went
+    /// backwards: neither the count of lines output nor the oldest held line
+    /// may decrease (§7.7).
+    fn process_keeping_numbering(
+        log: &mut TestLog,
+        state: &mut TerminalState,
+        data: &[u8],
+        step: &str,
+    ) {
+        let total_before = state.total_output_lines();
+        let oldest_before = state.first_line_index_in_memory();
+        state.process_data(data);
+        log.record(&format!(
+            "{step}: total {total_before} -> {}, oldest held {oldest_before} -> {}, \
+             frame scrollback {}",
+            state.total_output_lines(),
+            state.first_line_index_in_memory(),
+            state.frame_scrollback_line_count()
+        ));
+        assert!(
+            state.total_output_lines() >= total_before,
+            "{step}: total_output_lines went back from {total_before} to {}",
+            state.total_output_lines()
+        );
+        assert!(
+            state.first_line_index_in_memory() >= oldest_before,
+            "{step}: the oldest held line went back from {oldest_before} to {}",
+            state.first_line_index_in_memory()
+        );
+    }
+
+    /// Fails unless every line of `before` is still held with the same content
+    /// or has dropped off the top (is older than the oldest held line): an
+    /// absolute index never comes to mean another line (§7.7).
+    fn assert_lines_kept_or_dropped(
+        log: &mut TestLog,
+        before: &[(usize, String)],
+        state: &TerminalState,
+        step: &str,
+    ) {
+        let oldest_held = state.first_line_index_in_memory().as_usize();
+        for (abs, text) in before {
+            if *abs < oldest_held {
+                continue;
+            }
+            let now = state.line_content_by_line_index(LineIndex(*abs));
+            let now = now.as_deref().map(str::trim_end);
+            if now != Some(text.as_str()) {
+                log.record(&format!("{step}: LineIndex({abs}) {text:?} -> {now:?}"));
+            }
+            assert_eq!(
+                now,
+                Some(text.as_str()),
+                "{step}: LineIndex({abs}) held {text:?} before the reset; it must keep \
+                 it or be reported as dropped (oldest held {oldest_held})"
+            );
+        }
+    }
+
+    /// A full reset as the first thing a model is fed keeps nothing: there is
+    /// nothing drawn to keep. A terminal follower is painted from a screen
+    /// snapshot that begins with one; keeping the blank grid it started with
+    /// put a screenful of empty lines above the agent's screen
+    /// (2026-11-05, `ah session view`).
+    #[test]
+    fn a_full_reset_of_a_model_nothing_was_drawn_on_keeps_no_lines() {
+        let mut state = TerminalState::new_with_scrollback(40, 120, 1000);
+        state.resize(100, 29);
+        state.process_data(b"\x1bc\x1b[HFIRST-ROW\x1b[3;10HTHIRD-ROW");
+        assert_eq!(
+            state.frame_scrollback_line_count(),
+            0,
+            "no blank history kept"
+        );
+        assert_eq!(state.total_output_lines_in_memory(), 29, "just the screen");
+        assert_eq!(
+            state.line_content(InMemoryLineIndex(0)).trim_end(),
+            "FIRST-ROW",
+            "the first line held is the screen's first row"
+        );
+
+        // Once something was drawn, a reset keeps it as before (section 7.7).
+        state.process_data(b"\x1bcafter");
+        assert_eq!(
+            state.frame_scrollback_line_count(),
+            29,
+            "the drawn screen is kept"
+        );
+    }
+
+    /// A full reset (`ESC c`) clears the screen the agent sees but keeps the
+    /// lines recorded before it, at their absolute indices, and numbers the
+    /// lines after it past them (§7.7). Fails if the reset empties the held
+    /// scrollback and restarts the numbering, as the parser's own reset does.
+    #[test]
+    fn full_reset_keeps_the_lines_recorded_before_it() {
+        let mut log = TestLog::new("full_reset_keeps_lines");
+        let mut state = TerminalState::new_with_scrollback(4, 40, 100);
+
+        let before: String = (0..8).map(|n| format!("before {n}\r\n")).collect();
+        process_keeping_numbering(&mut log, &mut state, before.as_bytes(), "before");
+        process_keeping_numbering(&mut log, &mut state, b"moment line", "moment line");
+        let moment = state
+            .record_snapshot(crate::AhrSnapshot::new(1000).with_label("before-reset".to_string()));
+        process_keeping_numbering(&mut log, &mut state, b"\r\n", "newline");
+        let held_before = trimmed_held_lines(&state);
+        let newest_before = state.total_output_lines();
+        log.record(&format!("held before the reset: {held_before:?}"));
+
+        process_keeping_numbering(&mut log, &mut state, b"\x1bcafter 0\r\nafter 1", "reset");
+        assert_lines_kept_or_dropped(&mut log, &held_before, &state, "reset");
+        assert_eq!(
+            state.parser().screen().contents().trim_end(),
+            "after 0\nafter 1",
+            "the reset cleared the screen the agent sees"
+        );
+
+        let after: String = (2..12).map(|n| format!("\r\nafter {n}")).collect();
+        process_keeping_numbering(&mut log, &mut state, after.as_bytes(), "after");
+        assert_lines_kept_or_dropped(&mut log, &held_before, &state, "after");
+        assert_eq!(
+            state.line_content_by_line_index(moment.line).as_deref().map(str::trim_end),
+            Some("moment line"),
+            "the moment recorded before the reset still finds its line"
+        );
+        assert_eq!(
+            absolute_index_of(&state, "after 0"),
+            newest_before,
+            "the first line after the reset follows every line output before it"
+        );
+    }
+
+    /// A full reset after the scrollback cap has dropped lines keeps the count
+    /// of dropped lines: the oldest held line does not move back, a moment
+    /// whose line had dropped off stays reported as dropped, and one whose
+    /// line is held still finds it (§7.7).
+    #[test]
+    fn full_reset_past_the_cap_keeps_the_dropped_count() {
+        let mut log = TestLog::new("full_reset_past_cap");
+        const CAP: usize = 10;
+        let mut state = TerminalState::new_with_scrollback(4, 40, CAP);
+
+        process_keeping_numbering(&mut log, &mut state, b"early moment", "early");
+        let early =
+            state.record_snapshot(crate::AhrSnapshot::new(1000).with_label("early".to_string()));
+        let lines: String = (0..30).map(|n| format!("\r\nline {n}")).collect();
+        process_keeping_numbering(&mut log, &mut state, lines.as_bytes(), "past the cap");
+        process_keeping_numbering(&mut log, &mut state, b"\r\nlate moment", "late");
+        let late =
+            state.record_snapshot(crate::AhrSnapshot::new(2000).with_label("late".to_string()));
+        let oldest_before = state.first_line_index_in_memory();
+        assert!(
+            oldest_before > early.line,
+            "the early moment's line has dropped off before the reset"
+        );
+        process_keeping_numbering(&mut log, &mut state, b"\r\n", "newline");
+        let held_before = trimmed_held_lines(&state);
+        let newest_before = state.total_output_lines();
+
+        process_keeping_numbering(&mut log, &mut state, b"\x1bcafter 0", "reset");
+        assert_lines_kept_or_dropped(&mut log, &held_before, &state, "reset");
+        let after: String = (1..6).map(|n| format!("\r\nafter {n}")).collect();
+        process_keeping_numbering(&mut log, &mut state, after.as_bytes(), "after");
+        assert_lines_kept_or_dropped(&mut log, &held_before, &state, "after");
+
+        assert!(
+            !state.is_line_index_in_memory(early.line),
+            "the early moment's line stays reported as dropped"
+        );
+        assert_eq!(
+            state.line_content_by_line_index(late.line).as_deref().map(str::trim_end),
+            Some("late moment"),
+            "the late moment still finds its line"
+        );
+        assert_eq!(absolute_index_of(&state, "after 0"), newest_before);
+        assert!(
+            state.total_output_lines_in_memory() <= CAP + 4,
+            "the lines kept across the reset count toward the cap"
+        );
+    }
+
+    /// `ESC c` cut between two PTY reads is a full reset all the same (the
+    /// parser keeps the `ESC` until the next read), so it keeps the held lines
+    /// as one in a single read does. Fails if only a reset within one read is
+    /// noticed.
+    #[test]
+    fn full_reset_split_across_reads_keeps_the_lines() {
+        let mut log = TestLog::new("full_reset_split_across_reads");
+        let lines: String = (0..8).map(|n| format!("line {n}\r\n")).collect();
+
+        let mut one_read = TerminalState::new_with_scrollback(4, 40, 100);
+        one_read.process_data(lines.as_bytes());
+        one_read.process_data(b"\x1bcafter");
+
+        let mut two_reads = TerminalState::new_with_scrollback(4, 40, 100);
+        process_keeping_numbering(&mut log, &mut two_reads, lines.as_bytes(), "lines");
+        let held_before = trimmed_held_lines(&two_reads);
+        process_keeping_numbering(&mut log, &mut two_reads, b"\x1b", "ESC");
+        process_keeping_numbering(&mut log, &mut two_reads, b"cafter", "c");
+        assert_lines_kept_or_dropped(&mut log, &held_before, &two_reads, "split reset");
+        assert_eq!(
+            trimmed_held_lines(&two_reads),
+            trimmed_held_lines(&one_read),
+            "the held lines do not depend on where the reads split the reset"
+        );
+    }
+
+    /// Sequences that end in `c` without being `ESC c` are not a full reset:
+    /// Device Attributes (`CSI c`, `CSI > c`), an OSC string holding a `c`, and
+    /// an escape with an intermediate byte (`ESC # c`). They leave the parser's
+    /// scrollback where it is.
+    #[test]
+    fn sequences_ending_in_c_are_not_a_full_reset() {
+        for data in [
+            &b"\x1b[c"[..],
+            b"\x1b[>c",
+            b"\x1b[1c",
+            b"\x1b]0;c\x07",
+            b"\x1b]0;\x1b\\c",
+            b"\x1b#c",
+        ] {
+            let mut state = TerminalState::new_with_scrollback(4, 40, 100);
+            let lines: String = (0..8).map(|n| format!("line {n}\r\n")).collect();
+            state.process_data(lines.as_bytes());
+            let held_before = trimmed_held_lines(&state);
+            state.process_data(data);
+            assert_eq!(
+                state.frame_scrollback_line_count(),
+                0,
+                "{data:?} moved no line into the frame scrollback"
+            );
+            assert_eq!(
+                trimmed_held_lines(&state)[..5],
+                held_before[..5],
+                "{data:?} left the scrollback in place"
+            );
+        }
+    }
+
+    /// A full-screen agent that resets the terminal on the alternate screen
+    /// keeps its frames, including the one on the screen at the reset. The
+    /// reset also returns a terminal to its main screen, so leaving the
+    /// alternate screen afterwards does not bring back the main screen saved
+    /// before it. Fails if the frame on the screen is lost, or if the saved
+    /// main screen is drawn over the agent's output.
+    #[test]
+    fn full_reset_on_the_alternate_screen_keeps_the_frames() {
+        let mut log = TestLog::new("full_reset_on_the_alternate_screen");
+        let mut state = TerminalState::new_with_scrollback(4, 40, FRAME_TEST_SCROLLBACK);
+
+        process_keeping_numbering(&mut log, &mut state, b"$ agent", "prompt");
+        process_keeping_numbering(&mut log, &mut state, b"\x1b[?1049h", "enter");
+        for frame in 0..3 {
+            process_keeping_numbering(
+                &mut log,
+                &mut state,
+                format!("\x1b[H\x1b[2Jframe {frame} line A\r\nframe {frame} line B").as_bytes(),
+                "frame",
+            );
+        }
+        let held_before = trimmed_held_lines(&state);
+        log.record(&format!("held before the reset: {held_before:?}"));
+        process_keeping_numbering(&mut log, &mut state, b"\x1bc", "reset");
+        process_keeping_numbering(
+            &mut log,
+            &mut state,
+            b"\x1b[H\x1b[2Jafter reset",
+            "frame after the reset",
+        );
+        assert_lines_kept_or_dropped(&mut log, &held_before, &state, "reset");
+        assert_eq!(
+            absolute_index_of(&state, "frame 2 line A"),
+            absolute_index_of(&state, "frame 1 line B") + 1,
+            "the frame on the screen at the reset is kept after the earlier ones"
+        );
+
+        process_keeping_numbering(&mut log, &mut state, b"\x1b[?1049l", "leave");
+        assert_lines_kept_or_dropped(&mut log, &held_before, &state, "leave");
+        assert_eq!(
+            state.parser().screen().contents().trim_end(),
+            "after reset",
+            "the main screen saved before the reset is not drawn again"
+        );
+    }
+
+    /// The bytes a full reset is found at agree with the parser byte for byte
+    /// (`vte` 0.15's state machine): the scan and the parser are fed the same
+    /// bytes one at a time, and each must perform a reset on exactly the same
+    /// byte. The cases cover every way into and out of the parser's escape
+    /// state: an `ESC` ending a CSI sequence or a DCS, OSC or APC string,
+    /// `ESC ESC`, C0 controls, `DEL` and bytes from 0x80 (an 8-bit CSI or a
+    /// UTF-8 continuation, which `vte` ignores there) between `ESC` and `c`,
+    /// `CAN` and `SUB` cancelling the escape, an 8-bit CSI (`vte` executes
+    /// 0x9b as a C1 control, so the `c` after it is printed) and a `c` that is
+    /// a sequence's final byte or a string's content. Fails if the scan finds
+    /// a reset the parser does not perform, or misses one it does.
+    #[test]
+    fn full_reset_is_found_where_the_parser_performs_it() {
+        let mut log = TestLog::new("full_reset_found_where_the_parser_performs_it");
+        let lines: String = (0..8).map(|n| format!("line {n}\r\n")).collect();
+        for data in [
+            &b"\x1bc"[..],
+            b"\x1b[c",
+            b"\x1b[>c",
+            b"\x1b[1c",
+            b"\x1b[1;\x1bc",
+            b"\x1b]0;c\x07",
+            b"\x1b]0;\x1b\\c",
+            b"\x1b]0;title\x1bc",
+            b"\x1b#c",
+            b"\x1b c",
+            b"\x1bPc",
+            b"\x1bP1$qm\x1bc",
+            b"\x1b_c",
+            b"\x1b_apc\x1bc",
+            b"\x1b^pm\x1bc",
+            b"\x1b\x1bc",
+            b"\x1b\x18c",
+            b"\x1b\x1ac",
+            b"\x1b\nc",
+            b"\x1b\x7fc",
+            b"\x9bc",
+            b"\x1b\x9bc",
+            b"\x1b\x80c",
+            b"\xe2\x82\x1bc",
+            b"\x1b\xe2\x82\xacc",
+            b"\x1b\x1b[c",
+        ] {
+            let mut parser = vt100::Parser::new(4, 40, 100);
+            parser.process(lines.as_bytes());
+            let mut scan = FullResetScan::default();
+            let mut parser_resets = Vec::new();
+            let mut scan_resets = Vec::new();
+            for (i, &byte) in data.iter().enumerate() {
+                let scrollback_before = parser.screen().used_scrollback_lines();
+                if scan.completes_full_reset(byte) {
+                    scan_resets.push(i);
+                }
+                parser.process(&[byte]);
+                if scrollback_before > 0 && parser.screen().used_scrollback_lines() == 0 {
+                    parser_resets.push(i);
+                    parser.process(lines.as_bytes());
+                }
+            }
+            log.record(&format!(
+                "{data:?}: parser resets at {parser_resets:?}, scan at {scan_resets:?}"
+            ));
+            assert_eq!(
+                scan_resets, parser_resets,
+                "{data:?}: the scan finds a full reset on the bytes the parser performs one on"
+            );
+
+            let mut state = TerminalState::new_with_scrollback(4, 40, 100);
+            state.process_data(lines.as_bytes());
+            state.process_data(data);
+            assert_eq!(
+                state.frame_scrollback_line_count() > 0,
+                !parser_resets.is_empty(),
+                "{data:?}: the held lines are kept across a reset, and only across one"
+            );
+        }
+    }
+
+    /// A full-screen agent that resets the terminal and draws its next frame
+    /// in the same PTY read keeps the frame on the screen at the reset once,
+    /// as when the reset comes in a read of its own. Fails if the frame
+    /// capture before the next frame copies the screen the reset is about to
+    /// clear, which the reset has already kept.
+    #[test]
+    fn full_reset_and_the_next_frame_in_one_read_keep_the_frames_once() {
+        let mut log = TestLog::new("full_reset_and_next_frame_in_one_read");
+        let held_after = |reads: &[&[u8]]| {
+            let mut state = TerminalState::new_with_scrollback(4, 40, FRAME_TEST_SCROLLBACK);
+            state.process_data(b"\x1b[?1049h");
+            for frame in 0..3 {
+                state.process_data(
+                    format!("\x1b[H\x1b[2Jframe {frame} line A\r\nframe {frame} line B").as_bytes(),
+                );
+            }
+            for read in reads {
+                state.process_data(read);
+            }
+            trimmed_held_lines(&state)
+        };
+        let separate = held_after(&[b"\x1bc", b"\x1b[H\x1b[2Jafter reset"]);
+        let together = held_after(&[b"\x1bc\x1b[H\x1b[2Jafter reset"]);
+        log.record(&format!("separate reads: {separate:?}"));
+        log.record(&format!("one read: {together:?}"));
+        assert_eq!(
+            together, separate,
+            "the frames held do not depend on whether the reset shares a read with the next frame"
+        );
+        assert_eq!(
+            together.iter().filter(|(_, content)| content == "frame 2 line A").count(),
+            1,
+            "the frame on the screen at the reset is held once"
         );
     }
 }

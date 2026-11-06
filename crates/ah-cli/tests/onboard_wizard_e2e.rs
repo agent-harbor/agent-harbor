@@ -71,6 +71,7 @@ impl ScopedMachine {
         std::fs::create_dir_all(home.join(".codex"))?;
         std::fs::write(home.join(".codex").join("auth.json"), "{}")?;
         write_shim(&bin_dir.join("codex"))?;
+        write_supervisor_shims(&bin_dir)?;
 
         Ok(Self {
             _root: root,
@@ -112,6 +113,11 @@ impl ScopedMachine {
             // override a test that accepts the autostart default would write a
             // LaunchAgent into the developer's own `~/Library/LaunchAgents`.
             .env(ah_core::AH_TEST_HOME_ENV, self.home.to_string_lossy())
+            // Never the developer's: see `write_supervisor_shims`.
+            .env(
+                "XDG_CONFIG_HOME",
+                self.home.join(".config").to_string_lossy(),
+            )
             .env("PATH", path)
             // Never let a scoped run reach a real platform session.
             .env_remove("AH_REMOTE_SERVER")
@@ -125,6 +131,17 @@ impl ScopedMachine {
 /// A shim that exists and answers `--version`, which is all detection asks.
 fn write_shim(path: &Path) -> Result<()> {
     ah_test_process_tree::write_executable(path, "#!/bin/sh\necho 'shim 1.0.0'\n")?;
+    Ok(())
+}
+
+/// No-op stand-ins for the supervisor commands the run-modes step reaches
+/// through `ah server autostart enable|disable` (both register the startup
+/// service): the real ones would reload and start units in the developer's
+/// own user manager. What these tests check is the artifact and the config.
+fn write_supervisor_shims(dir: &Path) -> Result<()> {
+    for supervisor in ["systemctl", "loginctl", "launchctl"] {
+        write_shim(&dir.join(supervisor))?;
+    }
     Ok(())
 }
 
@@ -296,6 +313,39 @@ async fn e2e_onboard_skip_sign_in_stays_local() -> Result<()> {
     Ok(())
 }
 
+/// `ah onboard` opens the wizard when agents are installed but none is signed
+/// in yet. Signing in and vault sync happen inside the wizard, so refusing to
+/// start here would lock out the very steps that authenticate an agent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_onboard_starts_when_installed_agents_are_not_yet_authenticated() -> Result<()> {
+    let machine = ScopedMachine::new()?;
+    // Codex stays installed (its shim is still on PATH) but is signed out.
+    std::fs::remove_file(machine.home.join(".codex").join("auth.json"))?;
+    let mut runner = machine.start_wizard().await?;
+
+    // The wizard opens. It does not bail with "No authenticated coding agent".
+    expect_step(&mut runner, "Step 1/", "the multiplexer step").await?;
+    runner.send(ENTER).await?;
+    expect_step(&mut runner, "Step 2/", "the agent step").await?;
+    // The installed agent is listed as not authenticated, so it cannot be picked yet.
+    expect_step(
+        &mut runner,
+        "not authenticated",
+        "the unauthenticated codex row",
+    )
+    .await?;
+    let screen = runner.screen_text();
+    assert!(
+        screen.contains("Codex"),
+        "the installed agent is listed:\n{screen}"
+    );
+
+    // Cancel the wizard so the run ends; the outcome of the run is not under test here.
+    runner.send("\x03").await?;
+    let _ = finish(runner).await;
+    Ok(())
+}
+
 /// Declining both run-modes leaves every local feature working.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_onboard_both_modes_off_still_works() -> Result<()> {
@@ -369,6 +419,7 @@ fn plant_agent_fixture(home: &Path, root: &Path) -> Result<PathBuf> {
     let bin_dir = root.join("wizard-bin");
     std::fs::create_dir_all(&bin_dir)?;
     write_shim(&bin_dir.join("codex"))?;
+    write_supervisor_shims(&bin_dir)?;
     Ok(bin_dir)
 }
 
@@ -392,6 +443,10 @@ fn wizard_on(user: &UserHost, root: &Path) -> tui_testing::TestedTerminalProgram
         // See `ScopedMachine::start_wizard`: without this a run that confirms
         // autostart files a login item in the developer's real home.
         .env(ah_core::AH_TEST_HOME_ENV, user.home.to_string_lossy())
+        .env(
+            "XDG_CONFIG_HOME",
+            user.home.join(".config").to_string_lossy(),
+        )
         .env("AH_HOME", user.ah_home.to_string_lossy())
         .env("XDG_STATE_HOME", user.state.to_string_lossy())
         .env("XDG_RUNTIME_DIR", user.runtime.to_string_lossy())

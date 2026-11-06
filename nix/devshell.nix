@@ -112,20 +112,31 @@
       # Shell function the dev-shell hooks call to install prek's git hook.
       #
       # When Reprobuild owns this checkout's git hooks (`repro hooks ensure
-      # --vcs`), its dispatcher is `pre-commit` and prek already runs through
-      # it as the preserved user hook `pre-commit.repro-local`. Running
-      # `prek install` again would shadow the dispatcher — prek moves it aside
-      # to `pre-commit.legacy` and runs it in migration mode — so every shell
+      # --vcs`), its dispatcher is `pre-commit` and prek runs through it as the
+      # preserved user hook `pre-commit.repro-local`. Running `prek install`
+      # again would shadow the dispatcher — prek moves it aside to
+      # `pre-commit.legacy` and runs it in migration mode — so every shell
       # entry would silently undo the managed hook set, and prek would run
       # twice per commit (once directly, once through the moved dispatcher).
-      # With the dispatcher present, only prepare the hook environments.
+      # With the dispatcher present AND prek chained behind it, only prepare
+      # the hook environments.
+      #
+      # "AND prek chained behind it" is load-bearing: `repro hooks ensure`
+      # builds the `.repro-local` half by PRESERVING a hook it finds, so in a
+      # repository where it ran first there is a dispatcher with nothing
+      # chained, and that dispatcher runs no configured hook at all. The
+      # `platform` submodule was in exactly that state. The installer tells the
+      # two apart (`ah_hooks_manager_is_chained`); this function must not, since
+      # the bare branch below cannot.
       #
       # Otherwise `scripts/install-git-hooks.sh` installs prek's shims wrapped
       # so that a hook run outside the dev shell (a terminal without direnv,
       # an IDE) re-enters it: every hook is `language: system` and needs this
-      # shell's PATH. The script handles the dispatcher case itself; the bare
-      # `prek` branches below are for checkouts that predate it (and for the
-      # platform submodule, which has its own hook configuration).
+      # shell's PATH. The script handles the dispatcher case itself, and it
+      # also installs the hooks of every declared submodule that carries its own
+      # `.pre-commit-config.yaml` — `platform` — so entering this shell from the
+      # repository root covers both. The bare `prek` branches below are only for
+      # checkouts that predate the script.
       #
       # A hook that re-entered the shell sets AH_GIT_HOOK_IN_DEV_SHELL. Hooks
       # are not reinstalled from inside a running hook: git is mid-commit or
@@ -138,11 +149,26 @@
       # visible so that a restore, or a hook it refused to touch, is reported.
       prekHookInstaller = ''
         ah_install_prek_hooks() {
-          local hook top
+          local hook top dir installer
           [ -z "''${AH_GIT_HOOK_IN_DEV_SHELL:-}" ] || return 0
           top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
-          if [ -n "$top" ] && [ -x "$top/scripts/install-git-hooks.sh" ]; then
-            "$top/scripts/install-git-hooks.sh" --install-hooks >/dev/null || true
+          # Walk upward from the work tree for the installer, the same way the
+          # shell walks upward for its own root: entered inside the `platform`
+          # submodule, the work tree root is the submodule's and the installer
+          # lives in the parent checkout. Run from here it installs THIS work
+          # tree's hooks, because prek reads the configuration from the working
+          # directory.
+          installer=
+          dir="$top"
+          while [ -n "$dir" ] && [ "$dir" != / ]; do
+            if [ -x "$dir/scripts/install-git-hooks.sh" ]; then
+              installer="$dir/scripts/install-git-hooks.sh"
+              break
+            fi
+            dir="$(dirname "$dir")"
+          done
+          if [ -n "$installer" ]; then
+            "$installer" --install-hooks >/dev/null || true
             return 0
           fi
           hook="$(git rev-parse --git-path hooks/pre-commit 2>/dev/null || true)"
@@ -783,6 +809,22 @@
         export CARGO_TARGET_DIR="''${CARGO_TARGET_DIR:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-target/$_ah_ws_id}"
         export CARGO_HOME="''${CARGO_HOME:-''${XDG_CACHE_HOME:-$HOME/.cache}/ah/cargo-home}"
         mkdir -p "$CARGO_TARGET_DIR" "$CARGO_HOME"
+
+        # Bound the shared cargo-target root: evict whole target dirs, least
+        # recently built first, until the root is under its cap and /home has
+        # its free-space floor, never one a live process holds and never this
+        # shell's own. Detached, niced, at most hourly (5 min below the floor),
+        # one at a time; it logs to <root>/.lru-sweep/sweep.log and never
+        # delays the shell. Without it the root reached 2.5 TB of a 2.9 TB
+        # /home in 74 dirs. CI runners sweep from their workflows instead, and
+        # AH_CARGO_TARGET_LRU=0 opts out. See
+        # docs/contributors/Cargo-Target-Disk-Policy.md § 6.
+        # The CI test is GITHUB_ACTIONS, not CI: a package setup hook in this
+        # shell (hypothesis's) exports CI=1 into every dev shell, so `CI` is
+        # set here on every host and a CI-gated sweep would never run.
+        if [[ -z "''${GITHUB_ACTIONS:-}" && "''${AH_CARGO_TARGET_LRU:-1}" != 0 ]]; then
+          "$_ah_repo_root/scripts/sweep-cargo-target-lru.sh" --background --keep="$CARGO_TARGET_DIR" >/dev/null 2>&1 || true
+        fi
 
         # A caller may deliberately point several worktrees at one target
         # directory. Isolate workspace-member artifacts because they can embed

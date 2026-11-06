@@ -1,0 +1,40 @@
+#+TITLE: The executor retries a database it cannot read every second, forever, and its log line names neither the daemon nor the database
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: nixos-ci-bare-001, 2026-11-04 (reported by the fleet manager), fleet pin cwz4pa7y… and the daemons sharing its log
+  :area: crates/ah-rest-server/src/executor.rs (the queued-task loop, ~line 4313)
+  :END:
+
+* Observed
+
+  =~/.local/share/agent-harbor/agent-harbor.log= on nixos-ci-bare-001 holds
+  3365 lines
+
+  #+begin_example
+  ERROR ah_rest_server::executor: Error processing queued tasks: Database error: (code: 26) file is not a database
+  #+end_example
+
+  one per second, the last at 2026-11-04T11:08:02Z. No live daemon had a
+  non-SQLite database open afterwards: the primary's =daemon.sqlite= and a
+  test daemon's both begin with =SQLite format 3=. So one daemon (most likely
+  a lab or test daemon sharing the user's log) ran for about an hour on a
+  database it could not read, retrying every second, until it stopped. The
+  line does not say which daemon or which file, so it could not be traced,
+  and on a shared log it reads as a fault of the primary.
+
+  The loop (=executor.rs=, =loop { if let Err(e) = self.process_queued_tasks()
+  ... error!("Error processing queued tasks: {}", e) }=) treats every error
+  as transient.
+
+* Expected
+
+  An error that cannot clear by itself (=SQLITE_NOTADB= 26, =SQLITE_CORRUPT=
+  11, a missing database file) is not retried every second: the daemon reports
+  it once with the database path and stops the executor (or the daemon), so
+  it is visible and does not fill the log. Transient errors (busy, locked)
+  keep the retry, with backoff. Every daemon log line that can come from more
+  than one daemon names the daemon (pid, PID file) or is written to that
+  daemon's own log.

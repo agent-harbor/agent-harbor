@@ -1,0 +1,217 @@
+#+TITLE: WebUI Page Architecture: shared page Views and ViewModels
+
+* Document
+  :PROPERTIES:
+  :next_steps: M1 is in place (enforcement check, allowlist, structural signature). M2 extracts the task details page, M3 the dashboard, M4 re-evaluates the task details requirements.
+  :last_updated: 2026-11-05
+  :current_milestone: M4
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make production routes and Storybook page stories render the same page Views and ViewModels, with Storybook mocking only the services the ViewModels use, so the story design and the production page cannot drift again.
+  :related_specs: [[file:../specs/WebUI-Testing-Architecture.md][WebUI-Testing-Architecture.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]]
+  :END:
+
+  Operator decision of 2026-11-05 (ledger row R27). The requirements are
+  WTA-AREQ3 to WTA-AREQ9 in specs/WebUI-Testing-Architecture.md. Work goes page
+  by page, each slice keeping the existing route tests green; the terminal
+  bridge, sizing and the dashboard's session data stay with the terminal work
+  and enter through the services.
+
+* Milestones
+
+** M0: Requirements
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] WTA-AREQ3 to WTA-AREQ9 with design and observable checks, mirrored in the PRD's Page Architecture section
+
+*** Verification
+    - test_name: just lint-specs
+      description: Markdown, spelling and prose lint of the specs passes
+      status: pending
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M1: Enforcement check and parity harness, red first
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [x] page-architecture test with the three rules, the shrink-only allowlist and one failing fixture per rule
+    - [x] The structural signature of the DOM with its negative controls
+    - [x] The services provider (TaskDetailsServicesProvider and DashboardServicesProvider, each with the live implementation as the default)
+
+*** Verification
+    - test_name: wta_areq6_route_rule_fails_on_a_route_that_calls_services
+      description: A fixture route importing apiClient or using fetch fails rule 1; the allowlist holds only the three current offenders
+      status: passing
+      file: webui/app/src/__tests__/page-architecture.test.ts
+    - test_name: wta_areq6_view_rule_fails_on_a_view_that_reaches_services
+      description: A fixture page View importing apiClient fails rule 2
+      status: passing
+      file: webui/app/src/__tests__/page-architecture.test.ts
+    - test_name: wta_areq6_story_rule_fails_on_a_story_local_layout
+      description: A fixture Pages story declaring a layout component fails rule 3, and the current Pages.stories.tsx is on the allowlist
+      status: passing
+      file: webui/app/src/__tests__/page-architecture.test.ts
+    - test_name: wta_areq6_allowlist_only_shrinks
+      description: The allowlist test fails when it grows or names a file that no longer violates
+      status: passing
+      file: webui/app/src/__tests__/page-architecture.test.ts
+    - test_name: wta_areq7_signature_differs_when_a_region_is_mutated
+      description: Negative control: the structural signature changes when a region is removed
+      status: passing
+      file: webui/app/src/pages/__tests__/structural-signature.test.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M2: Task details page View and ViewModel
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [x] E1: the route component split mechanically into task-details-page-vm.ts (createTaskDetailsPageVM) and TaskDetailsPageView.tsx; the route is a keyed wrapper; all route tests unchanged in meaning
+    - [x] E2: TaskDetailsServices injected into the ViewModel (live implementation, context provider); the route, View and ViewModel leave the allowlist
+    - [x] E2b: the eight hooks (useModifiedFiles, useContextFiles, useTokenUsage, useManagerFollowup, useSudoApprovals, useDomainApprovals, useSuggestions, useLoginRequests) take an optional api or subscribe dependency (default: the app singleton) and the ViewModel passes its services
+    - [x] E2c: ActivityTimeline takes its event subscription from the page services (its existing prop), OpenInIdeButton its preferences client
+    - [x] A fake TaskDetailsServices over fixtures (stories/pages/task-details-mock-services.ts): a strict fake that rejects any call the fixture does not answer
+    - [x] Adopt the Pages.stories.tsx TaskDetailsPage composition in the View: one header (two rows), the task list, activity and files regions of the shared shell
+    - [ ] Header, sidebar, center and files sub-ViewModels; the route reduced to wiring
+    - [x] Task details stories rebuilt on the View with fake services (Default, LeftCollapsed, RightCollapsed, CenterOnly, ManyAgents, Narrow); the story-local layouts deleted from Pages.stories.tsx (3065 to 1048 lines). The five hand-composed card galleries (output inspector, context files, harness events, sub-agent tree, full orchestration) are not pages and their cards have component stories
+
+*** Verification
+    - test_name: wta_areq7_task_details_route_and_story_have_equal_structure
+      description: The route and the Pages/TaskDetails story render the same structural signature against the same mock services
+      status: passing
+      file: webui/app/src/pages/__tests__/task-details-parity.test.tsx
+    - test_name: wta_areq8_the_production_view_renders_from_fake_services_alone
+      description: The production View and ViewModel render the header, task list, activity and files regions over fake services in a memory router
+      status: passing
+      file: webui/app/src/pages/__tests__/task-details-mock-services.test.tsx
+    - test_name: wta_areq5_nothing_reaches_the_network_and_no_unprovided_call_is_made
+      description: With fetch failing the test, the page makes no network call and no call the fixture does not answer
+      status: passing
+      file: webui/app/src/pages/__tests__/task-details-mock-services.test.tsx
+    - test_name: reads_the_live_agents_as_soon_as_the_task_id_is_known_not_at_the_next_poll
+      description: Regression found by the parity test: the Manager hook read the task sessions only on mount, before the id was known, so the live-agents row waited for the first poll
+      status: passing
+      file: webui/app/src/hooks/__tests__/useManagerFollowup.test.tsx
+    - test_name: test_webui_center_panel_switches_activity_and_terminal
+      description: The existing route tests (terminal switch, route loading, live wiring, re-key, activity integration) pass unchanged in meaning against the extracted View and ViewModel; this one drives the real route
+      status: passing
+      file: webui/app/src/routes/(app)/__tests__/task-details-terminal-switch.test.tsx
+    - test_name: wta_areq6_task_details_entries_are_off_the_allowlist
+      description: The allowlist equals the current violators: the task details route, View, ViewModel and story are not on it, so they cannot regress unnoticed
+      status: passing
+      file: webui/app/src/architecture/page-architecture.test.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M3: Dashboard page View and ViewModel
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [x] S1: createDashboardPageVM owns what the route owns today (the tasks, sessions, drafts and agents reads, the org and project scope from the URL, the plugin inbox flags, the repository catalog); DashboardPageView renders what the route renders; the three routes (index.tsx, index.csr.tsx, index.ssr.tsx) only wire
+    - [x] S2: DashboardServices gained the cards' services (the session event subscription and the finished-session diff read, provided to the cards through SessionCardServicesContext; a card with no provider keeps the app's); the live implementation per route; a fake over a fixture (stories/pages/dashboard-mock-services.ts) with StorybookProviders feeding the session and draft state the feed reads from the same fixture. The Pages/Dashboard story keeps its hand-composed layout until S3, so the design the operator reviews does not regress in between; the swap to DashboardPageView happens with the design adoption. Not yet behind a service: the card's share action (an apiClient call reached only by a click)
+    - [x] S3a: the compact filters (FilterSelect pills with native selects inside) between the drafts and the sessions; sort kept; "Existing tasks" heading replaced by the labelled group "Task filters"
+    - [x] S3b: sessions in the TaskCard look and grid, every datum and action of the session card kept (share, stop, cancel, priority and warmth chips, origin and host, reported outcome, account and rate-limit badges, feedback badge, change summary, three fixed activity rows); no invented fields
+    - [x] S3c: the draft card's repository and branch selectors, Arena and model chips kept deliberately and restyled to the compact look
+    - [x] S3d: the Pages/Dashboard story renders DashboardPageView (Default and Empty, over a fixture with activity, a paused session awaiting input and finished sessions); the hand-composed DashboardPage story is deleted from Pages.stories.tsx (1048 to 850 lines) and the parity test passes
+    - [x] S3e: the Linux visual-regression baselines of the UI slice 3 and the task details page changed (task feed light and dark, mobile and tablet, draft card, active and completed session card, keyboard selection, save status, session details) are regenerated from the real production page. Still to do on their own platforms: the macOS and Windows baselines of the same ten tests. The toast, footer and diff-viewer baselines were already stale on Linux before this work and are left as they are
+    - [x] S4: each TDP and WTA requirement that names the dashboard is re-evaluated (the table in WebUI-Task-Details-Page.md, 2026-11-06); the dashboard routes left the allowlist with S1, and Pages.stories.tsx stays on it for the other pages it still hand-composes
+
+*** Verification
+    - test_name: wta_areq9_dashboard_view_model_reads_only_through_its_services
+      description: S1. Over fake services and with fetch failing the test, the View shows the loading state until every read settled (a route with no agents read does not wait for one), then hands the feed what the services answered, the model names, the catalog and the plugin inbox only when the services have them, and the team switcher selects through the services
+      status: passing
+      file: webui/app/src/pages/__tests__/dashboard-view-model.test.tsx
+    - test_name: wta_areq9_dashboard_scope_comes_from_the_url_for_every_read
+      description: S1. An org_id and project_id in the URL scope the sessions and drafts reads and the repository catalog, and an isolated test tenant skips the tasks read, as the routes do today
+      status: passing
+      file: webui/app/src/pages/__tests__/dashboard-live-services.test.tsx
+    - test_name: wta_areq9_the_three_dashboard_routes_render_the_same_view
+      description: S1. index.tsx, index.csr.tsx and index.ssr.tsx render the same structural signature over the same fake services
+      status: passing
+      file: webui/app/src/pages/__tests__/dashboard-routes.test.tsx
+    - test_name: wta_areq9_the_production_dashboard_renders_the_fixture_from_fake_services_alone
+      description: S2. The production View and the real task feed render the fixture's sessions and draft over fake services with fetch failing the test: nothing reaches the network
+      status: passing
+      file: webui/app/src/pages/__tests__/dashboard-mock-services.test.tsx
+    - test_name: wta_areq9_the_feed_follows_its_sessions_through_the_services_events_not_an_event_source
+      description: S2. A running session's card subscribes through the services' event subscription (jsdom has no EventSource, so one opened by the card would throw)
+      status: passing
+      file: webui/app/src/pages/__tests__/dashboard-mock-services.test.tsx
+    - test_name: dashboard_filter_pill_is_a_labelled_native_select_that_reports_the_chosen_value
+      description: S3a. The filter pill is a native select with its label, id and test id, shows the chosen option and reports a choice
+      status: passing
+      file: webui/app/src/components/layout/__tests__/FilterSelect.test.tsx
+    - test_name: dashboard_filter_pill_indicator_is_decoration_for_assistive_technology
+      description: S3a. Everything in the pill but the select is hidden from assistive technology
+      status: passing
+      file: webui/app/src/components/layout/__tests__/FilterSelect.test.tsx
+    - test_name: wta_areq9_session_card_keeps_every_datum_and_action_in_the_task_card_look
+      description: S3b. The existing SessionCard tests keep their meaning against the restyled card: title link, chips, badges, actions, the three fixed activity rows
+      status: passing
+      file: webui/app/src/components/task-feed/session/SessionCard.test.tsx
+    - test_name: test_session_card_layout_classes_per_status
+      description: S3b. The card shell of the TaskCard look is the same for active and completed cards; the PRD's fixed-height activity rows are pinned by test_session_card_activity_row_classes_invariant and test_session_card_active_always_three_rows, which now find the rows by a test id instead of a spacing class
+      status: passing
+      file: webui/app/src/components/task-feed/session/SessionCard.test.tsx
+    - test_name: wta_areq9_draft_card_keeps_repository_branch_arena_and_models_in_the_compact_look
+      description: S3c. The draft card still offers the repository and branch selectors, Arena and the model chips
+      status: passing
+      file: webui/app/src/components/task-feed/draft/DraftTaskCard.test.tsx
+    - test_name: wta_areq7_dashboard_route_and_story_have_equal_structure
+      description: S3d. The route (index.csr) and the Pages/Dashboard Default story render the same structural signature over the same fixture; the Empty story differs (negative control)
+      status: passing
+      file: webui/app/src/pages/__tests__/dashboard-parity.test.tsx
+    - test_name: wta_areq9_dashboard_keeps_the_task_feed_behaviour
+      description: S3. The existing dashboard route and unauthenticated-first-load tests keep their meaning: the team switcher, the data requests scoped by team, keyboard navigation and the feed
+      status: passing
+      file: webui/app/src/routes/(app)/__tests__/dashboard.test.tsx
+    - test_name: wta_areq6_dashboard_entries_leave_the_allowlist
+      description: S1. routes/(app)/index.tsx, index.csr.tsx and index.ssr.tsx are not on the allowlist (Pages.stories.tsx stays on it for the pages it still hand-composes)
+      status: passing
+      file: webui/app/src/__tests__/page-architecture.test.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M4: Task details and dashboard off the allowlist; requirements re-evaluated
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M2, M3
+   :END:
+
+*** Deliverables
+    - [ ] Neither the task details page nor the dashboard is on the allowlist: the routes, Views and ViewModels are off it; Pages.stories.tsx stays on it for the pages it still hand-composes, which migrate under their owners
+    - [x] Each TDP-AREQ re-evaluated against the shared View and recorded as closed or still open in WebUI-Task-Details-Page.md (2026-11-06)
+
+*** Verification
+    - test_name: wta_areq6_allowlist_holds_no_task_details_or_dashboard_entry
+      description: The allowlist names no task details or dashboard route or story
+      status: pending
+      file: webui/app/src/__tests__/page-architecture.test.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks

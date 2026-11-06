@@ -42,8 +42,19 @@ pub mod activate;
 pub mod agent_screen_collector;
 pub mod browser_page_collector;
 pub mod desktop_input;
+pub(crate) mod displacement;
+pub(crate) mod isolated;
+
+/// Declare that this process exits once the daemon it runs returns, so the
+/// shutdown watchdog also covers the runtime teardown after it. The `ah`
+/// binary calls it at startup; a process that runs a daemon and goes on (a
+/// test) must not (`shutdown::this_process_exits_after_the_daemon`).
+pub fn this_process_exits_after_the_daemon() {
+    shutdown::this_process_exits_after_the_daemon();
+}
 pub mod footprint;
 pub(crate) mod handover;
+pub mod idle;
 pub mod modes;
 pub mod runtime;
 pub mod serve;
@@ -51,6 +62,7 @@ pub mod server_pool;
 pub(crate) mod shutdown;
 pub(crate) mod startup_progress;
 pub mod status;
+pub mod test_run_binding;
 pub mod upgrade;
 pub mod vault_sync_startup;
 
@@ -137,6 +149,22 @@ pub fn identity_executable() -> std::io::Result<PathBuf> {
         Some(bin) => Ok(PathBuf::from(bin)),
         None => std::env::current_exe(),
     }
+}
+
+/// The commit this build embeds, for a PID file's `commit`: `None` for a
+/// build given no `GIT_SHA` (a local `cargo build`, or a packaged build), which
+/// `ah daemon status` prints as `not reported` (specs/Fleet-Observability.md
+/// § 4.2).
+pub fn own_build_commit() -> Option<String> {
+    let commit = crate::version::GIT_SHA;
+    (!commit.is_empty()).then(|| commit.to_string())
+}
+
+/// The file this process logs to, for a PID file's `log_file`; `None` when it
+/// logs to stderr only, or when the path is not valid UTF-8 (the PID file is
+/// JSON, and a path that cannot be written there must not stop the daemon).
+pub fn own_log_file() -> Option<PathBuf> {
+    ah_logging::get_current_log_file_path().filter(|path| path.to_str().is_some())
 }
 
 /// The payload identity this daemon publishes as its PID file's `version`.
@@ -264,7 +292,7 @@ pub enum InstalledVersionStorageMode {
 impl DaemonArgs {
     pub async fn run(self, config: &crate::config::ConfigResult, json: bool) -> Result<()> {
         match self.command {
-            DaemonSubcommands::Autostart(args) => args.run(json).await,
+            DaemonSubcommands::Autostart(args) => args.run(config, json).await,
             DaemonSubcommands::RemoteTasks(args) => args.run(config, json).await,
             DaemonSubcommands::Serve(args) => args.run().await,
             DaemonSubcommands::Status(args) => args.run(json).await,

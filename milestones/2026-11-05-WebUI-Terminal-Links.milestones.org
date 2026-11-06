@@ -1,0 +1,277 @@
+#+TITLE: WebUI Terminal Links Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M5 (TLINK-AREQ9, R32 handles) passes its unit tests against the contract agreed with hub-session-identity; it links once the hub serves Session.handle and GET /sessions/{handle}. Then webui-qa re-tests on the real hub. TDP-AREQ1 wires onWarmSession when its warm-item cache lands.
+  :last_updated: 2026-11-06
+  :current_milestone: M5
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Turn session ids, session names, file paths and URLs in the WebUI terminal into links (operator request R24, 2026-11-05): files open in the task details sidebar, sessions switch the page, URLs open in a new tab.
+  :related_specs: [[file:../specs/WebUI-Terminal-Links.md][WebUI-Terminal-Links.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Click-To-Open-File.md][Click-To-Open-File.md]], [[file:../specs/WebUI-Task-Details-Page.md][WebUI-Task-Details-Page.md]]
+  :END:
+
+  Each milestone cites the TLINK-AREQn it delivers. Order of work per
+  milestone: failing tests, implementation, adversarial review, push to
+  agents. Tests are named =tlink_areqN_*= so they can be found with grep.
+
+  Ownership: the terminal bridge and sizing (TerminalPanel's socket,
+  snapshot, input and resize paths) belong to webui-term; the page layout,
+  the sidebar and the warm-item cache (TDP-AREQ1) to webui-taskpage. This
+  initiative changes only the panel's link-provider registration, adds the
+  keyboard link list beside it, and calls the page's existing file opener
+  and router.
+
+* Milestones
+
+** M0: Spec
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] TLINK-AREQ1 to TLINK-AREQ8 with design and checks in WebUI-Terminal-Links.md
+    - [x] WebUI-PRD.md terminal panel "Smart links" bullet, with the operator's words
+    - [x] Click-To-Open-File.md amendment: the WebUI terminal is the one client that scans for paths
+
+*** Verification
+    - test_name: just lint-specs
+      description: Markdown, spelling and prose lint of the changed specs passes
+      status: pending
+
+** M1: Matchers and session directory (TLINK-AREQ1, TLINK-AREQ2, TLINK-AREQ7)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [x] terminal-link-tokens.ts: URL, path (with :line[:col], diff prefixes) and session-id matchers
+    - [x] session-link-directory.ts: full ids, short-id prefixes, names in three spellings
+    - [x] terminal-buffer-text.ts: logical lines across wrapped rows, cell-accurate columns
+
+*** Verification
+    - test_name: tlink_areq1_claude_code_tool_output_paths
+      description: Paths in Claude Code Read/Update/Write lines, their diff bodies and the real dual-UI golden are found with their line suffixes
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq1_codex_output_paths
+      description: Paths in Codex Edited/Explored/Ran output and the real Codex golden are found
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq1_unified_diff_headers_drop_a_b_prefixes
+      description: --- a/x, +++ b/x and diff --git a/x b/x yield x
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq1_ah_session_list_short_ids_and_uuids
+      description: ah session list rows (folded children too) and full UUIDs with child suffixes are session-id tokens
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq1_urls_trim_punctuation_and_balance_parens
+      description: Trailing punctuation dropped; a closing paren kept only when the URL opened one
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq2_near_misses_are_not_tokens
+      description: Versions, dates, times, flags, ratios, hex inside longer runs, words with dots, schemes inside words are not tokens
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq2_directory_links_only_known_sessions
+      description: Unique prefix links, ambiguous and unknown do not, 8-char floor, letters-only label needs @ or host:, duplicate labels and the viewed session never link
+      status: passing
+      file: webui/shared/src/lib/session-link-directory.test.ts
+    - test_name: tlink_areq7_wrapped_token_and_wide_cells
+      description: A token split over two wrapped rows maps to one two-row range; a wide character before it does not shift columns
+      status: passing
+      file: webui/shared/src/lib/terminal-buffer-text.test.ts
+
+** M2: Resolution and the link provider (TLINK-AREQ2, TLINK-AREQ3, TLINK-AREQ7)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [x] terminal-smart-links.ts: resolver (span, resolve-path, metadata fallback), per-page cache with shared in-flight requests, provider producing ILink ranges
+    - [x] rest-client: resolveSessionPath; Session.description and Session.withheld typed
+
+*** Verification
+    - test_name: tlink_areq2_path_resolution_order_and_cache
+      description: Span wins; resolve-path used when the workspace is not withheld; metadata check otherwise; zero candidates is no link; one request per token
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq2_full_uuid_asks_the_hub
+      description: A UUID outside the directory links only when GET /sessions/{id} answers it
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq7_provider_reads_the_active_buffer
+      description: Provider ranges come from the active buffer at call time, alternate screen included
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+
+** M3: Panel and page wiring (TLINK-AREQ3 to TLINK-AREQ6, TLINK-AREQ8)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [x] TerminalPanel registers one provider (spans plus smart links) with hover tooltip; read-only and recording paths included
+    - [x] TerminalLinksMenu: Links… button and Ctrl+Shift+L list; candidate menu for ambiguous paths
+    - [x] Route: app-level session directory store, file opener that shows the files sidebar, router navigation; the panel's onWarmSession is left for the TDP-AREQ1 warm-item cache (not built yet)
+
+*** Verification
+    - test_name: tlink_areq4_hover_names_the_action
+      description: Hovering a link shows a tooltip naming its action
+      status: passing
+      file: webui/app/src/__tests__/terminal-smart-links-panel.test.tsx
+    - test_name: tlink_areq5_keyboard_link_list
+      description: Ctrl+Shift+L opens the list, is not sent to the agent, Enter follows, Escape closes
+      status: passing
+      file: webui/app/src/__tests__/terminal-smart-links-panel.test.tsx
+    - test_name: tlink_areq6_read_only_terminal_links
+      description: A read-only terminal registers the same links and following one sends no input
+      status: passing
+      file: webui/app/src/__tests__/terminal-smart-links-panel.test.tsx
+    - test_name: tlink_areq8_bytes_written_unchanged
+      description: The bytes written to xterm equal the bytes received
+      status: passing
+      file: webui/app/src/__tests__/terminal-smart-links-panel.test.tsx
+
+** M4: Browser test against a real daemon (TLINK-AREQ3, TLINK-AREQ7)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [x] Playwright spec on the webui-term harness: an isolated daemon, two real sessions, a stand-in agent printing a path, a wrapped path, the other session's short id and near-misses
+
+*** Verification
+    - test_name: tlink_areq3_click_path_opens_sidebar_and_session_id_navigates
+      description: Clicking a changed file's path opens its diff in the sidebar; the wrapped path's second row opens it too; near-misses are not links; clicking the short id changes the route with no document load and lands on the other session's page
+      status: passing
+      file: webui/e2e-tests/webui-term/test_webui_terminal_smart_links.spec.ts
+
+*** Outstanding Tasks
+    - Passed on the merged tree (13.5 s). An earlier run failed at the switch on a page crash, resolved upstream by the page split (issues/2026-11-05-task-page-crashes-after-client-side-switch-between-live-sessions.org).
+    - The test follows changed files: an unchanged file cannot open read-only (issues/2026-11-05-session-file-content-refuses-unchanged-files.org).
+    - webui-qa re-tests on the real hub after the push.
+
+** M5: Session handles (TLINK-AREQ9, operator request R32)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M4
+   :END:
+
+   The handle (=<host>:<name>=, the tmux host:window slug) is the
+   hub-session-identity work's; the contract was agreed with it on 2026-11-06:
+   =Session.handle=, =GET /sessions/{handle}= with =404= unknown and =409=
+   =ambiguous_handle=, host compared case-insensitively, name exactly.
+
+*** Deliverables
+    - [x] terminal-link-tokens.ts: session-handle tokens (shape and bounds of TLINK-AREQ9)
+    - [x] session-link-directory.ts: handle entries, resolveHandle (listed handle, host:description fallback, ask the hub only for a known host)
+    - [x] terminal-smart-links.ts and terminal-link-rest.ts: handle resolution before names, hub lookup by handle with 404 and 409 as answers
+    - [x] rest-client: Session.handle; the directory store reads it
+
+*** Verification
+    - test_name: tlink_areq9_fleet_output_handles_are_tokens
+      description: Handles quoted in real fleet output (milestone coordination lines, manager relays, tmux window lists) are session-handle tokens with their whole extent
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq9_handle_near_misses_are_not_tokens
+      description: localhost:3000, Cargo.toml:12, user@host:path, host:dir/file, a:b:c, URLs and C:\ paths are not handles
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq9_directory_resolves_handles
+      description: Listed handle matches (host case-insensitive, name exact); host:description fallback for rows without one; a duplicated handle and the viewed session do not link; an unknown name on a known host asks the hub; an unknown host is none
+      status: passing
+      file: webui/shared/src/lib/session-link-directory.test.ts
+    - test_name: tlink_areq9_handle_links_switch_sessions
+      description: A listed handle links to its session over its whole extent, ahead of the bare name inside it; a hub answer links only when its handle is the token; 404 and 409 make no link and are not asked again within the TTL; an unknown host is never asked
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_handle_lookup_answers
+      description: The handle is sent percent-encoded to GET /sessions/{id}; 404 and 409 are answers (null); other errors are failures
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-link-rest.test.ts
+    - test_name: tlink_areq9_handle_shapes_do_not_take_paths_or_ids_away
+      description: (review finding) README.md:Some, Cargo.toml:dependencies and 0f5c77d1:running keep their path and id tokens; handles are recognized beside them
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq9_a_handle_shape_the_hub_does_not_know_takes_nothing_away
+      description: (review finding) On a listed host, a path, a multi-word host:label and a short id keep their links and the hub is not asked
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_hub_lookups_are_capped
+      description: (review finding) At most 4 handles of a row are asked of the hub
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_hub_answers_expire_and_hosts_share_one
+      description: (review finding) A hub answer expires after 60 s; spellings differing in host case share it
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_a_handle_loads_the_directory
+      description: (review finding) A row with a handle loads the session list when none has loaded
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_a_name_inside_an_unlisted_handle_is_not_its_link
+      description: (review finding) A window relaunched on another host: the hub's answer links, not the listed session with the same label
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+
+*** Outstanding Tasks
+    - Links appear on the real hub once it serves =handle= in list and single-session responses and percent-decodes the path segment before the handle lookup; the hub side moved to the session-handles session (a draft specs/Session-Handles.md, SH-AREQ1 to SH-AREQ6, ids not final). Cite its AREQ ids from TLINK-AREQ9 once confirmed.
+    - Hosted substrates will spell a handle =<qualifier>/<name>= (project, workspace or organization) and list it with =GET /api/v1/sessions?handle==. The terminal matcher recognizes only the home-fleet =<host>:<name>= form; the =/= form needs its own token rule (it collides with relative paths) and a TLINK amendment when that spec is approved.
+
+** Review findings (adversarial review, 2026-11-05)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M3
+   :END:
+
+*** Deliverables
+    - [x] Fleet fallback: a deleted file does not link; on direct sessions only changed files link (route answers for changed files only), recorded in the resolve-path issue
+    - [x] Session names never take over URLs or paths; bare spelling only for fleet-shaped labels
+    - [x] Code identifiers are not path candidates; at most 8 paths per row, 32 per list, 4 requests at once
+    - [x] A failure is held back 10 s, a request times out after 3 s, an answer naming nothing expires after 60 s
+    - [x] A reply for a redrawn row is dropped; canResolvePaths reads the focused session's own data
+    - [x] Indented diff headers, `_` before a URL, the chord on non-Latin layouts, Links… control off the grid
+    - [x] Spec amended (TLINK-AREQ1, 2, 4, 5, 6); at_snapshot gap recorded
+
+*** Verification
+    - test_name: tlink_areq2_a_failed_resolve_path_falls_back_without_a_retry_storm
+      description: resolve-path fails: the metadata check answers, redraws re-issue nothing, a failure is asked again only after the retry window
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq2_answers_that_name_nothing_expire
+      description: An answer naming nothing is asked again after its time to live
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq2_a_hung_request_times_out_and_does_not_hide_the_row
+      description: A request with no answer times out and the row keeps its other links
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq2_requests_are_capped_per_row_and_in_flight
+      description: A row resolves at most the per-row cap of paths, with at most the concurrency cap in flight
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq2_a_reply_for_a_redrawn_row_is_dropped
+      description: An answer for a row redrawn meanwhile yields no links
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq2_a_label_without_the_fleet_shape_never_links_bare
+      description: Repository names, paths, URLs and sentences named like a session do not link; @label and host:label do
+      status: passing
+      file: webui/shared/src/lib/session-link-directory.test.ts
+    - test_name: tlink_areq2_a_deleted_file_does_not_exist
+      description: Metadata of a deleted file is not an existing file
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-link-rest.test.ts
+
+*** Outstanding Tasks
+    - issues/2026-11-05-session-file-content-refuses-unchanged-files.org: an unchanged file cannot open read-only (server); the browser test follows changed files.
+    - issues/2026-11-05-resolve-path-indexes-the-hub-for-a-direct-session.org: relay resolve-path for direct sessions; honor at_snapshot.

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- local setup recovered; installer gap remains
+  :status: open -- local setup recovered; installer gap remains; also seen in a fresh workspace on m3 (2026-11-05)
   :recorded: 2026-11-04
   :observed_in: agent-harbor @ 3b2543e60daf43193726f7baf4c7a02cebfd34bb; local observation at unpublished b94864a95ff2d0fea55c3831ed43519e7c09cd1e
   :area: scripts/install-git-hooks.sh, .pre-commit-config.yaml, docs/contributors/how-to-fix-pre-commit-issues.md
@@ -66,6 +66,38 @@
   Open issues and available history were searched for =repro-local=,
   =prepare-hooks=, missing local chains, and Repro dispatchers; no existing
   matching issue was found.
+
+* Additional observation: a fresh workspace on m3 (2026-11-05)
+
+  Reported by voice-mgr for the voice campaign: in a fresh workspace on m3,
+  the pre-commit hook did not run agent-harbor's linters, because the
+  repository's own hook runner (prek's shim, chained as
+  =pre-commit.repro-local=) was not installed there. That is this defect, not
+  a new one, so it is recorded here rather than in a rival file; it belongs
+  in agent-harbor, not reprobuild-pm, because the dispatcher behaves as
+  specified (it runs =<hook>.repro-local= when there is one) and the step
+  that should create that file is agent-harbor's installer.
+
+  Measured on m3 on 2026-11-05 (read-only), in a workspace in the =repro=
+  layout (real =.git=, not a =.repo/= symlink) created 2026-11-02 19:48,
+  =~/ah/bg-packaging-m0-src= (agent-harbor at =4dce8b8ad=; =repro 0.2.19= on
+  PATH): =agent-harbor/.git/hooks/= holds =pre-commit= (the Reprobuild
+  dispatcher), =pre-commit.repro-managed=, =pre-push=,
+  =pre-push.repro-managed=, and no =pre-commit.repro-local= or
+  =pre-push.repro-local=. The dispatcher's local step is
+  =[ -x "$LOCAL_HOOK" ] || return 0= (=LOCAL_HOOK="$HOOK_DIR/pre-commit.repro-local"=),
+  so every commit there runs the Repro portion only and no prek hook, with
+  no message. By contrast =~/ah/session-migration/agent-harbor= on the same
+  host has =pre-commit.repro-local=.
+
+  At agent-harbor =agents= @ =f1836528bb=, =scripts/install-git-hooks.sh=
+  =main()= still takes the dispatcher branch (=ah_hooks_is_dispatcher
+  "$pre_commit_hook"= → =prek prepare-hooks=, =ah_hooks_reprobuild_handoff=,
+  return), and =ah_hooks_reprobuild_handoff= only re-chains a generated shim
+  that a hook manager already wrote; neither creates the absent local chain.
+  A workspace whose first hook setup is =repro hooks ensure --vcs= (every
+  fresh =repro= workspace) therefore never gets one, however often the dev
+  shell is entered.
 
 * Suggested direction
 

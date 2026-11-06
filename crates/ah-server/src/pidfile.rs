@@ -30,6 +30,14 @@ pub struct DaemonPidFile {
     pub acp_sock: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_manager_sock: Option<PathBuf>,
+    /// The commit the daemon's binary was built from, when the build embeds
+    /// one (`ah daemon status`, specs/Fleet-Observability.md § 4.2).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<String>,
+    /// The file the daemon logs to, when it logs to one; `None` for a daemon
+    /// that logs to stderr only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_file: Option<PathBuf>,
     /// The build channel and checkout id of the daemon that wrote the file
     /// ([Local-State-Channels.md § Runtime endpoints and the handshake](../../../specs/Local-State-Channels.md#runtime-endpoints-and-the-handshake)),
     /// stored flat as `"channel"` and `"checkout_id"`. A daemon writes its own
@@ -159,6 +167,33 @@ pub fn instance_lock_path(pid_file: &Path) -> PathBuf {
 #[derive(Debug)]
 pub struct DaemonInstanceLock {
     _file: fs::File,
+}
+
+impl DaemonInstanceLock {
+    /// Whether the lock file at `pid_file`'s instance-lock path is still the
+    /// file this lock is held on. `false` once that file is removed or
+    /// replaced: a daemon started then takes a lock of its own on the new
+    /// file, and this one no longer says whether a daemon is running.
+    /// Unix only (`true` elsewhere, where the identity cannot be compared).
+    pub fn still_at(&self, pid_file: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(held) = self._file.metadata() else {
+                return true;
+            };
+            match fs::metadata(instance_lock_path(pid_file)) {
+                Ok(current) => current.dev() == held.dev() && current.ino() == held.ino(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+                Err(_) => true,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid_file;
+            true
+        }
+    }
 }
 
 /// Take the daemon instance lock for `pid_file`, waiting until `deadline`.
@@ -374,6 +409,33 @@ pub fn is_pid_alive(pid: u32) -> bool {
 mod tests {
     use super::*;
 
+    /// A PID file an older daemon wrote, with no `commit` or `log_file`, still
+    /// reads, and its build identity is kept: `ah daemon status` then prints
+    /// `not reported` for the two (specs/Fleet-Observability.md § 4.2).
+    #[test]
+    fn an_older_daemons_pid_file_reads_without_commit_or_log_file() {
+        let older = r#"{"pid": 42, "version": "0.6.16", "started_at": "2026-11-05T00:00:00Z",
+            "control_sock": "/tmp/ah.sock", "channel": "release"}"#;
+        let parsed: DaemonPidFile = serde_json::from_str(older).expect("an older PID file reads");
+        assert_eq!(parsed.commit, None);
+        assert_eq!(parsed.log_file, None);
+        assert!(
+            parsed.build.is_some(),
+            "the build identity is kept: {parsed:?}"
+        );
+        // And a newer file round-trips its two fields.
+        let newer = DaemonPidFile {
+            commit: Some("3c6591578f8a".to_string()),
+            log_file: Some(PathBuf::from("/var/log/ah/daemon.log")),
+            ..parsed
+        };
+        let text = serde_json::to_string(&newer).unwrap();
+        let back: DaemonPidFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(back.commit.as_deref(), Some("3c6591578f8a"));
+        assert_eq!(back.log_file, Some(PathBuf::from("/var/log/ah/daemon.log")));
+        assert!(back.build.is_some(), "{text}");
+    }
+
     /// An exited, unreaped child is alive to a pid probe but is a zombie; once
     /// reaped it is neither. This is the state a daemon stopped by its own
     /// parent's child is in, which `ah session list`'s restart must treat as
@@ -413,6 +475,8 @@ mod tests {
             acp_sock: None,
             task_manager_sock: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         assert!(path.exists());
@@ -437,6 +501,8 @@ mod tests {
             acp_sock: None,
             task_manager_sock: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let parsed = read_pid_file(&path).unwrap();
@@ -463,6 +529,8 @@ mod tests {
             acp_sock: None,
             task_manager_sock: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let parsed = read_pid_file(&path).unwrap();
@@ -483,6 +551,8 @@ mod tests {
             acp_sock: Some(PathBuf::from("/tmp/acp.sock")),
             task_manager_sock: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let parsed = read_pid_file(&path).unwrap();
@@ -503,6 +573,8 @@ mod tests {
             acp_sock: None,
             task_manager_sock: Some(PathBuf::from("/tmp/task-manager.sock")),
             build: None,
+            commit: None,
+            log_file: None,
         };
         write_pid_file_atomic(&path, &contents).unwrap();
         let parsed = read_pid_file(&path).unwrap();
@@ -596,6 +668,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: Some(build.clone()),
+                commit: None,
+                log_file: None,
             };
             write_pid_file_atomic(&path, &contents).unwrap();
             let raw: serde_json::Value =

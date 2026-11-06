@@ -81,7 +81,7 @@ export type FooterShortcuts = {
  * cannot forget to pass it. Returns an empty object during SSR (no `window`),
  * where these refreshes do not run.
  */
-function currentRequestScope(): { tenantId?: string; projectId?: string } {
+export function currentRequestScope(): { tenantId?: string; projectId?: string } {
   if (typeof window === 'undefined') return {};
   const params = new URLSearchParams(window.location.search);
   const tenantId = params.get('org_id');
@@ -188,13 +188,18 @@ export class LiveStore {
    *
    * @returns Effect that completes when sessions are refreshed
    */
-  refreshSessions(): Effect.Effect<void, Error> {
+  refreshSessions(
+    params: { perPage?: number; status?: string } = {},
+  ): Effect.Effect<number, Error> {
     return Effect.gen(this, function* () {
       // Fetch sessions from API, scoped to the current page (see
       // `currentRequestScope`) — this clears and replaces local state, so an
-      // unscoped read would substitute the default tenant's sessions.
+      // unscoped read would substitute the default tenant's sessions. The
+      // newest `perPage` sessions (with `status`, only those) are kept; the
+      // server's total says how many there are in all.
       const response = yield* this.apiClient.listSessions({
-        perPage: 50,
+        perPage: params.perPage ?? 50,
+        ...(params.status ? { status: params.status } : {}),
         ...currentRequestScope(),
       });
 
@@ -209,6 +214,7 @@ export class LiveStore {
         };
         this.sessionMap.set(session.id, rec);
       }
+      return response.total ?? response.items.length;
     });
   }
 

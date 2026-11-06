@@ -1,0 +1,52 @@
+#+TITLE: The hub cannot identify a direct session's warmth surface because registrations carry no auth mode
+
+* Issue
+  :PROPERTIES:
+  :status: needs product decision
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor @ b69192bfa2 (agents)
+  :area: crates/ah-rest-api-contract/src/direct_sessions.rs (DirectSessionRegistration), specs/REST-Service/API.md (PUT /api/v1/sessions/{id}/direct), specs/Auto-Daemonization.md AD-AREQ6, specs/Inbox-Prioritization.md § Cache Warmth
+  :END:
+
+* Observed
+
+  Each Claude Code row in the warmth surface catalog names an
+  authentication mode: subscription or API key. The hub resolves the mode
+  from one of:
+  - the session's own endpoint;
+  - its serving credentials account in the hub's registry;
+  - the API-key variable the hub hands the agent.
+
+  A direct session registered by a fleet host has none of these on the
+  hub, so no catalog row matches it and its warmth is =unknown=, even once
+  its model is known
+  (issues/2026-11-05-a-direct-claude-code-session-registers-no-model-unless-ah-itself-is-given-model.org).
+
+* Why it is not simply sent
+
+  - specs/REST-Service/API.md says the registration "is everything the
+    server may learn of the session besides its events". AD-AREQ6 lists
+    the same fields. Neither includes an auth mode, a plan or an account.
+  - No spec forbids it either. The rule is a closed list, so adding a
+    field widens what a host discloses to its hub.
+  - The origin does not always know the mode. A host-home launch without
+    =--account= uses whatever login the agent finds (EnvironmentFallback),
+    and the presence of =CLAUDE_CODE_OAUTH_TOKEN= or =ANTHROPIC_API_KEY=
+    is not recorded.
+
+* Decision needed
+
+  1. May a registration carry the auth mode, for example
+     =authMode: subscription | api_key=?
+  2. May it also carry the plan and the plan state the catalog also keys
+     on, or must the hub learn those another way (for example from the
+     account-limits ledger)?
+  3. Which value does a launch that did not pick an account report:
+     none, or a mode inferred from the environment the agent sees?
+
+  When these are decided, the change is:
+  - one optional field on =DirectSessionRegistration= and in its
+    =identity()=, so that a change of mode registers the session again;
+  - the same field in the API.md and AD-AREQ6 lists;
+  - on the hub, the warmth tracker reads the field as the "serving
+    account" input.

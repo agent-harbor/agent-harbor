@@ -387,6 +387,12 @@ pub struct CredentialsConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub switching: Option<crate::llm_policy::CredentialSwitchingConfig>,
 
+    /// `[credentials.interventions]`: where the proxies may change an agent's
+    /// credential or identity; see
+    /// [`crate::llm_policy::CredentialInterventionsConfig`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interventions: Option<crate::llm_policy::CredentialInterventionsConfig>,
+
     /// `[credentials.selection]`: the per-account concurrency cap of the
     /// scored account selection; see
     /// [`crate::llm_policy::CredentialSelectionConfig`].

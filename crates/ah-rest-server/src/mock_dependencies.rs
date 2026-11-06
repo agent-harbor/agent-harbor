@@ -349,6 +349,9 @@ impl MockServerDependencies {
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: Default::default(),
+            reconnect_window: Default::default(),
+            runner_builds: Default::default(),
+            inbox: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -2232,6 +2235,9 @@ impl RealAgentDependencies {
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: Default::default(),
+            reconnect_window: Default::default(),
+            runner_builds: Default::default(),
+            inbox: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(

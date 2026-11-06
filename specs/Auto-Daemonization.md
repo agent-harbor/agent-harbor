@@ -81,7 +81,8 @@ demand, with the same lifecycle that `ah acp` already proves out**.
   is missing or stale. This keeps session inspection usable after daemon idle
   shutdown while preserving remote-first behavior for enrolled environments.
 - **Idle shutdown**: daemon exits after a configurable inactivity window
-  (default 24 h, matching today's `--idle-timeout` for ACP).
+  (`daemon.idle-timeout-secs`, default 24 h), and never while it holds an
+  active fleet enrollment (_Activity and idle shutdown_).
 - **Foreground agents**: agent processes (`ah claude`, `ah codex`,
   `ah agent start`, `ah acp client`, …) continue to run in the user's
   terminal, inherit its environment, and attach to the user's
@@ -103,8 +104,9 @@ demand, with the same lifecycle that `ah acp` already proves out**.
 - **Modes, not installs**: the service artifacts are laid down once by the
   installer/OS package; what the user chooses afterwards is which modes are
   live. The two that onboarding asks about — "start at startup" and "accept
-  remote tasks" — are a per-user registration and a data row respectively, so
-  neither costs a privilege prompt. See _Resident modes_ below.
+  remote tasks" — are a setting read by the always-installed startup service
+  and a data row respectively, so neither costs a privilege prompt. See
+  _Resident modes_ below.
 
 ## Non-goals
 
@@ -119,9 +121,10 @@ demand, with the same lifecycle that `ah acp` already proves out**.
   handled there ([Packaging.md](Packaging.md)). On-demand spawn remains the
   floor: a fresh install with every mode off still works the first time any
   `ah` command runs. What this spec adds is the **activation** of modes on
-  already-installed software — a per-user login registration and a data row,
-  neither of which is a system-wide LaunchDaemon, a root systemd unit, or a
-  privileged operation. See _Resident modes_ below.
+  already-installed software — the run-at-startup setting the per-user
+  startup service reads (registering that service where no installer did) and
+  a data row, none of which is a system-wide LaunchDaemon, a root systemd
+  unit, or a privileged operation. See _Resident modes_ below.
 - **Changing the REST contract.** This spec adds endpoints (AHR
   streaming) and clarifies who hosts them; it does not redesign
   [REST-Service/API.md](REST-Service/API.md).
@@ -573,46 +576,79 @@ that never itself waits for the child.
 
 ### Activity and idle shutdown
 
-The daemon's main loop is the same accept-vs-idle-timer
-`tokio::select!` already at
-[`acp.rs:1163–1184`](../crates/ah-cli/src/acp.rs):
+The per-user daemon — `ah server start --no-access-point-loop`, the argv both
+the on-demand spawn and the resident registration start — shuts itself down
+once it has been idle for `daemon.idle-timeout-secs`. That includes the
+per-user daemon the VM-session path starts with `--fleet-listen`: its fleet
+listener holds it up only while an executor is connected (below). Only the
+full `ah server start` (without `--no-access-point-loop`), the access point a
+self-hosted fleet's executors connect to, never idles out; an `--idle-timeout`
+given to it is ignored with a warning.
 
-```rust
-let idle = tokio::time::sleep(Duration::from_secs(idle_timeout_secs));
-tokio::pin!(idle);
-loop {
-    tokio::select! {
-        accepted = listener.accept()                => { /* reset idle, handle */ }
-        accepted = task_manager_listener.accept()   => { /* reset idle, handle */ }
-        accepted = acp_listener.accept()            => { /* reset idle, handle */ }
-        rest_event = rest_axum.recv()               => { /* reset idle, handle */ }
-        _ = &mut idle                               => { break; }
-    }
-}
-```
+**An enrolled daemon stays up.** While the daemon holds an **active fleet
+enrollment** — at least one `source = "auto"` row in its enrollment pool
+(_Automatic fleet enrollment_ below) whose connection loop is running and not
+paused; connecting, connected and reconnecting all count — it never idles out.
+A loop that has ended for good does not count, although its row stays: an
+identity the server refused with no recovery left, or a self-enrollment the
+tenant's policy withholds. Otherwise one refusal would keep the daemon up for
+ever.
+That enrollment is the user's statement that work may be placed on this
+machine (the "Accept remote tasks" mode, _The mode matrix_), and a daemon that
+idled out would take the machine out of the user's fleet without anyone asking.
+When the last active enrollment ends (`ah logout`, `ah server remote-tasks
+disable`, a refusal the daemon cannot recover from), the
+daemon is subject to the timer again, and the window starts in full at that
+moment. _Approved by the product owner on 2026-11-04 ("Enrolled stays up"),
+replacing the earlier rule that the daemon idled out after 24 h even while
+enrolled._
 
-**What counts as activity** (any one resets the timer to a fresh
-`idle_timeout_secs`):
+**What counts as activity.** The daemon is idle only while **none** of the
+following holds, and the timer restarts a full `daemon.idle-timeout-secs`
+window when the last of them ends:
 
-- A new connection on any of the four endpoints.
-- A REST request received (including SSE keep-alive ticks from a
-  long-lived tray client).
-- A foreground agent reporting via `task_manager_sock`.
-- An active recording write.
+- An open connection on any of its IPC endpoints (control, task-manager, ACP),
+  from accept until it closes. This covers a foreground agent reporting via
+  `task_manager_sock` and the recording writes it makes.
+- A REST request, from its arrival until its response body has been sent or
+  dropped. A long-lived SSE subscription (the tray's, the WebUI's) therefore
+  counts for as long as it is open. A request upgraded to a WebSocket (an ACP
+  connection, a session terminal, a fleet terminal relay, a noVNC view) counts
+  until the WebSocket closes, not only until its `101` response.
+- A session the daemon's own REST executor launched whose agent process is
+  still running. A session whose process has exited, or whose owner task
+  failed, does not count while it waits to be cleaned up. Those sessions end
+  with the daemon (_Graceful shutdown_), so idling out under them would end
+  them.
+- An executor its fleet listener tracks short of `Reaped`: connected, or
+  `Lost` and inside its reattach window (Executor-Enrollment.md §6.7.1). A VM
+  session's in-VM executor is one, so a live VM session holds the daemon up.
+  Fleet traffic never touches the IPC sockets or the REST middleware, so it
+  needs this hold of its own.
+- An active fleet enrollment (above).
 
-**Default timeout**: 86 400 s (24 h), matching ACP today
-([`acp.rs:184`](../crates/ah-cli/src/acp.rs)). Configurable via
-`daemon.idleTimeoutSecs` (Configuration.md key, see
-[Configuration.md](Configuration.md)). The right _policy_ default
-(short timeout, infinite, or split-tier) depends on the daemon's
-measured resident-set size — see _Memory footprint and idle
-strategy_ below.
+REST counts in its own right because REST traffic never touches the IPC
+sockets. A daemon that timed only its IPC accepts once removed its PID file
+while a review's observers were polling its sessions over REST, so for a time a
+REST-enabled daemon did not idle out at all; the rule above restores idle
+shutdown without losing that guarantee.
+
+**Timeout.** `daemon.idle-timeout-secs` ([Configuration.md](Configuration.md)),
+read when the daemon starts from the host's own configuration layers (system,
+user, environment), never from a workspace or repository the daemon's working
+directory is in: the daemon is shared by every client on the host. Default
+86 400 s (24 h), matching ACP ([`acp.rs`](../crates/ah-cli/src/acp.rs)); `0`
+disables idle shutdown. The hidden `--idle-timeout <SECS>` flag of
+`ah server start` overrides it for one process (`ah acp --idle-timeout`
+forwards it when given; tests use it for short windows). The right _policy_
+default (short timeout, infinite, or split-tier) depends on the daemon's
+measured resident-set size — see _Memory footprint and idle strategy_ below.
 
 **GUI behavior**: the Electron tray (
 [Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) §_Data source_) holds a
-long-lived SSE subscription to the daemon. Each SSE event (or
-keep-alive ping) resets the idle timer, so the daemon stays warm as
-long as the GUI is open. This is the desired interaction.
+long-lived SSE subscription to the daemon. That open subscription is
+activity, so the daemon stays warm as long as the GUI is open. This is the
+desired interaction.
 
 ### Graceful shutdown
 
@@ -652,6 +688,61 @@ from a terminal; sessions the daemon launched itself through its REST
 executor are bound to its lifetime and end with any daemon exit, graceful,
 watchdog-cut or forced.
 
+### Test-run binding
+
+A daemon started on demand is detached and, by default, effectively never
+idles out, so a daemon a **test** caused outlives the test unless something
+stops it. Harness `Drop`s and watchdogs stop some of them; none of them runs
+when the test run itself is killed (a session's command timeout, the OOM
+killer), and a test whose harness has no such hook stops nothing. On
+2026-11-05 a shared host had 133 debug daemons, each hours older than its
+test, polling the host's ZFS until it melted
+(`issues/2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host.org`).
+So the daemon binds itself to its test run
+(`crates/ah-cli/src/daemon/test_run_binding.rs`), independent of any harness:
+
+- **Owner.** `scripts/run-test-suite.sh` exports its own identity:
+  `AH_TEST_SUITE_RUN_ID`, `AH_TEST_SUITE_OWNER_PID` and
+  `AH_TEST_SUITE_OWNER_START_TIME` (on Linux the kernel start time in clock
+  ticks, field 22 of `/proc/<pid>/stat`; elsewhere the start time `ps` reports). Every test
+  process inherits it, and the spawner passes it on to the daemon (its
+  environment sanitization strips only recorder-scoped variables). A daemon
+  whose environment holds a well-formed owner pid and start time polls that
+  process once a second and shuts down once it is gone, is a zombie, or its
+  pid names a process with another start time. Nothing in the suite has to run
+  for this, so it holds when the suite is `SIGKILL`ed. Without `/proc` only the
+  pid's existence is checked: a reused pid keeps a daemon alive longer, never
+  ends one wrongly.
+- **Home.** Under the test harness only (`NEXTEST` or `AH_TEST_HARNESS` in
+  the environment, `ah_domain_types::test_harness::under_test_harness`), the
+  daemon also polls its `AH_HOME` and the directory holding its PID file, and
+  shuts down once one of them, having existed, is removed. A test that ends
+  normally drops its temporary home, and its daemon goes with it while the
+  suite runs on. A directory is watched only from the first poll that finds
+  it, so a daemon that creates its home is not taken for one whose home went
+  away.
+
+The shutdown is the graceful one above, entered as if a signal had arrived
+(its reason is logged as `test-run owner gone` or `test home removed`). The
+watch is armed at the start of the daemon's run, before its slow startup steps;
+a daemon that has still not shut down 30 seconds after the release (one stuck
+in its startup, before it awaits its shutdown arm) ends with `_exit`. Without
+the owner variables and outside the test harness nothing is watched: a
+production daemon's lifetime is unchanged.
+
+Two rules keep the binding effective. A test that scrubs its child's
+environment of `AH_*` variables keeps `AH_TEST_SUITE_*`. And a daemon of the
+run that is still running when the suite command ends outlived its test while
+its home stayed: `scripts/check-test-daemons.sh`, run by `run-test-suite.sh`
+before its process cleanup, finds such daemons by this run's
+`AH_TEST_SUITE_RUN_ID` in `/proc/<pid>/environ` (never by path), waits a
+grace period (`AH_TEST_DAEMON_GRACE_SECONDS`, default 35: long enough for a daemon
+released just before the suite ended to finish its shutdown or `_exit`), prints each
+survivor (pid, start, test, `AH_HOME`, command line), stops it, and fails the
+run even when every test passed. Separately, a daemon under the test harness
+runs no host-wide ZFS pass unless its test asks for one
+([FS-Snapshots-Overview.md § Tests never reach a real dataset](FS-Snapshots/FS-Snapshots-Overview.md#tests-never-reach-a-real-dataset)).
+
 ## Foreground agents and the executor-enrollment analogy
 
 ### The two-process model
@@ -666,7 +757,7 @@ daemon what an enrolled executor is to a remote server.
 | Coordinator → worker control               | QUIC streams ([Multi-OS Testing](Multi-OS-Testing.md) §_Connectivity Layer_) | `TaskManagerMessage::InjectInput`, `Signal`, … (already in [`task_manager_wire.rs:23–47`](../crates/ah-core/src/task_manager_wire.rs)) |
 | Worker → coordinator events                | Heartbeats + RPC ([Executor-Enrollment.md](Executor-Enrollment.md))          | `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize` / `ExitStatus`                                                            |
 | Worker keeps host's environment            | Yes, the executor inherits the host's PATH/env                               | Yes, the agent inherits the terminal's PATH/env                                                                                        |
-| Coordinator is short-lived without workers | Server stays up serving REST                                                 | Daemon stays up; idles out after timeout                                                                                               |
+| Coordinator is short-lived without workers | Server stays up serving REST                                                 | Daemon stays up; idles out after timeout unless enrolled                                                                               |
 
 The coordinator → worker direction is a session's interactive input, so only
 the session's own recorder may carry it. No socket a recorder registers on is
@@ -837,7 +928,28 @@ reconnect, so it decides in this order:
    before the mark existed reads as ended by its `stopped`.
 
 The disconnect marker is owed when the session's _last_ recorder
-connection closes, whichever of the two registered last.
+connection closes, whichever of the two registered last. A daemon whose
+shutdown has begun owes none, unless the session's agent exit is recorded.
+A session with a recorded exit has ended, so its marker is still written:
+a hot-upgrade successor runs no startup reconciliation and would leave it
+`running`. Any other recorder that loses its connection then loses it
+because the daemon goes away, not because its session ended.
+
+The next daemon decides about such a session. A daemon starting outside a
+hand-over decides by steps 1 to 3, which mark its stop so the returning
+recorder adopts it. A hot-upgrade successor leaves it `running` until its
+recorder registers again or a later daemon start reconciles it.
+
+The daemon flags its aggregator when the shutdown sequence starts, and
+also when an embedding process drops the daemon without running the
+sequence. A marker scheduled before that point and due after it follows
+the same rule.
+
+_Amended 2026-11-05 (issue
+`2026-11-04-a-returning-recorder-no-longer-gets-its-session-adopted-back-to-running`):
+a daemon whose shutdown ran longer than the 2 s marker grace stopped its
+own live sessions on the way out, and the successor then could not adopt
+them._
 
 ### Event writer lifetime
 
@@ -1273,8 +1385,10 @@ through `redact_secrets`.
   Adoption): `session_id`, `stopped_ms_ago`.
 - `upstream_server_reconnect_failed` (WARN) once per failure streak, when
   a server's connection goes down or its first attempt fails: `server`,
-  `failures`, `error`; its repeats at DEBUG, and no periodic re-WARN while
-  the server stays offline. `upstream_server_online` (INFO) when it
+  `failures`, `error`; its repeats at DEBUG, except that while the server
+  stays offline it is warned again at the first failed attempt at least
+  10 minutes (`offline_report_interval`) after the last WARN, with
+  `outage_ms` ([Fleet-Observability.md](Fleet-Observability.md) FOBS-AREQ14). `upstream_server_online` (INFO) when it
   connects: `server`, `protocol`, `recovered` (whether it ends a streak),
   `outage_ms` and `failures`.
 
@@ -1290,7 +1404,9 @@ sensible — owner of the machine's membership in the user's fleet.
 
 **Rule:** while the daemon is running and a platform session exists for a server
 (established by `ah login`), the daemon keeps this host enrolled as an executor
-of that server. The enrollment comes up with the daemon and goes away with it.
+of that server. The enrollment comes up with the daemon and goes away with it,
+and while it is active the daemon does not idle out (_Activity and idle
+shutdown_).
 The full mechanism — self-minted bootstrap token, stable device identity,
 `source = "auto"` rows, the `executor.self_enroll` permission, and the presence
 semantics for a machine that sleeps — is normative in
@@ -1350,18 +1466,20 @@ one row per enrollment across both owners.
 
 Agent Harbor's background process is **not** something onboarding installs. The
 service artifacts are laid down once, by the installer or the OS package, using
-the privileges that step already has. What onboarding (and the GUI settings, and
-the CLI) toggles afterwards is **which modes of that already-installed software
-are live**. Every toggle below is a data change plus, at most, a per-user
-registration; none of them prompts for a password, and none of them re-runs an
-installer.
+the privileges that step already has; that includes the per-user startup
+service, which installing Agent Harbor always registers
+([Packaging.md](Packaging.md) § _Installed Services vs. Activated Modes_). What
+onboarding (and the GUI settings, and the CLI) toggles afterwards is **which
+modes of that already-installed software are live**. Every toggle below is a
+data change plus, at most, a per-user registration; none of them prompts for a
+password, and none of them re-runs an installer.
 
 Three scopes, with different owners:
 
 | Scope                                                                                                   | Installed by                                                                                                                                                                                      | Activated by                                                         | Needs privilege?                 |
 | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | -------------------------------- |
 | **System services** (`ah-fs-snapshots-daemon`; on VM images `ah-bootstrap`, the enrollment-daemon unit) | Installer / OS package, shipped **inactive** where activation is a policy choice ([Packaging.md](Packaging.md), [Executor-Enrollment.md §2.3.2](Executor-Enrollment.md#232-nixos-specific-notes)) | `systemctl enable`, `launchctl bootstrap`, `ah enroll daemon enable` | Yes — paid once, at install time |
-| **Per-user resident registration** (LaunchAgent / `systemd --user` unit / `HKCU\…\Run` entry)           | Written by AH itself, because writing into the user's own login items needs no privilege                                                                                                          | `ah server autostart enable`                                         | **No**                           |
+| **Per-user startup service** (LaunchAgent / `systemd --user` unit / `HKCU\…\Run` entry)                 | The installer (Nix modules, packages), or AH itself where no installer did, because writing into the user's own login items needs no privilege                                                    | `daemon.autostart` (`ah server autostart enable`)                    | **No**                           |
 | **Data-only modes** (fleet enrollment rows, hotkey bindings, always-on voice)                           | Nothing — these are rows in `enrollments.toml` and config keys                                                                                                                                    | `ah server remote-tasks`, Tier-1 settings                            | **No**                           |
 
 That split is why onboarding can offer meaningful switches without ever showing
@@ -1370,13 +1488,13 @@ are per-user registrations and configuration.
 
 ### The mode matrix
 
-| Mode                       | What it means                                                                                                                          | Default                                                        | Off behavior                                                                      |
-| -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------- |
-| **On-demand**              | Any `ah` command spawns the daemon if it is not up                                                                                     | Always on; not a toggle                                        | n/a — this is the floor, and it is why a fresh install works with nothing enabled |
-| **Start at startup**       | The per-user resident registration is active, so the daemon (and the Tier-1 launcher / tray it hosts) comes up without the user asking | **On** after onboarding                                        | Pure on-demand: the daemon appears when used and idles out                        |
-| **Accept remote tasks**    | The daemon keeps an automatic enrollment live with the server the user is signed in to, so work can be placed here                     | **On** after onboarding, when signed in                        | Signed in, fleet visible and reachable, but this machine contributes no capacity  |
-| **Quick-launch shortcuts** | Global hotkeys for the coding-task and web-chat launchers                                                                              | Per [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md) | Launcher reachable from the tray and CLI only                                     |
-| **Always-on voice**        | Leader-keyword listening                                                                                                               | **Off** (explicit opt-in, with its own footprint gate)         | Hold-to-talk still available                                                      |
+| Mode                       | What it means                                                                                                                           | Default                                                        | Off behavior                                                                      |
+| -------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| **On-demand**              | Any `ah` command spawns the daemon if it is not up                                                                                      | Always on; not a toggle                                        | n/a — this is the floor, and it is why a fresh install works with nothing enabled |
+| **Start at startup**       | `daemon.autostart` is on, so the startup service brings the daemon (and the Tier-1 launcher / tray it hosts) up without the user asking | **On** after onboarding                                        | On demand: appears when used; idles out unless enrolled                           |
+| **Accept remote tasks**    | The daemon keeps an automatic enrollment live with the server the user is signed in to, so work can be placed here                      | **On** after onboarding, when signed in                        | Signed in, fleet visible and reachable, but this machine contributes no capacity  |
+| **Quick-launch shortcuts** | Global hotkeys for the coding-task and web-chat launchers                                                                               | Per [Slint-Tier1-Launcher-PRD.md](Slint-Tier1-Launcher-PRD.md) | Launcher reachable from the tray and CLI only                                     |
+| **Always-on voice**        | Leader-keyword listening                                                                                                                | **Off** (explicit opt-in, with its own footprint gate)         | Hold-to-talk still available                                                      |
 
 The first four rows are genuinely independent, and the interesting combinations
 are real:
@@ -1385,10 +1503,12 @@ are real:
   ready for local work and shows its own sessions in the dashboard, but that
   nobody's scheduler may place work on. A common preference for a personal
   machine on a metered connection or a battery.
-- _Start at startup off, accept remote tasks on_ — the machine contributes
-  capacity while the user is actively working and disappears from the fleet
-  when the daemon idles out. Honest, and occasionally exactly what someone
-  wants on a shared desk.
+- _Start at startup off, accept remote tasks on_ — the machine joins the
+  fleet the first time the user runs `ah` after signing in to the computer,
+  and stays in it until the daemon stops (a reboot, signing out of the
+  computer, `ah logout`): an enrolled daemon does not idle out (_Activity and
+  idle shutdown_). Honest, and occasionally exactly what someone wants on a
+  shared desk.
 
 ### The two choices onboarding presents
 
@@ -1403,6 +1523,11 @@ pre-checked, on one screen ([User-Onboarding.md](User-Onboarding.md)):
 > Adds this computer to your fleet on agent-harbor.com, so you can start and
 > attach to agent sessions here from the web dashboard or from another machine.
 > Only you can do this, until you choose to share the computer with a team.
+
+☐ Planned (MN-Q13, approved 2026-11-03 by Zahary Karadjov): a later onboarding
+step, the one that names the Manager, also offers always-on voice, unchecked
+([User-Onboarding.md → Manager Name and Voice Setup](User-Onboarding.md#manager-name-and-voice-setup)).
+It is not part of this screen, and the two questions above are unchanged.
 
 The second checkbox is the fleet-enrollment mode. Its wording is deliberate and
 worth stating as a requirement rather than leaving to whoever writes the string:
@@ -1433,25 +1558,76 @@ ah server autostart enable|disable|status        # start at startup
 ah server remote-tasks enable|disable|status     # accept remote tasks
 ```
 
-Per-platform registration for `autostart`, reusing the three backends that
-`crates/ah-background/src/autostart.rs` already implements for the Tier-1 launcher
-rather than growing a fourth:
+**Run at startup is a setting, not a registration** (product-owner decision of
+2026-11-04). The per-user startup service is always registered: by the
+installer ([Packaging.md](Packaging.md) § _Installed Services vs. Activated
+Modes_), or, where no installer did, by the first `ah server autostart enable`
+or `disable`. One user setting, `daemon.autostart`
+([Configuration.md](Configuration.md)), decides what the service does when it
+starts. The service runs `ah server start --no-access-point-loop --at-startup`,
+and `--at-startup` reads the setting before anything else:
 
-| Platform | Mechanism                                                                                                                                                                                         |
-| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| macOS    | `~/Library/LaunchAgents/<label>.plist` + `launchctl bootstrap gui/<uid>`, `RunAtLoad`                                                                                                             |
-| Linux    | `systemd --user` unit under `$XDG_CONFIG_HOME/systemd/user/` + `systemctl --user enable --now`; `loginctl enable-linger` is _explained_, never applied, since lingering is a system policy change |
-| Windows  | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` (no UAC prompt, unlike an SCM service)                                                                                                       |
+- **Off** (the default on a machine that never ran onboarding): the service
+  exits with status 0 at once. It takes no instance lock, binds nothing and
+  enrolls nothing. The supervisor counts the exit as a success and does not
+  restart it; on Linux the unit ends `inactive`. Nothing runs until the user
+  launches the app or an `ah` command, which spawns a daemon on demand as it
+  always does.
+- **On**: the service starts the daemon, which enrolls the machine
+  (_Automatic fleet enrollment_) when a platform session exists and
+  `daemon.accept-remote-tasks` allows it.
 
-On Linux the unit is started at once, and at every login, whether or not an
-on-demand daemon is already running. Beside a running daemon its own daemon
-finds the instance lock held and exits with status 3
-([CLI/server.md](CLI/server.md) § `ah server start`), which the unit lists in
-`SuccessExitStatus=`: the unit ends inactive instead of restarting in a loop,
-and the running daemon keeps serving. When that daemon later idles out or
-stops, the unit is not started again until the next login; the next `ah`
-command spawns a daemon on demand, as it would with the mode off. A unit
-written without that status reads stale, so the daemon's self-heal rewrites
+`ah login` does not change the setting: signing in is a separate gesture from
+choosing to run at startup.
+
+The user changes the setting at any time, from the GUI or TUI settings or the
+CLI, and the change takes effect without reinstalling anything:
+
+- `ah server autostart enable` sets `daemon.autostart = true`, registers the
+  startup service if no registration exists yet (or rewrites a stale one that
+  AH registered), and starts the service now **unless a daemon is already
+  running**, in which case that daemon keeps serving and the service starts
+  at the next login.
+- `ah server autostart disable` sets `daemon.autostart = false`, registers the
+  service the same way if no registration exists yet, and leaves it
+  registered. It does not stop a running daemon, which idles out as any
+  on-demand daemon does; at the next login the service exits without starting
+  one.
+
+A registration whose environment names an installer
+(`AH_STARTUP_SERVICE_MANAGER`, [Packaging.md](Packaging.md)) belongs to that
+installer: `enable` and `disable` change only the setting, and neither they
+nor the daemon's self-heal rewrite or remove it.
+
+Per-platform registration, one identity on every channel and reusing the
+backends `crates/ah-background/src/autostart.rs` already implements for the
+Tier-1 launcher rather than growing a fourth:
+
+| Platform | Mechanism                                                                                                                                                                                                                                                                                                                                                                                         |
+| -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| macOS    | LaunchAgent `com.agent-harbor.daemon` in `~/Library/LaunchAgents` + `launchctl bootstrap gui/<uid>`, `RunAtLoad`, `KeepAlive = { SuccessfulExit = false; }`, `ThrottleInterval` 300 s                                                                                                                                                                                                             |
+| Linux    | `systemd --user` unit `agent-harbor-daemon.service` (under `$XDG_CONFIG_HOME/systemd/user/`, or a system-wide user-unit directory when the NixOS module installs it), `WantedBy=default.target`, `Restart=on-failure`, `SuccessExitStatus=3`, `StartLimitIntervalSec=300`, `StartLimitBurst=5`; `loginctl enable-linger` is _explained_, never applied, since lingering is a system policy change |
+| Windows  | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Agent Harbor` (no UAC prompt, unlike an SCM service)                                                                                                                                                                                                                                                                                  |
+
+At every login the service starts whether or not an on-demand daemon is
+already running. Beside a running daemon, with the setting on, its daemon finds
+the instance lock held and, being the startup service, exits with status 0
+rather than the 3 an on-demand start reports ([CLI/server.md](CLI/server.md)
+§ `ah server start`). Every deliberate end of the service is thus a success:
+the unit's `Restart=on-failure` and the LaunchAgent's
+`KeepAlive = { SuccessfulExit = false; }` restart it only after a failure,
+and the running daemon keeps serving. A configuration that cannot be loaded
+counts as the setting off, so it exits 0 too. A start that fails for any
+other reason is retried within bounds: at most five starts in five minutes on
+systemd, and no more often than every five minutes on launchd, which has no
+start limit. The unit also lists 3 in
+`SuccessExitStatus=`, for registrations an earlier release wrote. When that daemon later idles out
+or stops, the service is not started again until the next login; the next
+`ah` command spawns a daemon on demand. A registration AH wrote without that
+status, or without `--at-startup`, reads stale, so the next `enable`,
+`disable` or daemon self-heal rewrites it. The self-heal registers the
+rewritten service for the next login without starting it: the daemon running
+the heal is the one serving, and a start would only put the service beside
 it.
 
 Four properties are non-negotiable:
@@ -1464,18 +1640,23 @@ Four properties are non-negotiable:
 - **Idempotent and self-healing.** Enabling twice is a no-op; a registration
   pointing at a stale binary path (after an upgrade or a new Nix generation) is
   rewritten in place on the next `enable` or daemon start.
-- **Honest status.** `status` reports what the platform supervisor actually
-  says, not what AH last wrote — a registration removed behind AH's back reads
-  `disabled`, and a machine whose package never shipped a resident unit reads
-  `unmanaged`.
+- **Honest status.** `status` reports the setting and, separately, what the
+  platform supervisor actually says, not what AH last wrote — a registration
+  removed behind AH's back reads `disabled`, a machine whose package never
+  shipped a resident unit reads `unmanaged`, a registration an installer owns
+  names that installer, and a service whose last run failed says so, with the
+  supervisor's result and exit status.
 - **Off is a supported configuration, not a degraded one.** With both toggles
   off, every local feature still works through on-demand spawn. Nothing in the
   product may treat "off" as an error state to nag about.
 
-`autostart` is orthogonal to `daemon.idleTimeoutSecs`: a machine may start the
-daemon at login and still let it idle out, in which case the executor goes
-offline and any `ah` command (or an incoming dispatch, per the socket-activation
-path in [REST-Service/API.md](REST-Service/API.md)) brings it back.
+`autostart` is orthogonal to `daemon.idle-timeout-secs`: a machine may start
+the daemon at login and still let it idle out once it holds no active fleet
+enrollment. While "accept remote tasks" keeps an enrollment live the daemon
+does not idle out (_Activity and idle shutdown_), so the executor stays online.
+A daemon that has idled out is brought back by any `ah` command (or an incoming
+dispatch, per the socket-activation path in
+[REST-Service/API.md](REST-Service/API.md)).
 
 ## Tray-icon data feed
 
@@ -1543,7 +1724,7 @@ user-visible cold-start latency on the next CLI invocation.
 
 In this regime:
 
-- `daemon.idleTimeoutSecs` defaults to `0` (never idle-shut down)
+- `daemon.idle-timeout-secs` defaults to `0` (never idle-shut down)
   rather than 24 h. Users who want a hard timeout set it
   explicitly.
 - The tray icon is **visually hidden** — not the daemon process —
@@ -1629,8 +1810,9 @@ worker or in Tier-2, not silently inflate the always-resident launcher.
 #### Tier 2 — the _full daemon_ (spawned on demand)
 
 Identical lifecycle to _Daemon lifecycle_ above: spawned on demand,
-idles out (here a short timeout, e.g. 5–15 minutes, makes sense
-because tier 1 covers the gap). Hosts the TaskManager, REST/SSE,
+idles out unless it holds an active fleet enrollment (here a short
+timeout, e.g. 5–15 minutes, makes sense because tier 1 covers the
+gap). Hosts the TaskManager, REST/SSE,
 ACP gateway, recording aggregator, and live tray data feed.
 Foreground agents and the GUI Electron app continue to talk to
 tier 2; tier 1 is invisible to them.
@@ -1889,9 +2071,12 @@ inherits. The new spec inherits and extends those tests:
   server, assert `ah task` still runs a local session to completion and that
   the enrollment failure is visible in `ah enroll status` and nowhere else.
 - **Resident modes**: `ah server autostart enable` then `status` reports
-  `enabled` and names a per-user registration; the registration's program path
-  is rewritten after the binary moves; `disable` removes it and `status`
-  reports `disabled`. `ah server remote-tasks disable` drops the automatic
+  `run_at_startup: true`, `enabled`, and names a per-user registration; the
+  registration's program path is rewritten after the binary moves; `disable`
+  sets `run_at_startup: false` and leaves the registration in place, and the
+  service's own `ExecStart` then exits 0 without starting a daemon, while with
+  the setting on it brings a daemon up and keeps it running.
+  `ah server remote-tasks disable` drops the automatic
   enrollment while leaving the platform session, credential sync, and
   cross-machine attach working. No step in either command prompts for
   elevation, and with both modes off every local feature still works through
@@ -1983,3 +2168,5 @@ inherits. The new spec inherits and extends those tests:
 - [`crates/ah-cli/tests/daemon_discovery.rs`](../crates/ah-cli/tests/daemon_discovery.rs): Automatic daemon spawning upon stale or missing socket discovery
 - [`crates/ah-server/tests/readiness_handshake.rs`](../crates/ah-server/tests/readiness_handshake.rs): Daemon socket readiness and startup handshake verification
 - [`crates/ah-cli/tests/daemon_installed_version_activation.rs`](../crates/ah-cli/tests/daemon_installed_version_activation.rs): Package manager version activation and hot handoff
+- [`crates/ah-cli/tests/daemon_test_run_binding.rs`](../crates/ah-cli/tests/daemon_test_run_binding.rs): A daemon an `ah` command auto-starts under the test harness ends when its test-run owner is `SIGKILL`ed and when its test home is removed; outside the harness it does neither (§ Test-run binding)
+- [`crates/cargo-test-catalog/tests/check_test_daemons.rs`](../crates/cargo-test-catalog/tests/check_test_daemons.rs): The suite guard names and stops a daemon of its own run that outlived its test, fails, and leaves other runs' daemons alone

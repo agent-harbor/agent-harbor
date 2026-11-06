@@ -279,6 +279,12 @@ pub fn record_recorder_process(recordings_dir: &Path, session_id: &str, pid: u32
     Ok(())
 }
 
+/// The key of a runner's activation-store live reference that holds its
+/// [`RecorderProcess::start_ticks`], so a reader can tell the runner from a
+/// process that reuses its pid after it is killed (`specs/Live-Upgrades.md`
+/// § Defects, "Stale runner references").
+pub const RUNNER_PROCESS_START_TICKS: &str = "process_start_ticks";
+
 /// Whether the recorder last recorded for `session_id` still runs. No record,
 /// an unreadable one, or an unsafe id: no.
 pub fn recorded_recorder_alive(recordings_dir: &Path, session_id: &str) -> bool {

@@ -1,0 +1,842 @@
+{
+  "data": {
+    "r0": {
+      "dev": {
+        "compare": {
+          "aheadBy": 25,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "8f61b1e20a2793f17ea903705ac6915b120186e2"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "target": {
+              "oid": "8f61b1e20a2793f17ea903705ac6915b120186e2",
+              "committedDate": "2026-11-04T08:22:34Z"
+            },
+            "toDev": {
+              "behindBy": 25
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 11,
+            "headRefName": "agents-to-dev-2026-10-03",
+            "state": "CLOSED",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/codetracer-php-recorder/pull/11",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 10,
+            "headRefName": "relock/committed-develop-set",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T16:49:15Z",
+            "url": "https://github.com/metacraft-labs/codetracer-php-recorder/pull/10",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 9,
+            "headRefName": "fix/ci-writer-artifacts",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T10:18:25Z",
+            "url": "https://github.com/metacraft-labs/codetracer-php-recorder/pull/9",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 8,
+            "headRefName": "ci/cancel-superseded-pr-runs",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T23:20:11Z",
+            "url": "https://github.com/metacraft-labs/codetracer-php-recorder/pull/8",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 7,
+            "headRefName": "ci/remove-agents-branch-ci",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T01:30:39Z",
+            "url": "https://github.com/metacraft-labs/codetracer-php-recorder/pull/7",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r1": {
+      "dev": {
+        "compare": {
+          "aheadBy": 1,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "c14fb5ef6cb3b3b1950c8adf42489ec6fa12439e"
+        }
+      },
+      "a2d": {
+        "nodes": []
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 16,
+            "headRefName": "agents-to-dev-2026-11-04",
+            "state": "MERGED",
+            "mergedAt": "2026-11-04T04:14:51Z",
+            "url": "https://github.com/metacraft-labs/codetracer-polkavm-recorder/pull/16",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 15,
+            "headRefName": "relock/trace-format-call-stream",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T16:47:46Z",
+            "url": "https://github.com/metacraft-labs/codetracer-polkavm-recorder/pull/15",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 14,
+            "headRefName": "relock/committed-develop-set",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T15:57:21Z",
+            "url": "https://github.com/metacraft-labs/codetracer-polkavm-recorder/pull/14",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 13,
+            "headRefName": "fix/ct-print-tests-and-rustup-proxies",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T11:12:13Z",
+            "url": "https://github.com/metacraft-labs/codetracer-polkavm-recorder/pull/13",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 12,
+            "headRefName": "ci/cancel-superseded-pr-runs",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T23:20:18Z",
+            "url": "https://github.com/metacraft-labs/codetracer-polkavm-recorder/pull/12",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r2": {
+      "dev": {
+        "compare": {
+          "aheadBy": 2,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "f0b9b6f49a686ddbdaf9cbb1b5f23b0af6e80d9b"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-13",
+            "target": {
+              "oid": "85c50a475e2a30e87b2765f24478aedd570b0f45",
+              "committedDate": "2026-10-13T09:35:41Z"
+            },
+            "toDev": {
+              "behindBy": 1
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": []
+      }
+    },
+    "r3": {
+      "dev": {
+        "compare": {
+          "aheadBy": 47,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "f44880f3ad12d6f4b9b914f1a204f323b15ee61b"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "target": {
+              "oid": "43862dc1787c63b9876964ad22a5bf874e1eb489",
+              "committedDate": "2026-11-04T02:37:38Z"
+            },
+            "toDev": {
+              "behindBy": 46
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 103,
+            "headRefName": "relock/committed-develop-set",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T15:57:27Z",
+            "url": "https://github.com/metacraft-labs/codetracer-python-recorder/pull/103",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 102,
+            "headRefName": "ci/windows-trace-format-ref",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T12:20:13Z",
+            "url": "https://github.com/metacraft-labs/codetracer-python-recorder/pull/102",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 101,
+            "headRefName": "fix/count-toplevel-root",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T10:55:54Z",
+            "url": "https://github.com/metacraft-labs/codetracer-python-recorder/pull/101",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 100,
+            "headRefName": "ci/cancel-superseded-pr-runs",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T23:20:25Z",
+            "url": "https://github.com/metacraft-labs/codetracer-python-recorder/pull/100",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 99,
+            "headRefName": "ci/rc4-runs-on-capability-labels",
+            "state": "MERGED",
+            "mergedAt": "2026-09-20T09:56:29Z",
+            "url": "https://github.com/metacraft-labs/codetracer-python-recorder/pull/99",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r4": {
+      "dev": {
+        "compare": {
+          "aheadBy": 17,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "6b1a6e7afcb6bff62efde13f7ed49a8473c391ff"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-11-04",
+            "target": {
+              "oid": "6c1a64e47d638dbe8d735191b122a81d22b01933",
+              "committedDate": "2026-11-01T22:42:53Z"
+            },
+            "toDev": {
+              "behindBy": 15
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 144,
+            "headRefName": "agents-to-dev-2026-10-03",
+            "state": "MERGED",
+            "mergedAt": "2026-10-26T22:25:02Z",
+            "url": "https://github.com/metacraft-labs/codetracer-ruby-recorder/pull/144",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 143,
+            "headRefName": "relock/trace-format-call-stream",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T16:48:06Z",
+            "url": "https://github.com/metacraft-labs/codetracer-ruby-recorder/pull/143",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 142,
+            "headRefName": "relock/committed-develop-set",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T15:58:20Z",
+            "url": "https://github.com/metacraft-labs/codetracer-ruby-recorder/pull/142",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 141,
+            "headRefName": "fix/pure-recorder-self-recording",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T12:18:34Z",
+            "url": "https://github.com/metacraft-labs/codetracer-ruby-recorder/pull/141",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 140,
+            "headRefName": "ci/cancel-superseded-pr-runs",
+            "state": "CLOSED",
+            "mergedAt": null,
+            "url": "https://github.com/metacraft-labs/codetracer-ruby-recorder/pull/140",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r5": {
+      "dev": {
+        "compare": {
+          "aheadBy": 11,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "b175e82a9060618a04d2fe72ab866b34713d28be"
+        }
+      },
+      "a2d": {
+        "nodes": [
+          {
+            "name": "agents-to-dev-2026-10-03",
+            "target": {
+              "oid": "dac811fdf770a33317cf90ff18e0cd4a93c64432",
+              "committedDate": "2026-10-03T17:37:49Z"
+            },
+            "toDev": {
+              "behindBy": 6
+            }
+          }
+        ]
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 17,
+            "headRefName": "relock/trace-format-call-stream",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T16:48:56Z",
+            "url": "https://github.com/metacraft-labs/codetracer-shell-recorders/pull/17",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 16,
+            "headRefName": "relock/committed-develop-set",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T15:58:02Z",
+            "url": "https://github.com/metacraft-labs/codetracer-shell-recorders/pull/16",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 15,
+            "headRefName": "fix/shell-dev-env",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T10:33:42Z",
+            "url": "https://github.com/metacraft-labs/codetracer-shell-recorders/pull/15",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 14,
+            "headRefName": "ci/cancel-superseded-pr-runs",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T23:20:37Z",
+            "url": "https://github.com/metacraft-labs/codetracer-shell-recorders/pull/14",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 13,
+            "headRefName": "ci/rc4-capability-labels",
+            "state": "MERGED",
+            "mergedAt": "2026-09-13T21:56:38Z",
+            "url": "https://github.com/metacraft-labs/codetracer-shell-recorders/pull/13",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r6": {
+      "dev": {
+        "compare": {
+          "aheadBy": 2,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "c5007afd880fbec02351aa80f27ded5c5fbc4bac"
+        }
+      },
+      "a2d": {
+        "nodes": []
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 6,
+            "headRefName": "agents-to-dev-2026-10-04",
+            "state": "MERGED",
+            "mergedAt": "2026-10-26T21:36:30Z",
+            "url": "https://github.com/metacraft-labs/codetracer-snapshot-codecs/pull/6",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 5,
+            "headRefName": "build/nimcache-per-checkout",
+            "state": "MERGED",
+            "mergedAt": "2026-09-26T12:25:20Z",
+            "url": "https://github.com/metacraft-labs/codetracer-snapshot-codecs/pull/5",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 4,
+            "headRefName": "ci/rc4-runs-on-capability-labels",
+            "state": "MERGED",
+            "mergedAt": "2026-09-20T09:56:46Z",
+            "url": "https://github.com/metacraft-labs/codetracer-snapshot-codecs/pull/4",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 3,
+            "headRefName": "fix/mga-main-to-dev",
+            "state": "MERGED",
+            "mergedAt": "2026-08-28T22:47:52Z",
+            "url": "https://github.com/metacraft-labs/codetracer-snapshot-codecs/pull/3",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 2,
+            "headRefName": "codex/attic-cache-nixconfig",
+            "state": "MERGED",
+            "mergedAt": "2026-06-23T12:03:33Z",
+            "url": "https://github.com/metacraft-labs/codetracer-snapshot-codecs/pull/2",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": null
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "r7": {
+      "dev": {
+        "compare": {
+          "aheadBy": 17,
+          "behindBy": 0
+        }
+      },
+      "agents": {
+        "target": {
+          "oid": "026a06f49c7158ecd1c40e796cbcc12975f4255b"
+        }
+      },
+      "a2d": {
+        "nodes": []
+      },
+      "prs": {
+        "nodes": [
+          {
+            "number": 16,
+            "headRefName": "agents-to-dev-2026-10-03",
+            "state": "MERGED",
+            "mergedAt": "2026-10-26T22:23:08Z",
+            "url": "https://github.com/metacraft-labs/codetracer-solana-recorder/pull/16",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 15,
+            "headRefName": "relock/trace-format-call-stream",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T16:48:16Z",
+            "url": "https://github.com/metacraft-labs/codetracer-solana-recorder/pull/15",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 14,
+            "headRefName": "relock/committed-develop-set",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T15:57:39Z",
+            "url": "https://github.com/metacraft-labs/codetracer-solana-recorder/pull/14",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 13,
+            "headRefName": "fix/clippy-and-rustup-proxies",
+            "state": "MERGED",
+            "mergedAt": "2026-09-30T10:47:56Z",
+            "url": "https://github.com/metacraft-labs/codetracer-solana-recorder/pull/13",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          },
+          {
+            "number": 12,
+            "headRefName": "ci/cancel-superseded-pr-runs",
+            "state": "MERGED",
+            "mergedAt": "2026-09-29T23:20:45Z",
+            "url": "https://github.com/metacraft-labs/codetracer-solana-recorder/pull/12",
+            "commits": {
+              "nodes": [
+                {
+                  "commit": {
+                    "statusCheckRollup": {
+                      "state": "FAILURE"
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  }
+}
