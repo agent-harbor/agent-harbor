@@ -135,6 +135,9 @@ have been failing, run just that test on `origin/agents` with
   tree lints nothing, and a merge or rebase onto the new remote tip without
   hand edits lints only the crates the incoming change reaches. Details:
   `docs/contributors/how-to-fix-pre-commit-issues.md`.
+  Both hooks run cargo without the command-trace shim in `LD_PRELOAD` or
+  `DYLD_INSERT_LIBRARIES`, a stopgap against a cargo that hangs under the
+  0.6.16 shim, until the fleet pin carries 6b0c64351b and 27b83fd013.
 - Once tests and lints pass, run the single cross-platform hook configuration
   inside the development environment (`repro exec -- prek run --files ...` on
   Windows), including every changed and untracked file in the explicit list.

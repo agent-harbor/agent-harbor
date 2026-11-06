@@ -544,6 +544,52 @@ repos:
             echo "Skipping clippy in nix build." >&2
             exit 0
           fi
+          # Stopgap: run this entry, and so every cargo it starts, without the
+          # Agent Harbor command-trace shim preloaded. Under the 0.6.16 shim a
+          # child forked by a multithreaded cargo could block on a shim mutex
+          # before it exec-ed, holding the build directory lock, so every later
+          # clippy waited forever (issues/2026-11-04-a-commit-hook-hangs-on-a-
+          # cargo-chain-orphaned-by-a-killed-hook.org). Remove this block once
+          # the fleet pin carries 6b0c64351b and 27b83fd013.
+          #
+          # Unsetting LD_PRELOAD here is not enough: a shim loaded into this
+          # shell puts itself back into the environment of every execve it
+          # makes (stackable-hooks auto-propagation, which also drops the
+          # other entries). So the entry re-runs itself through `env` with the
+          # shim dropped from LD_PRELOAD (colon- or space-separated) and
+          # DYLD_INSERT_LIBRARIES (colon-separated) and every other library
+          # kept. The `env` process loads the shim once more, and
+          # AH_CMDTRACE_DISABLE_AUTO_PROPAGATION, set before it loads, stops
+          # that copy from carrying itself on into the command: on Linux its
+          # execvp passes through anyway, but on macOS dyld interposes the
+          # execve that execvp makes. The shim is recognised by the file
+          # names it ships under.
+          if [ -z "${AH_CLIPPY_HOOK_SHIM_DROPPED:-}" ]; then
+            UNSET=()
+            SET=()
+            for var in LD_PRELOAD DYLD_INSERT_LIBRARIES; do
+              kept=""
+              dropped=0
+              # ld.so splits LD_PRELOAD on colons and spaces, dyld splits
+              # DYLD_INSERT_LIBRARIES on colons only.
+              separators=":"
+              if [ "$var" = LD_PRELOAD ]; then separators=": "; fi
+              IFS="$separators" read -r -a entries <<< "${!var:-}"
+              for entry in "${entries[@]}"; do
+                case "${entry##*/}" in
+                  libah_command_trace_shim.so|libah_command_trace_shim.dylib|ah_command_trace_shim.so|ah_command_trace_shim.dylib|ah-trace-shim.so|ah-trace-shim.dylib)
+                    dropped=1 ;;
+                  *) kept="${kept:+$kept:}$entry" ;;
+                esac
+              done
+              if [ "$dropped" = 0 ]; then continue; fi
+              if [ -n "$kept" ]; then SET+=("$var=$kept"); else UNSET+=(-u "$var"); fi
+            done
+            if [ "$((${#UNSET[@]} + ${#SET[@]}))" -gt 0 ]; then
+              # `env` takes its options before the assignments.
+              AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 exec env "${UNSET[@]}" "${SET[@]}" AH_CLIPPY_HOOK_SHIM_DROPPED=1 bash -c "$BASH_EXECUTION_STRING" "$0" "$@"
+            fi
+          fi
           MODE="$1"
           shift
           # Exclude FUSE-dependent packages on macOS when macFUSE is not installed
@@ -650,6 +696,16 @@ repos:
         entry: python3 -m unittest scripts/test_clippy_push_gate.py
         language: system
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|test_clippy_push_gate|hook_test_env)\.py)$
+        pass_filenames: false
+
+      - id: verify-clippy-hook-preload
+        name: verify the clippy hooks drop the command-trace shim
+        # The stopgap in `clippy-entry`: cargo runs with the command-trace
+        # shim removed from LD_PRELOAD and DYLD_INSERT_LIBRARIES, other
+        # preloaded libraries kept. Remove with that block.
+        entry: python3 -m unittest scripts/test_clippy_hook_preload.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:test_clippy_hook_preload|hook_test_env)\.py|scripts/check-cargo-subcommand-toolchain\.sh)$
         pass_filenames: false
 
       # ========================================================================

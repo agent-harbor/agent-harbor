@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: stopgap in place (clippy hooks drop the shim); open until the fleet pin carries 6b0c64351b and 27b83fd013
   :recorded: 2026-11-04
   :observed_in: nixos-ci-bare-001, workspace ~/ah/lu-m3, branch lu-m3, prek 0.3.11
   :area: the pre-commit hook (prek hook-impl) running clippy under cargo
@@ -47,3 +47,60 @@
 * Cause
 
   Not verified. What the measurement shows: =cargo-clippy= runs a nested =cargo check= on the same target directory by design, and only the nested process takes =debug/.cargo-lock=, so a nested check alone does not deadlock. The stall needs a lock holder whose child processes have exited. Confirm the owner of the lock on a stalled node before filing this upstream.
+
+* Diagnosis (UX hunt, 2026-11-06)
+
+  The same signature appeared on this fleet again on 2026-11-06. A cargo
+  process with cargo's own argv and =/proc/<pid>/exe=, 0 CPU, sat in
+  =futex_do_wait= under the 0.6.16 command-trace shim. It held
+  =.cargo-lock= and the jobserver pipe ends, so its parent never reaped
+  its exited =rustc= and =clippy-driver= children, and every later cargo on
+  that target directory waited on the lock. The cause is the shim: a
+  process forked by a multi-threaded cargo inherited a shim mutex locked
+  by another thread, and blocked on it before it could exec. A private
+  =CARGO_TARGET_DIR= only steps around a stuck holder left by an earlier
+  run.
+
+  A second occurrence is recorded at 1b74c0a937
+  (=issues/2026-11-05-pre-commit-clippy-deadlocks-on-nested-cargo-in-shared-target.org=,
+  closed in 56ad9f5aee), on two commit attempts in a row. There, a "nested"
+  =cargo check= with its parent's argv was a direct child of the hook's
+  cargo, at 0 CPU, while the parent held the flock on =debug/.cargo-lock=.
+  That is the fork-window signature: a fork child that never exec'd.
+  A private =CARGO_TARGET_DIR= passed in 8 m 48 s. The decisive datum on
+  the next stall is the waiting child's =wchan=: =futex_do_wait= means the
+  shim, and =locks_lock_inode_wait= would mean a real nested cargo.
+
+  The shim fix (6b0c64351b, plus the SIGCHLD-context fix 27b83fd013,
+  "do no allocation, locking or connecting on the wait-hook path") reaches the fleet only with the next pin. Until
+  then, the manager decided (2026-11-06) that the clippy hooks run their
+  cargo without the command-trace shim preloaded, as a stopgap.
+
+* Stopgap (2026-11-06)
+
+  The shared =clippy-entry= in =.pre-commit-config.yaml= (the =clippy= and
+  =clippy-workspace= hooks) re-runs itself through =env= with the
+  command-trace shim removed from =LD_PRELOAD= (colon- or space-separated)
+  and =DYLD_INSERT_LIBRARIES= (colon-separated, as dyld reads it; matched by the file names the shim ships
+  under: =libah_command_trace_shim.{so,dylib}=,
+  =ah_command_trace_shim.{so,dylib}=, =ah-trace-shim.{so,dylib}=), keeping
+  every other library. So the toolchain check, the push gate and every
+  cargo the entry starts run without the shim.
+
+  Unsetting the variable inside the entry's shell is not enough, measured
+  under the 0.6.16 shim: a shim loaded into the shell writes
+  =LD_PRELOAD=<shim>= back into the environment of every =execve= it makes
+  (stackable-hooks auto-propagation, which also drops the other entries),
+  and no environment variable turns that off in a process that already
+  loaded it. The =env= process loads the shim again, so it is started with
+  =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1=, which a shim reads when it
+  loads: that copy then does not carry itself into the command. On Linux
+  its =execvp= hook passes through anyway (measured); on macOS dyld would
+  interpose the =execve= that =execvp= makes inside libSystem (not measured
+  on a Mac). =AH_CLIPPY_HOOK_SHIM_DROPPED= stops a second re-run. The
+  =AH_CMDTRACE_*= variables are left in place: without the library loaded
+  nothing reads them.
+
+  Tested by =scripts/test_clippy_hook_preload.py= (hook
+  =verify-clippy-hook-preload=). Remove the block, its test and the hook
+  once the fleet pin carries 6b0c64351b and 27b83fd013.

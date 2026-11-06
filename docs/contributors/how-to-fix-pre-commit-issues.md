@@ -52,11 +52,30 @@ drives this with the real pre-commit and prek.
 | CI (`Run Lint` in `.github/workflows/ci.yml`) | `clippy-workspace` | the whole workspace                                                      |
 
 Both hooks run the same entry, so they share every safeguard: the skip inside
-a Nix package build, the macOS exclusions and features when macFUSE is
-missing, `CARGO_INCREMENTAL=0`, the toolchain check
+a Nix package build, the command-trace shim stopgap (below), the macOS
+exclusions and features when macFUSE is missing, `CARGO_INCREMENTAL=0`, the toolchain check
 (`scripts/check-cargo-subcommand-toolchain.sh`), and
 `cargo clippy --locked ... --tests --all-targets --all-features --no-deps -- -D warnings`
 with `agent-client-protocol` excluded.
+
+The entry runs cargo without Agent Harbor's command-trace shim preloaded, a
+stopgap until the fleet pin carries the shim fixes 6b0c64351b and 27b83fd013.
+Under the 0.6.16 shim, a child forked by a multithreaded cargo could block on
+a shim mutex before it exec'd while holding the build directory lock, and
+every later clippy on that target directory waited forever
+(`issues/2026-11-04-a-commit-hook-hangs-on-a-cargo-chain-orphaned-by-a-killed-hook.org`).
+When `LD_PRELOAD` (split on colons and spaces) or `DYLD_INSERT_LIBRARIES`
+(split on colons) names the shim (`libah_command_trace_shim.{so,dylib}`,
+`ah_command_trace_shim.{so,dylib}`, `ah-trace-shim.{so,dylib}`), the entry
+re-runs itself through `env` with those entries removed and every other
+library kept. Unsetting the variable in the entry's shell would not do it: a
+shim loaded into that shell writes itself back into the environment of each
+`execve` it makes. `env` is started with
+`AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1`, which the copy of the shim it loads
+reads at load time, so that copy does not carry itself into the command
+either (on Linux its `execvp` passes through anyway; on macOS dyld interposes
+the `execve` inside `execvp`). `verify-clippy-hook-preload`
+(`scripts/test_clippy_hook_preload.py`) covers it.
 
 The pre-commit selection (`scripts/hooks/clippy-scope.py`):
 
