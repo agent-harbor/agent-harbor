@@ -45,6 +45,21 @@ pub const SOURCE_PROXY_CAPTURE: &str = "proxy-capture";
 /// The device relay's tunnel log.
 pub const SOURCE_RELAY_TUNNELS: &str = "relay-tunnels";
 
+/// `sessionEvents.capture` of a launch a local capture wrapper (the MITM
+/// `llm-api-proxy`) runs: the session's own events hold its requests.
+pub const CAPTURE_LOCAL_MITM: &str = "local-mitm";
+/// `sessionEvents.capture` of a remote-relay launch: the device sees only
+/// tunnels, and the remote proxy holds the requests.
+pub const CAPTURE_REMOTE_RELAY: &str = "remote-relay";
+/// `sessionEvents.capture` of a monitored launch that no capture wrapper runs
+/// (the agent has no capture route, or the wrapper could not start).
+pub const CAPTURE_NONE: &str = "none";
+
+/// `offReason` of a launch whose monitoring was disabled (`--no-monitoring`).
+pub const OFF_MONITORING_DISABLED: &str = "monitoring_disabled";
+/// `offReason` of a monitored launch whose request capture was turned off.
+pub const OFF_CAPTURE_NOT_REQUESTED: &str = "capture_not_requested";
+
 /// Longest capture-session id a reader accepts. The proxy issues UUIDs (36
 /// characters); the bound only keeps a malformed producer from growing ids.
 pub const MAX_CAPTURE_SESSION_ID_LEN: usize = 64;
@@ -78,6 +93,38 @@ pub struct SourcesDeclaration {
     /// The relay's tunnel log, for a remote-relay launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_tunnels: Option<RelayTunnelsSource>,
+}
+
+impl SourcesDeclaration {
+    /// A launch with recording on, whose own events capture as `capture`
+    /// ([`CAPTURE_LOCAL_MITM`] or [`CAPTURE_NONE`]) and which uses no remote
+    /// source.
+    pub fn own_capture(capture: &str, bodies: bool) -> Self {
+        Self {
+            schema: SOURCES_SCHEMA,
+            recording: "on".to_string(),
+            session_events: SessionEventsSource {
+                capture: capture.to_string(),
+                bodies,
+            },
+            ..Self::default()
+        }
+    }
+
+    /// A launch that records no traffic by design, for `off_reason`
+    /// ([`OFF_MONITORING_DISABLED`] or [`OFF_CAPTURE_NOT_REQUESTED`]).
+    pub fn recording_off(off_reason: &str) -> Self {
+        Self {
+            schema: SOURCES_SCHEMA,
+            recording: "off".to_string(),
+            off_reason: Some(off_reason.to_string()),
+            session_events: SessionEventsSource {
+                capture: CAPTURE_NONE.to_string(),
+                bodies: false,
+            },
+            ..Self::default()
+        }
+    }
 }
 
 /// The session-events source of a [`SourcesDeclaration`].
@@ -300,6 +347,22 @@ impl TrafficSourceEvent {
         .unwrap_or_default()
     }
 
+    /// Whether `kind` is one of this module's event kinds, the recorder's
+    /// monitoring record included: the events a hub needs to compute a
+    /// session's availability. Judged by the kind alone, so a caller on a hot
+    /// path parses no payload.
+    pub fn is_traffic_source_kind(kind: &[u8]) -> bool {
+        [
+            KIND_SOURCES,
+            KIND_PROXY_REQUESTS,
+            KIND_RELAY_TUNNELS,
+            KIND_SOURCE_STATUS,
+            KIND_MONITORING_CAPABILITIES,
+        ]
+        .iter()
+        .any(|known| known.as_bytes() == kind)
+    }
+
     /// The session event of a record that arrived as `kind` and its JSON
     /// `payload` (the recorder's form: the device relay sends them so over
     /// the notification socket). `None` for a kind that is not a traffic
@@ -417,6 +480,59 @@ mod tests {
             let session_event = event.to_event(Some("s-1"), 7);
             assert_eq!(TrafficSourceEvent::from_event(&session_event), Some(event));
         }
+    }
+
+    #[test]
+    fn every_kind_of_this_module_is_known_by_its_kind_alone() {
+        let declaration =
+            TrafficSourceEvent::Sources(SourcesDeclaration::own_capture(CAPTURE_LOCAL_MITM, true));
+        let monitoring = TrafficSourceEvent::Monitoring(serde_json::json!({ "enabled": true }));
+        for kind in [
+            declaration.kind(),
+            monitoring.kind(),
+            KIND_PROXY_REQUESTS,
+            KIND_RELAY_TUNNELS,
+            KIND_SOURCE_STATUS,
+        ] {
+            assert!(
+                TrafficSourceEvent::is_traffic_source_kind(kind.as_bytes()),
+                "{kind}"
+            );
+        }
+        assert!(!TrafficSourceEvent::is_traffic_source_kind(
+            b"session_metadata"
+        ));
+        assert!(!TrafficSourceEvent::is_traffic_source_kind(b""));
+    }
+
+    /// The declarations a recorder and a local capture wrapper write travel
+    /// the wire as a relay's does, and say what the spec says they say.
+    #[test]
+    fn the_own_capture_declarations_round_trip() {
+        for declaration in [
+            SourcesDeclaration::own_capture(CAPTURE_LOCAL_MITM, true),
+            SourcesDeclaration::own_capture(CAPTURE_NONE, false),
+            SourcesDeclaration::recording_off(OFF_MONITORING_DISABLED),
+            SourcesDeclaration::recording_off(OFF_CAPTURE_NOT_REQUESTED),
+        ] {
+            assert_eq!(declaration.schema, SOURCES_SCHEMA);
+            assert!(declaration.proxy_capture.is_none() && declaration.relay_tunnels.is_none());
+            let event = TrafficSourceEvent::Sources(declaration);
+            let wire = TrafficSourceEvent::event_from_wire(
+                event.kind().as_bytes(),
+                &event.payload_json(),
+                None,
+                0,
+            )
+            .expect("a declaration is accepted from the wire");
+            assert_eq!(TrafficSourceEvent::from_event(&wire), Some(event));
+        }
+        let off =
+            TrafficSourceEvent::Sources(SourcesDeclaration::recording_off(OFF_MONITORING_DISABLED));
+        let json: serde_json::Value = serde_json::from_slice(&off.payload_json()).expect("json");
+        assert_eq!(json["recording"], "off");
+        assert_eq!(json["offReason"], "monitoring_disabled");
+        assert_eq!(json["sessionEvents"]["capture"], "none");
     }
 
     #[test]
