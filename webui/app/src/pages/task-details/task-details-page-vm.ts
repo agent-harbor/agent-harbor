@@ -297,6 +297,8 @@ function decodeRouteSegment(segment: string): string {
 }
 import { getAppMenuSections } from '../../lib/nav-registry';
 import { scrollToAnchor } from '../../lib/scroll-to-anchor';
+import { buildActivityStripInput, momentMs } from '../../lib/activity-strip-input';
+import type { ActivityEvent, ActivityLink } from '../../viewmodel/activity-strip-vm';
 import { HistoryReadRefused } from './history-types';
 import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
 import type { TaskDetailsServices } from './services';
@@ -819,6 +821,25 @@ export function createTaskDetailsPageVM(
       currentMomentId,
       totalDuration: timeline.durationSec,
     };
+  });
+
+  /**
+   * TDP-AREQ7: the activity strip's input, from the recorded timeline. A session
+   * runs to now until it ends; with nothing recorded and no span there is no strip.
+   */
+  const activityStrip = createMemo(() => {
+    const timeline = sessionTimelineData.latest;
+    if (!timeline) return null;
+    const first = timeline.moments[0];
+    const last = timeline.moments[timeline.moments.length - 1];
+    const startMs = first ? momentMs(first) : Date.now();
+    const lastMs = last ? momentMs(last) : startMs;
+    return buildActivityStripInput({
+      timeline,
+      startMs,
+      endMs: focusedSessionIsTerminal() ? lastMs : null,
+      nowMs: Date.now(),
+    });
   });
 
   // Fetch milestone progress from the REST API
@@ -1637,6 +1658,25 @@ export function createTaskDetailsPageVM(
     setSelectedBranchId(null);
   };
 
+  /**
+   * TDP-AREQ7: follows a link of the strip's popup. A recorded moment seeks (read-only);
+   * a session opens that session; a commit, summary or question shows the Activity view,
+   * scrolled to the item when the feed carries an anchor for it.
+   */
+  const followActivityLink = (link: ActivityLink, event: ActivityEvent) => {
+    switch (link.kind) {
+      case 'seek':
+        void handleScrubberMomentClick(link.momentId);
+        break;
+      case 'session':
+        setSelectedSessionId(link.sessionId);
+        break;
+      default:
+        switchCenterView('activity');
+        queueMicrotask(() => scrollToAnchor(pageRoot(), `activity-${event.id}`));
+    }
+  };
+
   const handleStopFocusedSession = async () => {
     const sessionId = focusedSessionId();
     if (!sessionId || focusedSessionIsTerminal()) return;
@@ -2080,6 +2120,8 @@ export function createTaskDetailsPageVM(
     handleOpenTerminalSession,
     terminalLinkResolver,
     handleReclaimSnapshots,
+    activityStrip,
+    followActivityLink,
     handleScrubberBranch,
     handleScrubberMomentClick,
     handleSessionSelection,

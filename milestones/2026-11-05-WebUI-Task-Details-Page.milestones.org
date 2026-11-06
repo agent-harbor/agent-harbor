@@ -151,7 +151,7 @@
 *** Deliverables
     - [X] activity-strip-vm: idle spans, nearest event, event links; fixtures for mostly idle, mostly active, empty and running sessions
     - [X] ActivityStrip component with popup and four stories (mostly idle, mostly active, empty, running); replacing the body of SessionTimelineScrubber is the integration slice, still open
-    - [ ] Strip drawn as the bottom edge of the task header; Create Branch and click-to-seek reachable from the popup
+    - [X] Strip drawn as the bottom edge of the task header (replacing the scrubber); Create Branch and click-to-seek reachable from the popup. The M12 time-travel e2e drives it; it needs the live harness and was not run in this session
 
 *** Verification
     - test_name: tdp_areq7_idle_spans_from_fixture_data
@@ -170,6 +170,10 @@
       description: The popup offers Create Branch for snapshot moments only; arrows step events, Enter opens the first link, Escape closes
       status: passing
       file: webui/app/src/components/task-details/__tests__/ActivityStrip.test.tsx
+    - test_name: tdp_areq7_strip_input_awaiting_input_to_resumed_is_one_idle_span
+      description: The strip's input from a recorded timeline - awaiting input to resumed is one approximate idle span, an unanswered wait runs to now, events carry what their links need, nothing recorded means no strip
+      status: passing
+      file: webui/app/src/lib/__tests__/activity-strip-input.test.ts
     - test_name: tdp_areq7_hover_popup_and_link_on_the_live_page
       description: Playwright: hover the strip on the live page, see the popup, follow a link
       status: pending
