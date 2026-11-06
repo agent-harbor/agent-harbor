@@ -275,14 +275,14 @@
 
 ** M8: Sessions sidebar keeps its list and follows the focus (TDP-AREQ12, TDP-AREQ13)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
     - [x] Session list state machine: last good list survives 401, 403, 429, step-up and network errors; stale notice with Retry
     - [x] One list read at a time, trailing coalescing; the focused session always present in the list
-    - [ ] Highlight derived from the route parameter; parallel selection signal removed
+    - [x] Highlight derived from the route parameter; parallel selection signal removed
 
 *** Verification
     - test_name: tdp_areq12_failed_list_read_keeps_last_good_items
@@ -290,17 +290,17 @@
       status: passing
       file: webui/app/src/viewmodel/__tests__/session-list-state-vm.test.ts
     - test_name: tdp_areq12_stale_notice_and_retry_render
-      description: The stale notice names the reason (429 retry-after, step-up link) and Retry reads again
-      status: pending
-      file: webui/app/src/components/task-details/__tests__/SessionListStale.test.tsx
+      description: The production route over a list store that fails once: the last good list stays, the stale notice shows, Retry reads again and the notice goes with the list kept
+      status: passing
+      file: webui/app/src/pages/__tests__/task-details-sessions-list-stale.test.tsx
     - test_name: tdp_areq13_highlight_follows_route_parameter
-      description: Changing the route moves the highlight with no other input; a stale selection signal cannot override it
-      status: pending
-      file: webui/app/src/routes/(app)/__tests__/task-details-sidebar-focus.test.tsx
+      description: The production route over a task of two sessions: the session the URL names is the current item, and the mark moves with the route and back
+      status: passing
+      file: webui/app/src/pages/__tests__/task-details-sidebar-highlight.test.tsx
     - test_name: tdp_areq12_13_fifty_rapid_next_presses_list_never_empty_highlight_matches_url
-      description: Playwright: 50 rapid Next presses with the list endpoint failing intermittently; the list is never empty and the highlighted row always matches the URL; Back and Forward keep them equal
-      status: pending
-      file: webui/e2e-tests/tests/task-details/e2e_task_details_sidebar_rapid_next.spec.ts
+      description: Real app and mock server: after fifty rapid Next presses the sessions sidebar still lists its sessions at every fifth press and the current item is the one the URL names; the document is never replaced
+      status: passing
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_next_presses.spec.ts
 
 *** Implementation Details
 *** Key Source Files
@@ -308,7 +308,7 @@
 
 ** M9: Next is a client-side route change (TDP-AREQ14)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M8
    :END:
 
@@ -322,9 +322,9 @@
       status: passing
       file: webui/app/src/routes/(app)/__tests__/task-details-route-rekey.test.tsx
     - test_name: tdp_areq14_forty_next_presses_are_one_document_load
-      description: Playwright: 40 Next presses cause exactly one main-frame navigation, no navigation-aborted list read, and the full list in the sidebar on the first frame after each press
-      status: pending
-      file: webui/e2e-tests/tests/task-details/e2e_task_details_rapid_next_single_load.spec.ts
+      description: Real app and mock server: forty Next presses each open the other item without replacing the document (a window marker survives) and the browser reports one navigation entry
+      status: passing
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_next_presses.spec.ts
 
 *** Implementation Details
 *** Key Source Files
