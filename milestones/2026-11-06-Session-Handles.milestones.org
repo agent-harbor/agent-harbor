@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 failing tests, then M1 and M2 implementation; tell tmux-ah-buttons the commit that ships --name.
+  :next_steps: M3 launch flags and M4 REST and hub in parallel, then M5 CLI resolution, display and rename; tell tmux-ah-buttons the commit that ships --name.
   :last_updated: 2026-11-06
-  :current_milestone: M1
+  :current_milestone: M3
   :END:
 
 * Introduction
@@ -48,70 +48,83 @@
 
 ** M1: Names and references (SH-AREQ2, SH-AREQ3, SH-AREQ7)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] crates/ah-domain-types/src/session_handle.rs: SessionName (grammar), HandleScope, SessionHandle (full and short display), name generator, SessionRef parsing
+    - [x] crates/ah-domain-types/src/session_handle.rs: SessionName (grammar), HandleScope, SessionHandle (full and short display), name generator, SessionRef parsing
 
 *** Verification
     - test_name: sh_areq2_name_grammar_accepts_and_refuses
       description: Fleet window names and slugs are accepted; uppercase, spaces, ':', '/', a leading or trailing '@', two '@' and 65 characters are refused with the rule named
-      status: pending
+      status: passing
       file: crates/ah-domain-types/src/session_handle.rs
     - test_name: sh_areq3_generated_names_match_the_grammar
       description: Every generated name parses as a SessionName and has the adjective-noun-nn form
-      status: pending
+      status: passing
       file: crates/ah-domain-types/src/session_handle.rs
     - test_name: sh_areq7_reference_parse_distinguishes_full_short_and_bare
       description: host:name is full, @name is short, a bare name holding '@' is short, anything else is left to id lookup
-      status: pending
+      status: passing
+      file: crates/ah-domain-types/src/session_handle.rs
+    - test_name: sh_areq1_child_ids_split_into_parent_and_suffix
+      description: <parent>.<suffix> splits into parent and suffix; ids without both halves do not
+      status: passing
+      file: crates/ah-domain-types/src/session_handle.rs
+    - test_name: sh_areq6_full_and_short_display
+      description: A handle prints as qualifier:name and @name; scope kinds round-trip; qualifiers refuse whitespace, :, /, ~ and @
+      status: passing
       file: crates/ah-domain-types/src/session_handle.rs
 
 ** M2: The handle store (SH-AREQ1, SH-AREQ3, SH-AREQ5)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] session_handles table, SQLite and Postgres twins: one row per binding, at most one unreleased row per (org, scope, qualifier, name)
-    - [ ] SessionHandles store: claim on insert (requested or generated), replace, lazy release of an ended holder, binding history, rename
-    - [ ] SessionStore::insert_on claims the handle in the same transaction; a re-insert of the same session keeps its handle; a child session claims none
+    - [x] session_handles table, SQLite and Postgres twins: one row per binding, at most one unreleased row per (org, scope, qualifier, name)
+    - [x] SessionHandles store: claim on insert (requested or generated), replace, lazy release of an ended holder, binding history, rename
+    - [x] SessionStore::insert_on claims the handle in the same transaction; a re-insert of the same session keeps its handle; a child session claims none
+    - [x] Postgres twin classified unserved (ah-migrate UNSERVED_TENANT_TABLES, the real-hosted boot posture check); only SQLite stores claim until M7
 
 *** Verification
     - test_name: sh_areq1_insert_claims_the_requested_name
       description: A session inserted with a requested name holds host:name
-      status: pending
+      status: passing
       file: crates/ah-local-db/tests/session_handles.rs
     - test_name: sh_areq1_unnamed_insert_gets_a_generated_name
       description: A session inserted without a name holds a generated one
-      status: pending
+      status: passing
       file: crates/ah-local-db/tests/session_handles.rs
     - test_name: sh_areq1_reinsert_keeps_the_handle
       description: The detached launch's second registration of a session neither changes nor duplicates its handle
-      status: pending
+      status: passing
       file: crates/ah-local-db/tests/session_handles.rs
     - test_name: sh_areq1_child_session_has_no_handle_of_its_own
       description: A <parent>.<suffix> session claims nothing and displays as the parent's handle plus the suffix
-      status: pending
+      status: passing
       file: crates/ah-local-db/tests/session_handles.rs
     - test_name: sh_areq3_generated_names_are_unique_in_scope
       description: Many unnamed sessions in one scope never share a name
-      status: pending
+      status: passing
       file: crates/ah-local-db/tests/session_handles.rs
     - test_name: sh_areq5_live_duplicate_is_refused
       description: A second live session asking for a held name is refused, naming the holder, and nothing is written
-      status: pending
+      status: passing
       file: crates/ah-local-db/tests/session_handles.rs
     - test_name: sh_areq5_replace_moves_the_handle_and_records_history
       description: With replace the handle moves; the old session keeps it marked superseded; both bindings are in the history
-      status: pending
+      status: passing
       file: crates/ah-local-db/tests/session_handles.rs
     - test_name: sh_areq5_ended_holder_releases_its_name
       description: A name whose holder has ended is claimed by a new session without replace
-      status: pending
+      status: passing
+      file: crates/ah-local-db/tests/session_handles.rs
+    - test_name: sh_areq8_rename_moves_the_handle_in_the_store
+      description: The store renames a session, keeps the old name in history, and leaves a refused rename unchanged
+      status: passing
       file: crates/ah-local-db/tests/session_handles.rs
 
 ** M3: Launch flags (SH-AREQ1, SH-AREQ2, SH-AREQ5)

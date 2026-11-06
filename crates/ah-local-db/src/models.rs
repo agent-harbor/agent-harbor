@@ -2232,6 +2232,23 @@ impl SessionStore {
                 "session id already belongs to another tenant",
             ));
         }
+        // The session's handle (Session-Handles.md SH-AREQ1), in the same
+        // transaction: a refused name rolls the row back with it. Only SQLite
+        // stores claim handles in this version (milestone M7 serves them on
+        // the hosted plane).
+        if !crate::db_time::conn_is_postgres(&mut *conn) {
+            let request = crate::session_handles::HandleRequest::from_runtime_config(
+                record.runtime_config.as_deref(),
+            );
+            crate::session_handles::SessionHandles::claim_on(
+                &mut *conn,
+                self.tenant.org_id().as_str(),
+                &record.id,
+                &request,
+                &mut crate::session_handles::random_entropy,
+            )
+            .await?;
+        }
         Ok(())
     }
 
