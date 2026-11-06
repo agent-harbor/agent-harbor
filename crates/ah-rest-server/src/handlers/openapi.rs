@@ -135,6 +135,7 @@ use utoipa::OpenApi;
         crate::handlers::session_llm_traffic::get_llm_traffic_exchange,
         crate::handlers::session_llm_traffic::stream_llm_traffic,
         crate::handlers::session_llm_traffic::export_llm_traffic,
+        crate::handlers::session_llm_traffic::get_llm_traffic_availability,
     ),
     components(
         schemas(

@@ -7006,6 +7006,122 @@ fn write_operator_input(
     }
 }
 
+/// The bytes of the keys one burst of terminal input forwards to the agent,
+/// written to its PTY in one write (`specs/ah-agent-record.md` §4.1 "Input
+/// keeps the pieces the terminal sent").
+///
+/// Agents tell typing from a paste by how their input arrives. Claude Code
+/// takes a read of several characters that holds a carriage return for a
+/// paste and inserts the return as a line break, so a relay that wrote one
+/// write per key let the Enter typed after a note reach the agent in the
+/// same read as the note's tail. Collecting a burst's keys and writing them
+/// together gives the agent the pieces the terminal itself was given.
+#[derive(Debug, Default)]
+struct OperatorKeyBurst {
+    bytes: Vec<u8>,
+}
+
+impl OperatorKeyBurst {
+    /// Add a forwarded key's bytes after those already collected.
+    fn push(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    /// Everything collected, in order, leaving the burst empty; `None` when
+    /// nothing was.
+    fn take(&mut self) -> Option<Vec<u8>> {
+        (!self.bytes.is_empty()).then(|| std::mem::take(&mut self.bytes))
+    }
+}
+
+/// Write the keys collected in `burst` to the agent as the operator's input,
+/// in one write. Called before any non-key event is handled (a paste, a
+/// mouse event, a resize), before the recorder closes or launches a task
+/// from the instruction overlay, and when the burst ends, so input keeps its
+/// order.
+fn flush_operator_keys(
+    session: &mut RecordingSession,
+    tui_injection: &mut crate::notification_inject::TuiInjectionHost,
+    attended: &std::sync::atomic::AtomicU64,
+    burst: &mut OperatorKeyBurst,
+) {
+    if let Some(bytes) = burst.take() {
+        trace!(bytes = bytes.len(), "Writing a burst of key input to PTY");
+        write_operator_input(
+            session,
+            tui_injection,
+            attended,
+            OperatorInputSource::Human,
+            &bytes,
+        );
+    }
+}
+
+#[cfg(test)]
+mod operator_key_burst_tests {
+    use super::OperatorKeyBurst;
+
+    /// The keys of a burst come out as one write, in the order they were
+    /// typed: a note, then the Enter typed with it (§4.1).
+    #[test]
+    fn a_burst_is_written_whole_and_in_order() {
+        let mut burst = OperatorKeyBurst::default();
+        for key in [&b"n"[..], b"o", b"\n", b"t", b"e", b"\x1b[A", b"\r"] {
+            burst.push(key);
+        }
+        assert_eq!(burst.take().as_deref(), Some(&b"no\nte\x1b[A\r"[..]));
+    }
+
+    /// Taking empties the burst, so the next burst starts fresh and a flush
+    /// with nothing collected writes nothing (not an empty write).
+    #[test]
+    fn an_empty_burst_writes_nothing() {
+        let mut burst = OperatorKeyBurst::default();
+        assert_eq!(burst.take(), None);
+        burst.push(b"a");
+        assert_eq!(burst.take().as_deref(), Some(&b"a"[..]));
+        assert_eq!(burst.take(), None);
+        burst.push(b"");
+        assert_eq!(burst.take(), None, "a key with no bytes adds nothing");
+    }
+}
+
+/// The most events one burst of terminal input hands the recorder's loop.
+/// A burst ends sooner when no more input is waiting; the cap only keeps a
+/// terminal that never stops sending from holding the loop on one burst.
+const MAX_INPUT_BURST_EVENTS: usize = 4096;
+
+/// Read the next burst of terminal input: block for one event, then take
+/// every event already waiting, without blocking again
+/// (<https://docs.rs/crossterm/latest/crossterm/event/fn.poll.html> with a
+/// zero timeout), up to [`MAX_INPUT_BURST_EVENTS`]. Input the terminal
+/// delivered together (a typed note) is therefore one burst, and the loop
+/// can forward its keys in one write.
+///
+/// A failure after the first event ends the burst without losing the
+/// events already read; a terminal that keeps failing fails the next call's
+/// blocking read, which ends the reader.
+fn read_input_burst() -> std::io::Result<Vec<Event>> {
+    let mut events = vec![crossterm::event::read()?];
+    while events.len() < MAX_INPUT_BURST_EVENTS {
+        match crossterm::event::poll(std::time::Duration::ZERO) {
+            Ok(true) => match crossterm::event::read() {
+                Ok(event) => events.push(event),
+                Err(error) => {
+                    debug!(%error, "terminal read failed mid-burst; ending the burst");
+                    break;
+                }
+            },
+            Ok(false) => break,
+            Err(error) => {
+                debug!(%error, "terminal poll failed mid-burst; ending the burst");
+                break;
+            }
+        }
+    }
+    Ok(events)
+}
+
 /// The half of [`write_operator_input`] that does not need a PTY: stamp the
 /// attended clock, then run the composer model and say what to write.
 ///
@@ -11987,13 +12103,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
     let enable_input_reader = viewer_setup.is_some() || headless_with_overlay;
     let mut input_rx = if enable_input_reader {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Event>>();
         debug!("Setting up input event handling");
         thread::spawn(move || {
             loop {
-                match crossterm::event::read() {
-                    Ok(ev) => {
-                        if tx.send(ev).is_err() {
+                // A burst at a time, so its keys reach the agent in one write
+                // (§4.1 "Input keeps the pieces the terminal sent").
+                match read_input_burst() {
+                    Ok(events) => {
+                        if tx.send(events).is_err() {
                             // Main loop dropped the receiver — shut down cleanly.
                             break;
                         }
@@ -12153,7 +12271,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut silence_event_open = true;
     let mut llm_request_event_open = true;
     let mut cmdtrace_snapshot_open = true;
-    loop {
+    // The keys of the terminal-input burst being handled, written to the
+    // agent together (§4.1 "Input keeps the pieces the terminal sent").
+    let mut key_burst = OperatorKeyBurst::default();
+    'relay: loop {
         trace!("Main loop tick start");
 
         let mut needs_redraw = false;
@@ -12230,7 +12351,19 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     future::pending().await
                 }
             } => {
-                if let Some(event) = input_event {
+                if let Some(events) = input_event {
+                    for event in events {
+                    // A key is collected into the burst; anything else (a
+                    // paste, a mouse event, a resize, focus) writes the keys
+                    // collected so far first, so input keeps its order.
+                    if !matches!(event, Event::Key(_)) {
+                        flush_operator_keys(
+                            &mut session,
+                            &mut tui_injection,
+                            &attended_at_ns,
+                            &mut key_burst,
+                        );
+                    }
                     // Only process input events if we have a viewer.
                     if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
                         needs_redraw = true;
@@ -12288,6 +12421,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                             && key.code == crossterm::event::KeyCode::Enter
                                         {
                                             if let Some(instruction) = view_model.instruction_text() {
+                                                // Keys collected earlier in the burst go out
+                                                // before the launch is awaited.
+                                                flush_operator_keys(
+                                                    &mut session,
+                                                    &mut tui_injection,
+                                                    &attended_at_ns,
+                                                    &mut key_burst,
+                                                );
                                                 let recording_state =
                                                     view_model.recording_terminal_state.clone();
                                                 view_model.cancel_instruction_overlay();
@@ -12323,8 +12464,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     // ESC once the agent has exited closes the
                                     // recorder (§ "Keys in the live recorder"); while
                                     // it runs, ESC is the agent's like every other key.
+                                    flush_operator_keys(
+                                        &mut session,
+                                        &mut tui_injection,
+                                        &attended_at_ns,
+                                        &mut key_burst,
+                                    );
                                     esc_exit_requested = true;
-                                    break;
+                                    break 'relay;
                                 } else {
                                 // Every other key goes through the leader-key router
                                 // (§6.0.5): the agent's unless it follows the leader.
@@ -12335,14 +12482,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         // If the user is scrolled up, snap back to the live
                                         // cursor so interactive input is visible immediately.
                                         switchable.native_mut().refocus_on_agent_input();
-                                        debug!(?key_bytes, app_cursor_mode, "Writing key input to PTY");
-                                        write_operator_input(
-                                            &mut session,
-                                            &mut tui_injection,
-                                            &attended_at_ns,
-                                            OperatorInputSource::Human,
-                                            &key_bytes,
-                                        );
+                                        debug!(?key_bytes, app_cursor_mode, "Collecting key input for the PTY");
+                                        key_burst.push(&key_bytes);
                                     }
                                     Ok(LiveKeyOutcome::Operation(
                                         crate::settings::KeyboardOperation::CloseSessionToDashboard,
@@ -12351,6 +12492,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                             "close-session-to-dashboard requested, switching focus to dashboard and exiting recorder"
                                         );
                                         switch_to_dashboard_window_sync();
+                                        // Keys typed before the close are queued ahead of the
+                                        // kill; an agent that dies first does not read them.
+                                        flush_operator_keys(
+                                            &mut session,
+                                            &mut tui_injection,
+                                            &attended_at_ns,
+                                            &mut key_burst,
+                                        );
                                         if !exited {
                                             if let Err(e) = session.kill_child() {
                                                 error!("Failed to kill child process: {}", e);
@@ -12358,7 +12507,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         }
                                         esc_exit_requested = true;
                                         exited = true;
-                                        break;
+                                        break 'relay;
                                     }
                                     Ok(LiveKeyOutcome::Operation(operation)) => {
                                         let _ = switchable.native_mut().run_operation(operation);
@@ -12589,7 +12738,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         }
                                     }
                                 } else {
-                                    // Headless mode — forward the key to the agent's PTY.
+                                    // Headless mode — forward the key to the agent's PTY,
+                                    // with the rest of its burst.
                                     let app_cursor_mode = session.term_features().app_cursor_1;
                                     if let Some(key_bytes) =
                                         terminal::key_event_to_bytes_with_features(
@@ -12597,13 +12747,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                             app_cursor_mode,
                                         )
                                     {
-                                        write_operator_input(
-                                            &mut session,
-                                            &mut tui_injection,
-                                            &attended_at_ns,
-                                            OperatorInputSource::Human,
-                                            &key_bytes,
-                                        );
+                                        key_burst.push(&key_bytes);
                                     }
                                 }
                             }
@@ -12685,6 +12829,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             _ => {}
                         }
                     }
+                    }
+                    // The burst is over: its keys reach the agent in one write.
+                    flush_operator_keys(
+                        &mut session,
+                        &mut tui_injection,
+                        &attended_at_ns,
+                        &mut key_burst,
+                    );
                 } else {
                     debug!("Input event channel closed; disabling input handling");
                     // IMPORTANT: when the crossterm reader thread exits, rx.recv().await returns
