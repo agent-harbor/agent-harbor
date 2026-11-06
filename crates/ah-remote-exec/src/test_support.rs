@@ -173,16 +173,10 @@ impl LocalSshd {
             std::fs::read(&user_pub_path).map_err(|e| format!("read user public key: {e}"))?;
         let mut authorized = user_pub;
         for line in extra {
-            authorized.extend_from_slice(
-                b"
-",
-            );
+            authorized.extend_from_slice(b"\n");
             authorized.extend_from_slice(line.trim().as_bytes());
         }
-        authorized.extend_from_slice(
-            b"
-",
-        );
+        authorized.extend_from_slice(b"\n");
         std::fs::write(&authorized_keys, &authorized)
             .map_err(|e| format!("write authorized_keys: {e}"))?;
         set_mode(&authorized_keys, 0o600)?;

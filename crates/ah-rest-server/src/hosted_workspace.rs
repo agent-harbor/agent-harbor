@@ -302,7 +302,8 @@ impl HostedWorkspace {
                     ServerError::ExecutorUnavailable {
                         executor_id: self.executor_id.clone(),
                         detail: format!(
-                            "the executor runs sessions in guests and refused the workspace                              {operation} ({code}): {message}"
+                            "the executor runs sessions in guests and refused the workspace \
+                             {operation} ({code}): {message}"
                         ),
                     }
                 }

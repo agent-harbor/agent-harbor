@@ -2896,20 +2896,6 @@ fn is_safe_session_id_component(session_id: &str) -> bool {
     matches!(first, Some(std::path::Component::Normal(_)))
 }
 
-/// SC8: best-effort recordings directory inside the VM.
-///
-/// Prefers `/var/lib/ah/recordings/<session_id>` so the recordings
-/// outlive the daemon process; falls back to `/tmp/ah-recordings/`
-/// when the canonical path is not writable (the SC5 image bakes the
-/// directory in, but dev VMs and macOS guests may not).
-///
-/// Defense-in-depth: unsafe session_ids (traversal tokens, absolute paths,
-/// embedded separators, NUL) are redirected to a reserved
-/// [`INVALID_SESSION_ID_PLACEHOLDER`] under the recordings root instead of
-/// being joined verbatim. Callers should reject the request upstream via
-/// [`is_safe_session_id_component`]; this fallback exists so a bug or
-/// misrouted RPC that reaches this helper still cannot cause the daemon to
-/// create directories or read files outside the recordings root.
 /// The recordings root a guest runner set for this process
 /// ([`set_recordings_root_override`]).
 static RECORDINGS_ROOT_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
@@ -2927,6 +2913,23 @@ pub fn recordings_root_override() -> Option<&'static std::path::Path> {
     RECORDINGS_ROOT_OVERRIDE.get().map(PathBuf::as_path)
 }
 
+/// SC8: best-effort recordings directory inside the VM.
+///
+/// Prefers `/var/lib/ah/recordings/<session_id>` so the recordings
+/// outlive the daemon process; falls back to `/tmp/ah-recordings/`
+/// when the canonical path is not writable (the SC5 image bakes the
+/// directory in, but dev VMs and macOS guests may not).
+///
+/// Defense-in-depth: unsafe session_ids (traversal tokens, absolute paths,
+/// embedded separators, NUL) are redirected to a reserved
+/// [`INVALID_SESSION_ID_PLACEHOLDER`] under the recordings root instead of
+/// being joined verbatim. Callers should reject the request upstream via
+/// [`is_safe_session_id_component`]; this fallback exists so a bug or
+/// misrouted RPC that reaches this helper still cannot cause the daemon to
+/// create directories or read files outside the recordings root.
+///
+/// A guest runner's override ([`set_recordings_root_override`]) replaces
+/// both roots.
 fn pick_recordings_dir(session_id: &str) -> PathBuf {
     let safe_component: &str = if is_safe_session_id_component(session_id) {
         session_id

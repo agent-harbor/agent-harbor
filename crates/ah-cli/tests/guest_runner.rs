@@ -105,6 +105,18 @@ impl FakeGuest {
     }
 }
 
+/// A test that fails before `stop` (a failed assertion) would leave the
+/// detached runner serving: kill it by its pid file, so a failing run leaves
+/// no process behind.
+impl Drop for FakeGuest {
+    fn drop(&mut self) {
+        let pid_file = self.root().join(ah_cli::server::guest_runner::PID_FILE);
+        if let Ok(pid) = std::fs::read_to_string(&pid_file) {
+            let _ = std::process::Command::new("kill").args(["-KILL", pid.trim()]).status();
+        }
+    }
+}
+
 fn bundle(credential: &str) -> SessionBundle {
     SessionBundle {
         protocol: GUEST_PROTOCOL_VERSION,
