@@ -831,6 +831,11 @@ export function createTaskDetailsPageVM(
     onCleanup(unsubscribe);
   });
 
+  // The LLM traffic button's availability check goes through the page's services like every
+  // other read, so the fake services answer it and nothing reaches the network (WTA-AREQ5).
+  const loadLlmTrafficAvailability = (sessionId: string) =>
+    services.api.getLlmTrafficAvailability(sessionId);
+
   const taskDetailsResolving = createMemo(() =>
     isTaskDetailsRouteResolving({
       hasResolvedTask: task() != null,
@@ -2319,6 +2324,7 @@ export function createTaskDetailsPageVM(
     terminalViewerSize,
     setTerminalViewerSize,
     setPageRoot,
+    loadLlmTrafficAvailability,
     terminalRecordingUrl,
     terminalViewLayout,
     terminalWatchOnly,
