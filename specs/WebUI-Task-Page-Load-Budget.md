@@ -210,3 +210,36 @@ another task and back, and a reload of the tab.
   progressive ordering belong to the WebUI task-details page.
 - The sidebar state rule (view switches leave the sidebars alone) is
   TDP-AREQ16 and is not part of this budget.
+
+## PLB-AREQ9: No infinite animation runs on an idle page
+
+The operator, 2026-11-06, measuring the hub with Chrome 156 and an idle tab: the
+dashboard ran 18 infinite pulse animations and used about 8 % renderer CPU
+while idle. The same kind of animation delayed the terminal echo (R26).
+
+- _Design:_ `app.css` caps `.animate-pulse`, `.animate-ping` and `.animate-bounce`
+  to three cycles, so each ends on its last frame. Reduced motion already runs
+  each for one cycle. The status a pulse shows stays visible after it stops.
+- _Observed:_ `webui/app/src/__tests__/idle-motion.test.ts` reads the real
+  stylesheet: the cap exists, no rule makes these markers infinite, and reduced
+  motion still caps them. The measured idle CPU is the Playwright job's
+  (milestone M3), not this unit test.
+
+## PLB-AREQ10: An idle page sends few requests
+
+The operator, 2026-11-06, on the hub: an idle task page made about 120 API
+requests in 30 s. The approval, domain-approval, suggestion and login-request
+lists were each polled every 2 s whether or not anything was waiting.
+
+- _Design:_ one helper, `lib/backed-off-poll.ts`, runs all four polls. It polls
+  at 2 s while the list has something pending, doubles toward a 15 s ceiling
+  while quiet (5 s for the two approval lists, which a blocked agent waits on), uses 30 s while the document is hidden, and polls at once when the
+  tab becomes visible. A failing poll counts as quiet, so it backs off.
+- _Trade-off:_ a new pending item can wait up to 15 s to appear while the list
+  is quiet. That is the price of the request count; a live event stream would
+  remove it and is the next step.
+- _Observed:_ `lib/__tests__/backed-off-poll.test.ts` runs the real poll on fake
+  timers: an idle source is polled at most six times in 30 s, a busy one sixteen
+  times, a hidden document once in 30 s, and visibility restores the cadence.
+- _Not yet:_ the `/sessions/{id}/events` poll the operator saw about once a
+  second has not been located in the task page code; it is outstanding.
