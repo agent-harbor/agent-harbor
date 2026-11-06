@@ -259,6 +259,9 @@ def wait_until_idle(args, talker, threshold):
         host = guard.host_load()
         server = guard.server_load(args.talker_ssh)
         health = guard.talker_health(talker)
+        stop = threshold.stop_reasons(host)
+        if stop:
+            raise HostsBusy("; ".join(stop))
         reasons = threshold.ready_reasons(host, server, health)
         if not reasons:
             return host, server, health
@@ -674,6 +677,7 @@ def export(out, stamp, stem, threshold, excluded=None, why=None):
         "conductor_host": (first.get("load_before") or {}).get("host"),
         "talker_host": (first.get("server_before") or {}).get("host"),
         "threshold": threshold.as_dict(), "chain": [label for label, _, _ in CHAIN],
+        "host_mode": host_mode_of(threshold),
         "excluded": {"cases": ["/".join(k or "base" for k in c) for c in excluded or []], "why": why}
         if excluded else None,
         "runs": [compact_run(r) for r in accepted], "rejected": [compact_run(r) for r in rejected],
@@ -683,14 +687,21 @@ def export(out, stamp, stem, threshold, excluded=None, why=None):
     js.write_text(dump_results(doc))
 
     t = threshold
+    everyday = isinstance(t, guard.EverydayThreshold)
     lines = [f"# Latency bench: {doc['conductor_host']} conductor, {doc['talker_host']} talker", "",
              "<!-- cspell:ignore bargein nosmart -->", "",
              f"Bench session `{stamp}`, exported {doc['generated']}. Every run, accepted or rejected, with the "
-             f"load of both hosts: [{js.name}]({js.name}) (validated by `check_results.py`).", "",
-             "## Measurement validity", "",
+             f"load of both hosts: [{js.name}]({js.name}) (validated by `check_results.py`"
+             f"{' --host-mode m1-mini' if everyday else ''}).", ""]
+    if everyday:
+        lines += [f"**{guard.EVERYDAY_LABEL}**", ""]
+    lines += ["## Measurement validity", "",
              "A run counts only when (`guard.IdleThreshold`, README.md \"Measurement validity\"):", "",
-             f"- conductor host: 1-min load average ≤ {t.load_fraction:g} × logical CPUs before and after the "
-             f"run, memory pressure {t.memory_pressure} before and after, conductor feed lag ≤ {t.feed_lag_max:g} s;",
+             (f"- conductor host ({t.host}, everyday mode, `guard.EverydayThreshold`): its load average, memory "
+              "pressure and feed lag are recorded before and after every run, and no limit applies to them; a run "
+              "is discarded only when it fails outright;" if everyday else
+              f"- conductor host: 1-min load average ≤ {t.load_fraction:g} × logical CPUs before and after the "
+              f"run, memory pressure {t.memory_pressure} before and after, conductor feed lag ≤ {t.feed_lag_max:g} s;"),
              f"- talker host: 1-min load average ≤ {t.server_load_fraction:g} × CPUs before and after, every GPU "
              f"≤ {t.gpu_util_max} % busy before the run;",
              f"- talker: no client before the run, at most {t.max_talker_clients} (the conductor) during it.", "",
@@ -791,6 +802,11 @@ def main():
     ap.add_argument("--load-fraction", type=float,
                     help="conductor host: the most 1-min load average a run may start and end at, as a fraction of "
                          "its logical CPUs (default guard.IdleThreshold's); recorded with every run and the export")
+    ap.add_argument("--host-mode", choices=guard.HOST_MODES, default="m4",
+                    help="how the conductor host is judged: m4 (idle host, guard.IdleThreshold; the default) or "
+                         "m1-mini (everyday load, guard.EverydayThreshold: load and memory pressure recorded, no "
+                         "limit; only runs that fail outright are discarded; the bench stops if memory pressure "
+                         "turns critical)")
     ap.add_argument("--attempts", type=int, default=4, help="runs of each case until one is accepted "
                                                             "(default %(default)s)")
     ap.add_argument("--talker-ssh", help="ssh host of the gpu talker, for its load (default: the talker URL's host)")
@@ -838,10 +854,21 @@ def main():
 
 
 def threshold_of(args):
-    """guard.IdleThreshold, with --load-fraction when given."""
+    """guard.IdleThreshold, with --load-fraction when given; guard.EverydayThreshold
+    with --host-mode m1-mini (which takes no load fraction)."""
+    mode = getattr(args, "host_mode", None) or "m4"
+    if mode != "m4":
+        if getattr(args, "load_fraction", None) is not None:
+            raise SystemExit(f"--load-fraction does not apply with --host-mode {mode}: no load limit applies there")
+        return guard.threshold_for(mode)
     if getattr(args, "load_fraction", None) is None:
         return guard.IdleThreshold()
     return guard.IdleThreshold(load_fraction=args.load_fraction)
+
+
+def host_mode_of(threshold) -> str:
+    """The --host-mode a threshold belongs to (recorded in the export)."""
+    return "m1-mini" if isinstance(threshold, guard.EverydayThreshold) else "m4"
 
 
 def wanted(args, variant):

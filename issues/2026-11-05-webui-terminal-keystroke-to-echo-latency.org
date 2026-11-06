@@ -168,3 +168,40 @@
   - The workstation daemon's browser path (no WebUI build available here).
   - A headed, GPU-composited Chrome (the operator's own), and a real LAN hop.
   - Grids larger than 80x24 and the WebGL addon.
+
+* Follow-up, 2026-11-06 (R26 continued)
+
+** The animations fix (872d82b65413) measured
+   WebUI built from the =agents= tip (=yarn run build:client= then
+   =scripts/build-csr.sh=), served by the same isolated hub, headless
+   Chromium, 120 keystrokes:
+
+   | | before p50 / p95 | after p50 / p95 |
+   | toDom (keydown to DOM updated) | 26.4 / 33.5 | 3.6 / 11.3 |
+   | H5 (xterm parse and render) | 16.6 / 17.0 | 1.6 / 6.3 |
+
+   The 15 ms toDom budget passes (=TERMINAL_LATENCY_P95_BUDGET_MS=15=).
+   What remains is the page's own work: H1 0.2, H2 0.8, H4 0.6, H5 1.6 ms
+   p50. H6 (9.8 p50) is the wait for the next frame, a measurement
+   artifact. Nothing else we add shows up on loopback.
+
+** The network leg, and TCP_NODELAY
+   The hub does not set =TCP_NODELAY=; with a round trip to the client, a
+   second small frame arrives a round trip late. See
+   =issues/2026-11-06-hub-listener-does-not-set-tcp-nodelay.org=. Filed
+   with a repro (=webui/e2e-tests/webui-term/bench_terminal_nagle.sh=).
+
+** The operator's Mac
+   The benchmark ran in the Google Chrome 156 on m1-mini (headed, the
+   operator's real browser), against an isolated hub on that Mac and the
+   fixed WebUI. The numbers are not usable as latency: the Mac was
+   saturated (load average 168 to 226 on 10 cores, 0% idle, 73% system
+   time, 118 running processes: dozens of Claude sessions, 124 =bash=
+   polling loops, 12 concurrent =fleet-campaign census=, 48 Chrome
+   renderer helpers, WindowServer at 28%). Only 10 of 100 keystrokes
+   matched; H4 (agent write to browser message) was 134 ms p50, the
+   page's own render (H5) 1.2 ms. The lag the operator feels is very
+   likely this Mac's CPU starvation, which no change to our code removes.
+   Re-run on a quiet machine (or when the Mac's load drops) for a clean
+   figure: =PLAYWRIGHT_HEADLESS=false PLAYWRIGHT_CHROMIUM_EXECUTABLE=
+   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'=.

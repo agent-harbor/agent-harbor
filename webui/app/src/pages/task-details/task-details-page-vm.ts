@@ -326,6 +326,9 @@ export function createTaskDetailsViewerState(
   };
 }
 
+/** How long a read of the sidebar's session list is reused when a page is shown again. */
+const SIDEBAR_LIST_MAX_AGE_MS = 60_000;
+
 /** Where the page starts; a story or a test opens it collapsed, a viewer toggles it later. */
 export interface TaskDetailsPageOptions {
   /** The choices shared with the other pages kept mounted; a page on its own keeps its own. */
@@ -427,10 +430,9 @@ export function createTaskDetailsPageVM(
   );
 
   // M8 — center-panel view switch (Activity ⇄ Terminal), mirroring the TUI
-  // native-TUI ⇄ Activity switch. Switching to Terminal collapses the files
-  // sidebar to widen the center column for the agent's fixed grid; the prior
-  // files-panel visibility is restored on switch-back. We never resize the
-  // shared agent PTY to fit — only the surrounding layout adapts.
+  // native-TUI ⇄ Activity switch. It changes the center column only: the
+  // sidebars are left as the viewer has them (TDP-AREQ16). We never resize the
+  // shared agent PTY to fit; the terminal pane follows its column (TDP-AREQ10).
   //
   // Which view shows is derived (`center-view-vm`): the Terminal for a session
   // that has one, unless the viewer chose Activity, whose choice is kept per
@@ -457,37 +459,28 @@ export function createTaskDetailsPageVM(
   // This page's root element, set by the View: anchors are looked up inside it.
   const [pageRoot, setPageRoot] = createSignal<HTMLElement | undefined>(undefined);
   const [terminalViewerSize, setTerminalViewerSize] = createSignal<TerminalGridSize | null>(null);
-  let filesVisibleBeforeTerminal = true;
-
   // Legible monospace cell metrics used to size the center column to the grid.
   // (Deterministic default; real per-glyph measurement would refine this but is
   // not needed for the layout policy.)
   const TERMINAL_CELL_METRICS: CellMetrics = { cellWidthPx: 8, cellHeightPx: 17 };
 
+  // The centre column's width, estimated from the sidebars as they are: 640 px
+  // beside an open files sidebar (384 px), and that width again when it is closed.
+  // The real column is flex; this only decides the scale and scroll hints.
   const terminalViewLayout = createMemo(() =>
     computeTerminalViewLayout({
       grid: terminalGrid(),
       metrics: TERMINAL_CELL_METRICS,
-      // Conservative available width (both sidebars shown); the real column is
-      // flex and widens further once the files sidebar collapses.
-      availableWidthPx: 640,
-      filesSidebarWidthPx: 384,
+      availableWidthPx: isFilesVisible() ? 640 : 640 + 384,
     }),
   );
 
+  // TDP-AREQ16: the switch changes the centre column only. The sidebars keep
+  // their visibility, the file open in them and their scroll, and the switch
+  // fetches nothing for them, so it never writes the sidebar state.
   const applyCenterView = (next: CenterView) => {
     if (next === centerView()) return;
-    if (next === 'terminal') {
-      filesVisibleBeforeTerminal = isFilesVisible();
-      const layout = terminalViewLayout();
-      if (layout.collapseFiles) {
-        setFilesVisible(false);
-      }
-      setCenterView('terminal');
-    } else {
-      setCenterView('activity');
-      setFilesVisible(filesVisibleBeforeTerminal);
-    }
+    setCenterView(next);
   };
 
   // Fetch the task's session DAG so session-scoped actions can target the
@@ -1003,16 +996,23 @@ export function createTaskDetailsPageVM(
   // Invalid terms are not sent (the parser excludes them), so a typo narrows nothing.
   // The store is app-wide and keeps one query, so only the page on screen reads it: a warm page
   // has no search of its own and would otherwise overwrite the shown page's (TDP-AREQ12).
+  let lastHistoryGeneration = historyReadGeneration();
   createEffect(() => {
     if (!clientMounted() || !active()) return;
     const params = historyQueryToRestParams(parsedSidebarQuery(), { limit: 100 });
-    historyReadGeneration();
+    // A retry (the generation moved) always reads; showing a page again reuses a list read
+    // a minute ago with the same query, so Next costs no history read.
+    const generation = historyReadGeneration();
+    const forced = generation !== lastHistoryGeneration;
+    lastHistoryGeneration = generation;
     let cancelled = false;
-    void services.sessionList.refresh(params).then(() => {
-      if (cancelled) return;
-      const error = sidebarListStale()?.error;
-      if (error instanceof HistoryReadRefused && error.stepUp) setHistoryStepUp(error.stepUp);
-    });
+    void services.sessionList
+      .refresh(params, forced ? {} : { maxAgeMs: SIDEBAR_LIST_MAX_AGE_MS })
+      .then(() => {
+        if (cancelled) return;
+        const error = sidebarListStale()?.error;
+        if (error instanceof HistoryReadRefused && error.stepUp) setHistoryStepUp(error.stepUp);
+      });
     onCleanup(() => {
       cancelled = true;
     });
@@ -2062,8 +2062,8 @@ export function createTaskDetailsPageVM(
     refreshDirectory: () => services.terminalLinkDirectory.refresh(),
     ...terminalLinkLookups(services.api),
   });
-  // A file followed from the terminal shows the files sidebar, which the
-  // Terminal view hides to make room for the grid (TLINK-AREQ3, TDP-AREQ10).
+  // A file followed from the terminal opens the files sidebar, which the viewer
+  // may have closed (TLINK-AREQ3). The view switch itself never closes it (TDP-AREQ16).
   const handleOpenTerminalFileLink = (target: LinkTarget) => {
     setFilesVisible(true);
     handleOpenFileLink(target);

@@ -37,13 +37,15 @@ export interface SessionLinkDirectoryStore {
   refresh(): Promise<SessionLinkDirectory | undefined>;
 }
 
-/** The directory entry of one listed session: its id, label and host. */
+/** The directory entry of one listed session: its id, label, host and handle. */
 export function directoryEntryOf(session: Session): SessionDirectoryEntry {
   const entry: SessionDirectoryEntry = { id: session.id };
   const label = session.description?.trim();
   if (label) entry.label = label;
   const host = session.workspace?.host?.trim();
   if (host) entry.host = host;
+  const handle = session.handle?.trim();
+  if (handle) entry.handle = handle;
   return entry;
 }
 

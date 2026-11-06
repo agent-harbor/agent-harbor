@@ -12,7 +12,8 @@
  * 1. read the row's logical line (wrapped rows joined, columns in cells:
  *    `webui-shared/lib/terminal-buffer-text`);
  * 2. recognize candidate tokens (`webui-shared/lib/terminal-link-tokens`) and
- *    the session names the hub knows (`webui-shared/lib/session-link-directory`);
+ *    the session names and handles the hub knows
+ *    (`webui-shared/lib/session-link-directory`);
  * 3. resolve each one (TLINK-AREQ2) and return only those that resolved, with
  *    the cell range and the action a click takes.
  *
@@ -22,13 +23,17 @@
  */
 
 import type { LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
-import type { SessionLinkDirectory } from '@agent-harbor/webui-shared/lib/session-link-directory';
+import {
+  sameSessionHandle,
+  type SessionLinkDirectory,
+} from '@agent-harbor/webui-shared/lib/session-link-directory';
 import {
   readLogicalLine,
   type BufferLike,
   type CellRange,
 } from '@agent-harbor/webui-shared/lib/terminal-buffer-text';
 import {
+  findSessionHandles,
   findTerminalTokens,
   type TerminalToken,
 } from '@agent-harbor/webui-shared/lib/terminal-link-tokens';
@@ -78,8 +83,11 @@ export interface TerminalLinkResolverDeps {
    * to use.
    */
   refreshDirectory(): Promise<SessionLinkDirectory | undefined>;
-  /** `GET /sessions/{id}`: the session when the hub knows it, else null. */
-  lookupSession(id: string): Promise<{ id: string; label?: string } | null>;
+  /**
+   * `GET /sessions/{id}`, where the id may be a handle (`<host>:<name>`,
+   * TLINK-AREQ9): the session when the hub knows it, else null.
+   */
+  lookupSession(id: string): Promise<{ id: string; label?: string; handle?: string } | null>;
   /** `POST /sessions/{id}/resolve-path`: ranked candidates, empty for none. Rejects on failure. */
   resolvePath(sessionId: string, request: PathResolutionRequest): Promise<LinkTarget[]>;
   /** File metadata of a workspace-relative path: whether that file exists. Rejects on failure. */
@@ -136,6 +144,15 @@ export const MAX_CONCURRENT_REQUESTS = 4;
 export const MAX_PATHS_PER_ROW = 8;
 /** At most this many path candidates are resolved for one link list. */
 export const MAX_PATHS_PER_LIST = 32;
+/** At most this many handles of one row are asked of the hub (TLINK-AREQ9). */
+export const MAX_HANDLE_LOOKUPS_PER_ROW = 4;
+/** At most this many handles are asked of the hub for one link list. */
+export const MAX_HANDLE_LOOKUPS_PER_LIST = 16;
+/**
+ * A hub answer for a handle is trusted this long, found or not: tmux window
+ * names are reused, so a handle may name a new session after a relaunch.
+ */
+export const HANDLE_ANSWER_TTL_MS = 60_000;
 
 /** What a request produced, and how long it may be trusted (forever when undefined). */
 interface Answer<T> {
@@ -234,7 +251,7 @@ export class TerminalLinkResolver {
   private readonly now: () => number;
   /** Path answers, keyed by session, snapshot and token (with its location). */
   private readonly paths: AnswerCache<TerminalLinkAction | null>;
-  /** Hub answers for full ids outside the directory. */
+  /** Hub answers for full ids and handles outside the directory. */
   private readonly hubSessions: AnswerCache<TerminalLinkAction | null>;
   /** Metadata checks, shared by spellings of one path (`x` and `./x`). */
   private readonly existence: AnswerCache<boolean>;
@@ -266,7 +283,7 @@ export class TerminalLinkResolver {
     buffer: BufferLike,
     y: number,
     occupied: readonly CellRange[] = [],
-    budget?: { paths: number },
+    budget?: { paths: number; handles: number },
   ): Promise<ResolvedTerminalLink[]> {
     const line = readLogicalLine(buffer, y);
     if (line.text.trim().length === 0) return [];
@@ -292,6 +309,31 @@ export class TerminalLinkResolver {
     for (const token of tokens) {
       if (token.kind === 'url') place(token.start, token.end, () => this.resolveToken(token));
     }
+    const viewed = this.deps.viewedSessionId();
+    const handles = findSessionHandles(line.text);
+    // Handles and names are matched against the list, so a row holding one
+    // loads it (the store throttles the read).
+    const directory =
+      this.deps.directory() ??
+      (handles.length > 0 ? await this.deps.refreshDirectory() : undefined);
+    // A handle the list holds claims its whole extent (TLINK-AREQ9), ahead
+    // of a file name or id its host may read as and of the bare
+    // `name@manager` inside it. One the hub must be asked about waits until
+    // last, so a text that only looks like a handle takes nothing away.
+    const askHub: TerminalToken[] = [];
+    for (const handle of handles) {
+      const resolution =
+        directory?.resolveHandle(handle.value, viewed ? { excludeId: viewed } : {}) ??
+        ({ kind: 'none' } as const);
+      if (resolution.kind === 'match') {
+        place(handle.start, handle.end, () => this.resolveToken(handle));
+      } else if (resolution.kind === 'ambiguous') {
+        // Not a link, and no shorter name inside it is one either.
+        place(handle.start, handle.end, async () => null);
+      } else if (resolution.kind === 'ask-hub') {
+        askHub.push(handle);
+      }
+    }
     let paths = 0;
     for (const token of tokens) {
       if (token.kind !== 'path') continue;
@@ -301,16 +343,28 @@ export class TerminalLinkResolver {
         if (budget) budget.paths -= 1;
       }
     }
-    const viewed = this.deps.viewedSessionId();
-    const names =
-      this.deps.directory()?.findNames(line.text, viewed ? { excludeId: viewed } : {}) ?? [];
+    const names = directory?.findNames(line.text, viewed ? { excludeId: viewed } : {}) ?? [];
     for (const name of names) {
+      // A bare `name@manager` inside a handle on a listed host is that
+      // handle's to name: on another host it may be another session. The
+      // full `<host>:<label>` spelling starts with the handle and still links.
+      if (askHub.some(handle => name.start > handle.start && name.end <= handle.end)) continue;
       const action: TerminalLinkAction = { kind: 'session', sessionId: name.id, label: name.label };
       place(name.start, name.end, async () => action);
     }
     for (const token of tokens) {
       if (token.kind === 'session-id')
         place(token.start, token.end, () => this.resolveToken(token));
+    }
+    // Each one is a request, and any `<listed host>:<word>` (a shell prompt's
+    // `host:dir`) has the shape, so they are capped like paths.
+    let lookups = 0;
+    for (const handle of askHub) {
+      if (lookups >= MAX_HANDLE_LOOKUPS_PER_ROW || (budget && budget.handles <= 0)) break;
+      if (place(handle.start, handle.end, () => this.resolveToken(handle))) {
+        lookups += 1;
+        if (budget) budget.handles -= 1;
+      }
     }
 
     const resolved = await Promise.all(
@@ -335,7 +389,7 @@ export class TerminalLinkResolver {
     rows: number,
     occupied: readonly CellRange[] = [],
   ): Promise<ResolvedTerminalLink[]> {
-    const budget = { paths: MAX_PATHS_PER_LIST };
+    const budget = { paths: MAX_PATHS_PER_LIST, handles: MAX_HANDLE_LOOKUPS_PER_LIST };
     const perRow = await Promise.all(
       Array.from({ length: Math.max(0, rows) }, (_, index) =>
         this.linksForRow(buffer, top + index, occupied, budget),
@@ -359,6 +413,8 @@ export class TerminalLinkResolver {
         return Promise.resolve({ kind: 'url', url: token.value });
       case 'session-id':
         return this.resolveSessionId(token.value);
+      case 'session-handle':
+        return this.resolveSessionHandle(token.value);
       case 'path':
         return this.resolvePathToken(token);
     }
@@ -386,6 +442,54 @@ export class TerminalLinkResolver {
       case 'ask-hub':
         if (resolution.id === viewed) return null;
         return this.askHub(resolution.id);
+      default:
+        return null;
+    }
+  }
+
+  /** TLINK-AREQ9: the listed handle, the host:description fallback, then the hub. */
+  private async resolveSessionHandle(handle: string): Promise<TerminalLinkAction | null> {
+    const viewed = this.deps.viewedSessionId();
+    let directory = this.deps.directory() ?? (await this.deps.refreshDirectory());
+    if (!directory) return null;
+    let resolution = directory.resolveHandle(handle, viewed ? { excludeId: viewed } : {});
+    if (resolution.kind === 'ask-hub') {
+      // A session started after the last read: re-read (the store throttles).
+      const refreshed = await this.deps.refreshDirectory();
+      if (refreshed && refreshed !== directory) {
+        directory = refreshed;
+        resolution = directory.resolveHandle(handle, viewed ? { excludeId: viewed } : {});
+      }
+    }
+    switch (resolution.kind) {
+      case 'match': {
+        const entry = directory.entry(resolution.id);
+        // The handle names the session better than a free-text description.
+        const label = entry?.handle?.trim() || entry?.label?.trim();
+        return { kind: 'session', sessionId: resolution.id, ...(label ? { label } : {}) };
+      }
+      case 'ask-hub': {
+        // Hosts compare case-insensitively, so `HOST:x` and `host:x` share an answer.
+        const colon = resolution.handle.indexOf(':');
+        const key = `handle\u0000${resolution.handle.slice(0, colon).toLowerCase()}${resolution.handle.slice(colon)}`;
+        const action = await this.hubSessions.get(key, async () => {
+          const session = await this.request(() => this.deps.lookupSession(resolution.handle));
+          // The hub must answer with the session holding this very handle.
+          if (
+            !session ||
+            !session.handle ||
+            !sameSessionHandle(session.handle, resolution.handle)
+          ) {
+            return { value: null, ttlMs: HANDLE_ANSWER_TTL_MS };
+          }
+          return {
+            value: { kind: 'session', sessionId: session.id, label: session.handle.trim() },
+            ttlMs: HANDLE_ANSWER_TTL_MS,
+          };
+        });
+        // Checked per call: the page may have moved to that very session.
+        return action?.kind === 'session' && action.sessionId === viewed ? null : action;
+      }
       default:
         return null;
     }
