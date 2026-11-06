@@ -407,6 +407,14 @@ impl DaemonPaths {
             }
         }
 
+        self.socket_path_without_override()
+    }
+
+    /// The socket [`Self::socket_path`] resolves when
+    /// `AH_FS_SNAPSHOTS_DAEMON_SOCKET` is not set: the one rule the client,
+    /// the daemon and anything that pins the variable for a child (the macOS
+    /// interpose sandbox) share, for this build's channel and `AH_DEV_MODE`.
+    pub fn socket_path_without_override(&self) -> PathBuf {
         self.socket_path_for(
             crate::BUILD_CHANNEL,
             is_dev_mode(),

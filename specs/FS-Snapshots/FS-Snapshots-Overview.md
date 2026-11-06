@@ -606,6 +606,13 @@ units.
 #### Environment Variable Overrides
 
 - `AH_FS_SNAPSHOTS_DAEMON_SOCKET`: Override daemon socket path
+  - When it is unset (or empty), the macOS interpose sandbox sets it for the
+    sandboxed process and its children to the socket the client and the daemon
+    resolve for the running build — the production socket above, or in dev mode
+    the per-workspace one — so the child does not resolve a socket of its own.
+    A value `socket_path` would ignore (empty, or not UTF-8) is replaced the
+    same way. With `HOME` unset or empty it pins nothing, since the dev-mode
+    socket lives under `HOME`, and the child resolves the socket itself.
 - `AGENTHARBORFS_FUSE_MOUNT_POINT`: Override FUSE mount point
 - `AGENTHARBORFS_INTERPOSE_SOCKET`: Override interpose socket path (macOS)
 
