@@ -141,3 +141,20 @@
   cargo-deadlock observations above are separate problems that the fix does
   not address.
 
+
+* 2026-11-05: the =LD_PRELOAD= merge touches the propagation layer's envp code
+
+  The fix for
+  [[file:2026-11-04-the-command-trace-shim-replaces-a-childs-ld-preload-dropping-every-other-preloaded-library.org]]
+  changes =stackable_hooks::auto_propagation::modify_envp_with_injection=,
+  which builds the environment the exec and spawn hooks pass on: the child's
+  =LD_PRELOAD= entry now keeps the caller's value and appends the shim
+  instead of replacing it. Its ownership is unchanged: it reads the caller's
+  array (=environ= when =envp= is null) and one entry of it, builds its own
+  =malloc=ed copy with =strdup=ed strings, and the hooks free only that copy,
+  after an exec that failed or a spawn that returned. It never writes or
+  frees an array or string the calling process owns. The code this issue
+  names, the shim's own =std::env= writes to its process environment (the
+  =ENV_HIDE_PRELOAD= removal and =POSIX_SPAWN_USEVFORK= at load, the
+  passthrough markers' removal in =passthrough.rs=), is untouched. Not reproduced, so nothing here is
+  claimed fixed.

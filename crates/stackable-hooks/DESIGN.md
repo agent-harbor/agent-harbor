@@ -295,8 +295,11 @@ Low-priority hooks (priority 1000) on subprocess functions:
 2. Traverse the linked list of nodes
 3. Collect paths where `enabled.load(Ordering::Acquire)` is `true`
 4. Unlock the registry
-5. Join paths with `:` (Unix) or `;` (Windows)
-6. Create new environment array with modified `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`
+5. Append each path the environment's `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`
+   does not already name to its value, keeping every existing entry in its
+   order (the variable is created when absent): the child must still load
+   the libraries its parent preloaded
+6. Create new environment array with that `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`
 7. Call next hook or real function with modified environment
 8. Free the temporary environment array
 
