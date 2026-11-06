@@ -48,6 +48,9 @@ pub mod executor_workspace;
 // Batch K2c-1 — the guest half of a guest session on a managed host: the hidden
 // `ah server guest-runner` that serves one session's pull-RPCs inside its guest.
 pub mod guest_runner;
+// Batch K2c-1 — the host half: the transport into a session's guest, the guest
+// provisioner, and the router that forwards every session-scoped verb.
+pub mod guest_sessions;
 // SC7 — in-VM `LocalServices` impl that spawns the agent CLI when the
 // dispatcher routes an `ExecuteAgent` request to it.
 pub mod in_vm_local_services;
