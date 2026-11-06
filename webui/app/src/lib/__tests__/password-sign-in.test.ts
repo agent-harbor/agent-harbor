@@ -46,9 +46,52 @@ describe('submitPassword', () => {
     expect(JSON.parse(String(init.body))).toEqual({ password: PASSWORD });
   });
 
-  it('reports a wrong or unset password as refused, without saying which', async () => {
+  it('reports a wrong password as refused', async () => {
     stubFetchAnswer(new Response(JSON.stringify({ error: 'invalid_password' }), { status: 401 }));
     await expect(submitPassword(PASSWORD)).resolves.toEqual({ kind: 'refused' });
+  });
+
+  it("reports a 401 whose body is not the hub's JSON as refused", async () => {
+    stubFetchAnswer(new Response('<html>', { status: 401 }));
+    await expect(submitPassword(PASSWORD)).resolves.toEqual({ kind: 'refused' });
+  });
+
+  it('tells a hub with no password apart, with its command (SETPW-AREQ3)', async () => {
+    stubFetchAnswer(
+      new Response(
+        JSON.stringify({
+          error: 'password_not_set',
+          message: 'no WebUI password is set on this hub',
+          command: 'ah server set-password --db-path /srv/ah/daemon.sqlite',
+          user: 'ah',
+        }),
+        { status: 401 },
+      ),
+    );
+    await expect(submitPassword(PASSWORD)).resolves.toEqual({
+      kind: 'not-set',
+      command: 'ah server set-password --db-path /srv/ah/daemon.sqlite',
+      user: 'ah',
+    });
+  });
+
+  it('falls back to the plain command when the hub sent none', async () => {
+    stubFetchAnswer(new Response(JSON.stringify({ error: 'password_not_set' }), { status: 401 }));
+    await expect(submitPassword(PASSWORD)).resolves.toEqual({
+      kind: 'not-set',
+      command: 'ah server set-password',
+      user: '',
+    });
+  });
+
+  it('sends keepSignedIn only when it is asked for (WSIGN-AREQ4)', async () => {
+    const fetchMock = stubFetchAnswer(new Response(null, { status: 204 }));
+    await submitPassword(PASSWORD, false);
+    await submitPassword(PASSWORD, true);
+    const bodies = fetchMock.mock.calls.map(call =>
+      JSON.parse(String((call as unknown as [string, RequestInit])[1].body)),
+    );
+    expect(bodies).toEqual([{ password: PASSWORD }, { password: PASSWORD, keepSignedIn: true }]);
   });
 
   it('reads Retry-After in whole seconds for a throttled attempt', async () => {
@@ -96,9 +139,9 @@ describe('passwordSignInMessage', () => {
     expect(passwordSignInMessage({ kind: 'refused' })).toContain('ah server set-password');
   });
 
-  it('says how long to wait when throttled', () => {
-    expect(passwordSignInMessage({ kind: 'throttled', retryAfterSeconds: 30 })).toContain(
-      'Wait 30 seconds',
+  it('says how long to wait when throttled, in the countdown wording (WSIGN-AREQ2)', () => {
+    expect(passwordSignInMessage({ kind: 'throttled', retryAfterSeconds: 30 })).toBe(
+      'Too many attempts. Try again in 30\u00a0s.',
     );
   });
 });
