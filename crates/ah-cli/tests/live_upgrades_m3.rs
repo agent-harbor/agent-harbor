@@ -504,9 +504,24 @@ fn start_launch(
     log: &mut FailureLog,
 ) -> (String, String, u32) {
     let launch = spawn_pane(keep, &fixture.launch_script());
+    // Keep the launch's window after it exits, so a failed launch's output can
+    // still be read below.
+    tmux_out(
+        keep,
+        &["set-option", "-w", "-t", &launch, "remain-on-exit", "on"],
+    );
     let started = wait_for(Duration::from_secs(60), || {
         read_trimmed(&fixture.session_file).is_some() && read_trimmed(&fixture.pid_file).is_some()
     });
+    if !started {
+        // The launch's own words are the only evidence of why the agent did not
+        // start; keep them in the log before the assertion fails.
+        let output = tmux_out(
+            keep,
+            &["capture-pane", "-p", "-J", "-S", "-", "-t", &launch],
+        );
+        log.note(&format!("launch pane output:\n{output}"));
+    }
     assert!(
         started,
         "the agent never started (see {})",
