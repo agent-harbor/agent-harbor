@@ -1342,3 +1342,56 @@ test.describe('backward compatibility of fs, shared and task links', () => {
     }
   });
 });
+
+test.describe('editor links (AUL-AREQ3)', () => {
+  function taskAction(url: string) {
+    const result = parseAgentHarborUrl(url);
+    expect(result.success).toBe(true);
+    if (!result.success || result.action.type !== 'task') throw new Error('not a task link');
+    return result.action;
+  }
+
+  test('ide makes a task link an editor request for its session', () => {
+    expect(taskAction('agent-harbor://task/abc123?ide=cursor').editor).toEqual({
+      ide: 'cursor',
+      sessionId: 'abc123',
+    });
+    expect(taskAction('agent-harbor://task/abc123?ide=ask').editor).toEqual({
+      ide: 'ask',
+      sessionId: 'abc123',
+    });
+  });
+
+  test('session names the session when it is a valid id', () => {
+    expect(taskAction('agent-harbor://task/task0001?ide=vscode&session=sess0001').editor).toEqual({
+      ide: 'vscode',
+      sessionId: 'sess0001',
+    });
+    expect(taskAction('agent-harbor://task/task0001?ide=vscode&session=..%2Fx').editor).toEqual({
+      ide: 'vscode',
+      sessionId: 'task0001',
+    });
+  });
+
+  test("the WebUI's workspace and host are accepted and carried nowhere", () => {
+    const action = taskAction(
+      'agent-harbor://task/abc123?ide=vscode&workspace=%2Fetc&host=evil.example&container=c&devcontainerWorkspace=%2Fw',
+    );
+    expect(action).toEqual({
+      type: 'task',
+      taskId: 'abc123',
+      launchTui: false,
+      editor: { ide: 'vscode', sessionId: 'abc123' },
+    });
+  });
+
+  test('an unknown editor is refused', () => {
+    const result = parseAgentHarborUrl('agent-harbor://task/abc123?ide=emacs');
+    expect(result.success).toBe(false);
+    if (!result.success) expect(result.code).toBe('invalid-editor');
+  });
+
+  test('a task link without ide still opens the task page', () => {
+    expect(taskAction('agent-harbor://task/abc123').editor).toBeUndefined();
+  });
+});

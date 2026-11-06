@@ -60,6 +60,10 @@ const OPEN_IDE_OPTION_BY_ID = new Map<OpenIdePreference, OpenIdeOption>(
 const TASK_ID_PATTERN = /^[A-Za-z0-9_-]{6,128}$/;
 const SAFE_REMOTE_HOST_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?(?::[0-9]{1,5})?$/;
 
+export function isOpenIdePreference(value: unknown): value is OpenIdePreference {
+  return value === 'vscode' || value === 'cursor' || value === 'windsurf';
+}
+
 export function normalizeOpenIdePreference(value: unknown): OpenIdePreference {
   if (value === 'vscode' || value === 'cursor' || value === 'windsurf') return value;
   return DEFAULT_OPEN_IDE_PREFERENCE;
@@ -148,10 +152,15 @@ function getDevcontainerWorkspace(devcontainerDetails: unknown): string | undefi
  * Agent Harbor URL-scheme handler. This intentionally emits only
  * `agent-harbor://task/...` URLs; editor filesystem URLs are owned by the
  * separate Editor Support milestones.
+ *
+ * Without a valid editor the link says `ide=ask`: the app uses the user's
+ * stored editor or asks once (Handling-AH-URL-Scheme.md AUL-AREQ3). The app
+ * reads the machine and the folder from the session, not from the
+ * `workspace`/`host` hints here, which only older apps' links carried.
  */
 export function buildOpenIdeTaskUrl(input: OpenIdeTaskLinkInput): string {
   const taskId = normalizeTaskId(input.taskId);
-  const ide = normalizeOpenIdePreference(input.idePreference);
+  const ide = isOpenIdePreference(input.idePreference) ? input.idePreference : 'ask';
   const sessionId = normalizeOptionalToken(input.sessionId);
   const workspacePath = normalizeSafeText(input.workspace?.mountPath);
   const host = normalizeRemoteHost(input.workspace?.host);

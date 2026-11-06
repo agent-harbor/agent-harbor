@@ -2181,6 +2181,23 @@ fn reconcile_session_with_event_summary(
     summary: &LegacySessionEventSummary,
     agent_config_authority: AgentConfigAuthority,
 ) {
+    reconcile_session_with_event_summary_and_recorders(
+        session,
+        summary,
+        agent_config_authority,
+        session_has_live_agent_record_process,
+    );
+}
+
+/// [`reconcile_session_with_event_summary`], asking `live_recorder` whether a
+/// session's recorder is running: a list passes its one process-table
+/// snapshot instead of reading the table per session.
+fn reconcile_session_with_event_summary_and_recorders(
+    session: &mut Session,
+    summary: &LegacySessionEventSummary,
+    agent_config_authority: AgentConfigAuthority,
+    live_recorder: impl Fn(&str) -> bool,
+) {
     if summary.event_count == 0 {
         return;
     }
@@ -2222,7 +2239,8 @@ fn reconcile_session_with_event_summary(
         session.ended_at = None;
     }
 
-    reconcile_session_with_live_recorder_process(session);
+    let live = session_status_is_terminal(&session.status) && live_recorder(&session.id);
+    reconcile_session_with_live_recorder_flag(session, live);
     session.activity = session_activity_for_status(&summary.activity, &session.status);
 
     // Recorder `session_metadata` identifies the process that actually ran,
@@ -2373,11 +2391,25 @@ fn reconcile_session_with_live_recorder_flag(session: &mut Session, live_recorde
     session.ended_at = None;
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread read the process table for recorders (tests
+    /// assert a request reads it once, not once per session).
+    static PROCESS_TABLE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Count one read of the process table (tests only).
+fn note_process_table_read() {
+    #[cfg(test)]
+    PROCESS_TABLE_READS.with(|reads| reads.set(reads.get() + 1));
+}
+
 fn session_has_live_agent_record_process(session_id: &str) -> bool {
     if session_id.trim().is_empty() || session_id.as_bytes().contains(&0) {
         return false;
     }
 
+    note_process_table_read();
     session_has_live_agent_record_process_impl(session_id)
 }
 
@@ -2386,10 +2418,12 @@ fn live_agent_record_out_file(session_id: &str) -> Option<PathBuf> {
         return None;
     }
 
+    note_process_table_read();
     live_agent_record_out_file_impl(session_id)
 }
 
 fn live_agent_record_session_ids() -> HashSet<String> {
+    note_process_table_read();
     live_agent_record_session_ids_impl()
 }
 
@@ -2813,6 +2847,22 @@ fn legacy_internal_session_from_summary(
     session_id: &str,
     summary: LegacySessionEventSummary,
 ) -> InternalSession {
+    legacy_internal_session_from_summary_and_recorders(
+        tenant_ctx,
+        session_id,
+        summary,
+        session_has_live_agent_record_process,
+    )
+}
+
+/// [`legacy_internal_session_from_summary`], asking `live_recorder` whether
+/// the session's recorder is running (a list passes its one snapshot).
+fn legacy_internal_session_from_summary_and_recorders(
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    summary: LegacySessionEventSummary,
+    live_recorder: impl Fn(&str) -> bool,
+) -> InternalSession {
     let now = Utc::now();
     let started_at = summary.started_at.or(Some(now));
     let status = summary.status.unwrap_or(SessionStatus::Completed);
@@ -2892,7 +2942,9 @@ fn legacy_internal_session_from_summary(
         output: None,
         fleet_assignment: None,
     };
-    reconcile_session_with_live_recorder_process(&mut internal.session);
+    let live =
+        session_status_is_terminal(&internal.session.status) && live_recorder(&internal.session.id);
+    reconcile_session_with_live_recorder_flag(&mut internal.session, live);
     internal.session.activity =
         session_activity_for_status(&internal.session.activity, &internal.session.status);
     internal
@@ -4210,6 +4262,7 @@ pub async fn list_sessions(
         reconcile_listed_sessions_with_legacy_recordings(
             &state,
             &persisted_agent_config_states,
+            &live_recorder_session_ids,
             &mut filtered_sessions,
         );
     } else {
@@ -4226,6 +4279,7 @@ pub async fn list_sessions(
         &filters,
         &legacy_candidates,
         &persisted_legacy_ids,
+        &live_recorder_session_ids,
         &mut filtered_sessions,
     );
     // Self-Hosted-Fleet M15: on the workstation's daemon, the sessions of its
@@ -4267,6 +4321,7 @@ pub async fn list_sessions(
         reconcile_listed_sessions_with_legacy_recordings(
             &state,
             &persisted_agent_config_states,
+            &live_recorder_session_ids,
             &mut filtered_sessions,
         );
         apply_recording_reconciled_filters(&mut filtered_sessions, &filters);
@@ -4432,9 +4487,15 @@ fn reconcile_listed_sessions_with_live_recorder_processes(
     }
 }
 
+/// Reconcile a page of listed sessions with their recordings and with the
+/// recorders running now. `live_recorder_session_ids` is the one process-table
+/// snapshot the request took: asking the process table per session ran `ps`
+/// once per listed session on macOS (about 40 ms each), which made a
+/// 200-session list take 9 s.
 fn reconcile_listed_sessions_with_legacy_recordings(
     state: &AppState,
     persisted_agent_config_states: &HashMap<String, PersistedAgentConfigState>,
+    live_recorder_session_ids: &HashSet<String>,
     sessions: &mut [Session],
 ) {
     if !allow_unscoped_sessions(state) {
@@ -4448,9 +4509,17 @@ fn reconcile_listed_sessions_with_legacy_recordings(
         let agent_config_authority =
             listed_agent_config_authority(persisted_agent_config_states.get(&session.id).copied());
         if let Some(summary) = legacy_recording_summary(recordings_dir, &session.id) {
-            reconcile_session_with_event_summary(session, &summary, agent_config_authority);
+            reconcile_session_with_event_summary_and_recorders(
+                session,
+                &summary,
+                agent_config_authority,
+                |id| live_recorder_session_ids.contains(id),
+            );
         }
-        reconcile_session_with_live_recorder_process(session);
+        reconcile_session_with_live_recorder_flag(
+            session,
+            live_recorder_session_ids.contains(&session.id),
+        );
     }
 }
 
@@ -4467,6 +4536,7 @@ fn append_legacy_recording_sessions(
     filters: &FilterQuery,
     candidates: &[String],
     persisted_ids: &HashSet<String>,
+    live_recorder_session_ids: &HashSet<String>,
     sessions: &mut Vec<Session>,
 ) -> usize {
     if !allow_unscoped_sessions(state) {
@@ -4494,7 +4564,13 @@ fn append_legacy_recording_sessions(
         let Some(summary) = legacy_recording_summary(recordings_dir, session_id) else {
             continue;
         };
-        let legacy = legacy_internal_session_from_summary(tenant_ctx, session_id, summary).session;
+        let legacy = legacy_internal_session_from_summary_and_recorders(
+            tenant_ctx,
+            session_id,
+            summary,
+            |id| live_recorder_session_ids.contains(id),
+        )
+        .session;
         if filters
             .status
             .as_deref()
@@ -15958,6 +16034,147 @@ mod tests {
             session.status,
             SessionStatus::Failed,
             "a surviving bridge cannot resurrect a rejected turn"
+        );
+    }
+
+    /// Sessions that exist only as recordings, appended to a list before
+    /// paging (up to a thousand of them), take their recorder state from the
+    /// request's snapshot too, not from a `ps` each.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn recording_only_sessions_join_a_list_from_one_recorder_snapshot() {
+        let log_path = create_test_log("recording-only-sessions-one-recorder-snapshot");
+        let _failure_log = FailureLog(log_path.clone());
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        let writer = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        let ids: Vec<String> = (0..20).map(|index| format!("recording-only-{index:02}")).collect();
+        for id in &ids {
+            writer
+                .write_event(
+                    id,
+                    &SessionEvent::status(SessionStatus::Completed, 1_786_000_000_000),
+                    0,
+                )
+                .expect("write recording event");
+            writer.flush_session(id);
+        }
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir),
+            deployment_mode: DeploymentMode::SingleUser,
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        let live = HashSet::from(["recording-only-03".to_string()]);
+        let mut sessions = Vec::new();
+
+        let reads_before = PROCESS_TABLE_READS.with(std::cell::Cell::get);
+        let appended = append_legacy_recording_sessions(
+            &state,
+            &TenantContext::default(),
+            &FilterQuery::default(),
+            &ids,
+            &HashSet::new(),
+            &live,
+            &mut sessions,
+        );
+        let reads = PROCESS_TABLE_READS.with(std::cell::Cell::get) - reads_before;
+        std::fs::write(
+            &log_path,
+            format!("appended {appended}, process table reads: {reads}\n"),
+        )
+        .expect("write test log");
+
+        assert_eq!(appended, 20);
+        assert_eq!(
+            reads, 0,
+            "recording-only sessions must not read the process table each"
+        );
+        let live_one = sessions.iter().find(|session| session.id == "recording-only-03");
+        assert_eq!(
+            live_one.map(|session| &session.status),
+            Some(&SessionStatus::Running)
+        );
+    }
+
+    /// A listed page is reconciled with the recorders from the one snapshot
+    /// the request took, not by reading the process table per session: on
+    /// macOS each read runs `ps` (about 40 ms), and a 200-session list took 9 s.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn listed_sessions_reconcile_from_one_recorder_snapshot() {
+        let log_path = create_test_log("listed-sessions-one-recorder-snapshot");
+        let _failure_log = FailureLog(log_path.clone());
+        let temp = tempfile::TempDir::new().expect("recordings tempdir");
+        let recordings_dir = temp.path().join("recordings");
+        // Each session has a recording, so its summary is reconciled too.
+        let writer = crate::ahr_events::AhrEventWriterRegistry::new(
+            recordings_dir.clone(),
+            ah_core::EventStoragePolicy::AhrOnly,
+        );
+        for index in 0..20 {
+            let id = format!("listed-completed-{index:02}");
+            writer
+                .write_event(
+                    &id,
+                    &SessionEvent::status(SessionStatus::Completed, 1_786_000_000_000),
+                    0,
+                )
+                .expect("write recording event");
+            writer.flush_session(&id);
+        }
+        let config = crate::ServerConfig {
+            recordings_dir: Some(recordings_dir),
+            deployment_mode: DeploymentMode::SingleUser,
+            ..Default::default()
+        };
+        let state = crate::mock_dependencies::MockServerDependencies::new(config)
+            .await
+            .expect("mock dependencies")
+            .into_state();
+        let start = Utc::now();
+        let mut sessions: Vec<Session> = (0..20)
+            .map(|index| {
+                test_session(
+                    &format!("listed-completed-{index:02}"),
+                    SessionStatus::Completed,
+                    start,
+                )
+            })
+            .collect();
+        let live = HashSet::from(["listed-completed-07".to_string()]);
+
+        let reads_before = PROCESS_TABLE_READS.with(std::cell::Cell::get);
+        reconcile_listed_sessions_with_legacy_recordings(
+            &state,
+            &HashMap::new(),
+            &live,
+            &mut sessions,
+        );
+        let reads = PROCESS_TABLE_READS.with(std::cell::Cell::get) - reads_before;
+        std::fs::write(&log_path, format!("process table reads: {reads}\n"))
+            .expect("write test log");
+
+        assert_eq!(
+            reads, 0,
+            "the page must not read the process table per session"
+        );
+        assert_eq!(
+            sessions[7].status,
+            SessionStatus::Running,
+            "the snapshot's live recorder"
+        );
+        assert!(
+            sessions
+                .iter()
+                .enumerate()
+                .all(|(index, session)| index == 7 || session.status == SessionStatus::Completed)
         );
     }
 
