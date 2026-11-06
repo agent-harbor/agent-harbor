@@ -7,9 +7,15 @@
 //! of this host runs, against the installed version (§ Display): the daemon,
 //! from its PID file, and each running session's runner, from the live
 //! reference its recorder keeps in the activation store. It is read-only and
-//! never starts a daemon. `apply` and the agent forms follow in LU-M7 once
-//! the viewer (LU-M4) and agent (LU-M6) upgrades exist.
+//! never starts a daemon. The daemon also reports the sessions whose runner
+//! is behind on its session rows ([`runner_behind_source`]).
+//!
+//! `ah upgrade apply` hands the daemon over to the installed version when it
+//! is older, by repeating the activation that installed it (§ CLI, step
+//! (1)). Its viewer and agent steps, and the agent forms, follow once the
+//! viewer (LU-M4) and agent (LU-M6) upgrades exist.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use ah_activation_store::{LiveReference, LiveReferenceKind};
@@ -35,6 +41,17 @@ pub enum UpgradeCommands {
     /// The installed Agent Harbor version, the daemon's build, and each
     /// running session's runner build and agent version.
     Status(UpgradeStatusArgs),
+    /// What a host runs after a new version is installed: hand the daemon
+    /// over to it when the daemon is older. Viewer upgrades and the agent
+    /// policy follow in later builds.
+    Apply(UpgradeApplyArgs),
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct UpgradeApplyArgs {
+    /// Emit machine-readable JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -45,10 +62,10 @@ pub struct UpgradeStatusArgs {
 }
 
 impl UpgradeArgs {
-    pub async fn run(self, json: bool) -> Result<()> {
+    pub async fn run(self, config: &crate::config::ConfigResult, json: bool) -> Result<()> {
         match self.command {
             UpgradeCommands::Status(args) => {
-                let report = gather_status().await;
+                let report = gather_status(config).await;
                 let text = if json || args.json {
                     format!("{}\n", serde_json::to_string_pretty(&report)?)
                 } else {
@@ -58,6 +75,27 @@ impl UpgradeArgs {
                 #[allow(clippy::disallowed_methods)]
                 {
                     print!("{text}");
+                }
+                Ok(())
+            }
+            UpgradeCommands::Apply(args) => {
+                let report = ApplyReport {
+                    daemon: apply_daemon_step(&resolve_active_pid_file_path()),
+                    viewers: PendingStep::NotAvailable,
+                    agents: PendingStep::NotAvailable,
+                };
+                let text = if json || args.json {
+                    format!("{}\n", serde_json::to_string_pretty(&report)?)
+                } else {
+                    render_apply(&report)
+                };
+                // Direct stdout write; this is a user-facing CLI command.
+                #[allow(clippy::disallowed_methods)]
+                {
+                    print!("{text}");
+                }
+                if report.daemon.failed() {
+                    anyhow::bail!("ah upgrade apply: the daemon step failed");
                 }
                 Ok(())
             }
@@ -124,6 +162,22 @@ pub struct SessionBuild {
     pub agent_version: Option<String>,
     pub runner: Option<RunnerBuild>,
     pub runner_build: BuildState,
+    /// The agent upgrade policy configured for this session's agent; `None`
+    /// when the configuration could not be read (`policy_unreadable`).
+    pub policy: Option<ah_config_types::upgrades::AgentUpgradePolicy>,
+    /// The newer agent executable a new launch would run; `None` when a new
+    /// launch runs the same file, or nothing tells.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_upgrade: Option<PendingAgentUpgrade>,
+}
+
+/// An agent upgrade pending for a session (`specs/Live-Upgrades.md`
+/// § Detecting a pending upgrade): what a new launch of its agent would run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingAgentUpgrade {
+    pub executable: PathBuf,
+    /// Its `--version`; `None` when the probe failed.
+    pub version: Option<String>,
 }
 
 /// What `ah upgrade status` reports.
@@ -147,12 +201,15 @@ pub struct UpgradeStatus {
     /// Why the store's runner references, or some of them, could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runners_unreadable: Option<String>,
+    /// Why the `[upgrades]` configuration could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_unreadable: Option<String>,
 }
 
 /// Reads the host's state and composes the report. Only the session list
 /// comes from the daemon; everything else is read from files, without
 /// writing or locking anything.
-async fn gather_status() -> UpgradeStatus {
+async fn gather_status(config: &crate::config::ConfigResult) -> UpgradeStatus {
     let pid_file = resolve_active_pid_file_path();
     let lookup = CurrentBuild::lookup_for_daemon(&pid_file);
     let daemon = read_pid_file(&pid_file).ok().filter(|daemon| is_pid_alive(daemon.pid));
@@ -169,11 +226,19 @@ async fn gather_status() -> UpgradeStatus {
         }
         None => (Vec::new(), None, Vec::new(), None),
     };
-    UpgradeStatus {
+    let mut status = UpgradeStatus {
         sessions_unreadable,
         runners_unreadable,
         ..compose_status(&lookup, daemon.as_ref(), &sessions, &runners)
-    }
+    };
+    let session_ids: Vec<String> =
+        status.sessions.iter().map(|session| session.session_id.clone()).collect();
+    let pending = tokio::task::spawn_blocking(move || pending_agent_upgrades(&session_ids))
+        .await
+        .unwrap_or_default();
+    let upgrades = ah_config_types::upgrades::UpgradesConfig::from_resolved(&config.resolved_json);
+    attach_agent_upgrades(&mut status, &upgrades, &pending);
+    status
 }
 
 /// The daemon's `running` sessions, over its local REST endpoint, with the
@@ -271,15 +336,340 @@ fn runner_of<'a>(runners: &'a [LiveReference], session_id: &str) -> Option<&'a L
         .filter(|reference| {
             reference.metadata.get("session_id").map(String::as_str) == Some(session_id)
         })
-        .max_by_key(|reference| {
-            (
-                reference.created_at_unix_seconds,
-                reference
-                    .metadata
-                    .get(ah_server::session_adoption::RUNNER_PROCESS_START_TICKS)
-                    .and_then(|ticks| ticks.parse::<u64>().ok()),
-            )
+        .max_by_key(|reference| runner_recency(reference))
+}
+
+/// How [`runner_of`] orders two references to one session: by creation time,
+/// then by the runner's recorded start time.
+fn runner_recency(reference: &LiveReference) -> (u64, Option<u64>) {
+    (
+        reference.created_at_unix_seconds,
+        reference
+            .metadata
+            .get(ah_server::session_adoption::RUNNER_PROCESS_START_TICKS)
+            .and_then(|ticks| ticks.parse::<u64>().ok()),
+    )
+}
+
+/// What `ah upgrade apply`'s daemon step did (`specs/Live-Upgrades.md`
+/// § CLI, step (1)).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum DaemonStep {
+    /// No daemon runs: the next client starts the installed version.
+    NotRunning,
+    /// No activation store governs this daemon: nothing to hand over to.
+    NoInstalledVersion,
+    /// The daemon already runs the installed version.
+    Current { pid: u32 },
+    /// The activation found the daemon already on the installed version and
+    /// kept it.
+    Kept { pid: u32 },
+    /// The daemon was handed over to the installed version.
+    HandedOver {
+        from_pid: u32,
+        to_pid: u32,
+        root: PathBuf,
+        /// Whether the current pointer recorded the activation's runtime pin;
+        /// one that predates the record is repeated without a pin.
+        runtime_pin_recorded: bool,
+    },
+    /// The installed version could not be read, or the hand-over failed (it
+    /// rolls back, leaving the previous daemon serving).
+    Failed { reason: String },
+}
+
+impl DaemonStep {
+    fn failed(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+}
+
+/// A step of `ah upgrade apply` that this build cannot run yet: viewer
+/// upgrades (LU-M4) and the agent policy (LU-M6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingStep {
+    NotAvailable,
+}
+
+/// What `ah upgrade apply` reports.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ApplyReport {
+    pub daemon: DaemonStep,
+    pub viewers: PendingStep,
+    pub agents: PendingStep,
+}
+
+/// What the daemon step must do, from what `ah upgrade status` reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DaemonPlan {
+    /// Nothing to do; this is the outcome.
+    Done(DaemonStep),
+    /// Repeat the current version's activation for the daemon `pid`.
+    HandOver { pid: u32 },
+}
+
+/// The daemon step's decision: a daemon `behind`, or `unknown` while there is
+/// an installed version, is handed over. `unknown` is a daemon whose identity
+/// names no executable, which predates the identity record (LU-M1), so it is
+/// restarted. The activation itself keeps a daemon whose executable resolves
+/// to the installed daemon executable through a link outside the root
+/// ([`DaemonStep::Kept`]).
+fn plan_daemon_step(lookup: &CurrentLookup, daemon: Option<&DaemonPidFile>) -> DaemonPlan {
+    let installed = match lookup {
+        CurrentLookup::Current(installed) => installed,
+        CurrentLookup::None => return DaemonPlan::Done(DaemonStep::NoInstalledVersion),
+        CurrentLookup::Unreadable(reason) => {
+            return DaemonPlan::Done(DaemonStep::Failed {
+                reason: format!("the installed version cannot be read: {reason}"),
+            });
+        }
+    };
+    let Some(daemon) = daemon else {
+        return DaemonPlan::Done(DaemonStep::NotRunning);
+    };
+    let executable = payload_identity_executable(&daemon.version);
+    match BuildState::of(Some(installed), executable.as_deref()) {
+        BuildState::Current => DaemonPlan::Done(DaemonStep::Current { pid: daemon.pid }),
+        BuildState::Behind | BuildState::Unknown => DaemonPlan::HandOver { pid: daemon.pid },
+    }
+}
+
+/// Runs the daemon step for the daemon whose PID file is `pid_file`.
+fn apply_daemon_step(pid_file: &Path) -> DaemonStep {
+    let lookup = CurrentBuild::lookup_for_daemon(pid_file);
+    let daemon = read_pid_file(pid_file).ok().filter(|daemon| is_pid_alive(daemon.pid));
+    let from_pid = match plan_daemon_step(&lookup, daemon.as_ref()) {
+        DaemonPlan::Done(step) => return step,
+        DaemonPlan::HandOver { pid } => pid,
+    };
+    match hand_over_daemon(pid_file) {
+        Ok((root, runtime_pin_recorded)) => {
+            let to_pid = read_pid_file(pid_file)
+                .ok()
+                .filter(|daemon| is_pid_alive(daemon.pid))
+                .map(|daemon| daemon.pid);
+            match to_pid {
+                Some(pid) if pid == from_pid => DaemonStep::Kept { pid },
+                // It exited before the activation reached it: the activation
+                // found a stale PID file and only published the pointer.
+                None => DaemonStep::NotRunning,
+                Some(to_pid) => DaemonStep::HandedOver {
+                    from_pid,
+                    to_pid,
+                    root,
+                    runtime_pin_recorded,
+                },
+            }
+        }
+        Err(error) => DaemonStep::Failed {
+            reason: format!("{error:#}"),
+        },
+    }
+}
+
+/// Repeat the activation that published the current version, for the daemon
+/// whose PID file is `pid_file`. Returns the installed root and whether the
+/// pointer recorded a runtime pin.
+fn hand_over_daemon(pid_file: &Path) -> Result<(PathBuf, bool)> {
+    let store_path = std::env::var_os(ah_server::current_build::ACTIVATION_STORE_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .context("no activation store is named")?;
+    let store = ah_activation_store::ActivationStore::open(&store_path)
+        .with_context(|| format!("opening activation store {}", store_path.display()))?;
+    let current = store
+        .current_runtime()
+        .with_context(|| format!("reading the current version of {}", store_path.display()))?
+        .with_context(|| format!("{} names no current version", store_path.display()))?;
+    // Released before the activation, which takes the store itself.
+    drop(store);
+    let (request, runtime_pin_recorded) =
+        crate::daemon::activate::ActivationRequest::repeating(&current, &store_path, pid_file)?;
+    crate::daemon::activate::run_activate_installed_version(request)?;
+    Ok((current.root, runtime_pin_recorded))
+}
+
+/// Tab-separated lines: `daemon`, then one per later step.
+pub fn render_apply(report: &ApplyReport) -> String {
+    let daemon = match &report.daemon {
+        DaemonStep::NotRunning => {
+            "not running (nothing to hand over; the next client starts the installed version)"
+                .to_string()
+        }
+        DaemonStep::NoInstalledVersion => {
+            "no installed version (no activation store governs this daemon)".to_string()
+        }
+        DaemonStep::Current { pid } => format!("current (pid {pid})"),
+        DaemonStep::Kept { pid } => format!("current (pid {pid}, kept by the activation)"),
+        DaemonStep::HandedOver {
+            from_pid,
+            to_pid,
+            root,
+            runtime_pin_recorded,
+        } => format!(
+            "handed over to {} (pid {from_pid} -> {to_pid}){}",
+            root.display(),
+            if *runtime_pin_recorded {
+                ""
+            } else {
+                "; the current pointer records no runtime pin, so none was set"
+            }
+        ),
+        DaemonStep::Failed { reason } => format!("failed ({reason})"),
+    };
+    let pending = |step: PendingStep| match step {
+        PendingStep::NotAvailable => "not available in this build",
+    };
+    format!(
+        "daemon\t{daemon}\nviewers\t{}\nagents\t{}\n",
+        pending(report.viewers),
+        pending(report.agents)
+    )
+}
+/// The sessions whose runner is behind the installed version, judged as
+/// [`compose_status`] judges a runner build: each session's newest live
+/// runner reference ([`runner_of`]) names a root outside it. With no
+/// installed version, or a store that cannot be read, no session is behind.
+pub(crate) fn sessions_with_runner_behind(
+    lookup: &CurrentLookup,
+    runners: &[LiveReference],
+) -> HashSet<String> {
+    let CurrentLookup::Current(installed) = lookup else {
+        return HashSet::new();
+    };
+    // Each session's newest reference, as [`runner_of`] picks it (of two
+    // equally recent, the later, as `max_by_key` keeps the last maximum), in
+    // one pass over the references.
+    let mut newest: std::collections::HashMap<&str, &LiveReference> =
+        std::collections::HashMap::new();
+    for reference in runners {
+        let Some(session_id) = reference.metadata.get("session_id") else {
+            continue;
+        };
+        newest
+            .entry(session_id.as_str())
+            .and_modify(|kept| {
+                if runner_recency(reference) >= runner_recency(kept) {
+                    *kept = reference;
+                }
+            })
+            .or_insert(reference);
+    }
+    newest
+        .into_iter()
+        .filter(|(_, reference)| {
+            BuildState::of(Some(installed), Some(&reference.runtime_root.root))
+                == BuildState::Behind
         })
+        .map(|(session_id, _)| session_id.to_string())
+        .collect()
+}
+
+/// What the daemon whose PID file is `pid_file` reports as `runner behind`
+/// on its session rows (`specs/Live-Upgrades.md` § Display): read from the
+/// activation store its environment names, at each call, without opening it.
+pub(crate) fn runner_behind_source(pid_file: PathBuf) -> impl Fn() -> HashSet<String> {
+    move || {
+        let lookup = CurrentBuild::lookup_for_daemon(&pid_file);
+        if !matches!(lookup, CurrentLookup::Current(_)) {
+            return HashSet::new();
+        }
+        let (runners, unreadable) = runner_references();
+        if let Some(unreadable) = unreadable {
+            tracing::debug!(%unreadable, "some runner references could not be read");
+        }
+        sessions_with_runner_behind(&lookup, &runners)
+    }
+}
+/// Set each listed session's policy from `upgrades` and its pending agent
+/// upgrade from `pending` (`specs/Live-Upgrades.md` § Display). A
+/// configuration that cannot be read leaves every policy unknown and says
+/// why, and so does a policy value that is not one.
+pub fn attach_agent_upgrades(
+    status: &mut UpgradeStatus,
+    upgrades: &Result<ah_config_types::upgrades::UpgradesConfig, String>,
+    pending: &std::collections::HashMap<String, PendingAgentUpgrade>,
+) {
+    let mut unreadable = Vec::new();
+    if let Err(error) = upgrades {
+        unreadable.push(error.clone());
+    }
+    for session in &mut status.sessions {
+        session.agent_upgrade = pending.get(&session.session_id).cloned();
+        session.policy = match upgrades {
+            Ok(upgrades) => match upgrades.agent_policy_for(&session.agent) {
+                Ok(policy) => Some(policy),
+                Err(error) => {
+                    if !unreadable.contains(&error) {
+                        unreadable.push(error);
+                    }
+                    None
+                }
+            },
+            Err(_) => None,
+        };
+    }
+    status.policy_unreadable = (!unreadable.is_empty()).then(|| unreadable.join("; "));
+}
+
+/// The pending agent upgrade of each of `session_ids`, from the agent file
+/// its runner keeps in the runners directory
+/// ([`ah_agents::agent_record::AgentRecord`]): what a new launch from the
+/// recorded inputs would run, when that is another file, with its version
+/// probed as a launch probes it. Blocking: it reads files and runs
+/// `--version`.
+pub(crate) fn pending_agent_upgrades(
+    session_ids: &[String],
+) -> std::collections::HashMap<String, PendingAgentUpgrade> {
+    let mut pending = std::collections::HashMap::new();
+    // Sessions that resolve alike resolve once, and an executable is probed
+    // once, however many sessions name them.
+    let mut resolved: std::collections::HashMap<String, Option<PathBuf>> =
+        std::collections::HashMap::new();
+    let mut versions: std::collections::HashMap<PathBuf, Option<String>> =
+        std::collections::HashMap::new();
+    for session_id in session_ids {
+        let agent_file = ah_core::task_manager_wire::runner_agent_file(session_id);
+        let Ok(record) = ah_agents::agent_record::AgentRecord::read(&agent_file) else {
+            continue;
+        };
+        let key =
+            serde_json::to_string(&(&record.software, &record.resolution)).unwrap_or_default();
+        let new_launch = match resolved.get(&key) {
+            Some(executable) => executable.clone(),
+            None => {
+                let Some(executable) = record.new_launch_executable() else {
+                    continue;
+                };
+                resolved.insert(key, executable.clone());
+                executable
+            }
+        };
+        if let ah_agents::agent_record::NewLaunch::Changed { executable } =
+            record.compare_new_launch(new_launch)
+        {
+            let version = versions
+                .entry(executable.clone())
+                .or_insert_with(|| {
+                    ah_agents::installed_version::version_of_blocking(
+                        &executable,
+                        ah_agents::installed_version::VERSION_PROBE_TIMEOUT,
+                    )
+                    .ok()
+                })
+                .clone();
+            pending.insert(
+                session_id.clone(),
+                PendingAgentUpgrade {
+                    executable,
+                    version,
+                },
+            );
+        }
+    }
+    pending
 }
 
 /// The report from what [`gather_status`] read.
@@ -322,6 +712,8 @@ pub fn compose_status(
                     runner.as_ref().map(|runner| runner.root.as_path()),
                 ),
                 runner,
+                policy: None,
+                agent_upgrade: None,
             }
         })
         .collect();
@@ -334,6 +726,7 @@ pub fn compose_status(
         sessions,
         sessions_unreadable: None,
         runners_unreadable: None,
+        policy_unreadable: None,
     }
 }
 
@@ -365,13 +758,15 @@ pub fn render_status(status: &UpgradeStatus) -> String {
             None => session.agent.clone(),
         };
         out.push_str(&format!(
-            "{}\t{agent}\t{}\t{}\n",
+            "{}\t{agent}\t{}\t{}\t{}\t{}\n",
             session.session_id,
             session.runner.as_ref().map_or_else(
                 || "-".to_string(),
                 |runner| runner.root.display().to_string()
             ),
             session.runner_build.label("runner behind"),
+            session.policy.map_or("-", |policy| policy.as_str()),
+            agent_upgrade_label(session).unwrap_or_else(|| "-".to_string()),
         ));
     }
     if let Some(reason) = &status.sessions_unreadable {
@@ -380,7 +775,22 @@ pub fn render_status(status: &UpgradeStatus) -> String {
     if let Some(reason) = &status.runners_unreadable {
         out.push_str(&format!("runners\tunreadable ({reason})\n"));
     }
+    if let Some(reason) = &status.policy_unreadable {
+        out.push_str(&format!("policy\tunreadable ({reason})\n"));
+    }
     out
+}
+
+/// A session's agent upgrade state as `ah upgrade status` and the `UPGRADE`
+/// column print it (`specs/Live-Upgrades.md` § Display): `pending agent
+/// 2.1.312→2.1.320`, with `?` for a version that is not known.
+pub(crate) fn agent_upgrade_label(session: &SessionBuild) -> Option<String> {
+    let pending = session.agent_upgrade.as_ref()?;
+    Some(format!(
+        "pending agent {}→{}",
+        session.agent_version.as_deref().unwrap_or("?"),
+        pending.version.as_deref().unwrap_or("?")
+    ))
 }
 
 #[cfg(test)]
@@ -450,8 +860,8 @@ mod tests {
             format!(
                 "installed\tnone (no activation store governs this daemon)\n\
                  daemon\tpid 77\t{}\tunknown\n\
-                 reported\tclaude 2.1.312\t{}\tunknown\n\
-                 unpinned\tclaude\t-\tunknown\n",
+                 reported\tclaude 2.1.312\t{}\tunknown\t-\t-\n\
+                 unpinned\tclaude\t-\tunknown\t-\t-\n",
                 root.join("bin/ah").display(),
                 root.display()
             )
@@ -528,8 +938,8 @@ mod tests {
             format!(
                 "installed\t{root}\n\
                  daemon\tpid 77\t{root}/bin/ah\tcurrent\n\
-                 current\tclaude\t{root}\tcurrent\n\
-                 behind\tclaude\t{other}\trunner behind\n",
+                 current\tclaude\t{root}\tcurrent\t-\t-\n\
+                 behind\tclaude\t{other}\trunner behind\t-\t-\n",
                 root = installed.root().display(),
                 other = other.display()
             )
@@ -605,6 +1015,203 @@ mod tests {
             std::fs::read_dir(store.path()).unwrap().count(),
             1,
             "reading takes no lock file"
+        );
+    }
+
+    /// The daemon's `runner behind` is `ah upgrade status`'s judgement: a
+    /// session whose newest reference names another root is behind, one under
+    /// the installed root or whose newer reference is current is not, and
+    /// without an installed version none is.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn sessions_with_runner_behind_are_the_ones_status_prints_behind() {
+        let installed_dir = tempfile::tempdir().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let installed = CurrentBuild::from_root(installed_dir.path()).unwrap();
+        let other = other_dir.path().canonicalize().unwrap();
+        let mut moved_old = runner_reference("moved", &other);
+        moved_old.created_at_unix_seconds = 100;
+        let mut moved_new = runner_reference("moved", installed.root());
+        moved_new.created_at_unix_seconds = 200;
+        let runners = [
+            runner_reference("behind", &other),
+            runner_reference("current", installed.root()),
+            moved_old,
+            moved_new,
+        ];
+
+        let lookup = CurrentLookup::Current(installed);
+        assert_eq!(
+            sessions_with_runner_behind(&lookup, &runners),
+            HashSet::from(["behind".to_string()])
+        );
+        let mut sessions = Vec::new();
+        for id in ["behind", "current", "moved"] {
+            let mut session = sample_session();
+            session.id = id.to_string();
+            sessions.push(session);
+        }
+        let printed_behind: HashSet<String> = compose_status(&lookup, None, &sessions, &runners)
+            .sessions
+            .into_iter()
+            .filter(|session| session.runner_build == BuildState::Behind)
+            .map(|session| session.session_id)
+            .collect();
+        assert_eq!(
+            printed_behind,
+            sessions_with_runner_behind(&lookup, &runners)
+        );
+
+        assert!(sessions_with_runner_behind(&CurrentLookup::None, &runners).is_empty());
+        assert!(
+            sessions_with_runner_behind(&CurrentLookup::Unreadable("bad".to_string()), &runners)
+                .is_empty()
+        );
+    }
+
+    /// `apply`'s daemon step hands over a daemon that is `behind`, or
+    /// `unknown` while there is an installed version, and leaves a `current`
+    /// one; with no daemon or no installed version there is nothing to do,
+    /// and an unreadable pointer fails the step.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn apply_hands_over_only_a_daemon_that_is_not_on_the_installed_version() {
+        let installed_dir = tempfile::tempdir().unwrap();
+        let other_dir = tempfile::tempdir().unwrap();
+        let installed = CurrentBuild::from_root(installed_dir.path()).unwrap();
+        let other = other_dir.path().canonicalize().unwrap();
+        let lookup = CurrentLookup::Current(installed.clone());
+        let on = |root: &Path| pid_file(&format!("1.0|bin:{}/bin/ah:1:2:3:4:5", root.display()));
+
+        assert_eq!(
+            plan_daemon_step(&lookup, Some(&on(installed.root()))),
+            DaemonPlan::Done(DaemonStep::Current { pid: 77 })
+        );
+        assert_eq!(
+            plan_daemon_step(&lookup, Some(&on(&other))),
+            DaemonPlan::HandOver { pid: 77 }
+        );
+        assert_eq!(
+            plan_daemon_step(&lookup, Some(&pid_file("bare-version"))),
+            DaemonPlan::HandOver { pid: 77 }
+        );
+        assert_eq!(
+            plan_daemon_step(&lookup, None),
+            DaemonPlan::Done(DaemonStep::NotRunning)
+        );
+        assert_eq!(
+            plan_daemon_step(&CurrentLookup::None, Some(&on(&other))),
+            DaemonPlan::Done(DaemonStep::NoInstalledVersion)
+        );
+        let DaemonPlan::Done(step) = plan_daemon_step(
+            &CurrentLookup::Unreadable("current.json: bad".to_string()),
+            Some(&on(&other)),
+        ) else {
+            panic!("an unreadable pointer hands nothing over");
+        };
+        assert!(step.failed(), "{step:?}");
+    }
+
+    /// The `apply` lines: the daemon step's outcome, then the steps this build
+    /// cannot run yet; a pointer without a recorded pin says so.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn apply_prints_the_daemon_step_and_the_steps_not_available() {
+        let report = |daemon| ApplyReport {
+            daemon,
+            viewers: PendingStep::NotAvailable,
+            agents: PendingStep::NotAvailable,
+        };
+        assert_eq!(
+            render_apply(&report(DaemonStep::HandedOver {
+                from_pid: 7,
+                to_pid: 8,
+                root: PathBuf::from("/nix/store/new"),
+                runtime_pin_recorded: true,
+            })),
+            "daemon\thanded over to /nix/store/new (pid 7 -> 8)\n\
+             viewers\tnot available in this build\n\
+             agents\tnot available in this build\n"
+        );
+        let unpinned = render_apply(&report(DaemonStep::HandedOver {
+            from_pid: 7,
+            to_pid: 9,
+            root: PathBuf::from("/nix/store/new"),
+            runtime_pin_recorded: false,
+        }));
+        assert!(
+            unpinned.starts_with(
+                "daemon\thanded over to /nix/store/new (pid 7 -> 9); the current pointer \
+                 records no runtime pin, so none was set\n"
+            ),
+            "{unpinned}"
+        );
+        assert!(
+            render_apply(&report(DaemonStep::Failed {
+                reason: "refused".to_string()
+            }))
+            .starts_with("daemon\tfailed (refused)\n")
+        );
+        let json = serde_json::to_value(report(DaemonStep::Current { pid: 3 })).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "daemon": {"outcome": "current", "pid": 3},
+                "viewers": "not_available",
+                "agents": "not_available",
+            })
+        );
+    }
+
+    /// Each session's policy is the one `[upgrades]` gives its agent, its
+    /// pending upgrade is printed `pending agent <from>→<to>` with `?` for a
+    /// version not known, and a policy that cannot be read is reported once
+    /// on a `policy` line.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn sessions_carry_their_policy_and_pending_agent_upgrade() {
+        let mut claude = sample_session();
+        claude.id = "c".to_string();
+        claude.agent.agent.version = "2.1.312".to_string();
+        let mut codex = sample_session();
+        codex.id = "x".to_string();
+        codex.agent.agent.software = ah_domain_types::AgentSoftware::Codex;
+        let mut status = compose_status(&CurrentLookup::None, None, &[claude, codex], &[]);
+        let upgrades =
+            ah_config_types::upgrades::UpgradesConfig::from_resolved(&serde_json::json!({
+                "upgrades": {"agent-policy": "eager", "agents": {"codex": {"policy": "never"}}}
+            }));
+        let pending = std::collections::HashMap::from([(
+            "c".to_string(),
+            PendingAgentUpgrade {
+                executable: PathBuf::from("/nix/store/new-claude/bin/claude"),
+                version: Some("2.1.320".to_string()),
+            },
+        )]);
+        attach_agent_upgrades(&mut status, &upgrades, &pending);
+        assert_eq!(
+            status.sessions[0].policy,
+            Some(ah_config_types::upgrades::AgentUpgradePolicy::Eager)
+        );
+        assert_eq!(status.sessions[1].policy, None);
+        let text = render_status(&status);
+        assert!(
+            text.contains("c\tclaude 2.1.312\t-\tunknown\teager\tpending agent 2.1.312→2.1.320\n"),
+            "{text}"
+        );
+        assert!(text.contains("x\tcodex\t-\tunknown\t-\t-\n"), "{text}");
+        assert!(
+            text.ends_with("policy\tunreadable (upgrades.agents.codex.policy: `never` is not an agent upgrade policy; use `new-sessions` or `eager`)\n"),
+            "{text}"
+        );
+
+        status.sessions[1].agent_upgrade = Some(PendingAgentUpgrade {
+            executable: PathBuf::from("/usr/bin/codex"),
+            version: None,
+        });
+        assert_eq!(
+            agent_upgrade_label(&status.sessions[1]).as_deref(),
+            Some("pending agent ?→?")
         );
     }
 

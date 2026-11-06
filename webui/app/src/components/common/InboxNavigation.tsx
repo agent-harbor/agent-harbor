@@ -12,6 +12,11 @@
  * counter and the two urgency levels (amber while an agent is stopped on the
  * operator, cyan for feedback only); clicking it lists the waiting items in a
  * dropdown, in the server's order, each opening its page.
+ *
+ * On a daemon connected to a hub the list is the merged inbox (DAPP-AREQ3
+ * item 3, specs/Agent-Harbor-GUI.md): a hub item names its server, and a
+ * server the daemon could not read is named, so an unreachable hub does not
+ * look like an empty inbox.
  */
 
 import { For, Show, createSignal, onCleanup, onMount } from 'solid-js';
@@ -88,9 +93,24 @@ export function InboxNavigation() {
                 aria-label="Waiting for you"
                 data-testid="inbox-list"
               >
+                <For each={inbox().degraded()}>
+                  {missing => (
+                    <p
+                      class="px-3 py-2 text-xs text-amber-400"
+                      data-testid="inbox-list-degraded"
+                      title={missing.reason}
+                    >
+                      {missing.server} could not be read: its items are not shown.
+                    </p>
+                  )}
+                </For>
                 <Show
                   when={inbox().items().length > 0}
-                  fallback={<p class="px-3 py-2 text-xs text-muted">Nothing waits for you.</p>}
+                  fallback={
+                    <Show when={inbox().degraded().length === 0}>
+                      <p class="px-3 py-2 text-xs text-muted">Nothing waits for you.</p>
+                    </Show>
+                  }
                 >
                   <For each={inbox().items()}>
                     {item => (
@@ -110,6 +130,16 @@ export function InboxNavigation() {
                           <span class="min-w-0 truncate" data-testid="inbox-list-item-label">
                             {inboxSessionLabel(item.session)}
                           </span>
+                          <Show when={item.server}>
+                            {server => (
+                              <span
+                                class="shrink-0 font-mono text-[11px] text-muted"
+                                data-testid="inbox-list-item-server"
+                              >
+                                on {server()}
+                              </span>
+                            )}
+                          </Show>
                         </span>
                         <span class="text-[11px] text-secondary">
                           {liveExplanation(item, inbox().serverNow())}

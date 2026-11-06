@@ -78,6 +78,7 @@ use super::ca::{self, PublicName};
 pub use super::credential_pipe::{create_credential_pipe, read_credential_pipe};
 use super::relay_dial::{DialError, Dialer, Route};
 use super::relay_log::{TunnelEvent, TunnelLog, TunnelRoute};
+use super::transient::io_error_class;
 
 /// The largest credential payload accepted on the credential pipe.
 pub const MAX_CREDENTIAL_BYTES: usize = 4096;
@@ -729,6 +730,18 @@ impl DeviceRelay {
         })
     }
 
+    /// The reader of this session's capture-session records on the remote
+    /// proxy (`specs/LLM-Traffic-Sources.md` § "Proxy capture records").
+    /// `None` for a guest relay: its session's recorder is the guest's.
+    pub fn capture_records_reader(&self) -> Option<CaptureRecordsReader> {
+        if self.inner.guest_access.is_some() {
+            return None;
+        }
+        Some(CaptureRecordsReader {
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
     /// Serve connections until the task is dropped. Connections are tasks of
     /// this one, so dropping it ends every tunnel too, not only the listener.
     pub async fn run(self) {
@@ -993,7 +1006,10 @@ async fn tunnel_locally(
             return refuse(
                 inner,
                 &mut agent,
-                event(502).code("remote_relay_tunnel_failed").detail(error.to_string()),
+                event(502)
+                    .code("remote_relay_tunnel_failed")
+                    .cause(io_error_class(&error))
+                    .detail(error.to_string()),
                 refused,
                 "",
                 &format!(
@@ -1008,10 +1024,13 @@ async fn tunnel_locally(
             return refuse(
                 inner,
                 &mut agent,
-                event(502).code("remote_relay_tunnel_failed").detail(format!(
-                    "no connection within {} seconds",
-                    STEP_TIMEOUT.as_secs()
-                )),
+                event(502)
+                    .code("remote_relay_tunnel_failed")
+                    .cause("connection timed out")
+                    .detail(format!(
+                        "no connection within {} seconds",
+                        STEP_TIMEOUT.as_secs()
+                    )),
                 refused,
                 "",
                 &format!(
@@ -1109,6 +1128,128 @@ impl ShimLinkError {
             Self::Tls(_) => true,
             Self::Unreachable | Self::Io(_) => false,
         }
+    }
+}
+
+/// The most bytes of a capture-records answer the reader accepts: a page of
+/// [`super::capture::MAX_REQUEST_RECORDS_PER_PAGE`] metadata lines is far
+/// smaller.
+const MAX_RECORDS_ANSWER_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Why a capture session's records were not read
+/// ([`CaptureRecordsReader::read_after`]). No variant carries the token.
+#[derive(Debug, thiserror::Error)]
+pub enum RecordsReadError {
+    /// The remote proxy could not be reached.
+    #[error("the remote LLM proxy could not be reached")]
+    Unreachable,
+    /// The TLS handshake with the remote proxy failed.
+    #[error("TLS to the remote LLM proxy failed: {0}")]
+    Tls(String),
+    /// The remote proxy refused the read.
+    #[error("the remote LLM proxy refused the capture records read: {status} {code}")]
+    Refused {
+        /// The answer's status.
+        status: u16,
+        /// The answer's error code, when it carried one.
+        code: String,
+    },
+    /// The answer was not a records page.
+    #[error("the remote LLM proxy's capture records answer is malformed: {0}")]
+    Malformed(String),
+    /// The connection failed.
+    #[error("capture records read I/O: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl RecordsReadError {
+    /// The stable reason code a source status reports it by
+    /// (`specs/LLM-Traffic-Sources.md` § "Proxy capture records").
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Unreachable | Self::Io(_) => "proxy_log_unreachable",
+            Self::Tls(_) => "proxy_log_tls_failed",
+            Self::Refused { .. } => "proxy_log_refused",
+            Self::Malformed(_) => "proxy_log_malformed",
+        }
+    }
+}
+
+/// Reads the session's capture-session request records from the remote proxy
+/// (`GET /.well-known/agent-harbor/capture-sessions/{id}/requests`), on the
+/// relay's own trust and credential ([`DeviceRelay::capture_records_reader`]).
+pub struct CaptureRecordsReader {
+    inner: Arc<RelayInner>,
+}
+
+impl CaptureRecordsReader {
+    /// The capture session whose records are read.
+    pub fn capture_session_id(&self) -> &str {
+        &self.inner.capture_session_id
+    }
+
+    /// The records after line `after`, one page.
+    pub async fn read_after(
+        &self,
+        after: u64,
+    ) -> Result<super::capture::CaptureRequestsPage, RecordsReadError> {
+        use super::capture::WELL_KNOWN_CAPTURE_SESSIONS;
+        let mut remote = dial_remote(&self.inner).await.map_err(|error| match error {
+            RemoteDialError::Unreachable(error) => {
+                tracing::debug!(%error, "capture records: the remote proxy could not be reached");
+                RecordsReadError::Unreachable
+            }
+            RemoteDialError::Tls(error) => RecordsReadError::Tls(error.to_string()),
+        })?;
+        let mut head = format!(
+            "GET {WELL_KNOWN_CAPTURE_SESSIONS}/{id}/requests?after={after} HTTP/1.1\r\nHost: \
+             {authority}\r\nProxy-Authorization: {authorization}\r\nConnection: close\r\n\r\n",
+            id = self.inner.capture_session_id,
+            authority = self.inner.proxy_authority,
+            authorization = self.inner.authorization,
+        )
+        .into_bytes();
+        let sent = async {
+            remote.write_all(&head).await?;
+            remote.flush().await
+        }
+        .await;
+        // It held the token; scrubbed before it is freed.
+        head.iter_mut().for_each(|byte| *byte = 0);
+        sent?;
+        let (answer, mut body) =
+            tokio::time::timeout(STEP_TIMEOUT, read_head(&mut remote)).await.map_err(|_| {
+                RecordsReadError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "no answer head",
+                ))
+            })??;
+        let text = String::from_utf8_lossy(&answer);
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        // `Connection: close`: the body ends with the connection.
+        tokio::time::timeout(
+            STEP_TIMEOUT,
+            (&mut remote)
+                .take(MAX_RECORDS_ANSWER_BYTES.saturating_sub(body.len() as u64))
+                .read_to_end(&mut body),
+        )
+        .await
+        .map_err(|_| {
+            RecordsReadError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "body"))
+        })??;
+        if status != 200 {
+            let code = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|value| value["error"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            return Err(RecordsReadError::Refused { status, code });
+        }
+        serde_json::from_slice(&body)
+            .map_err(|error| RecordsReadError::Malformed(error.to_string()))
     }
 }
 
@@ -1277,14 +1418,16 @@ async fn forward_to_remote(
         TunnelEvent::new("CONNECT", target, TunnelRoute::RemoteProxy, status).host(host)
     };
     let bad_gateway = "502 Bad Gateway";
-    let unreachable = "the remote LLM proxy could not be reached";
     let mut remote = match dial_remote(inner).await {
         Ok(tls) => tls,
         Err(RemoteDialError::Tls(error)) => {
             return refuse(
                 inner,
                 &mut agent,
-                event(502).code("remote_relay_proxy_tls_failed").detail(error.to_string()),
+                event(502)
+                    .code("remote_relay_proxy_tls_failed")
+                    .cause("the proxy's certificate is not the verified CA's")
+                    .detail(error.to_string()),
                 bad_gateway,
                 "",
                 "the remote LLM proxy's certificate is not trusted",
@@ -1295,10 +1438,13 @@ async fn forward_to_remote(
             return refuse(
                 inner,
                 &mut agent,
-                event(502).code(error.code()).detail(error.detail().to_string()),
+                event(502)
+                    .code(error.code())
+                    .cause(error.cause())
+                    .detail(error.detail().to_string()),
                 bad_gateway,
                 "",
-                unreachable,
+                &error.agent_message(),
             )
             .await;
         }
@@ -1317,6 +1463,7 @@ async fn forward_to_remote(
                 &mut agent,
                 event(502)
                     .code("remote_relay_proxy_unreachable")
+                    .cause("the proxy closed the connection before answering")
                     .detail(format!("the proxy answered no CONNECT head: {error}")),
                 bad_gateway,
                 "",
@@ -1447,6 +1594,13 @@ pub struct RelayLaunch {
     /// (`--remote-proxy-credential-shim-*`; its key is on the credential
     /// pipe).
     pub credential_shim: Option<super::shim_link::CredentialShimLaunch>,
+    /// The recorder's notification socket (`--notification-socket`): the
+    /// relay binds it and reports the session's traffic sources on it
+    /// ([`super::traffic_report`]). `None` reports nothing.
+    pub notification_socket: Option<PathBuf>,
+    /// The recorder's notification sink (`--notification-sink`), for a relay
+    /// the sandbox keeps from binding where the recorder connects.
+    pub notification_sink: Option<PathBuf>,
     /// The agent command and its arguments.
     pub command: Vec<String>,
 }
@@ -1471,6 +1625,8 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
         strip_cmdtrace_skip_guard,
         session_hosts,
         credential_shim,
+        notification_socket,
+        notification_sink,
         command,
     } = launch;
     let Some(program) = command.first() else {
@@ -1484,7 +1640,27 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
         ));
     }
     let ca_pem = load_verified_ca(&ca_path, &ca_sha256, remote.bare_host())?;
-    std::fs::create_dir_all(&out_dir)?;
+    // Owner-only from the capture root down (decision Q115).
+    crate::capture_dir::create_private_dir_all(&out_dir)?;
+    // Room for many tunnels at once; the agent keeps the limit it would have
+    // had (decision Q115, [`super::fd_limit`]).
+    #[cfg(unix)]
+    let original_nofile = match super::fd_limit::raise_soft_limit() {
+        Ok(previous) => {
+            if let Some(previous) = previous {
+                tracing::debug!(
+                    from = previous.soft,
+                    hard = previous.hard,
+                    "device relay: raised its descriptor limit"
+                );
+            }
+            previous
+        }
+        Err(error) => {
+            tracing::warn!(%error, "device relay: cannot raise its descriptor limit");
+            None
+        }
+    };
     let trusted_ca = out_dir.join(REMOTE_CA_FILE_NAME);
     std::fs::write(&trusted_ca, &ca_pem)?;
 
@@ -1508,7 +1684,47 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
     }
     let relay_addr = relay.local_addr()?;
     let shim_link = relay.credential_shim_link();
+    let records_reader = relay.capture_records_reader();
     let relay_task = tokio::spawn(relay.run());
+    // The session's traffic sources, reported to the recorder
+    // (specs/LLM-Traffic-Sources.md). The socket is bound, and the sink
+    // taken, before the agent starts, so nothing the agent runs can take
+    // them first. A socket that cannot be bound reports nothing and leaves
+    // the agent's traffic unaffected.
+    let traffic_report = match notification_socket.as_deref() {
+        Some(socket) => {
+            match super::traffic_report::ReportSocket::start(socket, notification_sink.as_deref())
+                .await
+            {
+                Ok(report_socket) => {
+                    let capture_session_id = records_reader
+                        .as_ref()
+                        .map(|reader| reader.capture_session_id().to_string())
+                        .unwrap_or_default();
+                    let reporter = super::traffic_report::TrafficReporter::new(
+                        report_socket.sender(),
+                        records_reader,
+                        Arc::clone(&tunnel_log),
+                        capture_session_id,
+                        remote.origin().to_string(),
+                    );
+                    let (stop, stopped) = tokio::sync::oneshot::channel();
+                    let task = tokio::spawn(reporter.run_until(stopped));
+                    Some((report_socket, stop, task))
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        socket = %socket.display(),
+                        %error,
+                        "device relay: cannot bind the notification socket; the session's \
+                         traffic records will not reach the recorder"
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
 
     let metadata = serde_json::json!({
         "mode": "remote-relay",
@@ -1535,6 +1751,10 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
 
     let mut child = tokio::process::Command::new(program);
     child.args(&command[1..]).stdin(std::process::Stdio::inherit());
+    #[cfg(unix)]
+    if let Some(previous) = original_nofile {
+        super::fd_limit::restore_in_child(&mut child, previous);
+    }
     if inherit_child_stdio {
         child
             .stdout(std::process::Stdio::inherit())
@@ -1591,6 +1811,13 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
     }
     relay_task.abort();
     let _ = relay_task.await;
+    // The final report: every tunnel the relay answered is logged now, and
+    // the proxy has logged the agent's last request.
+    if let Some((report_socket, stop, task)) = traffic_report {
+        let _ = stop.send(());
+        let _ = task.await;
+        report_socket.finish().await;
+    }
     // The agent has exited, so the terminal is the operator's again: say
     // what the relay refused (decision Q104).
     if let Some(line) = tunnel_log.summary_line() {
@@ -1733,6 +1960,442 @@ mod tests {
             "a failed lookup reaches the verified proxy at its remembered address"
         );
         assert_eq!(inner.dialer.remembered(), Some(proxy));
+    }
+
+    /// A target the stand-in proxy refuses `403`, as the real proxy refuses
+    /// a host outside its routes.
+    #[cfg(unix)]
+    const REFUSED_BY_PROXY: &str = "refused.example.com";
+
+    /// A loopback stand-in for the remote proxy's TLS listener: a
+    /// `localhost` leaf of `ca`, which answers a `CONNECT` to
+    /// [`REFUSED_BY_PROXY`] `403` with a JSON error, and any other `CONNECT`
+    /// `200`, then echoes the tunnel's bytes.
+    #[cfg(unix)]
+    async fn connect_proxy_listener(ca: &crate::mitm::GeneratedCa) -> SocketAddr {
+        use tokio_rustls::rustls::ServerConfig;
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        let leaf = crate::mitm::issue_server_certificate(
+            &ca.cert_pem,
+            &ca.key_pem,
+            &["localhost".to_string()],
+        )
+        .expect("leaf");
+        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+            .with_safe_default_protocol_versions()
+            .expect("TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(leaf.cert_der)],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der)),
+            )
+            .expect("TLS config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Ok((head, _)) = read_head(&mut tls).await else {
+                        return;
+                    };
+                    if String::from_utf8_lossy(&head).contains(REFUSED_BY_PROXY) {
+                        let body = r#"{"error":"remote_proxy_connect_unrouted"}"#;
+                        let _ = tls
+                            .write_all(
+                                format!(
+                                    "HTTP/1.1 403 Forbidden\r\ncontent-length: {}\r\n\r\n{body}",
+                                    body.len()
+                                )
+                                .as_bytes(),
+                            )
+                            .await;
+                        let _ = tls.shutdown().await;
+                        return;
+                    }
+                    if tls.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.is_ok() {
+                        let (mut reader, mut writer) = tokio::io::split(tls);
+                        let _ = tokio::io::copy(&mut reader, &mut writer).await;
+                    }
+                });
+            }
+        });
+        addr
+    }
+
+    /// What the agent got for one `CONNECT`.
+    #[cfg(unix)]
+    #[derive(Debug)]
+    struct TunnelAnswer {
+        /// The status line.
+        status_line: String,
+        /// The refusal's JSON body, when the tunnel was refused.
+        body: Option<serde_json::Value>,
+    }
+
+    /// Open a tunnel to `target` through the relay at `relay` as an agent
+    /// does, and when it opens, check that bytes cross it.
+    #[cfg(unix)]
+    async fn agent_tunnel(relay: SocketAddr, target: &str) -> TunnelAnswer {
+        let mut stream = TcpStream::connect(relay).await.expect("relay");
+        stream
+            .write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+            .await
+            .expect("write");
+        let (head, rest) = read_head(&mut stream).await.expect("an answer");
+        let head = String::from_utf8_lossy(&head).to_string();
+        let status_line = head.lines().next().unwrap_or_default().to_string();
+        if status_line.contains(" 200 ") {
+            assert!(rest.is_empty(), "no bytes before the agent's own");
+            stream.write_all(b"ping").await.expect("write");
+            let mut echo = [0_u8; 4];
+            stream.read_exact(&mut echo).await.expect("echo");
+            assert_eq!(&echo, b"ping", "the tunnel carries bytes");
+            return TunnelAnswer {
+                status_line,
+                body: None,
+            };
+        }
+        let mut body = rest;
+        let _ = tokio::time::timeout(Duration::from_secs(10), stream.read_to_end(&mut body)).await;
+        TunnelAnswer {
+            status_line,
+            body: serde_json::from_slice(&body).ok(),
+        }
+    }
+
+    /// What the scripted lookup answers ([`FaultyNetwork`]).
+    #[cfg(unix)]
+    const LOOKUP_PROXY: u8 = 0;
+    #[cfg(unix)]
+    const LOOKUP_ENFILE: u8 = 1;
+    #[cfg(unix)]
+    const LOOKUP_EMFILE: u8 = 2;
+    #[cfg(unix)]
+    const LOOKUP_HANGS: u8 = 3;
+    #[cfg(unix)]
+    const LOOKUP_IMPOSTOR: u8 = 4;
+    #[cfg(unix)]
+    const LOOKUP_ONLY_DEAD: u8 = 5;
+
+    /// The network a relay under test sees: what its lookup answers, and
+    /// whether every connect fails with `EHOSTUNREACH` (a route that is
+    /// down), switched by the test while the relay runs.
+    #[cfg(unix)]
+    struct FaultyNetwork {
+        lookup: std::sync::atomic::AtomicU8,
+        unreachable: std::sync::atomic::AtomicBool,
+        proxy: SocketAddr,
+        impostor: SocketAddr,
+        dead: SocketAddr,
+    }
+
+    #[cfg(unix)]
+    impl FaultyNetwork {
+        fn set_lookup(&self, mode: u8) {
+            self.lookup.store(mode, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn set_unreachable(&self, unreachable: bool) {
+            self.unreachable.store(unreachable, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// A real relay (its listener, its connection handling, its TLS to the
+    /// proxy, its tunnel log) whose lookup and connect see `network`, with a
+    /// short retry schedule and lookup timeout.
+    #[cfg(unix)]
+    async fn relay_on(
+        network: &Arc<FaultyNetwork>,
+        ca: &crate::mitm::GeneratedCa,
+    ) -> (RelayHandle, Arc<TunnelLog>) {
+        use std::sync::atomic::Ordering;
+        let credential = RelayCredential::parse(
+            format!(r#"{{"capture_session_id":"{ID}","token":"ahpx_fake_token"}}"#).as_bytes(),
+        )
+        .expect("credential");
+        let mut relay = DeviceRelay::bind_with_hosts(
+            "127.0.0.1:0".parse().expect("listen"),
+            RelayTarget {
+                url: LlmProxyUrl::parse(&format!("https://localhost:{}", network.proxy.port()))
+                    .expect("url"),
+                ca_pem: ca.cert_pem.clone(),
+                credential,
+                dial: None,
+            },
+            [
+                "api.anthropic.com".to_string(),
+                REFUSED_BY_PROXY.to_string(),
+            ]
+            .into(),
+        )
+        .await
+        .expect("bind");
+        let lookup_network = Arc::clone(network);
+        let lookup: super::super::relay_dial::Lookup = Arc::new(move |_host, _port| {
+            let network = Arc::clone(&lookup_network);
+            Box::pin(async move {
+                match network.lookup.load(Ordering::SeqCst) {
+                    LOOKUP_ENFILE => Err(std::io::Error::from_raw_os_error(libc::ENFILE)),
+                    LOOKUP_EMFILE => Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
+                    LOOKUP_HANGS => std::future::pending().await,
+                    LOOKUP_IMPOSTOR => Ok(vec![network.impostor]),
+                    LOOKUP_ONLY_DEAD => Ok(vec![network.dead]),
+                    _ => Ok(vec![network.proxy]),
+                }
+            })
+        });
+        let connect_network = Arc::clone(network);
+        let connect: super::super::relay_dial::Connect = Arc::new(move |addr| {
+            let unreachable = connect_network.unreachable.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if unreachable {
+                    Err(std::io::Error::from_raw_os_error(libc::EHOSTUNREACH))
+                } else {
+                    TcpStream::connect(addr).await
+                }
+            })
+        });
+        Arc::get_mut(&mut relay.inner).expect("sole owner").dialer = Dialer::with(
+            Route::Name {
+                host: "localhost".to_string(),
+                port: network.proxy.port(),
+            },
+            lookup,
+            vec![Duration::from_millis(5); 4],
+            Duration::from_secs(5),
+        )
+        .with_connect(connect)
+        .with_lookup_timeout(Duration::from_millis(50));
+        let log = relay.tunnel_log();
+        (relay.spawn().expect("spawn"), log)
+    }
+
+    /// A network whose proxy is a [`connect_proxy_listener`] of `ca`, with
+    /// an impostor of another CA beside it and a loopback port nothing
+    /// listens on.
+    #[cfg(unix)]
+    async fn faulty_network(ca: &crate::mitm::GeneratedCa) -> Arc<FaultyNetwork> {
+        let impostor_ca = crate::mitm::generate_ca("relay-scenario-impostor-ca").expect("CA");
+        let dead = std::net::TcpListener::bind("127.0.0.1:0")
+            .expect("bind")
+            .local_addr()
+            .expect("addr");
+        Arc::new(FaultyNetwork {
+            lookup: std::sync::atomic::AtomicU8::new(LOOKUP_PROXY),
+            unreachable: std::sync::atomic::AtomicBool::new(false),
+            proxy: connect_proxy_listener(ca).await,
+            impostor: tls_listener(&impostor_ca).await,
+            dead,
+        })
+    }
+
+    #[cfg(unix)]
+    fn refusal(answer: &TunnelAnswer) -> (String, String) {
+        assert!(answer.status_line.contains(" 502 "), "{answer:?}");
+        let body = answer.body.as_ref().expect("a JSON body");
+        (
+            body["error"].as_str().unwrap_or_default().to_string(),
+            body["message"].as_str().unwrap_or_default().to_string(),
+        )
+    }
+
+    /// Decision Q115, the scenario of the macOS device: a relay that worked,
+    /// then a full file table (lookups fail with `ENFILE`, then `EMFILE`) and
+    /// a route to the proxy that is down (`EHOSTUNREACH` on every connect).
+    /// Every tunnel meanwhile is refused `502` with a message naming the
+    /// cause, and once the faults clear the very next tunnel opens in the
+    /// same relay: nothing in it stays failed.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_relay_names_a_lookup_and_route_outage_and_recovers_without_a_restart() {
+        let ca = crate::mitm::generate_ca("relay-scenario-ca").expect("CA");
+        let network = faulty_network(&ca).await;
+        let (relay, log) = relay_on(&network, &ca).await;
+        let addr = relay.local_addr();
+        let provider = "api.anthropic.com:443";
+
+        let answer = agent_tunnel(addr, provider).await;
+        assert!(answer.status_line.contains(" 200 "), "{answer:?}");
+
+        network.set_unreachable(true);
+        for (mode, errno) in [(LOOKUP_ENFILE, "(ENFILE)"), (LOOKUP_EMFILE, "(EMFILE)")] {
+            network.set_lookup(mode);
+            let (code, message) = refusal(&agent_tunnel(addr, provider).await);
+            assert_eq!(code, "remote_relay_proxy_lookup_failed");
+            assert!(
+                message.starts_with("proxy lookup failed: ") && message.contains(errno),
+                "{message}"
+            );
+            assert!(
+                message.contains("; last working address: ")
+                    && message.contains("(EHOSTUNREACH), retried 4 times"),
+                "{message}"
+            );
+        }
+        // The lookup works again but the route is still down.
+        network.set_lookup(LOOKUP_PROXY);
+        for _ in 0..3 {
+            let (code, message) = refusal(&agent_tunnel(addr, provider).await);
+            assert_eq!(code, "remote_relay_proxy_unreachable");
+            assert!(message.starts_with("proxy unreachable: "), "{message}");
+            assert!(
+                message.ends_with("(EHOSTUNREACH), retried 4 times"),
+                "{message}"
+            );
+            assert!(!message.contains("127.0.0.1"), "no address: {message}");
+            assert!(!message.contains("ahpx_fake_token"), "no token");
+        }
+
+        // The faults clear: the next tunnel opens, in the same relay.
+        network.set_unreachable(false);
+        let answer = agent_tunnel(addr, provider).await;
+        assert!(answer.status_line.contains(" 200 "), "{answer:?}");
+
+        let summary = log.summary_line().expect("refusals");
+        assert!(
+            summary.contains(
+                "refused 5 request(s) the agent made: api.anthropic.com: 3 \
+                 remote_relay_proxy_unreachable ("
+            ),
+            "the most frequent cause first: {summary}"
+        );
+        relay.shutdown().await;
+    }
+
+    /// Decision Q115: a lookup that answers, but only with an address that
+    /// cannot be reached, and leaves out the proven one, which is the only
+    /// reachable address. The tunnel opens through the proven address.
+    /// Before Q115 it was refused `remote_relay_proxy_unreachable`.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_lookup_that_leaves_out_the_proven_address_still_opens_the_tunnel() {
+        let ca = crate::mitm::generate_ca("relay-scenario-ca").expect("CA");
+        let network = faulty_network(&ca).await;
+        let (relay, log) = relay_on(&network, &ca).await;
+        let addr = relay.local_addr();
+        let answer = agent_tunnel(addr, "api.anthropic.com:443").await;
+        assert!(answer.status_line.contains(" 200 "), "{answer:?}");
+        network.set_lookup(LOOKUP_ONLY_DEAD);
+        for _ in 0..3 {
+            let answer = agent_tunnel(addr, "api.anthropic.com:443").await;
+            assert!(answer.status_line.contains(" 200 "), "{answer:?}");
+        }
+        assert_eq!(log.summary_line(), None, "nothing was refused");
+        relay.shutdown().await;
+    }
+
+    /// The open file descriptors of this process.
+    #[cfg(unix)]
+    fn open_fds() -> usize {
+        // Linux lists them in `/proc/self/fd`; macOS and the BSDs in
+        // `/dev/fd`. Either listing holds the directory's own descriptor
+        // while it is read, the same in every count.
+        let dir = if cfg!(target_os = "linux") {
+            "/proc/self/fd"
+        } else {
+            "/dev/fd"
+        };
+        std::fs::read_dir(dir).expect("the descriptor listing").count()
+    }
+
+    /// One round of [`the_relay_gives_back_every_descriptor_its_tunnels_open`]:
+    /// a tunnel opened, and one refused in each way the relay refuses one.
+    #[cfg(unix)]
+    async fn fd_round(network: &FaultyNetwork, addr: SocketAddr, unreachable_target: &str) {
+        let provider = "api.anthropic.com:443";
+        network.set_unreachable(false);
+        network.set_lookup(LOOKUP_PROXY);
+        assert!(agent_tunnel(addr, provider).await.status_line.contains(" 200 "));
+        let refused = agent_tunnel(addr, &format!("{REFUSED_BY_PROXY}:443")).await;
+        assert!(refused.status_line.contains(" 403 "), "{refused:?}");
+        let local = agent_tunnel(addr, unreachable_target).await;
+        assert!(local.status_line.contains(" 502 "), "{local:?}");
+        network.set_lookup(LOOKUP_IMPOSTOR);
+        let (code, _) = refusal(&agent_tunnel(addr, provider).await);
+        assert_eq!(code, "remote_relay_proxy_tls_failed");
+        network.set_unreachable(true);
+        network.set_lookup(LOOKUP_PROXY);
+        let (code, _) = refusal(&agent_tunnel(addr, provider).await);
+        assert_eq!(code, "remote_relay_proxy_unreachable");
+        network.set_lookup(LOOKUP_ENFILE);
+        let (code, _) = refusal(&agent_tunnel(addr, provider).await);
+        assert_eq!(code, "remote_relay_proxy_lookup_failed");
+        network.set_lookup(LOOKUP_HANGS);
+        let (code, message) = refusal(&agent_tunnel(addr, provider).await);
+        assert_eq!(code, "remote_relay_proxy_lookup_failed");
+        assert!(message.contains("timed out"), "{message}");
+        let mut get = TcpStream::connect(addr).await.expect("relay");
+        get.write_all(b"GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")
+            .await
+            .expect("write");
+        let mut answer = Vec::new();
+        let _ = get.read_to_end(&mut answer).await;
+        assert!(answer.starts_with(b"HTTP/1.1 405 "));
+    }
+
+    /// The relay gives back every descriptor it opens: many tunnels through
+    /// the real relay, opened and refused in every way it refuses one (the
+    /// proxy unreachable, a failed and a timed-out lookup, an untrusted
+    /// certificate, a refusal of the proxy, a target the device cannot
+    /// reach, a request that is not `CONNECT`), and the process's descriptor
+    /// count is back at its baseline. On the macOS device two relays held 28
+    /// descriptors each after 47 hours; this pins that there is no leak.
+    ///
+    /// The count is of the whole process, so the test needs a process of its
+    /// own. nextest runs every test in one; any other harness that would
+    /// run it beside other tests gets it re-run alone in a child process
+    /// instead (never skipped).
+    #[cfg(unix)]
+    #[test]
+    fn the_relay_gives_back_every_descriptor_its_tunnels_open() {
+        if !crate::remote::test_process::isolated(
+            module_path!(),
+            "the_relay_gives_back_every_descriptor_its_tunnels_open",
+        ) {
+            return;
+        }
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(async {
+            let ca = crate::mitm::generate_ca("relay-fd-ca").expect("CA");
+            let network = faulty_network(&ca).await;
+            let (relay, log) = relay_on(&network, &ca).await;
+            let addr = relay.local_addr();
+            let unreachable_target = network.dead.to_string();
+            // A first round opens what stays open for the relay's life (the
+            // runtime's own descriptors, the resolver, TLS state).
+            fd_round(&network, addr, &unreachable_target).await;
+            let baseline = open_fds();
+            for _ in 0..25 {
+                fd_round(&network, addr, &unreachable_target).await;
+            }
+            let mut now = open_fds();
+            for _ in 0..100 {
+                if now <= baseline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                now = open_fds();
+            }
+            assert!(
+                now <= baseline,
+                "the relay holds {now} descriptors after 26 rounds of tunnels, {baseline} after \
+                 the first"
+            );
+            assert!(
+                log.refusals().iter().map(|refusal| refusal.count).sum::<usize>() >= 26 * 6,
+                "every refusal was made"
+            );
+            relay.shutdown().await;
+        });
     }
 
     #[test]

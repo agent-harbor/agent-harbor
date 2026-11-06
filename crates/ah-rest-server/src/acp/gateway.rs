@@ -126,7 +126,10 @@ impl AcpGateway {
                 let state = transport_state.clone();
                 tasks.spawn(async move {
                     let app = transport::router(state);
-                    axum::serve(listener, app).await.map_err(Into::into)
+                    // Small ACP frames go out without waiting for the
+                    // previous one's acknowledgement, as on the REST
+                    // listener (`Server::serve_with_shutdown`).
+                    axum::serve(listener, app).tcp_nodelay(true).await.map_err(Into::into)
                 });
             }
         }

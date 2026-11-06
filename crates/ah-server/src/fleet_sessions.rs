@@ -15,6 +15,7 @@
 //! view of one session, and a session's terminal opened with the session
 //! elevated for as long as the terminal is held.
 
+use ah_domain_types::SessionPriority;
 use ah_rest_api_contract::{ProblemDetails, Session};
 use ah_rest_server::fleet_upstream::{
     FleetPtyFrame, FleetSession, FleetSessionChange, FleetTerminal, FleetTerminalOptions,
@@ -106,6 +107,22 @@ impl UpstreamBroker {
         client
             .get_session(session_id)
             .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
+    /// Set `server`'s session `session_id` to `priority` (its
+    /// `PATCH /api/v1/sessions/{id}`); the session as the server now has it.
+    pub async fn fleet_update_session_priority(
+        &self,
+        server: &str,
+        session_id: &str,
+        priority: SessionPriority,
+    ) -> Result<Session, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .update_session_priority(session_id, priority)
+            .await
+            .map(|view| view.session)
             .map_err(|error| upstream_error(server, error))
     }
 

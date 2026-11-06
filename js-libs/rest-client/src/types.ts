@@ -1045,6 +1045,13 @@ export interface Session {
    */
   description?: string | undefined;
   /**
+   * The session's handle, `<host>:<name>`: the host it runs on and the tmux
+   * window name it was launched as (`nixos-ci-bare-002:hub-session-identity@agent-upgrades`).
+   * Every route that takes a session id also takes it. Absent for a session
+   * launched without a name. Hosts compare case-insensitively, names exactly.
+   */
+  handle?: string | undefined;
+  /**
    * The fields this server does not know because the machine running the
    * session withholds them (`workspace`, `prompt`, `vcs`): a withheld field
    * reads back empty, never as a placeholder. Absent when nothing is withheld.
@@ -5841,6 +5848,23 @@ export interface ExecutorSummaryResponse {
   available: number;
   /** Per-OS breakdown of executor counts (keys: "linux", "macos", "windows") */
   byOs: Record<string, OsExecutorCount>;
+  /**
+   * On a daemon connected to other servers, each one's own summary, by
+   * catalog name; the counts above include those without `error`
+   * (DAPP-AREQ3, specs/Agent-Harbor-GUI.md). Absent otherwise.
+   */
+  servers?: FleetServerExecutorSummary[];
+}
+
+/** One connected server's executor summary, relayed by the daemon. */
+export interface FleetServerExecutorSummary {
+  /** The `[servers.<name>]` catalog name */
+  server: string;
+  total: number;
+  available: number;
+  byOs: Record<string, OsExecutorCount>;
+  /** Why the server could not be asked; its counts are then not included */
+  error?: string;
 }
 
 // =============================================================================

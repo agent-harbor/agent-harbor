@@ -1134,7 +1134,10 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        database: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )
                 .expect("write the pid file");

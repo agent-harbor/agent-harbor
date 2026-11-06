@@ -999,6 +999,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
+        SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
     }
 }
 
@@ -8326,6 +8327,7 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::RateLimitAbsorbed(_))
                             | Ok(ExpectedEventRequest::LlmTraffic(_))
                             | Ok(ExpectedEventRequest::ProxySilence(_))
+                            | Ok(ExpectedEventRequest::TrafficSourceRecords(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are

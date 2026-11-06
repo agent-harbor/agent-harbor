@@ -2,11 +2,14 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * PMON-P1 prototypes: the promotion-monitor web panel on the Analytics screen.
- * Each story mounts the plugin's own `renderWeb` frame for one fixture state in
- * the panel grid of `LivePluginPanels` (see PromotionPanelBox). Stories over
- * the real 2026-11-04 snapshot say "Real"; the others say "Hand-made".
- * Switch the theme with the toolbar's paintbrush.
+ * PMON-P1 prototypes: the promotion-monitor web panel, the full-width table
+ * the operator chose (round 2, direction A). Each story mounts the plugin's own
+ * `renderWeb` frame for one fixture state in the panel grid of
+ * `LivePluginPanels` (see PromotionPanelBox), its box stretched over the grid
+ * row (a placement a panel cannot ask for yet); one story keeps today's
+ * one-cell placement to show the table inside a narrow box. Stories over the
+ * real 2026-11-04 snapshot say "Real"; the others say "Hand-made". Switch the
+ * theme with the toolbar's paintbrush.
  */
 
 import type { Meta, StoryObj } from 'storybook-solidjs-vite';
@@ -19,6 +22,7 @@ import {
   HAND_OVERFLOW,
   HAND_SESSIONS_ON_HUB,
   REAL,
+  REAL_FILTERED_PR_GREEN,
   REAL_FILTERED_PR_RED,
 } from './fixtures';
 
@@ -26,6 +30,7 @@ const meta = {
   title: 'Promotion Monitor/Web panel',
   component: PromotionPanelBox,
   parameters: { layout: 'fullscreen' },
+  args: { span: 'row' },
 } satisfies Meta<typeof PromotionPanelBox>;
 
 export default meta;
@@ -39,6 +44,16 @@ export const RealSnapshot: Story = {
 export const RealFilteredPrRed: Story = {
   name: 'Real: filtered to pr-red',
   args: { state: REAL_FILTERED_PR_RED },
+};
+
+export const RealFilteredPrGreen: Story = {
+  name: 'Real: filtered to pr-green (passing checks)',
+  args: { state: REAL_FILTERED_PR_GREEN },
+};
+
+export const RealOneCell: Story = {
+  name: "Real: in one grid cell (today's placement)",
+  args: { state: REAL, span: 'cell' },
 };
 
 export const HandSessionsOnHub: Story = {

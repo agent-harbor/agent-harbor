@@ -64,10 +64,12 @@ manager's **draft answer** is shown on the item once it exists
   set; this document only adds a timing mode.
 - Extending a cache lifetime by provider configuration, such as asking Claude Code
   for a 1-hour cache. That is the agent's launch configuration, not inbox behavior.
-- Showing money. Provider prices are API prices, and what a subscriber pays is not
-  their sum; a separate plan will estimate the value a subscription delivers. Until
-  then the UI shows time left, never a cost, and the stake below is an internal
-  ranking weight only.
+- Showing money (operator's decision of 2026-10-13, recorded product-wide as
+  [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)).
+  Provider prices are API prices, and what a subscriber pays is not their sum; a
+  separate plan will estimate the value a subscription delivers. Until then the
+  UI shows time left, never a cost, and the stake below is an internal ranking
+  weight only.
 
 ## Inbox Items
 
@@ -413,6 +415,13 @@ whether or not one is.
 
 ### How the server serves it
 
+A session is a candidate only in the `waiting_on_operator` state of
+[Session-Activity-States.md](Session-Activity-States.md) (NI-AREQ1 in
+[WebUI-PRD.md](WebUI-PRD.md#needs-input-authoritative-requirements)): a
+turn end while sub-agents or background work run is not a wait. The
+recorder emits the park only in that state, and a `session.activity.state`
+other than `waiting_on_operator` releases a wait (☐ NI-M3).
+
 `GET /api/v1/inbox` ([REST-Service/API.md](REST-Service/API.md#inbox)) is computed
 in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inbox`:
 
@@ -472,7 +481,11 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
 - **Acting on an item.** Opening it, answering it and changing its priority go
   to its server, as for the server's sessions on the merged session list.
   As implemented: opening works (the merged session list and the session page
-  serve fleet sessions); a priority change is not yet relayed to the server.
+  serve fleet sessions), and a priority change (`PATCH /api/v1/sessions/{id}`
+  of a fleet session) is the server's own, sent with the catalog entry's
+  credential and answered with the server's session plus its origin labels;
+  the daemon refuses an invalid body itself, and relays the server's refusal
+  or answers 503 when the server is not reachable.
 
 ## Navigation: Prev and Next beside the Bell
 
@@ -485,7 +498,11 @@ Instead, the header carries two buttons immediately beside the notifications ico
 
 - **Next** opens the top item of the selector's order (excluding the one on screen)
   on its own page: the task-details page of the waiting session, focused on the
-  waiting session and scrolled to the question card; or, for an async feedback
+  waiting session and scrolled to the question card in the Activity view (a coding
+  session opens on its Terminal, where the agent's own TUI shows the question and
+  takes the answer; see
+  [TDP-AREQ4](WebUI-Task-Details-Page.md#tdp-areq4-no-instructions-card-under-the-terminal));
+  or, for an async feedback
   request with prepared content, the feedback request screen
   ([Agent-Feedback.md](Agent-Feedback.md)).
 - **Prev** walks back through the items visited in this inbox session, as before.

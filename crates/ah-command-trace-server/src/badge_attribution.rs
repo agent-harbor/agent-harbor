@@ -33,7 +33,7 @@
 
 use ah_badge_attribution::forge::{self, ForgeCommand};
 use ah_badge_attribution::{
-    PullRequestAttribution, RepoFingerprints, RepoIdentity, commit_event, git, pull_request_event,
+    PullRequestAttribution, RepoFingerprints, RepoIdentity, commit_events, git, pull_request_event,
 };
 use ah_command_trace_proto::Request;
 use ah_rest_api_contract::SessionEvent;
@@ -253,7 +253,9 @@ impl AttributionJob {
             .filter(|commit| {
                 self.first_emission(format!("commit:{}:{}", fingerprints.repo, commit.sha))
             })
-            .map(|commit| commit_event(&self.session_id, &fingerprints, commit, self.end_secs))
+            .flat_map(|commit| {
+                commit_events(&self.session_id, &fingerprints, commit, self.end_secs)
+            })
             .collect()
     }
 

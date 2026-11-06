@@ -1,0 +1,43 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Claude Code, moment 1: prompt submitted, agent starting.
+# Facts come from the native screen in __goldens__/dual_ui_parity_claude/moment1_start.native.golden.
+state: header_prompt_status
+moment: moment1_start
+items:
+  - {
+      id: header.model,
+      native: 'Opus 4\.8 \(1M context\)',
+      activity: 'Opus 4\.8',
+      known_gap: AF-M5,
+    }
+  - {
+      id: header.billing,
+      native: 'API Usage Billing',
+      activity: 'API Usage Billing',
+      known_gap: AF-M5,
+    }
+  - { id: header.cwd, native: '/tmp/\.tmp\w+', activity: '/tmp/\.tmp\w+', known_gap: AF-M5 }
+  - id: user_prompt.text
+    native: 'Run echo command to print hello'
+    activity: 'Run echo command to print hello'
+  - id: user_prompt.attributed_to_user
+    native: 'Run echo command to print hello'
+    activity: '┤ (YOU|USER)\b'
+    activity_absent: 'NATIVE-SESSION WROTE'
+    known_gap: AF-M5
+  - { id: status_line.spinner, native: 'Calculating…', activity: 'Calculating', known_gap: AF-M5 }
+  - {
+      id: status_line.interrupt_hint,
+      native: 'esc to interrupt',
+      activity: 'esc to interrupt',
+      known_gap: AF-M5,
+    }
+  - {
+      id: mode.permission,
+      native: 'bypass permissions on',
+      activity: 'bypass permissions',
+      known_gap: AF-M5,
+    }
+  - { id: mode.effort, native: '● high', activity: '\bhigh\b', known_gap: AF-M5 }

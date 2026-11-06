@@ -1,0 +1,35 @@
+#+TITLE: The automation shell's preload path points outside the bundle
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor @ d754d07e1
+  :area: `electron-app/src/main/browser-automation/automation-shell.ts`
+  :END:
+
+* Observed
+
+  =automation-shell.ts= sets =preload: join(__dirname, '../renderer/preload.mjs')=. That
+  path is right for the source layout, but Vite bundles the main process into
+  =dist-electron/index.js=, so =__dirname= is =dist-electron/= and the path resolves to
+  =electron-app/renderer/preload.mjs=, which does not exist. Every other window uses
+  =renderer/...=.
+
+  The window therefore runs with no preload.
+
+* Expected
+
+  Not specified. Proposed: decide first whether this window needs a preload at all, then
+  either remove the option or give it a preload that works there. Correcting the path
+  alone is not obviously right: this window sets =contextIsolation: false=, and
+  =preload.ts= calls =contextBridge.exposeInMainWorld=, which throws when context
+  isolation is off. It also sets =sandbox: false=, and Electron loads an unsandboxed
+  =.mjs= preload as an ES module, where the CommonJS body the preload build emits cannot
+  call =require=.
+
+* Evidence
+
+  Inferred from the source and the built =dist-electron/index.js=, during the release dry
+  run 41948982353 sweep. It has not been observed in a running app. Electron's rules for
+  preload modules: https://www.electronjs.org/docs/latest/tutorial/esm#preload-scripts

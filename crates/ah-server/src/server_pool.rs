@@ -210,6 +210,11 @@ pub struct ServerPoolConfig {
     /// recognized at its first frame after 10 s, and one without a stream at
     /// its first probe.
     pub stability_window: Duration,
+    /// How often a server that stays unreachable is reported again at WARN
+    /// (`upstream_server_reconnect_failed`, with the outage so far). The
+    /// failures in between are DEBUG (specs/Fleet-Observability.md
+    /// FOBS-AREQ14).
+    pub offline_report_interval: Duration,
     /// Transport settings; [`PersistentTransport::version`] is chosen per URL
     /// by the pool and ignored here.
     pub transport: PersistentTransport,
@@ -258,6 +263,7 @@ impl Default for ServerPoolConfig {
             probe_timeout: Duration::from_secs(10),
             stream_idle_timeout: Duration::from_secs(45),
             stability_window: Duration::from_secs(10),
+            offline_report_interval: Duration::from_secs(10 * 60),
             transport: PersistentTransport::default(),
             stream_path: DEFAULT_STREAM_PATH.to_string(),
             probe_path: DEFAULT_PROBE_PATH.to_string(),
@@ -953,6 +959,9 @@ struct Outage {
     /// Whether the streak's local-network refusal has been reported
     /// ([`LOCAL_NETWORK_REFUSED_REMEDY`]): once per outage.
     local_network_alerted: bool,
+    /// When the streak was last reported at WARN; the next WARN comes
+    /// [`ServerPoolConfig::offline_report_interval`] later.
+    last_warned: Option<std::time::Instant>,
 }
 
 impl Outage {
@@ -1058,8 +1067,17 @@ async fn run_connection(
         failures = failures.saturating_add(1);
         let delay = config.backoff.delay(failures, jitter.next_unit());
         state.outage.failed();
-        // The server's own error text may quote what it was sent.
+        // The server's own error text may quote what it was sent; the log and
+        // the status (`last_error`) carry only the scrubbed text (FOBS-AREQ4).
         let error = ah_rest_api_contract::redaction::redact_secrets(&ending.message);
+        // A server that stays unreachable is reported again at WARN on a fixed
+        // period, with the outage so far (specs/Fleet-Observability.md
+        // FOBS-AREQ14); the failures in between stay DEBUG.
+        let report_again = state
+            .outage
+            .last_warned
+            .is_some_and(|at| at.elapsed() >= config.offline_report_interval);
+        let outage_ms = state.outage.duration_ms();
         if ending.local_network_refused && !state.outage.local_network_alerted {
             // Not a WARN among the streak's DEBUG repeats: retrying cannot end
             // this outage, only an operator can (specs/Live-Upgrades.md).
@@ -1077,25 +1095,35 @@ async fn run_connection(
             slot.status.consecutive_failures = failures;
             slot.status.next_retry_ms = Some(delay.as_millis() as u64);
             slot.status.last_failure = Some(ending.kind);
-            slot.status.last_error = Some(ending.message.clone());
+            slot.status.last_error = Some(error.clone());
             slot.status.online_since = None;
             if was != ConnectionState::Offline {
-                // The one WARN of the failure streak; its repeats are DEBUG, and
-                // the connection that ends it reports it (`upstream_server_online`,
-                // `recovered=true`).
+                // The streak's first WARN; its repeats are DEBUG, but for the
+                // periodic WARN below, and the connection that ends it reports
+                // it (`upstream_server_online`, `recovered=true`).
                 warn!(
                     event = "upstream_server_reconnect_failed",
                     server = %name,
                     failures = state.outage.failures,
                     failure = ?ending.kind,
                     error = %error,
-                    "upstream server offline; retrying (repeats are logged at DEBUG until it recovers)"
+                    "upstream server offline; retrying (repeats are DEBUG, with a WARN every 10 minutes while it stays offline)"
                 );
                 let _ = inner.events.send(PoolEvent::Presence {
                     server: name.clone(),
                     online: false,
                 });
                 notify(inner, |observer| observer.presence_changed(&name, false));
+            } else if report_again {
+                warn!(
+                    event = "upstream_server_reconnect_failed",
+                    server = %name,
+                    failures = state.outage.failures,
+                    outage_ms,
+                    failure = ?ending.kind,
+                    error = %error,
+                    "upstream server still offline; retrying"
+                );
             } else {
                 debug!(
                     event = "upstream_server_reconnect_failed",
@@ -1112,6 +1140,11 @@ async fn run_connection(
                 delay,
             });
         });
+        // The streak's first failure, which logs its WARN, and each periodic
+        // repeat restart the clock.
+        if state.outage.last_warned.is_none() || report_again {
+            state.outage.last_warned = Some(std::time::Instant::now());
+        }
         if !alive {
             return;
         }
@@ -1623,8 +1656,14 @@ fn refused_by_local_network_privacy(err: &(dyn std::error::Error + 'static), mac
 /// userinfo) or a header: transport errors are rendered from their source
 /// chain, server errors from their status and title. A renewal's own message
 /// is a user-facing sentence that never contains a credential
-/// ([`CredentialRenewal`]).
+/// ([`CredentialRenewal`]). The result is scrubbed of credentials either
+/// way: a server's title or an error's cause may quote one
+/// (specs/Fleet-Observability.md FOBS-AREQ4).
 pub(crate) fn describe_error(err: &RestClientError) -> String {
+    ah_rest_api_contract::redaction::redact_secrets(&describe_error_unscrubbed(err))
+}
+
+fn describe_error_unscrubbed(err: &RestClientError) -> String {
     match err {
         RestClientError::Http(http) => {
             let what = if http.is_connect() {
@@ -1685,6 +1724,27 @@ fn redact_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server's title that quotes a credential is described scrubbed, for
+    /// every caller of `describe_error` (lifecycle sync, routing, adaptive
+    /// streams; specs/Fleet-Observability.md FOBS-AREQ4).
+    #[test]
+    fn a_server_title_quoting_a_token_is_described_scrubbed() {
+        let error = RestClientError::ServerError {
+            status: reqwest::StatusCode::FORBIDDEN,
+            details: Box::new(ah_rest_api_contract::ProblemDetails {
+                problem_type: "about:blank".to_string(),
+                title: "token ahps_canary-0123456789 is not allowed here".to_string(),
+                status: Some(403),
+                detail: String::new(),
+                errors: Default::default(),
+            }),
+        };
+        let described = describe_error(&error);
+        assert!(described.starts_with("server answered 403"), "{described}");
+        assert!(described.ends_with(" is not allowed here"), "{described}");
+        assert!(!described.contains("ahps_"), "{described}");
+    }
 
     /// A transport error over an I/O cause, as hyper wraps a failed connect.
     /// Hand-built because the refusal it stands for (macOS NECP denying a

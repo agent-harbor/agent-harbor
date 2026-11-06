@@ -20,8 +20,26 @@
  * Server-side rendering is untouched: SSR has no browser to navigate.
  */
 
-/** The route that hosts the sign-in form. */
+/** The route that hosts the hosted platform's sign-in form. */
 export const LOGIN_ROUTE = '/auth/login';
+
+/** The single-user hub's password sign-in page (`specs/WebUI-PRD.md`, WSIGN-AREQ1). */
+export const PASSWORD_SIGN_IN_ROUTE = '/auth/password';
+
+/** The single-user hub's passkey sign-in page, for a hub in `passkey` mode. */
+export const PASSKEY_SIGN_IN_ROUTE = '/auth/passkey';
+
+/**
+ * Where a 401 sends the viewer: {@link LOGIN_ROUTE} on the hosted platform, the
+ * hub's own sign-in page on a single-user hub that requires sign-in
+ * ({@link enableSingleUserLoginRedirect}).
+ */
+let loginRoute: string = LOGIN_ROUTE;
+
+/** The sign-in page a 401 currently sends the viewer to. */
+export function getLoginRoute(): string {
+  return loginRoute;
+}
 
 /**
  * Route prefix whose pages are reachable while signed out.
@@ -45,18 +63,21 @@ let loginRedirectStarted = false;
 /**
  * Whether this deployment has a sign-in page to send a viewer to.
  *
- * Only hosted auth does (`isHostedAuthEnabled` in `PlatformContext`). Local
- * mode — `ah webui` in a browser, and the Electron app, which loads that same
- * server — has no hosted sign-in: `/auth/login` is wrapped in
+ * Hosted auth does (`isHostedAuthEnabled` in `PlatformContext`), and so does a
+ * single-user hub that reports `required: true` (WSIGN-AREQ1): its target is
+ * the hub's own password or passkey page, not `/auth/login`. Any other local
+ * server — `ah webui` on a workstation, and the Electron app, which loads that
+ * same server — has no sign-in page: `/auth/login` is wrapped in
  * `PlatformOnly feature="auth"` and renders the upgrade panel there, and a 401
- * means something else (single-user REST auth configured, a data endpoint
- * missing its UI credential). Navigating a local viewer there on a 401 would
- * replace the page they were on with a dead end.
+ * means something else (a data endpoint missing its UI credential). Navigating
+ * a local viewer there on a 401 would replace the page they were on with a
+ * dead end.
  *
  * - `unknown`: capabilities have not resolved yet. A redirect requested now is
- *   deferred and performed once the provider reports hosted auth.
- * - `enabled`: hosted auth; a 401 redirects to sign-in.
- * - `disabled`: no hosted sign-in; a 401 never navigates.
+ *   deferred and performed once the provider reports a sign-in page.
+ * - `enabled`: hosted auth or a hub that requires sign-in; a 401 redirects to
+ *   {@link getLoginRoute}.
+ * - `disabled`: no sign-in page; a 401 never navigates.
  */
 export type LoginRedirectPolicy = 'unknown' | 'enabled' | 'disabled';
 
@@ -76,6 +97,23 @@ export function getLoginRedirectPolicy(): LoginRedirectPolicy {
  * requested while the answer was still unknown; disabling drops it.
  */
 export function setHostedLoginRedirectEnabled(enabled: boolean): void {
+  loginRoute = LOGIN_ROUTE;
+  applyLoginRedirectPolicy(enabled);
+}
+
+/**
+ * Turns the redirect on for a single-user hub that requires sign-in
+ * (`required: true` from `GET /api/v1/auth/webui/sign-in`, WSIGN-AREQ1), with
+ * `route` (the password or the passkey page) as its target. `PlatformProvider`
+ * calls it, instead of {@link setHostedLoginRedirectEnabled}, once it knows. A
+ * redirect requested while that was unknown is performed now.
+ */
+export function enableSingleUserLoginRedirect(route: string): void {
+  loginRoute = route;
+  applyLoginRedirectPolicy(true);
+}
+
+function applyLoginRedirectPolicy(enabled: boolean): void {
   loginRedirectPolicy = enabled ? 'enabled' : 'disabled';
   const pending = loginRedirectPending;
   loginRedirectPending = false;
@@ -94,6 +132,7 @@ export function resetLoginRedirectLatch(): void {
   loginRedirectStarted = false;
   loginRedirectPolicy = 'unknown';
   loginRedirectPending = false;
+  loginRoute = LOGIN_ROUTE;
 }
 
 /**
@@ -124,14 +163,15 @@ export function shouldRedirectToLogin(path: string): boolean {
 /**
  * Builds the login URL for a viewer who was denied at `currentPath`.
  *
- * The original location is preserved in `next` so sign-in can return there; `/`
- * is omitted because it is the login page's own default landing target.
+ * The original location (path, query and fragment) is preserved in `next` so
+ * sign-in can return there; `/` is omitted because it is the login page's own
+ * default landing target.
  */
 export function loginRedirectTarget(currentPath: string): string {
   if (!currentPath || currentPath === '/') {
-    return LOGIN_ROUTE;
+    return loginRoute;
   }
-  return `${LOGIN_ROUTE}?next=${encodeURIComponent(currentPath)}`;
+  return `${loginRoute}?next=${encodeURIComponent(currentPath)}`;
 }
 
 /** Code point of a space; everything at or below it is whitespace or control. */
@@ -224,6 +264,7 @@ export function isTopLevelBrowsingContext(view?: BrowsingContextView): boolean {
 interface RedirectLocation {
   pathname: string;
   search?: string;
+  hash?: string;
   replace: (url: string) => void;
 }
 
@@ -281,7 +322,7 @@ export function redirectToLogin(): boolean {
   }
 
   loginRedirectStarted = true;
-  location.replace(loginRedirectTarget(`${path}${location.search ?? ''}`));
+  location.replace(loginRedirectTarget(`${path}${location.search ?? ''}${location.hash ?? ''}`));
   return true;
 }
 

@@ -1,0 +1,34 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: two_background_subagents
+agent: claude-code
+description: >-
+  Two background sub-agents. The first one's notification resumes the agent
+  and its Stop still waits on the second; the session needs input only after
+  the second has ended and the agent has stopped.
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - transcript: { asyncAgentLaunched: { agentId: a1, description: Implement } }
+    expect: { state: working, subAgents: 1 }
+  - transcript: { asyncAgentLaunched: { agentId: a2, description: Review } }
+    expect: { state: working, subAgents: 2 }
+  - hook: Stop
+    expect: { state: waiting_on_background, needsInput: false, checkpoint: false, subAgents: 2 }
+  - transcript: { taskNotification: { taskId: a1, status: completed } }
+    expect: { state: waiting_on_background, subAgents: 1, queuedInput: 1 }
+  - transcript: { dequeue: {} }
+    expect: { state: working, subAgents: 1, queuedInput: 0 }
+  - transcript: { userPrompt: { origin: task-notification } }
+    expect: { state: working, subAgents: 1 }
+  - hook: Stop
+    expect: { state: waiting_on_background, needsInput: false, checkpoint: false, subAgents: 1 }
+  - advance: 20m
+    expect: { state: waiting_on_background, subAgents: 1 }
+  - transcript: { taskNotification: { taskId: a2, status: failed } }
+    expect: { state: waiting_on_background, subAgents: 0, queuedInput: 1 }
+  - transcript: { dequeue: {} }
+    expect: { state: working }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true, checkpoint: true }

@@ -1222,7 +1222,10 @@ async fn session_list_restarts_unhealthy_local_daemon_before_listing() -> Result
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            database: None,
             build: None,
+            commit: None,
+            log_file: None,
         },
     )
     .context("write stale daemon PID file")?;

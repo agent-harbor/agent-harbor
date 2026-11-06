@@ -285,6 +285,7 @@ rcgen = { workspace = true }
 rustls-pemfile = { workspace = true }
 sha2 = { workspace = true }
 time = "0.3"
+whoami = { workspace = true }
 x509-parser = { version = "0.16", features = ["verify"] }
 # Inbound message API adapter keys are wiped from memory on drop.
 zeroize = "1.6"
@@ -437,6 +438,8 @@ ah-migrate = { path = "../ah-migrate" }
 # handlers run (the rest-server can't impersonate a second tenant via
 # HTTP in single-user mode).
 ah-notification-routing = { workspace = true }
+# NI-M1: the session-state scenario files, replayed through the shipped inbox fold.
+ah-scenario-format = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
 ah-test-paths = { workspace = true }
 # Stand-in executables the tests write and then run are written without the

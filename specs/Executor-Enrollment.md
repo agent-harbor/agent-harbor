@@ -1899,6 +1899,13 @@ State machine the server tracks per executor:
    (Hello received)→ │   Available    │ ─── heartbeat 5s ──┐
                      └────────────────┘                    │
                             │                              │
+            ≥1 missed       │                              │
+            heartbeat       ▼                              │
+                     ┌────────────────┐                    │
+                     │ Stale (display │ ── heartbeat ─────┤
+                     │ only, 5s)      │   resumes          │
+                     └────────────────┘                    │
+                            │                              │
             ≥3 missed       │                              │
             heartbeats      ▼                              │
                      ┌────────────────┐                    │
@@ -1923,10 +1930,29 @@ State machine the server tracks per executor:
 
 - **`Available`** — last Heartbeat within 5 s. Eligible for new
   `LaunchSession` placement.
+- **`Stale`** — 1 or 2 missed heartbeats (5-10 s at the default
+  interval). A display state only: the executor is still eligible for
+  placement, nothing is raised, and the UI and `ah hubs` may mark the
+  executor as "not heard from just now". A heartbeat restores `Available`.
 - **`Degraded`** — between 3 and 6 missed heartbeats (15-30 s).
   Existing sessions continue to be billed; no new placements; UI
   surfaces "executor degraded". A heartbeat arriving in this
   window restores `Available` without affecting running sessions.
+  Entering `Degraded` is the moment the fleet monitor's
+  `executor.unreachable` is raised for the executor's sessions, and leaving
+  it (by a heartbeat, or after `Lost` by a reattach) raises
+  `executor.recovered`
+  ([Fleet-Observability.md](Fleet-Observability.md) FOBS-AREQ11,
+  [Fleet-Monitoring.md](Fleet-Monitoring.md) § Events). There is no separate
+  `offline` state.
+- **Thresholds are counts of missed heartbeats, not seconds.** `Stale` at
+  `stale_after_missed` (default 1), `Degraded` at `degraded_after_missed`
+  (default 3) and `Lost` at `lost_after_missed` (default 6), each counted at the
+  executor's configured heartbeat interval. They are fleet-wide hub settings
+  kept next to the interval, and the seconds quoted in this section are the
+  derived defaults for the 5 s interval (at a 30 s interval: 30 s, 90 s and
+  180 s). The counts are a manager decision (relayed 2026-11-06) that the
+  operator can override.
 - **`Lost`** — 6+ missed heartbeats. Server stops trusting the
   executor's "alive" claim but keeps the executor row and its
   session graph in memory for the `reattach_window` (default

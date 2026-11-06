@@ -67,7 +67,12 @@ for binary in ah ah-fs-snapshots-daemon llm-api-proxy; do
 done
 
 # Verify and stage the helper before replacing any earlier CLI output.
-package="$(nix build ".#packages.$system.$attribute" --no-link --print-out-paths)"
+# Rooted until this script exits: a later Nix command on the host can collect an
+# unrooted output while the staging below still reads it.
+# shellcheck source=lib/nix-gc-roots.sh
+source "$root/scripts/lib/nix-gc-roots.sh"
+ah_nix_gc_roots_begin
+package="$(ah_nix_build_rooted "$attribute" ".#packages.$system.$attribute")"
 python3 "$root/scripts/linux-background-package.py" stage --package "$package" \
   --arch "$architecture" --destination "$root/target/electron-linux/$architecture/ah-background"
 

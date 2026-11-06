@@ -1,7 +1,8 @@
 # WebUI Terminal Links: Session Ids, Session Names, File Paths and URLs
 
-> **Status:** Operator decision of 2026-11-05 (request R24, relayed by the
-> `agent-upgrades` manager). The request is quoted verbatim under
+> **Status:** Operator decisions of 2026-11-05 (request R24) and 2026-11-06
+> (request R32, session handles: TLINK-AREQ9), relayed by the
+> `agent-upgrades` manager. The request is quoted verbatim under
 > [Source](#source); the requirements below were drafted from it by the
 > implementing agent and carry `[status:proposed]` until a human confirms
 > their wording.
@@ -26,6 +27,14 @@ Operator, 2026-11-05: "Smart processing of the terminal output in the WebUI
 such that certain things like session identifiers and file paths are
 automatically turned into clickable links. File paths are loaded in the
 sidebar. Session names switch to other sessions."
+
+Operator, 2026-11-06 (R32, relayed by `agent-upgrades`): tmux `host:window`
+slugs (`nixos-ci-bare-003:hub-launch`, or with `@manager`) are the session
+identifiers the WebUI shows. They are exactly the strings agents quote in
+their output, so the terminal link provider must recognize them and switch to
+that session. The handle itself, `<host>:<name>`, is the hub-session-identity
+work's: the hub reports it as the session's `handle` and accepts it wherever
+it accepts a session id.
 
 ## Design overview
 
@@ -52,7 +61,7 @@ Two sources feed the one provider:
 | Session directory (ids, prefixes, names)       | `webui/shared/src/lib/session-link-directory.ts`              |
 | Resolution, caching, provider glue             | `webui/app/src/lib/terminal-smart-links.ts`                   |
 | Keyboard link list                             | `webui/app/src/components/task-details/TerminalLinksMenu.tsx` |
-| Wiring (sidebar, navigation, warm-up)          | `webui/app/src/routes/(app)/tasks/[id].tsx`                   |
+| Wiring (sidebar, navigation, warm-up)          | `webui/app/src/pages/task-details/task-details-page-vm.ts`    |
 
 ## Authoritative Requirements
 
@@ -73,7 +82,11 @@ The terminal recognizes these tokens, and only these:
   or `-w`, e.g. `webui-term@agent-upgrades`) — in three spellings: the label
   itself, `@<label>` (how managers address a session) and
   `<host>:<label>` (`workspace.host`, e.g.
-  `nixos-ci-bare-003:webui-term@agent-upgrades`).
+  `nixos-ci-bare-003:webui-term@agent-upgrades`). A session the hub reports
+  a handle for is spelled with the handle instead (TLINK-AREQ9).
+- **Session handles** (TLINK-AREQ9): `<host>:<name>`, the tmux
+  `host:window` slug (`nixos-ci-bare-002:hub-session-identity@agent-upgrades`,
+  `nixos-ci-bare-003:hub-launch`).
 - **File paths**: absolute (`/…`), home-relative (`~/…`), relative with a
   directory (`src/lib.rs`, `./x`, `../x`) and bare file names with a
   lowercase extension (`Cargo.toml`), each optionally followed by `:line` or
@@ -269,6 +282,85 @@ drew (WebUI-PRD.md, "Terminal bridge decisions") would otherwise no longer
 hold, and the FM4 `anchor_byte` mapping depends on the byte count. _Observed
 by:_ panel unit test comparing written and received bytes (`tlink_areq8_*`).
 
+### TLINK-AREQ9: A session handle switches to its session `[status:proposed]`
+
+_Operator request R32, 2026-11-06._ A session's **handle** is `<host>:<name>`:
+the host it runs on and the tmux window name it was launched as, with any
+`@manager`. This is the `host:window` slug agents quote
+(`nixos-ci-bare-002:hub-session-identity@agent-upgrades`). The hub reports
+it as the session's `handle`; a session launched without a name has none. The
+hub-session-identity work owns the handle, and
+[WebUI-PRD.md WSID-AREQ1](WebUI-PRD.md#wsid-areq1-a-session-shows-its-hostname-handle-the-one-agents-quote-statusproposed)
+says where the WebUI shows it. This requirement says what the terminal does
+with one.
+
+- **Shape.** A handle token is a host, then `:`, then a name:
+  - **Host:** 1–253 letters, digits, `-`, `_` and `.`, starting with a
+    letter or digit and not ending in `.`.
+  - **Name:** 1–128 letters, digits, `_`, `.`, `@` and `-`, starting with a
+    letter, digit or `_`. A trailing `.` or `@` is sentence punctuation, not
+    part of the name.
+  - **Boundaries:** it is bounded like every other token. The host and name
+    are taken whole, as far as their characters run. The token is part of
+    something else when it follows a word character (any letter or digit,
+    not only ASCII), `@`, `/`, `~` or `:`, or when the name is followed by a
+    letter or digit outside ASCII, `/`, `:`, `(` or `\`. So `user@host:path`,
+    `host:dir/file`, `a:b:c`, `javascript:alert(1)` and a handle inside a URL
+    are not handles.
+  - **Digits:** an all-digit name is a port or a line number
+    (`localhost:3000`, `Cargo.toml:12`), not a handle.
+- **Resolution, no false positives.** A handle links only when the hub
+  knows it. The host is compared case-insensitively and the name exactly:
+  1. A listed session whose `handle` is the token links.
+  2. A listed session with no `handle` links when its
+     `<workspace.host>:<description>` is the token (the TLINK-AREQ1 name
+     spelling).
+  3. When no listed session matches but the token's host is one the list
+     names, the terminal asks the hub with `GET /api/v1/sessions/{handle}`,
+     the same route as for an id.
+     - The token links when the hub answers with a session whose `handle` is
+       the token.
+     - `404` (unknown) and `409` (`ambiguous_handle`: two live sessions
+       claim it) are answers, not failures.
+     - Every hub answer about a handle, found or not, is kept for 60 s and
+       then asked again: tmux window names are reused, so after a relaunch
+       the handle may name another session. Spellings that differ only in
+       the host's case share one answer.
+     - At most 4 handles of a row and 16 of a link list (TLINK-AREQ5) are
+       asked about, because every `<listed host>:<word>` has the shape, a
+       shell prompt's `host:dir` included.
+  4. A host the list does not name is never asked about, so `key:value` text
+     never becomes a request.
+
+  Two listed sessions with the same handle make it not a link. The viewed
+  session is not linked to itself.
+
+- **Precedence.** A handle the list holds (rules 1 and 2) claims its whole
+  extent, ahead of the other tokens it overlaps:
+  - a file name its host reads as (`mac-mini.local`);
+  - a short id;
+  - the bare `name@manager` spelling inside it (TLINK-AREQ1).
+
+  A handle that must be asked of the hub (rule 3) comes after every other
+  token and is asked about only when none of them covers it. So text that
+  merely has the shape, such as `Cargo.toml:dependencies` (grep output),
+  `0f5c77d1:running` or `<host>:Fix the login bug`, keeps the link it had
+  without handles. The one exception is a bare name that lies inside such a
+  handle and does not start with it. That name does not link: on the
+  handle's host the same window name may be another session, which the
+  hub's answer names instead.
+
+- **Action.** As for any session link (TLINK-AREQ3): a client-side route
+  change to the session's page.
+
+_Observed by:_ the `tlink_areq9_*` tests:
+
+- matcher and directory tests on real fleet output that quotes handles
+  (`terminal-link-tokens.test.ts`, `session-link-directory.test.ts`);
+- resolver tests for the hub fallback, its `404` and `409` answers, the
+  caps, the 60 s expiry and the precedence above
+  (`terminal-smart-links.test.ts`, `terminal-link-rest.test.ts`).
+
 ## Session directory
 
 The directory is an app-level store (it survives task-page navigation, as the
@@ -277,7 +369,7 @@ sidebar's list does under TDP-AREQ14) built from `GET /api/v1/sessions`
 session token, then at most once every 30 s, and only when a token missed —
 a session started after the last read is found on the next miss. A failed
 read keeps the last good directory. Each entry is the session id, its
-`description` and its `workspace.host`. Matching is pure
+`description`, its `workspace.host` and its `handle` (TLINK-AREQ9). Matching is pure
 (`session-link-directory.ts`) and is tested without a network.
 
 ## Non-goals
@@ -294,7 +386,7 @@ read keeps the last good directory. Each entry is the session id, its
 | --------- | --------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
 | Unit      | matchers on Claude Code, Codex and `ah` output fixtures; near-misses                                                                    | `webui/shared/src/lib/terminal-link-tokens.test.ts`                  |
 | Unit      | logical lines across wraps and wide cells                                                                                               | `webui/shared/src/lib/terminal-buffer-text.test.ts`                  |
-| Unit      | directory: ids, prefixes, names, ambiguity, self                                                                                        | `webui/shared/src/lib/session-link-directory.test.ts`                |
+| Unit      | directory: ids, prefixes, names, handles, ambiguity, self                                                                               | `webui/shared/src/lib/session-link-directory.test.ts`                |
 | Unit      | resolution order, caching, provider ranges, span precedence                                                                             | `webui/app/src/lib/__tests__/terminal-smart-links.test.ts`           |
 | Component | panel: hover text, read-only, bytes unchanged, keyboard list                                                                            | `webui/app/src/__tests__/terminal-smart-links-panel.test.tsx`        |
 | Browser   | real daemon, real session: click a path → sidebar shows the file; click a session id → route change without document load; wrapped path | `webui/e2e-tests/webui-term/test_webui_terminal_smart_links.spec.ts` |

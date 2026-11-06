@@ -151,6 +151,40 @@ changed layout, the successor logged `Failed to decode inner SessionEvent
 from SessionEventSeq ... OffsetSkipsVariableBytes(13)` for an older
 recorder's session, and those events were lost.
 
+Compatibility spans one fleet pin in both directions, because a failed
+hand-over hands the daemon back to the previous pin's build while the new
+pin's runners keep recording:
+
+- **Wire.** A build of pin N+1 decodes every event a build of pin N writes,
+  and writes every event pin N knows in the bytes pin N wrote. A new field is
+  a new variant appended to the union, emitted after the event it refines
+  ([Session-Events.md § Wire compatibility of the SSZ union](Session-Events.md#wire-compatibility-of-the-ssz-union)).
+  The golden bytes cover every variant: `session_event_wire_golden.rs` holds
+  the bytes of every pin build for one sample of each, checks both
+  directions, and is extended (never edited) from each pin's own commit when
+  that pin is cut.
+- **Database.** A build of pin N opens a database that pin N+1's build
+  migrated: the extra migrations are all newer than its own, so the store is
+  class `ahead` ([Local-State-Classes.md § Classes](Local-State-Classes.md#classes))
+  and opens read-write with nothing applied. A pin's migrations are therefore
+  backward compatible with the previous pin's build (new tables, new nullable
+  or defaulted columns; no drops, renames or rewrites of what the previous
+  build reads). No down migration runs on a rollback; the previous build uses
+  the database as the newer one left it.
+- **Builds before this rule.** Pin 11 (efe2c0ec9c0) and earlier refuse a
+  migration they do not know. A hand-over from such a build to one that adds a
+  migration cannot be rolled back until the fleet runs a build that classifies
+  `ahead`; see § Fleet Procedure.
+- **Checked per pin.** `just test-pin-compatibility` runs the golden bytes,
+  the decoders of older layouts and the `ahead` tests. It is part of cutting
+  every pin.
+
+_Observed 2026-11-06 in pin 12's review:_ candidate 9825f3f6 inserted
+`patch_id_sha256` into `SessionGitCommitAttributedEvent`, so commit events
+were lost between that build and pin 11 in both directions. It also added
+the telemetry-badge migration, after which a rollback to pin 11's daemon
+would refuse its own `daemon.sqlite`.
+
 ### LU-AREQ8: A safe checkpoint is the end of a turn
 
 A safe checkpoint is the end of a turn with no sub-agents running and no
@@ -544,6 +578,12 @@ declaration provides one, from the agent's own report.
 
 ### Safe checkpoint (LU-AREQ8)
 
+The checkpoint and the inbox's "needs input" are two predicates over the
+same activity record and session state, defined in
+[Session-Activity-States.md § States](Session-Activity-States.md#states);
+the sub-agents and background work of Claude Code come from its task
+ledger there (☐ NI-M2, NI-M4).
+
 A **safe checkpoint** is the end of a turn with no sub-agents running and no
 pending tool executions:
 
@@ -836,19 +876,92 @@ Serves: LU-AREQ3, LU-AREQ4.
 
 At launch the runner records, in its manifest
 ([Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)),
-the agent executable it resolved (canonical path) and the agent version it
-reported (the `agent_version` the recorder already stores), and its own
-build identity.
+its own build identity, and beside the manifest an `agent` record (the
+agent file below):
+
+- `software`: the agent, as its command name (`claude`, `codex`, `agy`, …);
+- `executable`: the agent executable the launch resolved, and
+  `canonical_executable`, that path with its links resolved;
+- `identity`: the canonical file's size and modification time, and on Unix
+  its device and inode, so that an install that overwrites the same file
+  (`npm i -g` behind a stable `cli.js`, `cargo install` over
+  `~/.cargo/bin/<name>`) is told from the file the session started;
+- `version`: the version the launcher detected (the `agent_version` the
+  recorder already stores), absent when it detected none;
+- `resolution`: what the launch resolved the agent from: the agent's
+  override variable and its value when set, the real user home, and the
+  `PATH`, as the launch had them.
+
+The executable is resolved by the process that **launches the agent**, not
+read from the runner's own command, which is often `ah` itself (`ah agent
+record … -- ah claude --no-record …`). There the agent is resolved by that
+inner `ah <agent>`, through the table the daemon recomputes with, so it
+records what it resolved: the runner names the session's agent file in its
+child's environment (`AH_RUNNER_AGENT_FILE`: `{session_id}.agent.json` in
+the default manifest directory, wherever the manifest is, written 0600 on
+Unix), and
+the inner launch writes the `agent` object there once its executor has
+resolved the agent. The daemon finds it by the session id alone. When the
+runner's command is the agent itself (no inner launch: a command not named
+`ah` or `agent-harbor`), the runner records the file it spawns, with what a
+new launch would resolve from the same environment, before it spawns it.
+Either way the resolution inputs are the environment the agent is launched
+from: the runner's, with its `--env` overrides applied (the last of a
+repeated variable winning, case-insensitively on Windows). The runner creates the file empty, and only
+the first launch that finds it so writes it (a launch that resolves nothing
+writes a value no reader takes for a record): the agent and everything it
+starts inherit the variable, so a nested `ah` launch inside the session, or
+a re-run inside a local sandbox, would otherwise overwrite the session's
+record. The inner launch may be the runner's child or its grandchild (the
+runner's command supervisor forks it), so the claim, not the process tree,
+decides. A launch that records nothing (an agent in a devcontainer or VM),
+and a runner that spawns something other than `ah` and records nothing,
+close the claim the same way. The runners directory and its parent must be
+this user's and writable by no one else; under a parent like `/tmp`
+(`AH_SOCKET_DIR=/tmp`) the runner writes neither file, and logs why. A devcontainer or VM
+launch records nothing: its agent runs an executable this host's resolution
+does not see. A runner started inside a runner of the same session (whose
+environment already names that session's agent file) leaves the files to the
+outer one. A session without
+that file (a runner that predates it, or a launch that resolved no local
+executable) has no pending upgrade: nothing tells what its agent runs.
+
+Every recorded session's runner writes its manifest, at the default path of
+[Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)
+unless `--runner-manifest` names another, and removes it, with the agent
+file, when it exits.
 
 The daemon recomputes, whenever the activation store's current version
 changes and every 10 minutes, what a **new** launch of each running session's
-agent would resolve now. It uses the launcher's own resolution
-(`crates/ah-core/src/agent_binary.rs`): the `AH_<AGENT>_BINARY` override for
-the agents that have one (not Grok, OpenCode or Amp), then `~/.local/bin`,
-`~/.cargo/bin`, `~/.npm-global/bin`, pnpm's directory and `~/bin`, then
-`PATH` as the session's launch environment had it. A `home-switch` changes
-the profile directories those name. A session has an **upgrade pending**
-when the agent executable would change (`claude 2.1.312 → 2.1.320`).
+agent would resolve now. It uses the resolution every agent launch uses
+(`crates/ah-agents/src/binary_resolver.rs`: `launch_resolution`, through
+which every executor resolves its binary), fed the recorded `resolution`
+rather than the daemon's own environment: the override when one was set,
+then `~/.local/bin`, `~/.cargo/bin`, `~/.npm-global/bin`, pnpm's directory
+and `~/bin` of the recorded home, then the recorded `PATH`. Antigravity's
+launch reads only its override, as written, and `PATH`; an empty override
+resolves to nothing. OpenCode's also tries its dev-shell alias
+`opencode-local` on `PATH` when nothing else resolves. Codex's resolution
+runs each `codex` on `PATH` with `--version` to pick the newest, so a
+recomputation costs a probe per candidate; it runs once per distinct
+recorded `resolution`, not once per session. (The agent catalog's resolver,
+`crates/ah-core/src/agent_binary.rs`, is not the one launches use.)
+A `home-switch` changes the profile directories those name.
+
+A session has an **upgrade pending** when a new launch would run another
+file: the canonical path a new launch resolves differs from the recorded
+`canonical_executable`, or it is the same path and its `identity` differs.
+A path under `/nix/store` never changes in place, so it is the same file
+whatever the store's own deduplication with hard links does to its
+inode. Elsewhere the inode counts: an npm package keeps a fixed
+modification time, so a reinstall of the same size changes only that.
+A Nix profile switch changes the store path behind the same profile link,
+so canonical paths are compared, not the paths as written. The pending
+state reads `claude 2.1.312 → 2.1.320`: the new version is the new
+executable's `--version`, probed as the launcher probes it, and a version
+that is not known (a probe that fails, a session that reported none) reads
+`?` (`pending agent 2.1.312→?`). A resolution that finds nothing (the
+agent was uninstalled) is not an upgrade, and leaves the session alone.
 
 An Agent Harbor update alone never restarts a running agent ([OD-14](#od-14-whether-an-agent-harbor-only-update-restarts-agents)): agents
 are restarted only when their own version is upgraded. Because the runner
@@ -1163,6 +1276,21 @@ Serves: LU-AREQ3, LU-AREQ6.
   `failed (<reason>)`, `pending (checkpoint unobservable)`, and `runner
   behind` (information only, not pending). `--upgrade-pending` and
   `--runner-behind` filter.
+  - `runner behind` is judged by the daemon, as `ah upgrade status` judges a
+    runner build (below), and carried on the session list and detail
+    responses as `runner_behind: true`, beside
+    `reconnecting`. It is an additive field, absent when false and from
+    daemons that predate it, so older clients and servers read the row
+    unchanged. It is a separate flag rather than one more column value
+    because a session can have an agent upgrade pending and an old runner at
+    once; `--runner-behind` finds both. The column shows the agent upgrade
+    state when there is one, else `runner behind`.
+  - `ah session list` prints the column the way it prints `reconnecting`: the
+    value after the status columns, nothing when it is empty. The filters are
+    applied by the client to every `running` session (they imply
+    `--status running` and the whole list, not one page), so they work against a server
+    that has no such query parameter; such a server marks no session, and the
+    filtered list is empty.
 - `ah upgrade status` prints the installed version, the daemon's version,
   and one line per running session with its runner build, agent version,
   policy and upgrade state.
@@ -1195,8 +1323,13 @@ Serves: LU-AREQ3, LU-AREQ6.
     opening it, so it neither creates nor locks anything there. A source it
     cannot read (the current pointer, the daemon's session list, a reference
     file) is reported on its own line, and the rest is still printed.
-  - The policy and the agent upgrade state come with LU-M6 (§ Agent
-    Upgrades); until then the line carries the runner build only.
+  - The policy is the one `[upgrades]` gives the session's agent (§ Policy),
+    and the upgrade state is `pending agent <from>→<to>` (§ Detecting a
+    pending upgrade), read from the agent file the session's runner keeps;
+    `-` when there is none. A configuration it cannot read is reported on a
+    `policy` line, and the policy reads `-`. The states that follow from a
+    policy acting (`waiting for checkpoint`, `upgrading`, `failed`) come with
+    the version transitions.
 - The WebUI's session list and session page show the same state as a badge;
   during `upgrading` the terminal panel shows the placeholder the viewers
   show.
@@ -1245,6 +1378,41 @@ ah upgrade (<AGENT>… | --all | --session <SESSION_ID>…) [--asap | --now]
   every viewer to upgrade in place, and (3) applies the agent policy (the
   configured one, or `--policy` for this run) to every running session. It
   reports one line per session and exits non-zero if any step failed.
+  - Step (1) judges the daemon as `ah upgrade status` does (§ Display). A
+    daemon that is `behind`, or `unknown` while there is an installed
+    version, is handed over by repeating the activation that installed the
+    current version: the same installed-version directory, storage mode,
+    version id, runtime channel, daemon executable and runtime pin, read from
+    the current pointer's metadata, where the activation records them. A
+    managed activation records them as an external one does; before this
+    step it recorded nothing, not even the daemon it handed over, so its
+    pointer governed only the default daemon.
+    - The runtime pin is recorded since this step. A pointer that predates it
+      is repeated without one, and the successor then has no GC root rather
+      than the one of whichever build ran `apply`; the line says so. A `nix`
+      installation is never repeated without its pin, because its daemon
+      cannot launch sessions without one: the step fails and names the
+      activation (`home-switch`) to run instead.
+    - Only the pointer's own version runs: an installed-version directory
+      that is not the pointer's root, or a daemon executable outside it,
+      fails the step.
+    - `unknown` is a daemon whose identity names no executable, which
+      predates LU-M1, so it is restarted. The activation keeps a daemon whose
+      executable is the installed daemon executable reached through a link
+      outside the root, and the line says `kept by the activation`.
+    - A `current` daemon is left alone. With no daemon running there is
+      nothing to hand over (the next client starts the current build), and
+      with no installed version there is nothing to hand over to: both are
+      reported, not failures. A daemon that exits before the activation
+      reaches it is reported as not running.
+    - A current pointer that cannot be read, or a hand-over that fails (it
+      rolls back, § Daemon replacement), fails the step.
+    - The step is the activation, so like every activation it then stops the
+      user's idle isolated daemons of older builds (§ Daemon replacement).
+  - It prints `daemon\t<what it did>`, then a line per later step. Until
+    LU-M4 and LU-M6 land, steps (2) and (3) print
+    `viewers\tnot available in this build` and
+    `agents\tnot available in this build` and do not fail the command.
 - `ah upgrade <AGENT>…` (for example `ah upgrade claude codex`): LU-AREQ4
   ([OD-13](#od-13-what-upgrade-now-waits-for)). It upgrades every running session of the named agents (`--all`:
   of every agent), or the sessions given with `--session`, to the
@@ -1272,6 +1440,23 @@ Serves: LU-AREQ6. Until LU-M7 lands, the procedure is the interim one below.
 
 ☐ Planned: a pin is cut at a commit whose version no earlier pin had, since a
 fleet build bumps the build number ([Versioning-Strategy.md § Fleet Builds](Versioning-Strategy.md#fleet-builds)).
+
+**Cutting a pin.** The candidate passes `just test-pin-compatibility`
+(LU-AREQ7) before the pin is cut, and the golden bytes are extended from the
+pin's own commit. A candidate whose migrations the current pin cannot open is
+preceded by a **bridge pin**: the current pin's commit plus only the change
+that lets it open them, rolled out first, so that a failed hand-over to the
+candidate can always fall back. This applies whenever a pin carries a
+migration that the build it replaces would refuse; since `ahead`, that is
+only a migration the previous pin cannot read (a flatten, or a
+backward-incompatible change).
+_Manager decision (agent-upgrades, 2026-11-06), under LU-AREQ7 and the
+operator's rule that upgrades never disrupt work:_ bridge pins are used
+because a hand-over must always be able to fall back, and a bridge that hands
+over cleanly costs nothing visible. Pin 12 adds the telemetry-badge migration
+over pin 11 (efe2c0ec9c0), which predates `ahead`. Its bridge, pin 11b, is
+6222559f486 on branch `pin11b-bridge`: efe2c0ec9c0 plus only the `ahead`
+runner change of f278fb110 (`crates/ah-db-migrations` and its tests).
 
 **Target (after LU-M7).** `home-switch` runs `ah upgrade apply` as the user
 ([OD-8](#od-8-who-runs-ah-upgrade-apply-on-the-fleet))

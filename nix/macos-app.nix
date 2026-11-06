@@ -155,6 +155,7 @@ let
     nativeBuildInputs = [
       webuiCsr.yarn
       webuiCsr.nodejs
+      pkgs.python3
     ];
     # No source revision goes into this derivation, so it is rebuilt only when
     # its sources change: electron-app/src/main/build-info.ts (the stamp
@@ -178,14 +179,13 @@ let
       # The exact build the release pipeline runs before electron-builder
       # (scripts/build-macos-electron-app.sh).
       ( cd electron-app && yarn run build:dev )
-      for required in \
-        electron-app/dist-electron/index.js \
-        electron-app/dist-electron/renderer/onboarding/index.html; do
-        if [ ! -f "$required" ]; then
-          echo "ERROR: Electron build did not produce $required" >&2
-          exit 1
-        fi
-      done
+      # Every file the main process loads relative to dist-electron/ (its
+      # preloads and renderers), as electron-app/bundle-files.json lists them.
+      # An app without one still starts, so only this check catches it: the
+      # app of 2026-11-05 shipped without its preloads.
+      python3 -I ${../scripts/check-electron-app-payload.py} \
+        --manifest ${../electron-app/bundle-files.json} \
+        --dist-electron electron-app/dist-electron
 
       # Reduce node_modules to the app's production dependency closure: what
       # the main process requires at run time (the externals in
@@ -400,6 +400,12 @@ let
             ${lib.optionalString (
               fskitExtension != null
             ) "--contents-file ${fskitExtension}=Extensions/AgentHarborFSKitExtension.appex"}
+
+          # The finished bundle's payload, as it will ship (the same check as
+          # in electronAppDist, through Contents/Resources/app).
+          python3 -I ${../scripts/check-electron-app-payload.py} \
+            --manifest ${../electron-app/bundle-files.json} \
+            --app "$app"
 
           # Ad-hoc signature over the whole bundle, inside out: every nested
           # framework, helper app and loose Mach-O (cli/, sandbox-tools/) first,

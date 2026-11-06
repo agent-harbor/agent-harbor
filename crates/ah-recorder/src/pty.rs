@@ -229,6 +229,15 @@ const PTY_EXIT_DRAIN_POLL_INTERVAL: Duration = Duration::from_millis(2);
 /// How long the reader waits for output before it checks whether the child
 /// exited (the PTY need not report EOF while a descendant holds the slave).
 const PTY_READ_WAIT: Duration = Duration::from_millis(10);
+/// How often the top of the capture loop refreshes the residual process group
+/// while the child runs. Members only matter once the child exits, and the exit
+/// path refreshes before the leader is reaped, so this only bounds how stale the
+/// set is meanwhile. (Off Linux, `try_wait_after_process_refresh` still
+/// refreshes before each wait check, since it cannot observe an exit without
+/// reaping; there the refresh lists the session's own process group, which is
+/// cheap.)
+#[cfg(unix)]
+const RESIDUAL_GROUP_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
 
 /// The most input held for an agent that is not reading it. Far more than
 /// anyone types; a write that would exceed it is refused whole.
@@ -388,6 +397,49 @@ impl PtyController {
         }
 
         let _ = self.tx.send(PtyEvent::Resize { cols, rows });
+        Ok(())
+    }
+
+    /// A resizer that holds the event channel only weakly, for a holder that
+    /// outlives the capture thread (`RecordingSession`): a strong sender kept
+    /// there would stop the channel from ever closing, so a capture thread that
+    /// ends without an `Exit` event would leave the recorder waiting forever.
+    pub(crate) fn downgrade(&self) -> PtyResizer {
+        PtyResizer {
+            master: std::sync::Arc::clone(&self.master),
+            tx: self.tx.downgrade(),
+        }
+    }
+}
+
+/// [`PtyController`]'s resize, holding the event channel weakly (see
+/// [`PtyController::downgrade`]).
+pub(crate) struct PtyResizer {
+    master: std::sync::Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>,
+    tx: mpsc::WeakUnboundedSender<PtyEvent>,
+}
+
+impl PtyResizer {
+    /// Resize the PTY to non-zero dimensions, and record the resize while the
+    /// event channel is still open.
+    pub(crate) fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        crate::validate_terminal_dimensions(cols, rows)?;
+        let size = PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        {
+            let master = self
+                .master
+                .lock()
+                .map_err(|_| anyhow::anyhow!("failed to lock PTY for resize"))?;
+            master.resize(size).context("Failed to resize PTY")?;
+        }
+        if let Some(tx) = self.tx.upgrade() {
+            let _ = tx.send(PtyEvent::Resize { cols, rows });
+        }
         Ok(())
     }
 }
@@ -693,6 +745,8 @@ impl PtyRecorder {
                 }
 
                 debug!("PTY recorder thread started, entering main loop");
+                #[cfg(unix)]
+                let mut last_group_refresh = Instant::now();
 
                 // Check initial child status
                 match self.try_wait_after_process_refresh() {
@@ -714,8 +768,11 @@ impl PtyRecorder {
 
                 loop {
                     #[cfg(unix)]
-                    if let Some(process_group) = &self.residual_process_group {
-                        process_group.refresh();
+                    if last_group_refresh.elapsed() >= RESIDUAL_GROUP_REFRESH_INTERVAL {
+                        if let Some(process_group) = &self.residual_process_group {
+                            process_group.refresh();
+                        }
+                        last_group_refresh = Instant::now();
                     }
 
                     // Try to read from PTY with timeout
@@ -1026,6 +1083,9 @@ pub struct RecordingSession {
     residual_process_group: Option<crate::pty_utils::ResidualPtyProcessGroup>,
     /// Event receiver
     rx: mpsc::UnboundedReceiver<PtyEvent>,
+    /// Resizes the local PTY (`None` when the PTY is not local: a remote
+    /// session, a piped Windows child, or a test session).
+    pty_control: Option<PtyResizer>,
     /// AHR file writer (None when no output file is specified)
     writer: Option<Arc<Mutex<AhrWriter>>>,
     /// Terminal state tracker (unified with display state)
@@ -1082,6 +1142,7 @@ impl RecordingSession {
             #[cfg(unix)]
             residual_process_group: None,
             rx,
+            pty_control: None,
             writer: writer_arc,
             recording_terminal_state,
             fusion_buffer: None,
@@ -1093,6 +1154,22 @@ impl RecordingSession {
             session.pty_writer.lock().unwrap().is_some()
         );
         session
+    }
+
+    /// Keep the handle that resizes this session's local PTY.
+    #[cfg(not(windows))]
+    pub(crate) fn set_pty_control(&mut self, control: &PtyController) {
+        self.pty_control = Some(control.downgrade());
+    }
+
+    /// Resize this session's PTY to `cols` x `rows`, which sends the agent
+    /// `SIGWINCH` (TSIZE-AREQ5, `specs/WebUI-Terminal-Size.md`). `Ok(false)`
+    /// when the PTY is not local, so there is nothing here to resize.
+    pub fn resize_pty(&self, cols: u16, rows: u16) -> Result<bool> {
+        match &self.pty_control {
+            Some(control) => control.resize(cols, rows).map(|()| true),
+            None => Ok(false),
+        }
     }
 
     /// Retain identity-pinned PTY members for deterministic post-exit cleanup.
@@ -1864,6 +1941,43 @@ mod tests {
     /// disappear. Both normally take milliseconds.
     #[cfg(unix)]
     const PROCESS_GROUP_FIXTURE_HANG_GUARD: Duration = Duration::from_secs(30);
+
+    /// A quiet child costs the capture loop a few group refreshes a second,
+    /// not one per turn of the loop: refreshing on every 10 ms wait held
+    /// recorders at one to two cores. Linux only, where the exit path
+    /// refreshes only once the child has exited, so the count is the loop's
+    /// alone; on macOS the CPU-budget integration test
+    /// (`crates/ah-cli/tests/quiet_session_cpu_budget.rs`) covers it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_quiet_childs_process_group_is_refreshed_a_few_times_a_second() {
+        let (recorder, _events) = PtyRecorder::spawn(
+            "sh",
+            &["-c".to_string(), "sleep 5".to_string()],
+            PtyRecorderConfig::default(),
+        )
+        .expect("spawn a quiet PTY child");
+        let group = recorder.residual_process_group().expect("the child leads its process group");
+        let (capture, mut killer, _controller) = recorder.start_capture_and_get_killer();
+        let quiet = Duration::from_millis(1500);
+        let before = group.refreshes.load(std::sync::atomic::Ordering::Relaxed);
+        thread::sleep(quiet);
+        let refreshes = group.refreshes.load(std::sync::atomic::Ordering::Relaxed) - before;
+        killer.kill().expect("terminate the quiet child");
+        capture
+            .join()
+            .expect("PTY capture thread must not panic")
+            .expect("PTY capture must finish after the child is killed");
+        // 1.5 s at one refresh per 250 ms is 6; the slack absorbs a loaded host.
+        assert!(
+            refreshes <= 10,
+            "the capture loop refreshed the process group {refreshes} times in {quiet:?}"
+        );
+        assert!(
+            refreshes >= 1,
+            "the capture loop still refreshes the process group"
+        );
+    }
 
     #[cfg(unix)]
     #[test]

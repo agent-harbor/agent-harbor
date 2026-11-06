@@ -8,6 +8,7 @@
  * route component.
  */
 
+import { Present } from '../../lib/Present';
 import { answerOwnedQuestion } from '../../lib/answer-owned-question';
 import { SIGN_IN_COMMAND } from '../../lib/chat-history-access';
 import { StepUpPrompt } from '../../components/data-access/StepUpPrompt';
@@ -39,8 +40,9 @@ import { ContextFilesPanel } from '../../components/task-details/ContextFilesPan
 import { SessionBreadcrumbs } from '../../components/task-details/SessionBreadcrumbs';
 import { ShareControl } from '../../components/task-details/ShareControl';
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
-import { SessionTimelineScrubber } from '../../components/task-details/SessionTimelineScrubber';
+import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { OpenInIdeButton } from '../../components/task-details/OpenInIdeButton';
+import { LlmTrafficButton } from '../../components/llm-traffic/LlmTrafficButton';
 import { SnapshotBrowser } from '../../components/task-details/SnapshotBrowser';
 import { TaskHealthChips } from '../../components/task-details/TaskHealthChips';
 import { StartingPointSummary } from '../../components/task-details/StartingPointSummary';
@@ -357,8 +359,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleOpenTerminalSession,
     terminalLinkResolver,
     handleReclaimSnapshots,
+    activityStrip,
+    followActivityLink,
     handleScrubberBranch,
-    handleScrubberMomentClick,
     handleSessionSelection,
     handleStopFocusedSession,
     active,
@@ -384,7 +387,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     recordedChanges,
     refetchSessionFsSnapshots,
     requestSessionFileDiff,
-    scrubberTimeline,
     searchQuery,
     selectedBranchId,
     selectedChatSessionId,
@@ -395,7 +397,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     sessionGraph,
     sessionInfos,
     sessionOptions,
-    sessionTimelineData,
     setFilesVisible,
     setFootprintOverride,
     setHistoryReadGeneration,
@@ -427,6 +428,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     sudoApprovals,
     suggestions,
     switchCenterView,
+    loadLlmTrafficAvailability,
     task,
     taskDetailsLayout,
     taskDetailsResolving,
@@ -435,12 +437,13 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     terminalGrid,
     terminalLinkSpans,
     terminalOpened,
+    setTerminalViewerSize,
+    setPageRoot,
     terminalReadOnly,
     terminalRecordingUrl,
     terminalViewLayout,
     terminalWatchOnly,
     terminalWsUrl,
-    timelineBusyMoment,
     timelineFocusMoment,
     timelineSeek,
     workspacePath,
@@ -460,6 +463,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     >
       <div
         class="flex h-full min-h-0 min-w-0 flex-col overflow-hidden bg-surface-page"
+        ref={element => setPageRoot(element)}
         data-testid="task-details"
         data-center-view={centerView()}
         data-session-status={focusedSessionStatus() ?? ''}
@@ -480,7 +484,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               onClick={() => setTaskListVisible(visible => !visible)}
             />
             <HamburgerMenu sections={menuSections()} isActive={() => false} />
-            <Show when={focusedSessionId()}>
+            <Present when={focusedSessionId()}>
               {sessionId => (
                 <TaskPriorityLight
                   sessionId={sessionId()}
@@ -488,7 +492,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   active={active()}
                 />
               )}
-            </Show>
+            </Present>
             <div class="min-w-0 flex-1">
               <SessionBreadcrumbs
                 sessionPath={[
@@ -505,7 +509,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 sessions={sessionInfos()}
                 sessionGraph={sessionGraph()}
                 currentSessionId={focusedSessionId() ?? taskId() ?? ''}
-                onNavigate={id => navigate(`/tasks/${id}`)}
+                onNavigate={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
                 activeAgents={managerFollowup.activeAgents()}
                 focusedAgentId={managerFollowup.focusedAgentId()}
                 isManagerPopupOpen={managerFollowup.isPopupOpen()}
@@ -734,18 +738,16 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               </Show>
             </div>
 
-            {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md). */}
-            <Show when={focusedSessionId()}>
+            {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray, with
+                the reason, when there is none (specs/LLM-Traffic-Sources.md). */}
+            <Present when={focusedSessionId()}>
               {sessionId => (
-                <a
-                  class="hidden flex-shrink-0 rounded px-2 py-1 text-xs text-secondary hover:bg-surface-hover sm:inline"
-                  href={`/traffic/${encodeURIComponent(sessionId())}`}
-                  data-testid="llm-traffic-link"
-                >
-                  LLM traffic
-                </a>
+                <LlmTrafficButton
+                  sessionId={sessionId()}
+                  loadAvailability={loadLlmTrafficAvailability}
+                />
               )}
-            </Show>
+            </Present>
 
             <Show when={exportError()}>
               <span class="text-xs text-status-error" data-testid="conversation-export-error">
@@ -753,6 +755,24 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               </span>
             </Show>
           </div>
+          {/* TDP-AREQ7: the session timeline, the bottom edge of the header. */}
+          <Present when={activityStrip()}>
+            {strip => (
+              <div class="hidden px-0 sm:block" data-testid="task-details-activity-strip">
+                <ActivityStrip
+                  startMs={strip().startMs}
+                  endMs={strip().endMs}
+                  idleSpans={strip().idleSpans}
+                  events={strip().events}
+                  nowMs={Date.now()}
+                  onLink={followActivityLink}
+                  onCreateBranch={event => {
+                    if (event.momentId) handleScrubberBranch(event.momentId);
+                  }}
+                />
+              </div>
+            )}
+          </Present>
         </header>
 
         {/* Inbox Prioritization M5: the focused session's priority and
@@ -802,7 +822,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 />
               </div>
               <div class="flex-1 space-y-0.5 overflow-y-auto p-2">
-                <Show when={historyStepUp()}>
+                <Present when={historyStepUp()}>
                   {requirement => (
                     <StepUpPrompt
                       requirement={requirement()}
@@ -813,7 +833,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       onDismiss={() => setHistoryStepUp(null)}
                     />
                   )}
-                </Show>
+                </Present>
                 <Show when={sidebarListStale() && !historySignInRequired() && !historyStepUp()}>
                   {/* TDP-AREQ12: a refused or failed read keeps the last good list and says so. */}
                   <div
@@ -906,7 +926,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           >
                             {chatItem.provider}
                           </button>
-                          <Show when={formatLastActivity(chatItem.updatedAt)}>
+                          <Present when={formatLastActivity(chatItem.updatedAt)}>
                             {label => (
                               <time
                                 class="ml-auto flex-shrink-0 font-mono text-[10px] text-muted"
@@ -917,7 +937,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                                 {label()}
                               </time>
                             )}
-                          </Show>
+                          </Present>
                         </div>
                         <Show when={accountLabel()}>
                           <div class="mt-1 ml-4 flex min-w-0">
@@ -1009,29 +1029,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     </For>
                   </div>
                 </Show>
-                <Show when={scrubberTimeline()}>
-                  {timeline => (
-                    <div class="hidden border-b border-bdr px-3 py-3 sm:block">
-                      <SessionTimelineScrubber
-                        timeline={timeline()}
-                        onMomentClick={momentId => void handleScrubberMomentClick(momentId)}
-                        onCreateBranch={handleScrubberBranch}
-                        disabled={timelineBusyMoment() !== null || sessionTimelineData.loading}
-                      />
-                      <Show when={timelineSeek()}>
-                        {seek => (
-                          <div
-                            class="mt-2 truncate text-[11px] text-muted"
-                            data-testid="timeline-seek-readonly"
-                            title={seek().mountPath}
-                          >
-                            Read-only snapshot {seek().snapshotId}
-                          </div>
-                        )}
-                      </Show>
+                <Present when={timelineSeek()}>
+                  {seek => (
+                    <div
+                      class="truncate border-b border-bdr px-3 py-1 text-[11px] text-muted"
+                      data-testid="timeline-seek-readonly"
+                      title={seek().mountPath}
+                    >
+                      Read-only snapshot {seek().snapshotId}
                     </div>
                   )}
-                </Show>
+                </Present>
                 <Show
                   when={
                     clientMounted() &&
@@ -1171,6 +1179,8 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           initialCols={terminalGrid().cols}
                           initialRows={terminalGrid().rows}
                           onGrid={grid => setTerminalGrid(grid)}
+                          onViewerSize={setTerminalViewerSize}
+                          inputEnabled={active()}
                           spans={terminalLinkSpans()}
                           onOpenFileLink={handleOpenTerminalFileLink}
                           linkResolver={terminalLinkResolver}
@@ -1263,17 +1273,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 grouped={contextFilesGrouped()}
                 totalCount={contextFilesTotalCount()}
               />
-              <Show when={openedReadonlyFile()}>
+              <Present when={openedReadonlyFile()}>
                 {opened => (
                   <OpenedFileReadonly
                     opened={opened()}
                     onClose={() => setOpenedReadonlyFile(null)}
                   />
                 )}
-              </Show>
-              <Show when={displayedDiffSummary()}>
+              </Present>
+              <Present when={displayedDiffSummary()}>
                 {summary => <TaskDiffSummary data={summary()} />}
-              </Show>
+              </Present>
               <div class="min-h-0 flex-1 overflow-y-auto">
                 <For each={filteredModifiedFiles()}>
                   {(file, index) => (

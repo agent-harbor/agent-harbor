@@ -1,10 +1,10 @@
 ---
 title: Outbound Secret Shielding
 status: Draft
-last_updated: 2026-06-24
+last_updated: 2026-11-05
 ---
 
-<!-- cspell:words aidlp Skyflow Protecto bijective Corasick Deanonymize unscannable rehydrator bakeoff undecompressible -->
+<!-- cspell:words aidlp Skyflow Protecto bijective Corasick Deanonymize unscannable rehydrator bakeoff undecompressible iban -->
 
 # Outbound Secret Shielding
 
@@ -164,6 +164,30 @@ value↔placeholder pair in the session map (so that instance round-trips), and
 emits a detection event so the user can promote the value to the manifest. Pattern
 detection is inherently incomplete and may false-positive; it never replaces the
 known-value path.
+
+### Department pattern registry (Department SaaS Connectors)
+
+A connector extension declares `shield_patterns` (`specs/Department-SaaS-Connectors.md`
+§ "Outbound Secret Shielding for Department Data"), and those names select
+detectors from a **closed registry** in `crates/ah-active-proxy/src/shield`:
+`iban`, `routing_number`, `tax_id_ein_ssn`, `stripe_live_key`, `crm_contact_pii`
+and `contract_signatory_pii`. They protect _department data_ (bank identifiers,
+taxpayer ids, customer contact PII, counterparty signatories) rather than
+developer secrets, but they run through the same engine rules:
+
+- Every detected value becomes the neutral `[AH_TKN_<12 hex>]` token described
+  above, so a department token is indistinguishable in shape from a secret token
+  and one response rehydrator handles both.
+- The detectors that have a checksum or registry (`iban`: ISO 13616 length and
+  MOD 97-10; `routing_number`: Federal Reserve range and the 3-7-1 checksum)
+  validate it, so they are precise without a context word; the ones without
+  (`tax_id_ein_ssn`, `crm_contact_pii`, `contract_signatory_pii`) are format and
+  context based and say so in the Department spec's trade-off table.
+- A name outside the registry is a launch-time error, not an ignored entry: a
+  pattern that silently does not run is worse than none.
+- The restoring direction needs a `TrustedLocalWitness`. The tokenizer in the
+  registry crate therefore has no code path that returns a real value for a
+  `third_party_no_store` session; it returns a typed refusal.
 
 ## Tokenization engine
 
@@ -350,9 +374,11 @@ Sources: [LLM Guard Deanonymize](https://protectai.github.io/llm-guard/output_sc
 - [`crates/llm-api-proxy`](../crates/llm-api-proxy): Reversible secret tokenization proxy and streaming traffic scanner
 - [`crates/ah-credentials`](../crates/ah-credentials): Local secret discovery, pattern detection, and credential isolation
 - [`crates/ah-vault`](../crates/ah-vault): Encrypted credential and token persistence store
+- [`crates/ah-active-proxy/src/shield`](../crates/ah-active-proxy/src/shield): Department pattern registry and trust-class-gated reversible tokenizer
 
 ## Key Integration Tests
 
+- [`crates/ah-credential-broker/src/escape.rs`](../crates/ah-credential-broker/src/escape.rs): `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii` — department data is tokenized before the outbound LLM request (checked with the broker's multi-encoding leak oracle) and cleartext rehydration is refused for `third_party_no_store`
 - [`crates/llm-api-proxy/tests/capability_registry_fixtures.rs`](../crates/llm-api-proxy/tests/capability_registry_fixtures.rs): Outbound secret masking, tokenization, and reverse mapping fidelity
 - [`crates/llm-api-proxy/tests/agent_request_fixtures.rs`](../crates/llm-api-proxy/tests/agent_request_fixtures.rs): Agent request streaming fixture tests with secret tokenization
 - [`crates/ah-credentials/tests/storage_integration.rs`](../crates/ah-credentials/tests/storage_integration.rs): Integration tests for credential isolation and persistence

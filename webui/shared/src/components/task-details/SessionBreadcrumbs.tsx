@@ -10,6 +10,7 @@
  * as a panel below the breadcrumbs, showing the full execution DAG.
  */
 
+import { Present } from '../common/Present';
 import { createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js';
 import type { SessionInfo, SessionGraphData } from '../../viewmodel/session-breadcrumbs-vm.js';
 import { SessionGraph } from './SessionGraph.js';
@@ -302,7 +303,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
             )}
           </For>
 
-          <Show when={managerAgent()}>
+          <Present when={managerAgent()}>
             {mgr => (
               <div
                 ref={el => {
@@ -370,7 +371,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                 </Show>
               </div>
             )}
-          </Show>
+          </Present>
         </div>
       </Show>
     </nav>

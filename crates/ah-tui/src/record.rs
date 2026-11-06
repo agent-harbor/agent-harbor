@@ -6600,6 +6600,168 @@ impl RuntimeRootPinStatus {
     }
 }
 
+/// Removes the runner manifest and agent file this recorder placed at their
+/// default path when it exits (`specs/Live-Upgrades.md` § Detecting a pending
+/// upgrade). A manifest at a path `--runner-manifest` named is the caller's
+/// and is left.
+#[must_use]
+pub struct RunnerFilesGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for RunnerFilesGuard {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            if let Err(error) = fs::remove_file(path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    warn!(path = %path.display(), %error, "could not remove a runner file");
+                }
+            }
+        }
+    }
+}
+
+/// The value the agent's environment gives `key`: the last `--env` entry
+/// that sets it (as the child's environment applies them in order),
+/// case-insensitively on Windows, else this process's own.
+fn child_env_value(args: &RecordArgs, key: &str) -> Option<std::ffi::OsString> {
+    let matches = |name: &str| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(key)
+        } else {
+            name == key
+        }
+    };
+    args.env_vars
+        .iter()
+        .rev()
+        .find_map(|entry| entry.split_once('=').filter(|(name, _)| matches(name)))
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .or_else(|| env::var_os(key))
+}
+
+/// Settle where this runner's manifest and agent file go, before either is
+/// written and before the agent starts (`specs/Live-Upgrades.md` § Detecting
+/// a pending upgrade, `specs/Daemon-Hot-Upgrades.md` § Session Runner
+/// Manifest):
+///
+/// - a recorded session (one with a session id) gets a manifest at the
+///   default path when `--runner-manifest` names none;
+/// - the session's agent file (in the runners directory, wherever the
+///   manifest is) is named in the child's environment
+///   ([`ah_agents::agent_record::AGENT_FILE_ENV`]), for the inner
+///   `ah <agent>` launch that resolves the agent;
+/// - when this runner spawns the agent itself (its command is not this `ah`),
+///   it records the agent from the environment the agent will have.
+///
+/// Idempotent: [`execute`] settles and then may hand its arguments to
+/// [`execute_with_passthrough_api`], which settles again.
+pub fn settle_runner_files(args: &mut RecordArgs) -> Option<RunnerFilesGuard> {
+    // Only a recorded session has a manifest and an agent file a daemon
+    // looks for: by its session id, in the runners directory.
+    let session_id = args.session_id.clone()?;
+    let dir = ah_core::task_manager_wire::runner_manifests_dir();
+    let default_manifest = dir.join(ah_core::task_manager_wire::runner_manifest_file_name(
+        &session_id,
+    ));
+    let agent_file = ah_core::task_manager_wire::runner_agent_file_for_manifest(&default_manifest);
+    let assignment = format!(
+        "{}={}",
+        ah_agents::agent_record::AGENT_FILE_ENV,
+        agent_file.display()
+    );
+    if args.env_vars.contains(&assignment) {
+        // Settled already, by the caller that handed these arguments on.
+        return None;
+    }
+    if env::var_os(ah_agents::agent_record::AGENT_FILE_ENV).as_deref()
+        == Some(agent_file.as_os_str())
+    {
+        // A runner nested inside this session's own runner: the files are
+        // the outer runner's, and stay so.
+        return None;
+    }
+    if let Err(error) = ah_agents::agent_record::create_owner_only_dir(&dir) {
+        warn!(dir = %dir.display(), %error, "could not create the runner manifest directory");
+        return None;
+    }
+    let mut placed = vec![agent_file.clone()];
+    if args.runner_manifest.is_none() {
+        placed.push(default_manifest.clone());
+        args.runner_manifest = Some(default_manifest);
+    }
+    // The claim the first launch in this runner's tree writes
+    // ([`ah_agents::agent_record::record_this_launch`]); this runner writes
+    // it itself when it spawns the agent.
+    if let Err(error) = ah_agents::agent_record::create_claim(&agent_file) {
+        warn!(path = %agent_file.display(), %error, "could not create the agent file");
+    }
+    args.env_vars.push(assignment);
+    record_directly_spawned_agent(args, &agent_file);
+    Some(RunnerFilesGuard { paths: placed })
+}
+
+/// When this runner's command is the agent itself rather than an inner
+/// `ah <agent>` launch, record the file it spawns, and what a new launch
+/// would resolve from the environment the agent will have.
+fn record_directly_spawned_agent(args: &RecordArgs, agent_file: &Path) {
+    let path = child_env_value(args, "PATH");
+    let spawned =
+        ah_agents::binary_resolver::resolve_command_path_in(&args.command, path.as_deref());
+    // An `ah` launcher (this executable, a wrapper or another build of it)
+    // starts the agent itself and claims the record there
+    // ([`ah_agents::agent_record::record_this_launch`]).
+    if let Some(spawned) = &spawned {
+        let named_ah = matches!(
+            spawned.file_name().and_then(OsStr::to_str),
+            Some("ah" | "ah.exe" | "agent-harbor" | "agent-harbor.exe")
+        );
+        let is_this_ah = match (spawned.canonicalize(), env::current_exe()) {
+            (Ok(spawned), Ok(exe)) => exe.canonicalize().is_ok_and(|exe| exe == spawned),
+            _ => false,
+        };
+        if named_ah || is_this_ah {
+            return;
+        }
+    }
+    let record = spawned.as_deref().and_then(|spawned| {
+        let software = args
+            .agent_software
+            .as_deref()
+            .and_then(|value| value.parse::<AgentSoftware>().ok())?;
+        let resolution = ah_agents::binary_resolver::launch_resolution(software)?;
+        let inputs = ah_agents::agent_record::ResolutionInputs {
+            override_value: child_env_value(args, resolution.override_env_var),
+            home: ah_core::resolve_real_user_home(),
+            path: path.clone(),
+        };
+        ah_agents::agent_record::AgentRecord::resolve_spawned(
+            software,
+            inputs,
+            Some(spawned),
+            args.agent_version.clone(),
+        )
+    });
+    let written = match record {
+        Some(record) => record
+            .write(agent_file)
+            .inspect_err(|error| {
+                warn!(path = %agent_file.display(), %error, "could not write the agent record");
+            })
+            .is_ok(),
+        None => false,
+    };
+    if !written {
+        // This runner spawns the agent and records nothing for it (no agent
+        // software, nothing that resolves): the claim is closed, so no `ah`
+        // the agent starts takes the session's file.
+        debug!("no local agent executable to record");
+        if let Err(error) = ah_agents::agent_record::close_claim(agent_file) {
+            warn!(path = %agent_file.display(), %error, "could not close the agent file");
+        }
+    }
+}
+
 fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -> Result<()> {
     let Some(path) = args.runner_manifest.as_ref() else {
         return Ok(());
@@ -6638,13 +6800,13 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
             "status": pin_status.as_manifest_status(),
             "reason": pin_status.manifest_reason(),
         },
+        "agent_file": args.session_id.as_deref().map(ah_core::task_manager_wire::runner_agent_file),
         "started_at_unix_ms": chrono::Utc::now().timestamp_millis(),
     });
 
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(&manifest)?)
-        .with_context(|| format!("writing temporary runner manifest {}", tmp.display()))?;
-    fs::rename(&tmp, path)
+    // Owner-only: the manifest names the session's command line, prompt
+    // included, and may sit in a shared `/tmp` fallback.
+    ah_agents::agent_record::write_owner_only(path, &serde_json::to_vec_pretty(&manifest)?)
         .with_context(|| format!("publishing runner manifest {}", path.display()))?;
     Ok(())
 }
@@ -7004,6 +7166,122 @@ fn write_operator_input(
     if let Some(bytes) = observe_operator_input(tui_injection, attended, source, bytes) {
         write_agent_input(session, bytes);
     }
+}
+
+/// The bytes of the keys one burst of terminal input forwards to the agent,
+/// written to its PTY in one write (`specs/ah-agent-record.md` §4.1 "Input
+/// keeps the pieces the terminal sent").
+///
+/// Agents tell typing from a paste by how their input arrives. Claude Code
+/// takes a read of several characters that holds a carriage return for a
+/// paste and inserts the return as a line break, so a relay that wrote one
+/// write per key let the Enter typed after a note reach the agent in the
+/// same read as the note's tail. Collecting a burst's keys and writing them
+/// together gives the agent the pieces the terminal itself was given.
+#[derive(Debug, Default)]
+struct OperatorKeyBurst {
+    bytes: Vec<u8>,
+}
+
+impl OperatorKeyBurst {
+    /// Add a forwarded key's bytes after those already collected.
+    fn push(&mut self, bytes: &[u8]) {
+        self.bytes.extend_from_slice(bytes);
+    }
+
+    /// Everything collected, in order, leaving the burst empty; `None` when
+    /// nothing was.
+    fn take(&mut self) -> Option<Vec<u8>> {
+        (!self.bytes.is_empty()).then(|| std::mem::take(&mut self.bytes))
+    }
+}
+
+/// Write the keys collected in `burst` to the agent as the operator's input,
+/// in one write. Called before any non-key event is handled (a paste, a
+/// mouse event, a resize), before the recorder closes or launches a task
+/// from the instruction overlay, and when the burst ends, so input keeps its
+/// order.
+fn flush_operator_keys(
+    session: &mut RecordingSession,
+    tui_injection: &mut crate::notification_inject::TuiInjectionHost,
+    attended: &std::sync::atomic::AtomicU64,
+    burst: &mut OperatorKeyBurst,
+) {
+    if let Some(bytes) = burst.take() {
+        trace!(bytes = bytes.len(), "Writing a burst of key input to PTY");
+        write_operator_input(
+            session,
+            tui_injection,
+            attended,
+            OperatorInputSource::Human,
+            &bytes,
+        );
+    }
+}
+
+#[cfg(test)]
+mod operator_key_burst_tests {
+    use super::OperatorKeyBurst;
+
+    /// The keys of a burst come out as one write, in the order they were
+    /// typed: a note, then the Enter typed with it (§4.1).
+    #[test]
+    fn a_burst_is_written_whole_and_in_order() {
+        let mut burst = OperatorKeyBurst::default();
+        for key in [&b"n"[..], b"o", b"\n", b"t", b"e", b"\x1b[A", b"\r"] {
+            burst.push(key);
+        }
+        assert_eq!(burst.take().as_deref(), Some(&b"no\nte\x1b[A\r"[..]));
+    }
+
+    /// Taking empties the burst, so the next burst starts fresh and a flush
+    /// with nothing collected writes nothing (not an empty write).
+    #[test]
+    fn an_empty_burst_writes_nothing() {
+        let mut burst = OperatorKeyBurst::default();
+        assert_eq!(burst.take(), None);
+        burst.push(b"a");
+        assert_eq!(burst.take().as_deref(), Some(&b"a"[..]));
+        assert_eq!(burst.take(), None);
+        burst.push(b"");
+        assert_eq!(burst.take(), None, "a key with no bytes adds nothing");
+    }
+}
+
+/// The most events one burst of terminal input hands the recorder's loop.
+/// A burst ends sooner when no more input is waiting; the cap only keeps a
+/// terminal that never stops sending from holding the loop on one burst.
+const MAX_INPUT_BURST_EVENTS: usize = 4096;
+
+/// Read the next burst of terminal input: block for one event, then take
+/// every event already waiting, without blocking again
+/// (<https://docs.rs/crossterm/latest/crossterm/event/fn.poll.html> with a
+/// zero timeout), up to [`MAX_INPUT_BURST_EVENTS`]. Input the terminal
+/// delivered together (a typed note) is therefore one burst, and the loop
+/// can forward its keys in one write.
+///
+/// A failure after the first event ends the burst without losing the
+/// events already read; a terminal that keeps failing fails the next call's
+/// blocking read, which ends the reader.
+fn read_input_burst() -> std::io::Result<Vec<Event>> {
+    let mut events = vec![crossterm::event::read()?];
+    while events.len() < MAX_INPUT_BURST_EVENTS {
+        match crossterm::event::poll(std::time::Duration::ZERO) {
+            Ok(true) => match crossterm::event::read() {
+                Ok(event) => events.push(event),
+                Err(error) => {
+                    debug!(%error, "terminal read failed mid-burst; ending the burst");
+                    break;
+                }
+            },
+            Ok(false) => break,
+            Err(error) => {
+                debug!(%error, "terminal poll failed mid-burst; ending the burst");
+                break;
+            }
+        }
+    }
+    Ok(events)
 }
 
 /// The half of [`write_operator_input`] that does not need a PTY: stamp the
@@ -8763,6 +9041,9 @@ async fn forward_passthrough_session_event(
 }
 
 pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
+    // Where the manifest and the agent file go, before anything is written
+    // or spawned; removed again when this runner exits.
+    let _runner_files = settle_runner_files(&mut args);
     // A nested recording never takes over its enclosing recorder's socket.
     let (session_socket, _own_session_socket) = claim_session_socket(args.session_socket.take())?;
     args.session_socket = session_socket;
@@ -9996,8 +10277,92 @@ impl HeadlessMirror {
     }
 }
 
+/// Receive the next message for a `tokio::select!` arm, and stop firing once
+/// the channel is closed.
+///
+/// `UnboundedReceiver::recv` answers `None` at once, and on every later call,
+/// when all its senders are gone. An arm that ignores `None` then wins every
+/// turn of the loop and spins a core while the session is quiet; the session
+/// file watcher's arm did exactly that. The channels routed through this keep
+/// a sender for the recorder's whole run today, so for them this is a guard
+/// against a sender being moved later. After the close this logs once, clears
+/// `open`, and waits forever, so the arm only ever yields `Some`.
+async fn recv_until_closed<T>(
+    rx: &mut mpsc::UnboundedReceiver<T>,
+    open: &mut bool,
+    channel: &'static str,
+) -> Option<T> {
+    if *open {
+        if let Some(message) = rx.recv().await {
+            return Some(message);
+        }
+        *open = false;
+        debug!(
+            channel,
+            "channel closed; the recorder stops receiving from it"
+        );
+    }
+    std::future::pending().await
+}
+
+#[cfg(test)]
+mod recv_until_closed_tests {
+    use super::*;
+
+    /// How many times a `select!` loop over a closed channel and a timer
+    /// that fires once, after `quiet`, turns before the timer fires.
+    async fn turns_while_quiet(guarded: bool, quiet: Duration) -> usize {
+        let (tx, mut rx) = mpsc::unbounded_channel::<u32>();
+        drop(tx);
+        let mut open = true;
+        let deadline = tokio::time::sleep(quiet);
+        tokio::pin!(deadline);
+        let mut turns = 0usize;
+        loop {
+            turns += 1;
+            if guarded {
+                tokio::select! {
+                    _ = &mut deadline => return turns,
+                    message = recv_until_closed(&mut rx, &mut open, "test") => {
+                        if let Some(_message) = message {}
+                    }
+                }
+            } else {
+                tokio::select! {
+                    _ = &mut deadline => return turns,
+                    message = rx.recv() => {
+                        if let Some(_message) = message {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// A closed channel's arm stops firing: the loop waits for its other arms
+    /// instead of spinning on `None`, the shape that held quiet recorders at
+    /// one to two cores.
+    #[tokio::test]
+    async fn a_closed_channel_does_not_spin_the_select_loop() {
+        let quiet = Duration::from_millis(100);
+        // The hazard this guards against: the plain arm wins every turn.
+        let spinning = turns_while_quiet(false, quiet).await;
+        assert!(
+            spinning > 100,
+            "a plain recv() arm on a closed channel turned {spinning} times"
+        );
+        let waiting = turns_while_quiet(true, quiet).await;
+        assert!(
+            waiting <= 3,
+            "recv_until_closed let the loop turn {waiting} times"
+        );
+    }
+}
+
 /// Execute the record command
 pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> {
+    // Where the manifest and the agent file go, before anything is written
+    // or spawned; removed again when this runner exits.
+    let _runner_files = settle_runner_files(&mut args);
     // Reject programmatically constructed invalid arguments before trace files,
     // manifests, terminal setup, sockets, or child processes are touched.
     let explicit_dimensions = explicit_recording_terminal_dimensions(args.cols, args.rows)?;
@@ -11042,6 +11407,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 let _ = llm_request_event_tx.send(event);
                             }
                         }
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::TrafficSourceRecords(data)) => {
+                            // specs/LLM-Traffic-Sources.md: the device relay's
+                            // traffic-source records. Writing them to the
+                            // session and sending them to the daemon is
+                            // milestone M3 of LLM-Traffic-Sources; until then
+                            // they are accepted and not recorded.
+                            debug!(
+                                kind = %String::from_utf8_lossy(&data.kind),
+                                bytes = data.payload.len(),
+                                "traffic-source record received; not yet recorded (LLM-Traffic-Sources M3)"
+                            );
+                        }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::ProxySilence(data)) => {
                             // HD-AREQ2. The proxy says the session has gone
                             // silent and how its last exchange ended; the
@@ -11906,13 +12283,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
     let enable_input_reader = viewer_setup.is_some() || headless_with_overlay;
     let mut input_rx = if enable_input_reader {
-        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Event>();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Vec<Event>>();
         debug!("Setting up input event handling");
         thread::spawn(move || {
             loop {
-                match crossterm::event::read() {
-                    Ok(ev) => {
-                        if tx.send(ev).is_err() {
+                // A burst at a time, so its keys reach the agent in one write
+                // (§4.1 "Input keeps the pieces the terminal sent").
+                match read_input_burst() {
+                    Ok(events) => {
+                        if tx.send(events).is_err() {
                             // Main loop dropped the receiver — shut down cleanly.
                             break;
                         }
@@ -12063,7 +12442,19 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // every way out of this function.
     let mut live_mouse_mirror = MouseMirror::new();
     let _live_mouse_guard = LiveMouseMirrorGuard;
-    loop {
+    // Whether each channel the loop receives from still has a sender; see
+    // `recv_until_closed`.
+    let mut tm_inject_open = true;
+    let mut tm_answer_open = true;
+    let mut tm_signal_open = true;
+    let mut session_resize_open = true;
+    let mut silence_event_open = true;
+    let mut llm_request_event_open = true;
+    let mut cmdtrace_snapshot_open = true;
+    // The keys of the terminal-input burst being handled, written to the
+    // agent together (§4.1 "Input keeps the pieces the terminal sent").
+    let mut key_burst = OperatorKeyBurst::default();
+    'relay: loop {
         trace!("Main loop tick start");
 
         let mut needs_redraw = false;
@@ -12140,7 +12531,19 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     future::pending().await
                 }
             } => {
-                if let Some(event) = input_event {
+                if let Some(events) = input_event {
+                    for event in events {
+                    // A key is collected into the burst; anything else (a
+                    // paste, a mouse event, a resize, focus) writes the keys
+                    // collected so far first, so input keeps its order.
+                    if !matches!(event, Event::Key(_)) {
+                        flush_operator_keys(
+                            &mut session,
+                            &mut tui_injection,
+                            &attended_at_ns,
+                            &mut key_burst,
+                        );
+                    }
                     // Only process input events if we have a viewer.
                     if let Some((switchable, viewer_config, terminal)) = &mut viewer_setup {
                         needs_redraw = true;
@@ -12198,6 +12601,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                             && key.code == crossterm::event::KeyCode::Enter
                                         {
                                             if let Some(instruction) = view_model.instruction_text() {
+                                                // Keys collected earlier in the burst go out
+                                                // before the launch is awaited.
+                                                flush_operator_keys(
+                                                    &mut session,
+                                                    &mut tui_injection,
+                                                    &attended_at_ns,
+                                                    &mut key_burst,
+                                                );
                                                 let recording_state =
                                                     view_model.recording_terminal_state.clone();
                                                 view_model.cancel_instruction_overlay();
@@ -12233,8 +12644,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                     // ESC once the agent has exited closes the
                                     // recorder (§ "Keys in the live recorder"); while
                                     // it runs, ESC is the agent's like every other key.
+                                    flush_operator_keys(
+                                        &mut session,
+                                        &mut tui_injection,
+                                        &attended_at_ns,
+                                        &mut key_burst,
+                                    );
                                     esc_exit_requested = true;
-                                    break;
+                                    break 'relay;
                                 } else {
                                 // Every other key goes through the leader-key router
                                 // (§6.0.5): the agent's unless it follows the leader.
@@ -12245,14 +12662,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         // If the user is scrolled up, snap back to the live
                                         // cursor so interactive input is visible immediately.
                                         switchable.native_mut().refocus_on_agent_input();
-                                        debug!(?key_bytes, app_cursor_mode, "Writing key input to PTY");
-                                        write_operator_input(
-                                            &mut session,
-                                            &mut tui_injection,
-                                            &attended_at_ns,
-                                            OperatorInputSource::Human,
-                                            &key_bytes,
-                                        );
+                                        debug!(?key_bytes, app_cursor_mode, "Collecting key input for the PTY");
+                                        key_burst.push(&key_bytes);
                                     }
                                     Ok(LiveKeyOutcome::Operation(
                                         crate::settings::KeyboardOperation::CloseSessionToDashboard,
@@ -12261,6 +12672,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                             "close-session-to-dashboard requested, switching focus to dashboard and exiting recorder"
                                         );
                                         switch_to_dashboard_window_sync();
+                                        // Keys typed before the close are queued ahead of the
+                                        // kill; an agent that dies first does not read them.
+                                        flush_operator_keys(
+                                            &mut session,
+                                            &mut tui_injection,
+                                            &attended_at_ns,
+                                            &mut key_burst,
+                                        );
                                         if !exited {
                                             if let Err(e) = session.kill_child() {
                                                 error!("Failed to kill child process: {}", e);
@@ -12268,7 +12687,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         }
                                         esc_exit_requested = true;
                                         exited = true;
-                                        break;
+                                        break 'relay;
                                     }
                                     Ok(LiveKeyOutcome::Operation(operation)) => {
                                         let _ = switchable.native_mut().run_operation(operation);
@@ -12499,7 +12918,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                         }
                                     }
                                 } else {
-                                    // Headless mode — forward the key to the agent's PTY.
+                                    // Headless mode — forward the key to the agent's PTY,
+                                    // with the rest of its burst.
                                     let app_cursor_mode = session.term_features().app_cursor_1;
                                     if let Some(key_bytes) =
                                         terminal::key_event_to_bytes_with_features(
@@ -12507,13 +12927,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                             app_cursor_mode,
                                         )
                                     {
-                                        write_operator_input(
-                                            &mut session,
-                                            &mut tui_injection,
-                                            &attended_at_ns,
-                                            OperatorInputSource::Human,
-                                            &key_bytes,
-                                        );
+                                        key_burst.push(&key_bytes);
                                     }
                                 }
                             }
@@ -12595,6 +13009,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             _ => {}
                         }
                     }
+                    }
+                    // The burst is over: its keys reach the agent in one write.
+                    flush_operator_keys(
+                        &mut session,
+                        &mut tui_injection,
+                        &attended_at_ns,
+                        &mut key_burst,
+                    );
                 } else {
                     debug!("Input event channel closed; disabling input handling");
                     // IMPORTANT: when the crossterm reader thread exits, rx.recv().await returns
@@ -12639,7 +13061,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 tui_injection.submit(std::time::Instant::now(), |bytes| session.write_input(bytes).is_ok());
             }
             // Handle injected bytes coming from task manager socket (e.g., ACP prompt injection)
-            injected = tm_inject_rx.recv() => {
+            injected = recv_until_closed(&mut tm_inject_rx, &mut tm_inject_open, "task manager inject") => {
                 if let Some((origin, bytes)) = injected {
                     debug!(
                         ?origin,
@@ -12659,14 +13081,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         origin,
                         &bytes,
                     );
-                } else {
-                    debug!("Task manager inject channel closed");
                 }
             }
             // M14 human path: a human answer delivered for the currently PARKED
             // native-TUI question. Routes through the question pipe's
             // deliver_answer (recognize → drive → confirm), not a raw PTY write.
-            answer = tm_answer_rx.recv() => {
+            answer = recv_until_closed(&mut tm_answer_rx, &mut tm_answer_open, "task manager answer") => {
                 if let Some(bytes) = answer {
                     // HD-AREQ2: the least ambiguous human signal the
                     // recorder has. A person answered a question this
@@ -12683,12 +13103,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             debug!("no parked native-TUI question for the human answer");
                         }
                     }
-                } else {
-                    debug!("Task manager answer channel closed");
                 }
             }
             // Stop/terminate signals coming from task manager (dashboard Stop button).
-            sig = tm_signal_rx.recv() => {
+            sig = recv_until_closed(&mut tm_signal_rx, &mut tm_signal_open, "task manager signal") => {
                 if let Some(sig) = sig {
                     debug!(sig, "Received signal request from task manager");
                     #[cfg(unix)]
@@ -12750,12 +13168,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             termination_deadline = None;
                         }
                     }
-                } else {
-                    debug!("Task manager signal channel closed");
                 }
             }
             // Resizes coming from follower session socket (passthrough mode)
-            resize = session_resize_rx.recv() => {
+            resize = recv_until_closed(&mut session_resize_rx, &mut session_resize_open, "follower resize") => {
                 if let Some((cols, rows)) = resize {
                     if let Err(e) = pty_control.resize(cols, rows) {
                         warn!(error = %e, cols, rows, "Failed to apply follower-driven resize");
@@ -12803,12 +13219,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             }
             // HD-AREQ2: a session-silence incident — a session fact, written
             // with the monitor's own tag and forwarded to the daemon.
-            silence_event = silence_event_rx.recv() => {
+            silence_event = recv_until_closed(&mut silence_event_rx, &mut silence_event_open, "silence event") => {
                 if let Some(event) = silence_event {
                     record_anti_halting_event(&session, &mut daemon_client, &mut agent_event_idx, event).await;
                 }
             }
-            llm_request_event = llm_request_event_rx.recv() => {
+            llm_request_event = recv_until_closed(&mut llm_request_event_rx, &mut llm_request_event_open, "LLM request event") => {
                 if let Some(event) = llm_request_event {
                     if let Err(error) = write_session_event_record(
                         &session,
@@ -12874,6 +13290,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         &mut daemon_client,
                         &ev,
                     ).await;
+                } else {
+                    // The watcher ended (stopped, drained, or failed closed on a
+                    // session it could not follow). Without clearing the
+                    // receiver this arm answers `None` on every turn and spins
+                    // the loop: the defect that held quiet `ah claude --resume`
+                    // recorders at one to two cores.
+                    debug!("session file watcher ended; the recorder stops receiving from it");
+                    session_file_event_rx = None;
                 }
             }
             // FM1: periodically flush fusion items whose correlation counterpart
@@ -13726,7 +14150,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // Process shim-triggered snapshots (CommandEnd from command trace bridge).
             // Every top-level tool process exit detected by the interpose shim
             // triggers a filesystem snapshot here, making snapshots agent-agnostic.
-            cmdtrace_req = cmdtrace_snapshot_rx.recv() => {
+            cmdtrace_req = recv_until_closed(&mut cmdtrace_snapshot_rx, &mut cmdtrace_snapshot_open, "command-trace snapshot") => {
                 if let Some(req) = cmdtrace_req {
                     if process_cmdtrace_snapshot_request(
                         &mut session,
@@ -14174,6 +14598,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             recording_seek_rpc: None,
             earliest_buffered_byte: 0,
             backlog_floor_rx: None,
+            follower_updates_rx: None,
             // Post-record playback is not a joined shared session.
             live_session_event_rx: None,
             shared_view_banner: None,
@@ -15181,6 +15606,162 @@ mod runner_manifest_tests {
         fn failure_hint(&self) -> String {
             format!("full test log: {}", self.path.display())
         }
+    }
+
+    /// A recorded session's runner gets its manifest at the default path,
+    /// names the agent file beside it in the child's environment once, and
+    /// removes both when it exits; an explicit manifest is the caller's and is
+    /// kept (`specs/Live-Upgrades.md` § Detecting a pending upgrade).
+    #[test]
+    fn a_recorded_session_settles_its_manifest_and_agent_file() {
+        let _env_lock = ENV_LOCK.lock().expect("env lock");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _socket_dir = EnvGuard::set("AH_SOCKET_DIR", dir.path());
+        // A `claude` the agent's environment would resolve, so that a runner
+        // that mistook its `ah` command for the agent would record one.
+        let home = dir.path().join("home");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        #[cfg(unix)]
+        ah_test_process_tree::write_executable(bin.join("claude"), "#!/bin/sh\n").unwrap();
+        let _home = EnvGuard::set("_AH_TEST_HOME", &home);
+        let path_env = format!("PATH={}", bin.display());
+        let mut args = RecordArgs::parse_from([
+            "record",
+            "--session-id",
+            "demo/session",
+            "--agent-software",
+            "claude",
+            "--env",
+            &path_env,
+            "--env",
+            "AH_CLAUDE_BINARY=",
+            std::env::current_exe().unwrap().to_str().unwrap(),
+        ]);
+        let given = args.env_vars.clone();
+        let guard = super::settle_runner_files(&mut args).expect("default-path files are placed");
+        let manifest = dir.path().join("runners").join("demo%2Fsession.json");
+        assert_eq!(args.runner_manifest.as_deref(), Some(manifest.as_path()));
+        let agent_file = dir.path().join("runners").join("demo%2Fsession.agent.json");
+        let assignment = format!("AH_RUNNER_AGENT_FILE={}", agent_file.display());
+        let settled = [given.clone(), vec![assignment.clone()]].concat();
+        assert_eq!(args.env_vars, settled);
+        // The command is this process's own executable, standing for `ah`:
+        // the inner launch records the agent, so the runner only creates the
+        // claim it will write.
+        assert_eq!(std::fs::metadata(&agent_file).unwrap().len(), 0);
+
+        assert!(
+            super::settle_runner_files(&mut args).is_none(),
+            "settled once"
+        );
+        assert_eq!(args.env_vars, settled);
+
+        // A runner nested inside this session's runner leaves its files be.
+        {
+            let _nested = EnvGuard::set("AH_RUNNER_AGENT_FILE", &agent_file);
+            let mut nested =
+                RecordArgs::parse_from(["record", "--session-id", "demo/session", "true"]);
+            assert!(super::settle_runner_files(&mut nested).is_none());
+            assert!(nested.runner_manifest.is_none() && nested.env_vars.is_empty());
+        }
+
+        write_runner_manifest(&args, &RuntimeRootPinStatus::NotConfigured).expect("manifest");
+        std::fs::write(&agent_file, b"{}").unwrap();
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+        assert_eq!(
+            written["agent_file"],
+            serde_json::json!(agent_file),
+            "{written:#}"
+        );
+        drop(guard);
+        assert!(
+            !manifest.exists() && !agent_file.exists(),
+            "removed on exit"
+        );
+
+        let explicit = dir.path().join("explicit.json");
+        let mut args = RecordArgs::parse_from([
+            "record",
+            "--session-id",
+            "s2",
+            "--runner-manifest",
+            explicit.to_str().unwrap(),
+            "true",
+        ]);
+        // The manifest stays where the caller named it; the agent file is the
+        // session's, in the runners directory, and the runner removes it.
+        let guard = super::settle_runner_files(&mut args).expect("the agent file is placed");
+        assert_eq!(args.runner_manifest.as_deref(), Some(explicit.as_path()));
+        let agent_file = dir.path().join("runners").join("s2.agent.json");
+        assert_eq!(
+            args.env_vars,
+            [format!("AH_RUNNER_AGENT_FILE={}", agent_file.display())]
+        );
+        // Its command (`true`) is not `ah` and names no agent: the runner
+        // records nothing and closes the claim, so no `ah` under it takes it.
+        assert_eq!(std::fs::read(&agent_file).unwrap(), b"{}\n");
+        std::fs::write(&explicit, b"{}").unwrap();
+        drop(guard);
+        assert!(explicit.exists() && !agent_file.exists());
+
+        let mut unrecorded = RecordArgs::parse_from(["record", "true"]);
+        assert!(super::settle_runner_files(&mut unrecorded).is_none());
+        assert!(unrecorded.runner_manifest.is_none() && unrecorded.env_vars.is_empty());
+    }
+
+    /// A runner whose command is the agent itself records it, resolved from
+    /// the environment the agent will have: the last `--env PATH=` wins.
+    #[cfg(unix)]
+    #[test]
+    fn a_runner_that_spawns_the_agent_records_it() {
+        let _env_lock = ENV_LOCK.lock().expect("env lock");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _socket_dir = EnvGuard::set("AH_SOCKET_DIR", dir.path());
+        // No preferred directory of the real home may outrank the test's `PATH`.
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let _home = EnvGuard::set("_AH_TEST_HOME", &home);
+        let stale = dir.path().join("stale-bin");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let store = dir.path().join("store-claude");
+        ah_test_process_tree::write_executable(&store, "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(&store, bin.join("claude")).unwrap();
+        ah_test_process_tree::write_executable(stale.join("claude"), "#!/bin/sh\n").unwrap();
+        let stale_path = format!("PATH={}", stale.display());
+        let path = format!("PATH={}", bin.display());
+        let mut args = RecordArgs::parse_from([
+            "record",
+            "--session-id",
+            "direct",
+            "--agent-software",
+            "claude",
+            "--agent-version",
+            "2.1.320",
+            "--env",
+            &stale_path,
+            "--env",
+            &path,
+            // Not the dev shell's override: the test's `PATH` decides.
+            "--env",
+            "AH_CLAUDE_BINARY=",
+            "claude",
+        ]);
+        let _guard = super::settle_runner_files(&mut args).expect("placed");
+        let record = ah_agents::agent_record::AgentRecord::read(
+            &dir.path().join("runners").join("direct.agent.json"),
+        )
+        .expect("the runner recorded the agent");
+        assert_eq!(record.canonical_executable, store.canonicalize().unwrap());
+        assert_eq!(record.version.as_deref(), Some("2.1.320"));
+        assert_eq!(
+            record.resolution.path.as_deref(),
+            Some(bin.display().to_string().as_str())
+        );
     }
 
     #[test]
@@ -17802,7 +18383,10 @@ mod daemon_session_client_migration_tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
+            database: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         write_pid_file_atomic(&pid_file, &pid_contents)?;
 

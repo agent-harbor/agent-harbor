@@ -161,10 +161,15 @@ impl RunningServer {
 
     /// A WebUI session cookie's secret, through the one-time login exchange
     /// `ah webui --open` uses.
-    fn webui_cookie(&self) -> String {
+    async fn webui_cookie(&self) -> String {
         let code = self.ui_auth.mint(UiCredentialKind::LoginCode).expect("mint a login code");
-        let secret =
-            self.ui_auth.exchange_login_code(&code).expect("exchange").expect("a live code");
+        let secret = self
+            .ui_auth
+            .exchange_login_code(&code)
+            .await
+            .expect("exchange")
+            .expect("a live code")
+            .0;
         format!("{}={secret}", ah_rest_server::data_auth::UI_SESSION_COOKIE)
     }
 
@@ -402,7 +407,7 @@ async fn test_bi5b_daemon_outbox_route_validates_events() {
         let mut request = client()
             .post(format!("{}{OUTBOX}", server.base))
             .header("content-type", "application/json")
-            .header("cookie", server.webui_cookie())
+            .header("cookie", server.webui_cookie().await)
             .body(valid.clone());
         if let Some(fetch_site) = fetch_site {
             request = request.header("sec-fetch-site", fetch_site);
@@ -416,7 +421,7 @@ async fn test_bi5b_daemon_outbox_route_validates_events() {
     }
     let response = client()
         .get(format!("{}{PREVIEW}", server.base))
-        .header("cookie", server.webui_cookie())
+        .header("cookie", server.webui_cookie().await)
         .header("sec-fetch-site", "same-origin")
         .send()
         .await

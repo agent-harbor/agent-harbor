@@ -1244,6 +1244,17 @@ impl SwitchableSession {
         self.native.recording_terminal_state.borrow_mut().process_data(bytes);
     }
 
+    /// Size the native view's terminal grid to the followed agent's
+    /// terminal (`cols`×`rows`), as its PTY was resized. Its output is drawn
+    /// for that grid; fed into one of another width, every line wraps where
+    /// the agent's did not.
+    pub fn resize_native_grid(&mut self, cols: u16, rows: u16) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        self.native.recording_terminal_state.borrow_mut().resize(cols, rows);
+    }
+
     /// Number of terminal rows the native model currently holds (for tests).
     pub fn native_total_rows(&self) -> usize {
         self.native.total_rows()

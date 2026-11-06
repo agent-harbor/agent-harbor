@@ -21,7 +21,10 @@ every lock-writing cargo subcommand reachable from a pre-commit hook, in both th
 Nix and the Windows hook configurations, including the ``just`` recipes those
 hooks delegate to.
 
-Scope note: only hook entries and hook-reachable ``just`` recipes are scanned.
+Scope note: only hook entries, hook-reachable ``just`` recipes and the Python
+scripts a hook entry runs directly (``python3 scripts/hooks/clippy-scope.py``)
+are scanned. In a Python script a cargo call is an argv list or tuple literal
+whose first element is ``"cargo"``, which is how ``subprocess`` is handed one.
 Cargo invocations elsewhere -- notably fixture-scoped ones inside tests, which
 operate on throwaway workspaces and legitimately re-resolve -- are none of this
 guard's business and are not scanned. For the rare in-scope exception, append the
@@ -67,11 +70,12 @@ tables is cheap and is the intended maintenance path.
 
 from __future__ import annotations
 
+import ast
 import re
 import shlex
 import sys
 from pathlib import Path
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 import yaml
 
@@ -1016,6 +1020,80 @@ def _reachable_recipes(roots: list[str], recipes: dict[str, tuple[int, list[str]
     return seen
 
 
+#: Interpreter names whose first operand, when it is a ``.py`` path, is a script
+#: the hook runs. `python3 -m unittest …` and `python3 -c …` run no script file.
+_PYTHON_PROGRAM = re.compile(r"python(?:3(?:\.[0-9]+)?)?")
+
+
+def delegated_python_scripts(text: str) -> list[str]:
+    """Return the ``.py`` scripts ``text`` runs with a Python interpreter."""
+
+    scripts: list[str] = []
+    for invocation in shell_invocations(text):
+        if not _PYTHON_PROGRAM.fullmatch(_program_name(invocation.argv[0])):
+            continue
+        for token in invocation.argv[1:]:
+            if token in ("-m", "-c"):
+                break
+            if token.startswith("-"):
+                continue
+            if token.endswith(".py"):
+                scripts.append(token)
+            break
+    return scripts
+
+
+def python_cargo_commands(text: str) -> list[CargoCall]:
+    """Return the cargo argv literals in a Python source, with their lines.
+
+    An element that is not a string literal reads as an opaque word, so a
+    non-literal subcommand is left alone exactly as `cargo "$@"` is in shell.
+    """
+
+    found: list[CargoCall] = []
+    for node in ast.walk(ast.parse(text)):
+        if not isinstance(node, (ast.List, ast.Tuple)) or not node.elts:
+            continue
+        argv = [
+            element.value
+            if isinstance(element, ast.Constant) and isinstance(element.value, str)
+            else "<expr>"
+            for element in node.elts
+        ]
+        if _program_name(argv[0]) != "cargo":
+            continue
+        subcommand = _subcommand_of(argv)
+        if subcommand is None:
+            continue
+        found.append(CargoCall(node.lineno, subcommand, shlex.join(argv), argv))
+    return found
+
+
+def _check_calls(source: str, calls: list[CargoCall]) -> list[str]:
+    """Report the policy violations among ``calls``."""
+
+    errors: list[str] = []
+    known = _LOCK_WRITING_SUBCOMMANDS | _LOCK_OWNING_SUBCOMMANDS | _LOCK_SAFE_SUBCOMMANDS
+    for call in calls:
+        if call.subcommand in _LOCK_WRITING_SUBCOMMANDS:
+            if _ALLOW_MARKER in call.command:
+                continue
+            if _PINNING_FLAGS.isdisjoint(call.argv):
+                errors.append(
+                    f"{source} {call.line}: cargo {call.subcommand} must use --locked -- it "
+                    f"resolves the dependency graph and would rewrite the cross-platform "
+                    f"Cargo.lock mid-hook: {call.command}"
+                )
+        elif call.subcommand not in known:
+            errors.append(
+                f"{source} {call.line}: cargo {call.subcommand} is not classified by "
+                f"scripts/check_rust_gates_locked.py. Decide whether it can rewrite "
+                f"Cargo.lock and add it to _LOCK_WRITING_SUBCOMMANDS, "
+                f"_LOCK_OWNING_SUBCOMMANDS, or _LOCK_SAFE_SUBCOMMANDS: {call.command}"
+            )
+    return errors
+
+
 def _check_commands(source: str, text: str, line_offset: int = 0) -> list[str]:
     """Report the policy violations in one in-scope command body."""
 
@@ -1043,12 +1121,15 @@ def validate_policy(
     config_text: str,
     justfile_text: str,
     extra_config_text: str | None = None,
+    read_script: Callable[[str], str | None] | None = None,
 ) -> list[str]:
     """Return policy violations for unlocked Rust gates.
 
     ``config_text`` is the Nix hook configuration, ``extra_config_text`` the
     Windows one (optional so callers that only care about the primary config, and
-    the focused unit tests, stay readable).
+    the focused unit tests, stay readable). ``read_script`` returns the text of a
+    repository-relative Python script a hook runs, or None when it does not
+    exist; without it, hook scripts are not scanned.
     """
 
     errors: list[str] = []
@@ -1073,6 +1154,18 @@ def validate_policy(
                 _check_commands(f"{config_name}: hook {hook_id!r}, entry line", entry)
             )
             delegated.extend(delegated_recipes(entry))
+            if read_script is None:
+                continue
+            for script in delegated_python_scripts(entry):
+                text = read_script(script)
+                if text is None:
+                    errors.append(
+                        f"{config_name}: hook {hook_id!r} runs {script}, which does not exist"
+                    )
+                    continue
+                errors.extend(
+                    _check_calls(f"{script} (run by hook {hook_id!r}), line", python_cargo_commands(text))
+                )
 
         # The clippy gate is the one that runs over the whole workspace, so it is
         # the one whose absence would silently retire the policy. It may invoke
@@ -1115,8 +1208,12 @@ def main() -> int:
     # own; it holds one now, and indexing past the end was an IndexError
     # rather than a policy result. Pass whatever is there, so adding a second
     # configuration back needs no change here.
+    def read_script(relative: str) -> str | None:
+        path = _ROOT / relative
+        return path.read_text(encoding="utf-8") if path.is_file() else None
+
     errors = validate_policy(
-        texts[0], justfile, texts[1] if len(texts) > 1 else None
+        texts[0], justfile, texts[1] if len(texts) > 1 else None, read_script
     )
     if errors:
         print("\n".join(errors), file=sys.stderr)

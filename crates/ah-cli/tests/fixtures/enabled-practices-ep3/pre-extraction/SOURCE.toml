@@ -1,0 +1,67 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# The ah-lib base and role prompts as they were before Enabled-Practices EP3
+# moved the spec-driven guidance into the `spec-driven-development` practice.
+# Each file is `git show <commit>:ah-lib/<path>`, stored as `<path>.golden`
+# (so no Markdown formatter rewrites it); `blob` is its git object id,
+# which `git rev-parse <commit>:ah-lib/<path>` reproduces. The EP3 tests
+# recompute every id from the stored bytes (crates/ah-cli/tests/enabled_practices_ep3.rs).
+
+commit = "856566ebe4c066a4359e6761369d0440de8838e6"
+
+[[files]]
+path = "AH-full-system-prompt.md"
+blob = "757ee6eddeaba919efae93ca443d61923872ed99"
+
+[[files]]
+path = "AH-lite-system-prompt.md"
+blob = "ee6593f58b39a5b714ad842d99c87984e6fdb026"
+
+[[files]]
+path = "roles/auditor/full-prompt.md"
+blob = "ca5dafc33c26fe5f6f4d700978be78283a35743c"
+
+[[files]]
+path = "roles/auditor/lite-prompt.md"
+blob = "1806f08a75ddd4fca0883469d947791623fc731e"
+
+[[files]]
+path = "roles/implementation/full-prompt.md"
+blob = "0d22461aab26bb3b693055a3221c9bc4d98d56f0"
+
+[[files]]
+path = "roles/implementation/lite-prompt.md"
+blob = "ffa0a594386751687073e9bbb643cf68e541837e"
+
+[[files]]
+path = "roles/planning/full-prompt.md"
+blob = "955ce77afc3e5bc6a8c794688a7e3dc9ee1c1dfc"
+
+[[files]]
+path = "roles/planning/lite-prompt.md"
+blob = "f16afb1b8aaf6ee467badd2adb8926baea6cca60"
+
+[[files]]
+path = "roles/research/full-prompt.md"
+blob = "9c7a879323d29564292185460faec82b05925167"
+
+[[files]]
+path = "roles/research/lite-prompt.md"
+blob = "d65acbbf127fe8751c81ac11d24d38571b75f556"
+
+[[files]]
+path = "roles/reviewer/full-prompt.md"
+blob = "6ed302cffe0fc0611e4449d335d8db86b6c7f9a0"
+
+[[files]]
+path = "roles/reviewer/lite-prompt.md"
+blob = "bb071e0e754b78f35fc90066d5d48dbcce977cd4"
+
+[[files]]
+path = "roles/supervisor/full-prompt.md"
+blob = "e4783823def11f3a6f141ddbf3d7423d1b7c620e"
+
+[[files]]
+path = "roles/supervisor/lite-prompt.md"
+blob = "9a6fe4fa0d64b99b73d553b4d7fe1bc8fb46d3d7"

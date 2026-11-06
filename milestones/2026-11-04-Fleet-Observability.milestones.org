@@ -147,9 +147,15 @@
 
 *** Deliverables
     - [ ] Log every event of Fleet-Observability.md § 3 not marked ✓: daemon_started, local_session_status_changed, the reverse stream's open and close, the hub's daemon_channel_replaced, daemon_channel_request_failed, recording_append_refused, executor_accepted, executor_heartbeat_rejected, executor_svid_issued, the relay and tunnel events, and the LLM proxy events at the levels § 3 gives.
-    - [ ] Pass every error text another process sent through redact_secrets in all four processes.
-    - [ ] Repeat upstream_server_reconnect_failed at WARN every 10 minutes while a server stays unreachable.
-    - [ ] Bound the QUIC handshake (15 s unless configured, network.quic-handshake-timeout, overridable per [hubs.<name>] entry, documented in Configuration.md), log executor_handshake_timed_out, and retry with the existing back-off.
+    - [x] Pass every error text another process sent through redact_secrets in all four processes before it is stored or reported, and scrub every log record of shaped secrets at its writer.
+    - [x] Repeat upstream_server_reconnect_failed at WARN every 10 minutes while a server stays unreachable. (f3f73830ce)
+    - [ ] Bound the QUIC handshake (15 s unless configured, network.quic-handshake-timeout, overridable per [hubs.<name>] entry, documented in Configuration.md), log executor_handshake_timed_out, and retry with the existing back-off. The 15 s bound, the event and the retry landed in 6f0181673e; the setting is still to do.
+
+*** Spec Changes
+    - spec: specs/Fleet-Observability.md
+      sections: FOBS-AREQ4; 3.1 Common rules; 8. Implementation
+      summary: A log record is scrubbed at its writer with redact_secret_tokens (secrets recognised by their own shape) rather than redact_secrets, whose key/value patterns run to the end of a JSON record and corrupt it; error text stored or reported still passes redact_secrets.
+      approval: pending operator review (amendment found during implementation, reported 2026-11-06)
 
 *** Verification
     - test_name: test_fobs_m2_every_planned_event_is_logged_once_at_its_level

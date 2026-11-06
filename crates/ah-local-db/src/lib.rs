@@ -81,9 +81,11 @@ pub mod task_operations;
 pub mod task_wait_events;
 pub mod team_members;
 pub mod team_membership;
+pub mod telemetry_badges;
 pub mod tenant;
 pub mod vault_storage;
 pub mod vm_lifecycle;
+pub mod webui_sessions;
 pub mod workflow_runs;
 pub mod workspace_catalog;
 pub mod workspace_feed;
@@ -171,6 +173,9 @@ pub use enrollment::{
 
 /// Replay / retry state of the provider-neutral inbound message API.
 pub use inbound_email_nonces::{InboundEmailNonceStore, NonceClaim, NonceState};
+
+/// WebUI sessions that outlive a restart (WebUI-PRD WSIGN-AREQ3).
+pub use webui_sessions::{WebuiSessionRow, WebuiSessionStore};
 
 /// The owners of the login mailboxes (the production login-mailbox entry
 /// point, Inbound Email M3B): the tenant-scoped owner rows whose mailbox ids
@@ -402,6 +407,13 @@ pub use session_parentage::SpawnParentage;
 /// session worktrees").
 pub use session_workspace_cleanups::{
     NewSessionWorkspaceCleanup, SessionWorkspaceCleanup, SessionWorkspaceCleanupStore,
+};
+/// Public telemetry badges (Public-Telemetry-Badges.md): a user's badge
+/// settings, the per-user deduplicated commit / request ledger, and the
+/// materialized per-user rollup.
+pub use telemetry_badges::{
+    BadgeLedgerStore, BadgeUserRollupStore, CommitLedgerOutcome, MaterializedBadgeRollup,
+    PullRequestLedgerOutcome, StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore,
 };
 
 /// Admission control + per-workload connection budgets (Durable-Execution-

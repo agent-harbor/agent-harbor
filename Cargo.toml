@@ -923,6 +923,16 @@ vt100 = { git = "https://github.com/blocksense-network/vt100-rust", branch = "ag
 
 [patch.crates-io]
 agent-client-protocol-schema = { path = "./vendor/agent-client-protocol-schema" }
+# crossterm 0.28.1 + one fix in its Unix mio event source: after a read that
+# fills its 1 KiB buffer it returned the first event without draining the tty,
+# and the tty is registered edge-triggered, so the rest of a larger burst
+# (a typed note) stayed unread until the next key arrived. The live recorder's
+# Enter after a typed note then reached Claude Code glued to the note's tail
+# and became a line break (specs/ah-agent-record.md §4.1 "Input keeps the
+# pieces the terminal sent"). The patch remembers a full read and reads the
+# tty again before the next poll. 0.29.0 has the same loop. Drop this once a
+# crossterm release reads the rest of a full buffer.
+crossterm = { path = "./vendor/crossterm" }
 # This fork adds architecture-aware Detours library selection while retaining
 # the published 0.2.0 manifest: its only direct dependency is windows 0.48.
 # `scripts/hooks/check-cargo-lock.py` verifies the resulting lock and exercises

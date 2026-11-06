@@ -1473,18 +1473,25 @@ snapshot**, not a byte tail, wherever the serving side keeps a terminal model
 of the session (the server's `TaskSocketHub` for sessions it relays — local
 and direct sessions — and, after Live-Upgrades LU-M3, the recorder's session
 socket of a placed session). The binary framing of a local session keeps the
-retained frames until LU-M3 settles how `ah session attach` repaints the
-user's own terminal. A snapshot is
+retained frames by default until LU-M3 settles how `ah session attach`
+repaints the user's own terminal; it is painted from a snapshot when it names
+`backlog=screen`, as `ah session view` does (it draws into a terminal model
+of its own, which the retained frames would start mid-stream). A binary
+snapshot is preceded by a `BacklogFloor` at the PTY offset it stands at, when
+known, and a binary follower painted from one is repainted from a fresh one,
+as the JSON one is, when it lags or the stream moves. A snapshot is
 a `PtyResize` to the agent's grid, then one `PtyData` that resets the terminal
 (`ESC c`) and repaints up to 500 lines of scrollback, the visible screen, the
 alternate screen, the cursor (position and visibility), the drawing
 attributes and the input modes (application cursor and keypad, bracketed
 paste, mouse protocol and encoding, focus reporting). The model is fed from
 PTY offset 0; when the server joined the stream late (it restarted, or the
-recorder skipped bytes) it is rebuilt for the attach from `recording.ahr` up
-to the in-memory backlog's floor, then the backlog. When neither is possible
-the retained frames are sent, as before, and the server logs a warning when
-they start mid-stream. The builder is
+recorder skipped bytes), or its recorder never announced the agent's
+terminal size (a recorder older than that announcement, whose model would
+lay the output out on a default 80x24 grid), it is rebuilt for the attach
+from `recording.ahr` up to the in-memory backlog's floor, then the backlog.
+When neither is possible the retained frames are sent, as before, and the
+server logs a warning when they start mid-stream. The builder is
 `ah_recorder::screen_snapshot`, shared by every serving side; what it does not
 restore is listed in WebUI-PRD.md ("Snapshot on attach"). A snapshot's JSON
 `pty` frame carries `"snapshot": true` and, when known, the PTY `offset` it
@@ -1564,7 +1571,7 @@ the machine and its last-seen time).
 
 #### Switch Session Account
 
-`[status:proposed]` (2026-11-04).
+Approved 2026-11-05 (operator).
 
 - `POST /api/v1/sessions/{id}/account-switch` with `{ "target_account"?: string }`
   → `200 { "previous_account", "account" }`. Switches the session's LLM
@@ -2251,7 +2258,7 @@ them identically:
 
 - `GET /api/v1/daemon-channel`
 
-  The reverse stream of a local daemon (Auto-Daemonization.md § Daemon as local proxy, item 6). The daemon holds it open on its connection to this server, with the catalog entry's credential and `X-AH-Device-Id`, so the server can reach the direct sessions of that machine without any inbound connection to it. `text/event-stream`; each event is named `request` and its data is one JSON object with an `id` the server chose and a `kind`:
+  The reverse stream of a local daemon (Auto-Daemonization.md § Daemon as local proxy, item 6). The daemon holds it open on its connection to this server, with the catalog entry's credential and `X-AH-Device-Id`, so the server can reach the direct sessions of that machine without any inbound connection to it. `text/event-stream`. The first event is named `hello`, with data `{"hubId", "generation"}`: `hubId` names this server process (random, the same on every stream it serves while it runs) and `generation` is the stream's generation for the machine. The server keeps one stream per machine and ends the older when a newer opens, so a daemon whose catalog reaches this server by two addresses holds the stream through one entry, recognised by `hubId`, and opens none through the other ([Fleet-Observability.md](../Fleet-Observability.md) § 3.2). A daemon that does not read `hello` ignores it as an event it does not know. After it, each event is named `request` and its data is one JSON object with an `id` the server chose and a `kind`:
   - `attach`: `{"id", "kind": "attach", "sessionId", "attach": <AttachSessionTerminal>}` — the same request the enrollment channel carries ([Executor-Enrollment.md §6.3](../Executor-Enrollment.md), `AttachSessionTerminal`): mode, backlog and viewport. The daemon answers on `POST /api/v1/daemon-channel/{id}` below.
   - `attachInput`: `{"id", "kind": "attachInput", "data": <base64>}` — follower-protocol bytes from the attached client (length-prefixed `InjectInput` / `PtyResize` frames), for the attachment `id`.
   - `attachClose`: `{"id", "kind": "attachClose"}` — the attached client went away.
@@ -2272,7 +2279,7 @@ them identically:
   - For `diff`, `logs`, `files`, `fileMetadata`, `fileContent` and `fileDiff`: `application/json` `{"status": <http status>, "body": <the response, or the error body>}`, at most 16 MiB. A file may be binary and the answer is JSON, so a successful `fileContent` body is `{"path", "snapshotId", "contentType", "bytesB64"}`: the file's bytes in standard, padded base64, with the content type, snapshot and path the origin served them with. A file larger than 11 MiB (whose encoded answer would not fit) is answered `413` with `{"code": "file_too_large_for_relay"}`.
   - For `attach`: `application/vnd.ah.attach-stream`, streamed for as long as the attachment lasts. It starts with one length-prefixed (`u32` little-endian) JSON `AttachOk` or `AttachErr` (the enrollment channel's answers, with their codes), followed, after `AttachOk`, by the session's follower-protocol frames (backlog first, then live output). The server relays it to `WS /api/v1/sessions/{id}/terminal` exactly as it relays an executor's attach stream. Read-only is enforced by the daemon as well: it drops input for a `ro` attachment.
 
-  `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream, and so are `GET /sessions/{id}/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}`: the server relays the origin's status and body, its errors included (an origin's `503 inspection_in_progress` keeps its `Retry-After`, taken from the body's `retryAfterSeconds`), and never answers them from its own inspection store, which holds no launch baseline for a workspace on another machine. It decodes `fileContent` bytes and serves them raw, applying any share-token redaction and answering `Range` requests itself. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}` (`origin_no_answer` when the origin does not answer in 30 s), and so do `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent) and the file endpoints above; `ah session list` and `show` keep answering from what the daemon uploaded.
+  `GET /sessions/{id}/logs` of a direct session is answered by its origin over this stream, and so are `GET /sessions/{id}/files`, `…/files/{path}`, `…/files/content/{path}` and `…/diff/{path}`: the server relays the origin's status and body, its errors included (an origin's `503 inspection_in_progress` keeps its `Retry-After`, taken from the body's `retryAfterSeconds`), and never answers them from its own inspection store, which holds no launch baseline for a workspace on another machine. It decodes `fileContent` bytes and serves them raw, applying any share-token redaction and answering `Range` requests itself. While no reverse stream of the session's origin is live, the terminal WebSocket and `GET /sessions/{id}/diff` of a direct session answer `503` with `{"code": "origin_unreachable"}` (`origin_no_answer` when the origin does not answer in 5 s for the panel reads, which are the diff, participants, file list, file metadata, per-file diff and snapshot list, and in 30 s for logs and file content; PLB-AREQ7 in `WebUI-Task-Page-Load-Budget.md`), and so do `GET /sessions/{id}/logs` (what was uploaded holds no terminal output, so answering from it would print an interactive session as silent) and the file endpoints above; `ah session list` and `show` keep answering from what the daemon uploaded.
 
   `GET /sessions/{id}/participants` and `GET /sessions/{id}/fs-snapshots` of a direct session are answered by its origin over this stream too (`participants`, `fsSnapshots`; the answer is `{"status", "body"}` as for `diff`), and answer `503 origin_unreachable` while it is not live: the server relays the attachments but does not know the ones made on the machine itself, and knows nothing of its snapshots.
 
@@ -4615,7 +4622,7 @@ workspace info/download/snapshot routes are not registered; clients should use
 `GET /api/v1/sessions/{id}`, the AgentHarborFS snapshot endpoints, and the
 workspace-preparation endpoints below instead.
 
-> **IDE launch is not a REST concern.** Opening an editor on the user's machine is intrinsically local: only the user's local OS, AH daemon, or browser can spawn a process there, and a remote/hosted server has no way to reach across the network to do so. The WebUI's "Open IDE" button is therefore wired to the [`agent-harbor://` URL scheme](../Handling-AH-URL-Scheme.md), not to a REST endpoint. The WebUI synthesizes the deep link from the session's metadata (workspace path, executor host, devcontainer config) — all of which is already available via `GET /api/v1/sessions/{id}`. In local mode the user's AH daemon resolves the `agent-harbor://` URL and launches the IDE; in remote/hosted mode the WebUI shows the SSH / Remote-Containers connection commands the user can paste locally. No server-side handler exists or is planned.
+> **IDE launch is not a REST concern.** Opening an editor on the user's machine is intrinsically local: only the user's local OS, AH daemon, or browser can spawn a process there, and a remote/hosted server has no way to reach across the network to do so. The WebUI's "Open IDE" button is therefore wired to the [`agent-harbor://` URL scheme](../Handling-AH-URL-Scheme.md), not to a REST endpoint. The WebUI synthesizes the deep link from the session's metadata (workspace path, executor host, devcontainer config) — all of which is already available via `GET /api/v1/sessions/{id}`. In local mode the `agent-harbor://` handler (the Agent Harbor app) resolves the URL and launches the IDE, reading the session's machine and folder from the user's daemon rather than from the link ([Handling-AH-URL-Scheme.md](../Handling-AH-URL-Scheme.md) § "Opening the session's workspace in an editor", AUL-AREQ3, proposed); in remote/hosted mode the WebUI shows the SSH / Remote-Containers connection commands the user can paste locally. No server-side handler exists or is planned.
 
 #### Tool Execution Pipelines
 

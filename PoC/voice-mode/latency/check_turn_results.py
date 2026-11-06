@@ -33,6 +33,15 @@ complete and the choice is recorded as provisional); 1 on any other problem
   results; conductor/README.md records the chosen configuration on a
   "Chosen turn-end configuration" line, marked provisional when it is.
 
+With --host-mode m1-mini (the operator's decision of 2026-11-04, by Zahary
+Karadjov: the benches run on m1-mini under its everyday load) the threshold
+must be guard.EverydayThreshold's: every run records m1-mini's load and
+memory pressure before and after and its feed lag, no load limit applies,
+and so every completed run's latency counts ("measured", as everyday-use
+figures); the export must say it is m1-mini's and the markdown must carry
+guard.EVERYDAY_LABEL. Without the option (m4, the default) the idle check is
+unchanged, and an m1-mini export fails it.
+
 Standard library only.
 """
 
@@ -89,7 +98,7 @@ def check_utterances(export: dict) -> list[str]:
     return problems
 
 
-def recompute(export: dict) -> tuple[dict, list[str]]:
+def recompute(export: dict, host_mode: str = "m4") -> tuple[dict, list[str]]:
     """The export rebuilt from its runs' raw records by turn_bench's own functions."""
     problems = []
     labels = {u["id"]: u["labels"] for u in export.get("utterances") or [] if "labels" in u}
@@ -116,7 +125,7 @@ def recompute(export: dict) -> tuple[dict, list[str]]:
         rr = dict(r)
         rr["analyses"] = [bench.analyze(labels[x["utt"]], x) for x in recs]
         runs.append(rr)
-    threshold = guard.IdleThreshold()
+    threshold = guard.threshold_for(host_mode)
     for r in runs:
         reasons = bench.run_reasons(r, threshold)
         if bool(r.get("accepted")) != (not reasons) or _norm(r.get("reasons")) != _norm(reasons):
@@ -128,7 +137,7 @@ def recompute(export: dict) -> tuple[dict, list[str]]:
 
 
 def check(export: dict, md: str | None, latency_readme: str | None, conductor_readme: str | None,
-          name: str) -> list[str]:
+          name: str, host_mode: str = "m4") -> list[str]:
     problems: list[str] = []
     if export.get("schema") != bench.SCHEMA:
         problems.append(f"schema {export.get('schema')!r}, expected {bench.SCHEMA!r}")
@@ -136,10 +145,16 @@ def check(export: dict, md: str | None, latency_readme: str | None, conductor_re
         problems.append("the criterion is not turn_bench.CRITERION (the choice rule was changed)")
     if export.get("configs") != bench.CONFIGS:
         problems.append(f"configurations {export.get('configs')}, expected {bench.CONFIGS}")
-    if export.get("threshold") != guard.IdleThreshold().as_dict():
-        problems.append(f"threshold {export.get('threshold')} is not guard.IdleThreshold's")
+    threshold = guard.threshold_for(host_mode)
+    if export.get("threshold") != threshold.as_dict():
+        problems.append(f"threshold {export.get('threshold')} is not guard.{type(threshold).__name__}'s "
+                        f"(--host-mode {host_mode})")
+    if export.get("host_mode", "m4") != host_mode:
+        problems.append(f"the export is an {export.get('host_mode')} export, checked with --host-mode {host_mode}")
+    if host_mode == "m1-mini" and md is not None and guard.EVERYDAY_LABEL not in " ".join(md.split()):
+        problems.append(f"{name}.md does not say these are everyday-use figures (guard.EVERYDAY_LABEL)")
     problems += check_utterances(export)
-    rebuilt, more = recompute(export)
+    rebuilt, more = recompute(export, host_mode)
     problems += more
     for key in ("rows", "determinism", "status", "choice"):
         if _norm(export.get(key)) != _norm(rebuilt.get(key)):
@@ -184,6 +199,9 @@ def main(argv=None) -> int:
     ap.add_argument("export")
     ap.add_argument("--readme", default=str(HERE / "README.md"), help="latency/README.md")
     ap.add_argument("--conductor-readme", default=str(HERE.parent / "conductor" / "README.md"))
+    ap.add_argument("--host-mode", choices=guard.HOST_MODES, default="m4",
+                    help="m4 (idle host, guard.IdleThreshold; the default) or m1-mini (everyday load, "
+                         "guard.EverydayThreshold)")
     args = ap.parse_args(argv)
     path = Path(args.export)
     try:
@@ -199,7 +217,7 @@ def main(argv=None) -> int:
         return Path(p).read_text() if p and Path(p).exists() else None
 
     try:
-        problems = check(export, md, read(args.readme), read(args.conductor_readme), stem.name)
+        problems = check(export, md, read(args.readme), read(args.conductor_readme), stem.name, args.host_mode)
     except (KeyError, TypeError, ValueError, AttributeError) as e:  # a malformed export is a failure, not a crash
         problems = [f"malformed export: {type(e).__name__}: {e}"]
     for n, r in (export.get("rows") or {}).items():
@@ -215,6 +233,8 @@ def main(argv=None) -> int:
     if problems:
         print(f"{len(problems)} problem(s)")
         return 1
+    if args.host_mode == "m1-mini":
+        print(f"m1-mini mode: {guard.EVERYDAY_LABEL}")
     if st.get("latency") != "measured":
         print("BLOCKED: the latency is not measured on an idle m4 (decisions pass; the choice is provisional)")
         return 3

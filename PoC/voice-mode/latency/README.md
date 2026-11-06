@@ -1,6 +1,6 @@
 # Latency bench for the talker + brain conductor
 
-<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop -->
+<!-- cspell:ignore afconvert bargein deepdml nosmart utilisation memorystatus noloop minicpm -->
 
 `bench.py` runs the conductor (`../conductor`) in file mode over a matrix of
 named presets, `--repeat N` times each, keeps every run's JSON latency report
@@ -107,6 +107,48 @@ Resuming a session (`--stamp`) re-checks its accepted runs against the
 current threshold too, so a run accepted before a condition existed is
 rejected and run again; attempt numbers continue after the ones already in
 `runs/rejected/`.
+
+**m1-mini: everyday-use figures** (`--host-mode m1-mini`,
+`guard.EverydayThreshold`; decided 2026-11-04 by Zahary Karadjov). The
+operator moved the VMP-M3, M4, M5 and M6 (STT prompt) benches to m1-mini,
+"where I plan to use the feature anyway", under its everyday load, with a
+VMP-M2 baseline taken there for comparisons. In this mode:
+
+- every run (every round, for the STT prompt bench) records m1-mini's load
+  average, memory pressure, free memory and swap use before and after
+  (`guard.host_load()`), and its feed lag, and the run must have been taken on
+  m1-mini; no load limit applies: neither the 4.0 threshold nor a load
+  control;
+- only a run that fails outright is discarded (the conductor's exit, a
+  timeout); the talker-host, client-count and clean-talker conditions above
+  stay as they are, because they are not about m1-mini's load;
+- configurations alternate within each run: `bench.py` and `turn_bench.py`
+  interleave every configuration within each repeat, and the STT prompt
+  bench puts the three conditions of each utterance back to back, the first
+  one rotating (`stt_prompt_bench.alternating_plan`, checked from each
+  request's `seq`);
+- the bench stops rather than waits when m1-mini's memory pressure turns
+  critical (`stop_reasons`): the desktop visibly suffers (`bench.py` and
+  `turn_bench.py` exit 3, `stt_prompt_bench.py` exits 1 with the reason);
+- the checkers take the mode explicitly (`check_results.py`,
+  `check_turn_results.py`, `check_stt_prompt_results.py --host-mode m1-mini`)
+  and require the export to be m1-mini's and its markdown to say that these
+  are everyday-use figures, not idle-host figures, and not comparable in
+  absolute terms with the m4 VMP-M2 baseline (`guard.EVERYDAY_LABEL`); an
+  m1-mini comparison needs an m1-mini baseline.
+
+The default stays m4 and `guard.IdleThreshold` is unchanged
+(`tests/test_host_modes.py` pins it, and every checker rejects an m1-mini
+export in its default mode).
+
+Status of the m1-mini runs (2026-11-06): all measured except the VMP-M5
+brain bench. The turn-end bench: "Turn end on m1-mini" below. The m1-mini
+VMP-M2 baseline and the VMP-M3 rerun, which alternate the two talker
+deploys repeat by repeat (A/B), are complete (5 of 5 repeats each): "Talker
+reply on m1-mini (VMP-M3)" below. The STT prompt rerun: "STT prompt on
+m1-mini" below. The VMP-M5 brain bench was not run there: every run starts
+a Claude Code session on the conductor host. The plan's VMP-M3, M5 and M6
+sections have the details.
 
 ## Talker connections during the 2026-11-02 runs
 
@@ -406,6 +448,81 @@ it did not show a consistent gain here: the Mac-side turn detection noise
 (0.3–1.4 s, load 100–300) and OOM fallout in the same runs are larger than
 the 0.25 s it saves. Rerun on an idle conductor host.
 
+## Talker reply on m1-mini (VMP-M3): everyday-use figures (2026-11-06)
+
+Everyday-use figures: measured on m1-mini, the operator's desktop, under its
+everyday load (decided 2026-11-04 by Zahary Karadjov). They are not
+idle-host figures and are not comparable in absolute terms with the m4
+VMP-M2 baseline. Both exports were taken there, alternating the two talker
+deploys repeat by repeat (A/B), so the comparison is between them:
+
+- the m1-mini VMP-M2 baseline, on the VMP-M2 talker (`7acb35531`): 200
+  runs, 40 cases × 5,
+  [results/2026-11-05-m1-mini-gpu-server-002.md](results/2026-11-05-m1-mini-gpu-server-002.md);
+- VMP-M3, on the current talker (trim, TTS chunk 1, chunks 14/12; sources
+  server.py 625cb015679c, onset.py 6f1693215755, minicpm.py d22bafb9012a):
+  180 runs, 36 cases × 5 (the four 8000-token cases left out, as on m4),
+  [results/2026-11-05-m1-mini-gpu-server-002-m3.md](results/2026-11-05-m1-mini-gpu-server-002-m3.md).
+
+Both ran from a checkout of `c580f4809` (the inline gate VMP-M2 measured)
+with the m1-mini mode's `bench.py` and `guard.py`: repeat 1 and the
+baseline's first 29 repeat-2 runs on 2026-11-06 01:53-03:57 EET, the rest
+10:18-14:16 EET:
+
+```bash
+./run.sh --preset all --repeat 5 --brain none --idle-wait 1800 --host-mode m1-mini --local-talker ws://127.0.0.1:9 --stamp 20261105-m1-base --export results/2026-11-05-m1-mini-gpu-server-002
+./run.sh --preset all --repeat 5 --brain none --idle-wait 1800 --host-mode m1-mini --local-talker ws://127.0.0.1:9 --stamp 20261105-m1-m3 --exclude-variants ctx8000,upd8000,commit-ctx8000,incremental-ctx8000 --exclude-why "…" --export results/2026-11-05-m1-mini-gpu-server-002-m3
+python3 check_results.py results/2026-11-05-m1-mini-gpu-server-002-m3.json --baseline results/2026-11-05-m1-mini-gpu-server-002.json --host-mode m1-mini
+```
+
+(each repeat k ran as `--repeat k` with the same stamp, the talker deploy
+for it first).
+
+Over the 36 cases in both, median of the per-case medians (IQR over the
+cases; paired median difference; cases shorter):
+
+| measure                                          | VMP-M2 talker    | VMP-M3 talker    | paired  | shorter in |
+| ------------------------------------------------ | ---------------- | ---------------- | ------- | ---------- |
+| leading silence (received → audible in playback) | 0.31 (0.29-0.40) | 0.15 (0.09-0.20) | −0.19 s | 35 of 36   |
+| response.created → first audible audio received  | 0.97 (0.88-1.08) | 0.81 (0.71-0.91) | −0.14 s | 31 of 36   |
+| end of speech → first audible reply              | 1.78 (1.72-1.88) | 1.45 (1.28-1.65) | −0.38 s | 34 of 36   |
+
+Per stage from the true end of speech, median over the cases (VMP-M2 →
+VMP-M3 talker): true end → VAD pause 0.219 → 0.219 s; VAD pause → turn
+complete (Smart Turn) 0.112 → 0.123; turn complete → commit sent 0.000 →
+0.000; commit sent → committed 0.010 → 0.013; committed → response.created
+0.000 → 0.000; response.created → first audible audio received 0.975 →
+0.807; received → audible in playback 0.311 → 0.150. The full per-case
+tables are in the two exports.
+
+- The change is the talker's: the stages before response.created are equal
+  (paired medians 0.000-0.002 s), and the gain is in the two talker stages.
+- The check fails on one case, `incremental/incremental/question`: its
+  leading silence is 0.16 s on the VMP-M2 talker and 0.20 s on the VMP-M3
+  one. The talker trimmed 0.205-0.215 s in each of its 5 runs; what varies
+  is m1-mini's playback side (per run 0.12-0.46 s against 0.06-0.29 s). Its
+  end of speech → first audible is still 0.25 s shorter (1.52 → 1.27 s).
+  The leading silence measured here includes the loaded desktop's playback
+  path: 0.15 s median after the trim, against 0.07-0.08 s on m4.
+- Smart Turn's step and the conductor's feed lag are noisy on m1-mini
+  (feed lag median 0.10 and 0.11 s, up to 1.82 and 0.74 s), as the m1-mini
+  mode records without a limit.
+
+**Load beside them** (before each run; medians, ranges): m1-mini 1-min
+load 13.2 (4.7-29.2) for the baseline and 13.8 (6.2-25.5) for VMP-M3,
+memory pressure "warning" before and after every run, swap 5.5-20.6 GB used
+(18.2-20.6 GB in the 01:53-03:57 session, 5.5-8.8 GB after it); gpu-server-002 13.9 (6.4-23.9) and
+13.2 (4.2-24.0) of 24 CPUs, GPUs 0 % busy before every run. Rejected
+attempts, all run again: baseline 26 (15 for gpu-server-002's load, 11 for
+a talker still recovering from an 8000-token run's out-of-memory), VMP-M3
+18 (gpu-server-002's load). No run failed outright, and none was discarded
+for m1-mini's load. The bench waited for gpu-server-002 several times while
+CI jobs held it at load 30-140, longest during VMP-M3's repeat 5 (its last
+3 runs took from 12:11 to 14:16 EET, with 5 attempts rejected for
+gpu-server-002's load). Whether gpu-server-002's limit, and the run-again
+rule for attempts it rejects, apply in m1-mini mode awaits the operator
+(plan, next steps, items (b) and (f)).
+
 ## Brain: first useful event (VMP-M5)
 
 `brain_bench.py` (`./run.sh brain`) measures the time from the true end of
@@ -521,6 +638,45 @@ checked by `check_stt_prompt_results.py`.
   busy before each round (the bench waits 5 s first, so the GPU sample does
   not show its own previous requests). WER does not depend on m4's load (the
   transcripts are the server's, greedy at temperature 0), so it counts.
+
+### STT prompt on m1-mini: everyday-use figures (2026-11-06)
+
+Everyday-use figures: measured on m1-mini, the operator's desktop, under its
+everyday load (decided 2026-11-04 by Zahary Karadjov). They are not
+idle-host figures and are not comparable in absolute terms with the m4
+VMP-M2 baseline. Results:
+[results/2026-11-05-m1-mini-stt-prompt.md](results/2026-11-05-m1-mini-stt-prompt.md)
+(`check_stt_prompt_results.py --host-mode m1-mini`), from a checkout at
+`1a48cc735` (the m1-mini mode as landed), 14:34-14:36 EET:
+
+```bash
+./run.sh stt-prompt --repeat 3 --host-mode m1-mini --export results/2026-11-05-m1-mini-stt-prompt
+python3 check_stt_prompt_results.py results/2026-11-05-m1-mini-stt-prompt.json --host-mode m1-mini
+```
+
+- WER: the same transcripts as on m4, so the same table (none 0.743, screen
+  0.486, other 0.760 exact WER; screen − none −0.257, p = 6e-5). Transcripts
+  are the server's, so the conductor host cannot change them; 0 of 240
+  repeats differed.
+- Latency, **measured** (3 of 3 rounds accepted; gpu-server-002 at load
+  10.7-12.8 of 24 CPUs before and after each round, GPUs 0 % busy before):
+  request → transcript median 0.261 s without the prompt (IQR 0.244-0.288,
+  max 0.464), 0.262 s with the screen's (0.243-0.296, max 0.399), 0.264 s
+  with another screen's. Paired per utterance, the screen's prompt adds
+  −0.0002 s (Wilcoxon p = 0.40), another screen's +0.007 s (p = 0.22): the
+  prompt costs nothing measurable. The conditions alternated within each
+  round, utterance by utterance.
+- Load beside them: m1-mini's 1-min load 10.0, 10.7 and 15.4 before the
+  rounds (9.5-12.0 after), memory pressure "warning" before and after every
+  round, swap 5.5-5.7 GB used.
+- A first run 6 minutes earlier (14:27-14:30) completed (exit 0) with the
+  same WER, and its latency "blocked": gpu-server-002's load was 31-34
+  before each round, above its talker-host limit of 24. It did not fail
+  outright. It was replaced by the run above, not reported beside it: the
+  second run wrote its export over the first one's, so the first run's
+  per-request latencies were not kept (its console log keeps the loads and
+  the WER). Whether that replacement is allowed under "discard only runs
+  that fail outright" awaits the operator (plan, next steps, item (f)).
 
 ## Context limit (VMP-M6a, 2026-11-03)
 
@@ -686,6 +842,57 @@ provisional until its latency is measured on an idle m4
 same rate (0.355): veto wins on its 33 ms lower diagnostic latency alone. `say` speech is not
 real speech, and Smart Turn was trained on real speech: these rates hold
 for this synthetic set; how it does on recorded speech is not measured.
+
+### Turn end on m1-mini: everyday-use figures (2026-11-05)
+
+Everyday-use figures: measured on m1-mini, the operator's desktop, under its
+everyday load (decided 2026-11-04 by Zahary Karadjov). They are not
+idle-host figures and are not comparable in absolute terms with the m4
+VMP-M2 baseline. Results:
+[results/2026-11-05-m1-mini-turn-end.md](results/2026-11-05-m1-mini-turn-end.md)
+(`check_turn_results.py --host-mode m1-mini`). The bench ran from a checkout
+at the VMP-M4 commit `c62a0e56b` (with this mode's harness changes), 18 runs,
+two per configuration, the configurations interleaved within each repeat.
+m1-mini (M1 Pro, 10 CPUs, 16 GB) was at a 1-min load of 6.5-15.6 before
+the runs (below its usual 50-94 that evening), memory pressure "warning"
+before and after every run, swap 19.7-20.6 GB used.
+
+```bash
+./run.sh turn-end --repeat 2 --stamp 20261105-m1-turn --idle-wait 1800 --host-mode m1-mini --export results/2026-11-05-m1-mini-turn-end
+python3 check_turn_results.py results/2026-11-05-m1-mini-turn-end.json --host-mode m1-mini
+```
+
+| Configuration | false cut-offs (of 44) | fallback ends (of 50) | latency median / p90 / max (s) | Smart Turn step median / p90 (s) | retraction lag p90 (s) | load before (r1, r2) |
+| ------------- | ---------------------- | --------------------- | ------------------------------ | -------------------------------- | ---------------------- | -------------------- |
+| vad0.2-off    | 44                     | 0                     | 0.20 / 0.24 / 0.30             | –                                | –                      | 14.3, 9.9            |
+| vad0.2-gate   | 24 (r1) / 25 (r2)      | 6                     | 0.29 / 3.16 / 3.18             | 0.082 / 0.108                    | –                      | 13.1, 9.4            |
+| vad0.2-veto   | 25                     | 6                     | 0.21 / 3.16 / 3.19             | 0.083 / 0.116                    | 0.118                  | 7.9, 11.1            |
+| vad0.4-off    | 36                     | 0                     | 0.40 / 0.44 / 0.48             | –                                | –                      | 12.3, 7.5            |
+| vad0.4-gate   | 20                     | 2                     | 0.48 / 0.55 / 3.38             | 0.084 / 0.110                    | –                      | 12.7, 8.1            |
+| vad0.4-veto   | 20                     | 2                     | 0.40 / 0.46 / 3.38             | 0.081 / 0.108                    | 0.103                  | 8.1, 8.8             |
+| vad0.6-off    | 26                     | 0                     | 0.62 / 0.66 / 0.70             | –                                | –                      | 6.5, 6.9             |
+| vad0.6-gate   | 13                     | 3                     | 0.71 / 0.78 / 3.60             | 0.083 / 0.112                    | –                      | 15.6, 9.5            |
+| vad0.6-veto   | 13                     | 3                     | 0.62 / 0.68 / 3.61             | 0.088 / 0.121                    | 0.174                  | 6.7, 9.9             |
+
+- Smart Turn's step (pause → verdict applied) takes 81-88 ms (median) on
+  m1-mini, against 33 ms on m4, so the veto saves 0.08-0.09 s over the gate
+  here (0.21 / 0.40 / 0.62 s against 0.29 / 0.48 / 0.71 s). Every retraction
+  still landed well before the talker's first audible audio (lag at most
+  0.19 s against 0.61 s).
+- The gate's decisions are not load-independent. In vad0.2-gate r1 the event
+  loop stalled for 0.44 s (feed lag 0.42 s) while Smart Turn judged the
+  300 ms pause of h300a; its verdict ("complete", p 0.908, the same as in r2)
+  arrived after speech had resumed, so it was stale and the pause was held,
+  where r2 cut it (24 against 25 cut-offs). The m4 runs never stalled that
+  long, so this did not show there. Every other configuration, the veto ones
+  included, decided identically in both runs. `check_turn_results.py`
+  therefore fails this export ("vad0.2-gate: decisions differ between runs
+  (h300a)"): the determinism rule is not one this mode was given to drop.
+- Decisions otherwise equal m4's (same cut-offs, fallbacks and retractions
+  per configuration), and the criterion picks `vad0.6-veto` again: no
+  configuration is eligible, vad0.6-gate and vad0.6-veto share the lowest
+  false cut-off + fallback rate (0.355), and veto has the lower median
+  latency (0.620 against 0.709 s).
 
 ## Browser voice (VMP-M7)
 

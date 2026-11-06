@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `spec-driven-development` practice
+# (specs/Enabled-Practices.md, "The Standard Practice Set").
+#
+# The spec-driven methodology that the base and role prompts carried before
+# Enabled-Practices EP3: specifications are authoritative and are consulted or
+# updated before code, specs describe target reality, specs and milestone files
+# stay separate, plans carry greppable milestone IDs, the research -> spec ->
+# plan workflow, and the ah-lib/guides/Spec-Driven-Development.md reference.
+# It is enabled by default so that extracting the guidance removes it from no
+# one who did not opt out. The milestone closure gate is NOT here: it is a
+# workflow protocol rule and stays in the mandatory base prompts.
+#
+# Each fragment carries the guidance of the prompt it was taken from, so it
+# targets the same position: the base-prompt guidance follows the base prompt
+# of its tier (`target = "base"`), a role prompt's follows that role prompt
+# (`target = "role"`).
+name = "spec-driven-development"
+title = "Spec-driven development"
+version = "1.0.0"
+description = "Specifications are authoritative: consult or update the owning spec before code, and plan work as milestone files with greppable IDs."
+readme = "README.md"
+categories = ["practice"]
+default_enabled = true
+
+[[prompt_fragments]]
+id = "base-full"
+target = "base"
+tiers = ["full"]
+order = 100
+path = "prompts/base-full.md"
+
+[[prompt_fragments]]
+id = "base-lite"
+target = "base"
+tiers = ["lite"]
+order = 100
+path = "prompts/base-lite.md"
+
+[[prompt_fragments]]
+id = "implementation-full"
+target = "role"
+roles = ["implementation"]
+tiers = ["full"]
+order = 100
+path = "prompts/implementation-full.md"
+
+[[prompt_fragments]]
+id = "implementation-lite"
+target = "role"
+roles = ["implementation"]
+tiers = ["lite"]
+order = 100
+path = "prompts/implementation-lite.md"
+
+[[prompt_fragments]]
+id = "planning-full"
+target = "role"
+roles = ["planning"]
+tiers = ["full"]
+order = 100
+path = "prompts/planning-full.md"
+
+[[prompt_fragments]]
+id = "planning-lite"
+target = "role"
+roles = ["planning"]
+tiers = ["lite"]
+order = 100
+path = "prompts/planning-lite.md"
