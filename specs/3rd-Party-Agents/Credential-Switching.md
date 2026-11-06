@@ -279,7 +279,10 @@ From the operator's decision Q4 (2026-11-03).
   combination the flags allow works: the source studies, the blessings
   (Q5), stop and resume, and the cloaking opt-in (with its host default and
   per-account override, Q8). When stop and resume works, the default of
-  `substitution` becomes `recorded` (Q7).
+  `substitution` becomes `recorded` (Q7). ☐ The designs of stop and resume
+  and of the per-account cloaking override are proposed (§ Stop and resume
+  (ACS-M3, proposed), § Cloaking per host and per account (ACS-M3,
+  proposed)) and await the operator's approval; no ACS-M3 code before it.
 - **ACS-M4: The matrix under test.** Each agent's rows in
   `agent-credential-switching/strategy.toml` carry their rule and evidence,
   and `just check-agent-credential-switch-coverage` fails for a version
@@ -318,6 +321,8 @@ remote part of ACS-M2.
    `ah_config_types::policy_floor::SecurityCriticalKey`.
 2. ACS-M3 (source studies, blessings, stop and resume, the cloaking opt-in's
    host default and per-account override, then the `recorded` default).
+   The stop-and-resume and per-account cloaking designs are proposed
+   (2026-11-06, P1 to P8 and C1 to C5) and wait for the operator.
 3. ACS-M4.
 
 Each milestone: a failing test first, an independent adversarial reviewer,
@@ -470,6 +475,190 @@ get no flag (see the review's § What ACS-M2 puts behind flags). The
 base-URL proxy's own credential switch (row 10, column S) is not under
 `substitution`, which governs the remote proxy host only. The default of
 `substitution` flips to `recorded` with ACS-M3 (Q7).
+
+## Stop and resume (ACS-M3, proposed)
+
+> **Status:** ☐ Proposed 2026-11-06, awaiting the operator's approval. Not
+> implemented. Serves ACS-AREQ1 rule 4 and decision Q7. The choices that
+> need a decision are P1 to P8 below; each names the options it rejects.
+
+Rule 4 of ACS-AREQ1 moves a session to another account by restarting its
+agent with the new account's start-up credential, so the proxy never
+rewrites a header the agent's version has no study or blessing for. It is
+the same restart Agent Harbor already specifies for agent upgrades
+([Live-Upgrades.md § Stop and resume](../Live-Upgrades.md#stop-and-resume)),
+with the account changed instead of the executable.
+
+**P1: one restart mechanism.** A credential restart is a runner
+replacement of Live-Upgrades.md, with `reason: "credential_switch"`, the
+same executable as `from` and `to`, and the new account in the hand-off
+file's account selection. It inherits that section's prepare, fence, stop,
+hand-over, resume, confirmation, rollback and event numbering, the restart
+capture and the resume summary (LU-AREQ9), and the per-agent
+`## Live-upgrade declaration` (`resume`, `quit`, `resume_behavior`). The
+session keeps its id, row, recording and hub identity.
+_Rejected:_ a separate credential-restart path (two implementations of
+the same hand-over to keep in step); killing the agent and starting a new
+session seeded with the transcript (loses the native session and its
+state, and the session's identity).
+
+**P2: when rule 4 applies.** The switch coordinator (remote) or the
+device's LLM proxy (local) decides a switch exactly as today: the RAR5
+wait-out first (`wait-out-session-limit-up-to`), then the strategy row. A
+switch is made by stop and resume when the switch is needed and the row
+selects no agent-side method (M1, M1′, M2 or M4) that applies to this
+session, and substitution is not allowed: `substitution = "recorded"` and
+the version records no intervention, or the session has no known version
+(no shim). The reasons are those of today's switches (`rate_limit`,
+`usage_limit`, `account_unhealthy`, `selection_moved`).
+_Rejected:_ restarting whenever a switch is needed (an agent-side method
+keeps the turn and the prompt cache, and a recorded substitution is
+allowed by rule 2 or 3); falling back to substitution when a restart is
+not possible (that is what rule 4 exists to rule out).
+
+**P3: the pending turn is interrupted, not waited out.** The request that
+met the limit cannot complete on the old account, so the turn never
+reaches a safe checkpoint (LU-AREQ8). The restart therefore takes the
+`--now` path of Live-Upgrades.md: the proxy holds the pending request (as
+the anti-halting hold does), the runner interrupts the turn with the
+declaration's interrupt, then quits and resumes. The resume summary tells
+the agent that its account was switched, that its last request did not
+complete, and to continue the task; where the declaration's
+`resume_behavior` says the agent continues an interrupted turn by itself,
+the summary says only the first. The new account's prompt cache starts
+cold; that is the cost ACS-AREQ1 accepts for rule 4.
+_Rejected:_ waiting for a checkpoint (never comes); answering the pending
+request with the provider's limit error and restarting at the next
+checkpoint (the agent may give up the task on that error, and a 5-hour
+or weekly limit leaves the session stuck until then); serving the
+pending request by substitution and restarting afterwards (rule 4
+forbids exactly that substitution).
+
+**P4: the start-up credential is the one a new launch would get.** The new
+runner is given the new account exactly as a new session of the same
+agent and version would be: what UCP-Q4 decides per agent and version
+([Unified-Capture-Path.md § UCP-Q4](../Unified-Capture-Path.md#ucp-q4-what-does-a-remote-mode-session-start-with-decided)),
+a real login, a projected native file or an environment credential, or in
+remote mode the new account's placeholder. Where that start-up credential
+itself needs a substitution that `recorded` does not allow (a placeholder
+login of an unrecorded version, review row 1), no launch of that version
+can be served on that account at all: the coordinator does not pick such
+an account for the session (it is not a permitted alternate for it), and
+if none is left the session waits as P6 says.
+_Rejected:_ resuming on the old start-up credential and substituting from
+then on (rule 4 again); writing the new login into the running agent's
+files before the restart (that is M1/M2, which the row ruled out).
+
+**P5: the proxy asks, the runner restarts.** The proxy that decides the
+switch sends the session's runner `CredentialRestart { session_id,
+to_account, reason, request_id }` and holds the pending request until the
+runner answers. In remote mode the message travels over the credential
+shim's link to the device relay the runner hosts
+([Credential-Switching-Shim.md § Remote mode](Credential-Switching-Shim.md#remote-mode));
+in local mode the device's proxy reaches the runner through the daemon,
+by the session binding it already holds (`SessionAccountBinding.session_id`).
+The runner answers `accepted` (and restarts), or `refused { reason }`
+(no resume declaration for the version, a restart already running, the
+runner is not the session's); on a refusal or no answer within 10 s the
+proxy answers the pending request with the provider's own answer and the
+session keeps its account (P6). The new binding is recorded with
+`SessionAccountSwitched(reason, method = "stop_and_resume")` when the
+resume is confirmed, not before.
+_Rejected:_ the proxy killing the agent itself (it holds none of what the
+new runner must inherit, Live-Upgrades.md § Stop and resume); the
+daemon deciding switches (the proxy is where limits and health are seen).
+
+**P6: when a restart is not possible, the session waits.** An agent
+version without a resume declaration (Amp today), a refused or failed
+restart, or no admissible account leaves the session on its account,
+and it waits as RAR5 parks a session whose policy permits no alternate:
+`Dormant` until the reset, then resumed on the same account; for an
+`account_unhealthy` switch it is parked with the reason and needs an
+operator. The event names why the restart was not made.
+_Rejected:_ substitution as the fallback (rule 4); ending the session
+(the work so far is kept by waiting).
+
+**P7: rollback and limits.** If the resume is not confirmed within the
+Live-Upgrades budget, the old runner's rollback resumes the agent on the
+old account's start-up credential and the session waits as P6. A session
+is restarted for credentials at most once per 10 minutes and three times
+per hour; past that it waits as P6, so two refusing accounts cannot make
+it restart in a loop. Both numbers are configuration
+(`[credentials.switching] restart-min-interval`, `restart-max-per-hour`).
+_Rejected:_ no limit (a loop between two exhausted accounts); retrying
+the rollback on a third account automatically (the rollback is the
+signal that something other than the account is wrong).
+
+**P8: Q7's default flip.** `substitution` changes its default to
+`recorded` in the same change that makes stop and resume work for every
+agent with a resume declaration, and that change lists the versions that
+then wait (P6) instead of being switched.
+_Rejected:_ flipping per agent as each gets its restart (two defaults to
+explain for a while, for no gain the list does not already give).
+
+## Cloaking per host and per account (ACS-M3, proposed)
+
+> **Status:** ☐ Proposed 2026-11-06, awaiting the operator's approval. Not
+> implemented. Serves decisions Q3 and Q8: a host default with a
+> per-account override, either way. The choices are C1 to C5.
+
+**C1: the host default is the ACS-M2 table.** `[credentials.interventions]
+cloaking` and `cloaking-risk-acknowledged`, as implemented, are the
+default for every account the device serves.
+
+**C2: the override is its own table, keyed like `allowed-accounts`.**
+
+```toml
+[credentials.interventions.accounts."claude:work"]
+cloaking = "off"                   # this account never cloaks, whatever the host says
+
+[credentials.interventions.accounts.personal]
+cloaking = "on"
+cloaking-risk-acknowledged = true  # this account cloaks on a host whose default is off
+```
+
+The key is an account token of the RAR grammar: `<agent>:<label>` for one
+agent's account, or a bare `<label>` for that label under every agent.
+For each account the most specific table that sets a key wins (qualified,
+then bare, then the host table), key by key, so an account's override of
+`cloaking` alone keeps the host's acknowledgement.
+_Rejected:_ the `[credentials.account-policy.<account>]` table (its
+invariant is that it only ever narrows what an account may do,
+Fleet-Account-Repo-Policy.md; an override that turns cloaking on would
+break it); a field in the account registry (`accounts.toml`, which `ah
+credentials` writes as data, is not a configuration layer and has no
+policy floor or provenance).
+
+**C3: one rule per account.** An account cloaks when its effective
+`cloaking` is `on` and its effective `cloaking-risk-acknowledged` is
+`true`. The account keys are security-critical keys of the policy floor
+like the host's (`credentials.interventions.accounts.*.cloaking` and
+`…cloaking-risk-acknowledged`, ladder and safe-boolean, safe default,
+pinned off under a third-party grant), so a repository can turn an
+account's cloaking off and never on.
+_Rejected:_ requiring the acknowledgement in the same table as the `on`
+(an operator who acknowledged the risk once for the host would have to
+repeat it per account); letting an account's `on` take effect without any
+acknowledgement (Q3 asks for the disclaimer to be accepted).
+
+**C4: the decision is made per account, at launch, for every account the
+session may use.** `ah` resolves the rule for the primary account and for
+every permitted alternate, and sends the proxy the set of accounts that
+may cloak (`cloaking_accounts` on the provider definition and on its
+dynamic credential source, replacing ACS-M2's single `cloaking` flag).
+The launch is refused (`llm_proxy_cloaking_disabled`) only when the
+primary account needs cloaking and may not; an alternate that would need
+it and may not is not a switch candidate for the session. An account
+added to the registry mid-session is not in the set and is not used for
+a subscription request. The disclaimer names the accounts that may cloak.
+_Rejected:_ the proxy reading the configuration itself (it would need the
+layer stack and the floor, which live in `ah`); deciding only for the
+primary (a switch could then cloak an account that opted out).
+
+**C5: where cloaking applies stays as in ACS-M2.** Only the device's
+base-URL proxy cloaks (review row 9). Nothing in the remote proxy cloaks,
+so the account override has no effect there; this design adds no
+cloaking anywhere else.
 
 ## Decisions
 
