@@ -45,6 +45,9 @@ pub mod agent_result_retention;
 // confined below the workspace root (Hosted-Tenant-Isolation §"The server's own
 // filesystem").
 pub mod executor_workspace;
+// Batch K2c-1 — the guest half of a guest session on a managed host: the hidden
+// `ah server guest-runner` that serves one session's pull-RPCs inside its guest.
+pub mod guest_runner;
 // SC7 — in-VM `LocalServices` impl that spawns the agent CLI when the
 // dispatcher routes an `ExecuteAgent` request to it.
 pub mod in_vm_local_services;
@@ -183,6 +186,8 @@ pub enum ServerCommands {
     /// (`specs/Executor-Enrollment.md` §6.9).
     #[command(name = "workspace-op", hide = true)]
     WorkspaceOp(executor_workspace::WorkspaceOpArgs),
+    #[command(name = "guest-runner", hide = true)]
+    GuestRunner(guest_runner::GuestRunnerArgs),
     /// SC22 C2 — Install the unified Agent Harbor server as a macOS
     /// LaunchAgent (per-user) or LaunchDaemon (system-wide). Copies
     /// `com.agent-harbor.server.plist` into the matching launchd
@@ -264,6 +269,7 @@ impl ServerArgs {
             Some(ServerCommands::CollectOutputFiles(args)) => args.run().await,
             Some(ServerCommands::ReadWorkspaceFile(args)) => args.run().await,
             Some(ServerCommands::WorkspaceOp(args)) => args.run().await,
+            Some(ServerCommands::GuestRunner(args)) => args.run().await,
             #[cfg(target_os = "macos")]
             Some(ServerCommands::Install(args)) => args.run().await,
             Some(ServerCommands::Autostart(args)) => args.run(config, json).await,

@@ -2910,12 +2910,34 @@ fn is_safe_session_id_component(session_id: &str) -> bool {
 /// [`is_safe_session_id_component`]; this fallback exists so a bug or
 /// misrouted RPC that reaches this helper still cannot cause the daemon to
 /// create directories or read files outside the recordings root.
+/// The recordings root a guest runner set for this process
+/// ([`set_recordings_root_override`]).
+static RECORDINGS_ROOT_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Keep every session recording of this process below `root` (Batch K2c): a
+/// guest runner (`ah server guest-runner serve`) keeps its session's recording
+/// on the guest's own disk, never where a host daemon would. Only the first
+/// call takes effect; a host daemon never makes one.
+pub fn set_recordings_root_override(root: PathBuf) {
+    let _ = RECORDINGS_ROOT_OVERRIDE.set(root);
+}
+
+/// The recordings root a guest runner set ([`set_recordings_root_override`]).
+pub fn recordings_root_override() -> Option<&'static std::path::Path> {
+    RECORDINGS_ROOT_OVERRIDE.get().map(PathBuf::as_path)
+}
+
 fn pick_recordings_dir(session_id: &str) -> PathBuf {
     let safe_component: &str = if is_safe_session_id_component(session_id) {
         session_id
     } else {
         INVALID_SESSION_ID_PLACEHOLDER
     };
+    if let Some(root) = recordings_root_override() {
+        let dir = root.join(safe_component);
+        let _ = std::fs::create_dir_all(&dir);
+        return dir;
+    }
     let canonical = PathBuf::from("/var/lib/ah/recordings").join(safe_component);
     if std::fs::create_dir_all(&canonical).is_ok() {
         return canonical;
