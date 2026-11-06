@@ -1,0 +1,101 @@
+#+TITLE: AgentHarborFS Branch Trial Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M1: reproduce the macOS AgentHarborFS daemon-not-running failure as a scenario, then make the daemon an installed launchd service and give an actionable error; implementer + adversarial reviewer.
+  :last_updated: 2026-11-06
+  :current_milestone: M1
+  :executive_summary: Trial to harden the AgentHarborFS core so AgentHarborFS branches can become a cross-platform default (ZFS/Btrfs are the proven Linux default). Three manager sessions dogfood the shared core on Linux (FUSE), macOS (FSKit/interpose) and Windows (WinFSP). M0 (plan + issues filed) is complete. M1 (macOS daemon lifecycle — the blocking defect) is active. M2 (Linux mount-precondition parity) and M3 (Windows reachability + WinFSP) are pending.
+  :status: active
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Make AgentHarborFS branch creation work on macOS and Windows (and optionally Linux FUSE) so the Agent Harbor copy-on-write branch workflow — already the proven default for new Linux work on ZFS/Btrfs — can be promoted to a cross-platform default.
+  :related_specs: [[file:../specs/FS-Snapshots/FS-Snapshots-Overview.md][FS-Snapshots-Overview.md]] (§ "Daemon Architecture and Runtime Paths", § "Build-Cache Warmth in Isolated Branches")
+  :END:
+
+  Tracker for the AgentHarborFS branch trial opened from the old-school fleet
+  development guide (dotfiles =docs/old-school-tmux-home-fleet-development.md=;
+  shared findings channel =docs/agentharborfs-dogfood-notes.md=). Each milestone
+  records its reproducing scenario and adversarial review as evidence.
+
+* Milestones
+
+** M0: Plan committed and blocking defects filed
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :complexity: small
+   :END:
+   - Guide promotes AH zfs/btrfs branches to the Linux default; macOS/Windows
+     opened as an explicit trial (dotfiles =0aa3b8a=).
+   - Shared dogfood-notes channel created (dotfiles =0aa3b8a=).
+   - Issues filed:
+     [[file:../issues/2026-11-06-ah-branch-create-agentharborfs-fails-on-macos-because-the-fs-snapshots-daemon-is-not-running-and-cannot-be-spawned-on-demand.org][macOS daemon]]
+     and
+     [[file:../issues/2026-11-06-ah-branch-create-agentharborfs-on-linux-requires-the-workspace-inside-an-agentharborfs-mount.org][Linux mount precondition]]
+     (agent-harbor =e8ff1d4a748=).
+
+** M1: macOS — run the fs-snapshots daemon as an installed launchd service; actionable error when absent (BLOCKING)
+   :PROPERTIES:
+   :status: active
+   :depends_on: M0
+   :complexity: medium
+   :END:
+   The blocker: on =m4= =ah branch create --fs-snapshots agentharborfs= fails
+   because the privileged =ah-fs-snapshots-daemon= (socket
+   =/var/run/agent-harbor/ah-fs-snapshots-daemon=) is not running, and =ah='s
+   on-demand supervisor spawn cannot bind that root-owned path; it also selected
+   interpose mode, not FSKit.
+
+   Spec decision (follow, do not re-ask): the daemon is an **installed
+   privileged service** on macOS, not an on-demand user spawn —
+   =specs/FS-Snapshots/FS-Snapshots-Overview.md:440= (required on macOS),
+   =:485-497= (Linux names the *installed service*; also has a user socket),
+   =:501-503= (macOS lists **only** the privileged =/var/run/agent-harbor/=
+   socket, **no** user-started path). Infra already expects it:
+   =infra/flake.nix:2369,2378= require
+   =launchd.daemons.ah-fs-snapshots-daemon= on darwin hosts; =nix/macos-app.nix=
+   bundles the binary.
+
+   Deliverables (standard process — implementer sub-agent + adversarial review,
+   evidence below):
+   1. **Scenario first.** A reproducing scenario/test: on macOS, with no
+      daemon running, =ah branch create --fs-snapshots agentharborfs= fails with
+      the opaque supervisor error; it must pass once the service is present.
+   2. The launchd =ah-fs-snapshots-daemon= is defined and loaded on macOS hosts
+      (fix =m4='s darwin config / the agent-harbor darwin packaging so the
+      =infra/flake.nix:2378= "missing" check passes and the service serves
+      =/var/run/agent-harbor/=).
+   3. =ah='s daemon client gives an actionable "AgentHarborFS daemon not running
+      — enable the launchd service" error on macOS instead of attempting (and
+      failing) an on-demand privileged spawn.
+   4. Investigate why FSKit was not selected (interpose fallback) — sub-point or
+      sibling.
+   - :evidence: (filled by the implementer + reviewer)
+
+** M2: Linux — AgentHarborFS branch-create parity for an arbitrary path (mount-on-demand or documented staging)
+   :PROPERTIES:
+   :status: pending
+   :depends_on: M0
+   :complexity: medium
+   :END:
+   Per the Linux issue: =ah branch create --fs-snapshots agentharborfs= requires
+   the workspace already inside an AgentHarborFS FUSE mount. Decide (with the
+   operator — scope) whether to mount on demand for an arbitrary path (ZFS/Btrfs
+   parity) or formalise the staging step with an actionable error. ZFS stays the
+   proven Linux default meanwhile.
+
+** M3: Windows — reachability from the campaign host, then WinFSP branch-create
+   :PROPERTIES:
+   :status: blocked
+   :depends_on: M0
+   :complexity: medium
+   :END:
+   =eli-gpu-laptop= is up (answers from =m1-mini=) but every name resets from
+   =gpu-server-002= (=eli-gpu-laptop=, =.local= → =192.168.100.31=, =.home.arpa=
+   → =10.100.0.5=): a gpu-server-002 → eli path/ssh-config connectivity issue
+   (record against =stow/ssh/.ssh/config=). Drive the Windows WinFSP dogfood
+   from the =m4=/=m1-mini= bastion per main-manager.md §5b, then exercise
+   =ah branch create --fs-snapshots agentharborfs= (WinFSP) there.

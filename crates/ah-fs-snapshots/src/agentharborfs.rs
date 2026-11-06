@@ -196,6 +196,33 @@ fn provider_error(operation: &str, error: impl std::fmt::Display) -> Error {
     Error::provider(format!("{operation}: {error:#}"))
 }
 
+/// The actionable error for a macOS launch that found no running AgentHarborFS
+/// daemon.
+///
+/// On macOS the fs-snapshots daemon is an installed, privileged launchd service
+/// serving the system socket under
+/// [`ah_domain_types::workspace::MACOS_SYSTEM_SOCKET_DIR`]
+/// (`specs/FS-Snapshots/FS-Snapshots-Overview.md` § "Daemon Architecture and
+/// Runtime Paths": the daemon is **required on macOS** (:440), and macOS lists
+/// **only** the privileged `/var/run/agent-harbor/` socket (:501-503) — there is
+/// no user-started socket path as there is on Linux (:485-497)). So Agent
+/// Harbor must not spawn it on demand (a non-root user cannot bind that
+/// root-owned path); it points the operator at the service instead of failing
+/// with an opaque supervisor-spawn error.
+#[cfg(any(target_os = "macos", test))]
+fn macos_daemon_not_running_error(system_socket: &std::path::Path) -> Error {
+    Error::provider(format!(
+        "the AgentHarborFS daemon is not running: no socket at {}. On macOS the \
+         fs-snapshots daemon runs as an installed, privileged launchd service and is \
+         not spawned on demand. Install/enable it — `ah-fs-snapshots-daemon install`, \
+         or the nix-darwin `launchd.daemons.ah-fs-snapshots-daemon` on a fleet-managed \
+         host — then retry, or use `--fs-snapshots git` for a worktree. See \
+         specs/FS-Snapshots/FS-Snapshots-Overview.md § \"Daemon Architecture and \
+         Runtime Paths\".",
+        system_socket.display()
+    ))
+}
+
 #[cfg(test)]
 mod provider_error_tests {
     use super::provider_error;
@@ -1510,6 +1537,22 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
             let harness = match harness {
                 Some(h) => h,
                 None => {
+                    // On macOS the privileged daemon is an installed launchd
+                    // service (see `macos_daemon_not_running_error` and the
+                    // spec it cites); Agent Harbor must not try to spawn it on
+                    // demand — a non-root user cannot bind the root-owned
+                    // `/var/run/agent-harbor/` socket, which is the opaque
+                    // supervisor-spawn failure this replaces.
+                    #[cfg(target_os = "macos")]
+                    {
+                        let system_socket = std::path::Path::new(
+                            ah_domain_types::workspace::MACOS_SYSTEM_SOCKET_DIR,
+                        )
+                        .join("ah-fs-snapshots-daemon");
+                        if !system_socket.exists() {
+                            return Err(macos_daemon_not_running_error(&system_socket));
+                        }
+                    }
                     tracing::info!("No existing AgentHarborFS daemon found, spawning new daemon");
                     runtime::AgentHarborFsHarness::start(repo)
                         .map_err(|e| provider_error("start a new AgentHarborFS daemon", e))?
@@ -6729,6 +6772,26 @@ mod runtime {
 mod tests {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use super::*;
+
+    /// The no-daemon error on macOS is actionable: it names the absent socket,
+    /// says the daemon is a launchd service that is not spawned on demand, and
+    /// gives the install path and the spec reference. Runnable on Linux because
+    /// `macos_daemon_not_running_error` is compiled under `test` too.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn macos_daemon_not_running_error_is_actionable() {
+        let socket = std::path::Path::new("/var/run/agent-harbor/ah-fs-snapshots-daemon");
+        let msg = macos_daemon_not_running_error(socket).to_string();
+        assert!(msg.contains("not running"), "{msg}");
+        assert!(msg.contains("launchd"), "{msg}");
+        assert!(msg.contains("install"), "{msg}");
+        assert!(
+            msg.contains("/var/run/agent-harbor/ah-fs-snapshots-daemon"),
+            "{msg}"
+        );
+        assert!(msg.contains("FS-Snapshots-Overview.md"), "{msg}");
+        assert!(!msg.contains("via supervisor"), "{msg}");
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     struct TestLog {
