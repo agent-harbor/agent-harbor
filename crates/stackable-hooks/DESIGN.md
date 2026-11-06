@@ -146,10 +146,36 @@ same shared registry as macOS:
    by counting the objects that export `__STACKABLE_PROPAGATION_REGISTRY`;
    with one copy the resolution is `dlsym(RTLD_NEXT)` alone, as before.
 
+3. **A later copy's exported hook**: the resolver that runs is the first
+   copy's (`__stackable_call_real_<symbol>` is interposed like the
+   dispatcher). When the first copy is an older library without the
+   resolver above (an installed shim older than the one a test or a
+   nested launch preloads on top of it), its `dlsym(RTLD_NEXT)` still finds
+   a later copy's exported hook. That hook then passes the call straight to
+   the real function (resolved as in 2 and cached in the copy itself, not in
+   the shared registry) instead of calling the dispatcher: ELF interposition
+   binds callers of the symbol to an earlier definition, so the call reached
+   it as an earlier copy's real function, and that copy's dispatcher has
+   already run the shared hook chain. A copy decides this for each symbol,
+   on the first call while other copies are loaded: it is a later copy when
+   an object loaded before it (in link-map order) defines the symbol's
+   registry. Which definition wins `dlsym(RTLD_DEFAULT)` is not asked: an
+   unrelated interposer, or the main program, ahead of an older copy wins
+   it while the older copy's resolver still lands on the later copy. An
+   earlier library that interposes the symbol without being a
+   stackable-hooks copy does not count, so this copy's hooks still run
+   under it. With one copy loaded the hook dispatches as before, after one
+   atomic load.
+
 **Limitations:**
 
-- The fixed resolver is the first copy's: a process whose first copy is an
-  older, unfixed library still recurses.
+- Two older copies loaded before a current one still recurse between
+  themselves (the second older copy's hook calls the first one's
+  dispatcher), and a copy older than v0.6.16 is not counted at all (it
+  exports no `__STACKABLE_PROPAGATION_REGISTRY`). Only code in the older
+  copies could change either.
+- A caller that looks a hooked symbol up in a later copy's own handle
+  (`dlsym(handle, …)`) reaches the real function without the hooks.
 - A copy loaded later with `dlopen` is not counted.
 - The copies share the registry's layout. Copies built from versions whose
   `__StackableShared_<symbol>` or node layout differ must not be loaded
