@@ -163,12 +163,14 @@ describe('hosted auth route boundary', () => {
     expect(await screen.findByTestId('app-content')).toBeTruthy();
     expect(screen.getByTestId('app-navbar')).toBeTruthy();
     expect(screen.getByTestId('app-footer')).toBeTruthy();
-    // The capabilities, and the header's inbox (Inbox Prioritization M5);
-    // never the user session.
+    // The capabilities, whether the server requires sign-in (WSIGN-AREQ1), and
+    // the header's inbox (Inbox Prioritization M5); never the user session.
     await waitFor(() => expect(fetchMock).toHaveBeenCalled());
     const urls = fetchMock.mock.calls.map(call => String(call[0]));
     expect(urls.filter(url => url.includes('/api/v1/user/me'))).toEqual([]);
-    expect(urls.every(url => /\/api\/v1\/(platform|inbox)/.test(url))).toBe(true);
+    expect(urls.every(url => /\/api\/v1\/(platform|inbox|auth\/webui\/sign-in)/.test(url))).toBe(
+      true,
+    );
   });
 
   it('blocks hosted unauthenticated sessions from rendering admin content or navigation', async () => {
@@ -231,7 +233,14 @@ describe('hosted auth route boundary', () => {
     expect(await screen.findByTestId('hosted-route-unavailable')).toBeTruthy();
     expect(screen.queryByTestId('admin-content')).toBeNull();
     expect(screen.queryByText('Tenants')).toBeNull();
-    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    // Local mode asks the server whether it requires sign-in (WSIGN-AREQ1), and
+    // never for a hosted user session.
+    await waitFor(() =>
+      expect(fetchMock.mock.calls.map(call => String(call[0]))).toEqual([
+        '/api/v1/platform/capabilities',
+        '/api/v1/auth/webui/sign-in',
+      ]),
+    );
   });
 
   it('blocks hosted unauthenticated sessions from rendering portal content', async () => {

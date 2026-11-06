@@ -158,9 +158,11 @@ async fn a_correct_password_signs_the_browser_in_with_the_owner_session() {
         set_cookie.contains("Path=/"),
         "the cookie covers the whole WebUI"
     );
+    // WSIGN-AREQ4: without "Keep me signed in" the cookie ends with the
+    // browser, so it has no lifetime of its own.
     assert!(
-        set_cookie.contains("Max-Age=43200"),
-        "the cookie lives 12 hours"
+        !set_cookie.contains("Max-Age") && !set_cookie.contains("Expires"),
+        "a browser-length cookie: {set_cookie}"
     );
     let cookie = session_cookie(&response).expect("the session value");
     assert!(!cookie.is_empty());
@@ -196,28 +198,46 @@ async fn a_correct_password_signs_the_browser_in_with_the_owner_session() {
     assert!(server.ui_auth.authenticate_web_session(&cookie).is_some());
 }
 
+/// SETPW-AREQ3 (operator, 2026-11-05) superseded "the same 401 whether or not
+/// a password is set": a hub with no usable password says so, with the
+/// exact command that sets it, and only a wrong password counts against the
+/// throttle.
 #[tokio::test]
-async fn a_wrong_password_and_an_unset_password_get_the_same_refusal() {
+async fn password_sign_in_tells_unset_from_wrong() {
     let server = start_server().await;
 
     // No password is set yet: the file does not exist.
     let unset = server.sign_in("any-guess-at-a-password", Some("same-origin")).await;
     assert_eq!(unset.status(), StatusCode::UNAUTHORIZED);
     let unset_body = body_json(unset).await;
-
-    server.set_password(PASSWORD);
-    // A later wrong guess, from the same address. The throttle waits 1 s
-    // after the first failure, so pause past it before the second.
-    tokio::time::sleep(Duration::from_millis(1100)).await;
-    let wrong = server.sign_in("another-guess-at-a-password", Some("same-origin")).await;
-    assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
-    let wrong_body = body_json(wrong).await;
-
+    assert_eq!(unset_body["error"], "password_not_set", "{unset_body}");
+    let command = unset_body["command"].as_str().expect("the command");
+    let database = server.password_file.with_file_name("daemon.sqlite");
     assert_eq!(
-        unset_body, wrong_body,
-        "a refusal does not show whether a password is set"
+        command,
+        format!("ah server set-password --db-path {}", database.display()),
+        "the exact command for this hub"
     );
-    assert_eq!(unset_body["error"], "invalid_password");
+    assert!(unset_body["user"].as_str().is_some_and(|user| !user.is_empty()));
+    assert!(
+        unset_body["message"].as_str().is_some_and(|message| message.contains(command)),
+        "{unset_body}"
+    );
+
+    // Not counted: an immediate attempt from the same address is not made to wait.
+    server.set_password(PASSWORD);
+    let wrong = server.sign_in("another-guess-at-a-password", Some("same-origin")).await;
+    assert_eq!(
+        wrong.status(),
+        StatusCode::UNAUTHORIZED,
+        "no wait after password_not_set"
+    );
+    let wrong_body = body_json(wrong).await;
+    assert_eq!(wrong_body["error"], "invalid_password");
+    assert!(
+        wrong_body.get("command").is_none(),
+        "a wrong password reveals nothing more"
+    );
 }
 
 #[tokio::test]
@@ -237,7 +257,14 @@ async fn repeated_failures_are_throttled_and_the_right_password_waits_too() {
         .and_then(|value| value.parse().ok())
         .expect("a Retry-After in whole seconds");
     assert!(retry_after >= 1, "the wait is at least one second");
-    assert_eq!(body_json(throttled).await["error"], "too_many_attempts");
+    let body = body_json(throttled).await;
+    assert_eq!(body["error"], "too_many_attempts");
+    let message = body["message"].as_str().expect("a message");
+    assert!(
+        message.contains(&format!("try again in {retry_after} s"))
+            && message.contains("not changed"),
+        "the wait is stated and a lockout does not read as a lost password: {message}"
+    );
 
     // The right password does not get past the wait either.
     let during_backoff = server.sign_in(PASSWORD, Some("same-origin")).await;
@@ -299,7 +326,7 @@ async fn the_password_session_cookie_is_refused_from_another_site_and_for_change
 }
 
 #[tokio::test]
-async fn the_api_key_and_the_ui_login_code_still_work_and_the_login_session_stays_data_only() {
+async fn the_api_key_and_the_ui_login_code_still_work_and_the_login_session_reaches_the_webui() {
     let server = start_server().await;
     let http = reqwest::Client::new();
 
@@ -337,10 +364,13 @@ async fn the_api_key_and_the_ui_login_code_still_work_and_the_login_session_stay
         .send()
         .await
         .expect("request");
+    // SETPW-AREQ4 (2026-11-05): the link is minted only through the owner's
+    // control socket, so its session reaches the whole WebUI, as a password
+    // session does.
     assert_eq!(
         guarded.status(),
-        StatusCode::UNAUTHORIZED,
-        "a ui-login session keeps its data-endpoint reach and gains no other route"
+        StatusCode::OK,
+        "a ui-login session reaches the routes beyond the data endpoints"
     );
 
     let data = http
