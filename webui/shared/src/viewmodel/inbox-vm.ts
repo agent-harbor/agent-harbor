@@ -35,6 +35,9 @@ import type {
   SessionPriority,
 } from '@agent-harbor/rest-client';
 
+/** A connected server missing from a daemon's merged inbox, and why. */
+export type InboxDegradedServer = NonNullable<InboxResponse['degraded']>[number];
+
 /** A clock reading in milliseconds since the epoch. */
 export type NowFn = () => number;
 
@@ -180,6 +183,7 @@ export class InboxNavigator {
   /** The last copy of each item seen, so an item that left still shows. */
   private known = new Map<string, InboxItem>();
   private visited: string[] = [];
+  private missing: InboxDegradedServer[] = [];
 
   constructor(private readonly now: NowFn) {}
 
@@ -187,6 +191,7 @@ export class InboxNavigator {
   update(response: InboxResponse): void {
     this.order = [...response.items].sort((a, b) => a.position - b.position);
     for (const item of this.order) this.known.set(item.session.id, item);
+    this.missing = response.degraded ?? [];
     const generated = Date.parse(response.generatedAt);
     if (Number.isFinite(generated)) this.offsetMs = generated - this.now();
   }
@@ -194,6 +199,14 @@ export class InboxNavigator {
   /** The server's now, by this clock and the last response's offset. */
   serverNow(): number {
     return this.now() + this.offsetMs;
+  }
+
+  /**
+   * The connected servers whose inbox the daemon could not read at the last
+   * response: their items are missing from the order, not answered.
+   */
+  degraded(): readonly InboxDegradedServer[] {
+    return this.missing;
   }
 
   /** The order as the server last sent it. */

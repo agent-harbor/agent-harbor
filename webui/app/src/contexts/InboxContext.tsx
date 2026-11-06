@@ -32,7 +32,11 @@ import {
 import { isServer } from 'solid-js/web';
 
 import type { InboxItem, SessionPriority } from '@agent-harbor/rest-client';
-import { InboxNavigator, type NavigatorPlace } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import {
+  InboxNavigator,
+  type InboxDegradedServer,
+  type NavigatorPlace,
+} from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
 import { getLiveClock } from '~/services/clock';
 import { apiClient } from '../lib/api';
 import { currentRequestScope } from '../state/live-store';
@@ -43,6 +47,8 @@ export interface InboxContextValue {
   items: () => readonly InboxItem[];
   /** The item on screen, if the operator is on an inbox item's page. */
   current: () => InboxItem | null;
+  /** The connected servers whose items are missing (DAPP-AREQ3 item 3). */
+  degraded: () => readonly InboxDegradedServer[];
   /** The waiting item of `sessionId`, if it waits. */
   itemFor: (sessionId: string) => InboxItem | null;
   /** "2 of 5" for the item on screen. */
@@ -288,6 +294,7 @@ export function InboxProvider(props: { children: JSX.Element }) {
   const value: InboxContextValue = {
     items: () => read(() => navigator.items()),
     current: () => read(() => navigator.current()),
+    degraded: () => read(() => navigator.degraded()),
     itemFor: sessionId =>
       read(() => navigator.items().find(item => item.session.id === sessionId) ?? null),
     position: () => read(() => navigator.position()),

@@ -13,6 +13,7 @@
 //! to the control socket (`LaunchTask` with a fleet target,
 //! `GetFleetTargets`).
 
+use ah_domain_types::SessionPriority;
 use ah_rest_api_contract::Session;
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, ExecutorInventory, ExecutorSummaryResponse, FleetServer,
@@ -246,6 +247,15 @@ impl FleetUpstream for UpstreamBroker {
 
     async fn session(&self, server: &str, session_id: &str) -> Result<Session, FleetUpstreamError> {
         self.fleet_session(server, session_id).await
+    }
+
+    async fn update_session_priority(
+        &self,
+        server: &str,
+        session_id: &str,
+        priority: SessionPriority,
+    ) -> Result<Session, FleetUpstreamError> {
+        self.fleet_update_session_priority(server, session_id, priority).await
     }
 
     fn session_pty(

@@ -480,7 +480,11 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
 - **Acting on an item.** Opening it, answering it and changing its priority go
   to its server, as for the server's sessions on the merged session list.
   As implemented: opening works (the merged session list and the session page
-  serve fleet sessions); a priority change is not yet relayed to the server.
+  serve fleet sessions), and a priority change (`PATCH /api/v1/sessions/{id}`
+  of a fleet session) is the server's own, sent with the catalog entry's
+  credential and answered with the server's session plus its origin labels;
+  the daemon refuses an invalid body itself, and relays the server's refusal
+  or answers 503 when the server is not reachable.
 
 ## Navigation: Prev and Next beside the Bell
 

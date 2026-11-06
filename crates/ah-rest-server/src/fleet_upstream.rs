@@ -28,6 +28,7 @@
 
 use std::sync::{Arc, RwLock};
 
+use ah_domain_types::SessionPriority;
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, ExecutorInventory, ExecutorSummaryResponse, FleetServer,
     InboxResponse, ProblemDetails, Session, SessionStatus,
@@ -214,6 +215,21 @@ pub trait FleetUpstream: Send + Sync {
     /// (`specs/Inbox-Prioritization.md` § "A fleet's inbox through the local
     /// daemon").
     async fn inbox(&self, server: &str) -> Result<InboxResponse, FleetUpstreamError> {
+        Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    /// Set `server`'s session `session_id` to `priority` (its
+    /// `PATCH /api/v1/sessions/{id}`), over the daemon's connection with the
+    /// catalog entry's credential: an inbox item's priority change goes to
+    /// its server (`specs/Inbox-Prioritization.md` § "A fleet's inbox through
+    /// the local daemon"). Returns the session as the server now has it.
+    async fn update_session_priority(
+        &self,
+        server: &str,
+        session_id: &str,
+        priority: SessionPriority,
+    ) -> Result<Session, FleetUpstreamError> {
+        let _ = (session_id, priority);
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
     }
 
