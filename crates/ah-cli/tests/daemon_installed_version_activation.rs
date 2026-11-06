@@ -1822,6 +1822,8 @@ let
   };
   pkgs = {
     stdenv.hostPlatform.isLinux = true;
+    # The module picks the hand-over command's PATH by platform (OD-18).
+    stdenv.hostPlatform.isDarwin = false;
     agent-harbor = "/nix/store/hash-agent-harbor";
     ah = "/nix/store/hash-agent-harbor";
     nix = "/nix/store/hash-nix";

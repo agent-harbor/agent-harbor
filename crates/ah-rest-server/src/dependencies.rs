@@ -4993,6 +4993,7 @@ impl DefaultServerDependencies {
             cache_warmth,
             inbox,
             reconnect_window: Default::default(),
+            runner_builds: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(

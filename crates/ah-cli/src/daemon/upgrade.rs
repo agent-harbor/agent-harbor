@@ -135,9 +135,13 @@ pub(crate) fn spawn_activation_successor(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(runtime_gc_root) = successor.runtime_gc_root {
-        cmd.env("AH_RUNTIME_GC_ROOT", runtime_gc_root);
-    }
+    // The pin is the activation's: without one the successor has none, rather
+    // than the GC root of whatever build ran the activation (its launcher
+    // exports its own, `nix/lib/agent-harbor-wrapper.nix`).
+    match successor.runtime_gc_root {
+        Some(runtime_gc_root) => cmd.env("AH_RUNTIME_GC_ROOT", runtime_gc_root),
+        None => cmd.env_remove("AH_RUNTIME_GC_ROOT"),
+    };
     // The installed-version id names the payload in the activation store's
     // live references (`AH_RUNTIME_VERSION`, `AH_RUNNER_VERSION`). It is not
     // the daemon's payload identity: the successor computes that for its own
