@@ -1,0 +1,88 @@
+#+TITLE: The hub's REST/WebSocket listener leaves Nagle's algorithm on, so a second small terminal frame waits a round trip
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor 0.6.16-dev (the nix-store =ah= on nixos-ci-bare-004, same build as the fleet hub's pin), isolated hub
+  :area: =crates/ah-rest-server/src/server.rs= (=axum::serve= at the REST listener, the token-only session listener) and =acp/gateway.rs=; axum 0.7.9
+  :owner: webui-term (the terminal relay path); the listener code is shared, so whoever owns =ah-rest-server=
+  :requirement: operator request R26 (2026-11-05): "I can feel a slight lag when interacting with the terminal in the WebUI." The operator wants the lag found before any predictive echo masks it.
+  :END:
+
+* Observed
+
+  The hub never sets =TCP_NODELAY= on a connection it accepts.
+  =strace -f -e trace=accept4,setsockopt= on the hub shows the REST
+  listener's accepted descriptors (102 and 34 in the run) receiving no
+  =setsockopt= at all; the three =TCP_NODELAY= calls in the trace are on
+  other sockets (the client side of the executor and the fleet).
+
+  With the client one network round trip away, the second of two small
+  writes the agent makes 1 ms apart reaches the client a whole round trip
+  after the first, instead of 1 ms after it. Isolated hub, stand-in echo
+  agent (=k<n>= then 1 ms later =m<n>=), client in another network
+  namespace, =tc netem= delay each way, 150 keystrokes 120 ms apart:
+
+  | one-way delay | echo frame (RAWT) p50 | gap to second frame (RAWB) p50 / p95 |
+  | 0.25 ms | 1.3 | 1.0 / 1.2 |
+  | 2 ms (4 ms round trip, like Wi-Fi) | 4.8 | 4.0 / 4.1 |
+  | 15 ms (30 ms round trip, like NetBird) | 30.9 | 70.8 / 71.9 |
+
+  The gap should be 1 ms at every row. It equals the round trip at 4 ms and
+  is 2.3 round trips at 30 ms (the second write waits for the client's
+  delayed ACK).
+
+  The mechanism, on a minimal Python server writing =k=, sleeping 1 ms,
+  writing =m= (same namespaces, same netem):
+
+  | server socket | 2 ms one way | 15 ms one way |
+  | default (Nagle on) | gap 4.06 | gap 30.09 |
+  | =TCP_NODELAY= | gap 1.06 | gap 1.03 |
+
+  The hub's signature matches the Nagle row, and its accepted sockets carry
+  no =TCP_NODELAY=. I could not toggle the option on the hub itself: =ah=
+  re-points =LD_PRELOAD= at its own trace shim, so an interposer never
+  loaded, and building a patched hub was out of scope for a QA host. The
+  green side of the repro below therefore needs the fix.
+
+  Loopback hides it (0.97 ms gap), which is why the first measurement
+  missed it.
+
+* Why it matters for typing
+
+  A keystroke whose echo is one frame is not delayed: Nagle holds a write
+  only while earlier data is unacknowledged, and the echo is the only data.
+  The hold bites when the agent writes two frames close together: the echo
+  followed by a prompt redraw, a status line, or a burst of output. The
+  second frame then arrives one to two round trips late, and the screen
+  shows the echo and the redraw as separate steps. On a Wi-Fi LAN that is
+  about 4 ms, over NetBird about 30 to 70 ms, for every such pair, in both
+  directions of nothing else. Predictive echo would hide the first and not
+  this one.
+
+* Expected
+
+  Every connection the hub accepts for the REST, session and ACP listeners
+  has =TCP_NODELAY= set. =RAWB= p95 stays below 2.5 ms with 2 ms of delay
+  each way.
+
+  axum 0.7 has no option for it. Either move to axum 0.8 and
+  =ListenerExt::tap_io(|tcp| { let _ = tcp.set_nodelay(true); })=, or
+  accept in the server's own loop and call =set_nodelay(true)= before
+  handing the stream to hyper-util. The endpoint broker already does the
+  latter (=crates/ah-endpoint-broker/src/http.rs:188=).
+
+* Reproduction
+
+  #+begin_src sh
+  # from webui/e2e-tests/webui-term, with AH_BIN, node 22, python3, chromium,
+  # iproute2 and util-linux on PATH (no root needed)
+  ./bench_terminal_nagle.sh          # ONE_WAY_MS=2 BUDGET_MS=2.5 by default
+  #+end_src
+
+  Fails today: =RAWB p95 4.21 ms=. The script builds the network in a user
+  namespace because the fleet hosts' firewalls reject a second machine's
+  connection to an ephemeral port. A real two-host check
+  (=remote_echo_probe.mjs=, hub started with =AH_BENCH_REST_HOST= and
+  =TERMINAL_LATENCY_REMOTE_HOLD=) works wherever a port is open.
