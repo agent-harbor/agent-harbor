@@ -1661,6 +1661,43 @@ the one page that looks nothing like the product.
   a "Forgot password" flow (the hub sets passwords with `ah server set-password`,
   and the page's copy says so when the hub has none).
 
+### WSID-AREQ1: A session shows its `<host>:<name>` handle, the one agents quote `[status:proposed]`
+
+Operator decision, 2026-11-06 (ledger R32): the WebUI shows the tmux
+`host:window` slug as the session's identifier, the same string agents quote in
+terminal output. The handle itself (its grammar, its uniqueness, its
+resolution from terminal output) belongs to hub-session-identity and
+webui-term-links; this requirement is only how the WebUI shows it.
+
+- _Source:_ the page never builds a handle. It shows the string the server sends
+  on the session record as `handle` (`<host>:<name>`, for example
+  `nixos-ci-bare-001:webui-pageperf`), exactly as sent, character for
+  character: no trimming of the host, no case change. A session without one (an
+  older server, a session with no terminal) shows no handle and no placeholder;
+  the page does not fall back to the raw session id as a "handle".
+- _Task details page:_ the handle is a monospace chip in the header's info row,
+  next to the agent label, with a copy button ("Copy handle", `aria-label`
+  naming the handle) and the full handle as its text, never truncated in the
+  middle (on a phone the info row wraps, TDP-AREQ9). The page title and the
+  breadcrumb's current segment stay as they are.
+- _Session list and cards:_ the sidebar's session rows and the dashboard's
+  session cards show the handle as a second, muted monospace line under the
+  title (cards: in the meta line); a long handle truncates at its end with the
+  whole handle in the `title` attribute.
+- _Search:_ the sidebar search matches the handle (a substring of
+  `host:name`, or the `handle:` filter of the history query), so a handle
+  copied from terminal output finds its session.
+- _Test:_ `wsid_areq1_displayed_handle_equals_the_tmux_slug`. Unit/component
+  level: for a fixture whose `handle` is `host:name` the chip, the list row and
+  the card each render that exact text, and a session without `handle` renders
+  none of the three. End to end (real daemon, as in
+  `e2e_task_details_terminal_view.spec.ts`): start a session, read the tmux
+  window name the daemon created (`tmux list-windows -F '#{window_name}'` on
+  the host, joined to the host name as hub-session-identity defines it) and
+  assert the chip's text equals it.
+- _Depends on:_ the `handle` field of the session record (hub-session-identity
+  owns it; field name proposed here, to be confirmed in its spec).
+
 ### Health Page (Electron only) `(proposed)`
 
 ☐ Proposed, pending the operator. The Electron app gets a Health page that mirrors
