@@ -5,7 +5,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M2b — give the relay launch a notification socket (the launcher passes --notification-socket, the relay binds it), append TrafficSourceRecords last to both ExpectedEventRequest copies, send the declaration, the 15 s proxy reads and tunnel drains, and the final batches; M3 — the recorder writes the four traffic kinds and the monitoring record and forwards them (and the foreground LlmRequest) to the daemon; then the local capture wrapper declares too; M4 — the ux-hunt capture issue.
+  :next_steps: M2b — give the relay launch a notification socket (the launcher passes --notification-socket, the relay binds it), append TrafficSourceRecords last to both ExpectedEventRequest copies, send the declaration, the 15 s proxy reads and tunnel drains, and the final batches; M3 — the recorder writes the four traffic kinds and the monitoring record and forwards them (and the foreground LlmRequest) to the daemon; then the local capture wrapper declares too; M4 (the ux-hunt capture issue) is done.
   :last_updated: 2026-11-06
   :executive_summary: The traffic view reports per source what it found and says "no traffic" only when that is established; proxy records and relay tunnels are shown when the session's events carry them; the task page button is gray with a tooltip only for an established none; the remote proxy serves a capture session's records to its owner. The device does not deliver them yet (M2b/M3).
   :current_milestone: M2
@@ -115,18 +115,18 @@
 
 ** M4: The ux-hunt capture issue
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on:
    :END:
 
 *** Deliverables
-    - [ ] amp's recording claims capture only when a wrapper runs.
-    - [ ] A sandboxed-capture ah claude launches when capture is unavailable.
+    - [X] amp's recording claims capture only when a wrapper runs: it does; since G6 (624b2f01e) amp runs wrapped, and the test now asserts HL3's rule (claimed only when wrapped, never off beside captured requests).
+    - [X] A sandboxed-capture ah claude launches when capture is unavailable: passes on current agents, fixed between 6b0c64351b and 6e675cd94 (not bisected).
 
 *** Verification
     - test_name: amp_launch_reports_capture_capability_truthfully
       description: Existing HL3/G4 test, passing again.
-      status: failing
+      status: passing
     - test_name: sandboxed_capture_reaches_the_recorder_through_the_notification_sink
       description: Existing test, passing again.
-      status: failing
+      status: passing

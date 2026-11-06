@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
+  :resolved: 2026-11-06 (both tests pass at agents 6e675cd94 with the amp test updated to HL3's rule; see Findings)
   :recorded: 2026-11-06
   :observed_in: agent-harbor @ origin/agents 6b0c64351b (and its parent 6b0c64351b^, so not caused by the command-trace shim fork-window fix)
   :area: request capture (ah-cli launch path, llm-api-proxy wrapper, AHR monitoring capabilities, sandboxed capture notification sink)
@@ -84,3 +85,31 @@
   The commit that broke each one was not bisected. The test file last
   changed in f44c5a034c (2026-10-30); the product code under test has
   changed since.
+
+* Findings (traffic-index, 2026-11-06)
+
+** amp: the test's premise is stale, not the product
+
+   The fixture log of the failing run shows the launch itself (the stand-in's
+   last invocation) received the *captured* =AH_MONITORING_CAPABILITIES=
+   profile: =ah agent start= built the capture wrapper around amp. That is
+   intended since 624b2f01e ("Amp accounts through the remote proxy (G6)"),
+   which made =ampcode.com= a =Production= provider host in
+   =AgentSoftware::provider_model=; the same table derives the local capture
+   routes (=request_capture_default_routes_with_backend=). The test still
+   assumed =ampcode.com= was =HermeticTestOnly=.
+
+   With a wrapper the recorder attached to, =claim=true, requests=0= is the
+   truthful recording under HL3's own rule
+   (=milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org=, HL3:
+   "claimed only when wrapped, never off beside captured requests", not
+   "claimed exactly when requests were captured"), the rule the composition
+   matrix already asserts. The test now asserts that rule and that amp runs
+   wrapped; the product is unchanged.
+
+** sandboxed capture: passes on current agents
+
+   =sandboxed_capture_reaches_the_recorder_through_the_notification_sink=
+   passed at agents 6e675cd94 (and in the run of 97cf55dcb's tree) on
+   nixos-ci-bare-003. Some commit between 6b0c64351b and 6e675cd94 fixed the
+   ENOENT; it was not bisected.
