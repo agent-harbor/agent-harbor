@@ -580,12 +580,18 @@ classification in `[connector_policy]`:
    Tools that mutate external state or send outward communications are
    **structurally blocked from direct execution**. When an agent invokes a tool
    listed in `write_gated_tools`:
-   - The Connector Tool Gateway (`crates/ah-cli/src/extras/` and
-     `crates/ah-rest-server/`) validates the tool arguments against the schema.
+   - The Connector Tool Gateway (`crates/ah-cli/src/extras/gateway.rs` and
+     `crates/ah-rest-server/src/handlers/proposals.rs`) checks the tool call: it
+     must be a write-gated tool of the connector (re-evaluated by the server from
+     its own Extension store, never from the request), its arguments a JSON
+     object of at most 256 KiB, and, when the rule has an `amount_field`, the
+     field a JSON number (see [Approval Proposals](#approval-proposals)). The
+     tool's own input schema is not applied here: it is the connector's, and the
+     connector validates the call when an approval executes it.
    - It writes a deterministic Markdown proposal artifact into the configured
      `artifact_dir` (e.g., `departments/finance/outbox/refunds/prop_01J...md`)
-     containing the exact API payload, a human-readable summary/diff, the
-     requesting session ID, and the cited supporting documents.
+     containing the exact API payload, a human-readable summary, the requesting
+     session ID, and the cited supporting documents.
    - It evaluates `OrgContext::escalation_chain(approval_category)`
      (`spend.approve`, `publication.approve`, or `legal.approve`) and
      `OrgContext::spend_envelope` (when `amount_field` is present).
@@ -601,6 +607,168 @@ classification in `[connector_policy]`:
    High-risk irreversible operations (initiating bank wires, deleting production
    accounts, bulk-purging CRM contacts) are rejected at the Tool Gateway regardless
    of role grants.
+
+**A tool no tier lists fails closed.** The tiers are the consent boundary, so a
+tool the policy does not classify has no consent rule and is refused exactly like
+a forbidden one (a connector updated to expose a new write tool is blocked, not
+open, until its policy classifies it). Tool names are compared whole: a prefix, a
+different case or a trailing space matches nothing. With `forbidden_tools =
+["*"]` every tool not in `read_only_tools` is refused. The decision is the pure
+`ah_extensions::capability::evaluate_connector_tool`; where an unvalidated policy
+lists a tool in two tiers, forbidden wins.
+
+### The interceptor
+
+✓ The gateway is a stdio MCP proxy, `ah extensions connector-gateway --extension
+<NAME> -- <connector MCP server command>`
+([CLI](CLI/proposals.md#ah-extensions-connector-gateway)). The launch path wraps
+every connector's declared stdio MCP server in it (`ah` launches, and the
+server's task materialization), so the agent has no route to the connector that
+does not pass the policy:
+
+- a read-only `tools/call` is forwarded to the real server and runs;
+- a write-gated one is **not forwarded**: the gateway asks the server to hold it
+  (`POST /api/v1/proposals`) and answers the agent with the `proposal_queued`
+  result (an MCP tool result, `isError: false`);
+- a forbidden or unclassified one is refused with an MCP tool error
+  (`isError: true`); the real server never sees it.
+
+The proxy forwards its own canonical re-serialization of each message it parsed,
+never the original bytes, so a message that two JSON parsers would read
+differently (a duplicate `"method"` key) cannot pass as something else; a line
+that is not JSON is refused, a batch containing a `tools/call` is refused, and a
+`tools/call` without an id is dropped. A connector that declares an `http` or
+`sse` MCP server cannot be proxied, so launching it is **refused** rather than
+left direct. `tools/list` is not rewritten: a forbidden tool stays listed and is
+refused when called. When a launch cannot name an `ah` executable to run the
+gateway (a server binary shipped without `ah`), it is refused too
+(`AH_CONNECTOR_GATEWAY_EXE` names one explicitly).
+
+### Approval Proposals
+
+A held call is a **proposal**, `prop_<ULID>` (a 48-bit time and 80 random bits,
+so ids sort by creation and cannot be guessed).
+
+**The artifact** `<artifact_dir>/prop_<ULID>.md` is the human-readable view: a
+first-line marker (`<!-- ah-proposal v1 id=... -->`), a field table (proposal,
+connector and department, tool, approval category, amount and the field it came
+from, requesting session, creation time, idempotency key), the summary (one
+deterministic sentence: the tool, the connector, the argument count and the
+amount), the **exact payload** as a JSON block, the approval routing, and the
+cited supporting documents. Every value is a code span or sits inside a fence
+longer than any backtick run it contains, so an argument cannot inject Markdown
+structure into the page an approver reads. It holds the call's own arguments (the
+spec's "exact API payload") and nothing else the agent did not put there: the
+gateway never holds a credential. The write is confined to the workspace through
+a held directory handle (a symlink an agent plants in the outbox that leads
+outside is refused, not followed), atomic (a temporary file published with a hard
+link, so a reader sees no artifact or a whole one and a name is never
+overwritten), and a ledger failure removes it. `## Decision`, `## Escalation` and
+`## Execution receipt` sections are **appended** (a single write and an `fsync`),
+only to the regular file whose first line is this proposal's marker, never
+through a symlink.
+
+**The ledger is what runs.** The workspace is writable by the requesting agent,
+so the artifact cannot be authoritative: an agent that edited its pending
+proposal's payload after the approver was notified would change what is approved.
+The server therefore records every proposal in its own **proposal ledger**
+(`connector-proposals/` beside its database, one JSON file per proposal, written
+atomically and changed only under a per-proposal lock) and an approval executes
+the call recorded there. The directory is in the set every sandbox hides
+(`ah_domain_types::agent_harbor_state`).
+
+**Amounts.** With an `amount_field` (`$.amount_usd`) the field must be a JSON
+**number** between 0 and 10^12 in the arguments: a missing field, `null`, a
+string (`"150"`), a boolean, a negative or non-finite number refuses the call
+(nothing is written, nothing recorded). The amount is in USD, as the field's name
+says.
+
+**Routing.** `OrgContext::escalation_levels(category)` gives the chain as an
+ordered list of levels, each a role and the people holding it. With an amount, a
+person _covers_ it when their spend envelope does (`MonthlyUsd::covers`, the
+per-request ceiling: [Organizational Context](Organizational-Context.md#escalation-and-spend-envelope-consumption)
+defers cumulative tracking, and no second spend engine is built here), and a role
+nobody holds yet covers it when its own `[spend]` envelope does. The proposal is
+routed to the **first level with an approver who covers it**: an amount over the
+first role's envelope goes straight to the next level instead of waiting on
+someone who could not approve it. A category with no chain routes to the people
+holding its grant. The route is recorded (`routing.outcome`: `unrestricted` for a
+solo workspace, `routed`, `envelope_exhausted` when people exist but no envelope
+covers the amount, `no_approver`); in the last two the proposal is still held and
+the people the chain names are told, and nobody can approve it until the org
+changes (rejecting still works).
+
+**The notification.** One `DraftApproval` notice per covering person with an
+account (`ah_user_ids`); a person with no account, and a role nobody holds, is
+notified by role; a solo workspace by the fixed `session_approver` role. The
+notice carries the proposal id, tool, category, amount, department, artifact
+path and the whole chain, is correlated by the proposal id, and has a stable
+idempotency key per proposal, level and recipient. Its trust is `external`: the
+payload is the agent's. It is published through the server's notification router
+(the same seam the moderated-driving queue uses); with no notification store (the
+OSS default) the proposal is still listed and decidable, and nothing is pushed.
+
+**Who may decide.** Authorization is checked against the org context **as it is
+at decision time**. A person in the category's chain, or holding its grant, may
+approve or reject; approving a proposal with an amount also needs the person's
+own envelope to cover it; rejecting needs no envelope (declining a spend is not a
+spend). A principal bound to nobody decides nothing in a restricted org. A solo
+workspace (no `[org]` sections) is unrestricted, and so is the **local owner**: an
+unauthenticated caller on the single-user default tenant **that presents the
+local approver credential**. Unauthenticated alone is not the owner, because the
+requesting agent reaches the same API unauthenticated and the write gate exists
+to stop it performing the effect itself. The credential is `approver.token` in
+the proposal ledger directory (owner-only, 244 random bits, created on first use,
+never overwritten), sent as the `X-AH-Proposal-Approver` header and compared in
+constant time; `ah proposals approve|reject` reads it from the ledger directory,
+which every sandbox hides, so a sandboxed agent can neither read it nor, through
+`ah`, present it. A decision from an unauthenticated caller without it is `403`
+and changes nothing; a signed-in principal is checked against the org chain as
+above and needs no credential. A malformed org configuration refuses the
+decision (fail closed). _(Agent-proposed amendment, pending human review.)_
+
+**Escalation, not approval.** An approval over the caller's envelope is refused
+(`403`), recorded on the proposal (`escalations[]` and an `## Escalation`
+section) and a `DraftApproval` notice goes to the next chain level whose envelope
+covers the amount. Repeated attempts by one person record once.
+
+**Execution.** Approval is one locked transition in the ledger that both records
+the decision and **claims the effect**, so of two concurrent approvals exactly one
+wins and the other finds the proposal decided. The held call is then performed by
+the server's shared operation executor's integration-effect path
+(`crates/ah-rest-server/src/operation_effects.rs`, `Graph-Workflows.md` GW2): the
+operator registers an integration action under the **tool's name**
+(`[operations.integration-actions."stripe.refunds.create"]`; the action's URL is
+the connector's streamable-HTTP MCP endpoint), and the request is the MCP
+`tools/call` JSON-RPC with the proposal id as the idempotency key (the same on
+every attempt) in the action's idempotency header. A payload cannot choose its
+target or credential; redirects are never followed; an approval whose tool has no
+registered action is refused (`422`) before anything is claimed. A 2xx answer
+whose body reports a tool failure (a JSON-RPC `error`, or `isError: true`) is a
+failed effect, not a performed one. Outcomes:
+
+| Outcome            | Receipt `outcome`  | State                                      |
+| ------------------ | ------------------ | ------------------------------------------ |
+| 2xx, tool ok       | `effect_performed` | `executed`: the effect happened once       |
+| answered otherwise | `execution_failed` | `failed`, not retryable, never re-sent     |
+| never connected    | `dispatch_failed`  | `failed`, retryable: approving again sends |
+| no answer          | -                  | recovered below, else `ambiguous`          |
+
+A lost answer is recovered only as the registration allows: re-sent under the same
+key to an `idempotent` receiver (at most three sends), or looked up through its
+`reconcile-url` and, if it did not happen, sent again; otherwise the effect is
+`ambiguous` and **is not re-sent**, because that could do it twice. Approving an
+approved proposal again resumes only an unfinished effect (a send that never left,
+an ambiguous or a lapsed claim, which goes through the same recovery rules first);
+an **executed** proposal refuses the replay (`409`) and nothing is sent.
+
+**Scope.** Proposals are a single-operator feature (a multi-tenant server answers
+`404`): the integration action is the operator's own, with the operator's
+credentials. The executor path is the integration-effect function, not a task
+`integration` operation: a direct launch (`ah claude --with stripe-finance`) has
+no task to hold an operation, and a proposal's durable record is the ledger. The
+effect's durable record in `task_operations` (the GW2 operation log) is therefore
+not written for a proposal.
 
 ## Catalog of Built-In Department SaaS Connectors
 
@@ -703,9 +871,12 @@ the built-ins) and the same expansion
    member was removed with `--without`.
 4. **Materialization.** The effective connector's skills, MCP servers and
    credential declarations are materialized exactly as for any Extension.
-   Enforcement of its `[connector_policy]` (egress lock, secret shielding, the
-   tool gateway and proposals) is delivered by later milestones (M2, M3); until
-   then the policy is validated and carried, not enforced.
+   ✓ The **tool gateway and proposals are enforced at launch** (M3): a connector's
+   stdio MCP server is launched behind `ah extensions connector-gateway`, and a
+   connector server that cannot be proxied (`http`/`sse`) refuses the launch. The
+   egress lock and secret shielding of the connector's policy are delivered by M2
+   as libraries and are not yet active in a running session (see "Delivered by M2,
+   and what is not").
 
 The connector and preset Extensions themselves are packaged by M4-M6; before
 that, `--with <connector>` works for any installed Extension of those
@@ -736,11 +907,13 @@ categories.
 - [Credentials Management](Credentials-Management.md) — `ah credentials add --service` vault storage and encryption
 - [Outbound Secret Shielding](Outbound-Secret-Shielding.md) — reversible PII/secret tokenization in the MITM proxy
 - [Trigger Bindings](Trigger-Bindings.md) — inbound webhook verification and polling cursors
+- [CLI: Proposals](CLI/proposals.md) and [REST: Proposals](REST-Service/API.md#proposals-write-gated-connector-tool-calls) — listing, showing, approving and rejecting held calls; the connector gateway
+- [Graph Workflows](Graph-Workflows.md) — the shared operation executor's integration-effect path an approval runs the held call through
 - [Accounting-Operations](../ah-lib/skills/Accounting-Operations.md) & [Marketing-Operations](../ah-lib/skills/Marketing-Operations.md) — department operating loops
 
 ## Implementation
 
-Delivered so far (M0 to M2; the tool gateway, proposals, triggers and the
+Delivered so far (M0 to M3; the triggers and the
 packaged connectors are later milestones):
 
 - Manifest schema, validation and `--with` selection: [`crates/ah-extensions/src/schema.rs`](../crates/ah-extensions/src/schema.rs), [`crates/ah-extensions/src/with_selection.rs`](../crates/ah-extensions/src/with_selection.rs)
@@ -748,9 +921,17 @@ packaged connectors are later milestones):
 - OAuth sign-in, the sealed bundle and the broker hand-off: [`crates/ah-cli/src/credentials/service_oauth.rs`](../crates/ah-cli/src/credentials/service_oauth.rs), [`crates/ah-cli/src/credentials/service_credentials.rs`](../crates/ah-cli/src/credentials/service_credentials.rs)
 - Destination lock: [`crates/ah-credential-broker/src/destination.rs`](../crates/ah-credential-broker/src/destination.rs); placeholder substitution and refresh: [`crates/ah-credential-broker/src/relay.rs`](../crates/ah-credential-broker/src/relay.rs)
 - Shield registry and tokenizer: [`crates/ah-active-proxy/src/shield/`](../crates/ah-active-proxy/src/shield/)
+- Tool-tier decision and dispatcher: [`crates/ah-extensions/src/capability.rs`](../crates/ah-extensions/src/capability.rs) (`evaluate_connector_tool`, `dispatch_connector_tool`)
+- Proposals (artifact, ledger, routing, authority, state machine): [`crates/ah-extensions/src/proposal/`](../crates/ah-extensions/src/proposal/); escalation levels: [`crates/ah-org-context/src/lib.rs`](../crates/ah-org-context/src/lib.rs) (`OrgContext::escalation_levels`)
+- Gateway endpoint, ledger reads and approve/reject with execution: [`crates/ah-rest-server/src/handlers/proposals.rs`](../crates/ah-rest-server/src/handlers/proposals.rs); the shared effect executor: [`crates/ah-rest-server/src/operation_effects.rs`](../crates/ah-rest-server/src/operation_effects.rs)
+- The stdio interceptor and `ah proposals`: [`crates/ah-cli/src/extras/gateway.rs`](../crates/ah-cli/src/extras/gateway.rs), [`crates/ah-cli/src/proposals_cmd.rs`](../crates/ah-cli/src/proposals_cmd.rs); launch wiring: [`crates/ah-extensions/src/gateway_launch.rs`](../crates/ah-extensions/src/gateway_launch.rs)
 
 ## Key Integration Tests
 
 - [`service_credentials.rs`](../crates/ah-cli/src/credentials/service_credentials.rs) `test_service_credential_oauth_bundle_seals_and_refreshes_in_broker`: PKCE sign-in against a loopback mock issuer, sealing, out-of-process refresh of an expired token with rotation re-sealed, and no refresh token in anything the sandbox is given
 - [`destination.rs`](../crates/ah-credential-broker/src/destination.rs) `test_egress_broker_refuses_credential_substitution_on_non_allowlisted_host`, and the SNI/Host, case, trailing-dot, punycode, userinfo and redirect tables beside it
 - [`escape.rs`](../crates/ah-credential-broker/src/escape.rs) `test_department_shield_patterns_tokenize_iban_ein_and_crm_pii`: department data is tokenized before the outbound LLM request and cannot be rehydrated in a `third_party_no_store` session
+- [`capability.rs`](../crates/ah-extensions/src/capability.rs) `test_connector_gateway_allows_read_only_and_rejects_forbidden_tools`: against a local stub MCP server, read-only tools reach the connector and forbidden, unclassified and write-gated ones never do
+- [`lib.rs`](../crates/ah-org-context/src/lib.rs) `test_write_gated_tool_creates_proposal_artifact_and_routes_to_escalation_chain`: a held refund and a CMS post write their artifacts under `departments/<dept>/outbox/`, check the role spend envelope, escalate past an envelope to the next chain level and notify the chain, with the connector never called
+- [`workspace_cmd.rs`](../crates/ah-cli/src/workspace_cmd.rs) `test_approving_proposal_executes_effect_once_with_idempotency_receipt`: `ah proposals approve` executes the held call once under the proposal id, appends the receipt, and refuses a replay
+- [`connector_gateway_cli.rs`](../crates/ah-cli/tests/connector_gateway_cli.rs) `e2e_gateway_holds_write_calls_and_proposals_approve_runs_them_once`: the same through the `ah` binary, with the stdio gateway in front of a stand-in MCP server
