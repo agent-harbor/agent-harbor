@@ -522,6 +522,8 @@ Companion initiatives are tracked in [[file:2026-10-22-Workspace-Templates-and-O
 
    *Scope split (2026-11-05, operator request):* the Review Sidebar part of FM5 (the `ReviewRecord` derivation, the `GET /api/v1/tasks/{id}/review-record` data path, the `ReviewSidebar` WebUI tab set, and the TUI view of the same record) is owned by the review-sidebar fleet session under `agent-upgrades`. `fm-mgr` keeps the Fork-to-Distill half (`ManagerSituation::DistillOperatorMessage`, `crates/ah-manager-agent/src/distill.rs`, and the `[manager_agent.distillation]` routing) and its verification item. Each item below names its owner where the split applies. Fork-to-Distill is not in scope for the review-sidebar session.
 
+   *Review-sidebar progress (2026-11-06):* commit `43414d4a043` (on `agents`) adds the `ReviewRecord` derivation in `crates/ah-rest-server/src/review_record.rs`: path categories, wide-blast-radius files, and the AREQ card diff, with 11 passing unit tests. It covers the data half only. The milestone-parser extension, the review-record endpoint, the git mutations (revert, request-changes, reopen) and `ReviewSidebar.tsx` are not started, so their deliverable boxes stay open. Spec: `specs/Task-Details-Review-Sidebar.md`. Milestone: `milestones/Task-Details-Review-Sidebar.milestones.org` (RS1 done, RS2–RS4 planned).
+
 *** Spec Changes
     - =specs/Manager-Agent.md= (`FM-AREQ7`, `FM-AREQ11`, `§Capturing Operator Statements (Fork-to-Distill)`, `§Post-Hoc Review Sidebar`)
     - =specs/Milestones-Execution.md= (`§Milestone Review Record and Post-Hoc Review Sidebar`)

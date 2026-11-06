@@ -465,6 +465,25 @@ stores, above all the sessions list, alive.
   navigation in total, no aborted list read caused by navigation, and the full
   list in the sidebar on the first frame after each press.
 
+_The page never waits on the session list._ A standalone session route reads
+the session list only to draw the session's descendants (the session selector
+and the leaf to focus). That read is not on the path to the first render: the
+page renders from `GET /sessions/{id}` alone, and the list fills the
+descendants in when it returns. On macOS the 200-session list took 9.4 s
+(the daemon ran `ps` once per session; fixed daemon-side) while the session
+arrived in 0.2 s, and the page showed nothing meanwhile. Observed: a component
+test holds the list read open and asserts the header is on screen, then
+releases it and asserts the page did not blank; a second test clicks the page
+before releasing a list that has a descendant and asserts the descendant is
+never read. When the session has
+descendants, the late list moves focus to the leaf, as it always did, but now
+behind the page that is already shown, and only if the operator has not acted
+yet. Once they have clicked, pressed a key, scrolled, set a branch point,
+started a timeline seek or chosen a session, focus stays on the session they
+are looking at and nothing they did is reset; the late list still fills the
+selector in. The choice lasts for that route id. A refetch of the task's sessions keeps
+the graph already drawn while the list is read again.
+
 ### TDP-AREQ15: No infinite animation runs while the terminal is shown
 
 ☐ Planned (the page's own animations are stopped; the terminal cursor is the

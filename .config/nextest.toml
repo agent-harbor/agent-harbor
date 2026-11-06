@@ -159,10 +159,15 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 # `ah-safety-harness` itself now needs the shim: layer 3 of
 # specs/Agent-Safety-Prompts.md § Testing is the exec-time veto refusing the
 # session's enforcement canary, which only the real `LD_PRELOAD` artifact can
-# do. So does M-S4's layered scenario test, which establishes all seven layers,
-# and the shim's descriptor-ownership and fork-exec-window tests, which run a
-# program under it.
-filter = 'binary(exec_check) | binary(recorder_fd_ownership) | binary(fork_exec_window) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered)'
+# do. So do M-S4's layered scenario test, which establishes all seven layers,
+# do. So do M-S4's layered scenario test, which establishes all seven layers,
+# the shim's descriptor-ownership, fork-exec-window and signal-context tests,
+# which run a program under it, the ssh regression in
+# ah-command-trace-e2e-tests, which runs ssh under it, and ah-cli's
+# recorded-session tests, whose agents run under it.
+# So does the shim's child-preload test, which checks what a child started
+# under it gets.
+filter = 'binary(exec_check) | binary(recorder_fd_ownership) | binary(fork_exec_window) | binary(signal_context_wait) | binary(child_preload_preservation) | binary(ssh_under_the_shim) | binary(recorder_terminal_input_e2e) | binary(enforcement_self_test) | package(=ah-safety-harness) | binary(claude_safety_prompts_layered)'
 setup = 'build-cmdtrace-shim'
 
 # ── standalone CLI binaries (ah-cli parity tests) ────────────────────────

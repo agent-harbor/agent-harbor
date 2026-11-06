@@ -1109,13 +1109,15 @@ enum Commands {
         /// this remote proxy (`https://` origin) with the device credential,
         /// and tunnel every other target locally. The trust variables point at
         /// `--remote-proxy-ca`. Every local-interception option is refused
-        /// with it.
+        /// with it. `--notification-socket` and `--notification-sink` are
+        /// not interception: with them the relay reports the session's
+        /// traffic sources to its recorder (specs/LLM-Traffic-Sources.md).
         #[arg(
             long = "remote-proxy",
             value_name = "URL",
             requires_all = ["remote_proxy_ca", "remote_proxy_ca_sha256", "remote_proxy_credential_fifo"],
             conflicts_with_all = [
-                "origins", "routes", "upstream_ca_cert", "disable_http2", "notification_socket",
+                "origins", "routes", "upstream_ca_cert", "disable_http2",
                 "shim", "node_connect_shim", "native_hide_preload_skip_count",
                 "populate_command_allowlist", "secret_shield_mode", "shield_secret", "shield_from",
                 "shield_env", "agent", "agent_version", "request_log", "plaintext_artifacts",
@@ -1562,6 +1564,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let exit_code = run_remote_relay_launch(
                     RemoteRelayCliArgs {
                         remote_proxy,
+                        notification_socket: notification_socket.clone(),
+                        notification_sink: notification_sink.clone(),
                         ca: remote_proxy_ca,
                         ca_sha256: remote_proxy_ca_sha256,
                         credential_fifo: remote_proxy_credential_fifo,
@@ -2732,6 +2736,11 @@ async fn load_device_ca(
 /// The `--remote-proxy*` options of `raw-tls-mitm-launch`.
 struct RemoteRelayCliArgs {
     remote_proxy: String,
+    /// `--notification-socket`: where the recorder connects for the
+    /// session's traffic records (specs/LLM-Traffic-Sources.md).
+    notification_socket: Option<PathBuf>,
+    /// `--notification-sink`: the recorder's listener, for a sandboxed relay.
+    notification_sink: Option<PathBuf>,
     ca: Option<PathBuf>,
     ca_sha256: Option<String>,
     credential_fifo: Option<PathBuf>,
@@ -2891,6 +2900,8 @@ async fn run_remote_relay_launch(
         strip_cmdtrace_skip_guard,
         session_hosts: args.session_hosts,
         credential_shim,
+        notification_socket: args.notification_socket,
+        notification_sink: args.notification_sink,
         command,
     })
     .await?;

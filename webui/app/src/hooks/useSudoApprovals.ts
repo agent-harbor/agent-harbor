@@ -23,6 +23,12 @@
  */
 
 import { createSignal, onCleanup, onMount, type Accessor } from 'solid-js';
+import {
+  POLL_HIDDEN_MS,
+  APPROVAL_POLL_IDLE_MS,
+  startBackedOffPoll,
+  type BackedOffPoll,
+} from '../lib/backed-off-poll';
 import { apiClient } from '~/lib/api';
 import { SudoApprovalVM } from '~/viewmodel/sudo-approval-vm';
 import type { ResolveSudoApprovalRequest, SudoApproval } from '@agent-harbor/rest-client';
@@ -152,25 +158,26 @@ export function useSudoApprovals(opts: UseSudoApprovalsOptions): UseSudoApproval
     }
   }
 
-  let pollTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function schedulePoll(): void {
-    if (pollMs === 0) return;
-    if (pollTimer) clearTimeout(pollTimer);
-    pollTimer = setTimeout(async () => {
-      await refresh();
-      schedulePoll();
-    }, pollMs);
-  }
+  let poller: BackedOffPoll | undefined;
 
   onMount(() => {
-    void refresh();
-    schedulePoll();
+    if (pollMs === 0) {
+      void refresh();
+      return;
+    }
+    // Polls at once, then backs off while nothing is pending (PLB-AREQ10).
+    poller = startBackedOffPoll({
+      poll: async () => {
+        await refresh();
+        return hasPending() ? 'busy' : 'quiet';
+      },
+      activeMs: pollMs,
+      idleMs: APPROVAL_POLL_IDLE_MS,
+      hiddenMs: POLL_HIDDEN_MS,
+    });
   });
 
-  onCleanup(() => {
-    if (pollTimer) clearTimeout(pollTimer);
-  });
+  onCleanup(() => poller?.stop());
 
   return {
     vm,

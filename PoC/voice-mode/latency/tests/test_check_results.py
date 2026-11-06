@@ -348,6 +348,36 @@ def test_a_comparison_passes_and_reports_each_case(compared, capsys):
     assert "Cases left out of this session (4)" in md and "settings {" in md and "started 2026-11-02T20:59:32Z" in md
 
 
+def test_the_markdown_gives_the_exclusion_reason_even_with_rejected_runs(tmp_path):
+    """A rejected attempt's reason must not replace the exclusion's `why` in
+    the markdown (the 2026-11-06 m1-mini export printed "Why: talker host
+    load after 24.69 > 24.00" while its JSON had the real reason)."""
+    out = tmp_path / "m3-cache"
+    js = m3_export(tmp_path)
+    name = f"{M3_STAMP}-baseline-base-question-r1"
+    report = json.loads((out / "runs" / f"{name}.json").read_text())
+    report["bench"].update(accepted=False, rejected=["talker host load after 24.69 > 24.00"])
+    (out / "runs" / "rejected").mkdir()
+    (out / "runs" / "rejected" / f"{name}-a1.json").write_text(json.dumps(report))
+    excluded = [tuple(c.split("/")) for c in EIGHT_K]
+    excluded = [(p, "" if v == "base" else v, u) for p, v, u in excluded]
+    md, js = bench.export(out, M3_STAMP, js.with_suffix(""), guard.IdleThreshold(), excluded, WHY)
+    text = Path(md).read_text()
+    assert "- talker host load after N > N: 1" in text
+    assert f". Why: {WHY}" in text and "Why: talker host load" not in text
+    assert json.loads(Path(js).read_text())["excluded"]["why"] == WHY
+
+
+def test_a_comparison_fails_when_its_markdown_gives_another_exclusion_reason(compared, capsys):
+    """The checker catches the markdown that defect wrote: its "Why:" is not
+    the reason the JSON records."""
+    new, old, readme, talker_readme = compared
+    md = new.with_suffix(".md")
+    md.write_text(md.read_text().replace(f"Why: {WHY}", "Why: talker host load after 24.69 > 24.00"))
+    assert compare(new, old, readme, talker_readme) == 1
+    assert "does not give the recorded reason for the cases left out" in capsys.readouterr().out
+
+
 def _silence_not_shorter(tmp_path):
     return m3_export(tmp_path, silence={"vad/vad0.4-smart/smalltalk": 0.30})
 

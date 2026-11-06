@@ -14,6 +14,8 @@
  * browser reports `isSecureContext`, and the hub's RP origin is `https`.
  */
 
+import { throttledMessage } from './password-sign-in';
+
 /** Which sign-in methods the hub offers (`GET`, no session needed). */
 export const SIGN_IN_METHODS_ROUTE = '/api/v1/auth/webui/sign-in';
 /** A fresh challenge for a passkey sign-in. */
@@ -35,6 +37,12 @@ export interface SignInMethods {
   passkey: boolean;
   /** Whether a passkey can be enrolled (a relying party is configured). */
   enrol: boolean;
+  /**
+   * Whether the server is a single-user hub that requires sign-in (REST
+   * authentication configured), so a page visited signed out goes to sign-in
+   * (`specs/WebUI-PRD.md`, WSIGN-AREQ1). `false` when an older hub omits it.
+   */
+  required: boolean;
 }
 
 /** What a passkey step came to. */
@@ -102,6 +110,7 @@ export async function fetchSignInMethods(): Promise<SignInMethods> {
     password: body.password === true,
     passkey: body.passkey === true,
     enrol: body.enrol === true,
+    required: body.required === true,
   };
 }
 
@@ -139,10 +148,15 @@ function credentialsApi(): CredentialsApi | undefined {
 
 /**
  * Sign in with a passkey. `ticket` is the sign-in ticket the password step
- * returned, when both factors are required. Returns the outcome; never the
+ * returned, when both factors are required. `keepSignedIn` asks for the long
+ * session (WSIGN-AREQ4) and is sent only when `true`; with a ticket the hub uses
+ * the choice the password step recorded. Returns the outcome; never the
  * assertion.
  */
-export async function signInWithPasskey(ticket?: string): Promise<PasskeyOutcome> {
+export async function signInWithPasskey(
+  ticket?: string,
+  keepSignedIn = false,
+): Promise<PasskeyOutcome> {
   const options = await fetch(PASSKEY_SIGN_IN_OPTIONS_ROUTE, {
     method: 'POST',
     credentials: 'same-origin',
@@ -200,6 +214,9 @@ export async function signInWithPasskey(ticket?: string): Promise<PasskeyOutcome
   };
   if (ticket !== undefined) {
     body['ticket'] = ticket;
+  }
+  if (keepSignedIn) {
+    body['keepSignedIn'] = true;
   }
   const response = await fetch(PASSKEY_SIGN_IN_ROUTE, {
     method: 'POST',
@@ -319,7 +336,7 @@ export function passkeyMessage(outcome: PasskeyOutcome): string {
     case 'cancelled':
       return 'The passkey prompt was closed. Try again to sign in with your passkey.';
     case 'throttled':
-      return `Too many attempts. Wait ${outcome.retryAfterSeconds} seconds and try again.`;
+      return throttledMessage(outcome.retryAfterSeconds);
     case 'not-offered':
       return 'Passkey sign-in is not offered by this hub.';
     case 'failed':

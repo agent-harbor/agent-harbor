@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-11-05; the first and second suggested directions combined; the residual hazards under "Remaining" stay open)
   :recorded: 2026-11-04
   :observed_in: nixos-ci-bare-003, recorded agent sessions on ah 03fbvq7y (=LD_PRELOAD=…/03fbvq7y…-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so=); the code path is unchanged at agents @ 016571ce0
   :area: =crates/ah-command-trace-shim/src/posix.rs= (=my_waitpid=, =process_wait_result=, =send_command_end=, =with_client=, =build_self_command_start=); =scripts/run-test-suite.sh= (cleanup helpers run with =|| true=)
@@ -94,3 +94,144 @@
     report the same glibc assertion in test binaries with no root cause.
     Those tests were also run under a recorded session, so this may be the
     same cause; that is not verified.
+
+* Cause
+
+  Confirmed on nixos-ci-bare-002 on 2026-11-05. The wait hooks
+  (=my_waitpid=, =my_wait=, =my_wait4=, =my_waitid=) reported a reaped child
+  through =process_wait_result= → =unregister_spawned_child= →
+  =send_command_end= → =with_client=. Every step of that is unsafe in a
+  signal handler:
+
+  - =SPAWNED_CHILDREN= was a =Mutex<HashMap>=; the =fork= hook inserted into
+    it (allocating) and the wait hook removed from it.
+  - =with_client= reads the socket path out of the shim state, which clones
+    a =String= (=shim_socket_path=, the frame seen in today's cores), and on
+    a thread or forked child without a connection it connects, builds the
+    =ClientConfig= (=current_exe=) and self-reports a =CommandStart=
+    (=build_self_command_start= reads argv and the whole environment).
+  - The frame itself is encoded into a =Vec= (=encode_ssz=).
+
+  bash reaps from its =SIGCHLD= handler, so whenever the signal arrived while
+  bash was inside =malloc=/=free= the shim re-entered the allocator. bash is
+  single-threaded, so glibc takes no arena lock and the second entry corrupts
+  the heap instead of deadlocking: glibc aborts at once (=sysmalloc=
+  assertion, =malloc(): unaligned fastbin chunk=, …), or bash runs on with a
+  corrupted heap and aborts later in a plain allocation.
+
+  Live cores on nixos-ci-bare-002 from other sessions' =run-test-suite.sh=
+  runs today show both forms in the same scripts. A sample of 25 of the 259
+  bash cores of the last 24 hours: all 25 have =libah_command_trace_shim.so=
+  mapped; 6 have the shim on the stack under =sigchld_handler= (=sysmalloc=
+  or =_int_malloc= under =shim_socket_path= or =build_self_command_start=);
+  the other 19 abort later, in =unlink_chunk=/=malloc_consolidate= under
+  bash's own =xmalloc=/=xrealloc=, 9 of them in =maybe_make_export_env= or
+  =dispose_temporary_env=.
+
+  =stackable-hooks= skips the hook chain while a hook is already running on
+  the thread (=HOOK_DEPTH=), so a signal that interrupts a hook calls the real
+  =waitpid= directly. That is why only signals landing in the program's own
+  code (bash's allocator) do harm.
+
+* Fix
+
+  Spec: [[file:../specs/Command-Execution-Tracing.md][Command-Execution-Tracing.md]]
+  § "8. Signal-context safety". The rule is that a hook on an
+  async-signal-safe function does no heap allocation, takes no blocking lock,
+  makes no lazy connection and reads no environment on any path a signal
+  handler can reach.
+
+  - =crates/ah-command-trace-shim/src/signal_safe.rs= (new). =ChildTable= is
+    a fixed table of 4096 atomic slots (pid, start time). It replaces
+    =SPAWNED_CHILDREN='s locked map and is claimed and freed by
+    compare-and-swap. =PendingEnds= is a fixed, lock-free set of 256
+    =CommandEnd= slots tagged with the queuing process. =write_frame= writes
+    one stack-built frame with the =write= system call, retries =EINTR= and
+    short writes, preserves =errno=, and says whether a failure tore the
+    frame.
+  - =ah-command-trace-proto=: =CommandEnd::encode_request_frame= builds the
+    complete length-prefixed frame (29 bytes) on the stack, byte-for-byte the
+    SSZ encoding.
+  - =posix.rs=. The wait hooks go through =queue_command_end=: they take the
+    child from the table, queue the end, then flush the queue over the
+    connection the calling thread already has, and only when no trace
+    operation is in progress on the thread (=IN_TRACE=). =_exit= flushes the
+    queue the same way and then sends its own end over that connection or
+    drops it (=send_self_end_signal_safe=); it never queues it, because
+    nothing would drain it and in a =vfork= child the queue is the parent's
+    memory. None of them calls =with_client=, and each restores =errno=
+    (=ErrnoGuard=). A thread first touches its =CLIENT= slot only in
+    =with_client= (=CLIENT_TOUCHED=), because that first access registers a
+    TLS destructor, which allocates. An end that cannot be sent there stays
+    queued. =with_client= on any thread of the process drains the queue
+    before its own event, and the =exit= hook is one such event. A torn frame
+    marks the connection broken; the next =with_client= drops it and
+    reconnects, and the end is sent again. The =fork= hook clears the child's
+    inherited table and queue.
+  - =close=, =dup=, =dup2=, =dup3= and =fcntl= update the stdout/stderr table
+    with =try_lock= instead of =lock=. Before, a handler that interrupted the
+    thread while it held the state mutex would wait on itself forever. They
+    insert only while the table, now created with capacity 64
+    (=core::FD_TABLE_CAPACITY=), needs no allocation.
+
+  What changes in behaviour: an end reaped on a thread with no connection of
+  its own, or in a forked child before it traced anything, is sent with the
+  process's next trace event instead of at once. =_exit= on a thread with no
+  connection no longer connects to self-report; its parent's wait hook still
+  reports that process's end.
+
+* Tests
+
+  - =crates/ah-command-trace-shim/tests/signal_context_wait.rs=, added to
+    the =build-cmdtrace-shim= setup filter in =.config/nextest.toml=:
+    - =a_sigchld_handler_that_reaps_children_never_corrupts_the_heap=. A
+      single-threaded program under the shim with a live =TestServer= reaps
+      with =waitpid(-1, WNOHANG)= from a =SIGCHLD= handler. Its main loop only
+      allocates, grows and frees. It forks 3000 children (=SIGCHLD= blocked
+      across =fork=, as bash does), and each exits with its own code. The test
+      asserts a clean exit, and that every child has a =CommandEnd= with its
+      exit code. Against the unfixed shim it failed 20 of 20 runs, all with
+      =SIGABRT= (=corrupted double-linked list=, =malloc(): unsorted double
+      linked list corrupted=, =malloc_consolidate(): unaligned fastbin chunk
+      detected=, …). With the fix it passed 20 of 20.
+    - =bash_reaping_process_substitutions_under_a_live_recorder_does_not_abort=
+      runs this issue's reproduction with bash 5.3p9: 3000 =mapfile < <(printf
+      …)= iterations. Unfixed it failed 4 of 6 runs (=SIGABRT= ×3, =SIGSEGV=
+      ×1). With the fix it passed 10 of 10.
+  - Unit tests in =signal_safe.rs= cover the child table (collisions, holes,
+    recycled pids, a full table, =clear=), the end queue (owner filtering, a
+    refused send stays queued, a full queue counts its drops) and
+    =write_frame= over a socket pair. In =ah-command-trace-proto=,
+    =command_end_frame_matches_the_ssz_encoding= checks the stack-built frame
+    against the derived encoding.
+
+* Remaining (not fixed here)
+
+  - =write=, =writev= and =sendmsg= on a traced stdout/stderr descriptor still
+    build a =CommandChunk= on the heap and may connect. A program that writes
+    to stdout or stderr from a signal handler (Rust's stack-overflow message,
+    Python's =faulthandler=, a C handler printing a diagnostic) can still be
+    corrupted. A fix needs an allocation-free chunk encoder (the SSZ variable
+    fields and =Option= offset written into a stack header, followed by the
+    caller's buffer with =writev=), queued the same way.
+  - The =exec= family's hooks (=execve= is async-signal-safe) still allocate
+    while they rewrite argv and the environment and send =CommandStart=. That
+    is also the hazard in a child forked from a multithreaded parent.
+  - =exit= keeps its ordinary path. It is not async-signal-safe, but programs
+    do call it from handlers.
+  - =stackable-hooks= resolves each hook's real function lazily, with
+    =dlsym(RTLD_NEXT)=, on the first call. For bash the first =waitpid= is
+    often the one in its =SIGCHLD= handler. Resolving the hooks in the
+    constructor would close this. It was left out because it belongs in
+    =stackable-hooks=' =ld_preload.rs= macro.
+  - A wait call made while another hook is running on the thread (a signal
+    interrupting a hook) bypasses the hook chain (=HOOK_DEPTH=). That child's
+    end is never reported by the parent, and its table entry stays until the
+    pid is reused.
+  - A child that ends and is reaped from a =SIGCHLD= handler between =fork=
+    returning and the =fork= hook registering it is not reported, and leaves
+    a table entry until its pid is reused. bash blocks =SIGCHLD= across
+    =fork=, so it is not exposed; a program that does not is.
+  - The 0.6.16 shim that sessions preload keeps crashing bash until a release
+    with this fix is installed.
+

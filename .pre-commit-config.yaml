@@ -528,7 +528,10 @@ repos:
       # staged paths belong to plus their reverse dependencies in the
       # workspace, chosen by scripts/hooks/clippy-scope.py, which falls back
       # to the whole workspace for paths that affect every crate. Pre-push
-      # (`clippy-workspace`) and CI lint the whole workspace.
+      # (`clippy-workspace`) lints the whole workspace, except that a retry
+      # of a tree that passed, or of its clean merge with the remote tip,
+      # reuses that pass (scripts/hooks/clippy-push-gate.py). CI lints the
+      # whole workspace.
       # docs/contributors/how-to-fix-pre-commit-issues.md states the rule.
       - id: clippy
         name: clippy (touched packages and their dependents)
@@ -568,7 +571,18 @@ repos:
           # against a 1.94 toolchain, reporting lints 1.94 does not have.
           scripts/check-cargo-subcommand-toolchain.sh clippy || exit 1
           case "$MODE" in
-            workspace) SCOPE="--workspace $EXCLUDES" ;;
+            workspace)
+              # The pre-push run. scripts/hooks/clippy-push-gate.py skips a
+              # tree that already passed with the same lint inputs, narrows a
+              # clean merge of a passed commit with the remote tip to what the
+              # merge changed, and otherwise lints the whole workspace. It
+              # prints `skip`, or a record token (`-`: do not record) and the
+              # package arguments. It keys passes on this entry text too.
+              PLAN="$(CLIPPY_HOOK_ENTRY="$BASH_EXECUTION_STRING" python3 scripts/hooks/clippy-push-gate.py plan "--features=$FEATURES" $EXCLUDES -- "$MODE" "$@")" || PLAN="- --workspace $EXCLUDES"
+              if [ "$PLAN" = skip ]; then exit 0; fi
+              RECORD="${PLAN%% *}"
+              SCOPE="${PLAN#* }"
+              ;;
             scoped)
               # `--exclude` is valid only with `--workspace`, so the selector
               # drops excluded packages from a `-p` list itself. Empty output
@@ -586,7 +600,11 @@ repos:
           # CARGO_TARGET_DIR is inherited from the dev shell (one per checkout,
           # nix/devshell.nix), so these runs share artefacts with each other and
           # with the clippy runs a developer starts by hand.
-          exec cargo clippy --locked $SCOPE --tests --all-targets $FEATURES --no-deps -- -D warnings
+          cargo clippy --locked $SCOPE --tests --all-targets $FEATURES --no-deps -- -D warnings || exit $?
+          # Only a passing pre-push run is recorded.
+          if [ -n "${RECORD:-}" ] && [ "$RECORD" != - ]; then
+            CLIPPY_HOOK_ENTRY="$BASH_EXECUTION_STRING" exec python3 scripts/hooks/clippy-push-gate.py record "--token=$RECORD" "--features=$FEATURES" $EXCLUDES -- "$MODE" "$@"
+          fi
           ' --
         args: [scoped]
         language: system
@@ -620,6 +638,18 @@ repos:
         entry: python3 -m unittest scripts/test_clippy_scope.py
         language: system
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-scope|test_clippy_scope|hook_test_env)\.py)$
+        pass_filenames: false
+
+      - id: verify-clippy-push-gate
+        name: verify the pre-push clippy result cache
+        # A cached pass that is reused wrongly lets a lint reach the branch.
+        # The tests push through the real hook to a local bare remote: a
+        # retry of a passed tree skips, a clean rebase lints only what came
+        # in (and its lints still block), and a hand-resolved conflict, a
+        # changed lint input or a corrupted cache lints the whole workspace.
+        entry: python3 -m unittest scripts/test_clippy_push_gate.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|test_clippy_push_gate|hook_test_env)\.py)$
         pass_filenames: false
 
       # ========================================================================

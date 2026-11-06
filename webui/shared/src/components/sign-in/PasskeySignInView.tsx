@@ -1,0 +1,161 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * The passkey page of the OSS single-user hub, as a pure View on `SignInShell`
+ * (`specs/WebUI-PRD.md`, WSIGN-AREQ2): passkey sign-in with "Keep me signed in",
+ * and the enrolment of a new passkey by a browser already signed in. The route
+ * (`webui/app/src/routes/auth/passkey.tsx`) owns the state and the ceremony.
+ * Its texts are the ones the page has always shown.
+ */
+
+import type { JSX } from 'solid-js';
+import { Show } from 'solid-js';
+
+import {
+  InlineCodeText,
+  KeepSignedInCheckbox,
+  SIGN_IN_INPUT_CLASS,
+  SignInButton,
+  SignInMessage,
+  type SignInNotice,
+} from './SignInParts.js';
+import { SignInShell } from './SignInShell.js';
+import { SIGN_IN_CONTEXT } from './PasswordSignInView.js';
+
+/** The secure-context warning, word for word as the page has always said it. */
+export const PASSKEY_INSECURE_WARNING =
+  'A passkey needs this page to be opened over HTTPS, or on this computer at localhost. Open the hub over HTTPS to use a passkey.';
+
+export interface PasskeySignInViewProps {
+  /** The page is in a secure context, so WebAuthn can run. */
+  secure: boolean;
+  /** The hub's sign-in methods have been read. */
+  methodsKnown: boolean;
+  /** Passkey sign-in is offered on its own (not as the second factor). */
+  passkeyOffered: boolean;
+  /** A passkey can be enrolled here. */
+  enrolOffered: boolean;
+  /** The hub requires the password and a passkey together. */
+  bothFactors: boolean;
+  /** The hub also offers the password alone, so the page links to it. */
+  passwordOffered?: boolean;
+  keepSignedIn: boolean;
+  onKeepSignedInChange: (checked: boolean) => void;
+  busy: boolean;
+  /** Seconds left of a throttle wait. */
+  waitSeconds?: number;
+  message?: SignInNotice | null;
+  nickname: string;
+  onNicknameInput: (value: string) => void;
+  onSignIn: () => void;
+  onEnrol: () => void;
+  /** The password page. */
+  passwordHref?: string;
+  context?: string;
+}
+
+export function PasskeySignInView(props: PasskeySignInViewProps): JSX.Element {
+  const waiting = () => (props.waitSeconds ?? 0) > 0;
+  const linkClass =
+    'font-medium text-brand underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60';
+  return (
+    <SignInShell heading="Sign in with a passkey" context={props.context ?? SIGN_IN_CONTEXT}>
+      <Show when={!props.secure}>
+        <SignInMessage tone="warning" testId="sign-in-insecure-origin">
+          {PASSKEY_INSECURE_WARNING}
+        </SignInMessage>
+      </Show>
+      <Show
+        when={
+          props.methodsKnown && !props.passkeyOffered && !props.enrolOffered && !props.bothFactors
+        }
+      >
+        <SignInMessage tone="info" role="status">
+          Passkey sign-in is not set up on this hub.
+        </SignInMessage>
+      </Show>
+      <Show when={props.bothFactors}>
+        <SignInMessage tone="info" role="status">
+          This hub requires your password and a passkey.{' '}
+          <a href={props.passwordHref ?? '/auth/password'} class={linkClass}>
+            Sign in with your password
+          </a>
+          , then confirm with your passkey.
+        </SignInMessage>
+      </Show>
+      <Show when={props.secure && props.passkeyOffered && !props.bothFactors}>
+        <div class="flex flex-col gap-4">
+          <KeepSignedInCheckbox
+            checked={props.keepSignedIn}
+            disabled={props.busy}
+            onChange={checked => props.onKeepSignedInChange(checked)}
+          />
+          <SignInButton
+            type="button"
+            label="Sign in with a passkey"
+            busyLabel="Waiting for your passkey…"
+            busy={props.busy}
+            disabled={waiting()}
+            onClick={() => props.onSignIn()}
+          />
+        </div>
+      </Show>
+      <Show when={props.message}>
+        {message => (
+          <SignInMessage tone={message().tone} testId="sign-in-message">
+            <InlineCodeText text={message().text} />
+            <Show when={message().detail}>
+              {detail => <p class="mt-0.5 text-text-secondary">{detail()}</p>}
+            </Show>
+          </SignInMessage>
+        )}
+      </Show>
+      <Show when={props.secure && props.enrolOffered}>
+        <form
+          class="flex flex-col gap-3 border-t border-bdr pt-4"
+          onSubmit={event => {
+            event.preventDefault();
+            if (!props.busy) {
+              props.onEnrol();
+            }
+          }}
+        >
+          <h2 class="text-base font-semibold text-text-heading">Add a passkey to this hub</h2>
+          <p class="text-sm text-text-secondary">
+            Sign in with your password first. Then add the passkey for this device.
+          </p>
+          <div class="flex flex-col gap-1.5">
+            <label class="text-sm font-medium text-text-heading" for="passkey-nickname">
+              Name for this passkey
+            </label>
+            <input
+              id="passkey-nickname"
+              name="nickname"
+              type="text"
+              maxLength={64}
+              disabled={props.busy}
+              value={props.nickname}
+              onInput={event => props.onNicknameInput(event.currentTarget.value)}
+              class={SIGN_IN_INPUT_CLASS}
+            />
+          </div>
+          <button
+            type="submit"
+            disabled={props.busy}
+            class="h-10 w-full rounded-lg border border-bdr-interactive bg-surface-elevated px-4 text-sm font-medium text-text-primary hover:bg-surface-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-brand/60 disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            Add a passkey
+          </button>
+        </form>
+      </Show>
+      <Show when={!props.bothFactors && props.passwordOffered}>
+        <p class="text-center text-sm text-text-secondary">
+          <a href={props.passwordHref ?? '/auth/password'} class={linkClass}>
+            Use a password instead
+          </a>
+        </p>
+      </Show>
+    </SignInShell>
+  );
+}
