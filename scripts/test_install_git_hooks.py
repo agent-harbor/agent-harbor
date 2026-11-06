@@ -779,6 +779,49 @@ class NestedCheckoutTests(HookFixture):
         self.install()
         self.assertFalse((stray / ".git" / "hooks" / "pre-commit").exists(), self.log.hint())
 
+    def test_a_declared_submodule_without_its_own_config_is_left_alone(self) -> None:
+        # The declared list says which checkouts are ours; carrying a
+        # `.pre-commit-config.yaml` says which of them have hooks to install.
+        # Both conditions are load-bearing and only the first was covered: a
+        # declared submodule with no configuration of its own has nothing to
+        # install, and writing a wrapped shim into it would put a hook there
+        # that runs prek against a config that does not exist.
+        nested = self.repo / "nested"
+        (nested / "src").mkdir(parents=True)
+        subprocess.run(["git", "init", "-q", "-b", "main"], cwd=nested, check=True, env=self.env())
+        (self.repo / ".gitmodules").write_text(
+            '[submodule "nested"]\n\tpath = nested\n\turl = https://example.invalid/n.git\n',
+            encoding="utf-8",
+        )
+        self.install()
+        for name in ("pre-commit", "pre-push"):
+            self.assertFalse((nested / ".git" / "hooks" / name).exists(), self.log.hint())
+        # Positive control in the same test: the parent still got its hooks, so
+        # the absence above is the condition firing and not a failed install.
+        self.assertIn(WRAPPER_MARKER, self.hook("pre-commit").read_text(encoding="utf-8"), self.log.hint())
+
+    def test_the_recursion_guard_makes_the_walk_depth_one(self) -> None:
+        # `AH_GIT_HOOKS_NESTED` is what bounds the walk, and nothing asserted
+        # it: with the guard removed, a submodule graph with a cycle would
+        # re-enter forever, and even without one every dev-shell entry would
+        # walk the whole graph. A nested invocation must install the hooks of
+        # the repository it runs in and descend no further.
+        nested = self.nested_repo()
+        self.run_ok(["scripts/install-git-hooks.sh"], AH_GIT_HOOKS_NESTED="1")
+        # The guard suppresses the DESCENT, not the install: the repository the
+        # script was run in is still served.
+        self.assertIn(WRAPPER_MARKER, self.hook("pre-commit").read_text(encoding="utf-8"), self.log.hint())
+        for name in ("pre-commit", "pre-push"):
+            self.assertFalse(self.nested_hook(nested, name).exists(), self.log.hint())
+        # Control: the identical fixture WITHOUT the guard does descend, so the
+        # absence above is the guard and not a fixture that never qualified.
+        self.install()
+        self.assertIn(
+            WRAPPER_MARKER,
+            self.nested_hook(nested, "pre-commit").read_text(encoding="utf-8"),
+            self.log.hint(),
+        )
+
     def test_a_gitmodules_declaring_no_paths_does_not_fail_the_install(self) -> None:
         # `git config --get-regexp` exits 1 when nothing matches. Under
         # `set -euo pipefail` that failing pipeline aborted the script before

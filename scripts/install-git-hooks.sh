@@ -454,12 +454,17 @@ ah_hooks_reprobuild_handoff() {
 #
 # Driven by the declared submodule list, not by a search for nested `.git`
 # entries: the set is then the repository's own, and a vendored or stray
-# checkout under the tree is not silently given hooks. Depth one for the same
-# reason -- a submodule that declares submodules of its own installs them when
-# this runs there, through the guard below.
+# checkout under the tree is not silently given hooks.
 #
 # AH_GIT_HOOKS_NESTED stops the recursion, so a cycle between two checkouts
-# cannot loop. Nothing here fails the install: a dev shell that will not open
+# cannot loop -- and that guard is also what makes this depth one: a nested
+# invocation returns here immediately, so a submodule's OWN submodules are not
+# reached automatically. Reaching them means running this script by hand from
+# inside that submodule, which clears the guard for its subtree. Depth one is
+# the deliberate choice: this workspace declares one submodule carrying its own
+# configuration (`platform`), and a hook install that walked an unbounded
+# submodule graph on every dev-shell entry would cost more than the drift it
+# prevents. Nothing here fails the install: a dev shell that will not open
 # because a submodule's hooks could not be written is worse than the drift,
 # which `repro health` reports.
 ah_hooks_install_nested() {
