@@ -10,8 +10,14 @@
  *
  * A phase chip click goes, as in production, from the runtime's delegated
  * `data-ah-action` handler to `send`; here `send` applies the plugin's own
- * `reduceEvent` and pushes the next `renderWeb` frame, standing in for the
- * worker round-trip.
+ * `reduceEvent` and pushes the next `renderWeb` frame, standing
+ * in for the worker round-trip.
+ *
+ * `span: 'row'` stretches the runtime's box over the whole grid row
+ * (`grid-column: 1 / -1`), as the host would if a panel could ask for a
+ * full-width placement. A panel cannot today (its manifest has `minSize`
+ * only; the PMON-M0 open decision on the panel's width), so the stories use it
+ * to show the table as the operator chose it; `cell` shows today's placement.
  */
 
 import { onMount } from 'solid-js';
@@ -27,9 +33,15 @@ export const PROMOTIONS_CONTRIBUTION = 'promotion-monitor:promotions';
 export interface PromotionPanelBoxProps {
   /** The panel state the frame is rendered from. */
   state: PanelState;
+  /** `row`: the box spans the grid row (a placement the host does not offer yet). */
+  span?: 'cell' | 'row';
 }
 
-export function PromotionPanelBox(props: PromotionPanelBoxProps) {
+/**
+ * The plugin-panel grid with the promotion panel's box in it, fed by the
+ * runtime; without the page padding, so it can sit inside another screen.
+ */
+export function PromotionPanelGrid(props: PromotionPanelBoxProps) {
   let grid!: HTMLDivElement;
 
   onMount(() => {
@@ -48,17 +60,26 @@ export function PromotionPanelBox(props: PromotionPanelBoxProps) {
       }
     };
     const runtime = createRuntime({ document, root: grid, send });
+    if (props.span === 'row') {
+      runtime.boxFor(PROMOTIONS_CONTRIBUTION).style.gridColumn = '1 / -1';
+    }
     push();
   });
 
   return (
+    <PluginPanelGrid
+      ref={el => {
+        grid = el;
+      }}
+    />
+  );
+}
+
+export function PromotionPanelBox(props: PromotionPanelBoxProps) {
+  return (
     // The Analytics screen's plugin section: page surface, LivePluginPanels' padding.
     <div class="min-h-screen bg-surface-page px-6 py-6 text-primary">
-      <PluginPanelGrid
-        ref={el => {
-          grid = el;
-        }}
-      />
+      <PromotionPanelGrid {...props} />
     </div>
   );
 }
