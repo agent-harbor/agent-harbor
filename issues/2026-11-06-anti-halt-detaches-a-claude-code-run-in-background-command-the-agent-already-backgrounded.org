@@ -1,0 +1,95 @@
+#+TITLE: Anti-halt detaches a Claude Code =run_in_background= command, so the agent never learns it finished
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor-cli 0.6.16-dev (channel release, =/nix/store/5jb4qz707ikxjc6b7hz5k2wfi88lx5lz-agent-harbor-cli-0.6.16=), Claude Code 2.1.312, macOS (m4); launched as =ai --ah-lite claude --resume <id>= (=ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host=)
+  :area: specs/Agent-Anti-Halting.md ("Foreground or background", =[anti_halting.process_timeouts]= =auto_background=); the recorder's session watcher (=AgentBackgroundLaunches=)
+  :END:
+
+* Observed
+
+  Fleet manager sessions keep long waits running as Claude Code background
+  Bash commands (=run_in_background=), for example
+  =~/dotfiles/bin/manager-guide-watch <manager> --wait= and
+  =~/dotfiles/bin/fleet-attention events --wait --manager <manager>=. Each one
+  blocks until something happens, then prints a line and exits. That exit is
+  what wakes the agent.
+
+  Under ah-lite, the anti-halt layer takes these commands over as if they were
+  hung foreground commands. Claude Code's task output file receives the
+  =auto_background= block, and the task is reported as failed:
+
+  #+begin_example
+  [AH-ANTI-HALT] Process moved to background
+  ...
+  COMMAND ID: cmd-18e562105f0ceca0-8
+  PID: 35158
+  CLASSIFICATION: unknown
+  The command did not complete and has been moved to the background, detached
+  from this tool call, which has been released.
+  ...
+  Exit code: 130 (synthetic - process backgrounded)
+  #+end_example
+
+  The process kept running, but Claude Code had already recorded the task as
+  finished with exit 130. When the wait ends, the agent is not notified.
+
+  It is not one session. On 2026-11-06 it happened on m4 to:
+  - this session (=bios-recovery=): both waits above (=cmd-18e5621037a22270-7=
+    and =cmd-18e562105f0ceca0-8=);
+  - =anti-halting-mgr=: its =manager-guide-watch anti-halting-mgr --wait= and a
+    =timeout 400 ssh m4 nix-collect-garbage= (=cmd-18e56065c97443b0-4=, PID
+    38249), around 08:50;
+  - main-manager's guide records the same for a disk watch.
+
+* Expected
+
+  The spec says a command the agent has already backgrounded is not a
+  foreground command, and the agent says so itself.
+  specs/Agent-Anti-Halting.md, "Foreground or background": Claude Code's
+  =run_in_background= changes the agent's own state, not the process, and the
+  signal is "Output is being written to: =<path>=" in the agent's native
+  session file, read by the recorder's session watcher
+  (=AgentBackgroundLaunches=). =[anti_halting.process_timeouts]= then says
+  such a process, "launched asynchronously or in the background (so no
+  foreground tool call is blocked waiting on stdout EOF)", gets =monitor=
+  delivery, not =auto_background=.
+
+  So a =run_in_background= command should never receive the synthetic 130
+  completion. At most it should get Class 1 reminders through
+  =ah agent monitor=, and the agent's own task should finish when the
+  process does.
+
+* Evidence
+
+  - Measured: the detach block above, quoted from the Claude Code task output
+    file. The task notification read "failed with exit code 130". The PIDs
+    were still alive afterwards (=pgrep -fl 'manager-guide-watch'= listed them).
+  - Measured: Claude Code's own tool result for each of these commands was
+    "Command running in background with ID: =<id>=. Output is being written
+    to: =<path>=", the wording the spec names as the signal.
+  - Inferred, not checked: the watcher did not register these launches. Both
+    detaches came within minutes of the session being resumed on a new host
+    (=--resume=). If the watcher does not follow the resumed session's file,
+    or starts after the first commands, that would explain it.
+  - Reproduce: launch =ai --ah-lite claude=, run
+    =sleep 600; echo done= with =run_in_background=, and wait past
+    =initial_timeout=. Expected: the task completes with exit 0 after 10
+    minutes. Observed (inferred from the cases above): an exit-130 completion
+    first.
+
+* Workaround in use
+
+  The fleet now runs these waits inside a Claude Code Monitor tool
+  (=~/dotfiles= =docs/main-manager.md=, "Under =ai --ah-lite= ... use a
+  Monitor, not =run_in_background="). A Monitor expires after 30 minutes and
+  must be re-armed, so it is a workaround, not the fix.
+
+* Related
+  - [[file:2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org]]:
+    silent *foreground* commands. This issue is about commands that are already
+    in the background.
+  - [[file:2026-11-06-ah-agent-kill-and-list-background-say-no-recorder-while-the-recorder-is-recording.org]]:
+    the kill command the detach block prints does not work either.

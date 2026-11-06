@@ -36,6 +36,7 @@
  * interactive.
  */
 
+import { Present } from '../../lib/Present';
 import {
   Show,
   createEffect,
@@ -895,7 +896,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           terminal's size; the tooltip never takes the pointer, so a click
           always reaches the link under it. The Links… control is reached with
           Tab and shown only while it has focus, so it never covers the grid. */}
-      <Show when={linkTip()}>
+      <Present when={linkTip()}>
         {tip => (
           <div
             role="tooltip"
@@ -909,8 +910,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             {tip().text}
           </div>
         )}
-      </Show>
-      <Show when={openLinkList()}>
+      </Present>
+      <Present when={openLinkList()}>
         {open => (
           <button
             type="button"
@@ -926,8 +927,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             Links…
           </button>
         )}
-      </Show>
-      <Show when={linkMenu()}>
+      </Present>
+      <Present when={linkMenu()}>
         {menu => (
           <TerminalLinksMenu
             title={menu().title}
@@ -937,7 +938,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             onClose={closeLinkMenu}
           />
         )}
-      </Show>
+      </Present>
     </div>
   );
 }

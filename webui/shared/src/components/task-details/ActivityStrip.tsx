@@ -15,6 +15,7 @@
  * caller as callbacks. It reaches no service.
  */
 
+import { Present } from '../common/Present';
 import { createMemo, createSignal, For, Show, type JSX } from 'solid-js';
 
 import {
@@ -239,7 +240,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
             aria-label="Session activity details"
             data-testid="activity-strip-popup"
           >
-            <Show
+            <Present
               when={event()}
               fallback={
                 <div class="text-secondary" data-testid="activity-strip-state">
@@ -291,7 +292,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                   </Show>
                 </>
               )}
-            </Show>
+            </Present>
           </div>
         </Show>
       </div>

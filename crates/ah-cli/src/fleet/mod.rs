@@ -598,16 +598,19 @@ fn auto_row_skeleton(name: &str, server: &str) -> EnrollmentEntry {
 /// material, so [`row_is_connectable`] keeps it out of the connection pool: it
 /// is a diagnostic, not an enrollment.
 fn record_failure(registry: &mut EnrollmentRegistry, name: &str, server: &str, error: &str) {
+    // A fleet's refusal may quote the credential it was sent, and the row is
+    // shown by `ah enroll status` (specs/Fleet-Observability.md FOBS-AREQ4).
+    let error = ah_rest_api_contract::redaction::redact_secrets(error);
     if let Some(row) = registry.get_mut(name) {
         // Defensive: `reconcile_once` already refuses to reach an operator row,
         // and this keeps that true even if a future caller forgets.
         if row.is_daemon_owned() {
-            row.last_error = Some(error.to_string());
+            row.last_error = Some(error);
         }
         return;
     }
     let mut row = auto_row_skeleton(name, server);
-    row.last_error = Some(error.to_string());
+    row.last_error = Some(error);
     registry.upsert(row);
 }
 
@@ -1546,5 +1549,25 @@ mod tests {
             "the operator row vanished from the configured registry; summary={}",
             summary.to_json()
         );
+    }
+
+    /// A fleet's refusal is stored in the registry row that `ah enroll
+    /// status` shows; text quoting a credential is kept scrubbed
+    /// (specs/Fleet-Observability.md FOBS-AREQ4).
+    #[test]
+    fn a_recorded_failure_quoting_a_token_is_scrubbed() {
+        let mut registry = EnrollmentRegistry::default();
+        super::record_failure(
+            &mut registry,
+            "fleet-a",
+            "https://fleet.invalid",
+            "the fleet refused ahps_canary-0123456789",
+        );
+        let stored = registry
+            .get("fleet-a")
+            .and_then(|row| row.last_error.clone())
+            .expect("the failure is recorded");
+        assert!(stored.starts_with("the fleet refused "), "{stored}");
+        assert!(!stored.contains("ahps_"), "{stored}");
     }
 }

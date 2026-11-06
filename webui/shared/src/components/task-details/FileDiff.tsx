@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { Present } from '../common/Present';
 import { getStatusBadge, type ModifiedFile } from './file-types.js';
 import { DiffViewer } from './DiffViewer.js';
 import { For, Show, onCleanup, onMount } from 'solid-js';
@@ -182,7 +183,7 @@ export const FileDiff = (props: FileDiffProps) => {
                 class="flex min-h-24 flex-col items-start justify-center gap-2 px-4 py-3 text-sm text-secondary"
                 data-testid={`file-diff-lazy-placeholder-${anchorId()}`}
               >
-                <Show
+                <Present
                   when={props.diffState?.error}
                   fallback={
                     <span data-testid={`file-diff-loading-state-${anchorId()}`}>
@@ -195,7 +196,7 @@ export const FileDiff = (props: FileDiffProps) => {
                       {error()}
                     </span>
                   )}
-                </Show>
+                </Present>
                 <button
                   type="button"
                   class="rounded border border-bdr-subtle px-2 py-1 text-xs font-medium text-muted transition-colors hover:border-brand/50 hover:text-brand disabled:cursor-not-allowed disabled:opacity-50"
@@ -211,7 +212,7 @@ export const FileDiff = (props: FileDiffProps) => {
             <DiffViewer content={props.diffContent} filePath={props.file.path} />
           </Show>
         </div>
-        <Show when={preview()}>
+        <Present when={preview()}>
           {state => (
             <div
               class="mt-3 rounded border border-bdr bg-surface-hover/40 p-3 text-xs text-secondary"
@@ -222,7 +223,7 @@ export const FileDiff = (props: FileDiffProps) => {
                   {state().error}
                 </div>
               </Show>
-              <Show when={!state().error && state().metadata}>
+              <Present when={!state().error && state().metadata}>
                 {metadata => (
                   <>
                     <div class="mb-2 flex flex-wrap gap-x-4 gap-y-1 font-mono">
@@ -253,10 +254,10 @@ export const FileDiff = (props: FileDiffProps) => {
                     </Show>
                   </>
                 )}
-              </Show>
+              </Present>
             </div>
           )}
-        </Show>
+        </Present>
       </div>
     </div>
   );

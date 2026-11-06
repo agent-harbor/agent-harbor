@@ -9,7 +9,7 @@
  * `inert`, `aria-hidden`), so choosing Next only flips these attributes.
  */
 
-import { For, Suspense, createEffect } from 'solid-js';
+import { ErrorBoundary, For, Suspense, createEffect } from 'solid-js';
 
 import { TaskDetailsLoadingPageView, TaskDetailsPageView } from './TaskDetailsPageView';
 import type { TaskDetailsPagesVM } from './task-details-pages-vm';
@@ -35,6 +35,34 @@ function WarmEntry(props: { vm: TaskDetailsPagesVM; id: string }) {
   return <TaskDetailsPageView vm={page} />;
 }
 
+/**
+ * What a page shows when it failed twice: the error stays in this page (never the app's
+ * boundary), with a way to build the page again. The first failure is retried by itself.
+ */
+function TaskDetailsPageFailed(props: { id: string; error: unknown; retry: () => void }) {
+  return (
+    <div
+      class="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center"
+      role="alert"
+      data-testid="task-details-page-failed"
+      data-session-id={props.id}
+    >
+      <p class="text-sm text-secondary">This page could not be shown.</p>
+      <p class="max-w-prose text-xs text-muted">
+        {String((props.error as Error)?.message ?? props.error)}
+      </p>
+      <button
+        type="button"
+        class="rounded border border-bdr px-3 py-1 text-sm hover:bg-surface-hover"
+        data-testid="task-details-page-retry"
+        onClick={props.retry}
+      >
+        Try again
+      </button>
+    </div>
+  );
+}
+
 export function TaskDetailsWarmPageView(props: { vm: TaskDetailsPagesVM }) {
   // Keyed on the item's id (TDP-AREQ14): each id has its own page, so no
   // resource, terminal or timeline of one session can linger in another
@@ -46,6 +74,7 @@ export function TaskDetailsWarmPageView(props: { vm: TaskDetailsPagesVM }) {
     <For each={props.vm.entries()}>
       {id => {
         const shown = () => props.vm.isShown(id);
+        let failures = 0;
         return (
           <div
             class={shown() ? 'contents' : undefined}
@@ -54,9 +83,32 @@ export function TaskDetailsWarmPageView(props: { vm: TaskDetailsPagesVM }) {
             aria-hidden={shown() ? undefined : 'true'}
             ref={warmWhen(() => !shown())}
           >
-            <Suspense fallback={shown() ? <TaskDetailsLoadingPageView taskId={id} /> : null}>
-              <WarmEntry vm={props.vm} id={id} />
-            </Suspense>
+            {/* One page failing must never take the app down (the root boundary): this page
+                is built again once by itself, then offers "Try again". */}
+            <ErrorBoundary
+              fallback={(error, reset) => {
+                if (failures < 1) {
+                  failures += 1;
+                  console.error(`Task page ${id} failed; building it again`, error);
+                  queueMicrotask(reset);
+                  return shown() ? <TaskDetailsLoadingPageView taskId={id} /> : null;
+                }
+                return (
+                  <TaskDetailsPageFailed
+                    id={id}
+                    error={error}
+                    retry={() => {
+                      failures = 0;
+                      reset();
+                    }}
+                  />
+                );
+              }}
+            >
+              <Suspense fallback={shown() ? <TaskDetailsLoadingPageView taskId={id} /> : null}>
+                <WarmEntry vm={props.vm} id={id} />
+              </Suspense>
+            </ErrorBoundary>
           </div>
         );
       }}

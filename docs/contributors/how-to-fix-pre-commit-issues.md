@@ -75,14 +75,32 @@ The pre-commit selection (`scripts/hooks/clippy-scope.py`):
    without depending on the crate that owns them.
 3. Every member that depends on a selected one by path (normal, dev or build
    dependency, any target) is added, transitively.
-4. The whole workspace is linted instead when a staged path can change every
-   crate's result: the root `Cargo.toml`, `Cargo.lock`, `.cargo/config` or
+4. A staged root `Cargo.lock` is compared with the one in `HEAD`, both read
+   from git (`HEAD:Cargo.lock` and the index's `:Cargo.lock`). Every `[[package]]` entry the
+   commit adds, removes, or changes in version, source, checksum, any other field or
+   (resolved) dependencies counts as changed; a member's own version bump
+   changes that member. The members whose dependency graph, as the lock
+   records it in `HEAD` or in the index, contains a changed entry are
+   selected, then step 3 adds their dependents. The lock's graph is the union
+   over every target, feature and dependency kind (normal, build, dev), so it
+   is never narrower than what one clippy run compiles. A lock whose packages
+   did not change selects nothing by itself. The whole workspace is linted
+   instead when `HEAD` has no commit or no `Cargo.lock`, the index deletes or
+   does not change it, the working tree's `Cargo.lock` differs from the
+   index's (a commit's stash dance makes them equal, so this happens only
+   for runs outside a commit, such as `prek run --files Cargo.lock`), either
+   side does not parse or names a dependency it does not define, the
+   lock's `version` (or any other top-level table) changes, or a changed
+   entry is reached by no member.
+5. The whole workspace is linted instead when a staged path can change every
+   crate's result: the root `Cargo.toml` (members, workspace dependencies,
+   profiles and lints), `.cargo/config` or
    `.cargo/config.toml`, `clippy.toml` or `.clippy.toml`, `rust-toolchain` or
    `rust-toolchain.toml`, `scripts/rustc-workspace-wrapper.sh`, or the
    selector itself. A Rust source that no member owns, and that is not inside
    another Cargo package, also selects the whole workspace, because a member
    may compile it through `#[path]` or `include!`.
-5. Nothing is linted for a source inside a crate that is not a workspace
+6. Nothing is linted for a source inside a crate that is not a workspace
    member (`PoC/`, `[workspace].exclude`), since no clippy run of this
    workspace lints it, nor for a change with no Rust input.
 
