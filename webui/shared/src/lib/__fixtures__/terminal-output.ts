@@ -84,3 +84,32 @@ export const NEAR_MISSES = [
   'xhttps://example.com ftp://example.com javascript:alert(1)',
   '/** a doc comment */ // and a line comment -->',
 ];
+
+/**
+ * Fleet output quoting session handles (TLINK-AREQ9): `<host>:<name>`, the
+ * tmux `host:window` slug, with the window's `@manager` when it has one. The
+ * first four lines are verbatim from agents' coordination notes in this
+ * repository's milestone ledgers (2026-11-05 Human-Paced-History-Reads,
+ * macOS-App-Packaging-and-Fleet-View and Live-Upgrades), the fifth the
+ * manager's relay of operator request R32; the last two are Claude Code's
+ * reply line and a wrapped bullet as it draws them.
+ */
+export const FLEET_HANDLE_OUTPUT = [
+  '    - [ ] Coordination: nixos-ci-bare-003:webui-term@agent-upgrades owns sign-in and the cookie; nixos-ci-bare-004:webui-taskpage@agent-upgrades owns preloading',
+  'the inbox session (nixos-ci-bare-003:inbox@agent-upgrades) implements the hub merge in =crates/ah-rest-server/src/inbox.rs=:',
+  'LU-M2 (this session), LU-M3 (nixos-ci-bare-001:lu-m3) and LU-M5 (nixos-ci-bare-001:lu-m5) are in progress in parallel',
+  '   :implementer: worker session nixos-ci-bare-001:lu-m3',
+  "From agent-upgrades: the operator wants tmux 'host:window' slugs (e.g. nixos-ci-bare-003:hub-launch, or with @manager) to be the session identifiers shown in the WebUI. nixos-ci-bare-002:hub-session-identity@agent-upgrades is specifying a first-class session handle '<host>:<name>' that the hub resolves.",
+  '⏺ Sent the proposal to nixos-ci-bare-002:hub-session-identity@agent-upgrades.',
+  '  ⎿  Waiting on Nixos-CI-Bare-002:hub-session-identity@agent-upgrades for the route',
+];
+
+/** Text shaped like `<a>:<b>` that is not a session handle (TLINK-AREQ9 near-misses). */
+export const HANDLE_NEAR_MISSES = [
+  'dev server on localhost:3000 and [::1]:8080, ratio 16:9',
+  'git@github.com:agent-harbor/agent-harbor.git and dev@build-03:notes',
+  'scp build-03:dir/file . ; a:b:c ; std::fmt::Display',
+  'C:\\Users\\dev and javascript:alert(1)',
+  'ssh -L 8080:localhost:80 build-03',
+  'name ends early build-03:- and build-03:@x',
+];

@@ -27,7 +27,9 @@ import {
   describeTerminalLink,
   FAILURE_RETRY_MS,
   MAX_CONCURRENT_REQUESTS,
+  MAX_HANDLE_LOOKUPS_PER_ROW,
   MAX_PATHS_PER_ROW,
+  HANDLE_ANSWER_TTL_MS,
   NEGATIVE_ANSWER_TTL_MS,
   REQUEST_TIMEOUT_MS,
   type TerminalLinkResolverDeps,
@@ -75,7 +77,8 @@ function harness(overrides: Partial<TerminalLinkResolverDeps> = {}, clock = { no
     directory: () => directory,
     refreshDirectory: async () => {
       calls.refreshDirectory += 1;
-      return directory;
+      // The directory the test set, through an override too.
+      return deps.directory();
     },
     lookupSession: async id => {
       calls.lookupSession.push(id);
@@ -396,5 +399,239 @@ describe('TLINK-AREQ4: what a link says it does', () => {
         action: { kind: 'url', url: 'https://x.dev' },
       }),
     ).toBe('Open https://x.dev in a new tab');
+  });
+});
+
+describe('TLINK-AREQ9: session handles', () => {
+  const IDENTITY = '2e2e2e2e-0000-4000-8000-00000000000d';
+  const STARTED_LATER = '3f3f3f3f-0000-4000-8000-00000000000e';
+  const IMPOSTOR = '4a4a4a4a-0000-4000-8000-00000000000f';
+  const handleDirectory = () =>
+    new SessionLinkDirectory([
+      { id: VIEWED, handle: 'nixos-ci-bare-002:viewed@agent-upgrades' },
+      {
+        id: IDENTITY,
+        label: 'Hub session identity',
+        handle: 'nixos-ci-bare-002:hub-session-identity@agent-upgrades',
+      },
+      { id: OTHER, label: 'webui-term@agent-upgrades', host: 'nixos-ci-bare-003' },
+    ]);
+  const hubHandles = new Map<string, { id: string; handle?: string } | null>([
+    ['nixos-ci-bare-003:hub-launch', { id: STARTED_LATER, handle: 'nixos-ci-bare-003:hub-launch' }],
+    // A hub answer for another handle never links this token.
+    ['nixos-ci-bare-003:mislabeled', { id: IMPOSTOR, handle: 'nixos-ci-bare-003:other' }],
+  ]);
+
+  function handleHarness() {
+    const h = harness({
+      directory: () => handleDirectory(),
+      lookupSession: async id => {
+        h.calls.lookupSession.push(id);
+        return hubHandles.get(id) ?? null;
+      },
+    });
+    return h;
+  }
+
+  it('tlink_areq9_handle_links_switch_sessions', async () => {
+    const { resolver, calls } = handleHarness();
+    expect(
+      await linksOf(
+        resolver,
+        '⏺ Sent the proposal to nixos-ci-bare-002:hub-session-identity@agent-upgrades.',
+      ),
+    ).toEqual([
+      [
+        'nixos-ci-bare-002:hub-session-identity@agent-upgrades',
+        {
+          kind: 'session',
+          sessionId: IDENTITY,
+          label: 'nixos-ci-bare-002:hub-session-identity@agent-upgrades',
+        },
+      ],
+    ]);
+    // The host:description spelling of a session with no handle, any host case.
+    expect(await linksOf(resolver, 'ask NIXOS-CI-BARE-003:webui-term@agent-upgrades')).toEqual([
+      [
+        'NIXOS-CI-BARE-003:webui-term@agent-upgrades',
+        { kind: 'session', sessionId: OTHER, label: 'webui-term@agent-upgrades' },
+      ],
+    ]);
+    // Listed handles need no request; the viewed session does not link.
+    expect(await linksOf(resolver, 'me: nixos-ci-bare-002:viewed@agent-upgrades')).toEqual([]);
+    expect(calls.lookupSession).toEqual([]);
+  });
+
+  it('tlink_areq9_an_unlisted_handle_on_a_known_host_asks_the_hub', async () => {
+    const { resolver, calls } = handleHarness();
+    const line =
+      'e.g. nixos-ci-bare-003:hub-launch, nixos-ci-bare-003:gone, nixos-ci-bare-003:mislabeled';
+    expect(await linksOf(resolver, line)).toEqual([
+      [
+        'nixos-ci-bare-003:hub-launch',
+        { kind: 'session', sessionId: STARTED_LATER, label: 'nixos-ci-bare-003:hub-launch' },
+      ],
+    ]);
+    // 404 (gone) and a mismatched answer are answers: not asked again.
+    await linksOf(resolver, line);
+    expect(calls.lookupSession).toEqual([
+      'nixos-ci-bare-003:hub-launch',
+      'nixos-ci-bare-003:gone',
+      'nixos-ci-bare-003:mislabeled',
+    ]);
+  });
+
+  it('tlink_areq9_an_unknown_host_is_never_asked', async () => {
+    const { resolver, calls } = handleHarness();
+    expect(
+      await linksOf(
+        resolver,
+        "tmux 'host:window' slugs, status:proposed, ai:ux-hunt@agent-upgrades",
+      ),
+    ).toEqual([]);
+    expect(calls.lookupSession).toEqual([]);
+  });
+
+  it('tlink_areq9_a_handle_claims_the_bare_name_inside_it', async () => {
+    const { resolver } = harness({
+      directory: () =>
+        new SessionLinkDirectory([
+          { id: VIEWED },
+          { id: OTHER, label: 'webui-term@agent-upgrades', host: 'nixos-ci-bare-003' },
+          { id: IDENTITY, handle: 'nixos-ci-bare-002:webui-term@agent-upgrades' },
+        ]),
+    });
+    // The bare label is OTHER's, but the handle names IDENTITY: the handle wins.
+    expect(await linksOf(resolver, 'ping nixos-ci-bare-002:webui-term@agent-upgrades')).toEqual([
+      [
+        'nixos-ci-bare-002:webui-term@agent-upgrades',
+        {
+          kind: 'session',
+          sessionId: IDENTITY,
+          label: 'nixos-ci-bare-002:webui-term@agent-upgrades',
+        },
+      ],
+    ]);
+    // On a host the list does not name, the bare label still links on its own.
+    expect(await linksOf(resolver, 'ping elsewhere:webui-term@agent-upgrades')).toEqual([
+      [
+        'webui-term@agent-upgrades',
+        { kind: 'session', sessionId: OTHER, label: 'webui-term@agent-upgrades' },
+      ],
+    ]);
+  });
+
+  it('tlink_areq9_a_handle_shape_the_hub_does_not_know_takes_nothing_away', async () => {
+    const { resolver, calls } = harness({
+      directory: () =>
+        new SessionLinkDirectory([
+          { id: VIEWED },
+          { id: OTHER, label: 'Fix the login bug', host: 'nixos-ci-bare-003' },
+          { id: IDENTITY, handle: 'Cargo.toml:x' },
+        ]),
+      resolvePath: async (_sessionId, request) =>
+        request.token === 'Cargo.toml' ? [{ path: 'Cargo.toml', exists: true }] : [],
+    });
+    // `Cargo.toml` is a listed host here, so `Cargo.toml:dependencies` is
+    // asked about only if nothing else claims it: the path does.
+    expect(await linksOf(resolver, 'see Cargo.toml:dependencies')).toEqual([
+      ['Cargo.toml', { kind: 'file', targets: [{ path: 'Cargo.toml', exists: true }] }],
+    ]);
+    // A multi-word label in its `<host>:<label>` spelling, on a listed host.
+    expect(await linksOf(resolver, 'see nixos-ci-bare-003:Fix the login bug now')).toEqual([
+      [
+        'nixos-ci-bare-003:Fix the login bug',
+        { kind: 'session', sessionId: OTHER, label: 'Fix the login bug' },
+      ],
+    ]);
+    // A short id followed by `:<word>` is still the id.
+    expect((await linksOf(resolver, '6c1e2a4f:running')).map(([text]) => text)).toEqual([
+      '6c1e2a4f',
+    ]);
+    expect(calls.lookupSession).not.toContain('nixos-ci-bare-003:Fix');
+    expect(calls.lookupSession).not.toContain('Cargo.toml:dependencies');
+  });
+
+  it('tlink_areq9_hub_lookups_are_capped', async () => {
+    const { resolver, calls } = handleHarness();
+    const prompt = Array.from({ length: 10 }, (_, i) => `nixos-ci-bare-003:dir${i}`).join(' ');
+    await linksOf(resolver, prompt, 400);
+    expect(calls.lookupSession).toHaveLength(MAX_HANDLE_LOOKUPS_PER_ROW);
+  });
+
+  it('tlink_areq9_hub_answers_expire_and_hosts_share_one', async () => {
+    const clock = { now: 0 };
+    const calls: string[] = [];
+    const { resolver } = harness(
+      {
+        directory: () => handleDirectory(),
+        lookupSession: async id => {
+          calls.push(id);
+          return hubHandles.get(id.toLowerCase()) ?? null;
+        },
+      },
+      clock,
+    );
+    const link = [
+      'NIXOS-CI-BARE-003:hub-launch',
+      { kind: 'session', sessionId: STARTED_LATER, label: 'nixos-ci-bare-003:hub-launch' },
+    ];
+    expect(await linksOf(resolver, 'NIXOS-CI-BARE-003:hub-launch')).toEqual([link]);
+    expect(await linksOf(resolver, 'nixos-ci-bare-003:hub-launch')).toHaveLength(1);
+    expect(calls).toHaveLength(1);
+    // A reused window name may name another session after a relaunch.
+    clock.now += HANDLE_ANSWER_TTL_MS + 1;
+    await linksOf(resolver, 'nixos-ci-bare-003:hub-launch');
+    expect(calls).toHaveLength(2);
+  });
+
+  it('tlink_areq9_a_handle_loads_the_directory', async () => {
+    let refreshes = 0;
+    const { resolver } = harness({
+      directory: () => undefined,
+      refreshDirectory: async () => {
+        refreshes += 1;
+        return handleDirectory();
+      },
+    });
+    expect(
+      (await linksOf(resolver, 'ping nixos-ci-bare-002:hub-session-identity@agent-upgrades')).map(
+        ([text]) => text,
+      ),
+    ).toEqual(['nixos-ci-bare-002:hub-session-identity@agent-upgrades']);
+    expect(refreshes).toBeGreaterThan(0);
+  });
+
+  it('tlink_areq9_a_name_inside_an_unlisted_handle_is_not_its_link', async () => {
+    const OLD = '5b5b5b5b-0000-4000-8000-000000000010';
+    const NEW = '5c5c5c5c-0000-4000-8000-000000000011';
+    const { resolver, calls } = harness({
+      directory: () =>
+        new SessionLinkDirectory([
+          { id: VIEWED, handle: 'nixos-ci-bare-002:viewed@agent-upgrades' },
+          {
+            id: OLD,
+            label: 'webui-term@agent-upgrades',
+            host: 'nixos-ci-bare-003',
+            handle: 'nixos-ci-bare-003:webui-term@agent-upgrades',
+          },
+        ]),
+      lookupSession: async id => {
+        calls.lookupSession.push(id);
+        return id === 'nixos-ci-bare-002:webui-term@agent-upgrades'
+          ? { id: NEW, handle: 'nixos-ci-bare-002:webui-term@agent-upgrades' }
+          : null;
+      },
+    });
+    // The window was relaunched on another host: the hub names the new session.
+    expect(
+      await linksOf(resolver, 'relaunched as nixos-ci-bare-002:webui-term@agent-upgrades'),
+    ).toEqual([
+      [
+        'nixos-ci-bare-002:webui-term@agent-upgrades',
+        { kind: 'session', sessionId: NEW, label: 'nixos-ci-bare-002:webui-term@agent-upgrades' },
+      ],
+    ]);
+    expect(calls.lookupSession).toEqual(['nixos-ci-bare-002:webui-term@agent-upgrades']);
   });
 });
