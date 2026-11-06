@@ -835,6 +835,7 @@
     "egid",
     "eglot",
     "egui",
+    "EHOSTDOWN",
     "EHOSTUNREACH",
     "EINTR",
     "EINVAL",

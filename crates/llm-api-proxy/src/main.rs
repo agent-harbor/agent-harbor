@@ -3270,7 +3270,8 @@ async fn run_raw_tls_mitm_launch(
     }
     let routes = parse_mitm_routes(route_args)?;
 
-    std::fs::create_dir_all(&out_dir)?;
+    // Owner-only from the capture root down (decision Q115).
+    llm_api_proxy::capture_dir::create_private_dir_all(&out_dir)?;
     // RAR1: profiles are validated before any CA material is written, so a bad
     // `--account-credential` refuses the launch without side effects.
     let account_cache = build_account_cache_capture(&account_cache_args, &out_dir)?;
