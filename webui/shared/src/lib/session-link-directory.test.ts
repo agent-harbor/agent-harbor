@@ -12,7 +12,11 @@
 
 import { describe, expect, it } from 'vitest';
 
-import { SessionLinkDirectory, type SessionDirectoryEntry } from './session-link-directory';
+import {
+  SessionLinkDirectory,
+  sameSessionHandle,
+  type SessionDirectoryEntry,
+} from './session-link-directory';
 
 const MANAGER = '6c1e2a4f-0000-4000-8000-000000000001';
 const WEBUI_TERM = '1b2c3d4e-5f60-4718-9a2b-3c4d5e6f7a8b';
@@ -130,5 +134,81 @@ describe('TLINK-AREQ2: session names', () => {
 
   it('tlink_areq2_a_label_two_sessions_share_is_not_a_link', () => {
     expect(directory.findNames('see shared-name now')).toEqual([]);
+  });
+});
+
+describe('TLINK-AREQ9: session handles', () => {
+  const IDENTITY = '2e2e2e2e-0000-4000-8000-00000000000a';
+  const LAUNCH = '3f3f3f3f-0000-4000-8000-00000000000b';
+  const TWIN_1 = '4a4a4a4a-0000-4000-8000-00000000000c';
+  const TWIN_2 = '4b4b4b4b-0000-4000-8000-00000000000d';
+  const NO_HANDLE = '5e5e5e5e-0000-4000-8000-00000000000e';
+  const handles = new SessionLinkDirectory([
+    // The description is free text; the handle is the window slug.
+    {
+      id: IDENTITY,
+      label: 'Hub session identity',
+      host: 'nixos-ci-bare-002',
+      handle: 'nixos-ci-bare-002:hub-session-identity@agent-upgrades',
+    },
+    { id: LAUNCH, handle: 'nixos-ci-bare-003:hub-launch' },
+    { id: TWIN_1, handle: 'nixos-ci-bare-004:twin' },
+    { id: TWIN_2, handle: 'nixos-ci-bare-004:twin' },
+    // An older session with no handle: host:description is its spelling.
+    { id: NO_HANDLE, label: 'webui-qa@agent-upgrades', host: 'nixos-ci-bare-005' },
+  ]);
+
+  it('tlink_areq9_directory_resolves_handles', () => {
+    expect(handles.resolveHandle('nixos-ci-bare-002:hub-session-identity@agent-upgrades')).toEqual({
+      kind: 'match',
+      id: IDENTITY,
+    });
+    // The host is compared case-insensitively, the name exactly.
+    expect(handles.resolveHandle('NIXOS-CI-BARE-003:hub-launch')).toEqual({
+      kind: 'match',
+      id: LAUNCH,
+    });
+    expect(handles.resolveHandle('nixos-ci-bare-003:Hub-Launch')).toEqual({
+      kind: 'ask-hub',
+      handle: 'nixos-ci-bare-003:Hub-Launch',
+    });
+    // The fallback for a session with no handle.
+    expect(handles.resolveHandle('nixos-ci-bare-005:webui-qa@agent-upgrades')).toEqual({
+      kind: 'match',
+      id: NO_HANDLE,
+    });
+    // A handle two sessions claim links neither.
+    expect(handles.resolveHandle('nixos-ci-bare-004:twin')).toEqual({ kind: 'ambiguous' });
+    // A known host, an unknown name: a session started since the list was read.
+    expect(handles.resolveHandle('nixos-ci-bare-002:new-worker@agent-upgrades')).toEqual({
+      kind: 'ask-hub',
+      handle: 'nixos-ci-bare-002:new-worker@agent-upgrades',
+    });
+    // A host the list does not name is never asked about.
+    expect(handles.resolveHandle('host:window')).toEqual({ kind: 'none' });
+    expect(handles.resolveHandle('status:proposed')).toEqual({ kind: 'none' });
+    // The viewed session is not linked to itself, nor asked about.
+    expect(handles.resolveHandle('nixos-ci-bare-003:hub-launch', { excludeId: LAUNCH })).toEqual({
+      kind: 'none',
+    });
+  });
+
+  it('tlink_areq9_the_description_does_not_stand_in_for_a_handle', () => {
+    // A session with a handle is not reached through host:description.
+    expect(handles.resolveHandle('nixos-ci-bare-002:Hub session identity')).toEqual({
+      kind: 'ask-hub',
+      handle: 'nixos-ci-bare-002:Hub session identity',
+    });
+    expect(handles.findNames('ask nixos-ci-bare-002:Hub session identity')).toEqual([]);
+  });
+
+  it('tlink_areq9_handles_compare_host_case_insensitively', () => {
+    expect(sameSessionHandle('Nixos-CI-Bare-003:hub-launch', 'nixos-ci-bare-003:hub-launch')).toBe(
+      true,
+    );
+    expect(sameSessionHandle('nixos-ci-bare-003:Hub-launch', 'nixos-ci-bare-003:hub-launch')).toBe(
+      false,
+    );
+    expect(sameSessionHandle('nixos-ci-bare-003', 'nixos-ci-bare-003')).toBe(false);
   });
 });

@@ -590,8 +590,9 @@ repos:
           ' --
         args: [scoped]
         language: system
-        # Rust sources, plus the files clippy-scope.py treats as affecting
-        # every crate (its GLOBAL_PATHS) and per-crate manifests.
+        # Rust sources, per-crate manifests, the root Cargo.lock (which the
+        # selector narrows by its diff against HEAD), plus the files
+        # clippy-scope.py treats as affecting every crate (its GLOBAL_PATHS).
         files: (\.rs|(^|/)Cargo\.toml|^Cargo\.lock|^\.cargo/config(\.toml)?|^\.?clippy\.toml|^rust-toolchain(\.toml)?|^scripts/rustc-workspace-wrapper\.sh|^scripts/hooks/clippy-scope\.py)$
         exclude: (^vendor/|^third_party/)
         # The selector needs every staged path in one invocation.
