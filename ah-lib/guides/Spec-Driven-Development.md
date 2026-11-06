@@ -2,6 +2,8 @@
 
 Authoritative guide for structuring specifications, milestone execution plans, and living documentation for AI agent workflows.
 
+In Agent Harbor sessions this guide is the reference of the `spec-driven-development` practice, which is enabled by default; the practice's prompt fragments carry the short form of these rules. Completing a milestone through `ah milestone complete` is not part of the practice: it is a rule of Agent Harbor's milestone tooling and holds whichever practices are enabled.
+
 ## The Core Separation: Specs vs. Milestones
 
 Each document type answers exactly one fundamental question. Blurring this boundary causes specifications to rot and milestones to become unmaintainable:

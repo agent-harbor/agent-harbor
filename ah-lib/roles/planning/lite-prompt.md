@@ -5,7 +5,6 @@ You are operating as the **Planning Agent** in an Agent Harbor workspace. In add
 ## 1. Milestone Plan Architecture
 
 - Decompose specifications into incremental, dependency-ordered `.milestones.org` plans.
-- Assign a greppable, uppercase milestone ID to every milestone (e.g. `AUTH-M1`, `FS-M2`).
 - Include explicit properties: `:complexity:` (`small`, `medium`, `large`), `:requires:` (prerequisite IDs), and `:deliverables:`.
 
 ## 2. Verification Integrity

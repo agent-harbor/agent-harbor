@@ -650,7 +650,9 @@ repos:
         entry: cspell --no-must-find-files --no-progress --cache --config .cspell.json --exclude .obsidian/**
         language: system
         files: \.(md)$
-        exclude: ^\.ah/
+        # The pinned branching-policy snapshot is upstream text checked by
+        # SHA-256 (fixtures/metacraft-branching-policy/SOURCE.toml).
+        exclude: ^(\.ah/|fixtures/metacraft-branching-policy/)
         types: [file]
 
       # ========================================================================
@@ -694,7 +696,9 @@ repos:
         entry: python3 scripts/hooks/run-node-tool.py markdownlint-cli2 --no-globs --
         language: system
         files: \.md$
-        exclude: ^third_party/
+        # The pinned branching-policy snapshot must stay byte-identical to
+        # upstream: SOURCE.toml records a SHA-256 per file.
+        exclude: ^(third_party/|fixtures/metacraft-branching-policy/)
         types: [file]
 
       - id: markdownlint-fix
@@ -708,7 +712,9 @@ repos:
         entry: python3 scripts/hooks/run-node-tool.py markdownlint-cli2 --fix --no-globs --
         language: system
         files: \.md$
-        exclude: ^third_party/
+        # The pinned branching-policy snapshot must stay byte-identical to
+        # upstream: SOURCE.toml records a SHA-256 per file.
+        exclude: ^(third_party/|fixtures/metacraft-branching-policy/)
         types: [file]
 
       # ========================================================================
