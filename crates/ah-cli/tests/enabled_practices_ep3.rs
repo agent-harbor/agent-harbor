@@ -49,6 +49,10 @@
 //! `target/test-logs/enabled-practices-ep3/` and prints the path only on
 //! failure.
 
+// The launch cells are Unix-only (the stand-in agent is a shell script), so on
+// Windows only the branching-policy cell is built and the launch helpers are
+// unused there.
+#![cfg_attr(not(unix), allow(dead_code))]
 #![allow(clippy::disallowed_methods)] // tests print diagnostics (repo convention)
 
 #[path = "common/failure_log.rs"]
@@ -368,6 +372,7 @@ fn describe(guidance: &Guidance) -> &str {
 
 /// An isolated `AH_HOME`, a developer home, a git repository and the stand-in
 /// `claude` that records the system text it is given.
+#[cfg(unix)]
 struct Launcher {
     _root: tempfile::TempDir,
     ah_home: PathBuf,
@@ -378,12 +383,14 @@ struct Launcher {
 }
 
 /// The system text a launch delivered and the channel it used.
+#[cfg(unix)]
 struct Delivered {
     text: String,
     /// `append` (`--append-system-prompt`) or `replace` (`--system-prompt`).
     channel: String,
 }
 
+#[cfg(unix)]
 impl Launcher {
     fn new() -> Self {
         let root = tempfile::tempdir().expect("tempdir");
