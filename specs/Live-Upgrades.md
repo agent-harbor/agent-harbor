@@ -1203,6 +1203,21 @@ Serves: LU-AREQ3, LU-AREQ6.
   `failed (<reason>)`, `pending (checkpoint unobservable)`, and `runner
   behind` (information only, not pending). `--upgrade-pending` and
   `--runner-behind` filter.
+  - `runner behind` is judged by the daemon, as `ah upgrade status` judges a
+    runner build (below), and carried on the session list and detail
+    responses as `runner_behind: true`, beside
+    `reconnecting`. It is an additive field, absent when false and from
+    daemons that predate it, so older clients and servers read the row
+    unchanged. It is a separate flag rather than one more column value
+    because a session can have an agent upgrade pending and an old runner at
+    once; `--runner-behind` finds both. The column shows the agent upgrade
+    state when there is one, else `runner behind`.
+  - `ah session list` prints the column the way it prints `reconnecting`: the
+    value after the status columns, nothing when it is empty. The filters are
+    applied by the client to every `running` session (they imply
+    `--status running` and the whole list, not one page), so they work against a server
+    that has no such query parameter; such a server marks no session, and the
+    filtered list is empty.
 - `ah upgrade status` prints the installed version, the daemon's version,
   and one line per running session with its runner build, agent version,
   policy and upgrade state.
@@ -1285,6 +1300,41 @@ ah upgrade (<AGENT>… | --all | --session <SESSION_ID>…) [--asap | --now]
   every viewer to upgrade in place, and (3) applies the agent policy (the
   configured one, or `--policy` for this run) to every running session. It
   reports one line per session and exits non-zero if any step failed.
+  - Step (1) judges the daemon as `ah upgrade status` does (§ Display). A
+    daemon that is `behind`, or `unknown` while there is an installed
+    version, is handed over by repeating the activation that installed the
+    current version: the same installed-version directory, storage mode,
+    version id, runtime channel, daemon executable and runtime pin, read from
+    the current pointer's metadata, where the activation records them. A
+    managed activation records them as an external one does; before this
+    step it recorded nothing, not even the daemon it handed over, so its
+    pointer governed only the default daemon.
+    - The runtime pin is recorded since this step. A pointer that predates it
+      is repeated without one, and the successor then has no GC root rather
+      than the one of whichever build ran `apply`; the line says so. A `nix`
+      installation is never repeated without its pin, because its daemon
+      cannot launch sessions without one: the step fails and names the
+      activation (`home-switch`) to run instead.
+    - Only the pointer's own version runs: an installed-version directory
+      that is not the pointer's root, or a daemon executable outside it,
+      fails the step.
+    - `unknown` is a daemon whose identity names no executable, which
+      predates LU-M1, so it is restarted. The activation keeps a daemon whose
+      executable is the installed daemon executable reached through a link
+      outside the root, and the line says `kept by the activation`.
+    - A `current` daemon is left alone. With no daemon running there is
+      nothing to hand over (the next client starts the current build), and
+      with no installed version there is nothing to hand over to: both are
+      reported, not failures. A daemon that exits before the activation
+      reaches it is reported as not running.
+    - A current pointer that cannot be read, or a hand-over that fails (it
+      rolls back, § Daemon replacement), fails the step.
+    - The step is the activation, so like every activation it then stops the
+      user's idle isolated daemons of older builds (§ Daemon replacement).
+  - It prints `daemon\t<what it did>`, then a line per later step. Until
+    LU-M4 and LU-M6 land, steps (2) and (3) print
+    `viewers\tnot available in this build` and
+    `agents\tnot available in this build` and do not fail the command.
 - `ah upgrade <AGENT>…` (for example `ah upgrade claude codex`): LU-AREQ4
   ([OD-13](#od-13-what-upgrade-now-waits-for)). It upgrades every running session of the named agents (`--all`:
   of every agent), or the sessions given with `--session`, to the

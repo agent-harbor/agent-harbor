@@ -323,6 +323,11 @@ pub struct SessionListArgs {
     /// Request the full unbounded session list.
     #[arg(long)]
     pub all: bool,
+    /// Only the running sessions whose runner is on an older Agent Harbor
+    /// build than the one installed on their host (`runner behind`). Lists
+    /// from every running session, not one page.
+    #[arg(long = "runner-behind", conflicts_with = "status")]
+    pub runner_behind: bool,
 }
 
 #[derive(Args, Clone)]
@@ -1118,7 +1123,8 @@ pub async fn handle_session_command(
         SessionCommands::List(args) => {
             let filters = session_list_filters(&args);
             let target = args.rest.client_or_observe_local_daemon(config).await?;
-            let response = target.rest_client().list_sessions(Some(&filters)).await?;
+            let mut response = target.rest_client().list_sessions(Some(&filters)).await?;
+            keep_listed_sessions(&mut response, &args);
             if json {
                 print_json(&response)
             } else {
@@ -5296,20 +5302,41 @@ fn stored_report_for(session_id: &str) -> Option<crate::session_report::SessionR
 }
 
 fn session_list_filters(args: &SessionListArgs) -> FilterQuery {
-    let (page, per_page) = if args.all {
+    // `--runner-behind` is applied to the rows ([`keep_listed_sessions`]), so
+    // it asks for every running session; that works against a server that
+    // knows no such filter (`specs/Live-Upgrades.md` § Display).
+    let status = if args.runner_behind {
+        Some(ah_rest_api_contract::SessionStatus::Running.to_string())
+    } else {
+        args.status.clone()
+    };
+    let (page, per_page) = if args.all || args.runner_behind {
         (None, Some(0))
     } else {
         (Some(args.page), Some(args.per_page))
     };
 
     FilterQuery {
-        status: args.status.clone(),
+        status,
         agent: args.agent.clone(),
         project_id: args.project_id.clone(),
         org_id: args.org_id.clone(),
         task_id: args.task_id.clone(),
         page,
         per_page,
+    }
+}
+
+/// Keep the rows selected by the filters `ah session list` applies itself:
+/// `--runner-behind` keeps the sessions the server marked `runner_behind`.
+/// The total then counts the rows kept.
+fn keep_listed_sessions(
+    response: &mut ah_rest_api_contract::SessionListResponse,
+    args: &SessionListArgs,
+) {
+    if args.runner_behind {
+        response.items.retain(|session| session.activity.runner_behind);
+        response.total = u32::try_from(response.items.len()).ok();
     }
 }
 
@@ -5342,6 +5369,7 @@ fn empty_session_list_note(
     ]
     .into_iter()
     .filter_map(|(flag, value)| value.as_ref().map(|value| format!("{flag} {value}")))
+    .chain(args.runner_behind.then(|| "--runner-behind".to_string()))
     .collect();
     let mut subject = format!("sessions on {place}");
     if !filters.is_empty() {
@@ -5462,7 +5490,7 @@ fn fold_session_list(sessions: &[Session]) -> Vec<(usize, &Session)> {
 /// the rows shown. `--json` carries the full id.
 fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
     format!(
-        "{}\t{}{}{}{}{}",
+        "{}\t{}{}{}{}{}{}",
         listed_session_id(&session.id, listed),
         session.status,
         // Beside the status, never in place of it (`specs/Live-Upgrades.md`
@@ -5481,8 +5509,19 @@ fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
         format_awaiting_input(session)
             .map(|phrase| format!("\t{phrase}"))
             .unwrap_or_default(),
+        format_upgrade_column(session)
+            .map(|phrase| format!("\t{phrase}"))
+            .unwrap_or_default(),
         format_session_identity_columns(session),
     )
+}
+
+/// The `UPGRADE` column of `ah session list` (`specs/Live-Upgrades.md`
+/// § Display), empty when there is nothing to say. Only `runner behind`
+/// exists yet; the agent upgrade states, which take its place when present,
+/// come with the agent upgrades.
+fn format_upgrade_column(session: &Session) -> Option<&'static str> {
+    session.activity.runner_behind.then_some("runner behind")
 }
 
 /// The trailing `ah session list` columns that tell sessions apart: the host
@@ -6328,6 +6367,7 @@ pub(crate) mod tests {
             page: DEFAULT_SESSION_LIST_PAGE,
             per_page: DEFAULT_SESSION_LIST_PER_PAGE,
             all: false,
+            runner_behind: false,
         }
     }
 
@@ -6883,6 +6923,60 @@ pub(crate) mod tests {
         session.activity.reconnecting = false;
         assert!(!format_session_list_row(&session, &[]).contains("reconnecting"));
         assert!(!format_session_detail(&session).contains("Recorder:"));
+    }
+
+    /// A running session whose runner is on an older build reads `runner
+    /// behind` in the `UPGRADE` column, after the status columns and before
+    /// the identity ones; `--runner-behind` keeps only such rows from every
+    /// running session, and an empty result names the filter.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_prints_and_filters_runner_behind() {
+        let mut behind = sample_session();
+        behind.id = "behind".to_string();
+        behind.status = SessionStatus::Running;
+        behind.activity.runner_behind = true;
+        let row = format_session_list_row(&behind, &[]);
+        let columns: Vec<&str> = row.split('\t').collect();
+        assert_eq!(columns[1], "running", "{row}");
+        assert_eq!(columns[2], "runner behind", "{row}");
+        assert_eq!(columns[3], "host: executor-7", "{row}");
+        let mut current = behind.clone();
+        current.id = "current".to_string();
+        current.activity.runner_behind = false;
+        assert!(!format_session_list_row(&current, &[]).contains("runner behind"));
+
+        let mut args = unfiltered_list_args();
+        args.runner_behind = true;
+        args.page = 3;
+        let filters = session_list_filters(&args);
+        assert_eq!(filters.status.as_deref(), Some("running"));
+        assert_eq!((filters.page, filters.per_page), (None, Some(0)));
+
+        let mut response = ah_rest_api_contract::SessionListResponse {
+            items: vec![behind, current],
+            next_page: None,
+            total: Some(2),
+        };
+        keep_listed_sessions(&mut response, &args);
+        let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
+        assert_eq!(ids, ["behind"]);
+        assert_eq!(response.total, Some(1));
+        assert_eq!(
+            empty_session_list_note(true, "http://127.0.0.1:4545/", &args, Some(0)),
+            "No sessions on the local daemon at http://127.0.0.1:4545/ that match \
+             --runner-behind."
+        );
+
+        let parsed = <crate::Cli as clap::Parser>::try_parse_from([
+            "ah",
+            "session",
+            "list",
+            "--runner-behind",
+            "--status",
+            "failed",
+        ]);
+        assert!(parsed.is_err(), "--runner-behind takes no --status");
     }
 
     /// `ah session show` surfaces a restore by prompt replay with its
