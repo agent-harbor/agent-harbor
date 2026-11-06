@@ -627,6 +627,12 @@ const COVERED_PTY_SOURCES: &[CoveredPtySource] = &[
         filter_fragments: &["package(ah-recorder) & binary(m13_service_token_guard)"],
     },
     CoveredPtySource {
+        // Starts a real `PassthroughRecorder` with a shell on a PTY to prove a
+        // follower's resize reaches the PTY (TSIZE-AREQ5).
+        path: "crates/ah-recorder/tests/passthrough_resize_reaches_pty.rs",
+        filter_fragments: &["package(ah-recorder) & binary(passthrough_resize_reaches_pty)"],
+    },
+    CoveredPtySource {
         path: "crates/ah-mux/src/iterm2.rs",
         filter_fragments: &[
             "package(ah-mux)",

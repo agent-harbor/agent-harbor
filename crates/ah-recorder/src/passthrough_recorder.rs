@@ -1532,7 +1532,7 @@ impl PassthroughRecorder {
         // (the child's own output is captured verbatim, including any ANSI
         // sequences the child emits).
         #[cfg(not(windows))]
-        let (pty_writer, recorder_handle, child_killer, rx, residual_process_group) =
+        let (pty_writer, recorder_handle, child_killer, rx, residual_process_group, pty_control) =
             Self::spawn_pty_backend(&config)?;
         #[cfg(windows)]
         let (pty_writer, recorder_handle, child_killer, rx, reader_threads) =
@@ -1553,6 +1553,9 @@ impl PassthroughRecorder {
         if let Some(process_group) = residual_process_group {
             recording_session.set_residual_process_group(process_group);
         }
+        // Followers' resizes (the viewers' effective grid) reach this PTY.
+        #[cfg(not(windows))]
+        recording_session.set_pty_control(&pty_control);
 
         // Enable event fusion buffer for snapshot/session-event correlation.
         // The fusion buffer correlates snapshots with session file events via
@@ -1714,6 +1717,7 @@ impl PassthroughRecorder {
         Box<dyn portable_pty::ChildKiller + Send + Sync>,
         mpsc::UnboundedReceiver<PtyEvent>,
         Option<crate::pty_utils::ResidualPtyProcessGroup>,
+        crate::pty::PtyController,
     )> {
         // SC17: merge any MITM proxy env + trace-shim env on top of the
         // caller's baseline env before handing to portable-pty. The
@@ -1737,13 +1741,14 @@ impl PassthroughRecorder {
         info!("Command spawned in PTY");
 
         let pty_writer = recorder.take_writer();
-        let (recorder_handle, child_killer, _pty_control) = recorder.start_capture_and_get_killer();
+        let (recorder_handle, child_killer, pty_control) = recorder.start_capture_and_get_killer();
         Ok((
             pty_writer,
             recorder_handle,
             child_killer,
             rx,
             residual_process_group,
+            pty_control,
         ))
     }
 
@@ -2398,10 +2403,22 @@ impl PassthroughRecorder {
                 resize = self.resize_rx.recv(), if resize_rx_open => {
                     match resize {
                         Some((cols, rows)) => {
-                            debug!("Processing resize event: {}x{}", cols, rows);
-                            // PTY resize would be handled here if we had pty_control
-                            // For now, just log it
-                            warn!("PTY resize requested but not yet implemented");
+                            // The effective grid of the session's active viewers
+                            // (TSIZE-AREQ5): the agent gets SIGWINCH from it.
+                            match session.resize_pty(cols, rows) {
+                                Ok(true) => debug!(cols, rows, "resized the PTY"),
+                                Ok(false) => debug!(
+                                    cols,
+                                    rows,
+                                    "this session's PTY is not local; resize not applied here"
+                                ),
+                                Err(error) => warn!(
+                                    cols,
+                                    rows,
+                                    error = %format!("{error:#}"),
+                                    "could not resize the PTY"
+                                ),
+                            }
                         }
                         None => {
                             resize_rx_open = false;

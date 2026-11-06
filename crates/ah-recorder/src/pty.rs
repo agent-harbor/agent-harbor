@@ -399,6 +399,49 @@ impl PtyController {
         let _ = self.tx.send(PtyEvent::Resize { cols, rows });
         Ok(())
     }
+
+    /// A resizer that holds the event channel only weakly, for a holder that
+    /// outlives the capture thread (`RecordingSession`): a strong sender kept
+    /// there would stop the channel from ever closing, so a capture thread that
+    /// ends without an `Exit` event would leave the recorder waiting forever.
+    pub(crate) fn downgrade(&self) -> PtyResizer {
+        PtyResizer {
+            master: std::sync::Arc::clone(&self.master),
+            tx: self.tx.downgrade(),
+        }
+    }
+}
+
+/// [`PtyController`]'s resize, holding the event channel weakly (see
+/// [`PtyController::downgrade`]).
+pub(crate) struct PtyResizer {
+    master: std::sync::Arc<std::sync::Mutex<Box<dyn MasterPty + Send>>>,
+    tx: mpsc::WeakUnboundedSender<PtyEvent>,
+}
+
+impl PtyResizer {
+    /// Resize the PTY to non-zero dimensions, and record the resize while the
+    /// event channel is still open.
+    pub(crate) fn resize(&self, cols: u16, rows: u16) -> Result<()> {
+        crate::validate_terminal_dimensions(cols, rows)?;
+        let size = PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        };
+        {
+            let master = self
+                .master
+                .lock()
+                .map_err(|_| anyhow::anyhow!("failed to lock PTY for resize"))?;
+            master.resize(size).context("Failed to resize PTY")?;
+        }
+        if let Some(tx) = self.tx.upgrade() {
+            let _ = tx.send(PtyEvent::Resize { cols, rows });
+        }
+        Ok(())
+    }
 }
 
 impl PtyRecorder {
@@ -1040,6 +1083,9 @@ pub struct RecordingSession {
     residual_process_group: Option<crate::pty_utils::ResidualPtyProcessGroup>,
     /// Event receiver
     rx: mpsc::UnboundedReceiver<PtyEvent>,
+    /// Resizes the local PTY (`None` when the PTY is not local: a remote
+    /// session, a piped Windows child, or a test session).
+    pty_control: Option<PtyResizer>,
     /// AHR file writer (None when no output file is specified)
     writer: Option<Arc<Mutex<AhrWriter>>>,
     /// Terminal state tracker (unified with display state)
@@ -1096,6 +1142,7 @@ impl RecordingSession {
             #[cfg(unix)]
             residual_process_group: None,
             rx,
+            pty_control: None,
             writer: writer_arc,
             recording_terminal_state,
             fusion_buffer: None,
@@ -1107,6 +1154,22 @@ impl RecordingSession {
             session.pty_writer.lock().unwrap().is_some()
         );
         session
+    }
+
+    /// Keep the handle that resizes this session's local PTY.
+    #[cfg(not(windows))]
+    pub(crate) fn set_pty_control(&mut self, control: &PtyController) {
+        self.pty_control = Some(control.downgrade());
+    }
+
+    /// Resize this session's PTY to `cols` x `rows`, which sends the agent
+    /// `SIGWINCH` (TSIZE-AREQ5, `specs/WebUI-Terminal-Size.md`). `Ok(false)`
+    /// when the PTY is not local, so there is nothing here to resize.
+    pub fn resize_pty(&self, cols: u16, rows: u16) -> Result<bool> {
+        match &self.pty_control {
+            Some(control) => control.resize(cols, rows).map(|()| true),
+            None => Ok(false),
+        }
     }
 
     /// Retain identity-pinned PTY members for deterministic post-exit cleanup.

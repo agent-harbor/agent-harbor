@@ -1,0 +1,132 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+#+TITLE: LLM Traffic Sources Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: M2b — give the relay launch a notification socket (the launcher passes --notification-socket, the relay binds it), append TrafficSourceRecords last to both ExpectedEventRequest copies, send the declaration, the 15 s proxy reads and tunnel drains, and the final batches; M3 — the recorder writes the four traffic kinds and the monitoring record and forwards them (and the foreground LlmRequest) to the daemon; then the local capture wrapper declares too; M4 — the ux-hunt capture issue.
+  :last_updated: 2026-11-06
+  :executive_summary: The traffic view reports per source what it found and says "no traffic" only when that is established; proxy records and relay tunnels are shown when the session's events carry them; the task page button is gray with a tooltip only for an established none; the remote proxy serves a capture session's records to its owner. The device does not deliver them yet (M2b/M3).
+  :current_milestone: M2
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Never claim a session has no LLM traffic without having looked in every source; deliver proxy-side and device-side records to whichever hub shows the session; gray the button with an explanation when there is truly nothing.
+  :related_specs: [[file:../specs/LLM-Traffic-Sources.md][LLM Traffic Sources]], [[file:../specs/LLM-Traffic-Visualizer.md][LLM Traffic Visualizer]]
+  :END:
+  The operator reported on 2026-11-06 that the traffic page of a remote-relay
+  session claimed no traffic while the proxy and the device both held records.
+  The operator decided the button's behaviour; the rest of the task was
+  relayed by the manager session agent-upgrades. Coordinated with
+  llm-traffic-viz, which keeps capture hardening, the fleet recording
+  setting and the in-viewer integration (it renders `availability` in the
+  terminal view's empty state).
+
+* Milestones
+
+** M1: Availability, proxy and tunnel records in the view, the gray button
+   :PROPERTIES:
+   :status: completed
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] The traffic-source event payloads in ah-rest-api-contract (Orchestration kinds; no SSZ change).
+    - [X] ah-llm-traffic computes availability per source and per launch, with reason codes, in one cheap pass.
+    - [X] Proxy records become metadata-only exchanges with stable ids; tunnel records are listed apart, per launch.
+    - [X] Every field of both, and every status text, is redacted at serve time.
+    - [X] TrafficList carries availability and tunnels; GET .../llm-traffic/availability; the stream carries proxy batches live.
+    - [X] The task page button is gray with a tooltip for none; the page's empty state follows availability; a Connections panel.
+
+*** Verification
+    - test_name: llm_traffic_availability_reason_codes
+      description: Every reason code, restarts, idle empty batches while running, the no-declaration fallback; no non-none text says there is none.
+      status: passing
+    - test_name: llm_traffic_proxy_records_become_metadata_exchanges
+      description: Stable ids, origin remote-proxy, path-classified inference, per-launch tunnels, malformed ids ignored, live upserts.
+      status: passing
+    - test_name: llm_traffic_sources_redact_planted_credentials
+      description: A planted key in every proxy, tunnel and status field reaches no list, detail or availability.
+      status: passing
+    - test_name: traffic_source_events_round_trip_through_orchestration
+      description: Each payload kind encodes to an Orchestration event and back.
+      status: passing
+    - test_name: llm_traffic_rest_lists_proxy_records_without_proxy_files
+      description: A server with no proxy files lists a session's proxy and tunnel records with availability metadata.
+      status: passing
+    - test_name: llm_traffic_rest_availability_reports_recording_off
+      description: Unknown before any record; none/recording_off with monitoring disabled; the shared scope is refused.
+      status: passing
+    - test_name: llm_traffic_rest_stream_sends_proxy_records_live
+      description: A live proxy batch arrives as an exchange upsert; the snapshot's availability equals the list's.
+      status: passing
+    - test_name: llm traffic button is gray with a tooltip only when nothing exists
+      description: WebUI vitest; a browser-style click shows the tooltip; enabled for unknown, metadata, bodies, loading and failure.
+      status: passing
+    - test_name: llm traffic page never says no traffic unless availability is none
+      description: WebUI vitest of the empty state per availability state.
+      status: passing
+
+** M2: The proxy read route and the relay delivering its records
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M1
+   :END:
+
+*** Deliverables
+    - [X] GET /.well-known/agent-harbor/capture-sessions/{id}/requests?after=, owner-only, paged, off the async workers, line-capped.
+    - [ ] The relay launch gets a notification socket and sends its declaration, proxy records (every 15 s and after the agent exits), tunnel records and final batches as TrafficSourceRecords.
+
+*** Verification
+    - test_name: capture_session_requests_route_pages_for_its_owner_only
+      description: The owner pages with after; another token is refused as a use would be; a closed session still answers; no query is served; an over-long line is skipped.
+      status: passing
+    - test_name: capture_requests_route_parses_only_its_own_targets
+      description: The route parser takes only its own targets.
+      status: passing
+    - test_name: relay_sends_proxy_and_tunnel_records_to_the_recorder
+      description: A stand-in launch against a test proxy delivers the declaration, both record kinds and the final batches on the notification socket.
+      status: pending
+    - test_name: relay_reports_an_unreachable_proxy_log
+      description: A proxy whose read route fails yields an unreachable status naming the capture session.
+      status: pending
+
+*** Outstanding Tasks
+    - The relay launch (llm-api-proxy remote/relay.rs run_launch) has no notification socket today; the launcher (ah-cli remote_llm_proxy.rs) must pass one, as it does for the local capture wrapper.
+    - The proxy read rescans requests.jsonl from its start on each call; a byte-offset cursor would make the 15 s polling linear.
+
+** M3: The recorder writes and forwards the traffic kinds; every launch declares
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M2
+   :END:
+
+*** Deliverables
+    - [ ] The recorder writes the four traffic kinds and the monitoring record to its recording and sends them to the daemon.
+    - [ ] The foreground recorder's LlmRequest is sent to the daemon too.
+    - [ ] The local capture wrapper declares local-mitm; a launch without a wrapper declares none or recording off.
+
+*** Verification
+    - test_name: recorder_forwards_traffic_source_events_to_the_daemon
+      description: A TrafficSourceRecords notification reaches both the recording and the task-manager socket.
+      status: pending
+
+** M4: The ux-hunt capture issue
+   :PROPERTIES:
+   :status: planned
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] amp's recording claims capture only when a wrapper runs.
+    - [ ] A sandboxed-capture ah claude launches when capture is unavailable.
+
+*** Verification
+    - test_name: amp_launch_reports_capture_capability_truthfully
+      description: Existing HL3/G4 test, passing again.
+      status: failing
+    - test_name: sandboxed_capture_reaches_the_recorder_through_the_notification_sink
+      description: Existing test, passing again.
+      status: failing
