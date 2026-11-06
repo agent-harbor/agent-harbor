@@ -87,14 +87,73 @@ pub fn is_plain_remote_arg(arg: &str) -> bool {
         })
 }
 
+/// Whether `value` may name the destination's host, user or host-key alias:
+/// a plain token ([`is_plain_remote_arg`], plus `:` for an IPv6 address) that
+/// does not start with `-`, so `ssh` can never read it as an option.
+fn is_plain_destination_part(value: &str) -> bool {
+    !value.starts_with('-')
+        && !value.is_empty()
+        && value.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'=' | b'-' | b':')
+        })
+}
+
+/// Whether `path` may be handed to `ssh` in an `-o Keyword=value` option or
+/// beside `-i`. `ssh` splits an option's value on whitespace (two
+/// `UserKnownHostsFile`s, say), honours quotes in it, and expands `%` tokens
+/// in these paths, so none of those may appear; nor may a control character.
+fn is_plain_option_path(path: &Path) -> bool {
+    let Some(text) = path.to_str() else {
+        return false;
+    };
+    !text.is_empty()
+        && !text
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '%' | '"' | '\''))
+}
+
 impl PinnedSshTarget {
+    /// Refuse a destination or a path that `ssh` could read as something else
+    /// than what it names (an option, two files, a `%` token).
+    fn check_local_parts(&self) -> Result<()> {
+        for (what, value) in [
+            ("host", self.host.as_str()),
+            ("user", self.user.as_str()),
+            ("host-key alias", self.host_key_alias.as_str()),
+        ] {
+            if !is_plain_destination_part(value) {
+                return Err(RemoteExecError::InvalidConfig {
+                    message: format!("the guest's {what} {value:?} is not a plain token"),
+                });
+            }
+        }
+        let paths = [
+            Some(("identity file", &self.identity_file)),
+            Some(("known-hosts file", &self.known_hosts_file)),
+            self.control_path.as_ref().map(|path| ("control socket", path)),
+        ];
+        for (what, path) in paths.into_iter().flatten() {
+            if !is_plain_option_path(path) {
+                return Err(RemoteExecError::InvalidConfig {
+                    message: format!(
+                        "the guest's {what} {} has a character ssh would interpret",
+                        path.display()
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     /// The `ssh` argument vector for running `remote` on this target, the
     /// hardened options first (see the module documentation).
     ///
     /// # Errors
     ///
-    /// A remote argument that is not a plain token ([`is_plain_remote_arg`]).
+    /// A remote argument that is not a plain token ([`is_plain_remote_arg`]),
+    /// or a destination or path `ssh` could misread (`check_local_parts`).
     pub fn argv(&self, remote: &[&str]) -> Result<Vec<OsString>> {
+        self.check_local_parts()?;
         if remote.is_empty() {
             return Err(RemoteExecError::InvalidConfig {
                 message: "a pinned SSH exec needs a remote command".to_string(),
@@ -247,7 +306,7 @@ impl PinnedSshTarget {
         let Some(path) = self.control_path.as_ref() else {
             return;
         };
-        if !path.exists() {
+        if !path.exists() || self.check_local_parts().is_err() {
             return;
         }
         let _ = tokio::process::Command::new(crate::ssh::ssh_binary())
@@ -401,6 +460,56 @@ mod tests {
             assert!(target().argv(&["ah", bad]).is_err(), "{bad:?}");
         }
         assert!(target().argv(&[]).is_err());
+    }
+
+    /// Review of K2c-1: the destination and the paths go to `ssh` as option
+    /// values and positional arguments, so a host or user that starts with
+    /// `-` (`-oProxyCommand=…`), or a path with whitespace (two known-hosts
+    /// files) or a `%` token, is refused before `ssh` is spawned.
+    #[test]
+    fn a_destination_or_path_ssh_would_misread_is_refused() {
+        let remote = ["ah", "server", "guest-runner", "call"];
+        let mut ipv6 = target();
+        ipv6.host = "::1".to_string();
+        assert!(ipv6.argv(&remote).is_ok());
+        type Break = Box<dyn Fn(&mut PinnedSshTarget)>;
+        let cases: Vec<(&str, Break)> = vec![
+            (
+                "host option",
+                Box::new(|t| t.host = "-oProxyCommand=id".to_string()),
+            ),
+            ("host space", Box::new(|t| t.host = "a b".to_string())),
+            ("user option", Box::new(|t| t.user = "-F/tmp/x".to_string())),
+            (
+                "alias space",
+                Box::new(|t| t.host_key_alias = "a b".to_string()),
+            ),
+            (
+                "alias option",
+                Box::new(|t| t.host_key_alias = "-x".to_string()),
+            ),
+            (
+                "known hosts space",
+                Box::new(|t| t.known_hosts_file = PathBuf::from("/keys/a /tmp/evil")),
+            ),
+            (
+                "identity token",
+                Box::new(|t| t.identity_file = PathBuf::from("/keys/%d/id")),
+            ),
+            (
+                "control quote",
+                Box::new(|t| t.control_path = Some(PathBuf::from("/run/\"cm"))),
+            ),
+            (
+                "identity newline",
+                Box::new(|t| t.identity_file = PathBuf::from("/keys/a\nb")),
+            ),
+        ];
+        for (case, break_it) in cases {
+            let mut bad = target();
+            break_it(&mut bad);
+            assert!(bad.argv(&remote).is_err(), "{case}: {bad:?}");
+        }
     }
 
     #[test]

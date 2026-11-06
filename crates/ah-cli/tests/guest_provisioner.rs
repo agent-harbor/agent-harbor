@@ -160,3 +160,96 @@ async fn guest_ssh_key_is_unique_per_guest_and_removed_at_teardown() {
     assert!(!key_b.identity_file.exists());
     let _ = std::fs::remove_dir_all(&guests_dir);
 }
+
+/// Review of K2c-1 (D2): the host key a guest presents must be the one pinned
+/// for it. A guest that presents another key (an impostor on its address, a
+/// guest whose key was swapped) is refused before anything runs: the
+/// connection fails host-key verification, the remote command never starts,
+/// and through the guest transport the guest is unreachable. Only the pin
+/// differs from the guest the key opens: the identity is the right one, so
+/// the refusal can only be the host key's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_presenting_another_host_key_is_refused() {
+    use ah_cli::server::guest_sessions::transport::{GuestTransport as _, GuestTransportError};
+    let mut log = FailureLog::new("guest-sessions", "pinned-host-key-enforced");
+    let guests_dir: PathBuf = tempfile::tempdir().expect("guests dir").keep();
+    let boot = Arc::new(SshdBoot::default());
+    let provisioner = FakeGuestProvisioner::local(&guests_dir, env!("CARGO_BIN_EXE_ah"))
+        .with_ssh_boot(boot.clone());
+    let guest = provisioner.provision(&spec(&provisioner, "session-pin")).await.expect("guest");
+    let endpoint = ssh(&guest);
+    let marker = guests_dir.join("ran-through-an-unverified-host");
+
+    // The genuine pin: the guest's key opens it.
+    let mut genuine = endpoint.target();
+    genuine.control_path = None;
+    assert_eq!(
+        runs_true(&genuine).await,
+        Some(0),
+        "log: {}",
+        log.path().display()
+    );
+
+    // The same guest, the same identity, but the pin names another host key
+    // under the same alias.
+    let other = guests_dir.join("other-host-key");
+    let other_public = ah_remote_exec::pinned::mint_ed25519_keypair(&other, "not-the-guest")
+        .await
+        .expect("key");
+    let swapped_pin = guests_dir.join("swapped_known_hosts");
+    ah_remote_exec::pinned::write_pinned_known_hosts(
+        &swapped_pin,
+        &endpoint.host_key_alias,
+        &other_public,
+    )
+    .expect("pin");
+    let mut impostor = endpoint.target();
+    impostor.known_hosts_file = swapped_pin.clone();
+    impostor.control_path = None;
+    let output = impostor
+        .exec_stdio(
+            &["touch", marker.to_str().expect("utf-8 path")],
+            b"",
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("ssh ran");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    log.note(&format!(
+        "impostor: exit {:?}, stderr: {stderr}",
+        output.exit_code
+    ));
+    assert_eq!(output.exit_code, Some(255), "log: {}", log.path().display());
+    assert!(
+        stderr.contains("Host key verification failed")
+            || stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED"),
+        "refused for its host key: {stderr}; log: {}",
+        log.path().display()
+    );
+    assert!(
+        !marker.exists(),
+        "nothing ran on a host whose key does not match its pin"
+    );
+
+    // Through the guest transport, the same swap leaves the guest unreachable.
+    let mut swapped = endpoint.clone();
+    swapped.known_hosts_file = swapped_pin;
+    swapped.control_path = None;
+    let transport =
+        ah_cli::server::guest_sessions::transport::SshGuestTransport::new(swapped.target());
+    let reply = transport
+        .call(
+            &ah_executor_control_proto::guest::GuestRequest::Status,
+            Duration::from_secs(30),
+        )
+        .await;
+    log.note(&format!("transport: {reply:?}"));
+    assert!(
+        matches!(reply, Err(GuestTransportError::Unreachable(_))),
+        "{reply:?}; log: {}",
+        log.path().display()
+    );
+
+    provisioner.teardown(&guest).await.expect("teardown");
+    let _ = std::fs::remove_dir_all(&guests_dir);
+}
