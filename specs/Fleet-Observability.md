@@ -248,7 +248,7 @@ holds for each executor (`available`, `degraded`, `offline`, …), and
 
 ### FOBS-AREQ12: A connection attempt that gets no answer ends
 
-☐ Planned. Operator decision, 2026-11-04 (D9): configurable, 15 s by default.
+⚠ Partial: the 15 s bound is implemented for the executor's dial to the fleet endpoint; the setting that changes it is planned. Operator decision, 2026-11-04 (D9): configurable, 15 s by default.
 
 A QUIC handshake to a server that does not answer gives up after a bounded
 time and is retried with the existing back-off. The bound is a setting,
@@ -422,13 +422,13 @@ intended behaviour. A session routed nowhere is reported by
 
 ### 3.4 Relay and tunnel
 
-| Event                               | Level                                              | Fields                                                    | When                                                                                                                                                       |
-| ----------------------------------- | -------------------------------------------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `executor_connect_attempt`          | INFO on the first attempt of a streak, DEBUG after | `enrollment`, `dialed_address`, `attempt`                 | The executor dials the hub; the field names the address dialed.                                                                                            |
-| `executor_handshake_timed_out`      | WARN                                               | `enrollment`, `dialed_address`, `timeout_ms`              | A QUIC handshake gets no answer within a bounded time ([FOBS-AREQ12](#fobs-areq12-a-connection-attempt-that-gets-no-answer-ends); 15 s unless configured). |
-| `enrollment_identity_expired`       | WARN                                               | `enrollment`, `not_after`                                 | An install or reconnect finds the SVID expired.                                                                                                            |
-| `live_relay_stalled` / `_resumed`   | WARN / INFO                                        | `session_id`, `stalled_ms`, `input_held`, `input_refused` | The live recorder misses its heartbeat, and recovers.                                                                                                      |
-| `session_tunnel_opened` / `_closed` | INFO                                               | `session_id`, `peer`, `reason`                            | A cross-machine session tunnel.                                                                                                                            |
+| Event                               | Level                                              | Fields                                                    | When                                                                                                                                                         |
+| ----------------------------------- | -------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `executor_connect_attempt`          | INFO on the first attempt of a streak, DEBUG after | `enrollment`, `dialed_address`, `attempt`                 | The executor dials the hub; the field names the address dialed.                                                                                              |
+| `executor_handshake_timed_out`      | WARN                                               | `enrollment`, `dialed_address`, `timeout_ms`              | A QUIC handshake gets no answer within a bounded time ([FOBS-AREQ12](#fobs-areq12-a-connection-attempt-that-gets-no-answer-ends); 15 s unless configured). ✓ |
+| `enrollment_identity_expired`       | WARN                                               | `enrollment`, `not_after`                                 | An install or reconnect finds the SVID expired.                                                                                                              |
+| `live_relay_stalled` / `_resumed`   | WARN / INFO                                        | `session_id`, `stalled_ms`, `input_held`, `input_refused` | The live recorder misses its heartbeat, and recovers.                                                                                                        |
+| `session_tunnel_opened` / `_closed` | INFO                                               | `session_id`, `peer`, `reason`                            | A cross-machine session tunnel.                                                                                                                              |
 
 ### 3.5 LLM proxy
 
