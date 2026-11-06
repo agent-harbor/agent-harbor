@@ -117,7 +117,15 @@ describe('fetchSignInMethods', () => {
       password: true,
       passkey: true,
       enrol: true,
+      required: false,
     });
+  });
+
+  it('reads whether the hub requires sign-in (WSIGN-AREQ1)', async () => {
+    stubHub([
+      json({ mode: 'password', password: true, passkey: false, enrol: false, required: true }),
+    ]);
+    await expect(fetchSignInMethods()).resolves.toMatchObject({ required: true });
   });
 });
 
