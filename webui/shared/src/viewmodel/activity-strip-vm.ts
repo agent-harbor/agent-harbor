@@ -121,6 +121,17 @@ function subtract(span: IdleSpan, holes: Array<[number, number]>): IdleSpan[] {
   return pieces;
 }
 
+/** Spans in start order, with overlapping and touching ones joined (the first one's label stays). */
+function mergeOverlapping(sorted: readonly IdleSpan[]): IdleSpan[] {
+  const merged: IdleSpan[] = [];
+  for (const span of sorted) {
+    const last = merged[merged.length - 1];
+    if (last && span.startMs <= last.endMs) last.endMs = Math.max(last.endMs, span.endMs);
+    else merged.push({ ...span });
+  }
+  return merged;
+}
+
 /**
  * The session's idle spans. The server's spans win when it sends any (an empty
  * answer is an answer: no idle time). Otherwise they are derived from the open
@@ -138,10 +149,13 @@ export function deriveIdleSpans(input: IdleInput): IdleSpan[] {
   const nonEmpty = (span: IdleSpan) => span.endMs > span.startMs;
 
   if (input.serverIdleSpans !== undefined) {
-    return input.serverIdleSpans
-      .map(span => clamp({ ...span, approximate: false }))
-      .filter(nonEmpty)
-      .sort((a, b) => a.startMs - b.startMs);
+    // Overlapping spans from the server are one stretch too, so the bar never draws one over another.
+    return mergeOverlapping(
+      input.serverIdleSpans
+        .map(span => clamp({ ...span, approximate: false }))
+        .filter(nonEmpty)
+        .sort((a, b) => a.startMs - b.startMs),
+    );
   }
 
   const raw: IdleSpan[] = [
@@ -169,12 +183,7 @@ export function deriveIdleSpans(input: IdleInput): IdleSpan[] {
     .sort((a, b) => a.startMs - b.startMs);
 
   // Overlapping and touching waits are one stretch of waiting.
-  const merged: IdleSpan[] = [];
-  for (const span of raw) {
-    const last = merged[merged.length - 1];
-    if (last && span.startMs <= last.endMs) last.endMs = Math.max(last.endMs, span.endMs);
-    else merged.push({ ...span });
-  }
+  const merged = mergeOverlapping(raw);
 
   const holes = (input.managerContinuations ?? []).map((interval): [number, number] => [
     interval.startMs,
@@ -263,10 +272,11 @@ function formatDuration(ms: number): string {
 }
 
 /** The popup's line about the state: "Idle for 12 min: waiting for your answer (approximate)". */
-export function describeState(state: StripState, tMs: number): string {
+export function describeState(state: StripState): string {
   if (state.state === 'active') return 'Active';
   const { span } = state;
-  const text = `Idle for ${formatDuration(tMs - span.startMs)}: ${span.label}`;
+  // How long the whole wait lasted, wherever in it the pointer is: "Idle for 12 min: waiting for your answer".
+  const text = `Idle for ${formatDuration(span.endMs - span.startMs)}: ${span.label}`;
   return span.approximate ? `${text} (approximate)` : text;
 }
 

@@ -104,7 +104,7 @@ describe('ActivityStrip', () => {
     hoverAt(0.36);
     expect(screen.queryByTestId('activity-strip-event-label')).toBeNull();
     expect(screen.getByTestId('activity-strip-state').textContent).toContain(
-      'Idle for 6 min: waiting for your answer (approximate)',
+      'Idle for 15 min: waiting for your answer (approximate)',
     );
   });
 

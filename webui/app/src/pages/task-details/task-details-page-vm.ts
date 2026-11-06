@@ -19,6 +19,8 @@ import {
   untrack,
   onCleanup,
   onMount,
+  type Accessor,
+  type Setter,
 } from 'solid-js';
 import {
   historyQueryToRestParams,
@@ -303,8 +305,31 @@ import { HistoryReadRefused } from './history-types';
 import type { ChatHistorySessionDetailDto, ChatHistorySessionItemDto } from './history-types';
 import type { TaskDetailsServices } from './services';
 
+/**
+ * What the viewer chose, which holds for every task page (TDP-AREQ1: a warm page must
+ * look the way the page they leave does): the Activity or Terminal view they picked and
+ * whether the sessions sidebar is open. Pages kept side by side share one of these.
+ */
+export interface TaskDetailsViewerState {
+  centerViewChoice: [Accessor<CenterView | null>, Setter<CenterView | null>];
+  taskListVisible: [Accessor<boolean>, Setter<boolean>];
+}
+
+/** The viewer's choices, started from the remembered view. */
+export function createTaskDetailsViewerState(
+  services: Pick<TaskDetailsServices, 'preferences'>,
+  taskListVisible = true,
+): TaskDetailsViewerState {
+  return {
+    centerViewChoice: createSignal<CenterView | null>(services.preferences.readCenterView()),
+    taskListVisible: createSignal(taskListVisible),
+  };
+}
+
 /** Where the page starts; a story or a test opens it collapsed, a viewer toggles it later. */
 export interface TaskDetailsPageOptions {
+  /** The choices shared with the other pages kept mounted; a page on its own keeps its own. */
+  viewer?: TaskDetailsViewerState;
   taskListVisible?: boolean;
   filesVisible?: boolean;
   /**
@@ -356,7 +381,8 @@ export function createTaskDetailsPageVM(
   const [statusFilter, setStatusFilter] = createSignal<string>('all');
   const [showFeedbackPanel, setShowFeedbackPanel] = createSignal(true);
   const [showSemanticSearch, setShowSemanticSearch] = createSignal(false);
-  const [isTaskListVisible, setTaskListVisible] = createSignal(options.taskListVisible ?? true);
+  const [isTaskListVisible, setTaskListVisible] =
+    options.viewer?.taskListVisible ?? createSignal(options.taskListVisible ?? true);
   const [isFilesVisible, setFilesVisible] = createSignal(options.filesVisible ?? true);
   const [promptSubmissionState, setPromptSubmissionState] = createSignal<
     'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
@@ -409,9 +435,9 @@ export function createTaskDetailsPageVM(
   // Which view shows is derived (`center-view-vm`): the Terminal for a session
   // that has one, unless the viewer chose Activity, whose choice is kept per
   // browser. The effect that applies it is below, where `task` is known.
-  const [centerViewChoice, setCenterViewChoice] = createSignal<CenterView | null>(
-    services.preferences.readCenterView(),
-  );
+  const [centerViewChoice, setCenterViewChoice] =
+    options.viewer?.centerViewChoice ??
+    createSignal<CenterView | null>(services.preferences.readCenterView());
   // Set when an ended session's recording played back without a byte of
   // terminal output: it has nothing to show in the Terminal view.
   const [recordingHadNoTerminal, setRecordingHadNoTerminal] = createSignal(false);
@@ -975,8 +1001,10 @@ export function createTaskDetailsPageVM(
 
   // Fetch unified coding + chat sessions for the left sidebar when the settled query changes.
   // Invalid terms are not sent (the parser excludes them), so a typo narrows nothing.
+  // The store is app-wide and keeps one query, so only the page on screen reads it: a warm page
+  // has no search of its own and would otherwise overwrite the shown page's (TDP-AREQ12).
   createEffect(() => {
-    if (!clientMounted()) return;
+    if (!clientMounted() || !active()) return;
     const params = historyQueryToRestParams(parsedSidebarQuery(), { limit: 100 });
     historyReadGeneration();
     let cancelled = false;
@@ -2194,6 +2222,7 @@ export function createTaskDetailsPageVM(
     sudoApprovals,
     suggestions,
     switchCenterView,
+    centerViewChoice,
     task,
     taskDetailsLayout,
     taskDetailsResolving,

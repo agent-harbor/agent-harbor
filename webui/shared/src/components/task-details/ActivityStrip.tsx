@@ -243,7 +243,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
               when={event()}
               fallback={
                 <div class="text-secondary" data-testid="activity-strip-state">
-                  {describeState(state(), atMs())}
+                  {describeState(state())}
                 </div>
               }
             >
@@ -256,7 +256,7 @@ export function ActivityStrip(props: ActivityStripProps): JSX.Element {
                     {clockTime(current().tMs)} · {relativeTime(current().tMs, props.nowMs)}
                   </div>
                   <div class="mt-1 text-secondary" data-testid="activity-strip-state">
-                    {describeState(state(), atMs())}
+                    {describeState(state())}
                   </div>
                   <ul class="mt-1.5 flex flex-col gap-1">
                     <For each={links()}>

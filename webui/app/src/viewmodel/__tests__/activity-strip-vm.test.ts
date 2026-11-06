@@ -133,6 +133,28 @@ describe('deriveIdleSpans', () => {
     ]);
   });
 
+  it('tdp_areq7_idle_spans_from_fixture_data_overlapping_server_spans_are_one_span_and_the_bar_never_overlaps', () => {
+    const server = (startMin: number, endMin: number) => ({
+      startMs: at(startMin),
+      endMs: at(endMin),
+      reason: 'server' as const,
+      label: 'waiting',
+      approximate: false,
+    });
+    const spans = deriveIdleSpans({
+      ...ended,
+      serverIdleSpans: [server(10, 50), server(20, 30), server(45, 60)],
+    });
+    expect(spans).toHaveLength(1);
+    expect(spans[0]).toMatchObject({ startMs: at(10), endMs: at(60) });
+    const segments = stripSegments({ startMs: ended.startMs, endMs: ended.endMs!, spans });
+    // Segments tile the bar: each starts where the previous one ends.
+    for (let index = 1; index < segments.length; index += 1) {
+      const before = segments[index - 1]!;
+      expect(segments[index]!.startPct).toBeCloseTo(before.startPct + before.widthPct, 6);
+    }
+  });
+
   it('tdp_areq7_idle_spans_from_fixture_data_an_empty_server_answer_means_no_idle_time', () => {
     const spans = deriveIdleSpans({
       ...ended,
@@ -230,10 +252,10 @@ describe('stateAt and describeState', () => {
   });
 
   it('tdp_areq7_the_popup_says_how_long_the_task_was_idle_and_why_and_marks_a_derived_span_approximate', () => {
-    expect(describeState(stateAt(spans, at(15)), at(15))).toBe(
-      'Idle for 5 min: waiting for your answer (approximate)',
+    expect(describeState(stateAt(spans, at(15)))).toBe(
+      'Idle for 12 min: waiting for your answer (approximate)',
     );
-    expect(describeState({ state: 'active' }, at(5))).toBe('Active');
+    expect(describeState({ state: 'active' })).toBe('Active');
     const server = deriveIdleSpans({
       ...ended,
       serverIdleSpans: [
@@ -246,9 +268,7 @@ describe('stateAt and describeState', () => {
         },
       ],
     });
-    expect(describeState(stateAt(server, at(30)), at(30))).toBe(
-      'Idle for 20 min: waiting for your answer',
-    );
+    expect(describeState(stateAt(server, at(30)))).toBe('Idle for 30 min: waiting for your answer');
   });
 });
 

@@ -13,7 +13,11 @@ import type { Accessor } from 'solid-js';
 
 import { createWarmItemCache } from '../../viewmodel/warm-item-cache-vm';
 import type { TaskDetailsServices } from './services';
-import { createTaskDetailsPageVM, type TaskDetailsPageVM } from './task-details-page-vm';
+import {
+  createTaskDetailsPageVM,
+  createTaskDetailsViewerState,
+  type TaskDetailsPageVM,
+} from './task-details-page-vm';
 
 /** The inbox selector's answers, as accessors (the cache never decides order). */
 export interface WarmNeighbours {
@@ -56,6 +60,8 @@ export function createTaskDetailsPagesVM(
     prev: neighbours.prev,
     opening: neighbours.opening,
   });
+  // One set of viewer choices for every page kept mounted, so the next page opens the way this one is.
+  const viewer = createTaskDetailsViewerState(services);
   return {
     /** The ids to keep mounted, in a stable order. */
     entries: cache.entries,
@@ -67,7 +73,7 @@ export function createTaskDetailsPagesVM(
     pageFor(id: string): TaskDetailsPageVM {
       return createTaskDetailsPageVM(
         servicesForItem(services, id, () => cache.isShown(id)),
-        { active: () => cache.isShown(id) },
+        { active: () => cache.isShown(id), viewer },
       );
     },
   };

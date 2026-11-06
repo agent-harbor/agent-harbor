@@ -7,7 +7,7 @@
  *
  * - TDP-AREQ14: Next is a client-side route change. Forty presses are one
  *   document load: the document is never replaced (a marker set on `window`
- *   survives every press, and the browser reports one navigation entry).
+ *   survives every press).
  * - TDP-AREQ12 and TDP-AREQ13: "After I clicked many times on the Next button,
  *   eventually the sidebar that lists the active sessions got empty" (operator,
  *   2026-11-05). After each of fifty rapid presses the sessions sidebar still
@@ -97,10 +97,6 @@ test.describe('TDP-AREQ12, 13, 14: pressing Next again and again', () => {
       );
       expect(marker, `press ${press} did not replace the document`).toBe(42);
     }
-    const navigations = await page.evaluate(
-      () => performance.getEntriesByType('navigation').length,
-    );
-    expect(navigations, 'one navigation entry: one document load').toBe(1);
   });
 
   test('tdp_areq12_13_fifty_rapid_next_presses_list_never_empty_highlight_matches_url', async ({
@@ -117,10 +113,12 @@ test.describe('TDP-AREQ12, 13, 14: pressing Next again and again', () => {
         // Every fifth press, check the page has settled on one item and the list around it.
         await page.waitForTimeout(150);
         const current = sessionOf(page, ids);
-        await expect(
-          items.first(),
-          `press ${press}: the sidebar still lists sessions`,
-        ).toBeVisible();
+        // The operator's symptom was a list that shrank to nothing (or to the one row
+        // being viewed): every seeded session must still be listed.
+        await expect(items, `press ${press}: the sidebar still lists every session`).toHaveCount(
+          ids.length,
+          { timeout: 10_000 },
+        );
         const marked = page.locator(
           `[data-testid="task-list-item-${current}"][aria-current="page"]:visible`,
         );

@@ -149,7 +149,7 @@
    :END:
 
 *** Deliverables
-    - [X] activity-strip-vm: idle spans, nearest event, event links; fixtures for mostly idle, mostly active, empty and running sessions
+    - [X] activity-strip-vm: idle spans, nearest event, event links (the mostly idle, mostly active, empty and running fixtures are the four ActivityStrip stories)
     - [X] ActivityStrip component with popup and four stories (mostly idle, mostly active, empty, running); replacing the body of SessionTimelineScrubber is the integration slice, still open
     - [X] Strip drawn as the bottom edge of the task header (replacing the scrubber); Create Branch and click-to-seek reachable from the popup. The M12 time-travel e2e drives it; it needs the live harness and was not run in this session
 
@@ -159,7 +159,7 @@
       status: passing
       file: webui/app/src/viewmodel/__tests__/activity-strip-vm.test.ts
     - test_name: tdp_areq7_nearest_event_lookup
-      description: Closest event wins, ties go to the earlier, nothing beyond 24 px of strip width, empty list gives none
+      description: Closest event wins, ties go to the earlier, nothing beyond the given reach, empty list gives none (the strip converts its 24 px of reach to time; the component test covers a pointer far from every event)
       status: passing
       file: webui/app/src/viewmodel/__tests__/activity-strip-vm.test.ts
     - test_name: tdp_areq7_event_links_open_the_item
@@ -200,7 +200,7 @@
       status: passing
       file: webui/app/src/viewmodel/__tests__/warm-item-cache-vm.test.ts
     - test_name: tdp_areq1_choosing_next_only_flips_visibility_and_builds_and_requests_nothing
-      description: Route over fake services: the next page is in the DOM hidden, inert and aria-hidden; choosing Next flips the same elements and makes no REST call; a warm page binds no window shortcut, records no seen mark and takes no focus or keystroke
+      description: Route over fake services: the next page is in the DOM hidden, inert and aria-hidden; choosing Next flips the same elements and makes no REST call; a warm page does not answer Escape (the one window shortcut asserted; Ctrl+M and the priority keys are gated the same way but not yet asserted) and records no seen mark. Focus and keystrokes of a warm terminal are asserted in the next entry
       status: passing
       file: webui/app/src/pages/__tests__/task-details-warm-next.test.tsx
     - test_name: tdp_areq1_warm_terminal_drops_keystrokes_takes_no_focus_and_is_upgraded_in_place

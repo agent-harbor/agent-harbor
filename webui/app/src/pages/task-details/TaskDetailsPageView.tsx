@@ -506,7 +506,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 sessions={sessionInfos()}
                 sessionGraph={sessionGraph()}
                 currentSessionId={focusedSessionId() ?? taskId() ?? ''}
-                onNavigate={id => navigate(`/tasks/${id}`)}
+                onNavigate={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
                 activeAgents={managerFollowup.activeAgents()}
                 focusedAgentId={managerFollowup.focusedAgentId()}
                 isManagerPopupOpen={managerFollowup.isPopupOpen()}
