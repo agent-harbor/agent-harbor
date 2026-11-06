@@ -346,9 +346,10 @@ then a push to `agents`.
   it passed three focused runs and one full package run, so it does not
   fail on `agents`. The full run found a sibling test,
   `capture_wrapper_unavailable_records_degraded_capability`, failing from
-  inside a session because the launch inherits the session's `AH_BIN`; the
-  2026-11-03 amp failure plausibly has the same cause:
-  `issues/2026-11-06-transparent-capture-tests-inherit-an-enclosing-sessions-ah-bin-so-the-ah-under-test-hands-its-launch-to-the-installed-one.org`.
+  inside a session because the launch inherits the session's `AH_BIN`
+  (`issues/2026-11-06-transparent-capture-tests-inherit-an-enclosing-sessions-ah-bin-so-the-ah-under-test-hands-its-launch-to-the-installed-one.org`).
+  The 2026-11-03 amp failure had another cause, the test's stale assertion
+  after G6, resolved by `2954ecaa50`.
 
 **On xps-nixos**, run builds and tests in memory-capped `systemd-run`
 units with `CARGO_BUILD_JOBS=4` (infra `docs/dossiers/xps-nixos.md`
