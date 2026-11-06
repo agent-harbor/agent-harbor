@@ -41,6 +41,8 @@ reason recorded in the export. And:
 - per case, the leading silence of the first audible reply (the breakdown's
   "received → audible in playback") is shorter than the baseline's, and
   over the cases its median is at least MIN_SILENCE_GAIN shorter;
+- the markdown gives the reason the export records for the cases it leaves
+  out;
 - the README (and --talker-readme) link the new export.
 It prints, per case, the leading silence, the talker's response.created →
 first audible audio and the end of speech → first audible reply, before
@@ -227,8 +229,14 @@ def check_markdown(doc: dict, md: Path, readme: Path, excluded: set[str] | None 
     if not md.exists():
         return [f"{md}: missing"]
     text = md.read_text()
-    if host_mode == "m1-mini" and guard.EVERYDAY_LABEL not in " ".join(text.split()):
+    flat = " ".join(text.split())  # prettier may rewrap prose
+    if host_mode == "m1-mini" and guard.EVERYDAY_LABEL not in flat:
         problems.append(f"{md.name}: does not say these are everyday-use figures (guard.EVERYDAY_LABEL)")
+    # The markdown must give the reason the export records for the cases it
+    # leaves out (a bench.export defect once printed a rejection reason there).
+    why = " ".join(((doc.get("excluded") or {}).get("why") or "").split())
+    if excluded and why and f"Why: {why}" not in flat:
+        problems.append(f"{md.name}: does not give the recorded reason for the cases left out ({why!r})")
     for needle in ("## Measurement validity", "conductor load before", "talker host load before",
                    "## End of speech → first audible reply, per stage"):
         if needle not in text:
