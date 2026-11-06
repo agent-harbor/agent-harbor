@@ -73,7 +73,41 @@
       failing) an on-demand privileged spawn.
    4. Investigate why FSKit was not selected (interpose fallback) — sub-point or
       sibling.
-   - :evidence: (filled by the implementer + reviewer)
+   - :evidence: (implementer 2026-11-06, isolated worktree ~/ah-ahfs-impl on fix/ahfs-macos-daemon)
+     - **Deliverable 3 (actionable error) — DONE, Linux-verified.**
+       =crates/ah-fs-snapshots/src/agentharborfs.rs=: new =macos_daemon_not_running_error()=
+       plus a =#[cfg(target_os="macos")]= guard in the provider's no-harness branch that
+       returns it (instead of the on-demand spawn) when
+       =/var/run/agent-harbor/ah-fs-snapshots-daemon= is absent — replacing the opaque
+       "failed to launch AgentHarborFS interpose daemon via supervisor" error. The message
+       names the absent socket, says the daemon is an installed launchd service not spawned
+       on demand, and points to =ah-fs-snapshots-daemon install= (that subcommand exists:
+       =crates/ah-fs-snapshots-daemon/src/main.rs:135-193=, macOS-only) or the nix-darwin
+       =launchd.daemons.ah-fs-snapshots-daemon=, with the spec cite. =cargo check -p
+       ah-fs-snapshots= PASSES (warm cache, 2m27s). Unit test
+       =macos_daemon_not_running_error_is_actionable= (=cfg(test)=, Linux-runnable) asserts
+       the message contains "not running"/"launchd"/"install"/the socket path/the spec file
+       and NOT "via supervisor": result recorded in the commit.
+     - **Deliverable 1 (scenario) — partial (Linux part done).** The unit test is the
+       Linux-runnable reproduction of the error contract. A full macOS branch-create scenario
+       (no daemon -> actionable error; passes once the service is installed) needs m4 and is
+       FLAGGED for the macOS dogfood session.
+     - **Deliverable 2 (launchd service) — mechanisms exist; the m4 gap is infra/macOS.**
+       The CLI installer already exists (=install.rs=: copies =com.agentharbor.daemon.plist=
+       to =/Library/LaunchDaemons=, root:wheel, launchctl bootstrap, waits for the socket).
+       The nix-darwin declarative daemon is referenced (=infra= =agent-harbor.nix:15=; its
+       :106 branch is the Linux systemd socket), and =infra/flake.nix:2369,2378= ASSERTS each
+       darwin host defines =launchd.daemons.ah-fs-snapshots-daemon=. Root cause on m4 (daemon
+       not running) = it is neither installed nor applied via nix-darwin there. The remaining
+       fix (define/apply the nix-darwin daemon so :2378 passes and it serves
+       =/var/run/agent-harbor/=, or run =ah-fs-snapshots-daemon install=) is infra + on-m4
+       and is FLAGGED — not verifiable from this Linux worktree.
+     - **Deliverable 4 (FSKit not selected) — likely environmental.** The run chose Interpose,
+       not FSKit; most likely the FSKit system extension is not enabled/approved on m4 (needs
+       on-m4 =systemextensionsctl list=). FLAGGED for an m4 check + a sibling issue; no Linux fix.
+     - **macOS on-host verification NOT done** (worktree is Linux; m4 raw ssh drops on
+       multi-line output). The actionable-error code is the landable, Linux-verified part;
+       launchd-apply + FSKit + the full scenario are for an m4 session.
 
 ** M2: Linux — AgentHarborFS branch-create parity for an arbitrary path (mount-on-demand or documented staging)
    :PROPERTIES:
