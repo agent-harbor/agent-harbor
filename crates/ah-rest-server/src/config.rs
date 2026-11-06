@@ -569,6 +569,10 @@ pub struct ServerConfig {
     /// §3.9, step 2b; `crate::webui_passkey`). The default is the password alone.
     pub webui_sign_in: crate::webui_passkey::WebuiSignInConfig,
 
+    /// The WebUI web session lifetimes and trusted proxies (WebUI-PRD
+    /// WSIGN-AREQ4, WSIGN-AREQ5; `crate::webui_session`).
+    pub webui_session: crate::webui_session::WebuiSessionConfig,
+
     /// SDS10: where the endpoint brokers resolve an endpoint's credential
     /// reference (`vault:<name>`). `None` uses the vault beside
     /// [`ServerConfig::credential_registry`], unlocked with
@@ -1294,6 +1298,7 @@ impl Default for ServerConfig {
             step_up_factors_path: None,
             webui_password_path: None,
             webui_sign_in: Default::default(),
+            webui_session: Default::default(),
             event_storage_policy: EventStoragePolicy::default(),
             recordings_dir: None,
             local_recordings_dir: None,

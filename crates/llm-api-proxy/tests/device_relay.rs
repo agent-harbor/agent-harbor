@@ -572,8 +572,9 @@ async fn device_relay_logs_every_refused_tunnel_with_its_host_and_reason() {
     );
     log.check(
         run.output.contains(&format!(
-            "device relay: refused 1 request(s) the agent made: 127.0.0.1 \
-             (remote_relay_tunnel_failed) x1; every tunnel is logged in {}",
+            "device relay: refused 1 request(s) the agent made: 127.0.0.1: 1 \
+             remote_relay_tunnel_failed (Connection refused (ECONNREFUSED)); every tunnel is \
+             logged in {}",
             out_dir.join(llm_api_proxy::remote::relay_log::TUNNEL_LOG_FILE_NAME).display()
         )),
         "once the agent exits, the relay names the refusal and the log on its stderr",
@@ -622,7 +623,7 @@ async fn device_relay_logs_every_refused_tunnel_with_its_host_and_reason() {
     );
     log.check(
         run.output
-            .contains("api.anthropic.com (remote_proxy_capture_session_rejected) x1"),
+            .contains("api.anthropic.com: 1 remote_proxy_capture_session_rejected;"),
         "the relay names the proxy's refusal on its stderr",
     );
     log.check(

@@ -1812,6 +1812,11 @@ impl Server {
                 "/sessions/:id/llm-traffic/export",
                 get(handlers::session_llm_traffic::export_llm_traffic),
             )
+            // What every traffic source held (specs/LLM-Traffic-Sources.md).
+            .route(
+                "/sessions/:id/llm-traffic/availability",
+                get(handlers::session_llm_traffic::get_llm_traffic_availability),
+            )
             // Fleet-Session-Archive FSA5 — search the session index of the
             // caller's tenant, and excerpt one session around a match.
             .route(
@@ -2819,11 +2824,26 @@ impl Server {
                     "/auth/password/session",
                     post(crate::webui_password::password_session),
                 )
+                // SETPW-AREQ2: the owner sets the WebUI password over the admin
+                // API (`ah server set-password --server`). Not tenant-exempt.
+                .route(
+                    "/auth/webui-password",
+                    axum::routing::put(crate::webui_password::set_password),
+                )
                 // Self-Hosted-Fleet §3.9 (step 2b): the passkey sign-in. The sign-in
                 // routes authenticate their own caller; enrolment needs a WebUI session.
                 .route(
                     "/auth/webui/sign-in",
                     get(crate::webui_passkey::sign_in_methods),
+                )
+                // WSIGN-AREQ3 and WSIGN-AREQ6: the browser's own session, its
+                // sign-out, and the sign-in counters. Not tenant-exempt: on a hub
+                // with REST authentication they need the session or a credential.
+                .route("/auth/webui/session", get(crate::webui_session::session))
+                .route("/auth/webui/sign-out", post(crate::webui_session::sign_out))
+                .route(
+                    "/auth/webui/sign-in/stats",
+                    get(crate::webui_session::sign_in_stats),
                 )
                 .route(
                     "/auth/passkey/sign-in/options",
@@ -3690,9 +3710,39 @@ async fn real_hosted_healthz() -> &'static str {
 ///
 /// Every boot error maps to [`ServerError`] so the server FAILS CLOSED — it never
 /// finishes constructing (and therefore never binds / serves) on an unsafe or
-/// misconfigured database. `validate_security_config` already guaranteed a
-/// PostgreSQL `database_path`, a non-empty JWT secret/issuer/audience, and a
-/// 32-byte SSO KEK before this runs.
+/// misconfigured database.
+///
+/// # What is already guaranteed here, and where the DSN comes from
+///
+/// The provenance is the counter-intuitive part, and the shorter version of this
+/// comment cost a plan: it said only "`validate_security_config` already
+/// guaranteed a PostgreSQL `database_path`", which sent TPWI M29's bring-up
+/// looking for a `postgres://` `database_path` in a TOML file — where it is a
+/// REFUSAL. Both halves of that are true of different values, so the
+/// distinction is spelled out rather than compressed:
+///
+/// * The three DSNs arrive ONLY through the serving-only `EnvironmentFile`, as
+///   `AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL` and
+///   `AH_MAINTENANCE_DATABASE_URL`. `crate::config::resolve_real_hosted_database_urls`
+///   refuses a PostgreSQL `database_path` **in the configuration file**, refuses
+///   any of the three **in TOML**, and has no migration-credential fallback
+///   (`config.rs`'s `real_hosted_database_environment_rejects_owner_visibility_before_resolution`
+///   and `real_hosted_database_environment_requires_both_restricted_urls` cover
+///   every arm).
+/// * All three are PostgreSQL — forced-RLS tenant isolation is a PostgreSQL
+///   mechanism — and `config.database_path` **equals** `AH_SERVING_DATABASE_URL`.
+///   So the RESOLVED `database_path` reaching this function is a PostgreSQL URL,
+///   while a CONFIGURED one is a refusal: the serving process may not retain a
+///   separate owner/migration DSN.
+/// * Exactly-32-byte `AH_ORG_CONTEXT_HMAC_KEY`, SDK-token HMAC key
+///   (`crate::sdk_auth::SDK_TOKEN_HMAC_KEY_ENV`) and executor credential key
+///   (`ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV`).
+/// * A non-empty JWT secret, at least one issuer and at least one audience.
+/// * A 32-byte enterprise-SSO KEK (`SSO_SECRETS_KEK`).
+///
+/// That is eight guarantees; the superseded sentence named three and left the
+/// one that matters most ambiguous. `real_hosted_config_is_accepted` is the
+/// positive control for the set.
 async fn boot_real_hosted_cell(
     config: &ServerConfig,
 ) -> ServerResult<ah_platform_api::hosted_cell::HostedCell> {
@@ -4451,6 +4501,7 @@ impl BoundServer {
                     session_listener,
                     gated.into_make_service_with_connect_info::<SocketAddr>(),
                 )
+                .tcp_nodelay(true)
                 .await
                 {
                     warn!(%error, "the session listener stopped");
@@ -4461,10 +4512,19 @@ impl BoundServer {
         // The peer address reaches handlers as `ConnectInfo`: the remote LLM
         // proxy routes refuse to issue a token over plain HTTP to a
         // non-loopback peer (`handlers::llm_proxy`, decision Q29).
+        //
+        // `TCP_NODELAY` on every accepted connection: the terminal WebSocket
+        // sends an echo and the agent's redraw as two small frames moments
+        // apart, and Nagle's algorithm holds the second until the client
+        // acknowledges the first, a whole network round trip later
+        // (specs/WebUI-Terminal-Size.md TSIZE-AREQ8;
+        // issues/2026-11-06-hub-listener-does-not-set-tcp-nodelay.org).
+        // https://www.rfc-editor.org/rfc/rfc896
         let rest_server = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
+        .tcp_nodelay(true)
         .with_graceful_shutdown(shutdown);
 
         // M3: the supervisor's per-bot workers run as a detached task

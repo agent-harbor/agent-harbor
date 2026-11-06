@@ -342,6 +342,21 @@ export default defineConfig({
       testMatch: ['**/admin/**/*.spec.ts'],
     },
     {
+      name: 'task-details-tests',
+      fullyParallel: false,
+      use: {
+        browserName: desktopBrowserName,
+        ...desktopDevice,
+        baseURL: process.env.BASE_URL || 'http://localhost:3002',
+        ...nixBrowserLaunchOptions,
+      },
+      // The task details page redesign (specs/WebUI-Task-Details-Page.md): the
+      // header overlap check against the served Storybook (`STORYBOOK_URL`) and,
+      // as they land, the instant Next, terminal-and-sidebars and sidebar-list
+      // checks against an isolated hub.
+      testMatch: ['**/task-details/**/*.spec.ts'],
+    },
+    {
       name: 'portal-tests',
       fullyParallel: false,
       use: {
@@ -357,6 +372,20 @@ export default defineConfig({
       // project entry the files under tests/portal/ matched no project at all
       // and silently never ran.
       testMatch: ['**/portal/**/*.spec.ts'],
+    },
+    {
+      name: 'sign-in-tests',
+      fullyParallel: false,
+      use: {
+        browserName: desktopBrowserName,
+        ...desktopDevice,
+        baseURL: process.env.BASE_URL || 'http://localhost:3002',
+        ...nixBrowserLaunchOptions,
+      },
+      // WSIGN-AREQ2 (specs/WebUI-PRD.md): the visual baseline of the sign-in
+      // pages, per theme and at a phone width, against the served Storybook
+      // (`STORYBOOK_URL`), as the task-details overlap check does.
+      testMatch: ['**/tests/sign-in/**/*.spec.ts'],
     },
     {
       name: 'visual-regression-tests',

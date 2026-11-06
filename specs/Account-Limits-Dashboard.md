@@ -334,7 +334,7 @@ that names it still counts zero inference calls for them.
 
 <a id="al-areq12"></a>
 
-### AL-AREQ12: What each plan is worth, from the operator's own traffic `[status:proposed]`
+### AL-AREQ12: What each plan is worth, from the operator's own traffic
 
 (Operator, 2026-11-04.) For every subscription plan among the operator's
 accounts, the dashboard states what a month of the plan is worth in
@@ -349,7 +349,7 @@ with fresh traffic moves from its prior toward the measurement.
 
 <a id="al-areq13"></a>
 
-### AL-AREQ13: Runway to rotation from the fleet's burn rate `[status:proposed]`
+### AL-AREQ13: Runway to rotation from the fleet's burn rate
 
 (Operator, 2026-11-04.) For each account and window the dashboard and the
 session viewer
@@ -1246,7 +1246,7 @@ CRED-SEL / MAS should read `ah_account_limits::pacing` rather than define a seco
 milestone changes no selection behavior ([AL-AREQ8](#al-areq8-non-goal-changing-the-selection-policy-or-spending-resets)):
 the score orders the dashboard only.
 
-**Runway (AL-AREQ13)** `[status:proposed]`. The ETA above extends the burn since the window
+**Runway (AL-AREQ13)**. The ETA above extends the burn since the window
 opened; the runway uses the burn of the last 30 minutes, so it follows a change of pace at once.
 Per account and window, from `account_limit_observations` merged across every device (the hub's
 fleet view, [Hub as the source of truth](#hub-as-the-source-of-truth)):
@@ -1267,7 +1267,7 @@ the CLI's account view and the TUI limits page show it next to the ETA. The ETA 
 dashboard's measure of pace over the whole window; the runway is the near-term figure the session
 viewer shows.
 
-**Plan worth (AL-AREQ12)** `[status:proposed]`. Each account carries `plan_price_usd_month`, set
+**Plan worth (AL-AREQ12)**. Each account carries `plan_price_usd_month`, set
 in its account configuration; when unset it defaults to the price of the matching row of
 `crates/ah-llm-cost/data/plan-capacity-priors.toml`, and an account with neither has no plan cost.
 A plan's worth per month for a model class is its weekly $K$ × 4.35 (or, for a plan with no

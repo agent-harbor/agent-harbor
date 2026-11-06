@@ -932,6 +932,7 @@ const fs = require('node:fs');
   const forbidden = await fetch(`${sdkBaseUrl}/tasks`, { headers });
   const result = {
     hasSdkToken: Boolean(sdkToken),
+    sdkToken: sdkToken ?? null,
     sdkBaseUrl,
     discoveryStatus: discovery.status,
     taskId: discoveryJson.taskId,
@@ -968,6 +969,23 @@ const fs = require('node:fs');
     log.record(serde_json::to_string_pretty(&result)?);
     assert_eq!(result["taskId"], task.task_id);
     assert_eq!(result["hasSdkToken"], true);
+    // The token the launched manager harness actually received was minted for
+    // the startup anchor session's launch: its signed session claim names that
+    // session (`specs/Task-Orchestration-SDK.md`, "The session claim").
+    assert_eq!(
+        task.session_ids.len(),
+        1,
+        "a manager-harness task returns its startup anchor session"
+    );
+    let claims = server
+        .sdk_issuer
+        .validate(result["sdkToken"].as_str().expect("the manager harness's AH_SDK_TOKEN"))?;
+    assert_eq!(claims.task_id, task.task_id);
+    assert_eq!(
+        claims.session_id.as_deref(),
+        Some(task.session_ids[0].as_str()),
+        "the executor launch's SDK token must claim the startup anchor session"
+    );
     assert_eq!(result["discoveryStatus"], 200);
     assert_eq!(result["loopStateStatus"], 200);
     assert_eq!(result["forbiddenStatus"], 403);
@@ -1088,6 +1106,7 @@ const result = {
   cwd: process.cwd(),
   hasSdkToken: Boolean(process.env.AH_SDK_TOKEN),
   hasSdkBaseUrl: Boolean(process.env.AH_SDK_BASE_URL),
+  sdkToken: process.env.AH_SDK_TOKEN ?? null,
 };
 
 const releasePath = process.env.M19_LOOP_DRIVER_RELEASE;
@@ -1223,6 +1242,18 @@ waitForRelease();
     assert_eq!(result["cwd"], workspace.to_string_lossy().as_ref());
     assert_eq!(result["hasSdkToken"], true);
     assert_eq!(result["hasSdkBaseUrl"], true);
+    // The token the launched loop driver actually received was minted for the
+    // startup anchor session's launch: its signed session claim names that
+    // session (`specs/Task-Orchestration-SDK.md`, "The session claim").
+    let claims = server
+        .sdk_issuer
+        .validate(result["sdkToken"].as_str().expect("the loop driver's AH_SDK_TOKEN"))?;
+    assert_eq!(claims.task_id, task.task_id);
+    assert_eq!(
+        claims.session_id.as_deref(),
+        Some(startup_session_id.as_str()),
+        "the executor launch's SDK token must claim the startup anchor session"
+    );
     let argv = result["argv"].as_array().expect("argv array");
     let argv: Vec<&str> = argv
         .iter()

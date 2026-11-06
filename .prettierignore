@@ -38,3 +38,8 @@ deploy/helm/*/templates/*.tpl
 # Checksummed evidence (each directory's SHA256SUMS covers its files byte
 # for byte); a reformat would break the checksums.
 specs/evidence/**
+
+# The pinned Metacraft branching-policy snapshot is upstream text that its
+# SOURCE.toml checksums byte for byte (Enabled-Practices EP3); a reformat
+# would break the checksums.
+fixtures/metacraft-branching-policy/**

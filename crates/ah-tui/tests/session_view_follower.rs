@@ -381,6 +381,30 @@ fn follower_native_view_starts_without_a_blank_screen_of_rows() {
     );
 }
 
+/// A followed agent draws for its own terminal's width. Fed into the
+/// follower's default 120-column grid, a line of a 197-column agent wrapped
+/// at column 120, and every cursor-addressed redraw after it landed in the
+/// wrong place: the scrambled view the operator reported (2026-11-05). Sized
+/// to the agent's grid, the line stays one line.
+#[test]
+fn follower_native_grid_takes_the_agents_size() {
+    let follower = follower_deps();
+    let mut session = build_session_viewer_switchable(&follower.deps);
+    session.resize_native_grid(197, 20);
+    let wide = format!("{}{}", "A".repeat(150), "B".repeat(40));
+    session.feed_pty_bytes(format!("{wide}\r\n").as_bytes());
+    // A cursor-addressed redraw at a column past the old width.
+    session.feed_pty_bytes(b"\x1b[1;160HXYZ");
+    let mut terminal = Terminal::new(TestBackend::new(200, 25)).unwrap();
+    session.render(&mut terminal).unwrap();
+    let text = buffer_text(terminal.backend());
+    let expected = format!("{}{}XYZ{}", "A".repeat(150), "B".repeat(9), "B".repeat(28));
+    assert!(
+        text.lines().any(|line| line.contains(&expected)),
+        "the agent's 197-column line must be one row, redrawn in place; got:\n{text}"
+    );
+}
+
 /// A followed session keeps its native view while its Agent Activity view is
 /// fed the session's structured events, and the Activity view names the
 /// session's agent in its title and its switch affordance.

@@ -1,0 +1,69 @@
+#+TITLE: Two LU-M3 viewer tests are red on agents after the merge
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: nixos-ci-bare-001, workspace ~/ah/lu-m3, branch lu-m3 (agents at bce0babfc)
+  :area: crates/ah-cli/tests/live_upgrades_m3.rs (late_attach_after_eviction_shows_the_current_screen, resizing_the_viewer_resizes_the_agents_terminal)
+  :END:
+
+* Observed
+
+  Both tests passed before the merge of origin/agents (a62f0a2a2 and earlier) and
+  fail after it. They are left as they are, not marked ignored.
+
+  - late_attach_after_eviction_shows_the_current_screen: "the agent never finished
+    its filler" after 120 s. The filler is a 5 MiB write through the command-trace
+    shim. Suspected: the shim is slower after the merge.
+  - resizing_the_viewer_resizes_the_agents_terminal: the agent's =stty size= wrote an
+    empty file. Suspected: the agent's stdin is no longer a terminal after the merge.
+
+* Expected
+
+  Both pass, as they did before the merge.
+
+* Evidence
+
+  - The shim library was stale until rebuilt; after an explicit rebuild, the
+    launch-based viewer test passes. The viewer-suite build does not rebuild the shim.
+  - Owner for the investigation: nixos-ci-bare-002:lu-suite-red.
+
+* Findings (nixos-ci-bare-002, 2026-11-06)
+
+  Agents at bce0babfc3 (which carries 6662a0c334, the recorder input-burst
+  change, and both shim fixes 0d108c7e86 and 6b0c64351b), with a debug
+  command-trace shim rebuilt beside the test's =ah=:
+
+  - late_attach_after_eviction_shows_the_current_screen fails as on agents
+    and passes with the prelude fix below.
+  - resizing_the_viewer_resizes_the_agents_terminal passes either way.
+
+  In detail:
+
+  - The failure that reproduces is the test wrapper's =STACKABLE_HOOKS_LOG=1=
+    reaching the agent: a debug shim then prints "[stackable-hooks] resolved
+    …" lines from every process the stand-in agent runs onto its terminal.
+    Here the filler finished and the late viewer's screen missed the line
+    the test looks for (line 1094, not the filler wait). The fix unsets the
+    variable in the fixture's prelude (the =AMBIENT= list), as
+    =launch_with_every_account_at_its_limit.rs= already does; it was
+    written before this issue for the same flood, which failed 8 of 15
+    tests of the suite here.
+  - Neither recorded symptom reproduces here: the filler always finishes,
+    and =stty size= prints =24 80=. The agent's stdin is a terminal. Run by
+    hand on nixos-ci-bare-001 with lu-m3's own =ah= and its 13:12 shim (own
+    tmux, =AH_HOME= and daemon), at a load average of about 75, the filler
+    also finished and =stty= printed =24 80=, with and without
+    =STACKABLE_HOOKS_LOG=1=. So the stall needs the test harness on that
+    host. One mechanism fits both symptoms: with the hook log on, =stty=
+    writes its hook lines to the terminal before it writes the size, so a
+    terminal that is not being drained leaves the file empty, and the filler
+    blocks the same way. Not proven.
+  - 6662a0c334 is not the cause here: both tests pass with it once the
+    prelude fix is in.
+
+  Next: rerun both tests on nixos-ci-bare-001 with the prelude fix. If
+  either still fails, keep the run's =detached-run.log= and the launch
+  pane's scrollback; that evidence decides between a stalled terminal and
+  another cause.

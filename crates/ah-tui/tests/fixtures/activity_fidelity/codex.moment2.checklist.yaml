@@ -1,0 +1,43 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Codex, moment 2: command finished, agent still working on the reply.
+state: tool_call
+moment: moment2_mid
+items:
+  - {
+      id: header.agent_version,
+      native: 'OpenAI Codex \(v0\.144\.1\)',
+      activity: 'v0\.144\.1',
+      known_gap: AF-M5,
+    }
+  - {
+      id: header.model,
+      native: 'model:\s+gpt-5\.2-codex',
+      activity: 'gpt-5\.2-codex',
+      known_gap: AF-M5,
+    }
+  - { id: header.cwd, native: 'directory:\s+~', activity: 'directory:?\s+~', known_gap: AF-M5 }
+  - { id: mode.permission, native: 'permissions:\s+YOLO mode', activity: 'YOLO', known_gap: AF-M5 }
+  - {
+      id: user_prompt.text,
+      native: 'Run echo command to print hello',
+      activity: 'Run echo command to print hello',
+      known_gap: AF-M5,
+    }
+  - {
+      id: tool_call.args,
+      native: 'Ran echo "hello from terminal" > terminal-output\.txt',
+      activity: 'echo "hello from terminal" > terminal-output\.txt',
+    }
+  - id: tool_call.state_finished
+    native: '• Ran echo'
+    activity: 'RAN Bash'
+    activity_absent: 'RUNNING Bash'
+    known_gap: AF-M5
+  - {
+      id: tool_output.no_output_marker,
+      native: '\(no output\)',
+      activity: 'no output',
+      known_gap: AF-M3,
+    }

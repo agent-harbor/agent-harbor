@@ -32,6 +32,8 @@
 import { ApiClientError } from './errors.js';
 import type {
   InboxResponse,
+  ResolvePathRequest,
+  ResolvePathResponse,
   SessionPriority,
   AdminCustomer,
   AdminCustomerDetail,
@@ -331,6 +333,7 @@ import type {
 } from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import type {
+  LlmTrafficAvailability,
   LlmTrafficExchangeDetail,
   LlmTrafficExportFormat,
   LlmTrafficFilter,
@@ -4254,6 +4257,20 @@ export class ApiClient {
   }
 
   /**
+   * Resolves one path token against the session's workspace
+   * (`POST /api/v1/sessions/{id}/resolve-path`, specs/Click-To-Open-File.md
+   * § Transport). The server runs the executor's resolver on the workspace it
+   * holds or reaches; the candidates are ranked, and none means the token names
+   * nothing there.
+   */
+  async resolveSessionPath(id: string, request: ResolvePathRequest): Promise<ResolvePathResponse> {
+    return this.request<ResolvePathResponse>(`/sessions/${encodeURIComponent(id)}/resolve-path`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
    * Returns the diff chunk for one file modified in a session.
    */
   async diffSessionFile(
@@ -4299,6 +4316,15 @@ export class ApiClient {
     return this.request(
       `/sessions/${encodeURIComponent(sessionId)}/llm-traffic${query ? `?${query}` : ''}`,
     );
+  }
+
+  /**
+   * What every source of a session's traffic held
+   * (`GET /api/v1/sessions/{id}/llm-traffic/availability`,
+   * `specs/LLM-Traffic-Sources.md`). Cheap: the task page asks it on load.
+   */
+  async getLlmTrafficAvailability(sessionId: string): Promise<LlmTrafficAvailability> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/llm-traffic/availability`);
   }
 
   /**

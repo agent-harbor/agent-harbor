@@ -1,0 +1,51 @@
+#+TITLE: The session file routes refuse a file the session did not change, so it cannot open read-only
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor agents (merge f8a418565c), real workstation daemon, test_webui_terminal_smart_links.spec.ts first run
+  :area: REST server, GET /api/v1/sessions/{id}/files/{path} and /files/content/{path}; WebUI read-only file open
+  :END:
+
+* Observed
+
+  Following a link to a file the session did not change opens the task
+  details sidebar on it with the error
+  "session '<id>' file 'src/greeting.txt' was not modified in git worktree".
+
+  The WebUI's read-only open (=webui/app/src/lib/file-link-opener.ts=
+  =loadReadonlyFile=) asks =GET /sessions/{id}/files/{path}= for metadata,
+  then =GET /sessions/{id}/files/content/{path}= for the bytes. Both look the
+  path up in the session's diff and answer =404= for anything not in it, in
+  every branch of =crates/ah-rest-server/src/handlers/sessions.rs=: the git
+  worktree (=get_git_worktree_session_file_metadata=,
+  =read_git_worktree_session_file_content=), snapshots, the durable terminal
+  snapshot and routed executor sessions. A direct session's origin daemon
+  answers with the same handlers.
+
+* Expected
+
+  Click-To-Open-File.md § WebUI: "if it is an unmodified file, its content is
+  fetched and shown read-only", and § Transport: =/files/content/*path=
+  resolves "against the executor's workspace"; WebUI-PRD.md, File-path links:
+  "read-only content (=GET /api/v1/sessions/{id}/files/content/*path=) for an
+  unmodified file". The content route serves any file of the session's
+  workspace at the viewed snapshot, contained in the workspace (no =..=, no
+  symlink out of it), with the same redaction as a changed file.
+
+* Impact
+
+  Every click-to-open of an unchanged file fails: activity-text links,
+  executor terminal spans and the terminal smart links of
+  WebUI-Terminal-Links.md alike. Agents cite files they read far more than
+  files they changed, so most file links open an error. The terminal links'
+  Playwright test therefore follows changed files only.
+
+* Fix direction
+
+  In each branch, fall back from the diff lookup to the workspace (or
+  snapshot) file itself when the path is not in the diff, checking
+  containment after resolving symlinks; the metadata route reports such a
+  file with an =unchanged= status. Regression test: the route serves an
+  unchanged file and refuses =../= and a symlink that leaves the workspace.

@@ -34,6 +34,7 @@
     "src/**/*.ts",
     "src/**/*.tsx",
     "tests/**/*.ts",
+    "tests/**/*.mjs",
     "scripts/**/*.ts",
     "scripts/**/*.mjs",
     "build-resources/*.cjs",

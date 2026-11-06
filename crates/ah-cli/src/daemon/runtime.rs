@@ -1461,6 +1461,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             // database (`ah server set-password` writes the same file).
             webui_password_path: Some(webui_password_path),
             webui_sign_in: crate::webui_sign_in::configured_webui_sign_in(webui_passkey_path),
+            // WSIGN-AREQ4, WSIGN-AREQ5: web session lifetimes and trusted proxies.
+            webui_session: crate::webui_sign_in::configured_webui_session(),
             // SDS9: the Apple Messages history adapter reads its foreign store
             // through this binary's `ah history read-apple-messages`, in a
             // process that never holds the history key.
@@ -2937,6 +2939,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             Some(state) => aggregator.with_reconnect_window(state.reconnect_window.clone()),
             None => aggregator,
         };
+        // The running sessions whose runner is on an older build than the
+        // installed one, shown `runner behind` over REST
+        // (`specs/Live-Upgrades.md` § Display).
+        if let Some(state) = direct_upstream_state.as_ref() {
+            state.runner_builds.install(crate::upgrade_cmd::runner_behind_source(
+                pid_file_path.clone(),
+            ));
+        }
         shutdown_aggregator = Some(AggregatorShutdownOnDrop(aggregator.clone()));
         if reconcile_stale_sessions_on_startup {
             // Once the grace period has told live sessions from the ones a
@@ -3035,6 +3045,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // compare with theirs in the handshake (Local-State-Channels.md
         // § Runtime endpoints and the handshake).
         build: Some(ah_domain_types::BuildIdentity::current()),
+        // What `ah daemon status` names besides the version (Fleet-Observability.md
+        // § 4.2): the build's commit when it embeds one, and the log file.
+        commit: crate::daemon::own_build_commit(),
+        log_file: crate::daemon::own_log_file(),
     };
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
@@ -4216,6 +4230,8 @@ mod tests {
             acp_sock: None,
             task_manager_sock: None,
             build: None,
+            commit: None,
+            log_file: None,
         }
     }
 

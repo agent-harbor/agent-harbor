@@ -159,6 +159,8 @@ export type {
   LinkSpansEvent,
   LinkSpanWire,
   LinkTargetWire,
+  ResolvePathRequest,
+  ResolvePathResponse,
   SessionAgentQuestionKind,
   SessionAgentQuestionOption,
   AgentQuestionAnswer,
@@ -246,6 +248,7 @@ export type {
   ProvisionExecutorRequest,
   // Executor types (M12)
   OsExecutorCount,
+  FleetServerExecutorSummary,
   ExecutorSummaryResponse,
   // Fleet availability types (M12.3)
   OsAvailability,
@@ -834,6 +837,8 @@ export {
 export { LLM_TRAFFIC_SSE_EVENTS, llmTrafficFilterQuery } from './llm-traffic.js';
 export type {
   LlmTrafficApi,
+  LlmTrafficAvailability,
+  LlmTrafficAvailabilityState,
   LlmTrafficBlock,
   LlmTrafficBlockKind,
   LlmTrafficBodies,
@@ -846,13 +851,18 @@ export type {
   LlmTrafficLinks,
   LlmTrafficList,
   LlmTrafficMessage,
+  LlmTrafficOrigin,
   LlmTrafficParsedResponse,
   LlmTrafficPart,
   LlmTrafficState,
+  LlmTrafficSourceKind,
+  LlmTrafficSourceReport,
+  LlmTrafficSourceState,
   LlmTrafficThread,
   LlmTrafficThreadKind,
   LlmTrafficTimingPrecision,
   LlmTrafficToolCall,
+  LlmTrafficTunnel,
   LlmTrafficUsage,
   TerminalAtMoment,
 } from './llm-traffic.js';

@@ -43,6 +43,162 @@ is not a pre-commit/prek shim, it has left that hook alone; run
 `repro hooks ensure --vcs`. `nix build .#checks.<system>.git-hook-install-real-tools`
 drives this with the real pre-commit and prek.
 
+## Clippy: what each stage lints
+
+| Stage                                         | Hook               | Lints                                                                    |
+| --------------------------------------------- | ------------------ | ------------------------------------------------------------------------ |
+| `pre-commit`                                  | `clippy`           | the packages the staged paths belong to, plus their reverse dependencies |
+| `pre-push`, `manual`                          | `clippy-workspace` | the whole workspace, except a retry that reuses an earlier pass (below)  |
+| CI (`Run Lint` in `.github/workflows/ci.yml`) | `clippy-workspace` | the whole workspace                                                      |
+
+Both hooks run the same entry, so they share every safeguard: the skip inside
+a Nix package build, the macOS exclusions and features when macFUSE is
+missing, `CARGO_INCREMENTAL=0`, the toolchain check
+(`scripts/check-cargo-subcommand-toolchain.sh`), and
+`cargo clippy --locked ... --tests --all-targets --all-features --no-deps -- -D warnings`
+with `agent-client-protocol` excluded.
+
+The pre-commit selection (`scripts/hooks/clippy-scope.py`):
+
+1. Each staged `.rs` file or package `Cargo.toml`, and each path the index
+   deletes (prek passes no deletions, so the selector asks git), maps to the
+   workspace member whose manifest directory contains it, the deepest one
+   when members nest. Membership comes from
+   `cargo metadata --no-deps --locked`.
+2. A member that compiles a file of another package through a literal
+   `#[path = "..."]` or `include!("...")` (also
+   `include!(concat!(env!("CARGO_MANIFEST_DIR"), "..."))`) counts as touched
+   when that file is, or, when the file declares out-of-line modules, when
+   anything under its directory is. The tracked sources are read with
+   `git grep --recurse-submodules`, and includes of included files are
+   followed. This covers the test helpers several crates share by `#[path]`
+   without depending on the crate that owns them.
+3. Every member that depends on a selected one by path (normal, dev or build
+   dependency, any target) is added, transitively.
+4. A staged root `Cargo.lock` is compared with the one in `HEAD`, both read
+   from git (`HEAD:Cargo.lock` and the index's `:Cargo.lock`). Every `[[package]]` entry the
+   commit adds, removes, or changes in version, source, checksum, any other field or
+   (resolved) dependencies counts as changed; a member's own version bump
+   changes that member. The members whose dependency graph, as the lock
+   records it in `HEAD` or in the index, contains a changed entry are
+   selected, then step 3 adds their dependents. The lock's graph is the union
+   over every target, feature and dependency kind (normal, build, dev), so it
+   is never narrower than what one clippy run compiles. A lock whose packages
+   did not change selects nothing by itself. The whole workspace is linted
+   instead when `HEAD` has no commit or no `Cargo.lock`, the index deletes or
+   does not change it, the working tree's `Cargo.lock` differs from the
+   index's (a commit's stash dance makes them equal, so this happens only
+   for runs outside a commit, such as `prek run --files Cargo.lock`), either
+   side does not parse or names a dependency it does not define, the
+   lock's `version` (or any other top-level table) changes, or a changed
+   entry is reached by no member.
+5. The whole workspace is linted instead when a staged path can change every
+   crate's result: the root `Cargo.toml` (members, workspace dependencies,
+   profiles and lints), `.cargo/config` or
+   `.cargo/config.toml`, `clippy.toml` or `.clippy.toml`, `rust-toolchain` or
+   `rust-toolchain.toml`, `scripts/rustc-workspace-wrapper.sh`, or the
+   selector itself. A Rust source that no member owns, and that is not inside
+   another Cargo package, also selects the whole workspace, because a member
+   may compile it through `#[path]` or `include!`.
+6. Nothing is linted for a source inside a crate that is not a workspace
+   member (`PoC/`, `[workspace].exclude`), since no clippy run of this
+   workspace lints it, nor for a change with no Rust input.
+
+The `platform/` crates that are members of this workspace are selected like
+any other member, but the outer repository stages the submodule as one gitlink,
+never as `.rs` paths, so a commit here never selects them; the
+whole-workspace runs (pre-push when the push touches Rust inputs, and CI) and
+the platform repository's own hooks lint them. The
+platform workspace's other members (`platform/Cargo.toml`) are linted by
+`just lint-rust` and the platform repository, not by these hooks.
+
+The hooks use the dev shell's `CARGO_TARGET_DIR` (one per checkout, see
+`Cargo-Target-Disk-Policy.md`), never a temporary one, so successive commits
+reuse each other's clippy artefacts. Cargo unifies dependency features across
+the selected packages only, so a scoped run can need dependency builds with a
+different feature set from the whole-workspace run; Cargo keeps both under
+distinct hashes, and neither evicts the other.
+
+If the selection cannot be computed (`cargo metadata` fails, for example
+because a member's submodule is not checked out, or git cannot be read), the
+hook fails; it never passes having linted nothing.
+
+`verify-clippy-scope` (`scripts/test_clippy_scope.py`) tests the selection and
+runs the real hook through prek in a throwaway repository: a lint in a touched
+crate, or in a crate that depends on it, blocks the commit, and a lint in an
+unrelated crate does not.
+
+### Pre-push: a retry reuses the pass it lost the race with
+
+On a busy branch another session often lands a push while the 30-minute
+pre-push lint runs, the remote rejects ours, and the session merges or rebases
+onto the new tip and pushes again. `scripts/hooks/clippy-push-gate.py` records
+every passing pre-push lint and decides what the retry lints:
+
+1. **Same tree, same inputs: nothing.** When the pushed tree already passed
+   with the same lint inputs, the hook prints
+   `tree ... already passed with these lint inputs` and lints nothing.
+2. **Clean merge of a passed commit with the remote tip: what came in.** When
+   `git merge-tree --write-tree <passed commit> <remote tip>` yields exactly
+   the pushed tree (a merge or a rebase with no conflict resolution and no
+   hand edits), the hook applies the pre-commit selection above to the
+   difference between the passed tree and the pushed one (a submodule bump
+   in it, such as `platform/`, selects the whole workspace, since the
+   selection never sees the submodule's sources): the packages the
+   incoming change touches plus their reverse dependencies, with every
+   whole-workspace fallback (root `Cargo.toml`, `clippy.toml`,
+   `rust-toolchain*`, a `Cargo.lock` change it cannot narrow, ...). That
+   selection counts `.rs` and `Cargo.toml` paths only, so a changed non-Rust
+   file also selects the package it lies in and every package that reads it
+   at compile time: through a literal with a `..` step in a macro call or an
+   attribute (`include_str!("../../x")`, `#[folder = "../../ah-lib/"]`),
+   through a build script's literals (a build script that climbs out of its
+   directory also matches a changed file by name), or through a tracked
+   symlink. Those readers count for a changed `.rs` file too
+   (`include_bytes!("../../other/src/x.rs")` from a package that does not
+   depend on `other`). An incoming change that no package compiles (`issues/`, most of
+   `docs/` and `specs/`) lints nothing. The remote tip is the one git reports
+   for the ref being pushed to (prek's `PRE_COMMIT_FROM_REF`).
+3. **Anything else: the whole workspace**, as before: a first push, a
+   conflict resolved by hand, a pushed commit that is not `HEAD` or a working
+   tree that differs from `HEAD` (the hook lints the working tree; an
+   assume-unchanged or skip-worktree index entry counts as differing), a push
+   that creates the branch (prek passes no remote tip), and a run outside
+   `git push`. CI (`GITHUB_ACTIONS` set; the dev shell exports `CI=1` on every
+   host) neither reads nor writes the cache.
+
+A pass is recorded only after clippy succeeds, only when the working tree was
+clean and is unchanged, and also for a narrowed run (2), whose tree then
+counts as passed. The key holds every lint input that is not in the tree:
+the platform; the hook entry's text and arguments; `FEATURES` and the excluded
+packages; the resolved path and version output of `rustc`, `cargo`,
+`cargo-clippy` and `clippy-driver`; the `CARGO_*`/`RUST*` environment (without
+output paths, parallelism, logging, network settings and credentials); the
+Nix store entries of `PATH`; the cargo configuration files above the checkout
+and in `CARGO_HOME`; and the blobs of `scripts/hooks/clippy-push-gate.py`,
+`scripts/check-cargo-subcommand-toolchain.sh` and `dev-bin/cargo`. A change to
+any of them, in the pushed tree or in the incoming change, means no earlier
+pass is reused.
+
+The cache is `$(git rev-parse --git-common-dir)/ah-clippy-push-gate/`, shared
+by the repository's worktrees (the checkout path is normalised out of the key),
+one JSON file per pass, written atomically and capped at the 64 newest. An
+entry that does not parse, whose digest or file name does not match its
+content, or whose format or key differs is ignored, and so is an unreadable
+directory: the result is a whole-workspace lint, never a skip. Deleting the
+directory is always safe.
+
+`verify-clippy-push-gate` (`scripts/test_clippy_push_gate.py`) pushes through
+the real hook to a local bare remote and covers each rule: a retry of the same
+tree skips; a clean rebase or merge onto an unrelated change lints only that
+crate, and a lint it brings still blocks, also in a crate depending on ours
+and in a non-Rust file a crate includes, inside or outside the crate, and
+the removal of a source another crate includes breaks that crate; an
+incoming file no crate compiles lints nothing; a pass over an assume-unchanged
+file is not recorded; a conflict resolved by hand, an incoming `clippy.toml`, an incoming edit of the
+hook entry, a changed `RUSTFLAGS` and a corrupted cache each lint the whole
+workspace.
+
 ## cspell (Spell Checking) Issues
 
 ### Problem

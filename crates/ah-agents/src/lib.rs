@@ -200,7 +200,10 @@ pub mod tui_session;
 // `ah agent start` inside this crate, and the `ah agent record` recorder outside
 // it — must reach the same launchable program, or an agent that is installed
 // only as a launcher shim works through one and not the other. Its
-// preferred-binary selection stays crate-private.
+// preferred-binary selection is public only as `launch_resolution` and
+// `resolve_launch_executable`, from given inputs: a daemon asks what a new
+// launch of a running session's agent would resolve now
+// (`specs/Live-Upgrades.md` § Detecting a pending upgrade).
 pub mod binary_resolver;
 pub mod snapshot;
 

@@ -1038,6 +1038,25 @@ export interface Session {
    * `reconnecting`, never as `stopped`. Absent otherwise.
    */
   reconnecting?: boolean | undefined;
+  /**
+   * The one-line label the operator gave the launch (`ah --description`,
+   * specs/CLI/session.md), the name the hub knows the session by. Absent when
+   * none was given.
+   */
+  description?: string | undefined;
+  /**
+   * The session's handle, `<host>:<name>`: the host it runs on and the tmux
+   * window name it was launched as (`nixos-ci-bare-002:hub-session-identity@agent-upgrades`).
+   * Every route that takes a session id also takes it. Absent for a session
+   * launched without a name. Hosts compare case-insensitively, names exactly.
+   */
+  handle?: string | undefined;
+  /**
+   * The fields this server does not know because the machine running the
+   * session withholds them (`workspace`, `prompt`, `vcs`): a withheld field
+   * reads back empty, never as a placeholder. Absent when nothing is withheld.
+   */
+  withheld?: string[] | undefined;
 }
 
 /** A session's user-set priority, most urgent first. */
@@ -1110,6 +1129,12 @@ export interface InboxItem {
   /** The question's text, for a blocked question. */
   question?: string;
   cacheWarmth?: SessionCacheWarmth;
+  /**
+   * The connected server the item lives on, on a daemon that merges its
+   * fleet's inboxes; absent for the daemon's own items. With `id`, it
+   * identifies the item.
+   */
+  server?: string;
 }
 
 /** `GET /api/v1/inbox`. */
@@ -1119,6 +1144,11 @@ export interface InboxResponse {
   generatedAt: string;
   /** The next instant the order changes on its own (ISO 8601). */
   nextChangeAt?: string;
+  /**
+   * On a daemon that merges its fleet's inboxes: the connected servers whose
+   * inbox could not be read (their items are left out, not answered).
+   */
+  degraded?: { server: string; reason: string }[];
 }
 
 /**
@@ -1632,6 +1662,31 @@ export interface LinkTargetWire {
   line?: number | null;
   /** Optional 1-based column location. */
   col?: number | null;
+}
+
+/**
+ * Request body of `POST /api/v1/sessions/{id}/resolve-path`
+ * (`ah_rest_api_contract::link_map::ResolvePathRequest`, specs/Click-To-Open-File.md
+ * § Transport): resolve one path token against the session's workspace.
+ */
+export interface ResolvePathRequest {
+  /** The path token, without its `:line[:col]` suffix. */
+  token: string;
+  /** 1-based line to attach to every candidate. */
+  line?: number;
+  /** 1-based column to attach to every candidate. */
+  col?: number;
+  /** Snapshot to resolve at (time travel); the live workspace when absent. */
+  at_snapshot?: string;
+  /** Agent working directory (workspace-relative) that ranks candidates. */
+  cwd?: string;
+}
+
+/** Response of `POST /api/v1/sessions/{id}/resolve-path`. */
+export interface ResolvePathResponse {
+  /** Ranked candidates; empty when the token names nothing. */
+  candidates: LinkTargetWire[];
+  resolution: 'none' | 'unique' | 'ambiguous';
 }
 
 /**
@@ -5793,6 +5848,23 @@ export interface ExecutorSummaryResponse {
   available: number;
   /** Per-OS breakdown of executor counts (keys: "linux", "macos", "windows") */
   byOs: Record<string, OsExecutorCount>;
+  /**
+   * On a daemon connected to other servers, each one's own summary, by
+   * catalog name; the counts above include those without `error`
+   * (DAPP-AREQ3, specs/Agent-Harbor-GUI.md). Absent otherwise.
+   */
+  servers?: FleetServerExecutorSummary[];
+}
+
+/** One connected server's executor summary, relayed by the daemon. */
+export interface FleetServerExecutorSummary {
+  /** The `[servers.<name>]` catalog name */
+  server: string;
+  total: number;
+  available: number;
+  byOs: Record<string, OsExecutorCount>;
+  /** Why the server could not be asked; its counts are then not included */
+  error?: string;
 }
 
 // =============================================================================

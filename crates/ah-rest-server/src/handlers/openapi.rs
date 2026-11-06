@@ -135,6 +135,7 @@ use utoipa::OpenApi;
         crate::handlers::session_llm_traffic::get_llm_traffic_exchange,
         crate::handlers::session_llm_traffic::stream_llm_traffic,
         crate::handlers::session_llm_traffic::export_llm_traffic,
+        crate::handlers::session_llm_traffic::get_llm_traffic_availability,
     ),
     components(
         schemas(
@@ -181,6 +182,7 @@ use utoipa::OpenApi;
             ah_rest_api_contract::InboxSessionSummary,
             ah_rest_api_contract::InboxItem,
             ah_rest_api_contract::InboxResponse,
+            ah_rest_api_contract::InboxDegradedServer,
             ah_rest_api_contract::SessionLlmTrafficEvent,
             ah_rest_api_contract::SessionLlmTrafficCapReachedEvent,
             ah_rest_api_contract::SessionProxySilenceEvent,

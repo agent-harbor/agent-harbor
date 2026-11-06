@@ -1,7 +1,7 @@
 ---
 title: LLM Traffic Visualizer
 status: Draft — details decided under delegation
-last_updated: 2026-11-04
+last_updated: 2026-11-06
 ---
 
 # LLM Traffic Visualizer
@@ -52,6 +52,15 @@ records exist, and this is the authoritative one.
 | AHR `LlmRequest` events                                                                                      | one per inference call: model, usage, serving account, attribution, cache facts                                                                            | **Source.** Always recorded when capture runs.                                                                                                                                                                                                |
 | AHR `LlmTraffic` events                                                                                      | every exchange's redacted request and response, in chunks ([Halt-Discovery.md § LLM traffic capture in AHR](Halt-Discovery.md#llm-traffic-capture-in-ahr)) | **Source.** Present when `[monitoring] record-llm-traffic-in-ahr` is on. Redacted twice before it is written. Bounded per session. Joined to its `LlmRequest` by `exchangeId`.                                                                |
 | MITM capture directories (`/tmp/agent-harbor/request-capture/<agent>/<session>/`) and proxy capture sessions | the proxy's diagnostic and fixture files                                                                                                                   | **Not a source.** They are not redacted by the traffic rules, they are not bounded, and they live only on the proxy's host. The WebUI and a remote daemon cannot reach them. A view that read them would show secrets the AHR record removed. |
+
+**Amended 2026-11-06 by [LLM-Traffic-Sources.md](LLM-Traffic-Sources.md)
+(operator decisions).** The remote proxy's capture-session request log and
+the device relay's tunnel log are sources as well. The device records them in
+the session's events (`llm_proxy_requests`, `relay_tunnels`), so they arrive
+redacted and bounded wherever the session's events go. The MITM capture
+directories stay out, for the reasons in the table. Every list carries an
+`availability` report, and the surfaces say "no traffic" only when it is
+`none`.
 
 With traffic capture off, the view still lists every inference call from its
 `LlmRequest`: time, model, tokens, account and tool-call flag. It has no

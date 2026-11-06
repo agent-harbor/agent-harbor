@@ -19,8 +19,10 @@
 //!   proxy is remembered. When a later lookup fails, that address is dialled
 //!   instead. The handshake still verifies the URL's host, so the fallback
 //!   changes the route, never what is trusted (as `--remote-proxy-dial` does,
-//!   decision Q93). A lookup that succeeds is always used, so a proxy that
-//!   moved is followed.
+//!   decision Q93). A lookup that succeeds is tried first, so a proxy that
+//!   moved is followed; when none of its addresses can be reached and it
+//!   left the remembered address out, that address is dialled too
+//!   (decision Q115).
 //! - **It bounds the lookup.** A lookup that does not answer within
 //!   [`LOOKUP_TIMEOUT`] counts as failed: an overloaded `nscd` can hold a
 //!   lookup for seconds, and the agent is waiting on its `CONNECT`. A lookup
@@ -35,6 +37,10 @@
 //!   network unreachable. A timeout is not repeated, since it has already
 //!   waited longer than the whole budget. TLS failures and everything after
 //!   the relay's `CONNECT` is sent are the caller's and are never repeated.
+//! - **It says why it gave up** ([`DialError::cause`],
+//!   [`DialError::agent_message`], decision Q115): the step that failed and
+//!   the OS error class, which the relay puts in its refusal to the agent,
+//!   its tunnel log and its end-of-session line.
 
 use std::future::Future;
 use std::io;
@@ -45,7 +51,7 @@ use std::time::Duration;
 
 use tokio::net::TcpStream;
 
-use super::transient::{TRANSIENT_RETRY_SCHEDULE, is_transient_io, retry_note};
+use super::transient::{TRANSIENT_RETRY_SCHEDULE, io_error_class, is_transient_io, retry_note};
 
 /// How long a lookup may take before it counts as failed (module
 /// documentation). Well under the connect timeout, and longer than a
@@ -65,6 +71,18 @@ pub type Lookup = Arc<
         + Send
         + Sync,
 >;
+
+/// A TCP connection to one address. The relay's is [`system_connect`]; a
+/// test stands in one that fails on demand with an OS error a loopback
+/// socket cannot produce (`EHOSTUNREACH`, `ENFILE`).
+pub type Connect = Arc<
+    dyn Fn(SocketAddr) -> Pin<Box<dyn Future<Output = io::Result<TcpStream>> + Send>> + Send + Sync,
+>;
+
+/// The system's connect (`tokio::net::TcpStream::connect`).
+pub fn system_connect() -> Connect {
+    Arc::new(|addr| Box::pin(TcpStream::connect(addr)))
+}
 
 /// The system resolver (`getaddrinfo` through `tokio::net::lookup_host`).
 pub fn system_lookup() -> Lookup {
@@ -126,12 +144,25 @@ enum Failure {
     Connect { addr: SocketAddr, error: io::Error },
     /// The connection to `addr` did not complete in time.
     TimedOut { addr: SocketAddr, after: Duration },
+    /// The lookup answered, every address it gave failed (`answered`), and
+    /// so did the remembered address it had left out (`remembered`,
+    /// decision Q115).
+    Bypassed {
+        answered: Box<Failure>,
+        remembered: SocketAddr,
+        fallback: Box<Failure>,
+    },
 }
 
 impl Failure {
     /// Whether a repeat may succeed (module documentation).
     fn is_transient(&self) -> bool {
         match self {
+            // Repeated only when neither part timed out: a repeat would wait
+            // on that address again.
+            Self::Bypassed {
+                answered, fallback, ..
+            } => answered.is_transient() && fallback.is_transient(),
             // A lookup has no reliable "permanent" answer: a busy mDNS
             // responder can answer "no such name" (decision Q103).
             Self::Lookup {
@@ -186,6 +217,44 @@ impl Failure {
                     after.as_secs()
                 )
             }
+            Self::Bypassed {
+                answered,
+                remembered,
+                fallback,
+            } => format!(
+                "{}; its last working address {remembered}, which the lookup left out, failed \
+                 too: {}",
+                answered.describe(route),
+                fallback.describe(route)
+            ),
+        }
+    }
+
+    /// The failure's cause, short enough for the agent's refusal and the
+    /// end-of-session line (decision Q115): which step failed and the OS
+    /// error class ([`io_error_class`]), never an address.
+    fn cause(&self) -> String {
+        match self {
+            Self::Lookup {
+                error, fallback, ..
+            } => {
+                let mut cause = format!("proxy lookup failed: {}", io_error_class(error));
+                if let Some((_, failure)) = fallback {
+                    cause.push_str(&format!("; last working address: {}", failure.cause()));
+                }
+                cause
+            }
+            Self::Connect { error, .. } => io_error_class(error),
+            Self::TimedOut { after, .. } => {
+                format!("connection timed out after {} s", after.as_secs())
+            }
+            Self::Bypassed {
+                answered, fallback, ..
+            } => format!(
+                "{}; last working address: {}",
+                answered.cause(),
+                fallback.cause()
+            ),
         }
     }
 }
@@ -195,6 +264,8 @@ impl Failure {
 pub struct DialError {
     code: &'static str,
     detail: String,
+    cause: String,
+    retries: u32,
 }
 
 impl DialError {
@@ -207,6 +278,8 @@ impl DialError {
                 "no TLS handshake with {route} ({addr}): timed out after {} s",
                 after.as_secs()
             ),
+            cause: format!("TLS handshake timed out after {} s", after.as_secs()),
+            retries: 0,
         }
     }
 
@@ -218,6 +291,33 @@ impl DialError {
     /// The failure and, when there were any, the retries.
     pub fn detail(&self) -> &str {
         &self.detail
+    }
+
+    /// The step that failed and its OS error class, without addresses, for
+    /// example `No route to host (EHOSTUNREACH)` or `proxy lookup failed:
+    /// Too many open files in system (ENFILE)` (decision Q115).
+    pub fn cause(&self) -> &str {
+        &self.cause
+    }
+
+    /// The refusal's message to the agent (decision Q115): what failed, its
+    /// class and how often it was retried, for example `proxy unreachable:
+    /// No route to host (EHOSTUNREACH), retried 4 times`. It names no
+    /// address, header or credential.
+    pub fn agent_message(&self) -> String {
+        let cause = self.cause.as_str();
+        // A lookup cause already says it was the lookup.
+        let mut message = if cause.starts_with("proxy lookup failed") {
+            cause.to_string()
+        } else {
+            format!("proxy unreachable: {cause}")
+        };
+        match self.retries {
+            0 => {}
+            1 => message.push_str(", retried once"),
+            retries => message.push_str(&format!(", retried {retries} times")),
+        }
+        message
     }
 }
 
@@ -232,6 +332,7 @@ impl std::fmt::Display for DialError {
 pub struct Dialer {
     route: Route,
     lookup: Lookup,
+    connect: Connect,
     /// The address of the last connection whose handshake completed.
     remembered: Mutex<Option<SocketAddr>>,
     schedule: Vec<Duration>,
@@ -262,11 +363,19 @@ impl Dialer {
         Self {
             route,
             lookup,
+            connect: system_connect(),
             remembered: Mutex::new(None),
             schedule,
             connect_timeout,
             lookup_timeout: LOOKUP_TIMEOUT.min(connect_timeout),
         }
+    }
+
+    /// The same dialer with another connect (tests use one that fails on
+    /// demand, [`Connect`]).
+    pub fn with_connect(mut self, connect: Connect) -> Self {
+        self.connect = connect;
+        self
     }
 
     /// The same dialer with another lookup timeout (tests use a short one).
@@ -323,7 +432,9 @@ impl Dialer {
             let Some(delay) = delay else {
                 let code = match failure {
                     Failure::Lookup { .. } => LOOKUP_FAILED_CODE,
-                    Failure::Connect { .. } | Failure::TimedOut { .. } => UNREACHABLE_CODE,
+                    Failure::Connect { .. }
+                    | Failure::TimedOut { .. }
+                    | Failure::Bypassed { .. } => UNREACHABLE_CODE,
                 };
                 return Err(DialError {
                     code,
@@ -332,6 +443,8 @@ impl Dialer {
                         failure.describe(&self.route.display()),
                         retry_note(retries, waited)
                     ),
+                    cause: failure.cause(),
+                    retries,
                 });
             };
             tracing::warn!(
@@ -357,7 +470,7 @@ impl Dialer {
         };
         let lookup = tokio::time::timeout(self.lookup_timeout, (self.lookup)(host.clone(), port));
         let error = match lookup.await {
-            Ok(Ok(addrs)) if !addrs.is_empty() => return self.connect_any(&addrs).await,
+            Ok(Ok(addrs)) if !addrs.is_empty() => return self.connect_answered(&addrs).await,
             Ok(Ok(_)) => io::Error::new(io::ErrorKind::NotFound, "the name resolved to no address"),
             Ok(Err(error)) => error,
             Err(_) => io::Error::new(
@@ -388,6 +501,38 @@ impl Dialer {
         })
     }
 
+    /// A connection to one of the addresses a lookup answered
+    /// ([`Self::connect_any`]); when none accepts one and the remembered
+    /// address is not among them, the remembered address too (decision
+    /// Q115). A lookup can answer without the address that works: on a
+    /// macOS device whose route to the proxy failed and recovered, the
+    /// proxy's `.local` name kept resolving to its other addresses only,
+    /// every one unreachable, while the address of two days' tunnels was
+    /// left out of the answer. The answer is still tried first, so a proxy
+    /// that moved is followed, and the handshake still verifies the URL's
+    /// host, so only the route changes.
+    async fn connect_answered(&self, addrs: &[SocketAddr]) -> Result<Dialed, Failure> {
+        let answered = match self.connect_any(addrs).await {
+            Ok(dialed) => return Ok(dialed),
+            Err(failure) => failure,
+        };
+        let Some(remembered) = self.remembered().filter(|addr| !addrs.contains(addr)) else {
+            return Err(answered);
+        };
+        tracing::warn!(
+            proxy = %self.route.display(),
+            %remembered,
+            error = %answered.describe(&self.route.display()),
+            "device relay: no address the lookup answered was reachable; dialling the proxy's \
+             last working address"
+        );
+        self.connect_any(&[remembered]).await.map_err(|fallback| Failure::Bypassed {
+            answered: Box::new(answered),
+            remembered,
+            fallback: Box::new(fallback),
+        })
+    }
+
     /// A connection to the first of `addrs` that accepts one, trying the
     /// remembered address first when it is among them; when none does, the
     /// failure that decides whether the attempt is repeated ([`decisive`]).
@@ -399,7 +544,7 @@ impl Dialer {
         }
         let mut failures = Vec::with_capacity(order.len());
         for addr in order {
-            match tokio::time::timeout(self.connect_timeout, TcpStream::connect(addr)).await {
+            match tokio::time::timeout(self.connect_timeout, (self.connect)(addr)).await {
                 Ok(Ok(stream)) => return Ok(Dialed { stream, addr }),
                 Ok(Err(error)) => failures.push(Failure::Connect { addr, error }),
                 Err(_) => failures.push(Failure::TimedOut {
@@ -580,6 +725,156 @@ mod tests {
         );
         dialer.remember(dialed.addr);
         assert_eq!(dialer.remembered(), Some(new_addr));
+    }
+
+    /// Decision Q115: a lookup that answers, but only with addresses that
+    /// cannot be reached, and leaves out the remembered one. Before Q115 the
+    /// dial never tried the remembered address, so every tunnel was refused
+    /// while the proxy was reachable there.
+    #[tokio::test]
+    async fn a_lookup_that_leaves_out_the_working_address_falls_back_to_it() {
+        let proven = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let proven_addr = proven.local_addr().expect("addr");
+        let (dead_a, dead_b) = (closed_addr(), closed_addr());
+        let lookup: Lookup =
+            Arc::new(move |_host, _port| Box::pin(async move { Ok(vec![dead_a, dead_b]) }));
+        // No retries: the fallback must serve the first attempt.
+        let dialer = named(lookup, vec![]);
+        dialer.remember(proven_addr);
+        let dialed = dialer.dial().await.expect("the remembered address serves it");
+        assert_eq!(dialed.addr, proven_addr);
+    }
+
+    /// When the remembered address fails too, the refusal says both, and a
+    /// refused (transient) pair is repeated.
+    #[tokio::test]
+    async fn a_bypassed_remembered_address_that_fails_too_is_unreachable() {
+        let (dead, proven) = (closed_addr(), closed_addr());
+        let lookup: Lookup = Arc::new(move |_host, _port| Box::pin(async move { Ok(vec![dead]) }));
+        let dialer = named(lookup, vec![ms(1)]);
+        dialer.remember(proven);
+        let error = dialer.dial().await.err().expect("nothing listens");
+        assert_eq!(error.code(), UNREACHABLE_CODE);
+        assert!(
+            error.detail().contains(&format!(
+                "its last working address {proven}, which the lookup left out, failed too"
+            )),
+            "{error}"
+        );
+        assert!(error.detail().contains("retried 1 time "), "{error}");
+        assert!(
+            error.cause().contains("; last working address: "),
+            "{}",
+            error.cause()
+        );
+        assert!(
+            !error.cause().contains("127.0.0.1"),
+            "no address in the cause"
+        );
+    }
+
+    /// A connect that fails with `failure` while `fault` is set, and is the
+    /// system's connect otherwise.
+    fn faulty_connect(fault: Arc<std::sync::atomic::AtomicBool>, failure: i32) -> Connect {
+        Arc::new(move |addr| {
+            let failing = fault.load(Ordering::SeqCst);
+            Box::pin(async move {
+                if failing {
+                    Err(io::Error::from_raw_os_error(failure))
+                } else {
+                    TcpStream::connect(addr).await
+                }
+            })
+        })
+    }
+
+    /// Decision Q115: a full file table (`ENFILE`) or descriptor limit
+    /// (`EMFILE`) when the relay opens its socket, and a host that is down,
+    /// are repeated like a refused connection, and the dial succeeds once
+    /// they clear. Before Q115 they were refused at once.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_full_file_table_or_a_host_that_is_down_is_repeated() {
+        for failure in [libc::ENFILE, libc::EMFILE, libc::EHOSTDOWN] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let addr = listener.local_addr().expect("addr");
+            let fault = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let dialer = Dialer::with(
+                Route::Fixed(addr),
+                system_lookup(),
+                vec![ms(100), ms(100), ms(100)],
+                Duration::from_secs(5),
+            )
+            .with_connect(faulty_connect(fault.clone(), failure));
+            let clear = {
+                let fault = fault.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(ms(150)).await;
+                    fault.store(false, Ordering::SeqCst);
+                })
+            };
+            let dialed = dialer.dial().await.unwrap_or_else(|error| {
+                panic!("os error {failure} should have been repeated: {error}")
+            });
+            assert_eq!(dialed.addr, addr);
+            clear.await.expect("join");
+        }
+    }
+
+    /// The cause and the agent's message name the step and the OS error
+    /// class, and the retries, but no address.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_refusal_names_its_cause_for_the_agent() {
+        let addr = closed_addr();
+        let fault = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let dialer = Dialer::with(
+            Route::Fixed(addr),
+            system_lookup(),
+            vec![ms(1), ms(1)],
+            Duration::from_secs(5),
+        )
+        .with_connect(faulty_connect(fault, libc::EHOSTUNREACH));
+        let error = dialer.dial().await.err().expect("unreachable");
+        assert_eq!(
+            error.cause(),
+            io_error_class(&io::Error::from_raw_os_error(libc::EHOSTUNREACH))
+        );
+        assert!(
+            error.cause().ends_with("(EHOSTUNREACH)"),
+            "{}",
+            error.cause()
+        );
+        let message = error.agent_message();
+        assert!(message.starts_with("proxy unreachable: "), "{message}");
+        assert!(
+            message.ends_with("(EHOSTUNREACH), retried 2 times"),
+            "{message}"
+        );
+        assert!(!message.contains("127.0.0.1"), "{message}");
+
+        let (lookup, _) = enfile_lookup();
+        let error = named(lookup, vec![]).dial().await.err().expect("no lookup");
+        assert_eq!(error.code(), LOOKUP_FAILED_CODE);
+        assert!(
+            error.agent_message().starts_with("proxy lookup failed: ")
+                && error.agent_message().ends_with("(ENFILE)"),
+            "{}",
+            error.agent_message()
+        );
+    }
+
+    /// A lookup that fails with `ENFILE`, as `getaddrinfo` does when it
+    /// cannot open its socket to the resolver.
+    #[cfg(unix)]
+    fn enfile_lookup() -> (Lookup, Arc<AtomicU32>) {
+        let calls = Arc::new(AtomicU32::new(0));
+        let counter = calls.clone();
+        let lookup: Lookup = Arc::new(move |_host, _port| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(io::Error::from_raw_os_error(libc::ENFILE)) })
+        });
+        (lookup, calls)
     }
 
     #[tokio::test]

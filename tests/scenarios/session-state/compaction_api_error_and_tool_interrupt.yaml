@@ -1,0 +1,27 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: compaction_api_error_and_tool_interrupt
+agent: claude-code
+description: >-
+  A compaction's summary is not a prompt, so a session at its prompt keeps
+  waiting on the operator. An API error (a synthetic message, e.g. a rate
+  limit) ends the turn without a Stop. An interrupt written into a pending
+  tool call's result ends the turn and that call.
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true }
+  - transcript: { compactSummary: {} }
+    expect: { state: waiting_on_operator, needsInput: true }
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - transcript: { apiError: {} }
+    expect: { state: waiting_on_operator, needsInput: true }
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - transcript: { toolCall: { toolUseId: toolu_slow, name: Bash } }
+    expect: { state: working, toolExecutions: 1 }
+  - transcript: { toolResultInterrupted: { toolUseId: toolu_slow } }
+    expect: { state: waiting_on_operator, needsInput: true, toolExecutions: 0 }

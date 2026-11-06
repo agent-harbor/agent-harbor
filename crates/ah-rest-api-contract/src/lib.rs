@@ -21,6 +21,7 @@ pub mod fleet_servers;
 pub mod link_map;
 pub mod llm_proxy;
 pub mod llm_traffic_chunks;
+pub mod llm_traffic_sources;
 pub mod login_mailboxes;
 pub mod org;
 pub mod recording;
@@ -180,7 +181,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             SessionAwaitingInputEvent,
             SessionAwaitingInputKindEvent,
             SessionActivityObservationEvent,
-            SessionGitCommitAttributedEvent,
+            SessionGitCommitAttributedEvent, SessionGitCommitPatchIdEvent,
             SessionPullRequestAttributedEvent,
             SessionRepoInventorySampleEvent,
             SessionDeepResearchCompletedEvent,
@@ -220,6 +221,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             InboxSessionSummary,
             InboxItem,
             InboxResponse,
+            InboxDegradedServer,
             SessionEvent,
             // M4 click-to-open source map + resolve-path fallback
             LinkTarget,
@@ -477,6 +479,7 @@ pub fn openapi_schema() -> utoipa::openapi::OpenApi {
             FleetAvailabilityCheckResponse,
             // Executor summary types (M12)
             ExecutorSummaryResponse,
+            FleetServerExecutorSummary,
             OsExecutorCount,
             // Milestone progress types (M13)
             MilestoneProgressResponse,

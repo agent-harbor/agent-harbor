@@ -138,6 +138,8 @@ fn inproc_spawner(
                     acp_sock: None,
                     task_manager_sock: None,
                     build: None,
+                    commit: None,
+                    log_file: None,
                 },
             )?;
             Ok(())
@@ -246,6 +248,8 @@ async fn stale_pid_file_triggers_respawn() {
             acp_sock: None,
             task_manager_sock: None,
             build: None,
+            commit: None,
+            log_file: None,
         },
     )
     .expect("plant stale PID file");

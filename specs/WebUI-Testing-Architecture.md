@@ -638,7 +638,64 @@ the stories.
 - _Design:_ as WTA-AREQ8, from the `Pages.stories.tsx` `DashboardPage`
   composition; the dashboard's session data (the sessions endpoint and its
   view model) stays with the terminal work and enters through the `sessions`
-  service.
+  service. What the code looks like today, which the design starts from:
+  - There are three route modules for one page: `routes/(app)/index.csr.tsx`
+    (promoted to `index.tsx` by `scripts/build-csr.sh`, data fetched on the
+    client), `index.tsx` and `index.ssr.tsx` (the SSR variant, with the tenant
+    resolution seam of [Organizations-and-Teams.md](Organizations-and-Teams.md)).
+    They differ in how the data arrives and share the page: one View and one
+    ViewModel serve all three, and each route stays a thin wiring module that
+    supplies its own services.
+  - Production renders `TaskFeed`, which reads three app-wide contexts
+    (`FocusContext`, `SessionContext`, `DraftContext`) and `useNavigate`, and
+    lays out its own header, drafts, tasks and sessions sections. The story
+    renders `DashboardContent` (draft cards, the filter bar, the session
+    grid) over mock props. The operator prefers the story's look, so the View
+    adopts the `DashboardContent` composition and keeps the behaviour
+    `TaskFeed` has that the story lacks (fleet launch notices, the tasks
+    section, keyboard navigation and its announcements, the plugin inbox).
+  - `DashboardServices` holds `api` (tasks, sessions, drafts, agents), `sessions`
+    (every session the hub knows, owned by the terminal work), `drafts`
+    (save, submit, remove, refresh), `repositoryCatalog`, `platform` and
+    `router` (the tenant and project scope read from the URL). The three
+    contexts stay as the live implementation behind `sessions`, `drafts` and
+    the focus state for now; the ViewModel consumes the interfaces, so a story
+    supplies fakes and the contexts can be rewritten later without touching
+    the View.
+  - Slices, each pushed on its own so it can be pinned: (1) the ViewModel owns
+    what the route owns today (the reads, the scope, the plugin flags, the
+    repository catalog) and the route only wires; (2) the services (the reads,
+    and what the session cards reach: their event subscription and diff
+    read) and a fake over a fixture, with the story unchanged so that the
+    design under review does not regress; (3) the dashboard adopts the story's design through its components
+    (the compact filters, the `TaskCard` look and grid for sessions, the compact
+    draft box) and the story renders the View; (4) the requirements that name the dashboard are re-evaluated. The routes left the allowlist with
+    slice 1; `Pages.stories.tsx` stays on it for the pages it still hand-composes.
+  - Design adoption (slice 3), decided 2026-11-05 on the manager's
+    instruction: "adopt the story's compact filters and the TaskCard grid for
+    sessions, and keep the production draft card's repository and branch
+    selectors, restyled to the story's compact look, so no feature is
+    dropped. The operator said the story designs are better, but they didn't
+    ask for features to go." What that means for each part:
+    - _Filters:_ the story's compact pill look (an indicator, the chosen
+      label, a chevron), placed between the drafts and the sessions as in the
+      story. Each pill keeps a native `<select>` inside: it stays operable by
+      keyboard and screen reader, it is server-rendered by the SSR route, and
+      the e2e specs drive it with `selectOption`; the story's custom dropdown
+      would have lost all three. The sort control ("Newest" or "Inbox order",
+      Inbox-Prioritization.md) stays, which the story's filter bar lacks. The
+      "Existing tasks" heading goes with the story's layout; the filters remain
+      a labelled group ("Task filters").
+    - _Sessions:_ the `TaskCard` look and grid. Every datum and action of the
+      session card stays (the share, stop and cancel actions, the priority and
+      warmth chips, the origin and host badges, the reported outcome, the
+      account and rate-limit badges, the feedback badge, the change summary,
+      the three fixed activity rows); fields a session has no data for (a
+      milestone, a summary) are not shown rather than invented.
+    - _Draft card:_ the repository and branch selectors, the Arena option and
+      the model chips are kept **deliberately**; the story's simpler prompt
+      box has none of them, and dropping them would remove features nobody
+      asked to remove. They are restyled to the story's compact look.
 - _Observed:_ the parity test for the dashboard and the allowlist shrinking.
 
 ## Programmable Mock Server

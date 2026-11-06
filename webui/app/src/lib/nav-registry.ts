@@ -314,12 +314,33 @@ const APP_MENU_CORE_SECTION: NavSection = {
  * and a page the deployment hides stays hidden). The portal's untitled core
  * section is titled "Portal" so the menu says where those pages are.
  */
-export function getAppMenuSections(capabilities: PlatformCapabilities): NavSection[] {
+/**
+ * The menu entry that ends a single-user hub session (`/auth/sign-out`,
+ * WSIGN-AREQ3). Shown only to a browser signed in to a hub that requires
+ * sign-in: elsewhere there is no session to end.
+ */
+const SIGN_OUT_SECTION: NavSection = {
+  title: null,
+  items: [
+    {
+      name: 'Sign out',
+      href: '/auth/sign-out',
+      icon: 'M17 16l4-4m0 0l-4-4m4 4H7m6 4v1a3 3 0 01-3 3H6a3 3 0 01-3-3V7a3 3 0 013-3h4a3 3 0 013 3v1',
+      exact: true,
+    },
+  ],
+};
+
+export function getAppMenuSections(
+  capabilities: PlatformCapabilities,
+  options: { signedInToHub?: boolean } = {},
+): NavSection[] {
   const portal = getHomePortalNavSections(capabilities).map(section => ({
     ...section,
     title: section.title ?? 'Portal',
   }));
-  return [APP_MENU_CORE_SECTION, ...portal];
+  const sections = [APP_MENU_CORE_SECTION, ...portal];
+  return options.signedInToHub ? [...sections, SIGN_OUT_SECTION] : sections;
 }
 
 // =============================================================================

@@ -522,10 +522,9 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no terminal transport is available for session {session_id}")
     }
 
-    /// Forward an explicit terminal resize (cols, rows) to the running agent's
-    /// PTY. This is the opt-in "resize agent to fit" path used by the WebUI live
-    /// terminal — it is never invoked automatically (see the M8 layout rule that
-    /// the browser adapts to the agent's fixed grid rather than resizing it).
+    /// Resize the running agent's PTY to (cols, rows): an explicit resize from
+    /// a client, or the grid this server's terminal viewers settled on
+    /// (`crate::terminal_viewers`, specs/WebUI-Terminal-Size.md).
     /// The default errors for backends that do not expose PTY resize.
     async fn inject_resize(&self, session_id: &str, _cols: u16, _rows: u16) -> anyhow::Result<()> {
         anyhow::bail!("no terminal transport is available for session {session_id}")
@@ -619,6 +618,7 @@ pub trait TaskController: Send + Sync {
             offset: None,
             skip: 0,
             raw: self.subscribe_pty_from_floor(session_id).await?,
+            size: None,
         })
     }
 
@@ -4830,10 +4830,45 @@ impl DefaultServerDependencies {
             };
         // The UI credential store carries the WebUI password sign-in (§3.9), whose
         // hash lives beside the daemon database.
-        let ui_auth = Arc::new(crate::data_auth::UiAuth::with_sign_in(
-            config.webui_password_path.clone(),
-            config.webui_sign_in.clone(),
-        ));
+        let ui_auth = Arc::new(
+            crate::data_auth::UiAuth::with_sign_in(
+                config.webui_password_path.clone(),
+                config.webui_sign_in.clone(),
+            )
+            .with_web_sessions(config.webui_session.clone()),
+        );
+        // WSIGN-AREQ3: browsers' web sessions are kept in this server's own
+        // database, so a restart signs no one out. The table belongs to the
+        // single-user server, whose owner every session signs in as; a
+        // multi-tenant server signs browsers in through the platform, so its
+        // web sessions (if any) stay in memory.
+        if matches!(
+            config.deployment_mode,
+            crate::config::DeploymentMode::SingleUser
+        ) {
+            let store = Arc::new(crate::webui_session::DatabaseWebSessions(Arc::clone(&db)));
+            match ui_auth.web_sessions().attach(store).await {
+                Ok(loaded) => tracing::info!(loaded, "loaded the WebUI sessions"),
+                Err(error) => tracing::error!(
+                    error = %error,
+                    "could not load the WebUI sessions; browsers must sign in again"
+                ),
+            }
+        }
+        // WSIGN-AREQ5: a loopback proxy is trusted for everything that connects
+        // over loopback, including the agents on this host, which could then
+        // name any client address (and so any throttle bucket) themselves.
+        if config
+            .webui_session
+            .trusted_proxies
+            .iter()
+            .any(|proxy| proxy.to_canonical().is_loopback())
+        {
+            tracing::warn!(
+                "webui.trusted-proxies trusts a loopback address: every local process can set \
+                 X-Forwarded-For and X-Forwarded-Proto; prefer a proxy address no local agent uses"
+            );
+        }
         let step_up_factors = match &config.step_up_factors_path {
             Some(path) => crate::data_access::step_up::StepUpFactorStore::open(path.clone()),
             None => crate::data_access::step_up::StepUpFactorStore::in_memory(),
@@ -4993,6 +5028,7 @@ impl DefaultServerDependencies {
             cache_warmth,
             inbox,
             reconnect_window: Default::default(),
+            runner_builds: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(

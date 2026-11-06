@@ -8,8 +8,9 @@
  * Each story is rendered as Storybook renders it (the story's `render`, else
  * the meta's component, with the story's args) and its DOM is compared with
  * the plugin's renderers for the same state: the web panel's box holds exactly
- * `renderWeb(state)`, the TUI terminal receives exactly `renderTui(state,
- * box)`, and the inbox cards carry exactly the titles of `inboxItems(state)`
+ * `renderWeb(state)` (on the panel stories and on the Analytics screen), the
+ * TUI terminal receives exactly `renderTui(state, box)`, and the inbox cards
+ * carry exactly the titles of `inboxItems(state)`
  * after the host model. A story that drew its own table or text would differ.
  *
  * Each test writes its observations to its own log file under the system temp
@@ -30,6 +31,7 @@ import {
 } from '../../../../../js-libs/plugin-host/plugins/promotion-monitor/inbox-items.mjs';
 import { withFilter } from '../../../../../js-libs/plugin-host/plugins/promotion-monitor/panel-state.mjs';
 import * as panelStories from './PromotionPanel.stories';
+import * as inContextStories from './PromotionInContext.stories';
 import * as tuiStories from './PromotionTui.stories';
 import * as inboxStories from './PromotionInbox.stories';
 import { HIDE_CURSOR } from './PromotionTuiBand';
@@ -118,21 +120,19 @@ function normalise(html: string): string {
 // ---- the stories -------------------------------------------------------------
 
 describe("promotion-monitor stories render the plugin's own output", () => {
-  const panels = storiesOf<{ state: PanelState }>(panelStories);
+  type PanelArgs = { state: PanelState; span?: 'cell' | 'row' };
+  const panels = storiesOf<PanelArgs>(panelStories);
+  const inContext = storiesOf<Partial<PanelArgs>>(inContextStories);
   const tuis = storiesOf<{ state: PanelState; cols: number; rows: number }>(tuiStories);
   const inboxes = storiesOf<{ state: PanelState; kinds?: string[]; redQuietHours?: number }>(
     inboxStories,
   );
 
-  it('the stories exist: 8 web panels, 7 TUI bands, 7 inbox stories', () => {
-    expect(panels.map(([k]) => k)).toHaveLength(8);
-    expect(tuis.map(([k]) => k)).toHaveLength(7);
-    expect(inboxes.map(([k]) => k)).toHaveLength(7);
-  });
-
-  it.each(panels)('web panel %s: the box holds renderWeb(state)', (key, story) => {
-    const { args, container } = mountStory(panelStories.default, story);
-    const box = container.querySelector('[data-testid="plugin-panel-container"] > .ah-plugin-box');
+  /** The box holds the plugin's frame for the story's state, placed as the story says. */
+  function expectBoxHoldsFrame(key: string, container: HTMLElement, args: PanelArgs): HTMLElement {
+    const box = container.querySelector<HTMLElement>(
+      '[data-testid="plugin-panel-container"] > .ah-plugin-box',
+    );
     expect(box, 'the panel box of LivePluginPanels').not.toBeNull();
     expect(box!.getAttribute('data-ah-contribution')).toBe('promotion-monitor:promotions');
     const expected = normalise(renderWeb(args.state));
@@ -142,7 +142,25 @@ describe("promotion-monitor stories render the plugin's own output", () => {
     const visible = args.state.filter
       ? args.state.rows.filter(r => (r.phase ?? r.unclassified) === args.state.filter)
       : args.state.rows;
-    expect(box!.querySelectorAll('tbody tr')).toHaveLength(visible.length);
+    expect(box!.querySelectorAll('tbody tr[data-repo]')).toHaveLength(visible.length);
+    // A full-row story stretches the box over the grid row; a one-cell story does not.
+    expect(box!.style.gridColumn).toBe(args.span === 'row' ? '1 / -1' : '');
+    return box!;
+  }
+
+  it('the stories exist: 10 web panels, 3 on the Analytics screen, 7 TUI bands, 7 inbox stories', () => {
+    expect(panels).toHaveLength(10);
+    expect(inContext).toHaveLength(3);
+    expect(tuis.map(([k]) => k)).toHaveLength(7);
+    expect(inboxes.map(([k]) => k)).toHaveLength(7);
+  });
+
+  it.each(panels)('web panel %s: the box holds renderWeb(state)', (key, story) => {
+    const { args, container } = mountStory(panelStories.default, story);
+    const box = expectBoxHoldsFrame(key, container, args);
+    expect(args.span ?? 'cell').toBe(key === 'RealOneCell' ? 'cell' : 'row');
+    // The rows are the plugin's table, wherever there are rows to show.
+    expect(box.querySelector('table.ahpm-table') !== null).toBe(args.state.rows.length > 0);
   });
 
   it('the real snapshot story has 83 rows, and a phase chip re-renders through the plugin', () => {
@@ -154,6 +172,22 @@ describe("promotion-monitor stories render the plugin's own output", () => {
     expect(box.innerHTML).toBe(normalise(renderWeb(withFilter(args.state, 'pr-red'))));
     expect(box.querySelectorAll('tbody tr')).toHaveLength(10);
   });
+
+  it.each(inContext)(
+    'on the Analytics screen %s: the real tiles, and the box holds the frame',
+    (key, story) => {
+      const { args, container } = mountStory<Partial<PanelArgs>>(inContextStories.default, story);
+      expect(container.querySelector('[data-testid="analytics-screen"]')).not.toBeNull();
+      expect(container.querySelector('[data-testid="analytics-halts-total"]')!.textContent).toBe(
+        '23',
+      );
+      if (args.state) {
+        expectBoxHoldsFrame(key, container, args as PanelArgs);
+      } else {
+        expect(container.querySelector('.ah-plugin-box')).toBeNull();
+      }
+    },
+  );
 
   it.each(tuis)('TUI band %s: the terminal receives renderTui(state, box)', async (key, story) => {
     const { args, container } = mountStory(tuiStories.default, story);

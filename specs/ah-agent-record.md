@@ -162,6 +162,27 @@ relay in the other direction, and nothing either side was given is dropped:
   (never split) and counted, and the footer says so (below); this takes
   minutes of typing, or a paste of that size, into an agent that reads
   nothing.
+- **Input keeps the pieces the terminal sent.** The recorder reads its
+  terminal in bursts: one event, then every event already waiting, at
+  most 4096 in all. Input the terminal holds is read before the burst is
+  handed out, so no part of a burst waits for the next key. The keys a burst forwards
+  (a note typed with `tmux send-keys -l` arrives as one) reach the agent's
+  PTY in a single write, in order. A key that arrives after the burst, such
+  as the Enter pressed 0.3 s after the typing, is a later write. How the
+  agent's reads split those writes depends on when it reads, as with any
+  terminal. The recorder's own keys (the leader and its follower, the
+  palette, an open overlay) stay out of the write. A paste, a mouse event
+  or a resize first writes the keys collected before it, so input keeps its
+  order. Why this matters: agents tell typing from a paste by how their
+  input arrives. Claude Code treats a read of several characters that holds
+  a carriage return as a paste, and inserts the return as a line break.
+  Forwarding one write per key stretched a typed note into hundreds of
+  small writes, and the tail of a burst over 1 KiB waited in the terminal
+  for the next key. The Enter pressed after the note therefore reached the
+  agent in the same read as the note's tail, and the note stayed in the
+  composer with a line break added. An agent that reads nothing for a
+  while (still starting, or stopped) receives whatever the PTY queued in
+  one read, as it would from any terminal.
 - **Output and recording never wait for the terminal.** The agent's output is
   read, written to the AHR and fed to the TerminalState whether or not the
   outer terminal drains what the viewer draws, and keys keep being forwarded
@@ -408,12 +429,12 @@ Given fewer rows than that, it shows its top rows, from its title down, and is
 cut off at the bottom: the row the user types into stays visible when the box
 has at least four rows, its action bar is cut off, and the text cursor is
 hidden while its row is cut off. When the box needs at least as many rows as
-the pane has above the status row, no terminal lines are shown beside it; drawn
-inline at the moment's line, it starts on the pane's top row, with the window
-starting at that line even when that is past the newest full screen. A box
-that fits beside terminal lines is drawn inline just above the moment's line,
-which stays visible below it as the branch point, and a jump to the moment
-scrolls until both are on screen.
+the pane has above the status row, it takes all of them, starting on the
+pane's top row, and no terminal lines are shown above it. A box that fits
+leaves the rows above it to the terminal lines, and a jump to a moment
+positions them so that the moment's line, drawn as the branch point, is the
+last of them, right above the box; a moment with fewer lines before it than
+those rows shows the oldest held line on the top row.
 
 ### 6.0.2 Runtime UI Switch (native TUI ⇄ Agent Activity)
 
@@ -809,8 +830,8 @@ When the nested terminal has the focus and no overlay of the viewer's own has
 it (CUR-AREQ3), every frame shows the hardware cursor at that terminal's
 cursor cell, translated to the screen: offset by the region the terminal is
 drawn in and by the viewer's scroll position, and placed on the row that
-shows the cursor's grid row (with the inline instruction entry of §6.0.1
-pushing the rows after it down). The hardware cursor is visible exactly when
+shows the cursor's grid row (the instructions box of §6.0.1 is drawn below
+the terminal's rows, so it moves none of them). The hardware cursor is visible exactly when
 the program shows its cursor, and has the program's shape. A cursor the
 program hides is still moved to its cell, as tmux does: Claude Code, for one,
 hides the terminal cursor and draws its own, but keeps the hidden cursor at
@@ -1225,8 +1246,9 @@ line map are all absolute, and only `TerminalState`
 converts to in-memory indices when it reads a line's content. The window may
 start no earlier than the oldest held line (`Home` lands there) and ends at the
 newest line. Selecting a moment whose line has dropped off the top lands the
-window on the oldest held line; the inline task entry is not drawn there,
-because the line it would sit on is gone. Such a jump never lands silently:
+window on the oldest held line, with the instructions box at the bottom as
+for any moment; no branch-point line is drawn, because the line it would mark
+is gone. Such a jump never lands silently:
 the status row shows "this moment's output is no longer held; showing the
 oldest line kept" at its left edge, in the warning style of the relay notice
 and after it, separated by a middle dot, when both are up. The notice is

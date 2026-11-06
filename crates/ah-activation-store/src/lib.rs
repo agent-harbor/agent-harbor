@@ -304,6 +304,17 @@ impl ActivationStore {
     }
 
     pub fn activate_version(&self, version: &VersionId) -> Result<(), ActivationStoreError> {
+        self.activate_version_with_metadata(version, BTreeMap::new())
+    }
+
+    /// [`Self::activate_version`], recording `metadata` in the current
+    /// pointer, as [`Self::activate_immutable_package_root`] does: what the
+    /// activation was for (the daemon it handed over) and how to repeat it.
+    pub fn activate_version_with_metadata(
+        &self,
+        version: &VersionId,
+        metadata: BTreeMap<String, String>,
+    ) -> Result<(), ActivationStoreError> {
         let _guard = self.mutation_guard("activate")?;
         let version_root = self.version_root(version);
         self.validate_managed_path(VERSION_ROOTS, &version_root)?;
@@ -316,7 +327,7 @@ impl ActivationStore {
         self.write_current_runtime(&CurrentRuntime::activation_store_version(
             version.clone(),
             version_root,
-            BTreeMap::new(),
+            metadata,
         ))
     }
 

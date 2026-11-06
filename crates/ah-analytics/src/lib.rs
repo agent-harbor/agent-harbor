@@ -25,7 +25,9 @@
 //! - [`wait_time`] — agent wait time decomposed into model-wait vs proxy-wait
 //!   from captured request start/latency + structured proxy wait durations.
 //! - [`badge`] — public-telemetry-badge derivations: session-attributed Git
-//!   throughput (commits, PRs, LOC, workspace inventory) and deep research.
+//!   throughput (commits, PRs, LOC, workspace inventory) and deep research. The
+//!   per-user badge rollup over the cross-session ledger lives in
+//!   [`user_rollup`].
 //! - [`feedback`] — human response time to feedback requests (per-request
 //!   latency + response rate, excluding Manager-resolved and non-responses).
 //!
@@ -67,7 +69,9 @@ pub enum AnalyticsError {
 }
 
 pub use activity::{Interval, SessionActivity, reconstruct};
-pub use badge::{DeepResearchDerivation, GitThroughputDerivation};
+pub use badge::{
+    BadgeObservations, DeepResearchDerivation, GitThroughputDerivation, ledger_observations,
+};
 pub use cost::{
     AccountCostReport, AvoidableMiss, RequestCostReport, SessionCostReport, session_cost_report,
 };
@@ -82,9 +86,12 @@ pub use rollup::{
 };
 pub use store::{AnalyticsStore, Counter, Metric, SamplePoint, Scope};
 pub use user_rollup::{
-    TokenTotals, UserActivityRollup, UserMembership, UserOrgMembership, UserResponseRollup,
-    UserTokenRollup, global_token_totals, roll_up_activity_by_user, roll_up_response_time_by_user,
-    roll_up_tokens_by_user, user_token_totals,
+    BADGE_ROLLUP_BUCKET_SECS, BadgeSessionInput, BadgeSessionRunState, BadgeTestTotal,
+    BadgeWindowTotals, CodebaseTotals, GitThroughputTotals, PublicBadgeRollup, PublicBadgeWindow,
+    PublicCodebaseTotals, TokenTotals, UserActivityRollup, UserBadgeRollup, UserMembership,
+    UserOrgMembership, UserResponseRollup, UserTokenRollup, badge_rollup_bucket_start,
+    compute_user_badge_rollup, global_token_totals, public_badge_rollup, roll_up_activity_by_user,
+    roll_up_response_time_by_user, roll_up_tokens_by_user, user_token_totals,
 };
 pub use views::{
     ActivitySection, AnalyticsView, CpuIoSection, DEFAULT_HEATMAP_BUCKET_SECS, HeatmapCell,

@@ -412,6 +412,13 @@ whether or not one is.
 
 ### How the server serves it
 
+A session is a candidate only in the `waiting_on_operator` state of
+[Session-Activity-States.md](Session-Activity-States.md) (NI-AREQ1 in
+[WebUI-PRD.md](WebUI-PRD.md#needs-input-authoritative-requirements)): a
+turn end while sub-agents or background work run is not a wait. The
+recorder emits the park only in that state, and a `session.activity.state`
+other than `waiting_on_operator` releases a wait (☐ NI-M3).
+
 `GET /api/v1/inbox` ([REST-Service/API.md](REST-Service/API.md#inbox)) is computed
 in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inbox`:
 
@@ -437,6 +444,42 @@ in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inb
   it. The response carries `nextChangeAt`, the next instant a boost ends or a cache
   changes state, so clients fetch again then instead of polling.
 
+### A fleet's inbox through the local daemon
+
+✓ Implemented (2026-11-05, Inbox Prioritization M11; the operator's expectation R30, DAPP-AREQ3 in
+[Agent-Harbor-GUI.md](Agent-Harbor-GUI.md): the desktop app shows the hub's
+inbox as its own; the details delegated by the operator through the
+agent-upgrades manager). A daemon connected to fleet servers (`[servers.<name>]`, the
+connections of [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)) serves one inbox
+on its `GET /api/v1/inbox`: its own items and every connected server's.
+
+- **Reading.** The daemon reads each server's `GET /api/v1/inbox` with the
+  credential it already uses for that server's sessions, and nothing else of
+  the server's: the merge is computed from the served items.
+- **Tagging.** An item from a server carries `server` (the `[servers.<name>]`
+  name); a local item has none. The pair (`server`, `id`) identifies the item,
+  since ids are unique only on their own server.
+- **Order.** The stake that ranks items within a level never leaves a server
+  (it is not part of the response), so the merged order cannot be recomputed
+  from scratch. It is a merge of the servers' lists, each already in its
+  server's order: repeatedly take the best of the lists' first items, by rules
+  1 to 4 and 6 of [Order](#order) as the items show them (`effectivePriority`,
+  `boost` and its `deadline`, `kind`: stopped before async feedback,
+  `enteredAt`), and on a tie the local item, then servers by name.
+  Comparing only the lists' first items keeps each server's order intact and
+  makes the merge well defined (a comparator that mixed "the server's order"
+  for two items of one server with "the older first" across servers could
+  loop). `position` is renumbered over the merged list, and `nextChangeAt` is
+  the earliest of the servers'.
+- **An unreachable server.** Its items are left out and the response lists it
+  in `degraded` (`{ "server": "<name>", "reason": "..." }`), so a client can
+  say that the inbox is incomplete instead of showing the items as answered.
+  The daemon's own items are served whatever the servers do.
+- **Acting on an item.** Opening it, answering it and changing its priority go
+  to its server, as for the server's sessions on the merged session list.
+  As implemented: opening works (the merged session list and the session page
+  serve fleet sessions); a priority change is not yet relayed to the server.
+
 ## Navigation: Prev and Next beside the Bell
 
 ☐ The Input Required Modal is retired. A modal shrinks the screen the operator
@@ -448,7 +491,11 @@ Instead, the header carries two buttons immediately beside the notifications ico
 
 - **Next** opens the top item of the selector's order (excluding the one on screen)
   on its own page: the task-details page of the waiting session, focused on the
-  waiting session and scrolled to the question card; or, for an async feedback
+  waiting session and scrolled to the question card in the Activity view (a coding
+  session opens on its Terminal, where the agent's own TUI shows the question and
+  takes the answer; see
+  [TDP-AREQ4](WebUI-Task-Details-Page.md#tdp-areq4-no-instructions-card-under-the-terminal));
+  or, for an async feedback
   request with prepared content, the feedback request screen
   ([Agent-Feedback.md](Agent-Feedback.md)).
 - **Prev** walks back through the items visited in this inbox session, as before.

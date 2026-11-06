@@ -6,7 +6,7 @@
 
 The operator uses the hub WebUI on the real fleet and judged the task details
 page "very user-unfriendly". This spec turns their feedback into numbered
-requirements (`TDP-AREQ1` to `TDP-AREQ15`), each with a design and an observable
+requirements (`TDP-AREQ1` to `TDP-AREQ16`), each with a design and an observable
 check, so a reviewer can tell from a test whether it holds. The quoted words
 are the operator's, verbatim. The Storybook design the operator made in April
 2026 (`Pages.stories.tsx` `TaskDetailsPage` at `c82ebc612f1`, plus the
@@ -18,24 +18,30 @@ terminal sizing rule belong to the terminal work. The inbox selector and the
 Prev/Next strip belong to the inbox work. This spec states only what it needs
 from them (TDP-AREQ1).
 
-## Header model (shared by TDP-AREQ2, 5, 6, 8)
+## Header model (shared by TDP-AREQ2, 5, 6, 8, 9)
 
-One header row, left to right:
+The header has two rows: one row of controls and, under it, a separate wrapping
+row for secondary chips and actions. The row of controls, left to right:
 
-| Slot | Content                                                          | Source                           |
-| ---- | ---------------------------------------------------------------- | -------------------------------- |
-| 1    | Left sidebar toggle                                              | `TaskDetailsSidebarToggleButton` |
-| 2    | Hamburger menu (`HamburgerMenu`)                                 | nav registry                     |
-| 3    | Priority light (`PriorityLight`)                                 | `task.priority`                  |
-| 4    | `SessionBreadcrumbs`: task title, fork name, progress, live pill | existing                         |
-| 5    | Status chips (prevented halts, recorded changes)                 | existing `TaskHealthChips`       |
-| 6    | Inbox indicator, search                                          | existing                         |
-| 7    | Right sidebar toggle                                             | `TaskDetailsSidebarToggleButton` |
+| Slot | Content                                                          | Source                            |
+| ---- | ---------------------------------------------------------------- | --------------------------------- |
+| 1    | Left sidebar toggle                                              | `TaskDetailsSidebarToggleButton`  |
+| 2    | Hamburger menu (`HamburgerMenu`)                                 | nav registry                      |
+| 3    | Priority light (`TaskPriorityLight`)                             | inbox context, `task.priority`    |
+| 4    | `SessionBreadcrumbs`: task title, fork name, progress, live pill | existing, with no workspace crumb |
+| 5    | Inbox controls (Prev, bell, Next), semantic search               | `InboxNavigation`, existing       |
+| 6    | Right sidebar toggle                                             | `TaskDetailsSidebarToggleButton`  |
+
+The info row (`task-details-header-info`) holds the agent badge, the health
+chips, the pending-feedback badge, the starting-point, maintenance and image
+cleanup chips, the session and branch selectors, Share, Open in IDE, export
+and the LLM traffic link. It is a separate wrapping row, so a chip can never be
+painted over the breadcrumb, whatever the width.
 
 The app layout (`routes/(app).tsx`) renders the global `Navbar` on every route
-except the task details route, which supplies the row above. The row is a
+except `/tasks/<id>`, which supplies the header above. The row of controls is a
 single flex line: slot 4 is the only `flex-1 min-w-0` element and truncates
-first; slots 5 to 7 keep their natural width and never paint over slot 4.
+first; the other slots keep their natural width and never paint over slot 4.
 
 ### TDP-AREQ1: Next is a visibility swap
 
@@ -59,12 +65,35 @@ only changes which item is visible.
   mark. When the selector re-ranks, the entry that is no longer next is
   evicted and its follower closed; the new next warms. An entry attaches its
   terminal without sending a resize (the terminal sizing rule stands).
+  Two details the first slice settled. The inbox moves its own answers on
+  before the route reaches the item Next opens (the item is neither next nor
+  previous for a moment), so the inbox also names the item it is opening and the
+  cache keeps that entry until the route arrives; otherwise the warm page would
+  be dropped just before it is needed. The page of the item on screen is
+  `active`: a warm page binds no window shortcut (Ctrl+M, Esc, the priority
+  keys), makes no inbox "seen" mark and neither reads nor writes the URL's
+  query. A warm page whose view is the terminal keeps its terminal attached as a
+  follower (it draws what the agent prints, forwards no keystroke, takes no
+  focus and reports no size), so switching to it is instant; showing it enables
+  input on the same terminal and socket.
 - _Observed:_ a component test drives the cache with a fake selector and
   asserts the DOM (one visible, the others `hidden`+`inert`), that keystrokes
   to a warm terminal are dropped and that eviction closes the follower. A
   Playwright test against an isolated hub clicks Next with the network blocked
   after warm-up and asserts the new item is visible within one animation frame
   and no request is issued on the click path.
+
+- _Failure isolation_ (added 2026-11-06 after the operator's "Something went wrong /
+  Stale read from <Show>." on the live hub): an error in one page never reaches
+  the app's boundary. Each kept page sits in its own error boundary; the first
+  failure builds the page again by itself (the viewer sees the loading shell),
+  a second shows that page's "This page could not be shown" with **Try again**.
+  The accessor of a non-keyed `<Show>` throws once its condition is false,
+  and under a router transition a computation can read it in that window; the
+  task page's accessor-style `<Show>` children therefore use `Present`
+  (`components/common/Present`), whose accessor answers the last present value
+  instead of throwing. The crash was not reproduced in jsdom or by webui-qa on
+  the hub, so the guard is by construction, with tests of both parts.
 
 ### TDP-AREQ2: One top bar, one breadcrumb
 
@@ -120,6 +149,19 @@ In the Terminal view the Instructions Card is not rendered.
   test id is absent in Terminal and present with the same draft in Activity.
   A Playwright test checks the terminal element's bottom edge reaches the
   footer edge.
+- _Questions:_ the Terminal is the default view of every coding session, a
+  session that waits on a question included (decided 2026-11-05 by the manager:
+  "keep Terminal as the default, questions included"). With the terminal
+  displayed the agent's native TUI owns input, its own question menu or input
+  box, so a question is answered in the terminal and the page makes no special
+  case that opens on Activity for a waiting session. The structured question
+  card lives in the Activity view and is there when the viewer chooses it. If the
+  operator later wants waiting questions to open on Activity, it is a one-line
+  change of the default in `centerViewFor` (`viewmodel/center-view-vm.ts`).
+  _Observed:_ a Playwright test against a real daemon and a real session on a
+  PTY: the page opens on the Terminal without a click, a stand-in agent asks its
+  question in its TUI, the answer is typed into the terminal and the agent
+  receives it, and the Instructions Card offers no second input.
 
 ### TDP-AREQ5: Priority is a light with a menu in the top bar
 
@@ -134,8 +176,9 @@ level and opens a menu to change it.
   on it brings a menu to set the priority. This can be just in front of the
   task name in the top bar."
 - _Design:_ `PriorityLight` takes `priority` (`low | normal | high | urgent`)
-  and `onChange`. A pure function `priorityLight(level)` returns lit chevron
-  count (`normal` 0 lit with a dim base mark, `low` 1 dim, `high` 2, `urgent` 3) and the tone, reusing the inbox chip tones. The button has
+  and `onChange`. A pure function `priorityLight(level)` returns the lit chevron
+  count (three chevrons are always drawn; `urgent` lights three, `high` two,
+  `normal` one, `low` none) and a tone with a glow. The button has
   `aria-haspopup="menu"`, `aria-label="Priority: <level>"`; the menu has one
   `menuitemradio` per level, the current one `aria-checked`. Choosing calls the
   existing priority API and updates optimistically, reverting on error with the
@@ -256,10 +299,10 @@ from 360 px up.
 
 - _Rationale:_ the operator reported that in the Storybook Pages task-details
   story "the top bar's status chips overlap the breadcrumb text."
-- _Design:_ the header is one flex row (Header model). Slot 4 has `min-w-0`
-  and truncates; the status chips (slot 5) are `flex-none` and collapse to
-  icon-only below `lg`, and wrap under the breadcrumb below `sm`. No absolute
-  positioning in the row.
+- _Design:_ the header has a row of controls and a separate info row (Header
+  model). Slot 4 of the first row has `min-w-0` and truncates; every chip lives
+  in the info row, which wraps, so none can overlap the breadcrumb. No absolute
+  positioning in either row.
 - _Observed:_ a Playwright test opens both the Pages story and the live route
   at widths 360, 768, 1280 and 1920, collects `getBoundingClientRect` of every
   direct header child and the breadcrumb text node, and asserts pairwise
@@ -285,7 +328,21 @@ terminal grid is clipped, covered or scrolled out of view.
   it; that rule (fixed monospace font, grid is the minimum over the active
   viewers) decides the grid, and this requirement only demands that the pane
   never be larger than its column and the grid never be larger than the pane.
-  The agent's PTY is not resized by a sidebar toggle. The terminal work owns
+  The font is fixed at 13 px and the browser never scales it (operator,
+  2026-11-05: "the browser should not scale the font. The browser should
+  compute effective size by keeping the fonts at a fixed size, like a real
+  terminal"). On every resize of the pane the panel counts the whole cells the
+  pane's content box holds (`viewerGridForPane` in `lib/terminal-layout.ts`) and
+  reports them as this viewer's size through `onViewerSize`, which the page
+  ViewModel exposes as `terminalViewerSize`. A pane with no size (hidden, a warm
+  page) reports nothing. The terminal work's rule sizes the agent's PTY as the
+  minimum over the active viewers; this page never sends a resize for a sidebar
+  toggle. The same grid goes to the server as this viewer's report on the
+  terminal socket (`{"type":"viewer","cols","rows","active"}`,
+  [WebUI-Terminal-Size.md](WebUI-Terminal-Size.md) TSIZE-AREQ2); a warm page's
+  terminal reports itself inactive, so it never sizes the PTY. The pane declares no minimum width: the old minimum, the grid's
+  natural width, pushed the pane past its column when a sidebar opened and hid
+  its right part. The agent's PTY is not resized by a sidebar toggle. The terminal work owns
   the grid computation; this spec owns the pane contract.
 - _Observed:_ a Playwright test attaches a terminal to an isolated session
   with a known screen, toggles each sidebar and asserts after each toggle that
@@ -408,6 +465,19 @@ stores, above all the sessions list, alive.
   navigation in total, no aborted list read caused by navigation, and the full
   list in the sidebar on the first frame after each press.
 
+_The page never waits on the session list._ A standalone session route reads
+the session list only to draw the session's descendants (the session selector
+and the leaf to focus). That read is not on the path to the first render: the
+page renders from `GET /sessions/{id}` alone, and the list fills the
+descendants in when it returns. On macOS the 200-session list took 9.4 s
+(the daemon ran `ps` once per session; fixed daemon-side) while the session
+arrived in 0.2 s, and the page showed nothing meanwhile. Observed: a component
+test holds the list read open and asserts the header is on screen, then
+releases it and asserts the page did not blank. When the session has
+descendants, the late list moves focus to the leaf, as it always did, but now
+behind the page that is already shown; a refetch of the task's sessions keeps
+the graph already drawn while the list is read again.
+
 ### TDP-AREQ15: No infinite animation runs while the terminal is shown
 
 ☐ Planned (the page's own animations are stopped; the terminal cursor is the
@@ -446,6 +516,44 @@ animation, so a typed key is echoed in the DOM without waiting for the next
   15 ms. The bench needs a built `ah`, Chromium and a hub, so it runs in the
   terminal work's bench job, not in the unit suite.
 
+### TDP-AREQ16: Switching the center view leaves the sidebars alone
+
+☐ Planned (operator decision of 2026-11-06).
+
+The operator: "Switching between 'Activity' and 'Terminal' doesn't preserve the
+state of the changes sidebar. I'm switching just the central column, so the
+sidebar should stay in its current state."
+
+Switching Activity and Terminal changes the center column and nothing else. The
+sidebars (the changes/files panel and the task list) keep their open or closed
+state, their width, the selected file, the open read-only file and the scroll
+position of their lists across the switch. The state lives in the page
+ViewModel, and the switch does not write to it. Nothing the sidebars show is
+fetched again by a switch.
+
+- _Supersedes:_ the 2026-11-04 amendment of [WebUI-PRD.md](WebUI-PRD.md) ("View
+  switch") and TDP-AREQ11's silence on sidebars, which let Terminal collapse the
+  files sidebar to widen the center column and restore it on the way back. That
+  collapse is removed. The terminal pane follows its column at the fixed font
+  (TDP-AREQ10), so a narrow column letterboxes or scrolls the grid and does not
+  close the sidebar.
+- _Design:_ `applyCenterView` changes `centerView` only. The files visibility
+  it saved and restored (`filesVisibleBeforeTerminal`) and its
+  `setFilesVisible` calls go. The sidebar panel is still unmounted when hidden
+  (the shared shell's `Show`), which is a deliberate toggle by the viewer and
+  not a side effect of the switch.
+- _Observed:_ a page ViewModel test
+  (`task-details-sidebar-state.test.tsx`) opens a read-only file in the files
+  sidebar, switches to Terminal, back to Activity and to Terminal again, and
+  asserts that the files panel is still visible and the opened file is the same
+  object. A second test counts the API calls the switches make, after checking
+  that the recorder saw the page's own loading calls, and expects none except
+  the terminal socket URL. A route test (`task-details-terminal-switch.test.tsx`)
+  checks that the files panel is still in the DOM after the switch to Terminal.
+  A Playwright test through the UI on the hub is planned and not yet written
+  (milestone M2 in
+  [`2026-11-06-WebUI-Task-Page-Perf.milestones.org`](../milestones/2026-11-06-WebUI-Task-Page-Perf.milestones.org)).
+
 ## Re-evaluation against the story design (2026-11-05)
 
 The operator prefers the Storybook page designs and asked that the page View
@@ -454,16 +562,22 @@ and ViewModel be shared by production and Storybook
 WTA-AREQ3 to WTA-AREQ9). What the `Pages/TaskDetailsPage` story already shows,
 checked in `stories/Pages.stories.tsx` on 2026-11-05:
 
-| Requirement                            | In the story today                                                          | Status after adoption                                                            |
-| -------------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------- |
-| TDP-AREQ2 one top bar                  | One header row: toggle, account menu, one breadcrumb, inbox, search, toggle | Closed by adopting the story header in the shared View                           |
-| TDP-AREQ3 story is reference           | It is the reference                                                         | Closed by WTA-AREQ8 (the story becomes the production View)                      |
-| TDP-AREQ6, 8 menu                      | No hamburger; the account menu holds account items                          | Open: the hamburger menu (built) joins the shared header                         |
-| TDP-AREQ9 chip overlap                 | The overlap is in the story itself (the operator saw it)                    | Open: the fix lands once, in the shared header; its test runs on the story too   |
-| TDP-AREQ5 priority light               | No priority control at all                                                  | Open                                                                             |
-| TDP-AREQ7 activity strip               | No timeline scrubber in the page story                                      | Open                                                                             |
-| TDP-AREQ4, 10, 11 terminal             | No terminal in the page story                                               | Open: built in the live page (AREQ4 and AREQ11 done), moved into the shared View |
-| TDP-AREQ1, 12, 13, 14 Next and sidebar | No inbox strip, Next or live session list                                   | Open: live behaviour, built in the shared View's ViewModel                       |
+| Requirement                                         | In the story on 2026-11-05          | Status on 2026-11-06                                                                                                                                                                                 |
+| --------------------------------------------------- | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| TDP-AREQ1 instant Next                              | No inbox strip or Next              | **Closed.** Warm pages, hidden and inert, mounted beside the page on screen; passes in a real browser (one frame, no request, same element). The warm terminal follows and takes input when shown    |
+| TDP-AREQ2 one top bar                               | One header row                      | **Closed.** One control row and one info row, one breadcrumb, no global navbar on the page                                                                                                           |
+| TDP-AREQ3 story is the reference                    | It is the reference                 | **Closed.** The story renders the production View; a parity test fails if they differ                                                                                                                |
+| TDP-AREQ4 no card under the terminal                | No terminal                         | **Closed.** The card is hidden and inert in Terminal and back in Activity, a question is answered in the terminal, and the terminal's bottom edge is the footer's top edge (real daemon)             |
+| TDP-AREQ5 priority light                            | No priority control                 | **Closed.** The light, its menu and the keys 1 to 4 are in the shared header                                                                                                                         |
+| TDP-AREQ6, 8 menu                                   | No hamburger                        | **Closed.** The hamburger menu holds every destination in the shared header; the portal navigation spec follows it                                                                                   |
+| TDP-AREQ7 activity strip                            | No timeline scrubber                | **Open.** Not started: the idle spans, the nearest-event lookup and the popup                                                                                                                        |
+| TDP-AREQ9 chip overlap                              | The overlap was in the story itself | **Closed.** No header control overlaps at 360, 768, 1280 and 1920 px, checked on the story in a real browser                                                                                         |
+| TDP-AREQ10 sidebars and the terminal                | No terminal                         | **Closed.** The font is fixed, the pane follows its column, the viewer's cols by rows are reported; checked on a real session                                                                        |
+| TDP-AREQ11 view switch                              | No terminal                         | **Closed.** Same xterm, socket and timeline nodes in a component test, and in a real browser three round trips create no WebSocket and bring back the same nodes                                     |
+| TDP-AREQ12 sessions list never empties              | No live session list                | **Closed.** The last good list survives refused and failed reads with a stale notice and Retry (component tests), and after fifty rapid Next presses the sidebar still lists its sessions (real app) |
+| TDP-AREQ13 highlight follows the route              | No live session list                | **Closed.** The highlight is derived from the route parameter and moves with it (component test); after fifty presses the current item is the one the URL names (real app)                           |
+| TDP-AREQ14 Next is a route change                   | No Next                             | **Closed.** Next is a client-side route change: forty presses are one document load, checked in a real app                                                                                           |
+| TDP-AREQ15 no infinite animation under the terminal | No terminal                         | **Open.** The scoped CSS rule is in; the terminal cursor blink and the bench job with the 15 ms budget are the terminal work's                                                                       |
 
 So adoption closes the header composition (`AREQ2`, `AREQ3`) and removes the
 second implementation that let the designs drift; everything the story does not

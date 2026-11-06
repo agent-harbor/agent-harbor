@@ -1,0 +1,28 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: subagent_finishes_and_resumes
+agent: claude-code
+description: >-
+  A background sub-agent finishes and its notification resumes the main agent
+  with no operator input. SubagentStop alone ends nothing: the notification
+  carries the task's id. No step of the wait asks the operator for anything.
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - transcript: { asyncAgentLaunched: { agentId: a1, description: Fix the build } }
+    expect: { state: working, subAgents: 1 }
+  - hook: Stop
+    expect: { state: waiting_on_background, needsInput: false, subAgents: 1 }
+  - hook: SubagentStop
+    expect: { state: waiting_on_background, needsInput: false, subAgents: 1 }
+  - transcript: { taskNotification: { taskId: a1, status: completed } }
+    expect: { state: waiting_on_background, needsInput: false, subAgents: 0, queuedInput: 1 }
+  - transcript: { dequeue: { reason: delivered_to_agent } }
+    expect: { state: working, needsInput: false }
+  - transcript: { userPrompt: { origin: task-notification } }
+    expect: { state: working, needsInput: false }
+  - transcript: { assistantText: { text: The sub-agent fixed the build. } }
+    expect: { state: working }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true, checkpoint: true }

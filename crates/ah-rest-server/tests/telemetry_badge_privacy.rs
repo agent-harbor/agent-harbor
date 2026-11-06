@@ -1,0 +1,541 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Public-Telemetry-Badges privacy verification.
+//!
+//! **M2** — `test_telemetry_badge_config_default_off_and_category_redaction`:
+//! the server's badge service layer (`ah_rest_server::telemetry_badges`) over
+//! the production stores, with nothing mocked: a real migrated SQLite
+//! database behind the real [`DatabaseSessionStore`]; a task created by user
+//! `alice` through the real `TaskStore`, whose sessions are inserted bound to
+//! it exactly as the task handler binds them; recorded events added through
+//! `add_session_event` into the durable `session_events` log (built with the
+//! executor-side builders of `ah-badge-attribution` and the contract's
+//! constructors). The badge config is saved through
+//! `save_telemetry_badge_config`, the call `PUT
+//! /api/v1/user/telemetry-badge-config` (M4) will make.
+//!
+//! It proves: an unsaved config is disabled and exposes nothing; enabling with
+//! every category on exposes each; turning one flag off masks exactly that
+//! category; the rollup is materialized once per 5-minute bucket and a config
+//! save invalidates it immediately; another user's session counts nowhere;
+//! and the public output carries no fingerprint, commit id or session id.
+//!
+//! The test log is written under the temporary directory and its path is
+//! printed only when an assertion fails.
+
+use ah_analytics::PublicBadgeRollup;
+use ah_badge_attribution::{
+    CommitStats, Inventory, PullRequestAttribution, RepoFingerprints, commit_event,
+    commit_patch_id_event, inventory_event, pull_request_event,
+};
+use ah_domain_types::telemetry_badge::{
+    BadgeWindow, TelemetryBadgeConfig, TelemetryBadgeVisibility,
+};
+use ah_local_db::{
+    BadgeUserRollupStore, CreateTaskParams, Database, TaskId, TaskStore, TenantContext,
+};
+use ah_rest_api_contract::{
+    BadgeForgeKind, BadgePullRequestState, CreateTaskRequest, DeepResearchProvider, SessionEvent,
+    SessionLlmRequestEvent, SessionStatus, TokenUsage, TokenUsageSource,
+};
+use ah_rest_server::models::{DatabaseSessionStore, SessionStore};
+use ah_rest_server::telemetry_badges::{
+    public_user_badge_rollup, save_telemetry_badge_config, user_badge_rollup,
+};
+use serde_json::json;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// A 5-minute bucket boundary well after every event below.
+const NOW: u64 = 1_800_000_000;
+const ALICE: &str = "user-alice";
+
+struct TestLog {
+    path: PathBuf,
+    file: std::fs::File,
+}
+
+impl TestLog {
+    fn new(dir: &Path, name: &str) -> Self {
+        let path = dir.join(format!("{name}.log"));
+        let file = std::fs::File::create(&path).expect("test log");
+        Self { path, file }
+    }
+
+    fn line(&mut self, text: impl AsRef<str>) {
+        writeln!(self.file, "{}", text.as_ref()).expect("write log");
+    }
+
+    fn hint(&self) -> String {
+        format!(
+            "log: {} ({} bytes)",
+            self.path.display(),
+            std::fs::metadata(&self.path).map(|m| m.len()).unwrap_or(0)
+        )
+    }
+}
+
+fn request() -> CreateTaskRequest {
+    serde_json::from_value(json!({
+        "prompt": "badge privacy",
+        "repo": { "mode": "none" },
+        "runtime": { "type": "local" },
+        "output": { "format": "text", "flavor": "native" },
+        "agents": [{
+            "agent": { "software": "claude", "version": "latest" },
+            "model": "sonnet",
+            "count": 1,
+        }],
+    }))
+    .expect("request")
+}
+
+fn fingerprints(seed: char) -> RepoFingerprints {
+    RepoFingerprints {
+        repo: std::iter::repeat_n(seed, 64).collect(),
+        project: std::iter::repeat_n('f', 64).collect(),
+    }
+}
+
+fn commit(id: char, patch: char, lines: (u64, u64)) -> CommitStats {
+    CommitStats {
+        sha: std::iter::repeat_n(id, 40).collect(),
+        parents: vec!["0".repeat(40)],
+        authored_at: "2027-01-15T08:00:00Z".to_string(),
+        committed_at: 0,
+        lines_added: lines.0,
+        lines_removed: lines.1,
+        doc_lines_delta: 0,
+        patch_id_sha256: Some(std::iter::repeat_n(patch, 64).collect()),
+    }
+}
+
+/// The `SessionGitCommitPatchId` event producers emit after [`commit_event`]'s
+/// event for a commit with a patch.
+fn patch_id_event(
+    session_id: &str,
+    fingerprints: &RepoFingerprints,
+    commit: &CommitStats,
+    at: u64,
+) -> SessionEvent {
+    commit_patch_id_event(session_id, fingerprints, commit, at).expect("the commit has a patch")
+}
+
+fn llm(input: u64, output: u64, cached: u64, at: u64) -> SessionEvent {
+    SessionEvent::LlmRequest(SessionLlmRequestEvent {
+        model: b"claude-opus".to_vec(),
+        message_count: 1,
+        response_summary: Vec::new(),
+        has_tool_calls: false,
+        usage: Some(
+            TokenUsage {
+                source: TokenUsageSource::ProviderReported,
+                input_tokens: Some(input),
+                output_tokens: Some(output),
+                input_cached_tokens: Some(cached),
+                ..TokenUsage::default()
+            }
+            .into(),
+        ),
+        serving_credential_account: None,
+        is_session_tied: true,
+        timestamp: at,
+        capture: None,
+    })
+}
+
+/// A session bound to `task_id` (or to none), inserted as the task handler
+/// inserts one, with `events` added to its durable log.
+async fn session_with_events(
+    store: &DatabaseSessionStore,
+    task_id: Option<&str>,
+    status: SessionStatus,
+    events: impl FnOnce(&str) -> Vec<SessionEvent>,
+) -> String {
+    let template_id = store.create_session(&request()).await.expect("create").pop().expect("id");
+    let mut session = store.get_session(&template_id).await.expect("get").expect("session");
+    let session_id = uuid::Uuid::new_v4().to_string();
+    session.session.id = session_id.clone();
+    session.session.status = status;
+    store
+        .insert_session(session, task_id.map(str::to_string), None)
+        .await
+        .expect("insert bound session");
+    for event in events(&session_id) {
+        store.add_session_event(&session_id, event).await.expect("add event");
+    }
+    session_id
+}
+
+fn everything_on() -> TelemetryBadgeConfig {
+    TelemetryBadgeConfig {
+        enabled: true,
+        handle: Some("alice".to_string()),
+        visibility: TelemetryBadgeVisibility {
+            expose_project_and_repo_counts: true,
+            expose_token_counts: true,
+            expose_token_breakdown: true,
+            expose_agent_families: true,
+            expose_autonomous_sessions: true,
+            expose_prevented_halts: true,
+            expose_deep_research: true,
+            expose_git_throughput: true,
+            expose_codebase_totals: true,
+        },
+        ..TelemetryBadgeConfig::default()
+    }
+}
+
+/// Which categories a public rollup shows, by the flag that governs each.
+fn visible_categories(public: &PublicBadgeRollup) -> Vec<&'static str> {
+    let window = public.window(BadgeWindow::Days7);
+    let mut shown = Vec::new();
+    for (name, present) in [
+        (
+            "expose_project_and_repo_counts",
+            public.active_projects.is_some(),
+        ),
+        ("expose_token_counts", window.tokens_total.is_some()),
+        ("expose_token_breakdown", window.token_breakdown.is_some()),
+        ("expose_agent_families", window.agent_families.is_some()),
+        (
+            "expose_autonomous_sessions",
+            window.autonomous_sessions.is_some(),
+        ),
+        ("expose_prevented_halts", window.prevented_halts.is_some()),
+        (
+            "expose_deep_research",
+            window.deep_research_briefs.is_some(),
+        ),
+        ("expose_git_throughput", window.git.is_some()),
+        ("expose_codebase_totals", public.codebase.is_some()),
+    ] {
+        if present {
+            shown.push(name);
+        }
+    }
+    shown
+}
+
+#[tokio::test]
+async fn test_telemetry_badge_config_default_off_and_category_redaction() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut log = TestLog::new(
+        dir.path(),
+        "test_telemetry_badge_config_default_off_and_category_redaction",
+    );
+    let database = Arc::new(Database::open_in_memory().await.expect("database"));
+    let store = DatabaseSessionStore::new(Arc::clone(&database));
+    let tenant = TenantContext::default();
+    let task_id = "task-badge-alice";
+    TaskStore::new(database.pool(), &tenant)
+        .create(&CreateTaskParams {
+            id: Some(TaskId(task_id.to_string())),
+            prompt: "badge privacy".to_string(),
+            workspace_path: None,
+            created_by_user_id: Some(ALICE.to_string()),
+        })
+        .await
+        .expect("alice's task");
+
+    let at = NOW - 3_600;
+    let widgets = fingerprints('a');
+    // Alice's first session: two commits, a request, tokens, a recovery, a
+    // brief and the repository's inventory (with a reported test count).
+    let first = session_with_events(&store, Some(task_id), SessionStatus::Completed, |id| {
+        vec![
+            commit_event(id, &widgets, &commit('1', 'd', (10, 2)), at),
+            patch_id_event(id, &widgets, &commit('1', 'd', (10, 2)), at),
+            commit_event(id, &widgets, &commit('2', 'e', (5, 0)), at),
+            patch_id_event(id, &widgets, &commit('2', 'e', (5, 0)), at),
+            pull_request_event(
+                id,
+                &PullRequestAttribution {
+                    repo_fingerprint: widgets.repo.clone(),
+                    forge_kind: BadgeForgeKind::Github,
+                    number: 7,
+                    head_sha: "2".repeat(40),
+                    state: BadgePullRequestState::Opened,
+                },
+                at,
+            ),
+            llm(1_000, 200, 50, at),
+            SessionEvent::anti_halting_resume_confirmed("i-1", "stall", at),
+            SessionEvent::session_deep_research_completed(
+                id,
+                DeepResearchProvider::ClaudeResearch,
+                "b".repeat(64),
+                at,
+            ),
+            inventory_event(
+                id,
+                &widgets.repo,
+                &Inventory {
+                    code_loc: 4_000,
+                    doc_loc: 300,
+                    test_count: Some(120),
+                },
+                at,
+            ),
+        ]
+    })
+    .await;
+    // Alice's second session rebased the first commit (new id, same patch)
+    // and recorded the second again: nothing new counts.
+    let second = session_with_events(&store, Some(task_id), SessionStatus::Running, |id| {
+        vec![
+            commit_event(id, &widgets, &commit('3', 'd', (10, 2)), at + 60),
+            patch_id_event(id, &widgets, &commit('3', 'd', (10, 2)), at + 60),
+            commit_event(id, &widgets, &commit('2', 'e', (5, 0)), at + 60),
+            patch_id_event(id, &widgets, &commit('2', 'e', (5, 0)), at + 60),
+        ]
+    })
+    .await;
+    // Someone else's session (no owning user): counts for nobody.
+    let foreign = session_with_events(&store, None, SessionStatus::Completed, |id| {
+        vec![
+            commit_event(id, &fingerprints('c'), &commit('9', 'c', (999, 999)), at),
+            patch_id_event(id, &fingerprints('c'), &commit('9', 'c', (999, 999)), at),
+            llm(77_777, 0, 0, at),
+        ]
+    })
+    .await;
+    log.line(format!(
+        "sessions: first={first} second={second} foreign={foreign}"
+    ));
+
+    // ── default off: nothing is exposed, nothing is even computed ──
+    assert_eq!(
+        public_user_badge_rollup(&database, &store, ALICE, NOW).await.expect("public"),
+        None,
+        "an unsaved config is disabled; {}",
+        log.hint()
+    );
+    let rollups = BadgeUserRollupStore::new(database.pool());
+    assert_eq!(
+        rollups.get(ALICE).await.expect("get"),
+        None,
+        "a disabled badge materializes nothing"
+    );
+
+    // ── the unredacted rollup ──
+    let rollup = user_badge_rollup(&database, &store, ALICE, NOW + 10).await.expect("rollup");
+    log.line(format!("rollup: {rollup:#?}"));
+    let week = rollup.window(BadgeWindow::Days7);
+    assert_eq!(
+        week.git.commits,
+        2,
+        "the rebased commit counted once; {}",
+        log.hint()
+    );
+    assert_eq!((week.git.lines_added, week.git.lines_removed), (15, 2));
+    assert_eq!(week.git.pull_requests_opened, 1);
+    assert_eq!(
+        (week.tokens.input, week.tokens.output, week.tokens.cached),
+        (1_000, 200, 50)
+    );
+    assert_eq!(week.agent_families, vec!["Claude Code".to_string()]);
+    assert_eq!(week.autonomous_sessions, 2, "one completed, one running");
+    assert_eq!(week.prevented_halts, 1);
+    assert_eq!(week.deep_research_briefs, 1);
+    assert_eq!(rollup.codebase.code_loc, 4_000);
+    assert_eq!(
+        rollup.codebase.tests.map(|t| (t.count, t.partial)),
+        Some((120, false))
+    );
+    assert_eq!((rollup.active_repos, rollup.active_projects), (1, 1));
+    assert_eq!(rollup.evaluated_at, NOW, "evaluated at the bucket start");
+    let stored = rollups.get(ALICE).await.expect("get").expect("materialized");
+    assert_eq!((stored.bucket_start, stored.config_revision), (NOW, 0));
+
+    // ── materialized per bucket, invalidated by a config save ──
+    store
+        .add_session_event(&second, llm(5, 0, 0, at + 120))
+        .await
+        .expect("late event");
+    let cached = user_badge_rollup(&database, &store, ALICE, NOW + 200).await.expect("cached");
+    assert_eq!(
+        cached, rollup,
+        "the same bucket is served from the materialized row"
+    );
+    let revision = save_telemetry_badge_config(&database, ALICE, &everything_on())
+        .await
+        .expect("save");
+    assert_eq!(revision, 1);
+    assert_eq!(
+        rollups.get(ALICE).await.expect("get"),
+        None,
+        "the save invalidated it at once"
+    );
+    let fresh = user_badge_rollup(&database, &store, ALICE, NOW + 210).await.expect("fresh");
+    assert_eq!(
+        fresh.window(BadgeWindow::Days7).tokens.input,
+        1_005,
+        "recomputed after the save"
+    );
+
+    // ── everything on: every category is exposed ──
+    let public = public_user_badge_rollup(&database, &store, ALICE, NOW + 220)
+        .await
+        .expect("public")
+        .expect("enabled");
+    let all_flags = visible_categories(&public);
+    assert_eq!(all_flags.len(), 9, "every category; {}", log.hint());
+    let json = serde_json::to_string(&public).expect("json");
+    log.line(format!("public: {json}"));
+    for secret in [
+        widgets.repo.as_str(),
+        widgets.project.as_str(),
+        &"1".repeat(40),
+        &"3".repeat(40),
+        first.as_str(),
+        second.as_str(),
+        foreign.as_str(),
+        ALICE,
+    ] {
+        assert!(
+            !json.contains(secret),
+            "the public rollup leaks {secret}; {}",
+            log.hint()
+        );
+    }
+
+    // ── each flag off alone masks exactly its category ──
+    type Clear = fn(&mut TelemetryBadgeVisibility);
+    let flags: [(&str, Clear); 9] = [
+        ("expose_project_and_repo_counts", |v| {
+            v.expose_project_and_repo_counts = false
+        }),
+        ("expose_token_counts", |v| v.expose_token_counts = false),
+        ("expose_token_breakdown", |v| {
+            v.expose_token_breakdown = false
+        }),
+        ("expose_agent_families", |v| v.expose_agent_families = false),
+        ("expose_autonomous_sessions", |v| {
+            v.expose_autonomous_sessions = false
+        }),
+        ("expose_prevented_halts", |v| {
+            v.expose_prevented_halts = false
+        }),
+        ("expose_deep_research", |v| v.expose_deep_research = false),
+        ("expose_git_throughput", |v| v.expose_git_throughput = false),
+        ("expose_codebase_totals", |v| {
+            v.expose_codebase_totals = false
+        }),
+    ];
+    for (flag, clear) in flags {
+        let mut config = everything_on();
+        clear(&mut config.visibility);
+        save_telemetry_badge_config(&database, ALICE, &config).await.expect("save");
+        let public = public_user_badge_rollup(&database, &store, ALICE, NOW + 230)
+            .await
+            .expect("public")
+            .expect("still enabled");
+        let mut expected: Vec<&str> = all_flags.iter().copied().filter(|f| *f != flag).collect();
+        // The token split sums to the total, so hiding the total hides it too.
+        if flag == "expose_token_counts" {
+            expected.retain(|f| *f != "expose_token_breakdown");
+        }
+        assert_eq!(
+            visible_categories(&public),
+            expected,
+            "turning {flag} off; {}",
+            log.hint()
+        );
+        // The categories still shown keep their numbers.
+        if flag != "expose_git_throughput" {
+            assert_eq!(public.days_7.git.map(|git| git.commits), Some(2), "{flag}");
+        }
+    }
+
+    // ── disabling again hides everything ──
+    save_telemetry_badge_config(
+        &database,
+        ALICE,
+        &TelemetryBadgeConfig {
+            enabled: false,
+            ..everything_on()
+        },
+    )
+    .await
+    .expect("disable");
+    assert_eq!(
+        public_user_badge_rollup(&database, &store, ALICE, NOW + 240)
+            .await
+            .expect("public"),
+        None
+    );
+}
+
+/// `GET /api/v1/analytics` replays the badge derivations (M2 registers them):
+/// over the real bound server (`RestHarness`, single-user SQLite), a session's
+/// attributed commits, lines and briefs appear as its session-tier counters,
+/// deduplicated within the session, and a frame attributed to another
+/// session does not.
+#[tokio::test]
+async fn analytics_endpoint_counts_a_session_s_badge_attribution() {
+    use ah_rest_server::test_harness::rest_harness::RestHarness;
+    use ah_rest_server::test_harness::test_controller::TestTaskController;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut log = TestLog::new(
+        dir.path(),
+        "analytics_endpoint_counts_a_session_s_badge_attribution",
+    );
+    let harness = RestHarness::start(Arc::new(TestTaskController::new())).await;
+    let store = harness.session_store.as_ref();
+    let widgets = fingerprints('a');
+    let at = NOW - 60;
+    let session_id = session_with_events(store, None, SessionStatus::Completed, |id| {
+        vec![
+            commit_event(id, &widgets, &commit('1', 'd', (10, 2)), at),
+            patch_id_event(id, &widgets, &commit('1', 'd', (10, 2)), at),
+            // The command trace and the finalization both recorded it.
+            commit_event(id, &widgets, &commit('1', 'd', (10, 2)), at + 1),
+            patch_id_event(id, &widgets, &commit('1', 'd', (10, 2)), at + 1),
+            commit_event("another-session", &widgets, &commit('2', 'e', (99, 99)), at),
+            patch_id_event("another-session", &widgets, &commit('2', 'e', (99, 99)), at),
+            SessionEvent::session_deep_research_completed(
+                id,
+                DeepResearchProvider::Perplexity,
+                "b".repeat(64),
+                at,
+            ),
+        ]
+    })
+    .await;
+    let response = reqwest::Client::new()
+        .get(format!("{}/api/v1/analytics", harness.rest_url))
+        .query(&[("scope", "session"), ("id", session_id.as_str())])
+        .send()
+        .await
+        .expect("request");
+    assert!(
+        response.status().is_success(),
+        "status {}",
+        response.status()
+    );
+    let body: serde_json::Value = response.json().await.expect("json");
+    log.line(format!("analytics: {body:#}"));
+    let counter = |metric: &str| -> u64 {
+        body["counters"]
+            .as_array()
+            .expect("counters")
+            .iter()
+            .filter(|c| c["metric"] == metric)
+            .filter_map(|c| c["value"].as_u64())
+            .sum()
+    };
+    assert_eq!(
+        counter("session_commits"),
+        1,
+        "once per session; {}",
+        log.hint()
+    );
+    assert_eq!(counter("lines_added"), 10, "{}", log.hint());
+    assert_eq!(counter("lines_removed"), 2, "{}", log.hint());
+    assert_eq!(counter("deep_research_briefs"), 1, "{}", log.hint());
+    harness.shutdown();
+}

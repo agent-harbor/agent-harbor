@@ -30,6 +30,10 @@
 //!   recorder's), Enter and C-m as CR, Down, Alt+x, Ctrl-C and a bracketed
 //!   multi-line paste; leader F10 ends the session and neither key is
 //!   written to the agent.
+//! * `recorder_forwards_a_typed_burst_in_one_write`: a note typed in one
+//!   burst (`send-keys -l`) reaches the agent in one write, and the Enter
+//!   pressed 0.3 s later in a read of its own (§4.1 "Input keeps the pieces
+//!   the terminal sent").
 //! * `recorder_live_view_switches_to_agent_activity_and_back`: the live
 //!   viewer's status row offers "Switch to AH TUI" and names the leader;
 //!   leader F4 flips to the Agent Activity view (" F4 Switch to Claude TUI ")
@@ -1421,6 +1425,111 @@ fn recorder_question_mark_mid_prompt_reaches_the_agent() {
     );
     tmux.keys(&["c"]);
     wait_for_bytes(&bytes, &mut log, "a b ? c", "61 62 3f 63 ");
+    tmux.keys(&[LEADER, "F10"]);
+    tmux.wait_for(&mut log, "leader F10 closes the recorder", |screen| {
+        screen.contains("AH-EXITED")
+    });
+}
+
+/// A stand-in agent that logs the pieces its input arrives in: every read(2)
+/// of its terminal is one line of `$UXFIX_BYTES`, the bytes it returned as
+/// two hex digits each. `dd count=1` is exactly one read.
+const READ_LOGGER: &str = r#"#!/usr/bin/env bash
+printf '\033[?2004h'
+echo "BYTE-LOGGER READY"
+stty raw -echo
+while true; do
+  r=$(dd bs=65536 count=1 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
+  [ -n "$r" ] || break
+  printf '%s\n' "$r" >> "$UXFIX_BYTES"
+done
+"#;
+
+/// The note the fleet's `fleet-campaign send` types into a manager's pane:
+/// several lines, about 1.4 KiB, typed with `tmux send-keys -l`.
+fn typed_note() -> String {
+    let line = "Operator note: continue with the trial; file the daemon issue first, \
+                then reproduce it as a scenario before you change any code.";
+    (1..=10).map(|n| format!("{n}. {line}")).collect::<Vec<_>>().join("\n")
+}
+
+/// `specs/ah-agent-record.md` §4.1 "Input keeps the pieces the terminal
+/// sent": a note typed in one burst reaches the agent's PTY in one write, and
+/// the Enter pressed 0.3 s later is a read of its own.
+///
+/// The fleet's `fleet-campaign send` types a note with `tmux send-keys -l`
+/// and presses Enter 0.3 s later. tmux hands the whole note to the pane in
+/// one piece, and a terminal running Claude Code directly gives it one read
+/// for the note and one for the Enter. The recorder wrote one PTY write per
+/// key: the agent read the note in hundreds of pieces, and an agent busy
+/// redrawing after each piece read the Enter together with the note's tail.
+/// Claude Code takes a multi-character read holding a carriage return for a
+/// paste, so the note stayed in its composer with a line break added
+/// (main-manager, 2026-11-06, a 16-hour session whose note took 14 s to
+/// arrive). The test fails on that per-key relay: the note arrives in many
+/// reads, or the Enter shares a read with text.
+///
+/// The stand-in reads promptly, so this pins the recorder's writes, not a
+/// slow agent's reads: an agent that has not read the note before the Enter
+/// is queued gets both in one read, with or without the recorder.
+///
+/// Stand-in, and why: only a program that logs each read(2) shows how the
+/// recorder chunked its writes; no real TUI exposes that.
+#[test]
+fn recorder_forwards_a_typed_burst_in_one_write() {
+    let name = "recorder_forwards_a_typed_burst_in_one_write";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let (tmux, reads) = launch_byte_logger(&world, &mut log, "burst", READ_LOGGER);
+
+    let note = typed_note();
+    // Typed `\n` reaches the agent as LF (Ctrl+J), each other key as itself.
+    let note_hex: String = note.bytes().map(|b| format!("{b:02x}")).collect();
+    tmux.type_text(&note);
+    std::thread::sleep(Duration::from_millis(300));
+    tmux.keys(&["Enter"]);
+
+    let expected = format!("{note_hex}0d");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let pieces: Vec<String> = loop {
+        let pieces: Vec<String> = read_bytes(&reads).lines().map(str::to_owned).collect();
+        if pieces.concat() == expected || Instant::now() > deadline {
+            break pieces;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    log.line(format!(
+        "{} reads, sizes {:?}",
+        pieces.len(),
+        pieces.iter().map(|piece| piece.len() / 2).collect::<Vec<_>>()
+    ));
+    assert_eq!(
+        pieces.concat(),
+        expected,
+        "the agent must receive the typed note and then Enter, in order; log: {}",
+        log.path.display()
+    );
+    assert_eq!(
+        pieces.last().map(String::as_str),
+        Some("0d"),
+        "the Enter pressed 0.3 s after the note must be a read of its own, not part of \
+         the note's tail ({} reads); log: {}",
+        pieces.len(),
+        log.path.display()
+    );
+    // One write for the burst. The terminal reader may hand it over in a few
+    // parts (its read buffer is smaller than the note), never key by key.
+    assert!(
+        pieces.len() <= 4,
+        "the typed note must reach the agent in one piece, not key by key: {} reads; log: {}",
+        pieces.len(),
+        log.path.display()
+    );
+
     tmux.keys(&[LEADER, "F10"]);
     tmux.wait_for(&mut log, "leader F10 closes the recorder", |screen| {
         screen.contains("AH-EXITED")

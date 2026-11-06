@@ -134,6 +134,11 @@ fn initialize_shim() {
         core::initialize_shim_state()
     };
     let _ = SHIM_STATE.set(std::sync::Mutex::new(state.clone()));
+    // Latch the exec-time veto's configuration now, while this process is
+    // the image the loader started: the first exec hook to ask may run in a
+    // child forked from a multithreaded process, which must not initialise
+    // anything (`crate::fork_window`).
+    let _ = crate::exec_veto::config();
 
     // Always honour auto-propagation, including inside Node processes:
     // every subprocess Node spawns is a non-Node tool (shell, jq, …)

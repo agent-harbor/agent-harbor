@@ -1,0 +1,43 @@
+#+TITLE: The agent's output stalls in the LU-M3 test harness: a large filler never finishes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: nixos-ci-bare-001, workspace ~/ah/lu-m3, branch lu-m3 (agents at 2bb9d9714)
+  :area: crates/ah-cli/tests/live_upgrades_m3.rs (late_attach_after_eviction_shows_the_current_screen), the launched agent's output path
+  :routed_to: nixos-ci-bare-002:lu-suite-red
+  :END:
+
+* Observed
+
+  In late_attach_after_eviction_shows_the_current_screen the stand-in agent
+  writes a filler and then touches a marker file. The marker never appears
+  within 120 s, so the test fails with "the agent never finished its filler".
+
+  - A 3000-line =echo= loop (frame-count eviction) does not finish either.
+  - A 5 MiB =x= filler finishes in seconds, but compresses almost entirely on the
+    wire, so it never evicts the backlog. (The backlog cap counts wire bytes.)
+  - An 8 MiB =/dev/urandom | base64= filler (incompressible, so it does evict)
+    does not finish either.
+
+  The same family as the two red tests in
+  issues/2026-11-06-two-live-upgrades-viewer-tests-are-red-after-the-merge.org:
+  the agent's output does not progress through the launch.
+
+* Expected
+
+  The stand-in agent finishes a few thousand writes in well under a second.
+
+* Evidence
+
+  - Failing logs: =late-attach-after-eviction-*.log= under
+    =crates/ah-cli/target/test-logs/live-upgrades-m3/= (session id and agent pid are
+    recorded there).
+  - Backlog cap: =session_socket_max_bytes= is 4 MiB (passthrough_recorder.rs) and the
+    retained frames are wire-framed.
+
+* Cause
+
+  Not known. Not investigated here: routed to lu-suite-red, which has the shim
+  context.

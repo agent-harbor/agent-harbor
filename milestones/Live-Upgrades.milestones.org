@@ -271,7 +271,7 @@
       schedules do not), the restart capture with redaction and draft
       exclusion, and the discrepancy rules (38a57e490). Fed by live signals
       in the items below.
-    - [ ] Wire compatibility across builds (LU-AREQ7): the successor decodes
+    - [X] Wire compatibility across builds (LU-AREQ7): the successor decodes
       every event an older runner sends. Observed 2026-11-04 on gpu-server-001:
       =Failed to decode inner SessionEvent from SessionEventSeq ...
       OffsetSkipsVariableBytes(13)= for an older recorder after a hand-over.
@@ -280,8 +280,17 @@
       Progress: the awaiting-input frame of the older three-field build (the
       gpu-server-001 case) decodes since e3b7735bf; the park and its kind are
       kept locally and only the park goes upstream, so the sequence stays
-      contiguous (=crates/ah-core/tests/awaiting_input_mixed_build.rs=). Open:
-      golden bytes for every other variant the previous pin sends.
+      contiguous (=crates/ah-core/tests/awaiting_input_mixed_build.rs=).
+      Done: =crates/ah-rest-api-contract/tests/session_event_wire_golden.rs=
+      holds the bytes pin 11's own build (efe2c0ec9c0) writes for one sample
+      of every variant, checked in both directions, and
+      =just test-pin-compatibility= runs it with the older-layout decoders and
+      the =ahead= database tests on every pin candidate. Pin 12's review
+      found that 9825f3f6 had reshaped =SessionGitCommitAttributedEvent=, and
+      the golden test fails on that layout;
+      the patch id now travels as the appended =SessionGitCommitPatchId=, and
+      9825f3f6's frames still decode
+      (=crates/ah-core/tests/commit_patch_id_mixed_build.rs=).
     - [ ] =tool_executions= for every agent from the agent's direct command
       relays (background keepers and watchers are recorded but do not block,
       LU-AREQ8).
@@ -316,8 +325,8 @@
 
 ** LU-M6: Agent upgrade policies, version transitions and the restart binary rule
    :PROPERTIES:
-   :status: planned
-   :implementer: a new worker session
+   :status: in_progress
+   :implementer: this session (ah-live-upgrades), as the manager assigned it
    :reviewer: a separate adversarial reviewer session
    :parallel: yes, after LU-M3 and LU-M5
    :depends_on: LU-M3, LU-M5
@@ -330,9 +339,27 @@
 *** Deliverables
     - [ ] Pending-upgrade detection (agent executable), and =runner behind=
       (information only, OD-14).
+      - [X] One launch-resolution table every executor resolves through
+        (=ah_agents::binary_resolver::launch_resolution=,
+        =resolve_agent_binary=), and the same resolution from given inputs
+        for a daemon (=resolve_launch_executable=). Antigravity's entry is
+        its launch's: =AH_ANTIGRAVITY_BINARY= as written, then =PATH=.
+      - [ ] The runner manifest's =agent= object, filled by the launcher
+        (the runner is often handed =ah= itself), with the file identity
+        that tells an in-place install; the manifest at its default path for
+        every recorded session (the launchers pass none today, so only tests
+        and package hooks get one); the daemon's recomputation (on a
+        current-version change and every 10 minutes); and the pending state
+        in =ah upgrade status= and the =UPGRADE= column.
+      - [X] =runner behind= (LU-M7, 6874e72a5).
     - [ ] =[upgrades]= configuration: =agent-policy= (=new-sessions=, the
       default, and =eager=) and =wait-for-background=. No runner policy: an
       Agent Harbor update alone never restarts an agent (OD-14).
+      - [X] The section and its accessors (=ah_config_types::upgrades=), with
+        per-agent =policy=, unknown keys refused, a bad value reported naming
+        its key; =specs/Configuration.md= § =[upgrades]=.
+      - [ ] Read by the daemon and shown by =ah upgrade status=; acted on by
+        the version transitions below.
     - [ ] =PrepareUpgrade=, the native-session-file copy, the
       =RunnerReplacing= fence and input rule, the hand-off file and =--adopt=
       (workspace, sandbox, mounts, account), initial-prompt stripping, the
@@ -389,6 +416,20 @@
       (§ Display). The policy and the agent upgrade state follow LU-M6.
     - [ ] =ah upgrade apply= and =ah upgrade <agent>… [--asap | --now]
       [--no-probe]= (OD-13); the =UPGRADE= column; WebUI and hub fields.
+      - [X] The =UPGRADE= column's =runner behind=: judged by the daemon as
+        =ah upgrade status= judges a runner, carried as =runner_behind= beside
+        =reconnecting= on list and detail responses, printed by =ah
+        session list=, and =--runner-behind= filters every running session
+        on the client.
+      - [X] =ah upgrade apply= step (1): a daemon =behind= (or =unknown=
+        under an installed version) is handed over by repeating the
+        activation the current pointer records, which now records its
+        runtime pin; steps (2) and (3) print =not available in this build=
+        until LU-M4 and LU-M6.
+      - [ ] Steps (2) and (3) of =apply=, =--policy=, the agent forms, the
+        agent upgrade states in the column, =--upgrade-pending=, and the
+        WebUI and hub fields (the hub needs the state uploaded with the
+        session row).
     - [ ] dotfiles: the per-user activation on =home-switch= (once the pin has
       LU-M1 and LU-M2), then =ah upgrade apply=.
     - [ ] The fleet procedure in dotfiles =docs/agent-harbor-deployment.md=.
@@ -404,6 +445,14 @@
       file: crates/ah-server/tests/daemon_restart_adoption.rs
       description: After a hot hand-over, which reconciles nothing, only a session whose recorder process runs reads reconnecting, and it stops once that process exits.
       status: passing (failed with the fix disabled, 2026-11-05)
+    - test_name: session_list_marks_and_filters_the_sessions_whose_runner_is_behind
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
+      description: Against a real daemon and runners, the session whose live reference names a root outside the installed version reads runner_behind on list and detail, ah session list prints runner behind after the status, and --runner-behind lists it alone.
+      status: passing (failed with the fix disabled, 2026-11-06)
+    - test_name: upgrade_apply_hands_an_older_daemon_over_to_the_installed_version
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
+      description: With no daemon apply hands nothing over; a daemon of an older build is handed over by repeating the recorded activation, its pin recorded; a second apply keeps the successor.
+      status: passing (failed with the fix disabled, 2026-11-06)
     - test_name: session_list_and_show_render_a_reconnecting_session
       file: crates/ah-cli/src/session_cmd.rs
       description: ah session list prints reconnecting after the unchanged status and show prints a Recorder: line.

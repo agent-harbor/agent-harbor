@@ -285,6 +285,8 @@ impl EnrollmentAgentArgs {
                     // and checkout id (Local-State-Channels.md § Runtime
                     // endpoints and the handshake).
                     build: Some(ah_domain_types::BuildIdentity::current()),
+                    commit: crate::daemon::own_build_commit(),
+                    log_file: crate::daemon::own_log_file(),
                 };
                 crate::daemon::write_pid_file_atomic(path, &contents).with_context(|| {
                     format!("write enrollment-daemon PID file {}", path.display())

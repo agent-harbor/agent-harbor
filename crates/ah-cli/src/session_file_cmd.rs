@@ -1678,6 +1678,7 @@ fn rest_session_event_to_observed_kind(event: SessionEvent) -> Option<ObservedEv
         | SessionEvent::SessionGitCommitAttributed(_)
         | SessionEvent::SessionPullRequestAttributed(_)
         | SessionEvent::SessionRepoInventorySample(_)
+        | SessionEvent::SessionGitCommitPatchId(_)
         | SessionEvent::SessionDeepResearchCompleted(_) => None,
     }
 }

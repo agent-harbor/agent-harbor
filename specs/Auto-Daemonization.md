@@ -1385,8 +1385,10 @@ through `redact_secrets`.
   Adoption): `session_id`, `stopped_ms_ago`.
 - `upstream_server_reconnect_failed` (WARN) once per failure streak, when
   a server's connection goes down or its first attempt fails: `server`,
-  `failures`, `error`; its repeats at DEBUG, and no periodic re-WARN while
-  the server stays offline. `upstream_server_online` (INFO) when it
+  `failures`, `error`; its repeats at DEBUG, except that while the server
+  stays offline it is warned again at the first failed attempt at least
+  10 minutes (`offline_report_interval`) after the last WARN, with
+  `outage_ms` ([Fleet-Observability.md](Fleet-Observability.md) FOBS-AREQ14). `upstream_server_online` (INFO) when it
   connects: `server`, `protocol`, `recovered` (whether it ends a streak),
   `outage_ms` and `failures`.
 
@@ -1521,6 +1523,11 @@ pre-checked, on one screen ([User-Onboarding.md](User-Onboarding.md)):
 > Adds this computer to your fleet on agent-harbor.com, so you can start and
 > attach to agent sessions here from the web dashboard or from another machine.
 > Only you can do this, until you choose to share the computer with a team.
+
+☐ Planned (MN-Q13, approved 2026-11-03 by Zahary Karadjov): a later onboarding
+step, the one that names the Manager, also offers always-on voice, unchecked
+([User-Onboarding.md → Manager Name and Voice Setup](User-Onboarding.md#manager-name-and-voice-setup)).
+It is not part of this screen, and the two questions above are unchanged.
 
 The second checkbox is the fleet-enrollment mode. Its wording is deliberate and
 worth stating as a requirement rather than leaving to whoever writes the string:

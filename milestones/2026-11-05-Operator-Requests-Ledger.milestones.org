@@ -1,0 +1,215 @@
+#+TITLE: Operator Requests Ledger Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: keep rows current from session reports; push to agents
+  :last_updated: 2026-11-06
+  :current_milestone: LED-M1
+  :executive_summary: 46 operator requests tracked (R1-R46); most still open; see the status table
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: every operator request has an AREQ, a design, a milestone with tests, and an owner
+  :related_specs: specs/Manager-Agent.md
+  :END:
+
+  Ledger of operator requests from the 2026-11-05 campaign. It references specs and owners; it never defines the product.
+
+* Milestones
+
+** LED-M1: Keep the operator-request ledger current
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [ ] every operator request has a row with its owner, spec, AREQ and milestone status
+    - [ ] rows updated from session reports as they land on origin
+
+*** Verification
+    - test_name: ledger_rows_match_session_reports
+      description: each report from a session names a row and a commit that resolves on origin
+      status: pending
+
+
+Ledger of operator requests from the 2026-11-05 campaign. It references specs and
+owners; it never defines the product. Each entry needs an AREQ in a spec, a
+detailed design, a milestone with verification tests, and an owner.
+
+* Process rule (operator decision, 2026-11-05, verbatim)
+
+"When I send you messages, treat them as follow-up work. You must address
+everything I request by adding appropriate AREQs and detailed designs in the
+specs in the most appropriate places. Then you must plan the milestones to
+execute the work with proper verification tests and then dispatch it across
+the fleet."
+
+* Status legend
+
+- =open-gap= :: no AREQ or design found in specs yet.
+- =spec-only= :: spec home exists, but no AREQ with the operator's wording.
+- =in-progress= :: an owner session reports work on a branch.
+- =needs-owner= :: no owner reachable from op-ledger-88; manager must confirm.
+
+* Status table
+
+| # | Request (short)                                  | Spec target                                   | AREQ      | Milestone + tests      | Owner (host:window)                          | Status       |
+|---+--------------------------------------------------+-----------------------------------------------+-----------+------------------------+----------------------------------------------+--------------|
+| R1  | Dashboard lists all =ai --ah-lite= sessions      | specs/WebUI-PRD.md (Dashboard Layout)         | none      | none                   | nixos-ci-bare-003:webui-term                 | open-gap     |
+| R2  | Terminal sizing: min-of-viewers, fixed font      | specs/WebUI-PRD.md (terminal); Terminal-Config.md is test-only | none | none           | nixos-ci-bare-003:webui-term                 | open-gap     |
+| R3  | Unauthenticated → login → original page          | specs/Login-Surface-Lifecycle.md; Email-Login-Link-Forwarding.md | none | none       | nixos-ci-bare-003:webui-term                 | open-gap     |
+| R4  | =ah server set-password= targets hub, =--server=  | specs/CLI/server.md; specs/Self-Hosted-Fleet.md (SETPW-AREQ1–4) | SETPW-AREQ1–4 on origin/agents (spec 2fe02d4d8; server/CLI 1b43c3200): set-password --server/--db-path; open issue 2026-11-06-set-password-writes-beside-the-database-this-shell-resolves (pid file names no database) | server/CLI in 1b43c3200 | nixos-ci-bare-003:webui-signin (split from webui-term) | landed 1f4c04355; issue open |
+| R5  | Hub on port 80/443, nginx, metacraft root CA     | specs/Self-Hosted-Fleet.md §3.3 (durable hub identity) | none | none                  | nixos-ci-bare-003:hub-launch                 | open-gap     |
+| R6  | tmux "AH View" slow start, wrong session         | specs/Terminal-Multiplexers/tmux.md           | none      | none                   | nixos-ci-bare-002:tmux-ah-buttons (dotfiles) | open-gap     |
+| R7  | Traffic viewer empty; retroactive; recording on | specs/LLM-Traffic-Sources.md (LTS-AREQ1–5, operator decisions 2026-11-06), specs/LLM-Request-Capture.md (Captured Data Model) | LTS-AREQ1–5 on origin/agents (commit 6e675cd94, feature 97cf55dcb) | M1 landed (per-source availability; GET /sessions/{id}/llm-traffic/availability; task-page button gray with tooltip for an established none; owner-only proxy route GET /.well-known/agent-harbor/capture-sessions/{id}/requests); adversarial review: 8 must-fix found and fixed; M4 ux-hunt capture issue resolved (commit 2954ecaa5, tip b5ec9c991): the amp test now asserts HL3 (claimed only when wrapped; never off beside captured requests) and that amp is wrapped, no product change; sandboxed capture passes on agents; open: M2b relay delivery, M3 recorder forwarding | nixos-ci-bare-003:traffic-index (took over M2b–M4 from llm-traffic-viz) | M1 landed; M2b–M4 open |
+| R8  | Traffic viz inside AH; session cost indicator    | specs/LLM-Request-Capture.md; Session-Analytics.md (no cost-indicator spec found) | none | none | llm-traffic-viz                          | open-gap     |
+| R9  | Preload + off-screen rendering for Next           | specs/WebUI-PRD.md; specs/Agent-Activity-TUI-PRD.md (inbox) | none | none         | nixos-ci-bare-004:webui-taskpage + nixos-ci-bare-003:inbox | open-gap |
+| R10 | Task-details top bar redesign                    | specs/WebUI-PRD.md (Task Details)             | none      | none                   | webui-taskpage                               | open-gap     |
+| R11 | Hide agent instructions card when terminal shown | specs/WebUI-PRD.md (InstructionsCard §309)     | none      | none                   | webui-taskpage                               | open-gap     |
+| R12 | Session timeline, CHANGED 2026-11-05 (operator decision, verbatim): "I think the timeline is interesting, but I think we can make it much more discreet by drawing it as the bottom layer of the top bar. The primary value for me is the fact that it can quickly show the moments this task was idle. Placing the mouse over the timeline can show a tooltip-like popup with the nearest event (where events are things like started sessions, compactions, commits, etc). These events can have clickable information that allows you to examine the respective item of interest." (supersedes "make self-explanatory") | specs/WebUI-PRD.md (timeline); Agent-Activity-TUI-PRD.md (Timeline Activity Layout) | none | none | webui-taskpage                               | open-gap     |
+| R13 | StoryBook for task-details; fix chip overlap     | specs/WebUI-Testing-Architecture.md            | none      | none                   | nixos-ci-bare-004:webui-qa; webui-taskpage   | open-gap     |
+| R14 | Task Details Review Sidebar: spec changes, tests, implementation split | specs/Task-Details-Review-Sidebar.md (RS-AREQ1–8); parents FM-AREQ7, FM-AREQ10, FM-AREQ11, FM-AREQ29 in specs/Manager-Agent.md; FM5 review-sidebar part: milestones/Session-Viewer-UI-Extensions-Followups.milestones.org | RS-AREQ1–8 (on origin/agents, spec present) | milestones/Task-Details-Review-Sidebar.milestones.org; RS1 done in 43414d4a043 (agents, merged 59fb98e66da); RS2–RS4 planned | nixos-ci-bare-001:review-sidebar (review-sidebar-53 / agent-upgrades) | in progress. Issue: issues/2026-11-05-pre-commit-clippy-deadlocks-on-nested-cargo-in-shared-target.org (1b74c0a937f) |
+| R15 | "needs input" wrong with running sub-agents      | specs/WebUI-PRD.md (needs input); Self-Hosted-Fleet.md | none | none        | nixos-ci-bare-002:needs-input                | open-gap     |
+| R16 | Open questions (inbox Next, tool-call wait, OD-21, hub-launch decisions) | to record, not decide | — | — | — | PARTLY CLOSED 2026-11-05 ~14:20 EET: (a) hub key rotation: no rotation (operator answered hub-launch); (b) inbox Next: "already defined in the spec (there are priorities, snoozing and other features at play)", so the inbox follows specs/Inbox-Prioritization.md; (c) captures hardening: "no other active users on my computers ... not an issue, but they should still be hardened going forward", so hardening stays a product requirement (llm-traffic-viz); still open: tool call releasing a wait, OD-21 (no record found), hub-launch's remaining decisions |
+| R17 | Task-details sidebar activation resizes terminal (takes the activity column's place), hides no terminal area | specs/WebUI-PRD.md (Task Details); webui-term for sizing | none | none | nixos-ci-bare-004:webui-taskpage (+ webui-term sizing) | open-gap |
+| R18 | Activity ↔ terminal switch is instant: hide/show DOM, don't recreate | specs/WebUI-PRD.md (Task Details) | none | none | nixos-ci-bare-004:webui-taskpage | open-gap |
+| R19 | Activity screens for third-party native TUI states lose no information; scenario files + golden snapshots; power-user posture | specs/Agent-Activity-TUI-PRD.md (Timeline Activity Layout, Inline Blocking-Question Card) | none | none | nixos-ci-bare-004:activity-fidelity | AF-M1 landed (b3c64099a11, activity-fidelity report); open |
+| R20 | Session 16f72087 drawn wrong in WebUI: terminal grid ignores session size (root cause by webui-qa) | specs/WebUI-PRD.md (terminal); part of R2 | none | none | nixos-ci-bare-003:webui-term | open-gap |
+| R21 | Track operator's StoryBook design feedback (served by webui-qa at m1-mini.local:6007) | specs/WebUI-Testing-Architecture.md § Operator-Reviewable Storybook | WTA-AREQ1 (proposed, needs approval); WTA-AREQ2 (proposed, needs approval) | agents 959f86a9f5e: agent-harbor/milestones/2026-11-05-Storybook-Operator-Review.milestones.org (M0 spec, M1 overlap check, M2 serve script, M3 feedback loop); tests pending | nixos-ci-bare-004:webui-qa | spec-and-milestone pushed, nothing implemented, awaiting approval |
+| R23 | Active-sessions sidebar empties after rapid Next, recovers, and does not track the focused session (operator, relayed 2026-11-05) | specs/WebUI-PRD.md (dashboard / task details sidebar) | none | none | nixos-ci-bare-004:webui-taskpage (repro: webui-qa) | open-gap, notified |
+| R24 | Smart terminal output in the WebUI: session identifiers and file paths become clickable links; file paths load in the sidebar; session names switch to other sessions (operator, relayed 2026-11-05 ~14:20 EET, verbatim: "smart processing of the terminal output in the WebUI such that certain things like session identifiers and file paths are automatically turned into clickable links. File paths are loaded in the sidebar. Session names switch to other sessions.") | specs/WebUI-PRD.md (terminal panel); specs/Click-To-Open-File.md | none | none | nixos-ci-bare-002:webui-term-links (launching) | open-gap, notified |
+| R25 | Shared ah cargo target grows without bound when several dev sessions share one hashed target at different revisions (gpu-server-001: 296 GB) (relayed from main-manager via operator, 2026-11-05) | specs/ no spec yet; needs an AREQ (target-directory lifetime and pruning) | none | none | nixos-ci-bare-002:zfs-snapshot-leak | open-gap, notified |
+| R26 | Slight lag interacting with the terminal in the WebUI; profile where unnecessary latency is injected (operator, verbatim: "I can feel a slight lag when interacting with the terminal in the WebUI. It's worth profiling where unnecessary latency might be injected.") | specs/WebUI-PRD.md (terminal panel) | none | none | profiling: nixos-ci-bare-004:webui-qa; fixes: nixos-ci-bare-003:webui-term (animations: webui-taskpage) | profiled 73542940b47: issues/2026-11-05-webui-terminal-keystroke-to-echo-latency.org; bench webui/e2e-tests/webui-term/bench_webui_terminal_latency.spec.ts (tests bench_webui_terminal_latency_hub and _workstation, budget TERMINAL_LATENCY_P95_BUDGET_MS, proposed toDom p95 < 15 ms; 33.5 ms today); fix: three infinite CSS animations quantise echo to 60 Hz (25-30 ms of 26 ms keydown-to-DOM; 2.1 ms with them off); server 0.8 ms, DOM 1.6 ms, input 0.1 ms; unconfirmed: no TCP_NODELAY on REST/WS listener (axum 0.7.9), needs LAN or NetBird measurement; operator's real Chrome not yet measured. No AREQ or fix yet |
+| R27 | Story designs look better than production; the architecture says Views and ViewModels are shared with StoryBook, and StoryBook should mock only the services the ViewModels use (operator, verbatim: "I just examined the Story Book designs and they look much better than the production page. A lot of the things I requested are already done better there. Both the dashboard and the task details page look better. This begs the question how this discrepancy is even possible when our architecture calls for reusing ViewModels and Views between the production code and the StoryBook. StoryBook is supposed to mock only services used by the ViewModels."). Cause, checked on origin/agents: Pages.stories.tsx composes story-local layouts from components, while routes/(app)/tasks/[id].tsx imports apiClient and its own layout directly; no shared page View or ViewModel. | specs/WebUI-Testing-Architecture.md; specs/WebUI-PRD.md; webui/app/src/stories/Pages.stories.tsx; webui/app/src/routes/(app)/tasks/[id].tsx | none | none (plan: architecture AREQs, enforcement lint, parity test, extract page Views and ViewModels, adopt story designs) | nixos-ci-bare-004:webui-taskpage | open-gap, not yet notified; R9-R13, R17, R18 to be re-evaluated once its plan lands |
+| R28 | Signed-out Claude Code accounts on the hub: signed_out host-claude-20260901, review11-claude-fresh, review9-claude-current; no_source blocksense, claude-imported, security-review-run10-claude; 29 accounts report signed_in 'unknown' (operator, verbatim: "What are these signed out Claude Code accounts? We should fix this."). Likely test, review or import artefacts and duplicates. Root cause must include tests writing to the real vault. | specs/Credentials-Management.md; specs/Credential-Automation.md (no AREQ for test isolation yet) | none | none | nixos-ci-bare-003:fleet-creds-holder | open-gap, not yet notified; cleanup needs operator confirmation per account |
+| R29 | App icon: barely legible in the macOS dock; colours to improve through iteration rounds with contact sheets served for the operator (operator, verbatim: "I don't like the icon of the app. Let's have an agent going through a visual design iteration process to improve the colors of the app icon. Right now, they are barely legible when sitting in the macOS dock. I've seen the tray icon in the past and it looks better.") | specs/Brand-Style-Guide.md (AREQ to add after the operator picks) | none | none (plan: iteration rounds, operator picks, Brand-Style-Guide AREQ, asset regeneration, contrast test) | nixos-ci-bare-002:app-icon | open-gap, not yet notified |
+| R28 decision (operator, relayed): the six odd Claude accounts (signed_out host-claude-20260901, review11-claude-fresh, review9-claude-current; no_source blocksense, claude-imported, security-review-run10-claude) are not real and must be deleted. The 29 'unknown' accounts are NOT covered by this decision. | see R28 | — | — | nixos-ci-bare-003:fleet-creds-holder | decision recorded; deletion of the six authorised, the rest still needs per-item confirmation. Delivery to fleet-creds-holder NOT confirmed by fleet-campaign (the note text is visible in the pane and the owner is busy); do not resend without checking the pane first |
+| R30 | macOS app broken since db609145a (2026-11-04): black screen before the dashboard loads; no hub inbox notifications, no hub tasks, no executors; clicking does nothing (preload.mjs ENOENT). Operator, verbatim: "black screen for quite some time before loading the dashboard"; "doesn't show me inbox notifications like the hub's webui ... don't see the hub's tasks ... No executors ... clicking on anything doesn't work". Root cause: a second preload input in db609145a broke the vite preload build, and "vite build || true" in electron-app/package.json swallowed the error. DMGs since db609145a are affected too. | agent-harbor/electron-app/package.json; relayed AREQs DAPP-AREQ1 (every window works), DAPP-AREQ2 (branded loading state, no black window), DAPP-AREQ3 (app shows the configured hub's tasks, sessions, executors, inbox; OS notifications) in specs/Agent-Harbor-GUI.md, NOT VERIFIED: origin/agents has none of them (checked 2026-11-05) | relayed milestone milestones/2026-11-05-macOS-App-Packaging-and-Fleet-View.milestones.org: NOT on origin/agents; failing test scripts/test_check_electron_app_payload.py (pin8 payload missing renderer/preload.mjs and renderer/health-preload.mjs); headless .app launch test next; branch macos-app NOT on origin | m1:macos-app | notified; AREQs and milestone to be verified once pushed. No published release carries the defect (latest v0.6.16, 2026-10-23) |
+| R31 | Login page: "Keep me signed in" option; login page not designed to match Agent Harbor style (operator, 2026-11-06 ~06:00, verbatim: "I think there should be an option \"Keep me signed in\" on the login page. The login page is still not designed to match the style of the rest of agent harbor."). Related sign-in findings: a 401 shows an error page instead of login; session expires after 12 h and on every hub restart (in-memory, UI_SESSION_TTL = 12 h, crates/ah-rest-server/src/data_auth.rs:91); a lockout looks like a forgotten password; set-password writes to the local home. Note: origin/agents already has a keep_signed_in capability in crates/ah-rest-api-contract/src/types.rs and handlers/login.rs; check it before designing. | specs/Login-Surface-Lifecycle.md; specs/WebUI-PRD.md (login design); specs/CLI/server.md; related R3, R4 | none | none | nixos-ci-bare-003:webui-signin (design approved by webui-taskpage) | WSIGN-AREQ1–6 on origin/agents (spec 2fe02d4d8; server/CLI 1b43c3200; WebUI 25eec0b41): sign-in gate with return-to; sessions persisted as digests (survive restarts, revocable, sign-out); Keep me signed in (browser-length vs 30 days, configurable); Secure via webui.trusted-proxies; outcomes logged at info with counters; login-url names a reachable host; on-brand sign-in pages | landed 1f4c04355 |
+| R32 | Session identifiers: make the tmux host:window slugs the session identifiers shown in the agent harbor WebUI, so the identifiers agents quote in terminal output are the ones the terminal links switch to (operator, 2026-11-06, verbatim: "Read the specs that govern how tasks and sessions are to be given names in agent harbor. Perhaps we need to update the ~/dotfiles manager guide (and agent harbor and ah-lib potentially), so we end up in a state where the tmux host:window slugs are also the session identifiers I see in the agent harbor webui. These are the identifiers that are quoted by agents in the output text and which I requested to be transferred in the agent harbor's terminal rendered to clickable links that switch sessions."). Governing specs to read first (matched on origin/agents): specs/CLI/session.md, specs/CLI/server.md, specs/Agent-Session-Supervision.md, specs/Executor-Enrollment.md, specs/AHR-Event-Fusion.md. Links to R24. | specs/CLI/session.md; specs/CLI/server.md; specs/Agent-Session-Supervision.md; ah-lib; ~/dotfiles manager guide | none | none | nixos-ci-bare-002:hub-session-identity (spec + hub session handle <host>:<name>); nixos-ci-bare-002:webui-term-links (link resolution); nixos-ci-bare-004:webui-taskpage (display); agent-upgrades (dotfiles: ai --name, fleet-campaign, manager guide; manager, not notified by op-ledger) | open-gap, notified (hub-session-identity, webui-term-links, webui-taskpage) |
+| R33 | Predictive typing for the remote terminal in the WebUI, to mask input lag (operator, 2026-11-06, verbatim: "Is there prior art on implementing mosh-like predictive typing for the xterm.js? I'd love to have something like this to mask out a bit of the input lag when using the remote terminal."). Spec first; after the sign-in work (R31) and after R26 confirms we add no lag of our own. DECIDED (operator, 2026-11-06, verbatim): "I've been using mosh with the agent's TUIs and it's mostly fine. Let's adopt the VS Code solution. We can make it a toggle in the configuration (on by default)." | specs/WebUI-PRD.md (terminal panel); prior art to research (mosh's speculative local echo; the VS Code approach the operator chose: verify its behaviour before specifying it) | none | none | nixos-ci-bare-003:webui-term | open-gap, decided; config toggle on by default; not yet notified of decision |
+| R34 | Fleet disk and capacity on m3 (CI host): load ~39, 23 GB free against nix min-free 64 GB, so GC ran continuously and deleted store paths mid-build; agent-harbor release dry run 41732659870 lost 3 Linux arm64 jobs in yarn install. Operator words, relayed by voice-mgr (m4:management) 2026-11-04 23:30: "pick this up as a fleet disk and capacity problem". Relayed by main-manager under main-manager.md §1b rule 1. Done (ops): m3 caches cleared; operator freed m3 to 70+ GB; kern.num_files hit 491k/491.5k and recovered to ~8k. Open: (a) since file exhaustion, processes under the m3 tmux server (pid 50538) get "No route to host" on the LAN while ssh shells work; needs a reboot or a root fix of the Local Network privacy helper; 4 main-manager windows are down (needs the operator: root and reboot); (b) no spec covers CI-host disk policy: GC roots held by agent scratchpads and worktrees (dist-exec-mgr scratchpad 534 roots, reprobuild-worktrees ~300, infra 340), min-free vs actual free, and the file-table leak. | none (spec: none yet). AREQ needed in metacraft-labs/infra (CI host capacity) | none | none | owner to be assigned by main-manager once m3 is back | open-gap, owner pending, not notified |
+| R35 | Task window runs only the session TUI, with shortcuts for a terminal, a VCS changes viewer and an editor in the task branch (operator request relayed by main-manager, 2026-10-23). | specs/TUI-PRD.md (draft on unlanded branch tui-session-shortcuts, commit e7608a907, agent-harbor-e8 on m1-mini; NOT in this checkout, checked 2026-11-06) | none landed; draft only | none | owner: ah-fleet-mgmt (m1-mini ai:14), pending the operator's answer on fleet-management ownership (fm-mgr vs ah-fleet-mgmt) | spec drafted, awaiting operator approval; not notified |
+| R36 | "Why don't we have full prometheus coverage of all hosts?" (operator, 2026-10-21, relayed by main-manager via observability-mgr) | coverage-contract spec: none drafted | none | none | observability-mgr (m1-mini observability-68) | open-gap; status: all 43 targets up as of 2026-11-01; not notified |
+| R37 | "build some kind of logical structure that would allow a visitor landing on the homepage to easily discover all useful data ... organized by topics" (operator, 2026-10-21) | Grafana information-architecture spec: none drafted; needs an operator viewer token | none | none | observability-mgr | open-gap; not notified |
+| R38 | "Do you have a way to list all the alerts that were fired?" (operator, 2026-10-21) | none; a one-off script existed and was lost; needs an AREQ | none | none | observability-mgr | open-gap; not notified |
+| R39 | "wire this up to the main manager ... so it quickly gets aware of the issues and can dispatch work" (operator, 2026-10-21). Agreed design: deduplicated digest per wake, in front of the AH inbox; not built. | observability spec: none yet; AH inbox (Inbox-Prioritization.md) | none | none | observability-mgr + main-manager | agreed design, not built; not notified |
+| R40 | Fleet membership model: devops-modules, metacraft-infra-membership, privileged infra; externally managed machines; dotfiles moving to the org. Trust class must build on dist-exec-mgr's profiles. (operator, 2026-10-21) | none | none | none | TBD; observability-mgr proposed a dedicated manager | awaiting operator decision; not notified |
+| R41 | Layouts of the agentic development surfaces drawn realistically, as in a real software project, under various scenarios: "I'd like to see more layouts involving the new agentic development surfaces drawn in a realistic way, as in a real software project, under various scenarios (the agent control center, an agent delivering a deep review result, tabs in a sidebar, tabs on a single row in top bar, tabs on multiple rows in the top bar, etc." Earlier, same campaign: "I need to see more full screens (layouts) involving the agentic development surfaces, combined with deep review". (operator, 2026-11-05; relayed by ctf-proto manager) | codetracer-pm milestones/2026-11-03-CodeTracer-Agent-Harbor-Front-End.milestones.org, milestone family CTF-P2L (L1–L11 plus three more scenarios); decision appended to that campaign | none verified here (cross-repo, not checked) | CTF-P2L | ctf-proto@ctf-proto on xps-nixos | open-gap, owner in progress (ctf-proto driver); not notified by op-ledger |
+| R42 | Some components are not properly rendered in StoryBook: "I can see that some of the components are not properly rendered in StoryBook" (operator, 2026-11-05) | same CTF campaign: N21A fixes plus a render check over every story; appended to CTF-P2L's family | none verified here | N21A | ctf-proto@ctf-proto on xps-nixos | open-gap; owner in progress; not notified by op-ledger |
+| R43 | Launch the isonim editor instance on m1-mini, rebuilt after every landing and served on loopback behind the operator's tunnel: "Please launch the isonim editor instance as well on m1-mini" and "I also requested the isonim editor instance to be updated" (operator, 2026-11-05) | same CTF campaign; appended as a small follow-up | none verified here | follow-up appended to CTF-P2L | ctf-proto@ctf-proto on xps-nixos | open-gap; owner in progress; not notified by op-ledger |
+| R44 | Preview sizing and zoom in IsoNim: a layout or component preview full screen at a fixed size matching a screen type, zoomed to fit the preview area or zoomed to 100% so the preview area gains scrollbars. Operator, 2026-11-05: "StoryBook allows for a layout or component preview to be displayed full screen, to be given fized size matching a particular screen type, which can then be zooomed to fit the preview area or zoomed to 100% so the preview area gains scrollbars, right? We need all of these in isonim." | isonim-pm spec/Preview-Sizing-And-Zoom.md (commit aa78e069; cross-repo, not checked here); AREQ PSZ-AREQ1–4 | PSZ-AREQ1–4 (per the manager; not verified) | PSZ-M1–M3 in isonim-pm milestones/2026-11-06-Preview-Sizing-And-Zoom.milestones.org (commit 9ba48351; not verified here) | editor-psz@ctf-proto on nixos-ci-bare-001 (fresh session; the ctf-proto driver has seven queued items) | spec drafted per the manager; not notified by op-ledger |
+| R45 | Terraform jobs on a second lane host. Operator, 2026-11-06, verbatim: "Terraform jobs are not very CPU and Memory intensive and we can actually run them on macbook-2009 perhaps?" After checking, macbook-2009 is a poor fit (Core 2 Duo, 4 GiB, HDD; reachability witness), and the slowness came from failed runner creates and deletes on high-mem-server's hms-incus-terraform provider. Operator's decision: "Fix hms first". A second lane host is decided later from load numbers. (relayed by home-net-mgr, m1:ai:home-net-mgr) | the spec that owns the Terraform lane in metacraft-labs/infra (not checked here); milestones TF1..n | none yet | TF1..n (to be written by the owner) | home-pc:ai:terraform-lane-fix@home-net-mgr (fresh session, ledger rule 2: separable work; workspace ~/m/terraform-lane-fix) | dispatched; not notified by op-ledger |
+| R46 | Reprobuild distributed execution: two trust profiles. Operator decision, 2026-10-20 (relayed by main-manager, found while moving private memory into the guides). "Trusted fleet" (default): Nix-style sandbox for correctness; long-lived pinned per-host keys; requester-signed test certificates; CAS execution records; macOS Seatbelt and Windows Job Objects allowed as workers. "Hardened" (opt-in): per-host CA; separate signer; evidence sink; Landlock/seccomp; VM isolation for macOS and Windows. Escape-probe tests deferred to M8. Recorded only in reprobuild-pm milestones/Distributed-Execution.milestones.org, not as an AREQ in the owning spec. | the reprobuild distributed-execution spec (owning spec; not checked here); milestones reprobuild-pm milestones/Distributed-Execution.milestones.org | none (needs an AREQ in the owning spec) | M8 (escape-probe tests, deferred) | distributed-execution campaign (dist-exec-mgr) | open-gap; not notified by op-ledger |
+| R22 | "Confirm it is you to keep reading your history" screen hits on every task transition; must not show for the agent harbor app's own data access; defence is for third-party rapid dumps (operator, 2026-11-05 ~13:30 EET, verbatim: "The \"Confirm it is you to keep reading your history\" screen is now hitting on every task transition. I think we should make sure this screen is not displayed when accessing data from the agent harbor app (the defensive mechanism was intended for third-party apps that try rapidly dump information). Going to a next task every second or so is perfectly fine user activity.") | specs/Sensitive-Data-Sources.md SDS-AREQ6 (read budgets; step-up) | SDS-AREQ6 exists, needs amendment | none | nixos-ci-bare-001:sds-human-pace | history-budget fix fa74c9b0967 reported by webui-taskpage; SDS-AREQ6 amendment still open |
+
+** Notes per row
+
+- R1: the dashboard must list =/api/v1/sessions= (579), not =/api/v1/tasks= (3).
+- R2: the rule "min of all active viewers" and "detects inactive viewers" has no
+  spec text; the =tmux=-like sizing rule should be added to WebUI-PRD.md.
+- R4: no =set-password= text in specs/CLI; the one-time link host (0.0.0.0) and
+  =ah_ui_session= cookie scope (data endpoints only) are not specified anywhere.
+- R5: nginx in front of the hub is accepted by the operator; the metacraft dev
+  root may sign the home =.arpa= addresses. Four decisions for hub-launch remain (R16).
+- R8: the cost-indicator spec was searched for (=cost indicator=, =status bar=
+  with cost) and not found. It must be written, not located.
+- R14: "Task Details Review Sidebar" is not in agent-harbor specs. The work
+  lives in the =review-sidebar= checkout (~/ah/review-sidebar) and the
+  =agent-harbor-fm5= clone there; its spec is not yet committed here.
+- R16: operator questions, recorded not decided:
+  - inbox Next skipping visited items;
+  - whether a tool call releases a wait;
+  - OD-21 (Mac Local Network across upgrades) — no record found in specs or milestones;
+  - hub-launch's four decisions.
+
+** Session reports (manager, 2026-11-06)
+
+- R7: traffic-index M1 landed, agent-harbor 6e675cd94 (feature 97cf55dcb).
+- R19: activity-fidelity AF-M1 landed, agent-harbor b3c64099a11.
+- R22: webui-taskpage history-budget fix, agent-harbor fa74c9b0967. SDS-AREQ6 amendment still open with sds-human-pace.
+- Pin 12: dotfiles dc3eb0c, agent-harbor de4b88fa. The manager did not say which request it closes; no row updated until it does.
+
+** Landings, afternoon 2026-11-06 (manager batch; hashes checked on origin unless marked)
+
+- R31 / R4: sign-in landed, 1f4c04355 (webui-signin). Open: set-password's database resolution.
+- Stuck Enter after a paste, typed-burst half: 6662a0c33 and bc306132b (viewer-enter). Open: the --resume case. No request row yet; belongs with the terminal input work (R2/R26).
+- LU-M3 test setup: d675fcaeb5 and its merge 3265bb3b88 (lu-suite-red); lu-m3's 028a6d021 and 2bb9d9714. Open: the hidden-cursor-after-eviction bug and LU-M4. Belongs to the smooth-upgrades decision row.
+- macOS app fixes, Open IDE (AUL-AREQ3) and the ps-once-per-list task-page speed-up: branch macos-app e37b28d75, being landed by ah-worktree-leaks. NOT VERIFIED: e37b28d75 does not resolve in the agent-harbor checkout. Belongs to R30.
+- ACS hand-off: e59597f2f7. Successor nixos-ci-bare-002:acs-device. No request row named by the manager; recorded here.
+- LU-M6 step 1: 285a02880 (ah-live-upgrades). Belongs to the smooth-upgrades decision row.
+- dotfiles fleet tooling: bead68e, f812921, 8ad27f2 (fleet-attention), 7c54294 and 565db51 (send), 9df4a49 (--name). Belongs to R32 (the ai --name and fleet-campaign parts).
+
+** R17–R21 notes (relayed by agent-upgrades, 2026-11-05 ~13:10 EET)
+
+- R20: the cited issue =issues/2026-11-05-webui-terminal-grid-ignores-the-session-size.org=
+  and commit =295144c0ab7= are not present in this checkout. The owner must
+  push them, or this row stays open.
+- R21: the StoryBook URL (m1-mini.local:6007) was not checked from here.
+
+** R5 update (operator, relayed 2026-11-05)
+
+"I don't think we need the IP restrictions on the dev certificates." Owner
+nixos-ci-bare-003:hub-launch to drop IP restrictions from the dev-certificate
+design. The other R16 hub-launch decisions remain open for the operator.
+
+Owner notified 2026-11-05 ~14:25 EET after the owner cleared the menu
+(the operator answered R16's key-rotation question: no rotation). Still open: the
+other hub-launch decisions.
+
+** R32 refinement (operator, relayed 2026-11-06)
+
+The handle is scoped: =host:name= for home fleets; project, workspace and org
+scopes; and generated slugs on the hosted platform. Owner
+nixos-ci-bare-002:hub-session-identity to write the scoped handle into the spec.
+
+** R26 continuation (operator/webui-qa)
+
+webui-qa continues R26 with LAN and NetBird measurements, the TCP_NODELAY check on
+the REST/WS listener, and the operator's real Chrome. Owner webui-qa
+(nixos-ci-bare-004); fixes stay with webui-term and webui-taskpage.
+
+* AREQs awaiting operator approval (one batch)
+
+Nothing below is approved. Each needs a named human to approve it.
+
+| AREQ | Spec | Status | Owner |
+|---|---|---|---|
+| WTA-AREQ1 | specs/WebUI-Testing-Architecture.md § Operator-Reviewable Storybook (operator can open current Storybook from Mac: read-only, served-from.json, deep links) | proposed | nixos-ci-bare-004:webui-qa |
+| WTA-AREQ2 | specs/WebUI-Testing-Architecture.md § Operator-Reviewable Storybook (story with overlapping text-bearing elements fails render test) | proposed | nixos-ci-bare-004:webui-qa |
+| SDS-AREQ6 amendment (not yet written) | specs/Sensitive-Data-Sources.md (human-paced reads exempt from dump budget; third-party still limited) | not yet written | nixos-ci-bare-001:sds-human-pace |
+| R16 open questions | inbox Next skipping visited items; tool call releasing a wait; OD-21; hub-launch's four decisions | open, not decided | operator |
+
+* Earlier campaign decisions not yet in a spec
+
+| Decision                                  | Spec target                          | Status    |
+|-------------------------------------------+--------------------------------------+-----------|
+| Live-Upgrades: upgrade modes, TUI viewer upgrades, supervisor restart binary, safe checkpoint, machine summary in resume prompt | specs/Daemon-Hot-Upgrades.md (exists; no AREQ for these) | open-gap |
+| =--ah-lite= default with =--no-ah=               | specs/Configuration.md (mentions ah-lite; no =--no-ah=) | open-gap |
+| WebUI terminal bridge                             | specs/WebUI-PRD.md                   | open-gap  |
+| tmux AH buttons                                   | specs/Terminal-Multiplexers/tmux.md  | open-gap  |
+| LLM traffic visualizer (part of AH)               | specs/LLM-Request-Capture.md         | open-gap  |
+| Smooth upgrades practised on every rollout        | specs/Daemon-Hot-Upgrades.md         | open-gap; smooth TUI upgrades restarted 2026-11-05: lu-m3 finishes the LU-M3 gaps, then takes LU-M4; lu-m5 does the LU-M5 safe checkpoint, using needs-input's detector (windows not notified from op-ledger) |
+
+* Work done in this pass (2026-11-05, op-ledger-88)
+
+- Surveyed spec homes for R1–R16 and the earlier decisions above.
+- No AREQ, design or milestone exists for any request. R14 has spec work in
+  flight elsewhere; the rest are gaps.
+- Owners on nixos-ci-bare-00x hosts are not visible from this session; their
+  branch state was not checked. The =hub-webui-login= branch exists locally (a
+  webui-term/hub-auth overlap) and needs an owner check before any spec edit.
+- The =agents= checkout here has 50 modified files from other sessions. No spec
+  edits were made in it, and nothing was committed, so no one's work was
+  overwritten.
+
+* Next steps
+
+1. Manager (=agent-upgrades=, m1-mini) to confirm the owners above and the
+   R16 questions.
+2. Each owner writes its AREQ and design in the spec target above, on its own
+   branch, before any milestone is dispatched.
+3. op-ledger-88 then adds the AREQ ids and milestone links to the table and
+   reports the table to the manager.
