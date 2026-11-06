@@ -45,7 +45,7 @@ first; the other slots keep their natural width and never paint over slot 4.
 
 ### TDP-AREQ1: Next is a visibility swap
 
-☐ Planned.
+✓ Implemented (see the adoption table below for how each is checked).
 
 The page keeps the next inbox item rendered off-screen, so that choosing Next
 only changes which item is visible.
@@ -97,7 +97,7 @@ only changes which item is visible.
 
 ### TDP-AREQ2: One top bar, one breadcrumb
 
-☐ Planned.
+✓ Implemented (see the adoption table below for how each is checked).
 
 The task details page shows one header row (see Header model) and exactly one
 breadcrumb trail.
@@ -117,7 +117,7 @@ breadcrumb trail.
 
 ### TDP-AREQ3: The Storybook design is the page's reference
 
-☐ Planned.
+✓ Implemented (see the adoption table below for how each is checked).
 
 The live page follows the reference design, and each departure is either
 removed or recorded as a decision in the PRD.
@@ -133,7 +133,7 @@ removed or recorded as a decision in the PRD.
 
 ### TDP-AREQ4: No Instructions Card under the terminal
 
-☐ Planned.
+✓ Implemented (see the adoption table below for how each is checked).
 
 In the Terminal view the Instructions Card is not rendered.
 
@@ -165,7 +165,7 @@ In the Terminal view the Instructions Card is not rendered.
 
 ### TDP-AREQ5: Priority is a light with a menu in the top bar
 
-☐ Planned.
+✓ Implemented (see the adoption table below for how each is checked).
 
 The priority row is removed; a priority light before the task title shows the
 level and opens a menu to change it.
@@ -190,7 +190,7 @@ level and opens a menu to change it.
 
 ### TDP-AREQ6: Portal and Account limits take no top-bar space
 
-☐ Planned.
+✓ Implemented (see the adoption table below for how each is checked).
 
 Neither link is in the top bar.
 
@@ -204,7 +204,7 @@ Neither link is in the top bar.
 
 ### TDP-AREQ7: The session timeline is a discreet activity strip on the top bar
 
-☐ Planned.
+◐ Implemented except the live-page hover test and the feed anchors for the diff, summary and question links (milestone M4).
 
 The session timeline is a thin strip forming the bottom edge of the top bar. It
 shows, first, when the task was active and when it was idle; hovering it names
@@ -268,7 +268,7 @@ the nearest event and links to the thing it is about.
 
 ### TDP-AREQ8: The brand label is a hamburger menu of every destination
 
-☐ Planned.
+✓ Implemented (see the adoption table below for how each is checked).
 
 The logo and "Agent Harbor" label are replaced by a hamburger button whose menu
 lists every navigation destination.
@@ -292,7 +292,7 @@ lists every navigation destination.
 
 ### TDP-AREQ9: Header controls never overlap
 
-☐ Planned.
+✓ Implemented (see the adoption table below for how each is checked).
 
 No header control paints over the breadcrumb or another control, at any width
 from 360 px up.
@@ -310,7 +310,7 @@ from 360 px up.
 
 ### TDP-AREQ10: Opening a sidebar resizes the terminal and hides none of it
 
-☐ Planned.
+✓ Implemented (see the adoption table below for how each is checked).
 
 When the left or right sidebar opens or closes while the Terminal view is
 shown, the terminal pane is resized to the space that remains. No part of the
@@ -353,7 +353,7 @@ terminal grid is clipped, covered or scrolled out of view.
 
 ### TDP-AREQ11: Switching Activity and Terminal is a visibility swap
 
-☐ Planned.
+✓ Implemented (see the adoption table below for how each is checked).
 
 Both views stay mounted while the page is open on a session; switching shows
 one and hides the other.
@@ -378,7 +378,7 @@ one and hides the other.
 
 ### TDP-AREQ12: The sessions sidebar never silently empties
 
-☐ Planned.
+✓ Implemented (see the adoption table below for how each is checked).
 
 The sidebar that lists the sessions keeps the last good list when a refresh
 fails, and says the list is stale.
@@ -410,7 +410,7 @@ status }`, where `status` is `fresh`, `refreshing` or `stale(reason)`. A
 
 ### TDP-AREQ13: The highlighted session is the focused session
 
-☐ Planned.
+✓ Implemented (see the adoption table below for how each is checked).
 
 The sidebar's highlight, the header and the URL always name the same session,
 through Next, Prev, back and forward and direct links.
@@ -432,7 +432,7 @@ through Next, Prev, back and forward and direct links.
 
 ### TDP-AREQ14: Next is a client-side route change
 
-☐ Planned.
+✓ Implemented (see the adoption table below for how each is checked).
 
 Moving from one task page to another (Next, Prev, a sidebar click, a link) is a
 router navigation. It never reloads the document, and it keeps the app-level
@@ -568,22 +568,22 @@ and ViewModel be shared by production and Storybook
 WTA-AREQ3 to WTA-AREQ9). What the `Pages/TaskDetailsPage` story already shows,
 checked in `stories/Pages.stories.tsx` on 2026-11-05:
 
-| Requirement                                         | In the story on 2026-11-05          | Status on 2026-11-06                                                                                                                                                                                 |
-| --------------------------------------------------- | ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| TDP-AREQ1 instant Next                              | No inbox strip or Next              | **Closed.** Warm pages, hidden and inert, mounted beside the page on screen; passes in a real browser (one frame, no request, same element). The warm terminal follows and takes input when shown    |
-| TDP-AREQ2 one top bar                               | One header row                      | **Closed.** One control row and one info row, one breadcrumb, no global navbar on the page                                                                                                           |
-| TDP-AREQ3 story is the reference                    | It is the reference                 | **Closed.** The story renders the production View; a parity test fails if they differ                                                                                                                |
-| TDP-AREQ4 no card under the terminal                | No terminal                         | **Closed.** The card is hidden and inert in Terminal and back in Activity, a question is answered in the terminal, and the terminal's bottom edge is the footer's top edge (real daemon)             |
-| TDP-AREQ5 priority light                            | No priority control                 | **Closed.** The light, its menu and the keys 1 to 4 are in the shared header                                                                                                                         |
-| TDP-AREQ6, 8 menu                                   | No hamburger                        | **Closed.** The hamburger menu holds every destination in the shared header; the portal navigation spec follows it                                                                                   |
-| TDP-AREQ7 activity strip                            | No timeline scrubber                | **Open.** Not started: the idle spans, the nearest-event lookup and the popup                                                                                                                        |
-| TDP-AREQ9 chip overlap                              | The overlap was in the story itself | **Closed.** No header control overlaps at 360, 768, 1280 and 1920 px, checked on the story in a real browser                                                                                         |
-| TDP-AREQ10 sidebars and the terminal                | No terminal                         | **Closed.** The font is fixed, the pane follows its column, the viewer's cols by rows are reported; checked on a real session                                                                        |
-| TDP-AREQ11 view switch                              | No terminal                         | **Closed.** Same xterm, socket and timeline nodes in a component test, and in a real browser three round trips create no WebSocket and bring back the same nodes                                     |
-| TDP-AREQ12 sessions list never empties              | No live session list                | **Closed.** The last good list survives refused and failed reads with a stale notice and Retry (component tests), and after fifty rapid Next presses the sidebar still lists its sessions (real app) |
-| TDP-AREQ13 highlight follows the route              | No live session list                | **Closed.** The highlight is derived from the route parameter and moves with it (component test); after fifty presses the current item is the one the URL names (real app)                           |
-| TDP-AREQ14 Next is a route change                   | No Next                             | **Closed.** Next is a client-side route change: forty presses are one document load, checked in a real app                                                                                           |
-| TDP-AREQ15 no infinite animation under the terminal | No terminal                         | **Open.** The scoped CSS rule is in; the terminal cursor blink and the bench job with the 15 ms budget are the terminal work's                                                                       |
+| Requirement                                         | In the story on 2026-11-05          | Status on 2026-11-06                                                                                                                                                                                                                                                          |
+| --------------------------------------------------- | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| TDP-AREQ1 instant Next                              | No inbox strip or Next              | **Closed.** Warm pages, hidden and inert, mounted beside the page on screen; passes in a real browser (one frame, no request, same element). The warm terminal follows and takes input when shown                                                                             |
+| TDP-AREQ2 one top bar                               | One header row                      | **Closed.** One control row and one info row, one breadcrumb, no global navbar on the page                                                                                                                                                                                    |
+| TDP-AREQ3 story is the reference                    | It is the reference                 | **Closed.** The story renders the production View; a parity test fails if they differ                                                                                                                                                                                         |
+| TDP-AREQ4 no card under the terminal                | No terminal                         | **Closed.** The card is hidden and inert in Terminal and back in Activity, a question is answered in the terminal, and the terminal's bottom edge is the footer's top edge (real daemon)                                                                                      |
+| TDP-AREQ5 priority light                            | No priority control                 | **Closed.** The light, its menu and the keys 1 to 4 are in the shared header                                                                                                                                                                                                  |
+| TDP-AREQ6, 8 menu                                   | No hamburger                        | **Closed.** The hamburger menu holds every destination in the shared header; the portal navigation spec follows it                                                                                                                                                            |
+| TDP-AREQ7 activity strip                            | No timeline scrubber                | **Mostly closed.** The strip replaces the scrubber; idle spans, nearest event, popup, links and keyboard are tested in component tests. Open: the hover and link test on the live page and `activity-<event id>` anchors in the feed for the diff, summary and question links |
+| TDP-AREQ9 chip overlap                              | The overlap was in the story itself | **Closed.** No header control overlaps at 360, 768, 1280 and 1920 px, checked on the story in a real browser                                                                                                                                                                  |
+| TDP-AREQ10 sidebars and the terminal                | No terminal                         | **Closed.** The font is fixed, the pane follows its column, the viewer's cols by rows are reported; checked on a real session                                                                                                                                                 |
+| TDP-AREQ11 view switch                              | No terminal                         | **Closed.** Same xterm, socket and timeline nodes in a component test, and in a real browser three round trips create no WebSocket and bring back the same nodes                                                                                                              |
+| TDP-AREQ12 sessions list never empties              | No live session list                | **Closed.** The last good list survives refused and failed reads with a stale notice and Retry (component tests), and after fifty rapid Next presses the sidebar still lists its sessions (real app)                                                                          |
+| TDP-AREQ13 highlight follows the route              | No live session list                | **Closed.** The highlight is derived from the route parameter and moves with it (component test); after fifty presses the current item is the one the URL names (real app)                                                                                                    |
+| TDP-AREQ14 Next is a route change                   | No Next                             | **Closed.** Next is a client-side route change: forty presses are one document load, checked in a real app                                                                                                                                                                    |
+| TDP-AREQ15 no infinite animation under the terminal | No terminal                         | **Open.** The scoped CSS rule is in; the terminal cursor blink and the bench job with the 15 ms budget are the terminal work's                                                                                                                                                |
 
 So adoption closes the header composition (`AREQ2`, `AREQ3`) and removes the
 second implementation that let the designs drift; everything the story does not
