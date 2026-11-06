@@ -62,10 +62,10 @@ pub struct UpgradeStatusArgs {
 }
 
 impl UpgradeArgs {
-    pub async fn run(self, json: bool) -> Result<()> {
+    pub async fn run(self, config: &crate::config::ConfigResult, json: bool) -> Result<()> {
         match self.command {
             UpgradeCommands::Status(args) => {
-                let report = gather_status().await;
+                let report = gather_status(config).await;
                 let text = if json || args.json {
                     format!("{}\n", serde_json::to_string_pretty(&report)?)
                 } else {
@@ -162,6 +162,22 @@ pub struct SessionBuild {
     pub agent_version: Option<String>,
     pub runner: Option<RunnerBuild>,
     pub runner_build: BuildState,
+    /// The agent upgrade policy configured for this session's agent; `None`
+    /// when the configuration could not be read (`policy_unreadable`).
+    pub policy: Option<ah_config_types::upgrades::AgentUpgradePolicy>,
+    /// The newer agent executable a new launch would run; `None` when a new
+    /// launch runs the same file, or nothing tells.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_upgrade: Option<PendingAgentUpgrade>,
+}
+
+/// An agent upgrade pending for a session (`specs/Live-Upgrades.md`
+/// § Detecting a pending upgrade): what a new launch of its agent would run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PendingAgentUpgrade {
+    pub executable: PathBuf,
+    /// Its `--version`; `None` when the probe failed.
+    pub version: Option<String>,
 }
 
 /// What `ah upgrade status` reports.
@@ -185,12 +201,15 @@ pub struct UpgradeStatus {
     /// Why the store's runner references, or some of them, could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub runners_unreadable: Option<String>,
+    /// Why the `[upgrades]` configuration could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub policy_unreadable: Option<String>,
 }
 
 /// Reads the host's state and composes the report. Only the session list
 /// comes from the daemon; everything else is read from files, without
 /// writing or locking anything.
-async fn gather_status() -> UpgradeStatus {
+async fn gather_status(config: &crate::config::ConfigResult) -> UpgradeStatus {
     let pid_file = resolve_active_pid_file_path();
     let lookup = CurrentBuild::lookup_for_daemon(&pid_file);
     let daemon = read_pid_file(&pid_file).ok().filter(|daemon| is_pid_alive(daemon.pid));
@@ -207,11 +226,19 @@ async fn gather_status() -> UpgradeStatus {
         }
         None => (Vec::new(), None, Vec::new(), None),
     };
-    UpgradeStatus {
+    let mut status = UpgradeStatus {
         sessions_unreadable,
         runners_unreadable,
         ..compose_status(&lookup, daemon.as_ref(), &sessions, &runners)
-    }
+    };
+    let session_ids: Vec<String> =
+        status.sessions.iter().map(|session| session.session_id.clone()).collect();
+    let pending = tokio::task::spawn_blocking(move || pending_agent_upgrades(&session_ids))
+        .await
+        .unwrap_or_default();
+    let upgrades = ah_config_types::upgrades::UpgradesConfig::from_resolved(&config.resolved_json);
+    attach_agent_upgrades(&mut status, &upgrades, &pending);
+    status
 }
 
 /// The daemon's `running` sessions, over its local REST endpoint, with the
@@ -556,6 +583,95 @@ pub(crate) fn runner_behind_source(pid_file: PathBuf) -> impl Fn() -> HashSet<St
         sessions_with_runner_behind(&lookup, &runners)
     }
 }
+/// Set each listed session's policy from `upgrades` and its pending agent
+/// upgrade from `pending` (`specs/Live-Upgrades.md` § Display). A
+/// configuration that cannot be read leaves every policy unknown and says
+/// why, and so does a policy value that is not one.
+pub fn attach_agent_upgrades(
+    status: &mut UpgradeStatus,
+    upgrades: &Result<ah_config_types::upgrades::UpgradesConfig, String>,
+    pending: &std::collections::HashMap<String, PendingAgentUpgrade>,
+) {
+    let mut unreadable = Vec::new();
+    if let Err(error) = upgrades {
+        unreadable.push(error.clone());
+    }
+    for session in &mut status.sessions {
+        session.agent_upgrade = pending.get(&session.session_id).cloned();
+        session.policy = match upgrades {
+            Ok(upgrades) => match upgrades.agent_policy_for(&session.agent) {
+                Ok(policy) => Some(policy),
+                Err(error) => {
+                    if !unreadable.contains(&error) {
+                        unreadable.push(error);
+                    }
+                    None
+                }
+            },
+            Err(_) => None,
+        };
+    }
+    status.policy_unreadable = (!unreadable.is_empty()).then(|| unreadable.join("; "));
+}
+
+/// The pending agent upgrade of each of `session_ids`, from the agent file
+/// its runner keeps in the runners directory
+/// ([`ah_agents::agent_record::AgentRecord`]): what a new launch from the
+/// recorded inputs would run, when that is another file, with its version
+/// probed as a launch probes it. Blocking: it reads files and runs
+/// `--version`.
+pub(crate) fn pending_agent_upgrades(
+    session_ids: &[String],
+) -> std::collections::HashMap<String, PendingAgentUpgrade> {
+    let mut pending = std::collections::HashMap::new();
+    // Sessions that resolve alike resolve once, and an executable is probed
+    // once, however many sessions name them.
+    let mut resolved: std::collections::HashMap<String, Option<PathBuf>> =
+        std::collections::HashMap::new();
+    let mut versions: std::collections::HashMap<PathBuf, Option<String>> =
+        std::collections::HashMap::new();
+    for session_id in session_ids {
+        let agent_file = ah_core::task_manager_wire::runner_agent_file(session_id);
+        let Ok(record) = ah_agents::agent_record::AgentRecord::read(&agent_file) else {
+            continue;
+        };
+        let key =
+            serde_json::to_string(&(&record.software, &record.resolution)).unwrap_or_default();
+        let new_launch = match resolved.get(&key) {
+            Some(executable) => executable.clone(),
+            None => {
+                let Some(executable) = record.new_launch_executable() else {
+                    continue;
+                };
+                resolved.insert(key, executable.clone());
+                executable
+            }
+        };
+        if let ah_agents::agent_record::NewLaunch::Changed { executable } =
+            record.compare_new_launch(new_launch)
+        {
+            let version = versions
+                .entry(executable.clone())
+                .or_insert_with(|| {
+                    ah_agents::installed_version::version_of_blocking(
+                        &executable,
+                        ah_agents::installed_version::VERSION_PROBE_TIMEOUT,
+                    )
+                    .ok()
+                })
+                .clone();
+            pending.insert(
+                session_id.clone(),
+                PendingAgentUpgrade {
+                    executable,
+                    version,
+                },
+            );
+        }
+    }
+    pending
+}
+
 /// The report from what [`gather_status`] read.
 pub fn compose_status(
     lookup: &CurrentLookup,
@@ -596,6 +712,8 @@ pub fn compose_status(
                     runner.as_ref().map(|runner| runner.root.as_path()),
                 ),
                 runner,
+                policy: None,
+                agent_upgrade: None,
             }
         })
         .collect();
@@ -608,6 +726,7 @@ pub fn compose_status(
         sessions,
         sessions_unreadable: None,
         runners_unreadable: None,
+        policy_unreadable: None,
     }
 }
 
@@ -639,13 +758,15 @@ pub fn render_status(status: &UpgradeStatus) -> String {
             None => session.agent.clone(),
         };
         out.push_str(&format!(
-            "{}\t{agent}\t{}\t{}\n",
+            "{}\t{agent}\t{}\t{}\t{}\t{}\n",
             session.session_id,
             session.runner.as_ref().map_or_else(
                 || "-".to_string(),
                 |runner| runner.root.display().to_string()
             ),
             session.runner_build.label("runner behind"),
+            session.policy.map_or("-", |policy| policy.as_str()),
+            agent_upgrade_label(session).unwrap_or_else(|| "-".to_string()),
         ));
     }
     if let Some(reason) = &status.sessions_unreadable {
@@ -654,7 +775,22 @@ pub fn render_status(status: &UpgradeStatus) -> String {
     if let Some(reason) = &status.runners_unreadable {
         out.push_str(&format!("runners\tunreadable ({reason})\n"));
     }
+    if let Some(reason) = &status.policy_unreadable {
+        out.push_str(&format!("policy\tunreadable ({reason})\n"));
+    }
     out
+}
+
+/// A session's agent upgrade state as `ah upgrade status` and the `UPGRADE`
+/// column print it (`specs/Live-Upgrades.md` § Display): `pending agent
+/// 2.1.312→2.1.320`, with `?` for a version that is not known.
+pub(crate) fn agent_upgrade_label(session: &SessionBuild) -> Option<String> {
+    let pending = session.agent_upgrade.as_ref()?;
+    Some(format!(
+        "pending agent {}→{}",
+        session.agent_version.as_deref().unwrap_or("?"),
+        pending.version.as_deref().unwrap_or("?")
+    ))
 }
 
 #[cfg(test)]
@@ -724,8 +860,8 @@ mod tests {
             format!(
                 "installed\tnone (no activation store governs this daemon)\n\
                  daemon\tpid 77\t{}\tunknown\n\
-                 reported\tclaude 2.1.312\t{}\tunknown\n\
-                 unpinned\tclaude\t-\tunknown\n",
+                 reported\tclaude 2.1.312\t{}\tunknown\t-\t-\n\
+                 unpinned\tclaude\t-\tunknown\t-\t-\n",
                 root.join("bin/ah").display(),
                 root.display()
             )
@@ -802,8 +938,8 @@ mod tests {
             format!(
                 "installed\t{root}\n\
                  daemon\tpid 77\t{root}/bin/ah\tcurrent\n\
-                 current\tclaude\t{root}\tcurrent\n\
-                 behind\tclaude\t{other}\trunner behind\n",
+                 current\tclaude\t{root}\tcurrent\t-\t-\n\
+                 behind\tclaude\t{other}\trunner behind\t-\t-\n",
                 root = installed.root().display(),
                 other = other.display()
             )
@@ -1024,6 +1160,58 @@ mod tests {
                 "viewers": "not_available",
                 "agents": "not_available",
             })
+        );
+    }
+
+    /// Each session's policy is the one `[upgrades]` gives its agent, its
+    /// pending upgrade is printed `pending agent <from>→<to>` with `?` for a
+    /// version not known, and a policy that cannot be read is reported once
+    /// on a `policy` line.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn sessions_carry_their_policy_and_pending_agent_upgrade() {
+        let mut claude = sample_session();
+        claude.id = "c".to_string();
+        claude.agent.agent.version = "2.1.312".to_string();
+        let mut codex = sample_session();
+        codex.id = "x".to_string();
+        codex.agent.agent.software = ah_domain_types::AgentSoftware::Codex;
+        let mut status = compose_status(&CurrentLookup::None, None, &[claude, codex], &[]);
+        let upgrades =
+            ah_config_types::upgrades::UpgradesConfig::from_resolved(&serde_json::json!({
+                "upgrades": {"agent-policy": "eager", "agents": {"codex": {"policy": "never"}}}
+            }));
+        let pending = std::collections::HashMap::from([(
+            "c".to_string(),
+            PendingAgentUpgrade {
+                executable: PathBuf::from("/nix/store/new-claude/bin/claude"),
+                version: Some("2.1.320".to_string()),
+            },
+        )]);
+        attach_agent_upgrades(&mut status, &upgrades, &pending);
+        assert_eq!(
+            status.sessions[0].policy,
+            Some(ah_config_types::upgrades::AgentUpgradePolicy::Eager)
+        );
+        assert_eq!(status.sessions[1].policy, None);
+        let text = render_status(&status);
+        assert!(
+            text.contains("c\tclaude 2.1.312\t-\tunknown\teager\tpending agent 2.1.312→2.1.320\n"),
+            "{text}"
+        );
+        assert!(text.contains("x\tcodex\t-\tunknown\t-\t-\n"), "{text}");
+        assert!(
+            text.ends_with("policy\tunreadable (upgrades.agents.codex.policy: `never` is not an agent upgrade policy; use `new-sessions` or `eager`)\n"),
+            "{text}"
+        );
+
+        status.sessions[1].agent_upgrade = Some(PendingAgentUpgrade {
+            executable: PathBuf::from("/usr/bin/codex"),
+            version: None,
+        });
+        assert_eq!(
+            agent_upgrade_label(&status.sessions[1]).as_deref(),
+            Some("pending agent ?→?")
         );
     }
 

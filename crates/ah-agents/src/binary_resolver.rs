@@ -218,6 +218,12 @@ pub fn node_launch_for_command(command: &str, path: Option<&OsStr>) -> Option<No
     node_wrap_target(&resolve_command_path(command, path)?)
 }
 
+/// [`resolve_command_path`], public for the recorder, which asks whether the
+/// command it was handed is the agent or `ah` itself.
+pub fn resolve_command_path_in(command: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    resolve_command_path(command, path)
+}
+
 /// Resolve a command word to a filesystem path the way the spawning OS would.
 ///
 /// A word containing a separator is already a path and is used verbatim. A bare

@@ -155,3 +155,11 @@
   session's preload, and
   =just test-rust-package llm-api-proxy --test codex_overload_absorption=
   passes when run from inside an =ah= session.
+
+  Observed 2026-11-06 on nixos-ci-bare-002, on =agents= at =aa9e538c8f=:
+  =just test-rust-package llm-api-proxy -E 'binary(codex_overload_absorption)'=,
+  run in a =systemd-run --user= unit capped at 16 GB with an =ah= session's
+  =LD_PRELOAD= and =AH_*= environment passed in (the unit does not inherit
+  them by itself), ran 25 tests, 25 passed. The unit's memory peaked at
+  8.5 GB, the build included, against 5-6 GB resident for the test alone
+  before the fix.

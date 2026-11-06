@@ -45,6 +45,7 @@ pub async fn services(home: &Path) -> (Services, String, PathBuf, PathBuf, PathB
             fleet: None,
             acp_sock: None,
             task_manager_sock: Some(task.clone()),
+            database: None,
             build: None,
             commit: None,
             log_file: None,

@@ -12,11 +12,22 @@
  * comes back to the front polls at once.
  */
 
-/** What one poll tells the scheduler. */
-export type PollOutcome = 'quiet' | 'busy';
+/**
+ * What one poll tells the scheduler. `gone` means the endpoint does not exist for
+ * this source (a hub session whose daemon does not relay it answers 404): the poll
+ * parks, sending nothing, until `pollNow` (the key changed, the tab came back).
+ */
+export type PollOutcome = 'quiet' | 'busy' | 'gone';
+
+/** Whether an error is the server saying the endpoint is not there (HTTP 404). */
+export function isEndpointMissing(error: unknown): boolean {
+  return (
+    typeof error === 'object' && error !== null && (error as { status?: unknown }).status === 404
+  );
+}
 
 export interface BackedOffPollOptions {
-  /** One read. Resolves `'quiet'` when nothing was waiting and `'busy'` otherwise. */
+  /** One read. Resolves `'quiet'` when nothing was waiting, `'busy'` otherwise, `'gone'` on a 404. */
   poll: () => Promise<PollOutcome>;
   /** The delay while the source is busy, and the first delay after a change (ms). */
   activeMs: number;
@@ -48,7 +59,7 @@ function documentIsHidden(): boolean {
 export function nextPollDelay(
   options: Pick<BackedOffPollOptions, 'activeMs' | 'idleMs' | 'hiddenMs'>,
   previousMs: number,
-  outcome: PollOutcome,
+  outcome: Exclude<PollOutcome, 'gone'>,
   hidden: boolean,
 ): number {
   if (hidden) return options.hiddenMs;
@@ -94,6 +105,9 @@ export function startBackedOffPoll(options: BackedOffPollOptions): BackedOffPoll
     if (restartRequested) {
       restartRequested = false;
       delayMs = options.activeMs;
+    } else if (outcome === 'gone') {
+      // Parked: nothing is sent again until `pollNow`.
+      return;
     } else {
       delayMs = nextPollDelay(options, delayMs, outcome, isHidden());
     }

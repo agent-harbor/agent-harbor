@@ -66,6 +66,7 @@ let requests: Recorded[] = [];
 function stubHub(
   mode: 'password' | 'passkey' | 'password+passkey',
   answer: (url: string, init: RequestInit | undefined) => Response | Promise<Response>,
+  offered: { password?: boolean; passkey?: boolean } = {},
 ) {
   requests = [];
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -74,8 +75,8 @@ function stubHub(
     if (url.endsWith('/api/v1/auth/webui/sign-in')) {
       return jsonResponse(200, {
         mode,
-        password: mode !== 'passkey',
-        passkey: mode !== 'password',
+        password: offered.password ?? mode !== 'passkey',
+        passkey: offered.passkey ?? mode !== 'password',
         enrol: false,
         required: true,
       });
@@ -438,6 +439,59 @@ describe('WSIGN-AREQ2 sign-in pages', () => {
     expect(screen.getByRole('link', { name: 'Sign in with a passkey' }).getAttribute('href')).toBe(
       '/auth/passkey',
     );
+  });
+});
+
+/** The page asked for the sign-in methods and has applied the answer. */
+async function methodsSettled() {
+  await vi.waitFor(() =>
+    expect(requests.some(request => request.url.endsWith('/api/v1/auth/webui/sign-in'))).toBe(true),
+  );
+  for (let tick = 0; tick < 5; tick += 1) {
+    await new Promise(resolve => setTimeout(resolve, 0));
+  }
+}
+
+describe('WSIGN-AREQ2 the other method, both ways', () => {
+  // WSIGN-AREQ2: "the alternative method as a secondary link under the form
+  // ... only when the hub offers it". The passkey page links to the password;
+  // the password page links to the passkey when the hub signs in with a
+  // passkey alone too. Today's modes never offer both alone, so the hub's
+  // answer is set directly here; the rule is what the page must follow.
+  it('wsign_areq2_password_page_offers_a_passkey_when_the_hub_does', async () => {
+    stubLocation();
+    stubHub('password', () => new Response(null, { status: 204 }), {
+      password: true,
+      passkey: true,
+    });
+    renderPage('password');
+    await passwordField();
+    const link = await screen.findByRole('link', { name: 'Use a passkey instead' });
+    expect(link.getAttribute('href')).toBe('/auth/passkey');
+  });
+
+  it('wsign_areq2_no_passkey_alternative_when_it_is_the_second_factor_or_not_offered', async () => {
+    stubLocation();
+    stubHub('password+passkey', () => new Response(null, { status: 204 }));
+    const twoFactor = renderPage('password');
+    await passwordField();
+    await methodsSettled();
+    expect(screen.queryByRole('link', { name: 'Use a passkey instead' })).toBeNull();
+    twoFactor.unmount();
+
+    stubHub('password', () => new Response(null, { status: 204 }));
+    renderPage('password');
+    await passwordField();
+    await methodsSettled();
+    expect(screen.queryByRole('link', { name: 'Use a passkey instead' })).toBeNull();
+  });
+
+  it('wsign_areq2_passkey_page_offers_the_password_when_the_hub_does', async () => {
+    stubLocation('http://localhost:39030/auth/passkey');
+    stubHub('password', () => new Response(null, { status: 204 }));
+    renderPage('passkey');
+    const link = await screen.findByRole('link', { name: 'Use a password instead' });
+    expect(link.getAttribute('href')).toBe('/auth/password');
   });
 });
 

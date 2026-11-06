@@ -80,12 +80,41 @@
     minutes. Observed (inferred from the cases above): an exit-130 completion
     first.
 
-* Workaround in use
+* Further evidence: Linux, a session that was not resumed (traffic-index, 2026-11-06)
 
-  The fleet now runs these waits inside a Claude Code Monitor tool
-  (=~/dotfiles= =docs/main-manager.md=, "Under =ai --ah-lite= ... use a
-  Monitor, not =run_in_background="). A Monitor expires after 30 minutes and
-  must be re-armed, so it is a workaround, not the fix.
+  Recorded by the =traffic-index= session on nixos-ci-bare-003 (Linux),
+  Claude Code 2.1.312, =ah 0.6.16-dev (channel release)=, launched with
+  =ai --ah-lite=. The agent saw no resume, so the detaches are not explained
+  by a session watcher that loses a resumed file (the inference above).
+
+  - Measured: 25 of the session's =run_in_background= Bash calls (cargo
+    builds, =just test-rust-package= runs, commits with their pre-commit
+    hooks, =git push= through the pre-push gate, and =until grep ...; do
+    sleep 10; done= waits) received the synthetic completion
+    ("failed with exit code 130", =Exit code: 130 (synthetic - process
+    backgrounded)=). Their =CLASSIFICATION= lines: =unknown= 19 times (for
+    example =cmd-18e55cb30039905b-69=), =deadlock= 4 times
+    (=cmd-18e55bd38ead9aed-36=), =waiting_for_event= 2 times
+    (=cmd-18e5616f0cb9d000-fe=). Several other long background
+    commands in the same session were not detached and completed normally;
+    what tells them apart was not established.
+  - Measured: the =deadlock= class was given to a foreground cargo build
+    that was only waiting on the cargo build lock another build held
+    ("Blocking waiting for file lock on artifact directory"). A
+    =waiting_for_event= detach hit an =until grep -q ...; do sleep 10; done=
+    loop the agent had written to wait on a log line.
+  - Measured, a cost the original report does not show: a detached run kept
+    running, and the agent, told it had failed, started the same command
+    again. Two runs of one test suite then built side by side and fought
+    over the cargo lock until one was killed with =ah agent kill=. One run
+    started with its output redirected to a file; the second
+    run's =>= truncated the file the first was still writing.
+  - Measured: =ah agent list-background= worked in this session (it listed
+    the detached commands, and =ah agent kill <id>= stopped them), unlike
+    the related issue's report. Once it printed =Error: session's
+    anti-halting= after its rows, with no further text.
+  - The Monitor workaround below was used throughout, with the same
+    30-minute re-arming.
 
 * Related
   - [[file:2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org]]:
@@ -93,3 +122,82 @@
     in the background.
   - [[file:2026-11-06-ah-agent-kill-and-list-background-say-no-recorder-while-the-recorder-is-recording.org]]:
     the kill command the detach block prints does not work either.
+
+* Workaround in use
+
+  The fleet now runs these waits inside a Claude Code Monitor tool
+  (=~/dotfiles= =docs/main-manager.md=, "Under =ai --ah-lite= ... use a
+  Monitor, not =run_in_background="). A Monitor expires after 30 minutes and
+  must be re-armed, so it is a workaround, not the fix.
+
+* Amendment 2026-11-06: a likelier cause (the version pin), the 4-hour kill, and long waits
+
+  *A second candidate cause, found in code at =fa74c9b09=.* The watcher
+  matches Claude Code's "Output is being written to: <path>" only for a
+  command whose =AI_AGENT= tag reports a version inside
+  =CLAUDE_CODE_BACKGROUND_REPORTS= = =("2.1.140", "2.1.300")=
+  (=ReportedAgent::background_reports_verified=, used by
+  =BackgroundLaunch::names= in
+  =crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs=). Every
+  session-file entry on m4 that carries the block has
+  ="version":"2.1.312"= (=claude --version= → =2.1.312 (Claude Code)=). For
+  2.1.312, then, every =run_in_background= command resolves as foreground,
+  resumed session or not. The spec's "Foreground or background" paragraph
+  prescribes exactly that for an unverified version: "a changed wording
+  matches nothing and the command stays foreground", "the safe default". The
+  same paragraph warns that the in-band takeover "must account for [commands
+  no tool call waits on] before it takes over" one. Now that the takeover has
+  landed, the version pin decides whether a background command is detached.
+  So the spec has a gap here, as well as the code. That this is the cause is
+  inferred; it has not been reproduced. The resume hypothesis above is not
+  ruled out.
+
+  *It also happens without a resume, to a command Claude Code backgrounded
+  on its own timeout.* In the session that writes this (m4, Claude Code
+  2.1.312, not resumed), a =nix develop -c git commit= exceeded the Bash
+  tool's 120 s limit. Claude Code moved it to the background ("… Output is
+  being written to: …/tasks/bxh9ie7u5.output"). About five minutes later,
+  anti-halt took it over (=cmd-18e56613a5fa9408-3f=, PID 12316,
+  =CLASSIFICATION: waiting_for_event=). The task was reported "failed with
+  exit code 130", while =nix develop= (pid 12752) kept running.
+
+  *The classification does not matter.* The same takeover reached waits
+  labelled =unknown= (four =manager-guide-watch … --wait= calls: =ai-tooling=
+  06:55:37 UTC, =bios-recovery= 06:56:08, =main-manager= 06:57:40, =gnm-mgr=
+  07:58:25), =waiting_for_event= (=timeout 900 ssh …=, =fleet-attention
+  sync=, =repro branch=), and =deadlock= / =network= (a foreground =git push=
+  waiting on a pre-push hook). The remediation printed for =unknown= is
+  "Profile process … Generate thread dump … Add timeout as a safety measure".
+  For a wait whose whole purpose is to block, that advice is wrong.
+
+  *A detached wait is killed after =[anti_halting.interactive_background]
+  timeout=.* Every block reads "NOTE: This process will be automatically
+  terminated in 4 hours if not interacted with." The 4 h is the fleet's
+  setting (dotfiles =stow/agent-harbor/.config/agent-harbor/config.toml=,
+  raised from the 5 min default because of
+  issues/2026-11-03-anti-halt-treats-long-silent-builds-and-recordings-as-hung-and-kills-them.org).
+  The fleet guide requires the guide watch to run with no expiry
+  (=~/dotfiles/docs/old-school-tmux-home-fleet-development.md= § "Every
+  manager watches the guides": "keeps =manager-guide-watch <manager-name>
+  --wait= running as a background Bash command (=run_in_background=; no
+  expiry)"). A watch that has seen no commit for 4 h is the normal case.
+
+  *The takeovers came 5 to 7 minutes after each call*, although the fleet
+  config sets =[anti_halting.process_timeouts] initial_timeout = "15m"=. This
+  was not investigated.
+
+  Not specified. Proposed, in addition to the Expected section above:
+
+  - A way to declare a command an intentional long wait, honoured by the
+    live monitor and by =ah-command-relay=. Possible forms: an environment
+    marker, a wrapper, or a config list. Such a command is never concluded
+    as stalled and never terminated by the background timeout. Today the
+    only escapes are session-wide (=mode = "monitor"=,
+    =interactive_background enabled = false=) or bypass recording
+    (=setsid nohup=). The cost: an agent can mark anything as a wait.
+  - When a command that was taken over exits, deliver its exit and output
+    to the session (the queue, or =ah agent monitor=), so a detached wait is
+    not lost even when the takeover was justified.
+  - Either read the 2.1.312 bundle and extend the pin, which is cheap but
+    breaks again at the next release, or stop treating an unknown
+    background status as foreground once the takeover exists.

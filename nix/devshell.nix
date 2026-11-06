@@ -20,6 +20,10 @@
     let
       inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
 
+      # util-linux's flock(1) alone, for the hook installer's lock (see the
+      # file for why not all of util-linux).
+      flockOnly = import ./flock-only.nix { inherit pkgs; };
+
       # Use the regular nixpkgs input from nixos-modules for packages that require Swift
       # The current pkgs comes from nixpkgs-unstable which may have versions not in cache
       # See: https://github.com/NixOS/nixpkgs/pull/350674 (mpv Swift requirement)
@@ -151,6 +155,9 @@
         ah_install_prek_hooks() {
           local hook top dir installer
           [ -z "''${AH_GIT_HOOK_IN_DEV_SHELL:-}" ] || return 0
+          # A shell without prek (`editor-plugins`, entered by CI) has no hooks
+          # to install, so the CI failure below must not fire for it.
+          command -v prek >/dev/null 2>&1 || return 0
           top="$(git rev-parse --show-toplevel 2>/dev/null || true)"
           # Walk upward from the work tree for the installer, the same way the
           # shell walks upward for its own root: entered inside the `platform`
@@ -168,7 +175,16 @@
             dir="$(dirname "$dir")"
           done
           if [ -n "$installer" ]; then
-            "$installer" --install-hooks >/dev/null || true
+            # A developer's shell opens whatever the install did; the installer
+            # has said what failed on stderr. In CI (GITHUB_ACTIONS: the shell
+            # exports CI=1 for everyone) the failure is passed on, and the call
+            # sites below end the shell entry with it, so that no job runs
+            # without the hooks it is meant to have.
+            if [ -n "''${GITHUB_ACTIONS:-}" ]; then
+              "$installer" --install-hooks >/dev/null || return
+            else
+              "$installer" --install-hooks >/dev/null || true
+            fi
             return 0
           fi
           hook="$(git rev-parse --git-path hooks/pre-commit 2>/dev/null || true)"
@@ -322,6 +338,9 @@
           # Prek: Rust-based pre-commit alternative for fast hook execution
           # https://github.com/j178/prek
           pkgs.prek
+          # flock(1), which scripts/install-git-hooks.sh prefers for its install
+          # lock; macOS has none of its own.
+          flockOnly
 
           # Filesystem testing
           self'.packages.pjdfstest # POSIX filesystem test suite for FUSE testing
@@ -943,7 +962,7 @@
           # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
           # The .pre-commit-config.yaml is manually maintained for cross-platform compatibility.
           # This uses `language: system` hooks that rely on tools being in PATH.
-          ah_install_prek_hooks
+          ah_install_prek_hooks || exit "$?"
         fi
 
         # Set default license for addlicense tool
@@ -1235,7 +1254,7 @@
         shellHook = ''
           ${prekHookInstaller}
           # Install git pre-commit hooks using prek (Rust-based pre-commit alternative)
-          ah_install_prek_hooks
+          ah_install_prek_hooks || exit "$?"
           echo "Agent harbor hooks shell loaded."
         '';
       };

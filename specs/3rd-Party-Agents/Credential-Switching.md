@@ -335,14 +335,20 @@ then a push to `agents`.
   fail on `agents` with or without ACS-M2:
   `issues/2026-11-02-two-remote-proxy-tests-fail-on-agents-for-reasons-older-than-q111.org`.
 - `llm-api-proxy::codex_overload_absorption`, run from inside an `ah`
-  session, is the verification still to do for the nested-shim issue above.
-  Run it only in a memory-capped unit: before `0d108c7e86` it exhausted the
+  session: ✓ 25 of 25 passed on 2026-11-06 in a 16 GB-capped unit with the
+  session's preload (recorded in the nested-shim issue above). Keep running
+  it only in a memory-capped unit: before `0d108c7e86` it exhausted the
   host's memory twice.
 - `ah-command-trace-e2e-tests::transparent_capture_ahr amp_launch_reports_capture_capability_truthfully`
   failed once in a full run of that package on 2026-11-03 (claim `true`,
-  zero captured requests). A baseline without the shim change was not
-  obtained (the focused recipe lacks its `fake_agent_cli` helper), so
-  whether it fails on `agents` is not established; no issue filed.
+  zero captured requests). Baseline on plain `origin/agents` (`99d38376bb`,
+  2026-11-06, with `just test-rust-package`, which builds `fake_agent_cli`):
+  it passed three focused runs and one full package run, so it does not
+  fail on `agents`. The full run found a sibling test,
+  `capture_wrapper_unavailable_records_degraded_capability`, failing from
+  inside a session because the launch inherits the session's `AH_BIN`; the
+  2026-11-03 amp failure plausibly has the same cause:
+  `issues/2026-11-06-transparent-capture-tests-inherit-an-enclosing-sessions-ah-bin-so-the-ah-under-test-hands-its-launch-to-the-installed-one.org`.
 
 **On xps-nixos**, run builds and tests in memory-capped `systemd-run`
 units with `CARGO_BUILD_JOBS=4` (infra `docs/dossiers/xps-nixos.md`

@@ -1,0 +1,79 @@
+#+TITLE: The transparent-capture e2e tests inherit an enclosing session's =AH_BIN=, so the helper-less =ah= under test hands its launch to the installed =ah=, which captures, and the degraded-capability test fails from inside a session
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor @ 99d38376bb (origin/agents, unmodified), nixos-ci-bare-002, from inside an ah session (a fleet session launched by ai --ah-lite)
+  :area: crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs (the child launch's environment, around the env_remove list of the host-home launch), crates/ah-cli/src/agent_launchers.rs (build_no_record_command_from_args_at reads AH_BIN)
+  :END:
+
+  =ah-command-trace-e2e-tests::transparent_capture_ahr
+  capture_wrapper_unavailable_records_degraded_capability= fails when the
+  package's tests run in the environment of an =ah= session, and passes
+  without it. The recording it checks claims =llm_request_capture: true= for
+  a launch whose =ah= has no capture helpers beside it.
+
+* Observed
+
+  On =99d38376bb=, in =systemd-run --user= units on the same host, with
+  =just test-rust-package ah-command-trace-e2e-tests -E
+  'test(capture_wrapper_unavailable_records_degraded_capability)'=:
+
+  | Environment of the test run                                   | Result |
+  |---------------------------------------------------------------+--------|
+  | no session variables                                          | pass   |
+  | only =AH_REQUEST_CAPTURE_ACTIVE=1=                            | pass   |
+  | the session's =AH_*=, =_AH_*= and =LD_PRELOAD=                 | fail   |
+  | the same, with =AH_BIN= unset                                 | pass   |
+  | only =AH_BIN=/home/zahary/.nix-profile/bin/ah=                | fail   |
+
+  The failing assertion is =transparent_capture_ahr.rs:787=: "the recording
+  must not claim request capture that never ran: ah claude
+  (installed-without-capture-helpers)", =left: Bool(true)=, =right: false=.
+
+* Cause
+
+  The test runs a test-built =ah= that has no =llm-api-proxy= beside it, so
+  request capture is unavailable and the recording must say so. It removes
+  the =AH_REQUEST_CAPTURE*= variables and =AH_NOTIFICATION_SOCKET= from the
+  child's environment, but not =AH_BIN=. =ah claude= re-launches itself to
+  record (=build_no_record_command_from_args_at=), and it runs the program
+  =AH_BIN= names when that is set: inside a session that is the installed
+  =ah= (the Nix wrapper exports =AH_BIN=, specs/Live-Upgrades.md § Daemon
+  identity), which has its capture helpers. The launch therefore runs the
+  installed build with capture, and its recording truthfully claims capture,
+  for a binary that is not the one under test.
+
+* Why it matters
+
+  - A test of the build under test silently tests the installed build
+    instead whenever it runs from inside an =ah= session, which is how every
+    fleet agent runs it. The failure here is the visible case; a passing
+    test there can be just as wrong.
+  - It is a plausible cause of the single failure of
+    =amp_launch_reports_capture_capability_truthfully= recorded on
+    2026-11-03 in specs/3rd-Party-Agents/Credential-Switching.md § Handoff
+    (claim =true=, zero captured requests; same file, same launch
+    harness). That cannot be proven from the one past run: on =99d38376bb=
+    the amp test passed three focused runs and one full package run, all
+    with the session's environment including =AH_BIN=.
+  - The two =stacked_shims= tests and
+    =shim_injection_smoke shim_without_socket_is_silent_unless_its_log_is_asked_for=
+    also fail in a session's environment, but they detect the enclosing
+    shim and say so in their failure message; this test gives no such hint.
+
+* Fix (not made here)
+
+  Launch the =ah= under test with =AH_BIN= set to that binary (or removed),
+  and remove the rest of an enclosing session's identity
+  (=AH_SESSION_ID=, =AH_RECORDER_IPC_SOCKET=, =AH_MONITORING*=,
+  =AH_CMDTRACE_*=) the way =crates/ah-cli/tests/monitor_bootstrap_harness.rs=
+  =insulate= does, in one helper the package's launch harnesses share. A
+  regression test: run the degraded-capability launch with
+  =AH_BIN= pointing at a stand-in =ah= that records its invocation, and
+  assert the stand-in never ran.
+
+* Verification
+
+  The table above, with =AH_BIN= set, passes.
