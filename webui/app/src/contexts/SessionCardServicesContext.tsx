@@ -4,7 +4,7 @@
  *
  * What a session card reaches beyond its session record: the live event
  * subscription it follows its session through, and the diff summary it shows for
- * a finished session (specs/WebUI-Testing-Architecture.md, WTA-AREQ9). The
+ * a finished session, the share link its Share dialog mints (specs/WebUI-Testing-Architecture.md, WTA-AREQ9). The
  * dashboard View provides the ones its services name; with no provider a card
  * uses the app's SSE manager and API client, so every other page is unchanged.
  * A story or a test provides fakes, and no card opens an `EventSource` or makes
@@ -22,9 +22,15 @@ export type SessionEventsSubscribe = typeof subscribeToSession;
 /** A finished session's change summary. */
 export type SessionDiffRead = (sessionId: string) => ReturnType<typeof apiClient.diffSession>;
 
+/** Mints an AgentHarborFS branch/snapshot share link for the card's Share dialog. */
+export type SessionShareCreate = (
+  request: Parameters<typeof apiClient.createAgentHarborFsShare>[0],
+) => ReturnType<typeof apiClient.createAgentHarborFsShare>;
+
 export interface SessionCardServices {
   subscribe: SessionEventsSubscribe;
   diffSession: SessionDiffRead;
+  createShare: SessionShareCreate;
 }
 
 /** What a provider may supply; whatever it leaves out is the app's. */
@@ -49,5 +55,6 @@ export function useSessionCardServices(): SessionCardServices {
   return {
     subscribe: provided?.subscribe ?? subscribeToSession,
     diffSession: provided?.diffSession ?? (id => apiClient.diffSession(id)),
+    createShare: provided?.createShare ?? (request => apiClient.createAgentHarborFsShare(request)),
   };
 }
