@@ -1,0 +1,72 @@
+#+TITLE: WebUI Sign-In Design: the sign-in pages match Agent Harbor
+
+* Document
+  :PROPERTIES:
+  :next_steps: M1 starts once webui-term confirms the keepSignedIn field of the sign-in request (message sent 2026-11-06); stories and tests come first.
+  :last_updated: 2026-11-06
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Give the OSS hub's sign-in pages one shared, on-brand View and a "Keep me signed in" option, without changing what the sign-in flow says or reveals.
+  :related_specs: [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Self-Hosted-Fleet.md][Self-Hosted-Fleet.md]]
+  :END:
+
+  Operator decision of 2026-11-06 (ledger row R31). The requirement is
+  WSIGN-AREQ2 in specs/WebUI-PRD.md. The visual design is the WebUI page
+  owner's; the flow, the session cookie and its lifetime are webui-term's.
+
+* Milestones
+
+** M0: Requirement
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] WSIGN-AREQ2 with design and observable checks in specs/WebUI-PRD.md
+    - [ ] The keepSignedIn field of the request and the session lifetime confirmed by webui-term in Self-Hosted-Fleet.md §3.9
+
+*** Verification
+    - test_name: just lint-specs
+      description: Markdown, spelling and prose lint of the specs passes
+      status: pending
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M1: SignInShell and the password and passkey pages
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] SignInShell View with stories (default, busy, wrong password, throttled, unreachable, plain-HTTP warning, passkey-only notice, both factors, phone width, light and dark)
+    - [ ] /auth/password and /auth/passkey on SignInShell, with the Keep me signed in checkbox
+    - [ ] Visual regression baselines per theme (Linux)
+
+*** Verification
+    - test_name: wsign_areq2_keep_signed_in_is_sent_only_when_checked
+      description: The checkbox is unchecked by default; keepSignedIn is in the request body only when it is checked, and the choice is carried to the passkey step
+      status: pending
+      file: webui/app/src/routes/auth/__tests__/sign-in-shell.test.tsx
+    - test_name: wsign_areq2_keyboard_busy_and_messages
+      description: Tab order, Enter submits, a second press while busy sends nothing, and each message appears in the alert region with its text unchanged
+      status: pending
+      file: webui/app/src/routes/auth/__tests__/sign-in-shell.test.tsx
+    - test_name: wsign_areq2_existing_sign_in_tests_unchanged
+      description: auth-pages.test.tsx and login-transport-flow.test.tsx pass without edits
+      status: pending
+      file: webui/app/src/routes/auth/__tests__/auth-pages.test.tsx
+    - test_name: e2e_webui_sign_in_keep_signed_in_request
+      description: Playwright against a real hub: sign in with the box checked and assert the request body carries keepSignedIn
+      status: pending
+      file: webui/e2e-tests/tests/e2e_webui_sign_in_keep_signed_in.spec.ts
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
