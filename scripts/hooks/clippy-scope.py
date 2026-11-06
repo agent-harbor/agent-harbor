@@ -18,7 +18,8 @@ which prek never passes. Output, on stdout, one line of cargo package
 arguments:
 
 * ``--workspace --exclude X ...`` when a path can affect every crate (see
-  ``GLOBAL_PATHS``), when a Rust source maps to no package but sits inside the
+  ``GLOBAL_PATHS``), when the staged ``Cargo.lock`` change cannot be narrowed
+  (see ``lock_change``), when a Rust source maps to no package but sits inside the
   workspace's own tree (it may be pulled in by ``#[path]`` or ``include!``),
   or when the selection already covers every member;
 * ``-p A -p B ...`` for the touched packages and their reverse dependencies,
@@ -30,7 +31,18 @@ arguments:
 Why each choice was made is printed to stderr.
 
 A failure to compute the selection (cargo metadata, git) exits non-zero, and
-the hook fails with it: an unknown selection is never read as "nothing".
+the hook fails with it: an unknown selection is never read as "nothing". A
+staged ``Cargo.lock`` whose change cannot be read falls back to the whole
+workspace instead.
+
+A staged root ``Cargo.lock`` selects the members whose resolved dependency
+graph reaches a ``[[package]]`` entry the commit adds, removes, or changes
+(version, source, checksum, dependencies or any other field), see
+``lock_change``. Both sides are read from git (``HEAD:Cargo.lock`` and the
+index's ``:Cargo.lock``), and the graph is the one the locks themselves
+record. A lock the index does not change, or one the working tree (which
+clippy compiles) holds differently from the index, selects the whole
+workspace, see ``staged_lock_change``.
 
 Package ownership and dependency edges come from
 ``cargo metadata --no-deps``: every member's manifest directory, its targets'
@@ -49,7 +61,9 @@ import posixpath
 import re
 import subprocess
 import sys
+import tomllib
 from collections import deque
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
@@ -63,8 +77,6 @@ GLOBAL_PATHS = frozenset(
         # Members, [workspace.lints], [workspace.dependencies], [patch] and
         # profiles all live here.
         "Cargo.toml",
-        # A version change in a shared dependency can surface a lint anywhere.
-        "Cargo.lock",
         ".cargo/config",
         ".cargo/config.toml",
         "clippy.toml",
@@ -330,14 +342,28 @@ def select(
     excludes: list[str] | tuple[str, ...] = (),
     root: Path = ROOT,
     includes: list[Include] | tuple[Include, ...] = (),
+    lock: LockChange | None = None,
 ) -> Selection:
-    """Decide what the pre-commit clippy run covers for ``paths``."""
+    """Decide what the pre-commit clippy run covers for ``paths``.
+
+    ``lock`` is what the staged root ``Cargo.lock`` changes (``lock_change``);
+    without it a staged ``Cargo.lock`` selects the whole workspace.
+    """
 
     reasons: list[str] = []
     seeds: set[str] = set()
     full = False
     for raw in paths:
-        path = PurePosixPath(raw.replace("\\", "/")).as_posix()
+        path = _normalise(raw)
+        if path == LOCK_PATH:
+            if lock is None:
+                reasons.append(f"{path}: change not computed -> whole workspace")
+                full = True
+            else:
+                reasons.extend(f"{path}: {reason}" for reason in lock.reasons)
+                full = full or lock.full
+                seeds |= lock.members
+            continue
         if path in GLOBAL_PATHS:
             reasons.append(f"{path}: affects every crate -> whole workspace")
             full = True
@@ -380,6 +406,250 @@ def select(
         reasons.append("every selected package is excluded")
         return Selection("none", reasons=tuple(reasons))
     return Selection("packages", chosen, tuple(reasons))
+
+
+def _normalise(path: str) -> str:
+    return PurePosixPath(path.replace("\\", "/")).as_posix()
+
+
+#: The workspace's lock file. Nested ``Cargo.lock`` files belong to crates
+#: outside this workspace and are not hook inputs.
+LOCK_PATH = "Cargo.lock"
+
+
+@dataclass(frozen=True)
+class LockChange:
+    """What a staged ``Cargo.lock`` change selects."""
+
+    #: The change could not be narrowed: lint the whole workspace.
+    full: bool
+    #: Workspace members whose resolved graph reaches a changed entry.
+    members: frozenset[str] = frozenset()
+    reasons: tuple[str, ...] = ()
+
+
+class LockDiffError(Exception):
+    """The lock change cannot be computed, so it must not narrow anything."""
+
+
+#: A lock entry's identity. Workspace members are keyed by name alone, so a
+#: member's own version bump reads as a change to that member rather than as
+#: one package removed and another added.
+_LockKey = tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class _LockEntry:
+    name: str
+    version: str
+    source: str
+    checksum: str
+    references: tuple[str, ...]
+    #: Every other field, so a change to one the selector does not model
+    #: still reads as a change to the entry.
+    other: str
+
+
+_MODELLED_FIELDS = frozenset({"name", "version", "source", "checksum", "dependencies"})
+
+
+def _parse_lock(text: str) -> tuple[dict[str, object], list[_LockEntry]]:
+    """The non-package top-level tables and the ``[[package]]`` entries."""
+
+    try:
+        data = tomllib.loads(text)
+    except tomllib.TOMLDecodeError as error:
+        raise LockDiffError(f"cannot parse: {error}") from error
+    raw = data.get("package", [])
+    if not isinstance(raw, list):
+        raise LockDiffError("`package` is not an array of tables")
+    entries = []
+    for item in raw:
+        if not isinstance(item, dict):
+            raise LockDiffError("a `[[package]]` entry is not a table")
+        name, version = item.get("name"), item.get("version")
+        source, checksum = item.get("source", ""), item.get("checksum", "")
+        references = item.get("dependencies", [])
+        if not all(isinstance(v, str) for v in (name, version, source, checksum)) or not (
+            isinstance(references, list) and all(isinstance(r, str) for r in references)
+        ):
+            raise LockDiffError(f"malformed `[[package]]` entry {item.get('name')!r}")
+        other = repr(sorted((k, repr(v)) for k, v in item.items() if k not in _MODELLED_FIELDS))
+        entries.append(_LockEntry(name, version, source, checksum, tuple(references), other))
+    header = {key: value for key, value in data.items() if key != "package"}
+    return header, entries
+
+
+def _lock_graph(
+    entries: list[_LockEntry], members: frozenset[str]
+) -> dict[_LockKey, tuple[tuple[str, ...], frozenset[_LockKey]]]:
+    """Each entry's key mapped to its fingerprint and its resolved dependencies.
+
+    A dependency reference is ``name``, ``name version`` or
+    ``name version (source)``, as precise as the lock needs to make it
+    unambiguous. Resolving it to a key means rewording a reference (``serde``
+    becoming ``serde 1.0.1`` when a second ``serde`` appears) is not a change.
+    """
+
+    def key(entry: _LockEntry) -> _LockKey:
+        if not entry.source and entry.name in members:
+            return ("member", entry.name)
+        return (entry.name, entry.version, entry.source)
+
+    by_name: dict[str, list[_LockEntry]] = {}
+    keys: set[_LockKey] = set()
+    for entry in entries:
+        if key(entry) in keys:
+            raise LockDiffError(f"duplicate entry {entry.name} {entry.version}")
+        keys.add(key(entry))
+        by_name.setdefault(entry.name, []).append(entry)
+
+    def resolve(reference: str) -> _LockKey:
+        name, _, rest = reference.partition(" ")
+        version, _, source = rest.partition(" ")
+        candidates = [
+            entry
+            for entry in by_name.get(name, [])
+            if (not version or entry.version == version)
+            and (not source or f"({entry.source})" == source)
+        ]
+        if len(candidates) != 1:
+            raise LockDiffError(f"dependency reference {reference!r} matches {len(candidates)} entries")
+        return key(candidates[0])
+
+    return {
+        key(entry): (
+            (entry.version, entry.source, entry.checksum, entry.other),
+            frozenset(resolve(reference) for reference in entry.references),
+        )
+        for entry in entries
+    }
+
+
+def _members_reaching(
+    targets: set[_LockKey], graph: dict[_LockKey, tuple[tuple[str, ...], frozenset[_LockKey]]]
+) -> dict[_LockKey, set[str]]:
+    """For each target in ``graph``, the members whose dependency graph contains it."""
+
+    dependents: dict[_LockKey, set[_LockKey]] = {}
+    for node, (_, dependencies) in graph.items():
+        for dependency in dependencies:
+            dependents.setdefault(dependency, set()).add(node)
+    found: dict[_LockKey, set[str]] = {}
+    for target in targets & graph.keys():
+        seen = {target}
+        queue = deque([target])
+        while queue:
+            for dependent in dependents.get(queue.popleft(), ()):
+                if dependent not in seen:
+                    seen.add(dependent)
+                    queue.append(dependent)
+        found[target] = {node[1] for node in seen if node[0] == "member"}
+    return found
+
+
+def _describe(key: _LockKey) -> str:
+    return key[1] if key[0] == "member" else f"{key[0]} {key[1]}"
+
+
+def lock_change(old: str | None, new: str | None, members: Iterable[str]) -> LockChange:
+    """What the change from lock text ``old`` to lock text ``new`` selects.
+
+    ``old`` is None when HEAD has no lock (an initial commit, or HEAD has no
+    ``Cargo.lock``), ``new`` is None when the index has none; either selects
+    the whole workspace, as do text that does not parse and a change to
+    anything outside the ``[[package]]`` entries (the lock ``version``, a
+    ``[metadata]`` or ``[[patch.unused]]`` table).
+
+    Otherwise the selection is every member whose resolved graph, in the old
+    lock or the new one, contains an entry the change adds, removes, or
+    changes in version, source, checksum, any other field or resolved
+    dependencies, the member
+    itself included. The lock records the graph of every target, feature and
+    dependency kind (normal, build and dev), so it is never narrower than the
+    graph one clippy run compiles. A changed entry no member reaches selects
+    the whole workspace: a real dependency change never lints nothing.
+    """
+
+    names = frozenset(members)
+    if old is None or new is None:
+        side = "HEAD" if old is None else "the index"
+        return LockChange(True, reasons=(f"{side} has no lock to compare -> whole workspace",))
+    try:
+        old_header, old_entries = _parse_lock(old)
+        new_header, new_entries = _parse_lock(new)
+        if old_header != new_header:
+            changed_keys = sorted(k for k in old_header.keys() | new_header.keys()
+                                  if old_header.get(k) != new_header.get(k))
+            raise LockDiffError(f"lock {', '.join(changed_keys)} changed")
+        old_graph = _lock_graph(old_entries, names)
+        new_graph = _lock_graph(new_entries, names)
+    except LockDiffError as error:
+        return LockChange(True, reasons=(f"{error} -> whole workspace",))
+
+    changed = {
+        key for key in old_graph.keys() | new_graph.keys() if old_graph.get(key) != new_graph.get(key)
+    }
+    if not changed:
+        return LockChange(False, reasons=("no [[package]] entry changed",))
+    reach: dict[_LockKey, set[str]] = {key: set() for key in changed}
+    for graph in (old_graph, new_graph):
+        for key, found in _members_reaching(changed, graph).items():
+            reach[key] |= found & names
+    unreached = sorted(_describe(key) for key, found in reach.items() if not found)
+    described = sorted(_describe(key) for key in changed)
+    summary = ", ".join(described[:8]) + (f" and {len(described) - 8} more" if len(described) > 8 else "")
+    if unreached:
+        return LockChange(
+            True,
+            reasons=(f"changed {summary}; no member depends on {', '.join(unreached)} -> whole workspace",),
+        )
+    selected = frozenset().union(*reach.values())
+    shown = sorted(selected)
+    users = ", ".join(shown[:8]) + (f" and {len(shown) - 8} more" if len(shown) > 8 else "")
+    return LockChange(False, selected, (f"changed {summary}; members depending on them: {users}",))
+
+
+def _git_blob(root: Path, spec: str) -> str | None:
+    """The UTF-8 text of blob ``spec`` (``HEAD:path``, ``:path``), or None."""
+
+    result = subprocess.run(["git", "cat-file", "blob", spec], cwd=root, capture_output=True, check=False)
+    if result.returncode != 0:
+        return None
+    try:
+        return result.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def staged_lock_change(root: Path, members: Iterable[str]) -> LockChange:
+    """``lock_change`` from ``HEAD:Cargo.lock`` to the index's ``Cargo.lock``.
+
+    Both sides come from git, so the result is the commit's own. It is the
+    change clippy checks only when the index changes the lock and the working
+    tree holds the index's lock, as a commit's stash dance arranges; outside
+    a commit (``prek run --files Cargo.lock``, ``--from-ref``) either can
+    fail, and the whole workspace is selected. Any git failure reads as a
+    missing side, which selects the whole workspace too.
+    """
+
+    head = subprocess.run(
+        ["git", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"],
+        cwd=root, capture_output=True, check=False,
+    )
+    if head.returncode != 0:
+        return LockChange(True, reasons=("no HEAD commit to compare -> whole workspace",))
+    old, new = _git_blob(root, f"HEAD:{LOCK_PATH}"), _git_blob(root, f":{LOCK_PATH}")
+    if old is not None and old == new:
+        return LockChange(True, reasons=("the index does not change it -> whole workspace",))
+    try:
+        working = (root / LOCK_PATH).read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        working = None
+    # A checkout with `core.autocrlf` holds the same lock with CRLF endings.
+    if new is not None and (working is None or working.replace("\r\n", "\n") != new.replace("\r\n", "\n")):
+        return LockChange(True, reasons=("the working tree's differs from the index's -> whole workspace",))
+    return lock_change(old, new, members)
 
 
 def staged_deletions(root: Path) -> list[str]:
@@ -433,7 +703,10 @@ def main(argv: list[str] | None = None) -> int:
         print("clippy-scope: cargo metadata lists no workspace members", file=sys.stderr)
         return 1
     includes = path_includes(ROOT, packages)
-    selection = select(paths, packages, args.exclude, ROOT, includes)
+    lock = None
+    if LOCK_PATH in {_normalise(path) for path in paths}:
+        lock = staged_lock_change(ROOT, (p.name for p in packages))
+    selection = select(paths, packages, args.exclude, ROOT, includes, lock)
     for reason in selection.reasons:
         print(f"clippy-scope: {reason}", file=sys.stderr)
     if selection.mode == "packages":
