@@ -2033,6 +2033,7 @@ package(ah-mux) & (
 | package(ah-recorder) & binary(passthrough_recorder_windows_piped)
 | package(ah-recorder) & binary(link_spans_persist)
 | package(ah-recorder) & binary(m13_service_token_guard)
+| package(ah-recorder) & binary(passthrough_resize_reaches_pty)
 | package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
@@ -2531,6 +2532,7 @@ package(ah-mux) & (
 | package(ah-recorder) & binary(passthrough_recorder_windows_piped)
 | package(ah-recorder) & binary(link_spans_persist)
 | package(ah-recorder) & binary(m13_service_token_guard)
+| package(ah-recorder) & binary(passthrough_resize_reaches_pty)
 | package(tui-testing) & (test(/^integration_tests::/) | binary(region_monitoring_test) | binary(mouse_primitives_test))
 | package(ah-core) & test(/local_task_manager::tests::tmux_/)
 | package(ah-tui) & (
