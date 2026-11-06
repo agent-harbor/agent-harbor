@@ -21,6 +21,18 @@ import type { ExecutorSummaryResponse, OsExecutorCount } from '../api.js';
 /** Availability status enum for the executor fleet. */
 export type AvailabilityStatus = 'all_available' | 'partial' | 'none_available' | 'empty';
 
+/** One connected server's row in the dropdown (DAPP-AREQ3). */
+export interface ServerRowData {
+  /** The `[servers.<name>]` catalog name */
+  server: string;
+  /** "7/9" when the server answered, "unreachable" otherwise */
+  countText: string;
+  /** Why the server could not be asked, when it could not */
+  error: string | null;
+  /** Tailwind color class */
+  color: string;
+}
+
 /** Per-OS badge data for rendering. */
 export interface OsBadgeData {
   /** OS name (e.g. "linux", "macos", "windows") */
@@ -148,8 +160,16 @@ export class ExecutorSummaryVM {
     return this.data?.available ?? 0;
   }
 
-  /** Formatted count string for the navbar badge (e.g. "3/4 executors"). */
+  /**
+   * Formatted count string for the navbar badge (e.g. "3/4 executors"). With
+   * nothing counted while a connected server could not be asked, it says so:
+   * "No executors" would claim the hub has none.
+   */
   get countText(): string {
+    const unreachable = this.serverRows.filter(row => row.error !== null).length;
+    if (this.total === 0 && unreachable > 0) {
+      return `No executors (${unreachable} ${unreachable === 1 ? 'server' : 'servers'} unreachable)`;
+    }
     return formatExecutorCount(this.available, this.total);
   }
 
@@ -185,6 +205,20 @@ export class ExecutorSummaryVM {
       case 'empty':
         return 'text-gray-500';
     }
+  }
+
+  /**
+   * The servers this daemon is connected to, each with its own count (its
+   * executors are included in the totals) or the reason it could not be
+   * asked; empty on a server connected to no other.
+   */
+  get serverRows(): ServerRowData[] {
+    return (this.data?.servers ?? []).map(entry => ({
+      server: entry.server,
+      countText: entry.error ? 'unreachable' : `${entry.available}/${entry.total}`,
+      error: entry.error ?? null,
+      color: entry.error ? 'text-red-400' : getOsBadgeColor(entry.available, entry.total),
+    }));
   }
 
   /** Per-OS badge data array, sorted by OS name. */

@@ -84,7 +84,12 @@ export const TaskFeedSessionsSection = (props: TaskFeedSessionsSectionProps) => 
     <>
       <Show when={filteredSessions().length > 0}>
         <div class={draftsCount() > 0 ? 'mt-6' : ''}>
-          <ul role="listbox" class="grid grid-cols-1 lg:grid-cols-2 gap-3">
+          {/* The reviewed design's grid: as many columns as fit at 320px each. */}
+          <ul
+            role="listbox"
+            class="grid items-start gap-3"
+            style={{ 'grid-template-columns': 'repeat(auto-fill, minmax(320px, 1fr))' }}
+          >
             <For each={filteredSessions()}>
               {session => (
                 <li role="option">

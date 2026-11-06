@@ -124,6 +124,17 @@ function takePlace(): SavedPlace | null {
   }
 }
 
+/** Whether the last segment of `pathname` is the item `id` (as written in a URL, or decoded). */
+function namesItem(pathname: string, id: string): boolean {
+  const segment = pathname.replace(/\/+$/, '').split('/').pop() ?? '';
+  if (segment === encodeURIComponent(id)) return true;
+  try {
+    return decodeURIComponent(segment) === id;
+  } catch {
+    return false;
+  }
+}
+
 export function InboxProvider(props: { children: JSX.Element }) {
   // The session list, when the app has one: its changes re-read the order.
   // Without it (a shell rendered alone) the inbox still works on its own
@@ -209,7 +220,7 @@ export function InboxProvider(props: { children: JSX.Element }) {
       pathname => {
         const target = opening();
         // The operator went somewhere other than the page Prev / Next opened.
-        if (target !== null && !pathname.includes(encodeURIComponent(target))) {
+        if (target !== null && !namesItem(pathname, target)) {
           setOpening(null);
         }
         if (!pathname.startsWith('/tasks/') && navigator.currentSessionId() !== null) {

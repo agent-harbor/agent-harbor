@@ -999,6 +999,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
+        SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
     }
 }
 

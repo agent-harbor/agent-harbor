@@ -15,11 +15,12 @@
 
 import { Show, createMemo, createResource, createSignal } from 'solid-js';
 
-import { Session, apiClient } from '../../../lib/api.js';
+import { type Session } from '../../../lib/api.js';
 import { useSession } from '../../../contexts/SessionContext';
 import { useDrafts } from '../../../contexts/DraftContext';
 import { useFocus } from '../../../contexts/FocusContext';
 import { useToast } from '../../../contexts/ToastContext';
+import { useSessionCardServices } from '../../../contexts/SessionCardServicesContext';
 import { useSessionLiveActivity } from './useSessionLiveActivity';
 import { SessionCardView } from './SessionCardView';
 import { SessionCardVM } from '../../../viewmodel/session-card-vm';
@@ -168,7 +169,7 @@ export const SessionCard = (props: SessionCardProps) => {
 
     setShareDialog({ ...dialog, isCreating: true, error: undefined, copied: false });
     try {
-      const response = await apiClient.createAgentHarborFsShare({
+      const response = await createShare({
         identifier,
         scope: dialog.scope,
         ttl: `${dialog.ttlHours}h`,
@@ -232,12 +233,13 @@ export const SessionCard = (props: SessionCardProps) => {
     return Boolean(current.agentharborfsBranchId || current.baseSnapshot || current.headSnapshot);
   });
 
+  const { diffSession, createShare } = useSessionCardServices();
   // Fetch diff data for terminal sessions to populate changeSummary
   const [diffData] = createResource(
     () => (isTerminal() && hasDiffAnchor() ? session().id : null),
     async (id: string) => {
       try {
-        return await apiClient.diffSession(id);
+        return await diffSession(id);
       } catch {
         return null;
       }

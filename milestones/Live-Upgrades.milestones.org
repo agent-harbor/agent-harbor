@@ -271,7 +271,7 @@
       schedules do not), the restart capture with redaction and draft
       exclusion, and the discrepancy rules (38a57e490). Fed by live signals
       in the items below.
-    - [ ] Wire compatibility across builds (LU-AREQ7): the successor decodes
+    - [X] Wire compatibility across builds (LU-AREQ7): the successor decodes
       every event an older runner sends. Observed 2026-11-04 on gpu-server-001:
       =Failed to decode inner SessionEvent from SessionEventSeq ...
       OffsetSkipsVariableBytes(13)= for an older recorder after a hand-over.
@@ -280,8 +280,17 @@
       Progress: the awaiting-input frame of the older three-field build (the
       gpu-server-001 case) decodes since e3b7735bf; the park and its kind are
       kept locally and only the park goes upstream, so the sequence stays
-      contiguous (=crates/ah-core/tests/awaiting_input_mixed_build.rs=). Open:
-      golden bytes for every other variant the previous pin sends.
+      contiguous (=crates/ah-core/tests/awaiting_input_mixed_build.rs=).
+      Done: =crates/ah-rest-api-contract/tests/session_event_wire_golden.rs=
+      holds the bytes pin 11's own build (efe2c0ec9c0) writes for one sample
+      of every variant, checked in both directions, and
+      =just test-pin-compatibility= runs it with the older-layout decoders and
+      the =ahead= database tests on every pin candidate. Pin 12's review
+      found that 9825f3f6 had reshaped =SessionGitCommitAttributedEvent=, and
+      the golden test fails on that layout;
+      the patch id now travels as the appended =SessionGitCommitPatchId=, and
+      9825f3f6's frames still decode
+      (=crates/ah-core/tests/commit_patch_id_mixed_build.rs=).
     - [ ] =tool_executions= for every agent from the agent's direct command
       relays (background keepers and watchers are recorded but do not block,
       LU-AREQ8).

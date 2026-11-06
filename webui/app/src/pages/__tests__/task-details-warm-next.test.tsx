@@ -91,10 +91,22 @@ function stubInbox(
   } as InboxContextValue;
 }
 
-async function renderRoute() {
+async function renderRoute(options: { q?: string } = {}) {
   const navigated: string[] = [];
   const shows: string[] = [];
-  const { services, calls } = countedServices(navigated);
+  const { services: counted, calls } = countedServices(navigated);
+  // The sessions list store is app-wide: record every read any page asks of it.
+  const listReads: Array<Record<string, unknown>> = [];
+  const services: TaskDetailsServices = {
+    ...counted,
+    sessionList: {
+      ...counted.sessionList,
+      refresh: (params, ...rest) => {
+        listReads.push({ ...(params as Record<string, unknown>) });
+        return counted.sessionList.refresh(params, ...rest);
+      },
+    },
+  };
   const [nextId, setNextId] = createSignal<string | null>(NEXT);
   const [prevId, setPrevId] = createSignal<string | null>(null);
   const [openingId, setOpeningId] = createSignal<string | null>(null);
@@ -122,7 +134,11 @@ async function renderRoute() {
                 <TaskDetailsServicesProvider
                   services={{
                     ...services,
-                    router: { ...services.router, routeId: () => params['id'] },
+                    router: {
+                      ...services.router,
+                      routeId: () => params['id'],
+                      searchParams: () => (options.q ? { q: options.q } : {}),
+                    },
                   }}
                 >
                   <TaskDetailsRoute />
@@ -141,7 +157,7 @@ async function renderRoute() {
       'OAuth2',
     ),
   );
-  return { history, navigated, shows, calls, pressNext };
+  return { history, navigated, shows, calls, listReads, pressNext };
 }
 
 const item = (id: string) =>
@@ -159,6 +175,15 @@ describe('task details: the next item is warm', () => {
     expect(warm.getAttribute('aria-hidden')).toBe('true');
     // The warm page is a whole page, not a placeholder.
     expect(warm.querySelector('[data-testid="task-details"]')).not.toBeNull();
+  });
+
+  it('tdp_areq12_a_warm_page_never_rewrites_the_shared_sessions_list_query', async () => {
+    const { listReads } = await renderRoute({ q: 'oauth' });
+    // Every read of the shared store after the pages settled is the shown page's query.
+    await waitFor(() => expect(listReads.length).toBeGreaterThan(0));
+    expect(listReads.at(-1)).toMatchObject({ q: expect.stringContaining('oauth') });
+    for (const read of listReads)
+      expect(read).toMatchObject({ q: expect.stringContaining('oauth') });
   });
 
   it('tdp_areq1_choosing_next_only_flips_visibility_and_builds_and_requests_nothing', async () => {

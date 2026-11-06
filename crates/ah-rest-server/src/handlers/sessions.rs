@@ -1255,6 +1255,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
+        SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
     }
 }
 
@@ -1443,6 +1444,10 @@ fn event_label(event: &SessionEvent) -> String {
         SessionEvent::SessionGitCommitAttributed(event) => format!(
             "Commit attributed: +{} / -{} lines",
             event.lines_added, event.lines_removed
+        ),
+        SessionEvent::SessionGitCommitPatchId(event) => format!(
+            "Commit patch id: {}",
+            String::from_utf8_lossy(&event.commit_sha)
         ),
         SessionEvent::SessionPullRequestAttributed(event) => format!(
             "Pull request attributed: {} #{} {}",

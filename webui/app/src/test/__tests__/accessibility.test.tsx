@@ -551,9 +551,11 @@ describe('M13: Accessibility Tests', () => {
       expect(statusElement).toBeTruthy();
       if (statusElement) {
         const classes = statusElement.className;
-        // Running status: pulsing orange dot (bg-orange-500) - high visibility
+        // Running status: pulsing dot (the TaskCard look's bg-emerald-400; bg-orange-500 before it) - high visibility
         // Non-running: text icon with color class (text-green-600, text-gray-600, etc.)
-        expect(classes).toMatch(/bg-orange-500|text-(green|gray|red|yellow|blue|orange)-[0-9]{3}/);
+        expect(classes).toMatch(
+          /bg-(orange-500|emerald-400)|text-(green|gray|red|yellow|blue|orange)-[0-9]{3}/,
+        );
       }
 
       // Verify cyan selection highlight has sufficient contrast (dark theme)

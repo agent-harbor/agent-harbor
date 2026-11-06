@@ -39,7 +39,7 @@ import { ContextFilesPanel } from '../../components/task-details/ContextFilesPan
 import { SessionBreadcrumbs } from '../../components/task-details/SessionBreadcrumbs';
 import { ShareControl } from '../../components/task-details/ShareControl';
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
-import { SessionTimelineScrubber } from '../../components/task-details/SessionTimelineScrubber';
+import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { OpenInIdeButton } from '../../components/task-details/OpenInIdeButton';
 import { SnapshotBrowser } from '../../components/task-details/SnapshotBrowser';
 import { TaskHealthChips } from '../../components/task-details/TaskHealthChips';
@@ -357,8 +357,9 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     handleOpenTerminalSession,
     terminalLinkResolver,
     handleReclaimSnapshots,
+    activityStrip,
+    followActivityLink,
     handleScrubberBranch,
-    handleScrubberMomentClick,
     handleSessionSelection,
     handleStopFocusedSession,
     active,
@@ -384,7 +385,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     recordedChanges,
     refetchSessionFsSnapshots,
     requestSessionFileDiff,
-    scrubberTimeline,
     searchQuery,
     selectedBranchId,
     selectedChatSessionId,
@@ -395,7 +395,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     sessionGraph,
     sessionInfos,
     sessionOptions,
-    sessionTimelineData,
     setFilesVisible,
     setFootprintOverride,
     setHistoryReadGeneration,
@@ -442,7 +441,6 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     terminalViewLayout,
     terminalWatchOnly,
     terminalWsUrl,
-    timelineBusyMoment,
     timelineFocusMoment,
     timelineSeek,
     workspacePath,
@@ -508,7 +506,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 sessions={sessionInfos()}
                 sessionGraph={sessionGraph()}
                 currentSessionId={focusedSessionId() ?? taskId() ?? ''}
-                onNavigate={id => navigate(`/tasks/${id}`)}
+                onNavigate={id => navigate(`/tasks/${encodeURIComponent(id)}`)}
                 activeAgents={managerFollowup.activeAgents()}
                 focusedAgentId={managerFollowup.focusedAgentId()}
                 isManagerPopupOpen={managerFollowup.isPopupOpen()}
@@ -756,6 +754,24 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               </span>
             </Show>
           </div>
+          {/* TDP-AREQ7: the session timeline, the bottom edge of the header. */}
+          <Show when={activityStrip()}>
+            {strip => (
+              <div class="hidden px-0 sm:block" data-testid="task-details-activity-strip">
+                <ActivityStrip
+                  startMs={strip().startMs}
+                  endMs={strip().endMs}
+                  idleSpans={strip().idleSpans}
+                  events={strip().events}
+                  nowMs={Date.now()}
+                  onLink={followActivityLink}
+                  onCreateBranch={event => {
+                    if (event.momentId) handleScrubberBranch(event.momentId);
+                  }}
+                />
+              </div>
+            )}
+          </Show>
         </header>
 
         {/* Inbox Prioritization M5: the focused session's priority and
@@ -1012,26 +1028,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     </For>
                   </div>
                 </Show>
-                <Show when={scrubberTimeline()}>
-                  {timeline => (
-                    <div class="hidden border-b border-bdr px-3 py-3 sm:block">
-                      <SessionTimelineScrubber
-                        timeline={timeline()}
-                        onMomentClick={momentId => void handleScrubberMomentClick(momentId)}
-                        onCreateBranch={handleScrubberBranch}
-                        disabled={timelineBusyMoment() !== null || sessionTimelineData.loading}
-                      />
-                      <Show when={timelineSeek()}>
-                        {seek => (
-                          <div
-                            class="mt-2 truncate text-[11px] text-muted"
-                            data-testid="timeline-seek-readonly"
-                            title={seek().mountPath}
-                          >
-                            Read-only snapshot {seek().snapshotId}
-                          </div>
-                        )}
-                      </Show>
+                <Show when={timelineSeek()}>
+                  {seek => (
+                    <div
+                      class="truncate border-b border-bdr px-3 py-1 text-[11px] text-muted"
+                      data-testid="timeline-seek-readonly"
+                      title={seek().mountPath}
+                    >
+                      Read-only snapshot {seek().snapshotId}
                     </div>
                   )}
                 </Show>

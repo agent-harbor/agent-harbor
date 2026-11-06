@@ -39,12 +39,15 @@ pub mod research;
 
 use ah_rest_api_contract::{
     BadgeForgeKind, BadgePullRequestState, SessionEvent, SessionGitCommitAttributedEvent,
-    SessionPullRequestAttributedEvent, SessionRepoInventorySampleEvent,
+    SessionGitCommitPatchIdEvent, SessionPullRequestAttributedEvent,
+    SessionRepoInventorySampleEvent,
 };
 use std::path::Path;
 
 pub use git::{CommitStats, GitError, Inventory};
-pub use identity::{RepoIdentity, canonicalize_remote, is_fingerprint, is_object_id};
+pub use identity::{
+    RepoIdentity, canonicalize_remote, is_fingerprint, is_object_id, patch_id_digest,
+};
 
 /// The blinded identities one repository's events carry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +109,47 @@ pub fn commit_event(
         doc_lines_delta: commit.doc_lines_delta,
         timestamp,
     })
+}
+
+/// The `SessionGitCommitPatchId` event that refines [`commit_event`]'s event
+/// with the commit's blinded patch id; `None` for a commit without a patch (a
+/// merge, an empty commit).
+pub fn commit_patch_id_event(
+    session_id: &str,
+    fingerprints: &RepoFingerprints,
+    commit: &CommitStats,
+    timestamp: u64,
+) -> Option<SessionEvent> {
+    let patch_id = commit.patch_id_sha256.as_deref()?;
+    Some(SessionEvent::SessionGitCommitPatchId(
+        SessionGitCommitPatchIdEvent {
+            session_id: session_id.as_bytes().to_vec(),
+            repo_fingerprint: fingerprints.repo.as_bytes().to_vec(),
+            commit_sha: commit.sha.as_bytes().to_vec(),
+            patch_id_sha256: patch_id.as_bytes().to_vec(),
+            timestamp,
+        },
+    ))
+}
+
+/// The events that attribute one commit, in the order producers emit them:
+/// the commit, then its patch id when it has one. Two events because the
+/// commit event keeps the layout older builds decode
+/// (`specs/Live-Upgrades.md` LU-AREQ7).
+pub fn commit_events(
+    session_id: &str,
+    fingerprints: &RepoFingerprints,
+    commit: &CommitStats,
+    timestamp: u64,
+) -> Vec<SessionEvent> {
+    std::iter::once(commit_event(session_id, fingerprints, commit, timestamp))
+        .chain(commit_patch_id_event(
+            session_id,
+            fingerprints,
+            commit,
+            timestamp,
+        ))
+        .collect()
 }
 
 /// A `SessionRepoInventorySample` event.
@@ -202,7 +246,7 @@ pub fn finalize_repository(
         let mut exclude: Vec<String> = baseline.start_tips.to_vec();
         exclude.extend(baseline.start_head.map(str::to_string));
         for commit in git::range_commits(repository, end_head, &exclude, baseline.started_at)? {
-            events.push(commit_event(session_id, &fingerprints, &commit, timestamp));
+            events.extend(commit_events(session_id, &fingerprints, &commit, timestamp));
         }
     }
     if let Some(tree) = end_tree {
