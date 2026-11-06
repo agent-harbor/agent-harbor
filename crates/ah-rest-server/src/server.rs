@@ -1812,6 +1812,11 @@ impl Server {
                 "/sessions/:id/llm-traffic/export",
                 get(handlers::session_llm_traffic::export_llm_traffic),
             )
+            // What every traffic source held (specs/LLM-Traffic-Sources.md).
+            .route(
+                "/sessions/:id/llm-traffic/availability",
+                get(handlers::session_llm_traffic::get_llm_traffic_availability),
+            )
             // Fleet-Session-Archive FSA5 — search the session index of the
             // caller's tenant, and excerpt one session around a match.
             .route(

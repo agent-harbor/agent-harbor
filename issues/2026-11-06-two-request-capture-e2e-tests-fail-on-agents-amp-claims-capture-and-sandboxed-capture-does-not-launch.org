@@ -6,7 +6,7 @@
   :recorded: 2026-11-06
   :observed_in: agent-harbor @ origin/agents 6b0c64351b (and its parent 6b0c64351b^, so not caused by the command-trace shim fork-window fix)
   :area: request capture (ah-cli launch path, llm-api-proxy wrapper, AHR monitoring capabilities, sandboxed capture notification sink)
-  :owner: llm-traffic-viz (request capture rework), routed by agent-upgrades
+  :owner: traffic-index (moved from llm-traffic-viz by agent-upgrades, 2026-11-06); tracked as M4 of milestones/2026-11-06-LLM-Traffic-Sources.milestones.org
   :END:
 
 * Observed
