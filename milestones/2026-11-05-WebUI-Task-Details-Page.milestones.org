@@ -144,7 +144,7 @@
 
 ** M4: Discreet activity strip on the top bar (TDP-AREQ7)
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: M1
    :END:
 
