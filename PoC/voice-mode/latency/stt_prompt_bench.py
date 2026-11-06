@@ -514,7 +514,7 @@ async def run(args, threshold: guard.IdleThreshold | None = None) -> dict:
             stop = threshold.stop_reasons(info["load_before"]) if threshold is not None else []
             if stop:
                 raise SystemExit(f"stopped before round {rnd}: {'; '.join(stop)}")
-            print(f"round {rnd}: m4 load {info['load_before']['loadavg'][0]:.2f}, "
+            print(f"round {rnd}: {info['load_before'].get('host', 'conductor')} load {info['load_before']['loadavg'][0]:.2f}, "
                   f"{SERVER_HOST} {info['server_before'].get('loadavg', ['?'])[0]}", flush=True)
             if alternate:
                 plan = alternating_plan(utts, rng)  # m1-mini: A/B/C back to back under the same load
@@ -535,7 +535,8 @@ async def run(args, threshold: guard.IdleThreshold | None = None) -> dict:
             info.update(load_after=guard.host_load(), server_after=guard.server_load(SERVER_HOST),
                         finished=round(time.time(), 3))
             rounds.append(info)
-            print(f"  done: m4 load {info['load_after']['loadavg'][0]:.2f}", flush=True)
+            print(f"  done: {info['load_after'].get('host', 'conductor')} load {info['load_after']['loadavg'][0]:.2f}",
+                  flush=True)
     finally:
         await stt.close()
     out = list(records.values())

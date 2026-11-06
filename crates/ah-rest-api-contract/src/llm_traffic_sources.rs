@@ -282,7 +282,12 @@ impl TrafficSourceEvent {
     /// The session event carrying this payload, stamped `timestamp` (Unix
     /// seconds, as every recorder event).
     pub fn to_event(&self, session_id: Option<&str>, timestamp: u64) -> SessionEvent {
-        let payload = match self {
+        Self::event_of(self.kind(), self.payload_json(), session_id, timestamp)
+    }
+
+    /// The JSON payload the event carries for this record.
+    pub fn payload_json(&self) -> Vec<u8> {
+        match self {
             Self::Sources(value) => serde_json::to_vec(value),
             Self::ProxyRequests(value) => serde_json::to_vec(value),
             Self::RelayTunnels(value) => serde_json::to_vec(value),
@@ -292,9 +297,38 @@ impl TrafficSourceEvent {
             }
         }
         // Plain structs of strings and numbers always serialize.
-        .unwrap_or_default();
+        .unwrap_or_default()
+    }
+
+    /// The session event of a record that arrived as `kind` and its JSON
+    /// `payload` (the recorder's form: the device relay sends them so over
+    /// the notification socket). `None` for a kind that is not a traffic
+    /// source's, or a payload that does not decode as one, so nothing else
+    /// can be injected through this path.
+    pub fn event_from_wire(
+        kind: &[u8],
+        payload: &[u8],
+        session_id: Option<&str>,
+        timestamp: u64,
+    ) -> Option<SessionEvent> {
+        let kind = std::str::from_utf8(kind).ok()?;
+        // The monitoring capability record is the recorder's own; a relay
+        // never sends it.
+        if kind == KIND_MONITORING_CAPABILITIES {
+            return None;
+        }
+        let event = Self::event_of(kind, payload.to_vec(), session_id, timestamp);
+        Self::from_event(&event).is_some().then_some(event)
+    }
+
+    fn event_of(
+        kind: &str,
+        payload: Vec<u8>,
+        session_id: Option<&str>,
+        timestamp: u64,
+    ) -> SessionEvent {
         SessionEvent::Orchestration(SessionOrchestrationEvent {
-            kind: self.kind().as_bytes().to_vec(),
+            kind: kind.as_bytes().to_vec(),
             target_session_id: session_id.map(|id| id.as_bytes().to_vec()),
             description: None,
             payload: Some(payload),
@@ -306,6 +340,43 @@ impl TrafficSourceEvent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relays_wire_record_becomes_only_a_traffic_source_event() {
+        let batch = TrafficSourceEvent::ProxyRequests(ProxyRequestsBatch {
+            capture_session_id: "cs-1".to_string(),
+            records: Vec::new(),
+            is_final: true,
+        });
+        let event = TrafficSourceEvent::event_from_wire(
+            batch.kind().as_bytes(),
+            &batch.payload_json(),
+            Some("s-1"),
+            9,
+        )
+        .expect("a proxy batch is accepted");
+        assert_eq!(TrafficSourceEvent::from_event(&event), Some(batch));
+
+        // The recorder's own monitoring record cannot be forged through it,
+        // nor any other kind, nor a payload that does not decode.
+        let monitoring = TrafficSourceEvent::Monitoring(serde_json::json!({ "enabled": false }));
+        assert!(
+            TrafficSourceEvent::event_from_wire(
+                monitoring.kind().as_bytes(),
+                &monitoring.payload_json(),
+                None,
+                0
+            )
+            .is_none()
+        );
+        assert!(
+            TrafficSourceEvent::event_from_wire(b"milestone_updated", b"{}", None, 0).is_none()
+        );
+        assert!(
+            TrafficSourceEvent::event_from_wire(KIND_RELAY_TUNNELS.as_bytes(), b"[]", None, 0)
+                .is_none()
+        );
+    }
 
     #[test]
     fn traffic_source_events_round_trip_through_orchestration() {
