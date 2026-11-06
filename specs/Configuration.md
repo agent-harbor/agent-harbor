@@ -1638,6 +1638,44 @@ one overrides, and refuses to create the session with an error that names the
 layer (for example, `invalid [inbox] default-priority in the repo configuration
 layer: unknown session priority 'critical'`).
 
+### `[upgrades]` Section
+
+What happens to running sessions when a new third-party agent executable is
+installed. The behavior is specified in
+[Live-Upgrades.md § Policy](Live-Upgrades.md#policy).
+
+```toml
+[upgrades]
+agent-policy = "new-sessions"   # new-sessions (default) | eager; the fleet sets eager
+wait-for-background = "0"       # a duration; how long an upgrade at a checkpoint
+                                # waits for background work and watchers
+[upgrades.agents.codex]
+policy = "eager"                # per agent, overriding agent-policy
+```
+
+- `upgrades.agent-policy`, `upgrades.agents.<agent>.policy`: `new-sessions`
+  leaves running sessions on their executable until they end or someone runs
+  `ah upgrade <agent>`; `eager` upgrades each at its next safe checkpoint. An
+  agent's own `policy` wins over `agent-policy`. Read by the daemon, which
+  applies the policy, and by `ah upgrade status`, which shows it.
+- `upgrades.wait-for-background`: the duration syntax of `[notifications]`;
+  `0` does not wait.
+- There is no runner policy: an Agent Harbor update alone never restarts an
+  agent ([Live-Upgrades.md OD-14](Live-Upgrades.md#od-14-whether-an-agent-harbor-only-update-restarts-agents)).
+  The section refuses unknown keys.
+
+Flag / ENV / REST mapping: `ah upgrade apply --policy <new-sessions|eager>`
+applies a policy for one run without changing the configuration. No
+environment variable maps to these keys.
+
+**Validation**: the schema types the policies and the duration as strings, as
+in `[inbox]`, so a misspelled string does not make its file fail to load; it
+is reported where it is read, in an error that starts with its key (for
+example `upgrades.agents.grok.policy:`) and names the policies it accepts. A
+value of another type (`wait-for-background = 0`, not `"0"`), or an unknown
+key, fails the section. An agent name under `[upgrades.agents]` is not
+checked: a misspelled one applies to no agent.
+
 ### `[notifications]` Section
 
 The soft threshold after which a running command reports itself as `session.slow`

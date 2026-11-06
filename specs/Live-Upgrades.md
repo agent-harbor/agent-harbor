@@ -876,19 +876,58 @@ Serves: LU-AREQ3, LU-AREQ4.
 
 At launch the runner records, in its manifest
 ([Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)),
-the agent executable it resolved (canonical path) and the agent version it
-reported (the `agent_version` the recorder already stores), and its own
-build identity.
+its own build identity and an `agent` object, additive to the manifest
+schema:
+
+- `software`: the agent, as its command name (`claude`, `codex`, `agy`, …);
+- `executable`: the agent executable the launch resolved, and
+  `canonical_executable`, that path with its links resolved;
+- `identity`: the canonical file's size and modification time, and on Unix
+  its device and inode, so that an install that overwrites the same file
+  (`npm i -g` behind a stable `cli.js`, `cargo install` over
+  `~/.cargo/bin/<name>`) is told from the file the session started;
+- `version`: the version the launcher detected (the `agent_version` the
+  recorder already stores), absent when it detected none;
+- `resolution`: what the launch resolved the agent from: the agent's
+  override variable and its value when set, the real user home, and the
+  `PATH`, as the launch had them.
+
+The executable is resolved by the **launcher**, not read from the runner's
+own command: the runner is often handed `ah` itself (`ah agent record … --
+ah claude …`), and the agent is resolved by the process it starts. The
+launcher resolves it as that process will, from the environment it will
+have (the launcher's, with the runner's `--env` overrides applied, the last
+of a repeated variable winning, case-insensitively on Windows), and hands it
+to the runner. A manifest without `agent` (a runner that predates it, or a
+launch that resolved no local executable) has no pending upgrade: nothing
+tells what its agent runs.
 
 The daemon recomputes, whenever the activation store's current version
 changes and every 10 minutes, what a **new** launch of each running session's
-agent would resolve now. It uses the launcher's own resolution
-(`crates/ah-core/src/agent_binary.rs`): the `AH_<AGENT>_BINARY` override for
-the agents that have one (not Grok, OpenCode or Amp), then `~/.local/bin`,
-`~/.cargo/bin`, `~/.npm-global/bin`, pnpm's directory and `~/bin`, then
-`PATH` as the session's launch environment had it. A `home-switch` changes
-the profile directories those name. A session has an **upgrade pending**
-when the agent executable would change (`claude 2.1.312 → 2.1.320`).
+agent would resolve now. It uses the resolution every agent launch uses
+(`crates/ah-agents/src/binary_resolver.rs`: `launch_resolution`, through
+which every executor resolves its binary), fed the recorded `resolution`
+rather than the daemon's own environment: the override when one was set,
+then `~/.local/bin`, `~/.cargo/bin`, `~/.npm-global/bin`, pnpm's directory
+and `~/bin` of the recorded home, then the recorded `PATH`. Antigravity's
+launch reads only its override, as written, and `PATH`; an empty override
+resolves to nothing. OpenCode's also tries its dev-shell alias
+`opencode-local` on `PATH` when nothing else resolves. Codex's resolution
+runs each `codex` on `PATH` with `--version` to pick the newest, so a
+recomputation costs a probe per candidate; it runs once per distinct
+recorded `resolution`, not once per session. (The agent catalog's resolver,
+`crates/ah-core/src/agent_binary.rs`, is not the one launches use.)
+A `home-switch` changes the profile directories those name.
+
+A session has an **upgrade pending** when a new launch would run another
+file: the canonical path a new launch resolves differs from the recorded
+`canonical_executable`, or it is the same path and its `identity` differs.
+A Nix profile switch changes the store path behind the same profile link,
+so canonical paths are compared, not the paths as written. The pending
+state reads `claude 2.1.312 → 2.1.320`: the new version is the new
+executable's `--version`, probed as the launcher probes it, and the arrow is
+shown without it when the probe fails. A resolution that finds nothing (the
+agent was uninstalled) is not an upgrade, and leaves the session alone.
 
 An Agent Harbor update alone never restarts a running agent ([OD-14](#od-14-whether-an-agent-harbor-only-update-restarts-agents)): agents
 are restarted only when their own version is upgraded. Because the runner
