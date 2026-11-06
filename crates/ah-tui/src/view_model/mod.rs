@@ -117,7 +117,7 @@ pub use plan_modal::{
 pub use repository_selector_model::{
     RepositoryDisplayItem, RepositoryIcon, RepositorySelectorViewModel, RepositorySortOrder,
 };
-pub use session_indicators::{DockEdge, ScrollIndicator, SessionIndicatorsViewModel};
+pub use session_indicators::{FsSnapshotMode, SessionIndicatorsViewModel};
 pub use session_viewer_model::{
     DisplayItem, SessionViewerFocusState as RecorderFocusState, SessionViewerMode,
     SessionViewerMouseAction, SessionViewerMsg as RecorderMsg,

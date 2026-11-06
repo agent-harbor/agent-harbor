@@ -209,7 +209,8 @@ Label details:
 The row is laid out from its view's template (SVSB-AREQ8). Widgets left of
 `{spacer}` form the left group, those right of it are right-aligned, and
 adjacent widgets in a group are separated by `•` (docked widgets: `switch`,
-`acp`, `leader`, by two spaces). A widget that is not shown at the moment (the
+`acp`, `leader`, by two spaces). The spacer is at least two columns wide, so
+the two groups never read as one. A widget that is not shown at the moment (the
 segment table's "Shown when") takes no space and no separator. The relay
 notice is not a template widget: it always takes the left edge.
 

@@ -383,10 +383,21 @@ fn palette_step(chunk: &[u8], filter: &str) -> PaletteStep {
     PaletteStep::Filter(format!("{filter}{typed}"))
 }
 
+/// The session's snapshot mode as the attached viewer learns it: empty until
+/// the server answers (or for good, when it cannot), which reads as a session
+/// that takes snapshots (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
+pub type SnapshotModeCell = std::sync::Arc<std::sync::OnceLock<ah_tui::view_model::FsSnapshotMode>>;
+
 /// Show the palette and read keys until one of them closes it or names a
-/// command. `rest` holds keys that came in the same read as the leader.
-async fn palette_session(mut rest: Vec<u8>, stdin: &mut tokio::io::Stdin) -> Option<Command> {
-    let rows_all = attach_chrome::palette_rows();
+/// command. `rest` holds keys that came in the same read as the leader;
+/// `snapshots` is the session's snapshot mode as known when the palette
+/// opens, which decides whether the recorded-changes command is listed.
+async fn palette_session(
+    mut rest: Vec<u8>,
+    stdin: &mut tokio::io::Stdin,
+    snapshots: ah_tui::view_model::FsSnapshotMode,
+) -> Option<Command> {
+    let rows_all = attach_chrome::palette_rows(snapshots);
     let mut filter = String::new();
     let (cols, rows) = current_viewport();
     paint(&attach_chrome::palette(
@@ -471,6 +482,12 @@ async fn run_tui(state: &ViewerState) {
 /// Run an attached terminal over `stream` until the user detaches or the
 /// session ends.
 ///
+/// `snapshots` receives whether the session takes filesystem snapshots, asked
+/// in the background so the attach never waits for it: without them the
+/// palette does not offer the recorded-changes command
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1). The status row shows
+/// only the leader caption, so it has no changes segment either way.
+///
 /// `read_only` suppresses the input path entirely rather than filtering it:
 /// a viewer has nothing to send, and not opening the path at all is one fewer
 /// place for a bypass to hide. The executor enforces this again regardless.
@@ -481,6 +498,7 @@ pub async fn run_attached_terminal<S>(
     prediction_threshold: Duration,
     prediction_transport: PredictionTransport,
     on_close: Option<OnClose>,
+    snapshots: SnapshotModeCell,
 ) -> Result<AttachExit>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -548,7 +566,12 @@ where
                         }
                         Command::SwitchTui => run_tui(&input_state).await,
                         Command::Palette => {
-                            next = palette_session(std::mem::take(&mut rest), &mut stdin).await;
+                            next = palette_session(
+                                std::mem::take(&mut rest),
+                                &mut stdin,
+                                snapshots.get().copied().unwrap_or_default(),
+                            )
+                            .await;
                             repaint_agent(&input_state).await;
                         }
                     }

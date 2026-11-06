@@ -5761,10 +5761,29 @@ impl Drop for LiveMouseMirrorGuard {
 /// `--agent-software`, naming the destination TUI in the Agent Activity view's
 /// footer switch affordance; `None` (⇒ "Switch to Native TUI") when unknown.
 fn recorded_agent_short_name(args: &RecordArgs) -> Option<String> {
+    recorded_agent_software(args).map(|software| software.short_display_name().to_string())
+}
+
+/// The recorded agent, from `--agent-software`; `None` when unknown.
+fn recorded_agent_software(args: &RecordArgs) -> Option<AgentSoftware> {
     args.agent_software
         .as_deref()
         .and_then(|value| value.parse::<AgentSoftware>().ok())
-        .map(|software| software.short_display_name().to_string())
+}
+
+/// What the status row needs to know about this recording: its agent, whose
+/// row inset the native views match (SVSB-AREQ5), and whether it takes
+/// snapshots, from the `--fs-snapshots` it was launched with (SVSB-AREQ1)
+/// (`specs/Session-Viewer-Status-Bar.md`).
+fn recorded_status_row_facts(
+    args: &RecordArgs,
+) -> crate::session_viewer_deps::SessionStatusRowFacts {
+    crate::session_viewer_deps::SessionStatusRowFacts {
+        agent_software: recorded_agent_software(args),
+        fs_snapshot_mode: crate::view_model::session_indicators::FsSnapshotMode::from_selector(
+            args.fs_snapshots.as_deref(),
+        ),
+    }
 }
 
 /// Whether this recording is non-interactive, logged once with the reason.
@@ -11925,7 +11944,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
         // The live viewer co-owns the native view and the Agent Activity view
         // (`specs/ah-agent-record.md` §6.0.2 / §6.0.4).
-        let switchable = build_live_switchable_session(
+        let mut switchable = build_live_switchable_session(
             view_model,
             &viewer_config,
             &deps.settings,
@@ -11934,6 +11953,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             live_config,
             recorded_agent_short_name(&args),
         );
+        // The status row's gutter matches the agent's own rows and its
+        // changes segment follows the launch's snapshot mode
+        // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1, SVSB-AREQ5).
+        let facts = recorded_status_row_facts(&args);
+        switchable.set_status_row_agent(facts.agent_software);
+        switchable.set_fs_snapshot_mode(facts.fs_snapshot_mode);
 
         Some((switchable, viewer_config, terminal))
     } else {
@@ -14257,6 +14282,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // "Claude"); `None` ⇒ "Switch to Native TUI". Uses the concise
             // form so the label plus the trailing footer status both fit.
             agent_display_name: recorded_agent_short_name(&args),
+            status_row_facts: recorded_status_row_facts(&args),
             // Post-record playback is not attached to a live in-process follower.
             live_pty_rx: None,
             keystroke_tx: None,
@@ -15511,7 +15537,11 @@ mod esc_action_tests {
             followers.iter().any(|f| f == "F10 Close session"),
             "{followers:?}"
         );
-        let close = palette_entries(&keymap, false)
+        let available = crate::live_keys::LiveCommandAvailability {
+            inbox: false,
+            recorded_changes: true,
+        };
+        let close = palette_entries(&keymap, available)
             .into_iter()
             .find(|e| e.operation == KeyboardOperation::CloseSessionToDashboard)
             .expect("the palette lists close session");

@@ -121,6 +121,7 @@ async fn main() -> anyhow::Result<()> {
         session_share_api: None,
         session_id: None,
         agent_display_name: None,
+        status_row_facts: Default::default(),
         live_pty_rx: None,
         keystroke_tx: None,
         recording_moment_index: None,

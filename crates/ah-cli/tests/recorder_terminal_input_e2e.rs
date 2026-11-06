@@ -31,8 +31,10 @@
 //!   multi-line paste; leader F10 ends the session and neither key is
 //!   written to the agent.
 //! * `recorder_live_view_switches_to_agent_activity_and_back`: the live
-//!   viewer's status row offers "Switch to AH TUI" and names the leader;
-//!   leader F4 flips to the Agent Activity view (" F4 Switch to Claude TUI ")
+//!   viewer's status row names the leader and shows neither a switch
+//!   affordance nor, in this `--fs-snapshots disable` launch, a changes
+//!   segment (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1, SVSB-AREQ4);
+//!   leader F4 flips to the Agent Activity view ("F4 Switch to Claude TUI")
 //!   and back to the agent's terminal, which kept everything the agent
 //!   printed meanwhile (`specs/ah-agent-record.md` §6.0.2, §6.0.5).
 //! * `recorder_question_mark_mid_prompt_reaches_the_agent`,
@@ -560,11 +562,12 @@ done
 "#;
 
 /// The live recorder offers the runtime switch to the Agent Activity view
-/// (`specs/ah-agent-record.md` §6.0.2): the native view's status row shows
-/// " F4 Switch to AH TUI " (the key resolved from
-/// `keys:toggle-agent-activity-ui`), F4 flips to the Agent Activity view,
-/// whose status row names the recorded agent (" F4 Switch to Claude TUI "),
-/// and F4 again flips back to the agent's terminal with nothing lost: the
+/// (`specs/ah-agent-record.md` §6.0.2) behind the leader: the native view's
+/// status row names the leader and has no switch affordance
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4), and, the launch taking
+/// no snapshots, no changes segment (SVSB-AREQ1). Leader F4 flips to the
+/// Agent Activity view, whose status row names the recorded agent
+/// ("F4 Switch to Claude TUI"), and leader F4 again flips back to the agent's terminal with nothing lost: the
 /// marker printed before the switch and the output the agent produced while
 /// the Activity view was shown are both on the screen. F10 still closes the
 /// session afterwards. Neither F4 press reaches the agent, while a key typed
@@ -609,17 +612,21 @@ fn recorder_live_view_switches_to_agent_activity_and_back() {
         log.path.display()
     );
 
-    // The native view advertises the switch (a click target; its key is a
-    // follower of the leader, which the status row names: §6.0.5 LRK-AREQ5).
+    // The native view's status row names the leader, whose follower is the
+    // switch (§6.0.5 LRK-AREQ5), and shows no switch affordance (SVSB-AREQ4);
+    // the launch runs with `--fs-snapshots disable`, so it shows no changes
+    // segment either (SVSB-AREQ1). The halts segment proves the row is drawn.
     let screen = tmux.wait_for(
         &mut log,
-        "the native status row offers the switch",
-        |screen| screen.contains("Switch to AH TUI"),
+        "the native status row names the leader",
+        |screen| screen.contains(LEADER_CAPTION) && screen.contains("halts prevented"),
     );
-    assert!(
-        screen.contains(LEADER_CAPTION),
-        "the status row names the leader; screen:\n{screen}"
-    );
+    for gone in ["Switch to AH TUI", "changes recorded"] {
+        assert!(
+            !screen.contains(gone),
+            "the live status row shows no `{gone}`; screen:\n{screen}"
+        );
+    }
 
     // Leader F4 flips to the Agent Activity view, whose affordance names the
     // agent.
@@ -627,7 +634,7 @@ fn recorder_live_view_switches_to_agent_activity_and_back() {
         &mut log,
         "leader F4 shows the Agent Activity view",
         &[LEADER, "F4"],
-        |screen| screen.contains("F4 Switch to Claude TUI") && !screen.contains("Switch to AH TUI"),
+        |screen| screen.contains("F4 Switch to Claude TUI") && !screen.contains(LEADER_CAPTION),
     );
 
     // The agent keeps running and printing while its terminal is hidden.
@@ -659,7 +666,8 @@ fn recorder_live_view_switches_to_agent_activity_and_back() {
         "leader F4 returns to the agent's terminal",
         &[LEADER, "F4"],
         |screen| {
-            screen.contains("Switch to AH TUI")
+            screen.contains(LEADER_CAPTION)
+                && !screen.contains("Switch to Claude TUI")
                 && screen.contains("LIVE-SWITCH-START")
                 && screen.contains("PRINTED-WHILE-ACTIVITY-SHOWN")
         },
