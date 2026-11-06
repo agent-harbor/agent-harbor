@@ -13,7 +13,7 @@ manager =fsa-mgr= = =m1-mini:claude:37dcc191=):
 
 | Host              | Queue                                   | Notes                                                                                     |
 |-------------------+-----------------------------------------+-------------------------------------------------------------------------------------------|
-| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA8 FSA9      | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
+| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA8 FSA10 FSA11 FSA12 FSA9 | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
 | nixos-ci-bare-002 | FSA1 FSA2 FSA7 FSA7b                    | import audit and converter fixes against the Linux stores; then resume                    |
 | m4                | FSA2m                                   | macOS-only stores: AntiGravity =.db= conversations, Cursor; launched when FSA1 is completed |
 | eli-pc            | FSA2w                                   | Windows paths and stores; launched by hand (psmux) when FSA1 is completed                  |
@@ -3925,7 +3925,8 @@ Residuals of the review (2026-10-25):
 Hosted gap closed (2026-10-27; option 2 of the issue, a marker the worker
 can already read, chosen by the FSA driver because it needs no grant
 change; the fsa-mgr operator note of 2026-10-27 directed the fix but did
-not pick an option, so this choice awaits operator confirmation):
+not pick an option, so this choice awaited operator confirmation; the
+operator replaced it on 2026-11-06 with general session properties, FSA10):
 - =sessions.imported= (0 or 1, never =NULL=; migration
   =20261027000200_sessions_imported_marker= in both dialects, pinned in the
   migration manifest). =ImportedSessions::insert= sets it in the
@@ -4132,8 +4133,10 @@ Search and excerpt:
   (=session_search_cmd.rs=); the CLI fills =origin_server=.
 
 Spec amendments that change what the specs stated, approved by the manager
-agent (=fsa-mgr=) on review, 2026-10-27, and pending operator confirmation
-(not operator-approved; each is reversible without a data migration):
+agent (=fsa-mgr=) on review, 2026-10-27. Operator decision 2026-11-06
+(Zahary Karadjov): the eager-indexing setting is confirmed; the multi-tenant
+=501= is replaced by tenant-scoped routes in FSA12, and the hosted search
+routes get the SDS defenses in FSA11:
 - *Eager indexing is a server setting* (Fleet-Session-Archive.md §4 "When":
   =ServerConfig::index_recordings_on_upload=, on in =ah server start=
   (=crates/ah-cli/src/daemon/runtime.rs=) and the standalone =ah-rest-server=
@@ -5769,10 +5772,153 @@ URL, so nothing recorded above changes. The remaining operator steps, the
 hub upgrade and the first import, now concern the macbook-2012 hub. The
 dry runs above used =--server hms= against the old host.
 
+*Operator decisions (2026-11-06, Zahary Karadjov).* The hub on macbook-2012
+runs a revision at or after =52c70a86ab0= (its =agent-harbor-hub.service= runs
+=/nix/store/yhlm2c95…-agent-harbor-cli-0.6.16=, the same build as this
+host's =ah=; dotfiles pin =a7caf6fb40a=); the first import into it is
+approved. Hosts: home-pc's history is imported (removed from
+=excludeHosts=); eli-pc's =ah.exe= may be built with plain =cargo= in the
+dev env, a one-off exception to the reprobuild path while
+=issues/2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org=
+is open; gpu-server-001's dotfiles branch =ai-restore-sessions-safe-sync= is
+caught up by merging =main= into it; the operator restores access to
+eli-wsl, vm-m4-nixos and m1-mini, and all three are imported. Spec
+decisions:
+- confirmed: eager indexing as a server setting (FSA5); the
+  =recording_generation= bump on a re-registration (FSA4); the one-time
+  =403= fallback to the enrollment token and the retry-once-then-skip
+  crash rule (FSA6);
+- replaced: the =sessions.imported= marker, by general session properties
+  that describe what a session supports (FSA10); the multi-tenant =501= of
+  the personal chat-history routes, by tenant-scoped routes, the OSS
+  server being the single-tenant case of the same model (FSA12); the hosted
+  search routes' exemption from the SDS defenses, by the same masking,
+  audit and per-(org, user) in-memory budget (FSA11).
+The backfill continues meanwhile; the hub is upgraded once more after
+FSA10–FSA12, before FSA9.
+
+
+** FSA10: Session properties instead of the imported marker
+:PROPERTIES:
+:status: planned
+:depends_on: FSA5 FSA6
+:complexity: medium
+:END:
+
+Operator direction (2026-11-06): an imported session is not special. What it
+lacks (filesystem snapshots, an executor, a live run) is a valid state for
+other sessions too, so the session's metadata describes only the properties
+that gate functionality, for every session alike, and provenance is
+descriptive metadata.
+
+*** Deliverables
+- [ ] Spec first (Fleet-Session-Archive.md §3 "Registration marker" and §4,
+  Hosted-Tenant-Isolation.md, Proposed-Database-Schema.md): the
+  =sessions.imported= marker is replaced by general properties:
+  - the recording's ingest rule: the recording is uploaded only by its
+    origin node, under recording generations, so the QUIC ingest refuses it
+    and no sub-session's events are projected into it. It gates append,
+    finalize, the QUIC refusal and the sub-session projection for every
+    session that has it; a direct session has it exactly when its recording
+    follows the same rules, which this milestone decides from the code and
+    records;
+  - whether the session has filesystem snapshots, derived from its snapshot
+    columns, not from how it was created (fixes the search hits of direct
+    and continuation sessions, which claim snapshots today);
+  - provenance (origin node and host, agent, native id and path) stays in
+    =imported_sessions= as descriptive metadata only.
+- [ ] A migration in both dialects replaces =sessions.imported=, converting
+  existing rows; the hosted background worker reads the new property with
+  its existing grants. Pinned in the migration manifest.
+- [ ] No server, CLI or webui code branches on "imported"; search hits and
+  =ah search --sessions= show provenance where it exists instead of an
+  imported/recorded kind.
+- [ ] Tests: the existing =session_import_api=, =session_search_server= and
+  hosted worker projection tests pass against the new property; a direct
+  and a continuation session's hits report no snapshots; the migration
+  converts a marked row in both dialects.
+
+*** Verification
+- test_name: cargo nextest run -p ah-rest-server --test session_import_api --test session_search_server
+  description: Imported, direct and continuation sessions gated by the general properties; no hit claims snapshots its session lacks
+  status: pending
+
+** FSA11: SDS defenses for hosted session search
+:PROPERTIES:
+:status: planned
+:depends_on: FSA5
+:complexity: medium
+:END:
+
+Operator direction (2026-11-06): the Sensitive-Data-Sources defenses guard
+against a program that mines recorded sessions through the APIs, and the
+risk is the same on the hosted platform, so hosted gets the same defenses.
+
+*** Deliverables
+- [ ] Spec first (Sensitive-Data-Sources.md SDS5/SDS6,
+  Fleet-Session-Archive.md §4 "Access", Hosted-Tenant-Isolation.md): on a
+  multi-tenant server =GET /api/v1/search/sessions= and
+  =/api/v1/sessions/{id}/excerpt= are =session-history= data endpoints too:
+  - excerpts and hits are masked; hosted has no step-up, so they are always
+    masked there until a hosted step-up exists;
+  - every read is audited in the tenant's =policy_decision_log= chain, and a
+    read that cannot be audited is not served;
+  - reads are budgeted per (org, user) in memory, per server process, like
+    the OSS edition: the ledger is bounded with eviction and resets on a
+    restart; a shared store is needed only if hosted runs several replicas
+    behind one endpoint, which the spec states as the limit.
+- [ ] Code: the multi-tenant branch of =begin_session_history_read= no
+  longer skips the defenses; =BudgetKey= carries the org and user of a REST
+  credential.
+- [ ] Tests on PostgreSQL: masked hits and excerpts, audit rows in the
+  caller's tenant chain, one user's exhausted budget does not limit another
+  user or org, the ledger's eviction bound; single-user behaviour unchanged.
+
+*** Verification
+- test_name: cargo nextest run -p ah-rest-server --test session_search_server
+  description: Hosted search and excerpt masked, audited per tenant and budgeted per (org, user)
+  status: pending
+
+** FSA12: Tenant-scoped personal chat history
+:PROPERTIES:
+:status: planned
+:depends_on: FSA5
+:complexity: large
+:END:
+
+Operator direction (2026-11-06): the OSS deployment is the single-tenant case
+of the same model (tenant zero), so data migrates cleanly from the commercial
+platform to a local deployment and back, and the commercial platform can be
+licensed on-premise.
+
+*** Deliverables
+- [ ] Spec first (Encrypted-Chat-History-Database.md §7.1,
+  Fleet-Session-Archive.md §4 "Tenancy and dialect",
+  Hosted-Tenant-Isolation.md, Proposed-Database-Schema.md): the personal
+  chat-history store is tenant-scoped. Every query names =org_id= and runs
+  in the tenant's signed transaction; the SQLite-only tables (backfill
+  cursors, sync state, FTS snapshots, history model) get PostgreSQL versions
+  with the forced RLS floor and a Hosted-Tenant-Isolation class entry; the
+  history keys are per tenant (the daemon's master key is tenant zero's).
+- [ ] Spec draft, for operator approval: moving a tenant's data between an
+  OSS deployment and the commercial platform (hosted or on-premise), in
+  both directions.
+- [ ] Code: =/api/v1/chat-history/*= and =/api/v1/history/*= served on a
+  multi-tenant server, scoped to the caller's tenant; the =501= of
+  =open_store_for_state= removed.
+- [ ] Tests: two tenants on PostgreSQL never see each other's chat history
+  through any route of either tree (replacing the =501= proof in
+  =search_is_scoped_to_the_callers_tenant=); single-user behaviour unchanged.
+
+*** Verification
+- test_name: cargo nextest run -p ah-rest-server --test session_search_server
+  description: Every chat-history and history route tenant-scoped on PostgreSQL; nothing answers 501
+  status: pending
+
 ** FSA9: Acceptance: the runbook on the server
 :PROPERTIES:
 :status: planned
-:depends_on: FSA8
+:depends_on: FSA8 FSA10 FSA11 FSA12
 :complexity: small
 :END:
 
