@@ -84,7 +84,7 @@
 # Git shim is installed in migration mode") and fails every commit or push,
 # which is what happened on 2026-11-06. Bare concurrent `prek install`s race
 # the same way (reported upstream: docs/upstream/prek-install-non-atomic-hook-write.md).
-# Three measures, in `main`:
+# Four measures, in `main`:
 #
 #   * Writing the hooks atomically. `ah_hooks_install_atomically` runs
 #     `prek install --git-dir <scratch>`, which writes the shims to
@@ -101,13 +101,16 @@
 #     below sees the layout it always did. The scratch directory is a
 #     dot-directory inside the hooks directory, the one place a rename into
 #     the slot is sure to be atomic.
-#   * `ah_hooks_lock` serialises installs of one repository on a lock in its
+#   * `ah_hooks_lock` serialises installs of one repository on locks in its
 #     git common directory: flock(1) where it exists (the dev shell ships it on
-#     every platform), a mkdir lock otherwise (a shell without it; Git for
-#     Windows may not have it). Waiting is bounded (AH_GIT_HOOKS_LOCK_TIMEOUT,
-#     default 30s): on timeout the install fails with a message naming the
-#     holder (pid, command line, since when) instead of holding a dev-shell
-#     entry open.
+#     every platform) AND the mkdir lock older installers take, flock first;
+#     the mkdir lock alone where flock is missing (a shell without it; Git for
+#     Windows may not have it). Holding both while the fleet moves to flock
+#     keeps out an older installer of either kind, and the fixed order rules out
+#     a deadlock with one. Waiting is bounded (AH_GIT_HOOKS_LOCK_TIMEOUT,
+#     default 30s, for both locks together): on timeout the install fails with
+#     a message naming the holder (pid, command line, since when) instead of
+#     holding a dev-shell entry open.
 #   * `ah_hooks_remove_stranded_shims` removes a pre-commit/prek shim found at
 #     `<hook>.legacy` behind this script's wrapper. It carries no user hook (a
 #     user hook at `.legacy` is not a generated shim and is kept), and it is how
@@ -117,12 +120,30 @@
 #     script cannot strand anything: the slot it truncated is empty, and an
 #     empty slot is replaced rather than moved to `.legacy`.
 #
+#   * `ah_hooks_remove_stale_wrap_temps` removes a `<hook>.ah-wrap.*`
+#     temporary a killed install left in the hooks directory, once it is over an
+#     hour old and its writer is gone (the pid its name records is not running,
+#     or, for an older installer's temporary that records none, this install
+#     holds the lock). Nothing else in the directory is removed.
+#
 # The wrapper is always renamed over the slot, so neither prek nor git ever
-# reads a half-written wrapper.
+# reads a half-written wrapper. python pre-commit's generated shim found in a
+# slot is replaced by it rather than moved to `<hook>.legacy`, where it would
+# overwrite what is there; only the exact template counts as that shim, and a
+# hand-written hook is moved aside as prek moves it (`ah_hooks_place_hook`).
+#
+# A core.hooksPath set outside the repository (global, system or `git -c`)
+# makes git run that directory's hooks instead of this repository's. The
+# installer then installs nothing, as prek refuses to, and prints a loud warning
+# naming the setting and the command that removes it. A developer's dev shell
+# still opens (exit 0); in CI, told by GITHUB_ACTIONS since the dev shell
+# exports CI=1 everywhere, the install fails.
 #
 # Usage: scripts/install-git-hooks.sh [prek install arguments...]
 #   e.g. scripts/install-git-hooks.sh --install-hooks
 #        scripts/install-git-hooks.sh -f --hook-type pre-commit --hook-type pre-push
+# The arguments are read as prek reads them (`ah_hooks_read_install_args`):
+# `-ft pre-commit` is `-f -t pre-commit`, and in `-tf` the f is `-t`'s value.
 #
 # Nested checkouts. A submodule with its own `.pre-commit-config.yaml` is its
 # own git repository with its own `.git/hooks`, and nothing else installs them:
@@ -464,12 +485,15 @@ ah_hooks_reprobuild_handoff() {
   fi
   ah_hooks_snapshot_dir=""
 
-  # A generated shim stranded at `.legacy` behind a dispatcher.
+  # A generated shim stranded at `.legacy` behind a dispatcher. Recognised as
+  # strictly as behind the wrapper (`ah_hooks_is_stranded_shim`): a hook of the
+  # user's that prek moved aside carries no hook manager's template, even when
+  # it carries pre-commit's header line.
   for legacy in "$hooks"/*.legacy; do
     [ -f "$legacy" ] || continue
     slot="${legacy%.legacy}"
     ah_hooks_is_dispatcher "$slot" || continue
-    ah_hooks_is_generated "$legacy" || continue
+    ah_hooks_is_stranded_shim "$legacy" || continue
     rm -f "$legacy" || continue
     echo 1>&2 "install-git-hooks: removed .git/hooks/$(basename "$legacy") (a hook manager shim displaced behind the Reprobuild dispatcher)"
   done
@@ -506,13 +530,23 @@ ah_hooks_is_wrapper() { grep -q '^# Agent Harbor dev-shell hook wrapper v[0-9]' 
 # prek moved aside is not a generated shim and is left where it is, as is
 # anything behind a slot that is not the wrapper (a Reprobuild dispatcher's
 # `.legacy` is the handoff's business).
+#
+# A prek shim is recognised by prek's header; a python pre-commit shim only by
+# its whole template (`ah_hooks_is_python_pre_commit_shim`), since a hook of the
+# user's that carries pre-commit's header line is not one
+# (`ah_hooks_is_stranded_shim`, which the handoff's cleanup behind a dispatcher
+# uses too).
+ah_hooks_is_stranded_shim() {
+  grep -q '^# File generated by prek:' "$1" 2>/dev/null || ah_hooks_is_python_pre_commit_shim "$1"
+}
+
 ah_hooks_remove_stranded_shims() {
   local hooks_dir="$1" legacy slot
   for legacy in "$hooks_dir"/*.legacy; do
     [ -f "$legacy" ] || continue
     slot="${legacy%.legacy}"
     [ -f "$slot" ] && ah_hooks_is_wrapper "$slot" || continue
-    ah_hooks_is_generated "$legacy" || continue
+    ah_hooks_is_stranded_shim "$legacy" || continue
     ah_hooks_is_dispatcher "$legacy" && continue
     rm -f "$legacy" || continue
     echo 1>&2 "install-git-hooks: removed .git/hooks/$(basename "$legacy") (a hook manager shim stranded behind the dev-shell wrapper; prek would run it in migration mode and fail the hook)"
@@ -520,13 +554,89 @@ ah_hooks_remove_stranded_shims() {
   return 0
 }
 
+# Whether file $1 is a shim python pre-commit generated, unchanged: its hook
+# template (pre_commit/resources/hook-tmpl) with only the parts
+# `_install_hook_script` (pre_commit/commands/install_uninstall.py, 4.x)
+# fills in left to vary. Compared line for line:
+#
+#   * the shebang line, whatever it names (a `#!/bin/sh` line before it is
+#     what pre-commit writes on Windows);
+#   * the line ending: on Windows the shim is written in text mode, so every
+#     line ends in CRLF; a trailing CR is dropped before comparing;
+#   * the header and the ID line with pre-commit's CURRENT_HASH
+#     (138fd403...). The PRIOR_HASHES belong to older templates of another
+#     shape, which this does not recognise;
+#   * the templated block: an `INSTALL_PYTHON=<word>` line and an
+#     `ARGS=(hook-impl <word>...)` line between `# start templated` and
+#     `# end templated`, each word as shlex.quote writes one (bare safe
+#     characters, or single-quoted, a `'` in it as `'"'"'`), so a line that
+#     runs anything else is not the template's;
+#   * the fixed tail: upstream's (exec the recorded python, else `pre-commit`
+#     on PATH), or nixpkgs' patched one (exec its own store path).
+#
+# Anything else -- a line added or edited, the header alone, the structure
+# without the header -- is not the generated shim, and is treated as the
+# user's hook. The shim itself carries nothing of the user's: pre-commit
+# regenerates it from the configuration on every install.
+ah_hooks_is_python_pre_commit_shim() {
+  [ -f "$1" ] || return 1
+  grep -q '^# File generated by pre-commit: https://pre-commit.com' "$1" 2>/dev/null || return 1
+  # The single quotes keep the template's `$` and `"` literal.
+  # shellcheck disable=SC2016
+  awk '
+    { sub(/\r$/, ""); line[NR] = $0 }
+    END {
+      # One word as shlex.quote writes it; q is a single quote.
+      q = sprintf("%c", 39)
+      word = "([A-Za-z0-9@%+=:,./_-]|" q "[^" q "]*" q "|\"" q "\")+"
+      first = 1
+      if (NR >= 2 && line[1] == "#!/bin/sh" && line[2] ~ /^#!/) first = 2
+      n = 0
+      for (i = first; i <= NR; i++) {
+        l = line[i]
+        if (i == first) {
+          if (l !~ /^#!/) exit 1
+          l = "#!"
+        } else if (l ~ ("^INSTALL_PYTHON=" word "$")) {
+          l = "INSTALL_PYTHON="
+        } else if (l ~ ("^ARGS=[(]hook-impl( " word ")*[)]$")) {
+          l = "ARGS=(hook-impl)"
+        } else if (l ~ /^exec \/[A-Za-z0-9._+\/-]*\/pre-commit "\$\{ARGS\[@\]\}"$/) {
+          l = "exec PRE-COMMIT"
+        }
+        got[++n] = l
+      }
+      want = "#!\n# File generated by pre-commit: https://pre-commit.com\n# ID: 138fd403232d2ddd5efb44317e38bf03\n\n# start templated\nINSTALL_PYTHON=\nARGS=(hook-impl)\n# end templated\n\nHERE=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\nARGS+=(--hook-dir \"$HERE\" -- \"$@\")\n\n"
+      upstream = want "if [ -x \"$INSTALL_PYTHON\" ]; then\n    exec \"$INSTALL_PYTHON\" -mpre_commit \"${ARGS[@]}\"\nelif command -v pre-commit > /dev/null; then\n    exec pre-commit \"${ARGS[@]}\"\nelse\n    echo '"'"'`pre-commit` not found.  Did you forget to activate your virtualenv?'"'"' 1>&2\n    exit 1\nfi\n"
+      nixpkgs = want "exec PRE-COMMIT\n"
+      text = ""
+      for (i = 1; i <= n; i++) text = text got[i] "\n"
+      exit !(text == upstream || text == nixpkgs)
+    }
+  ' "$1" 2>/dev/null
+}
+
 # The mkdir lock this process holds, removed on exit; empty when none is held.
 ah_hooks_lock_dir=""
 
+# Non-empty while this process holds the flock lock on descriptor 9.
+ah_hooks_lock_flocked=""
+# Non-empty once this process holds either lock (see `ah_hooks_remove_stale_wrap_temps`).
+ah_hooks_lock_held=""
+
+# Release both locks, in the reverse of the order they were taken.
 ah_hooks_unlock() {
-  [ -n "$ah_hooks_lock_dir" ] || return 0
-  rm -rf -- "${ah_hooks_lock_dir:?}"
-  ah_hooks_lock_dir=""
+  if [ -n "$ah_hooks_lock_dir" ]; then
+    rm -rf -- "${ah_hooks_lock_dir:?}"
+    ah_hooks_lock_dir=""
+  fi
+  if [ -n "$ah_hooks_lock_flocked" ]; then
+    # Closing the descriptor releases flock(2); exit would too, but a
+    # short-lived child that inherited it must not outlast the release.
+    { exec 9>&-; } 2>/dev/null || true
+    ah_hooks_lock_flocked=""
+  fi
+  ah_hooks_lock_held=""
 }
 
 # Everything this run leaves only while it runs: the mkdir lock and prek's
@@ -651,17 +761,19 @@ ah_hooks_describe_flock_holder() {
 # On a timeout the install fails, and the message says who holds the lock: its
 # pid, its command line where it can be read, and since when.
 #
-# flock(1) is preferred: the kernel releases it when the holder dies, however it
-# dies. The dev shell carries util-linux's flock on every platform
-# (nix/flock-only.nix), so macOS has it there as well. The descriptor (9) stays
-# open until this script exits; `main` closes it for the commands it runs, so a
-# long-lived descendant cannot keep it held. The holder writes
+# Two locks, taken in this order: flock(1) where it exists, then a directory.
+# flock is the one that cannot go stale: the kernel releases it when the holder
+# dies, however it dies. The dev shell carries util-linux's flock on every
+# platform (nix/flock-only.nix), so macOS has it there as well. The descriptor
+# (9) stays open until the lock is released; `main` closes it for the commands
+# it runs, so a long-lived descendant cannot keep it held. The holder writes
 # `ah_hooks_holder_record` into the lock file once it has the lock, for the
-# timeout message of whoever waits next.
+# timeout message of whoever waits next. Why the directory is taken as well,
+# and why in that order, is below ("BOTH locks").
 #
 # Without flock(1) (a shell other than the dev shell, Git for Windows without
 # it), or with AH_GIT_HOOKS_LOCK_TOOL=mkdir (the tests use that to cover this
-# branch on Linux), the lock is a directory: mkdir(2) is atomic on every
+# branch on Linux), the directory is the only lock: mkdir(2) is atomic on every
 # platform this runs on, MSYS included. The holder records its pid in it (and
 # `since`, the rest of its holder record) and removes it on exit; a directory
 # whose recorded process is gone (the holder was SIGKILLed) is stale and is
@@ -676,12 +788,30 @@ ah_hooks_describe_flock_holder() {
 # proceed; the stranded-shim cleanup repairs what that race could leave, so
 # this is not made heavier to close it.
 #
-# The two kinds do not exclude each other: an install using flock and one using
-# the directory (a shell without flock) can run at once. Since prek writes into
-# a scratch directory and every hook is renamed into place
-# (`ah_hooks_install_atomically`), two such installs no longer race each other
-# into a stranded shim; the lock is what keeps their snapshots and handoffs
-# from interleaving.
+# BOTH locks, where flock(1) exists. Installers of three generations share a
+# hooks directory while the fleet moves to flock: those from before 99d38376bb
+# take no lock, those from 99d38376bb on take flock where it exists and only the
+# mkdir lock where it does not, and this one. An old installer with flock takes
+# only the flock lock and one without takes only the mkdir lock, so an installer
+# that took one kind would run beside an old one of the other kind. Taking both
+# excludes each: the flock lock keeps out the first, the directory the second.
+# (The lockless ones are excluded by nothing; `ah_hooks_remove_stranded_shims`
+# repairs what a race with one leaves.)
+#
+# The order is always flock, then the directory, and that is what rules out a
+# deadlock. A cycle needs a process that holds one lock while it waits for the
+# other. An old installer takes only one lock, so it waits for nothing while it
+# holds it, and finishes. Two of these take them in the same order, so the one
+# holding the directory already holds flock and waits for nothing. Every wait
+# is therefore on a holder that is not itself waiting, or is waiting only on
+# such a holder.
+#
+# AH_GIT_HOOKS_LOCK_TIMEOUT bounds the two waits together, not each: the
+# deadline is fixed before the first, and the second gets what is left. A
+# timeout in either names that lock's holder. Both are released on exit,
+# however the run ends (`ah_hooks_cleanup`; a SIGKILLed holder leaves the
+# directory, which the next install takes over as stale, and the kernel
+# releases its flock).
 #
 # A lock that cannot be created at all (a read-only git directory) is not an
 # error: there is then nothing to serialise against that this script could fix.
@@ -695,23 +825,24 @@ ah_hooks_lock() {
   [ -d "$common" ] || return 0
   timeout="${AH_GIT_HOOKS_LOCK_TIMEOUT:-30}"
   case "$timeout" in '' | *[!0-9]*) die "AH_GIT_HOOKS_LOCK_TIMEOUT must be a whole number of seconds, not '$timeout'" ;; esac
+  deadline=$((SECONDS + timeout))
 
-  if [ "${AH_GIT_HOOKS_LOCK_TOOL:-}" != mkdir ] && command -v flock >/dev/null 2>&1; then
-    lock_file="$common/ah-install-git-hooks.lock"
-    # The braces scope `2>/dev/null` to the open: on `exec` itself it would
-    # silence this script's stderr for the rest of the run. `>>`, not `>`: the
-    # file is the lock, and truncating it before holding it would erase the
-    # holder's record under the holder.
-    { exec 9>>"$lock_file"; } 2>/dev/null || return 0
+  lock_file="$common/ah-install-git-hooks.lock"
+  # The braces scope `2>/dev/null` to the open: on `exec` itself it would
+  # silence this script's stderr for the rest of the run. `>>`, not `>`: the
+  # file is the lock, and truncating it before holding it would erase the
+  # holder's record under the holder. An unopenable file leaves the mkdir lock.
+  if [ "${AH_GIT_HOOKS_LOCK_TOOL:-}" != mkdir ] && command -v flock >/dev/null 2>&1 &&
+    { exec 9>>"$lock_file"; } 2>/dev/null; then
     flock -w "$timeout" 9 ||
       die "another hook install of this repository still holds $lock_file after ${timeout}s: $(ah_hooks_describe_flock_holder "$lock_file"). The hooks were left as they are. Retry once it finishes (scripts/install-git-hooks.sh, or re-enter the dev shell)."
+    ah_hooks_lock_flocked=1
+    ah_hooks_lock_held=1
     ah_hooks_holder_record >"$lock_file" 2>/dev/null || true
-    return 0
   fi
 
   lock_dir="$common/ah-install-git-hooks.lock.d"
   [ -w "$common" ] || return 0
-  deadline=$((SECONDS + timeout))
   while ! mkdir "$lock_dir" 2>/dev/null; do
     # A failed mkdir with no directory there means the holder released it in
     # between: try again rather than proceed unlocked.
@@ -742,6 +873,7 @@ ah_hooks_lock() {
     sleep 0.1 2>/dev/null || sleep 1
   done
   ah_hooks_lock_dir="$lock_dir"
+  ah_hooks_lock_held=1
   printf '%s\n' "$$" >"$lock_dir/pid" || true
   # `pid` alone stays a bare pid: older installers read it as one.
   ah_hooks_holder_record | awk '{ print $2, $3 }' >"$lock_dir/since" 2>/dev/null || true
@@ -784,6 +916,75 @@ ah_hooks_remove_stale_scratch() {
   return 0
 }
 
+# Remove every wrap temporary in the hooks directory $1 that a killed install
+# left behind: a regular file directly in it, named `*.ah-wrap.*`, last written
+# over an hour ago, whose writer is gone. Nothing else is touched -- not a
+# directory, a symlink, a file in a scratch directory, nor any other name.
+#
+# What a wrap temporary is. `main` writes each wrapper it re-renders to a
+# temporary beside the slot and renames it over the slot; a run killed between
+# the two leaves the temporary there for good. Since this change its name is
+# `<hook>.ah-wrap.<pid>.XXXXXX`, the writer's pid then mktemp's suffix. Older
+# installers named it `<hook>.ah-wrap.XXXXXX` (mktemp's suffix has no dot), and
+# those from before 99d38376bb, which stopped it, wrapped their own leftovers into
+# `<hook>.ah-wrap.A.ah-wrap.B`. The part after the last `.ah-wrap.` tells them
+# apart: `<digits>.<suffix>` names a pid, a bare `<suffix>` names none, and
+# anything else is left alone. A suffix is what mktemp(1) puts for `XXXXXX`:
+# exactly six letters or digits, in GNU and BSD mktemp alike. So a file of
+# somebody else's that merely has `.ah-wrap.` in its name (`pre-commit.ah-wrap.bak`,
+# `pre-commit.ah-wrap.my-copy`) is not taken for a temporary.
+#
+# When its writer is gone. A temporary lives for the moment between its mktemp
+# and its rename -- milliseconds -- so one an hour old was not written by a run
+# that is still going to rename it. The age is the primary rule; the second
+# condition makes it safe against a writer that is somehow still running:
+#
+#   * one that names a pid is removed only when that process no longer runs
+#     (`ah_hooks_process_exists`, so another user's live process counts as
+#     running; a reused pid keeps it, which errs on the side of keeping);
+#   * one that names none is removed only when this install holds the install
+#     lock (`ah_hooks_lock_held`), the rule for a temporary whose writer cannot
+#     be asked. Every installer that wrote one and locks at all takes the flock
+#     lock or the mkdir lock, and this one holds both where flock exists, so
+#     none of those is mid-write now. Where this one holds only the mkdir lock
+#     (no flock), an old flock-only installer, and anywhere the lockless ones
+#     from before 99d38376bb, are excluded by the age alone: their temporaries,
+#     too, last only milliseconds.
+#
+# `-mmin +60` is in GNU and BSD find alike; `-print0` keeps a name containing
+# a newline from being split into two paths.
+readonly AH_HOOKS_STALE_WRAP_MINUTES=60
+
+ah_hooks_is_mktemp_suffix() {
+  case "$1" in [A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]) return 0 ;; esac
+  return 1
+}
+
+ah_hooks_remove_stale_wrap_temps() {
+  local hooks_dir="$1" file name suffix pid
+  [ -d "$hooks_dir" ] || return 0
+  while IFS= read -r -d '' file; do
+    name="${file##*/}"
+    suffix="${name##*.ah-wrap.}"
+    case "$suffix" in
+    *.*)
+      pid="${suffix%%.*}"
+      suffix="${suffix#*.}"
+      case "$pid" in '' | *[!0-9]*) continue ;; esac
+      ah_hooks_is_mktemp_suffix "$suffix" || continue
+      ! ah_hooks_process_exists "$pid" || continue
+      ;;
+    *)
+      ah_hooks_is_mktemp_suffix "$suffix" || continue
+      [ -n "$ah_hooks_lock_held" ] || continue
+      ;;
+    esac
+    rm -f -- "$file" || continue
+    echo 1>&2 "install-git-hooks: removed .git/hooks/$name (a wrap temporary left by an install that was killed)"
+  done < <(find "$hooks_dir" -mindepth 1 -maxdepth 1 -type f -name '*.ah-wrap.*' -mmin "+$AH_HOOKS_STALE_WRAP_MINUTES" -print0 2>/dev/null)
+  return 0
+}
+
 # Whether prek would install into this repository's hooks directory at all.
 # `prek install` refuses when core.hooksPath is set only outside the repository
 # (global or system config): git then runs hooks from that shared directory,
@@ -803,6 +1004,128 @@ ah_hooks_hooks_path_is_ours() {
   git config --includes --local --get core.hooksPath >/dev/null 2>&1 && return 0
   git config --includes --worktree --get core.hooksPath >/dev/null 2>&1 && return 0
   return 1
+}
+
+# Whether this run is CI's. GITHUB_ACTIONS, not CI: the dev shell exports CI=1
+# for everyone (as scripts/hooks/clippy-push-gate.py notes), so CI says nothing
+# about who is running this. Everything that is not CI is a developer's run,
+# whether or not stderr is a terminal: the dev shell runs this from direnv, from
+# `nix develop -c`, from an IDE's or an agent's shell, and most of those have no
+# terminal while a developer still reads what they print.
+ah_hooks_in_ci() { [ -n "${GITHUB_ACTIONS:-}" ]; }
+
+# Report a core.hooksPath set outside this repository (see
+# `ah_hooks_hooks_path_is_ours`), LOUDLY, on stderr: git then runs the hooks of
+# that directory for this repository, and none of its own. Names the scope,
+# where it is set and its value, and the command that removes it from there:
+#
+#   * global, set in the global file itself: `git config --global --unset-all
+#     core.hooksPath` (`--unset-all`, which also works when the key is set
+#     more than once);
+#   * set by a file the global file includes, or in the system file:
+#     `git config --file <that file> --unset-all core.hooksPath`, since
+#     `--global` cannot reach an included file, and `sudo git config --system`
+#     (the system file usually needs root) would drop GIT_CONFIG_SYSTEM and may
+#     run another git with another system file;
+#   * command scope (`git -c`, GIT_CONFIG_COUNT/KEY_n/VALUE_n or
+#     GIT_CONFIG_PARAMETERS in the environment): the variables to unset.
+#
+# One fix for every place it is set, not only the one git uses: the global
+# file and a file it includes can both set it, and removing the value in
+# effect leaves the other one in effect. A path in a fix is shell-quoted, so
+# the line can be copied whatever the path holds.
+#
+# A file that cannot be written (home-manager and NixOS generate the global and
+# system files as read-only store links) is fixed at its source; the message
+# says so. The alternative that keeps the setting for other repositories, a
+# core.hooksPath of this repository's own, is offered too.
+
+# Quote $1 for a POSIX shell, so that a command naming it can be copied and run
+# whatever the path holds: single quotes, each `'` in it as `'\''`.
+ah_hooks_shell_quote() {
+  local quote="'" escaped="'\\''"
+  printf "'%s'" "${1//"$quote"/"$escaped"}"
+}
+
+# The command that removes core.hooksPath from where record ($1 scope, $2
+# origin) says it is set, as described above.
+ah_hooks_hooks_path_fix() {
+  local scope="$1" origin="$2" file="" own="" own_scope_origin
+  case "$origin" in file:*) file="${origin#file:}" ;; esac
+  case "$scope" in
+  global | system)
+    if [ -z "$file" ]; then
+      printf 'remove core.hooksPath from %s' "$origin"
+      return 0
+    fi
+    # Set in the scope's own file, or in a file it includes? `--<scope>`
+    # without `--includes` reads only the scope's own file.
+    while IFS= read -r -d '' own_scope_origin && IFS= read -r -d '' _; do
+      [ "$own_scope_origin" != "$origin" ] || own=1
+    done < <(git config -z "--$scope" --show-origin --get-all core.hooksPath 2>/dev/null)
+    if [ -n "$own" ] && [ "$scope" = global ]; then
+      printf 'git config --global --unset-all core.hooksPath'
+    else
+      # The system file by name, not `--system`: `sudo` drops GIT_CONFIG_SYSTEM
+      # and may find another git whose system file is another one.
+      [ -w "$file" ] || [ ! -e "$file" ] || [ "$scope" != system ] || printf 'sudo '
+      printf 'git config --file %s --unset-all core.hooksPath' "$(ah_hooks_shell_quote "$file")"
+    fi
+    ;;
+  command)
+    printf 'unset the variables that set it (GIT_CONFIG_COUNT with GIT_CONFIG_KEY_<n>/GIT_CONFIG_VALUE_<n>, or GIT_CONFIG_PARAMETERS), or drop the `git -c core.hooksPath=...` that passes it'
+    ;;
+  *)
+    printf 'remove core.hooksPath from %s' "${origin:-the configuration that sets it}"
+    ;;
+  esac
+}
+
+ah_hooks_report_hooks_path_outside() {
+  local scope origin value record fix fixes=() files=() file seen level local_hooks
+  local last_scope="" last_origin="" last_value=""
+  # Every place it is set, each with its own fix: removing only the value git
+  # uses would leave the next one in effect. `-z` because without it git
+  # C-quotes an origin naming a path with a quote, a backslash or a non-ASCII
+  # byte, and a value may hold a tab.
+  while IFS= read -r -d '' scope && IFS= read -r -d '' origin && IFS= read -r -d '' value; do
+    last_scope="$scope" last_origin="$origin" last_value="$value"
+    fix="$(ah_hooks_hooks_path_fix "$scope" "$origin")"
+    seen=""
+    for record in "${fixes[@]}"; do [ "$record" != "$fix" ] || seen=1; done
+    [ -n "$seen" ] || fixes+=("$fix")
+    case "$origin" in file:*) files+=("${origin#file:}") ;; esac
+  done < <(git config -z --includes --show-scope --show-origin --get-all core.hooksPath 2>/dev/null)
+  scope="$last_scope" origin="$last_origin" value="$last_value"
+  [ "${#fixes[@]}" -gt 0 ] || fixes=("remove core.hooksPath from the configuration that sets it")
+  level=WARNING
+  ! ah_hooks_in_ci || level=ERROR
+  local_hooks="$(cd "$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" 2>/dev/null && pwd -P)/hooks"
+  {
+    echo "install-git-hooks: ========================================================================"
+    echo "install-git-hooks: $level: THIS REPOSITORY'S GIT HOOKS ARE BYPASSED."
+    echo "install-git-hooks: core.hooksPath is set in the ${scope:-unknown} git configuration (${origin:-origin unknown}) to '$value'."
+    if [ -z "$value" ]; then
+      echo "install-git-hooks: An empty value names no directory: git runs no hook at all, in any repository."
+    else
+      echo "install-git-hooks: git runs the hooks in that directory for every repository, and none of this one's."
+    fi
+    echo "install-git-hooks: No commit or push here runs the checks in .pre-commit-config.yaml."
+    echo "install-git-hooks: No hooks were installed: writing them into a directory other repositories share would run them there too."
+    echo "install-git-hooks: To fix it, remove the setting:"
+    for fix in "${fixes[@]}"; do
+      echo "install-git-hooks:     $fix"
+    done
+    for file in "${files[@]}"; do
+      if [ -e "$file" ] && [ ! -w "$file" ]; then
+        echo "install-git-hooks:   ($file cannot be written: if home-manager or NixOS generates it, remove the setting from that configuration instead.)"
+      fi
+    done
+    echo "install-git-hooks: or, to keep it for other repositories, give this one its own hooks directory:"
+    echo "install-git-hooks:     git config --local core.hooksPath $(ah_hooks_shell_quote "$local_hooks")"
+    echo "install-git-hooks: then re-enter the dev shell, or run scripts/install-git-hooks.sh."
+    echo "install-git-hooks: ========================================================================"
+  } >&2
 }
 
 # Whether core.hooksPath is set to the empty string. git then resolves the hooks
@@ -825,18 +1148,28 @@ ah_hooks_hooks_path_is_empty() {
 #     `<slot>.legacy`, which is what the Reprobuild handoff and the stranded-shim
 #     cleanup expect to find afterwards.
 #
-# One deliberate difference: an EMPTY slot is replaced, not moved. It carries no
+# Two deliberate differences. An EMPTY slot is replaced, not moved. It carries no
 # hook, and an empty slot is what a concurrent bare `prek install` leaves between
 # its truncate and its write; moving it to `.legacy` is precisely how that write
 # would be stranded there. Replaced, the other install's write lands in the
-# unlinked file instead.
+# unlinked file instead. And python pre-commit's generated shim, recognised by
+# its whole template (`ah_hooks_is_python_pre_commit_shim`), is replaced too:
+# moved, it would overwrite whatever `.legacy` holds. A hook that only resembles
+# it is moved, as any foreign hook is.
 ah_hooks_place_hook() {
-  local finished="$1" slot="$2" overwrite="$3" legacy="$2.legacy"
+  local finished="$1" slot="$2" overwrite="$3" legacy="$2.legacy" replaced_python=""
   if [ -n "$overwrite" ]; then
     rm -f -- "$legacy" || {
       echo 1>&2 "install-git-hooks: cannot remove $legacy"
       return 1
     }
+  elif ah_hooks_is_python_pre_commit_shim "$slot"; then
+    # A second difference from prek: python pre-commit's generated shim is
+    # replaced, not moved. At `.legacy` it would overwrite what is already
+    # there (a hook of the user's moved aside earlier, or the Reprobuild
+    # dispatcher that python `pre-commit install` displaced), and behind the
+    # wrapper prek would run the configuration a second time through it.
+    replaced_python=1
   elif [ -s "$slot" ] && ! grep -qF "$AH_PREK_SHIM_ID" "$slot" 2>/dev/null; then
     if mv -f -- "$slot" "$legacy" 2>/dev/null; then
       # prek's own message (`install_hook_script`), on prek's stream.
@@ -860,6 +1193,8 @@ ah_hooks_place_hook() {
     echo 1>&2 "install-git-hooks: cannot rename the new hook into $slot"
     return 1
   }
+  [ -z "$replaced_python" ] ||
+    echo 1>&2 "install-git-hooks: removed python pre-commit's generated shim from .git/hooks/$(basename "$slot") (the dev-shell wrapper replaces it; moved to $(basename "$legacy") it would run the hooks a second time)"
 }
 
 # Run `prek install` with the arguments after $2 against a scratch git directory
@@ -973,19 +1308,83 @@ ah_hooks_install_nested() {
   return 0
 }
 
+# --- prek install's arguments -----------------------------------------------
+#
+# The installer passes its arguments to `prek install` unchanged, and acts on
+# two of them itself: `-f`/`--overwrite`, which `ah_hooks_place_hook` carries
+# out, and a hook type (`-t`/`--hook-type`), after which the Reprobuild handoff
+# prunes no chained shim (see its header). `--git-dir` is refused.
+#
+# So it must read them as prek does. prek parses with clap
+# (crates/prek/src/cli/mod.rs, `InstallArgs` plus the `global = true` options
+# of `GlobalArgs`, prek 0.3.11):
+#
+#   * Short options combine: `-ft pre-commit` is `-f -t pre-commit`. In a
+#     cluster, an option that takes a value takes the rest of the cluster as
+#     that value (`-tpre-commit`, `-t=pre-commit`), or the next argument when
+#     it ends the cluster. Of `prek install`'s short options, `-t`
+#     (--hook-type), `-c` (--config) and `-C` (--cd) take a value, so in `-tf`
+#     or `-cf.yaml` the f is a value and not `-f`. `-f`, `-q`, `-v`, `-h` and
+#     `-V` are flags.
+#   * Long options that take a value: --hook-type, --config, --cd, --skip,
+#     --color, --log-file and --git-dir, as `--opt value` or `--opt=value`.
+#   * `--` ends the options; what follows are hook or project selectors.
+#
+# A value that starts with `-` (`--config -f`) is taken as the value here;
+# clap refuses it, so prek fails that install either way.
+#
+# Sets ah_hooks_arg_overwrite and ah_hooks_arg_hook_type (non-empty when given).
+ah_hooks_arg_overwrite=""
+ah_hooks_arg_hook_type=""
+
+ah_hooks_read_install_args() {
+  local arg cluster option
+  ah_hooks_arg_overwrite=""
+  ah_hooks_arg_hook_type=""
+  while [ $# -gt 0 ]; do
+    arg="$1"
+    shift
+    case "$arg" in
+    --) break ;;
+    --overwrite) ah_hooks_arg_overwrite=1 ;;
+    --hook-type=*) ah_hooks_arg_hook_type=1 ;;
+    --hook-type)
+      ah_hooks_arg_hook_type=1
+      [ $# -eq 0 ] || shift
+      ;;
+    --git-dir | --git-dir=*) die "--git-dir is not supported: this script installs into the repository's own hooks directory" ;;
+    --config | --cd | --skip | --color | --log-file) [ $# -eq 0 ] || shift ;;
+    --*) ;;
+    -?*)
+      cluster="${arg#-}"
+      while [ -n "$cluster" ]; do
+        option="${cluster%"${cluster#?}"}"
+        cluster="${cluster#?}"
+        case "$option" in
+        f) ah_hooks_arg_overwrite=1 ;;
+        t | c | C)
+          [ "$option" != t ] || ah_hooks_arg_hook_type=1
+          # The value is the rest of the cluster, or else the next argument.
+          [ -n "$cluster" ] || [ $# -eq 0 ] || shift
+          cluster=""
+          ;;
+        esac
+      done
+      ;;
+    esac
+  done
+  return 0
+}
+
 main() {
   command -v prek >/dev/null 2>&1 || die "prek is not on PATH; run this from the dev shell"
   command -v git >/dev/null 2>&1 || die "git is not on PATH"
 
-  local pre_commit_hook hooks_dir arg config_types=1 overwrite='' install_status=0
+  local pre_commit_hook hooks_dir config_types=1 overwrite='' install_status=0
   pre_commit_hook="$(git rev-parse --git-path hooks/pre-commit)" || die "not inside a git repository"
-  for arg in "$@"; do
-    case "$arg" in
-    -t | -t* | --hook-type | --hook-type=*) config_types= ;;
-    -f | --overwrite) overwrite=1 ;;
-    --git-dir | --git-dir=*) die "--git-dir is not supported: this script installs into the repository's own hooks directory" ;;
-    esac
-  done
+  ah_hooks_read_install_args "$@"
+  [ -z "$ah_hooks_arg_hook_type" ] || config_types=
+  overwrite="$ah_hooks_arg_overwrite"
   hooks_dir="$(dirname "$pre_commit_hook")"
 
   # Before anything that leaves state behind: the lock directory and the scratch
@@ -1010,19 +1409,30 @@ main() {
   if ah_hooks_is_dispatcher "$pre_commit_hook" && ah_hooks_manager_is_chained; then
     prek prepare-hooks 9>&- || install_status=$?
     ah_hooks_remove_stranded_shims "$hooks_dir"
+    # Only in the repository's own hooks directory, never in a shared one.
+    ! ah_hooks_hooks_path_is_ours || ah_hooks_remove_stale_wrap_temps "$hooks_dir"
     ah_hooks_reprobuild_handoff
     ah_hooks_install_nested "$@" 9>&-
     return "$install_status"
   fi
 
+  # A core.hooksPath from outside the repository: install nothing, as `prek
+  # install` refuses to, and say so loudly. A developer's dev shell still opens
+  # (exit 0); in CI it is a failure, since a CI job that thinks it runs the
+  # hooks would not. A nested checkout sees the same setting, so it is not
+  # visited either.
   if ! ah_hooks_hooks_path_is_ours; then
     ah_hooks_reprobuild_handoff
-    die "core.hooksPath is set outside this repository ($(git config --includes --show-origin --get core.hooksPath 2>/dev/null)); refusing to install hooks into a directory other repositories share, as \`prek install\` does. Remove that setting, or set core.hooksPath in this repository (git config --local core.hooksPath <path>)."
+    ah_hooks_report_hooks_path_outside
+    ! ah_hooks_in_ci || die "core.hooksPath is set outside this repository, and this is CI (GITHUB_ACTIONS is set): failing rather than running without this repository's hooks."
+    return 0
   fi
   if ah_hooks_hooks_path_is_empty; then
     ah_hooks_reprobuild_handoff
     die "core.hooksPath is set to an empty value ($(git config --includes --show-origin --get core.hooksPath 2>/dev/null)), which names no hooks directory; refusing to install, as \`prek install\` does. Unset it, or set it to a directory."
   fi
+
+  ah_hooks_remove_stale_wrap_temps "$hooks_dir"
 
   # The handoff runs even when the install fails: a half-finished install may
   # already have moved a dispatcher, and the snapshot is the only copy left.
@@ -1038,7 +1448,9 @@ main() {
   local file tmp
   while IFS= read -r file; do
     [ -n "$file" ] || continue
-    tmp="$(mktemp "$file.ah-wrap.XXXXXX")"
+    # The pid tells a later install whether the writer still runs
+    # (`ah_hooks_remove_stale_wrap_temps`).
+    tmp="$(mktemp "$file.ah-wrap.$$.XXXXXX")"
     if ! render_wrapper "$file" >"$tmp"; then
       rm -f "$tmp"
       die "could not wrap $file"

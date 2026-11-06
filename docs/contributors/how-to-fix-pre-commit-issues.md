@@ -41,7 +41,25 @@ that, prek's own install would overwrite `.legacy` and every commit would fail
 with pre-commit's "migration mode" error. When the installer instead says a hook
 is not a pre-commit/prek shim, it has left that hook alone; run
 `repro hooks ensure --vcs`. `nix build .#checks.<system>.git-hook-install-real-tools`
-drives this with the real pre-commit and prek.
+drives this with the real pre-commit and prek. python pre-commit's own
+generated shim, found in a slot, is replaced by the wrapper rather than moved to
+`.legacy`; a hand-written hook is never deleted, even one that resembles that
+shim.
+
+If entering the dev shell prints `THIS REPOSITORY'S GIT HOOKS ARE BYPASSED`,
+`core.hooksPath` is set outside the repository (usually in your global git
+config), so git runs that directory's hooks for every repository and none of
+ours. The installer then installs nothing; the shell still opens. The message
+names the setting and the command that removes it, for example
+`git config --global --unset-all core.hooksPath`, or gives this repository its
+own hooks directory with `git config --local core.hooksPath <path>`. In CI
+(`GITHUB_ACTIONS` set) the same setting fails the install.
+
+Installs from several worktrees at once take turns on a lock in the git
+common directory (`ah-install-git-hooks.lock` with flock(1) and
+`ah-install-git-hooks.lock.d`; the installer takes both). One that waits more
+than 30 s (`AH_GIT_HOOKS_LOCK_TIMEOUT`) fails and names the process holding the
+lock.
 
 ## Clippy: what each stage lints
 

@@ -17,10 +17,12 @@
 #     managed hook. See "Keeping Reprobuild's dispatchers" in the script.
 #   * RealPrekStrandedShimTests: prek's own shim stranded at `pre-push.legacy`
 #     fails a real push (control), the installer repairs it, its scratch-dir
-#     install writes prek's real path and ID, and concurrent real installs
-#     strand nothing. See "Concurrent installs" in the script.
-#   * RealPreCommitStrandedShimTests: python pre-commit's real shim is not left
-#     at `.legacy` behind the wrapper, and a commit runs the hook once.
+#     install writes prek's real path and ID, concurrent real installs strand
+#     nothing, and combined short options (`-ft`, `-tf`) mean to the installer
+#     what they mean to prek. See "Concurrent installs" in the script.
+#   * RealPreCommitStrandedShimTests: python pre-commit's real shim in the slot
+#     is recognised and replaced, not left at `.legacy` behind the wrapper, and
+#     a commit runs the hook once.
 #
 # flock(1) is the dev shell's (nix/flock-only.nix), so the lock these classes
 # take is the one a dev shell takes.
