@@ -49,8 +49,9 @@ const SUITE: &str = "live-upgrades-m3";
 const MARKER: &str = "LU-M3-AGENT-MARKER";
 
 /// Variables of the test runner's own environment that would change where the
-/// launch goes: the dev shell's cache locations, an ambient branch context, and
-/// an enclosing agent shell.
+/// launch goes or what its agent's screen shows: the dev shell's cache
+/// locations, an ambient branch context, an enclosing agent shell, and the
+/// wrapper's interposer diagnostics.
 const AMBIENT: &[&str] = &[
     "XDG_CACHE_HOME",
     "CARGO_HOME",
@@ -59,6 +60,14 @@ const AMBIENT: &[&str] = &[
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "IN_AGENT_SHELL",
+    // The test wrapper turns the hook library's debug output on
+    // (`scripts/run-test-suite.sh`, `scripts/check-test-resource-guard.sh`).
+    // Once the command-trace shim is built beside `ah`, the runner preloads it
+    // into the agent's command tree, and a debug build prints a line per hooked
+    // call of every process the stand-in agent runs onto the agent's screen,
+    // which these tests read: the marker scrolls away. As in
+    // `launch_with_every_account_at_its_limit.rs`.
+    "STACKABLE_HOOKS_LOG",
     "AH_REMOTE_SERVER",
     "AH_REST_BASE_URL",
     "AH_API_BASE_URL",
