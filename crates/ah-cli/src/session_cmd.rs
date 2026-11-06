@@ -328,6 +328,11 @@ pub struct SessionListArgs {
     /// from every running session, not one page.
     #[arg(long = "runner-behind", conflicts_with = "status")]
     pub runner_behind: bool,
+    /// Only the running sessions with an agent upgrade pending (a newer
+    /// agent executable installed). Lists from every running session, not
+    /// one page.
+    #[arg(long = "upgrade-pending", conflicts_with = "status")]
+    pub upgrade_pending: bool,
 }
 
 #[derive(Args, Clone)]
@@ -5302,15 +5307,17 @@ fn stored_report_for(session_id: &str) -> Option<crate::session_report::SessionR
 }
 
 fn session_list_filters(args: &SessionListArgs) -> FilterQuery {
-    // `--runner-behind` is applied to the rows ([`keep_listed_sessions`]), so
-    // it asks for every running session; that works against a server that
-    // knows no such filter (`specs/Live-Upgrades.md` § Display).
-    let status = if args.runner_behind {
+    // `--runner-behind` and `--upgrade-pending` are applied to the rows
+    // ([`keep_listed_sessions`]), so they ask for every running session; that
+    // works against a server that knows no such filter
+    // (`specs/Live-Upgrades.md` § Display).
+    let client_filtered = args.runner_behind || args.upgrade_pending;
+    let status = if client_filtered {
         Some(ah_rest_api_contract::SessionStatus::Running.to_string())
     } else {
         args.status.clone()
     };
-    let (page, per_page) = if args.all || args.runner_behind {
+    let (page, per_page) = if args.all || client_filtered {
         (None, Some(0))
     } else {
         (Some(args.page), Some(args.per_page))
@@ -5328,14 +5335,18 @@ fn session_list_filters(args: &SessionListArgs) -> FilterQuery {
 }
 
 /// Keep the rows selected by the filters `ah session list` applies itself:
-/// `--runner-behind` keeps the sessions the server marked `runner_behind`.
-/// The total then counts the rows kept.
+/// `--runner-behind` keeps the sessions the server marked `runner_behind`,
+/// `--upgrade-pending` those it marked `agent_upgrade_pending`, and both
+/// keep those it marked both. The total then counts the rows kept.
 fn keep_listed_sessions(
     response: &mut ah_rest_api_contract::SessionListResponse,
     args: &SessionListArgs,
 ) {
-    if args.runner_behind {
-        response.items.retain(|session| session.activity.runner_behind);
+    if args.runner_behind || args.upgrade_pending {
+        response.items.retain(|session| {
+            (!args.runner_behind || session.activity.runner_behind)
+                && (!args.upgrade_pending || session.activity.agent_upgrade_pending)
+        });
         response.total = u32::try_from(response.items.len()).ok();
     }
 }
@@ -5370,6 +5381,7 @@ fn empty_session_list_note(
     .into_iter()
     .filter_map(|(flag, value)| value.as_ref().map(|value| format!("{flag} {value}")))
     .chain(args.runner_behind.then(|| "--runner-behind".to_string()))
+    .chain(args.upgrade_pending.then(|| "--upgrade-pending".to_string()))
     .collect();
     let mut subject = format!("sessions on {place}");
     if !filters.is_empty() {
@@ -5517,11 +5529,18 @@ fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
 }
 
 /// The `UPGRADE` column of `ah session list` (`specs/Live-Upgrades.md`
-/// § Display), empty when there is nothing to say. Only `runner behind`
-/// exists yet; the agent upgrade states, which take its place when present,
-/// come with the agent upgrades.
-fn format_upgrade_column(session: &Session) -> Option<&'static str> {
-    session.activity.runner_behind.then_some("runner behind")
+/// § Display), empty when there is nothing to say: `pending agent
+/// <reported>→?` when an agent upgrade is pending (the daemon judges it
+/// without running anything, so it has no new version; `ah upgrade status`
+/// probes it), else `runner behind`. The states of an upgrade under way come
+/// with the version transitions.
+fn format_upgrade_column(session: &Session) -> Option<String> {
+    if session.activity.agent_upgrade_pending {
+        let from = ah_rest_api_contract::reported_agent_detail(&session.agent.agent.version)
+            .unwrap_or("?");
+        return Some(format!("pending agent {from}→?"));
+    }
+    session.activity.runner_behind.then(|| "runner behind".to_string())
 }
 
 /// The trailing `ah session list` columns that tell sessions apart: the host
@@ -6368,6 +6387,7 @@ pub(crate) mod tests {
             per_page: DEFAULT_SESSION_LIST_PER_PAGE,
             all: false,
             runner_behind: false,
+            upgrade_pending: false,
         }
     }
 
@@ -6923,6 +6943,68 @@ pub(crate) mod tests {
         session.activity.reconnecting = false;
         assert!(!format_session_list_row(&session, &[]).contains("reconnecting"));
         assert!(!format_session_detail(&session).contains("Recorder:"));
+    }
+
+    /// A running session with an agent upgrade pending reads `pending agent
+    /// <reported>→?` in the `UPGRADE` column, in place of `runner behind`;
+    /// `--upgrade-pending` keeps only such rows from every running session,
+    /// and with `--runner-behind` only those marked both.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_prints_and_filters_a_pending_agent_upgrade() {
+        let mut pending = sample_session();
+        pending.id = "pending".to_string();
+        pending.status = SessionStatus::Running;
+        pending.agent.agent.version = "2.1.312".to_string();
+        pending.activity.agent_upgrade_pending = true;
+        pending.activity.runner_behind = true;
+        let row = format_session_list_row(&pending, &[]);
+        let columns: Vec<&str> = row.split('\t').collect();
+        assert_eq!(
+            columns[2], "pending agent 2.1.312→?",
+            "the agent upgrade wins over runner behind: {row}"
+        );
+        let mut unreported = pending.clone();
+        unreported.id = "unreported".to_string();
+        unreported.agent.agent.version = "latest".to_string();
+        assert!(
+            format_session_list_row(&unreported, &[]).contains("\tpending agent ?→?"),
+            "a session that reported no version reads ?"
+        );
+        let mut behind = pending.clone();
+        behind.id = "behind".to_string();
+        behind.activity.agent_upgrade_pending = false;
+
+        let mut args = unfiltered_list_args();
+        args.upgrade_pending = true;
+        let filters = session_list_filters(&args);
+        assert_eq!(filters.status.as_deref(), Some("running"));
+        assert_eq!((filters.page, filters.per_page), (None, Some(0)));
+        let mut response = ah_rest_api_contract::SessionListResponse {
+            items: vec![pending.clone(), unreported.clone(), behind.clone()],
+            next_page: None,
+            total: Some(3),
+        };
+        keep_listed_sessions(&mut response, &args);
+        let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
+        assert_eq!(ids, ["pending", "unreported"]);
+        assert_eq!(
+            empty_session_list_note(true, "http://127.0.0.1:4545/", &args, Some(0)),
+            "No sessions on the local daemon at http://127.0.0.1:4545/ that match \
+             --upgrade-pending."
+        );
+
+        // Both filters keep the sessions marked both.
+        args.runner_behind = true;
+        unreported.activity.runner_behind = false;
+        let mut response = ah_rest_api_contract::SessionListResponse {
+            items: vec![pending, unreported, behind],
+            next_page: None,
+            total: Some(3),
+        };
+        keep_listed_sessions(&mut response, &args);
+        let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
+        assert_eq!(ids, ["pending"]);
     }
 
     /// A running session whose runner is on an older build reads `runner

@@ -264,6 +264,54 @@ impl AgentRecord {
         ))
     }
 
+    /// [`Self::new_launch`] without executing anything the record names or
+    /// its inputs find: the daemon's recheck (`specs/Live-Upgrades.md`
+    /// § Detecting a pending upgrade, the security requirement). Codex is
+    /// compared against the first `codex` on the recorded `PATH`, not the
+    /// newest of several, and the recorded file still being one of them,
+    /// unchanged, is no upgrade (so a newer one installed elsewhere on
+    /// `PATH` is missed; only the ranked resolution sees it).
+    pub fn new_launch_without_running(&self) -> NewLaunch {
+        let Some(agent) = self.software.parse::<AgentSoftware>().ok() else {
+            return NewLaunch::Unknown;
+        };
+        let Some(resolution) = launch_resolution(agent) else {
+            return NewLaunch::Unknown;
+        };
+        let path = self.resolution.path.clone().map(OsString::from);
+        let resolved = crate::binary_resolver::resolve_launch_executable_without_running(
+            &resolution,
+            self.resolution.override_value.clone().map(OsString::from),
+            self.resolution.home.clone(),
+            path.clone(),
+        );
+        let new_launch = self.compare_new_launch(resolved.clone());
+        // Codex's launch picks the newest of the `codex` on `PATH` by running
+        // them, which this check may not do, so the first on `PATH` need not
+        // be what a launch runs. When the new resolution is such a `PATH`
+        // candidate, the session's file still being one of them, unchanged,
+        // is no upgrade; a preferred directory or the override still decides
+        // alone, as it does for a launch.
+        if matches!(new_launch, NewLaunch::Changed { .. })
+            && crate::binary_resolver::ranks_path_candidates_by_running(&resolution)
+        {
+            let candidates =
+                crate::binary_resolver::path_candidates_without_running(&resolution, path);
+            let from_path = resolved.as_ref().is_some_and(|resolved| candidates.contains(resolved));
+            let recorded_still_there = candidates.iter().any(|candidate| {
+                candidate.canonicalize().is_ok_and(|canonical| {
+                    canonical == self.canonical_executable
+                        && FileIdentity::of(&canonical)
+                            .is_ok_and(|identity| self.identity.same_file(&canonical, &identity))
+                })
+            });
+            if from_path && recorded_still_there {
+                return NewLaunch::Same;
+            }
+        }
+        new_launch
+    }
+
     /// Whether `resolved`, what a new launch resolves now
     /// ([`Self::new_launch_executable`]), is the recorded file.
     pub fn compare_new_launch(&self, resolved: Option<PathBuf>) -> NewLaunch {
@@ -291,8 +339,37 @@ impl AgentRecord {
     }
 
     /// The record at `path`.
+    ///
+    /// The file is the agent's to write, so what is there is not trusted to
+    /// be a record: no link is followed, it is opened without blocking (a
+    /// FIFO put in its place cannot stall the reader), it must be a regular
+    /// file, and at most [`MAX_RECORD_BYTES`] of it are read.
     pub fn read(path: &Path) -> std::io::Result<Self> {
-        let bytes = std::fs::read(path)?;
+        use std::io::Read;
+
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        }
+        let file = options.open(path)?;
+        let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} is not a regular file", path.display()),
+            ));
+        }
+        if metadata.len() > MAX_RECORD_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{} is larger than an agent record", path.display()),
+            ));
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_RECORD_BYTES).read_to_end(&mut bytes)?;
         serde_json::from_slice(&bytes)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))
     }
@@ -341,6 +418,11 @@ pub fn record_this_launch(agent: AgentSoftware, version: Option<String>) {
         );
     }
 }
+
+/// The largest agent record [`AgentRecord::read`] reads: far above any real
+/// one (paths, and a `PATH`), and small enough that a file grown in its place
+/// costs nothing.
+pub const MAX_RECORD_BYTES: u64 = 64 * 1024;
 
 /// What a launch that resolved no local executable writes to claim the
 /// file: valid JSON that is not an [`AgentRecord`].
@@ -548,6 +630,121 @@ mod tests {
         assert!(recorded.same_file(Path::new("/home/u/.local/bin/claude"), &recorded));
         assert!(!recorded.same_file(Path::new("/home/u/.local/bin/claude"), &relinked));
         assert!(recorded.same_file(Path::new("/nix/store/abc-claude/bin/claude"), &relinked));
+    }
+
+    /// The daemon's recheck runs nothing a record names
+    /// (`specs/Live-Upgrades.md` § Detecting a pending upgrade, the security
+    /// requirement). Every executable the records name, on `PATH` or as an
+    /// override, leaves a mark when run, and no recheck leaves one:
+    ///
+    /// - Codex's recorded file still among the `codex` on `PATH`, unchanged,
+    ///   is no upgrade, whichever is first; rewritten, it is one, against the
+    ///   first on `PATH`;
+    /// - an override (Claude's, and Antigravity's taken as written) rewritten
+    ///   in place is an upgrade.
+    ///
+    /// Codex's ranked resolution (an explicit `ah upgrade status`) does run
+    /// the candidates, so the marks would have shown a recheck that did.
+    #[test]
+    fn the_recheck_never_runs_what_the_record_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let mark = dir.path().join("ran");
+        let marking = format!(
+            "#!/bin/sh\necho \"$0\" >> '{}'\necho 'codex-cli 0.1.0'\n",
+            mark.display()
+        );
+        let rewritten = format!("{marking}# rewritten\n");
+        let inputs = |override_value: Option<&Path>, path: Option<OsString>| ResolutionInputs {
+            override_value: override_value.map(|value| value.as_os_str().to_os_string()),
+            home: Some(home.clone()),
+            path,
+        };
+
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&second).unwrap();
+        stub(&first.join("codex"), &marking);
+        stub(&second.join("codex"), &marking);
+        let path = std::env::join_paths([&first, &second]).unwrap();
+        let codex = AgentRecord::resolve_spawned(
+            AgentSoftware::Codex,
+            inputs(None, Some(path.clone())),
+            Some(&second.join("codex")),
+            None,
+        )
+        .expect("a record of the second codex");
+        assert_eq!(codex.new_launch_without_running(), NewLaunch::Same);
+        std::fs::remove_file(second.join("codex")).unwrap();
+        stub(&second.join("codex"), &rewritten);
+        assert_eq!(
+            codex.new_launch_without_running(),
+            NewLaunch::Changed {
+                executable: first.join("codex")
+            }
+        );
+
+        let pinned = dir.path().join("claude-pinned");
+        stub(&pinned, &marking);
+        let claude = AgentRecord::resolve(
+            AgentSoftware::Claude,
+            inputs(Some(&pinned), Some(path.clone())),
+            None,
+        )
+        .unwrap();
+        assert_eq!(claude.new_launch_without_running(), NewLaunch::Same);
+        std::fs::remove_file(&pinned).unwrap();
+        stub(&pinned, &rewritten);
+        assert_eq!(
+            claude.new_launch_without_running(),
+            NewLaunch::Changed {
+                executable: pinned.clone()
+            }
+        );
+
+        let agy = dir.path().join("agy-pinned");
+        stub(&agy, &marking);
+        let antigravity = AgentRecord::resolve(
+            AgentSoftware::AntiGravity,
+            inputs(Some(&agy), Some(path.clone())),
+            None,
+        )
+        .unwrap();
+        std::fs::remove_file(&agy).unwrap();
+        stub(&agy, &rewritten);
+        assert_eq!(
+            antigravity.new_launch_without_running(),
+            NewLaunch::Changed { executable: agy }
+        );
+        assert!(!mark.exists(), "no recheck ran anything");
+
+        let _ = codex.new_launch();
+        assert!(mark.exists(), "the ranked resolution runs the candidates");
+    }
+
+    /// What an agent puts where its record goes cannot stall or flood the
+    /// reader: a FIFO (no writer ever comes), a link (to `/dev/zero`, say)
+    /// and a file larger than any record are refused at once.
+    #[test]
+    fn a_planted_agent_file_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("fifo.agent.json");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let started = std::time::Instant::now();
+        assert!(AgentRecord::read(&fifo).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+
+        let link = dir.path().join("link.agent.json");
+        std::os::unix::fs::symlink("/dev/zero", &link).unwrap();
+        assert!(AgentRecord::read(&link).is_err());
+
+        let big = dir.path().join("big.agent.json");
+        std::fs::write(&big, vec![b' '; (MAX_RECORD_BYTES + 1) as usize]).unwrap();
+        assert!(AgentRecord::read(&big).is_err());
     }
 
     /// An agent without a local executable has no record.

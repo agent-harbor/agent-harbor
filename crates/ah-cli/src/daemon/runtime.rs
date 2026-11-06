@@ -2940,10 +2940,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             None => aggregator,
         };
         // The running sessions whose runner is on an older build than the
-        // installed one, shown `runner behind` over REST
+        // installed one, or with an agent upgrade pending, shown over REST
         // (`specs/Live-Upgrades.md` § Display).
         if let Some(state) = direct_upstream_state.as_ref() {
-            state.runner_builds.install(crate::upgrade_cmd::runner_behind_source(
+            state.upgrade_marks.install(crate::upgrade_cmd::upgrade_marks_source(
                 pid_file_path.clone(),
             ));
         }

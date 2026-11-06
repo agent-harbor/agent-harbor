@@ -4350,8 +4350,9 @@ pub async fn list_sessions(
     // daemon started (`specs/Live-Upgrades.md` OD-5).
     state.reconnect_window.attach(&mut filtered_sessions);
     // The running sessions whose runner is on an older build than the
-    // installed one (`specs/Live-Upgrades.md` § Display, `runner behind`).
-    state.runner_builds.attach(&mut filtered_sessions).await;
+    // installed one, or with an agent upgrade pending
+    // (`specs/Live-Upgrades.md` § Display).
+    state.upgrade_marks.attach(&mut filtered_sessions).await;
 
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
@@ -4812,10 +4813,10 @@ pub async fn get_session(
     state
         .reconnect_window
         .attach(std::slice::from_mut(&mut internal_session.session));
-    // Whether its runner is on an older build than the installed one
-    // (`specs/Live-Upgrades.md` § Display, `runner behind`).
+    // Whether its runner is on an older build than the installed one, or an
+    // agent upgrade is pending (`specs/Live-Upgrades.md` § Display).
     state
-        .runner_builds
+        .upgrade_marks
         .attach(std::slice::from_mut(&mut internal_session.session))
         .await;
     // Expose the authoritative Live/Dormant/Resuming liveness alongside the

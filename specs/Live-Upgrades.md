@@ -931,9 +931,11 @@ Every recorded session's runner writes its manifest, at the default path of
 unless `--runner-manifest` names another, and removes it, with the agent
 file, when it exits.
 
-The daemon recomputes, whenever the activation store's current version
-changes and every 10 minutes, what a **new** launch of each running session's
-agent would resolve now. It uses the resolution every agent launch uses
+The daemon recomputes what a **new** launch of each running session's agent
+would resolve now when it lists or shows the session: at most every 10
+minutes per session, and at once after the activation store's current
+version changes. (A recheck that runs without a read, which the `eager`
+policy needs, comes with it.) It uses the resolution every agent launch uses
 (`crates/ah-agents/src/binary_resolver.rs`: `launch_resolution`, through
 which every executor resolves its binary), fed the recorded `resolution`
 rather than the daemon's own environment: the override when one was set,
@@ -942,9 +944,9 @@ and `~/bin` of the recorded home, then the recorded `PATH`. Antigravity's
 launch reads only its override, as written, and `PATH`; an empty override
 resolves to nothing. OpenCode's also tries its dev-shell alias
 `opencode-local` on `PATH` when nothing else resolves. Codex's resolution
-runs each `codex` on `PATH` with `--version` to pick the newest, so a
-recomputation costs a probe per candidate; it runs once per distinct
-recorded `resolution`, not once per session. (The agent catalog's resolver,
+runs each `codex` on `PATH` with `--version` to pick the newest; the daemon's
+recheck does not (the security requirement below), and `ah upgrade status`
+runs it once per distinct recorded `resolution`, not once per session. (The agent catalog's resolver,
 `crates/ah-core/src/agent_binary.rs`, is not the one launches use.)
 A `home-switch` changes the profile directories those name.
 
@@ -962,6 +964,44 @@ executable's `--version`, probed as the launcher probes it, and a version
 that is not known (a probe that fails, a session that reported none) reads
 `?` (`pending agent 2.1.312→?`). A resolution that finds nothing (the
 agent was uninstalled) is not an upgrade, and leaves the session alone.
+
+**Security requirement: the daemon's recheck runs nothing a record names.**
+The agent file lives where the session's own agent can write it (an
+unsandboxed agent runs as the user; a sandboxed one may still reach the
+runners directory), so its recorded override and `PATH` are the agent's to
+choose. The daemon's recheck therefore never executes a path the record
+names or that resolving its inputs finds:
+_Manager decision (agent-upgrades, 2026-11-06), recorded in
+`issues/2026-11-06-the-agent-record-a-daemon-probes-is-writable-by-the-agent.org`._
+
+- It decides pending from the file comparison alone (paths, `stat`, links
+  resolved), and shows the new version as `?` (`pending agent 2.1.312→?`).
+- For Codex, whose launch runs each `codex` on `PATH` with `--version` to
+  pick the newest, it compares the recorded file against the first `codex`
+  `PATH` names, without running any. Because the launch may have picked a
+  later one, the recorded file still being one of the `codex` on `PATH`,
+  unchanged, is no upgrade; an override or a preferred directory still
+  decides alone, as it does for a launch. (Refines the manager decision:
+  without it a session whose older `codex` comes first on `PATH` would read
+  pending for good.) The cost is a miss: a newer `codex` installed in another
+  `PATH` directory while the recorded one stays is not marked; only
+  `ah upgrade status`, which ranks the candidates, shows it. The `eager` policy
+  cannot rely on this check for Codex.
+- It reads the agent file without following a link, without blocking (a
+  FIFO put in its place is refused), as a regular file of at most 64 KiB;
+  and a list or detail read waits at most 2 s for the recheck before it
+  answers without the marks, so a stalled filesystem holds up no read. A
+  session already being judged is not judged again until that judgement
+  returns (it reads unmarked meanwhile), so a judgement that hangs, on a
+  filesystem the agent controls, holds one thread rather than one per read.
+- The new version is probed only by an explicit `ah upgrade status`, which a
+  person runs and reads.
+- A test proves it: a recheck over a record whose override and `PATH` name
+  executables that leave a mark when run finds the upgrade pending and leaves
+  no mark.
+
+What a recheck may trust beyond this, before the `eager` policy relaunches
+agents from it, is still open in that issue.
 
 An Agent Harbor update alone never restarts a running agent ([OD-14](#od-14-whether-an-agent-harbor-only-update-restarts-agents)): agents
 are restarted only when their own version is upgraded. Because the runner
@@ -1285,6 +1325,13 @@ Serves: LU-AREQ3, LU-AREQ6.
     because a session can have an agent upgrade pending and an old runner at
     once; `--runner-behind` finds both. The column shows the agent upgrade
     state when there is one, else `runner behind`.
+  - An agent upgrade pending is carried the same way, as
+    `agent_upgrade_pending: true`, judged by the daemon's recheck (§
+    Detecting a pending upgrade), which runs nothing, so it carries no new
+    version: the column reads `pending agent <reported>→?`, with the version
+    the session reported (`?` when it reported none). `ah upgrade status`
+    probes the new version on request. `--upgrade-pending` lists these
+    sessions; with `--runner-behind` too, only the sessions marked both.
   - `ah session list` prints the column the way it prints `reconnecting`: the
     value after the status columns, nothing when it is empty. The filters are
     applied by the client to every `running` session (they imply
