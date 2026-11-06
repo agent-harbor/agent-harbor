@@ -1599,7 +1599,8 @@ impl RecordingAggregator {
             // producer's drain announcement carries no work for it. Keep
             // reading: a single `task_manager_sock` connection may be shared
             // by several sessions, so this frame must not end the connection.
-            | TaskManagerMessage::ProducerDrained(_) => {
+            | TaskManagerMessage::ProducerDrained(_)
+            | TaskManagerMessage::ScreenBacklogRequest(_) => {
                 debug!(
                     session_id = %session_id,
                     "Ignoring non-event task_manager_sock frame in M7 aggregator (covered in M8/M10)"
@@ -1945,6 +1946,7 @@ fn variant_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
+        TaskManagerMessage::ScreenBacklogRequest(_) => "ScreenBacklogRequest",
     }
 }
 

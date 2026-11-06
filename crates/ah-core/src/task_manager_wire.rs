@@ -235,7 +235,20 @@ pub enum TaskManagerMessage {
     /// another identity that held the session may since have gone. Appended
     /// last to keep every prior SSZ union selector stable.
     RecorderControlVerdict(u8),
+    /// Follower → recorder: the first frame a viewer sends when it wants the
+    /// session's screen snapshot rather than the retained backlog frames
+    /// (Live-Upgrades LU-M3, `specs/Live-Upgrades-M3-Snapshot-Attach-Design.md`).
+    /// The value is a version byte; [`SCREEN_BACKLOG_REQUEST_CURRENT`] is the
+    /// only value defined today. A recorder that predates this frame fails to
+    /// decode it and logs it as an unknown payload, so a viewer may send it
+    /// unconditionally. Appended last to keep every prior SSZ union selector
+    /// stable.
+    ScreenBacklogRequest(u8),
 }
+
+/// The version byte of [`TaskManagerMessage::ScreenBacklogRequest`] this build
+/// sends and understands.
+pub const SCREEN_BACKLOG_REQUEST_CURRENT: u8 = 1;
 
 /// [`TaskManagerMessage::RecorderControlVerdict`]: the registration was
 /// authorised and the connection is the session's recorder control route.

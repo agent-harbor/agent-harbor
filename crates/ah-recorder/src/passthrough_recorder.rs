@@ -619,6 +619,18 @@ impl SessionBacklog {
         }
     }
 
+    /// STUB (red stage): a backlog that also keeps a terminal model at `cols` x `rows`.
+    pub fn with_screen(max_frames: usize, max_bytes: usize, cols: u16, rows: u16) -> Self {
+        let _ = (cols, rows);
+        Self::new(max_frames, max_bytes)
+    }
+
+    /// STUB (red stage): feed PTY output into the terminal model.
+    pub fn record_output(&mut self, _data: &[u8]) {}
+
+    /// STUB (red stage): resize the terminal model.
+    pub fn record_resize(&mut self, _cols: u16, _rows: u16) {}
+
     /// Append a fully-framed (length-prefixed) byte sequence to the backlog,
     /// evicting oldest entries to satisfy the retention limits.
     ///
@@ -1190,6 +1202,8 @@ async fn serve_follower_inner<S>(
                     let frame = ServerToFollower::Pong(id).to_length_prefixed_bytes();
                     let _ = direct_tx.send(frame);
                 }
+                // STUB (red stage): the request is read but not acted on yet.
+                Ok(FollowerToServer::RequestScreenBacklog) => {}
                 Ok(FollowerToServer::Other(_)) => {
                     // Ignore other message types from follower (matches
                     // pre-refactor behavior — frames the recorder isn't expecting
@@ -3035,6 +3049,7 @@ impl PassthroughRecorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen_snapshot::ScreenModel;
     use crate::{RECORDED_CHILD_DEFAULT_RUST_BACKTRACE, RECORDED_CHILD_DEFAULT_RUST_LOG};
     use std::io::Write as _;
 
@@ -3542,6 +3557,135 @@ mod tests {
         ) -> std::task::Poll<std::io::Result<()>> {
             std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
         }
+    }
+
+    /// Push one PTY output chunk as `SessionSocket::broadcast_data` does: into
+    /// the terminal model and into the retained frames.
+    fn push_output(backlog: &Mutex<SessionBacklog>, data: &[u8]) {
+        let framed = TaskManagerMessage::PtyData(data.to_vec()).to_length_prefixed_bytes();
+        let mut bg = backlog.lock().unwrap();
+        bg.record_output(data);
+        bg.push(framed, data.len());
+    }
+
+    fn follower_hub(backlog: Arc<Mutex<SessionBacklog>>) -> Arc<SessionHub> {
+        let (tx, _) = broadcast::channel(16);
+        let (inject_tx, _inject_rx) = mpsc::unbounded_channel();
+        let (resize_tx, _resize_rx) = mpsc::unbounded_channel();
+        Arc::new(SessionHub {
+            tx,
+            backlog,
+            inject_tx,
+            resize_tx,
+            send_timeout_ms: 1000,
+        })
+    }
+
+    /// Every server frame that arrives within `wait`.
+    async fn drain_frames<S>(stream: &mut S, wait: Duration) -> Vec<ServerToFollower>
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        let mut frames = Vec::new();
+        while let Ok(Ok(frame)) =
+            tokio::time::timeout(wait, ServerToFollower::read_from(stream)).await
+        {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    /// A model of 80x24 fed the PTY output a follower received, as a viewer's
+    /// own screen model is.
+    fn replay(frames: &[ServerToFollower]) -> ScreenModel {
+        let mut model = ScreenModel::new(80, 24);
+        for frame in frames {
+            if let ServerToFollower::PtyData(bytes) = frame {
+                model.process(bytes);
+            }
+        }
+        model
+    }
+
+    /// A viewer that asks for the screen is sent the recorder's terminal model,
+    /// not the retained frames: the agent hid its cursor before a filler that
+    /// evicted that sequence, and the late viewer must still see it hidden.
+    #[tokio::test]
+    async fn screen_follower_is_sent_the_model_not_the_retained_frames() {
+        use tokio::io::AsyncWriteExt as _;
+        let backlog = Arc::new(Mutex::new(SessionBacklog::with_screen(2, 1 << 20, 80, 24)));
+        push_output(&backlog, b"\x1b[?25l");
+        for _ in 0..4 {
+            push_output(&backlog, b"filler line\r\n");
+        }
+        let (server, mut follower) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(serve_follower(server, follower_hub(backlog)));
+        follower
+            .write_all(&FollowerToServer::RequestScreenBacklog.to_length_prefixed_bytes())
+            .await
+            .expect("write the request");
+        let frames = drain_frames(&mut follower, Duration::from_millis(300)).await;
+        served.abort();
+        let model = replay(&frames);
+        assert!(
+            model.screen().hide_cursor(),
+            "a late screen follower must get the hidden cursor ({} frames received)",
+            frames.len()
+        );
+    }
+
+    /// A follower that asks for no screen still gets the retained frames it
+    /// always got: the floor first, then the backlog as it stands.
+    #[tokio::test]
+    async fn plain_follower_still_gets_retained_frames() {
+        let backlog = Arc::new(Mutex::new(SessionBacklog::with_screen(2, 1 << 20, 80, 24)));
+        push_output(&backlog, b"\x1b[?25l");
+        for _ in 0..4 {
+            push_output(&backlog, b"filler line\r\n");
+        }
+        let expected = backlog.lock().unwrap().snapshot();
+        let (server, mut follower) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(serve_follower(server, follower_hub(backlog)));
+        let frames = drain_frames(&mut follower, Duration::from_millis(300)).await;
+        served.abort();
+        assert!(matches!(
+            frames.first(),
+            Some(ServerToFollower::BacklogFloor { .. })
+        ));
+        let retained: Vec<Vec<u8>> = frames
+            .iter()
+            .filter(|frame| !matches!(frame, ServerToFollower::BacklogFloor { .. }))
+            .map(ServerToFollower::to_length_prefixed_bytes)
+            .collect();
+        assert_eq!(retained, expected);
+    }
+
+    /// The snapshot carries the terminal's size as the recorder knows it now,
+    /// so a viewer that attaches after a resize paints the grid the agent has.
+    #[tokio::test]
+    async fn snapshot_follows_a_resize() {
+        use tokio::io::AsyncWriteExt as _;
+        let backlog = Arc::new(Mutex::new(SessionBacklog::with_screen(16, 1 << 20, 80, 24)));
+        push_output(&backlog, b"before\r\n");
+        backlog.lock().unwrap().record_resize(100, 30);
+        push_output(&backlog, b"after\r\n");
+        let (server, mut follower) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(serve_follower(server, follower_hub(backlog)));
+        follower
+            .write_all(&FollowerToServer::RequestScreenBacklog.to_length_prefixed_bytes())
+            .await
+            .expect("write the request");
+        let frames = drain_frames(&mut follower, Duration::from_millis(300)).await;
+        served.abort();
+        let size = frames.iter().find_map(|frame| match frame {
+            ServerToFollower::Resize { cols, rows } => Some((*cols, *rows)),
+            _ => None,
+        });
+        assert_eq!(
+            size,
+            Some((100, 30)),
+            "the snapshot must start with the resize"
+        );
     }
 
     /// EOF on the follower's input keeps live output streaming. Cancelling and
