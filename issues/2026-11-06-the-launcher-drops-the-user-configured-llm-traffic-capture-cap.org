@@ -1,0 +1,63 @@
+#+TITLE: The launcher drops a user-configured monitoring.llm-traffic-max-bytes and passes the capture proxy no cap
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor @ cb4880f26 (agents), test-only observation
+  :area: crates/ah-cli/src/agent_launchers.rs (=llm_traffic_capture_args_from=), crates/ah-config-types/src/monitoring.rs
+  :END:
+
+  The unit test
+  =agent_launchers::tests::llm_traffic_capture_flags_follow_the_floored_monitoring_config=
+  fails on =agents=. With a user-scope =config.toml= of
+
+  #+begin_src toml
+  [monitoring]
+  record-llm-traffic-in-ahr = true
+  llm-traffic-max-bytes = "64MiB"
+  #+end_src
+
+  the launcher's capture flags are =["--record-llm-traffic-in-ahr"]= only;
+  the test expects =["--record-llm-traffic-in-ahr", "--llm-traffic-max-bytes",
+  "64MiB"]=. The opt-in is honoured and the cap is lost, so a session that
+  the user capped at 64 MiB gets the capture proxy's own default cap
+  (2 GiB per the spec; the proxy's default was not checked).
+
+  It was found while reviewing an unrelated change to the device relay
+  (2ce3d17d8). That review ran the test with the change's =ah-cli= edits
+  reverted, and it failed the same way, so the change did not cause it.
+
+* Expected
+
+  specs/Configuration.md, the =[monitoring]= section:
+
+  #+begin_quote
+  The launcher passes the floored value to the capture proxy as
+  =--record-llm-traffic-in-ahr= and =--llm-traffic-max-bytes=
+  #+end_quote
+
+  with =monitoring.llm-traffic-max-bytes= typed as "byte size (integer, or
+  ="2GiB"=, ="512MiB"=, ="100MB"=)", default ="2GiB"=.
+
+* Observed
+
+  #+begin_example
+  assertion `left == right` failed: a user-scope opt-in is honoured, with its cap
+    left: ["--record-llm-traffic-in-ahr"]
+   right: ["--record-llm-traffic-in-ahr", "--llm-traffic-max-bytes", "64MiB"]
+  #+end_example
+
+  Reproduce with =just test-rust-package-focused ah-cli
+  agent_launchers::tests::llm_traffic_capture_flags_follow_the_floored_monitoring_config=
+  inside the dev shell.
+
+* Where to look (not verified)
+
+  =llm_traffic_capture_args_from= reads the cap from
+  =resolved.resolved_json.pointer("/monitoring/llm-traffic-max-bytes")= and
+  accepts only a JSON string or number. The key is typed as =ByteSize= in
+  =ah-config-types/src/monitoring.rs= (an untagged enum). If the resolved
+  JSON holds that type in another form, or the merge drops the key, the
+  pointer finds nothing and no flag is passed. The test's first assertion
+  fails, so whether the integer form (=1048576=) also fails is not known.

@@ -10,7 +10,7 @@
 
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::ffi::{CStr, CString};
 
 // External reference to the global environment pointer
@@ -35,6 +35,14 @@ struct PropagationNode {
 ///
 /// This registry is shared across all libraries via the canonical_symbol mechanism,
 /// ensuring all libraries see the same list.
+///
+/// `lock` serialises the writers (registration, in each library's
+/// constructor). Readers walk the list without it: the exec and spawn
+/// propagation hooks read it in children forked from multithreaded processes,
+/// where a lock another thread held at the fork is never released, so a
+/// reader taking it could wait forever. The list only grows, at its head, and
+/// a node is fully written before it is published there (see
+/// [`registry_head`]), so a reader sees a consistent prefix.
 #[repr(C)]
 struct PropagationRegistry {
     lock: libc::pthread_mutex_t,
@@ -86,7 +94,7 @@ const INJECT_VAR_NAME: &str = "DYLD_INSERT_LIBRARIES";
 /// Returns a pointer to the shared registry. The caller must not hold the registry
 /// lock when calling functions that might recursively acquire it.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-unsafe fn get_propagation_registry() -> *mut PropagationRegistry {
+unsafe fn resolve_propagation_registry() -> *mut PropagationRegistry {
     crate::dyld_insert_libraries::canonical_symbol(
         "__STACKABLE_PROPAGATION_REGISTRY\0",
         core::ptr::addr_of_mut!(__STACKABLE_PROPAGATION_REGISTRY),
@@ -101,7 +109,7 @@ unsafe fn get_propagation_registry() -> *mut PropagationRegistry {
 ///
 /// Returns a pointer to the shared registry.
 #[cfg(target_env = "gnu")]
-unsafe fn get_propagation_registry() -> *mut PropagationRegistry {
+unsafe fn resolve_propagation_registry() -> *mut PropagationRegistry {
     let sym_name = CString::new("__STACKABLE_PROPAGATION_REGISTRY").unwrap();
     let ptr = libc::dlsym(libc::RTLD_DEFAULT, sym_name.as_ptr());
     if ptr.is_null() {
@@ -109,6 +117,39 @@ unsafe fn get_propagation_registry() -> *mut PropagationRegistry {
     } else {
         ptr as *mut PropagationRegistry
     }
+}
+
+/// The registry this library uses, resolved once (by the constructor that
+/// registers this library) and then read without a symbol lookup, so the
+/// propagation hooks neither allocate a name nor enter the dynamic loader on
+/// every exec.
+static REGISTRY: AtomicPtr<PropagationRegistry> = AtomicPtr::new(std::ptr::null_mut());
+
+/// The shared registry (see [`REGISTRY`]).
+///
+/// # Safety
+///
+/// As [`resolve_propagation_registry`].
+unsafe fn get_propagation_registry() -> *mut PropagationRegistry {
+    let cached = REGISTRY.load(Ordering::Acquire);
+    if !cached.is_null() {
+        return cached;
+    }
+    let resolved = resolve_propagation_registry();
+    REGISTRY.store(resolved, Ordering::Release);
+    resolved
+}
+
+/// The registry's `head`, viewed as the atomic it is used as: published by
+/// writers with release ordering after the node is complete, read with
+/// acquire ordering. `AtomicPtr<T>` has the size and alignment of `*mut T`,
+/// so the shared `#[repr(C)]` layout is unchanged for other loaded copies.
+///
+/// # Safety
+///
+/// `registry` must point to a live registry.
+unsafe fn registry_head<'a>(registry: *mut PropagationRegistry) -> &'a AtomicPtr<PropagationNode> {
+    &*(core::ptr::addr_of_mut!((*registry).head) as *const AtomicPtr<PropagationNode>)
 }
 
 /// The most nodes a walk of the registry visits: far more libraries than any
@@ -123,7 +164,7 @@ unsafe fn registry_contains(
     registry: *mut PropagationRegistry,
     node: *mut PropagationNode,
 ) -> bool {
-    let mut current = (*registry).head;
+    let mut current = registry_head(registry).load(Ordering::Acquire);
     let mut visited = 0;
     while !current.is_null() && visited < MAX_REGISTRY_NODES {
         if current == node {
@@ -161,8 +202,9 @@ unsafe fn register_propagation_node() {
         // Add to front of list. The check is defensive: no other copy can
         // name this node now that it is private.
         if !registry_contains(registry, node_ptr) {
-            (*node_ptr).next = (*registry).head;
-            (*registry).head = node_ptr;
+            let head = registry_head(registry);
+            (*node_ptr).next = head.load(Ordering::Acquire);
+            head.store(node_ptr, Ordering::Release);
         }
 
         libc::pthread_mutex_unlock(&mut (*registry).lock as *mut _);
@@ -200,14 +242,10 @@ pub fn disable_auto_propagation() {
 /// Returns None if no libraries want propagation.
 fn get_libraries_to_propagate() -> Option<CString> {
     unsafe {
+        // No lock: see `PropagationRegistry`.
         let registry = get_propagation_registry();
-        let lock_rc = libc::pthread_mutex_lock(&mut (*registry).lock as *mut _);
-        if lock_rc != 0 {
-            return None;
-        }
-
         let mut paths: Vec<&[u8]> = Vec::new();
-        let mut current = (*registry).head;
+        let mut current = registry_head(registry).load(Ordering::Acquire);
 
         let mut visited = 0;
         while !current.is_null() && visited < MAX_REGISTRY_NODES {
@@ -218,8 +256,6 @@ fn get_libraries_to_propagate() -> Option<CString> {
             }
             current = (*current).next;
         }
-
-        libc::pthread_mutex_unlock(&mut (*registry).lock as *mut _);
 
         if paths.is_empty() {
             return None;
@@ -243,14 +279,10 @@ fn get_libraries_to_propagate() -> Option<CString> {
 /// whether it opted into propagation.
 fn get_registered_libraries() -> Vec<Vec<u8>> {
     unsafe {
+        // No lock: see `PropagationRegistry`.
         let registry = get_propagation_registry();
-        let lock_rc = libc::pthread_mutex_lock(&mut (*registry).lock as *mut _);
-        if lock_rc != 0 {
-            return Vec::new();
-        }
-
         let mut paths = Vec::new();
-        let mut current = (*registry).head;
+        let mut current = registry_head(registry).load(Ordering::Acquire);
         let mut visited = 0;
         while !current.is_null() && visited < MAX_REGISTRY_NODES {
             visited += 1;
@@ -260,8 +292,6 @@ fn get_registered_libraries() -> Vec<Vec<u8>> {
             }
             current = (*current).next;
         }
-
-        libc::pthread_mutex_unlock(&mut (*registry).lock as *mut _);
 
         // Be defensive for early spawn paths: if the registry node was not
         // linked into the shared registry for any reason, dladdr on this
