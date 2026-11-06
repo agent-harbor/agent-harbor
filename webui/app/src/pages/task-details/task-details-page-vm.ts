@@ -326,6 +326,9 @@ export function createTaskDetailsViewerState(
   };
 }
 
+/** How long a read of the sidebar's session list is reused when a page is shown again. */
+const SIDEBAR_LIST_MAX_AGE_MS = 60_000;
+
 /** Where the page starts; a story or a test opens it collapsed, a viewer toggles it later. */
 export interface TaskDetailsPageOptions {
   /** The choices shared with the other pages kept mounted; a page on its own keeps its own. */
@@ -993,16 +996,23 @@ export function createTaskDetailsPageVM(
   // Invalid terms are not sent (the parser excludes them), so a typo narrows nothing.
   // The store is app-wide and keeps one query, so only the page on screen reads it: a warm page
   // has no search of its own and would otherwise overwrite the shown page's (TDP-AREQ12).
+  let lastHistoryGeneration = historyReadGeneration();
   createEffect(() => {
     if (!clientMounted() || !active()) return;
     const params = historyQueryToRestParams(parsedSidebarQuery(), { limit: 100 });
-    historyReadGeneration();
+    // A retry (the generation moved) always reads; showing a page again reuses a list read
+    // a minute ago with the same query, so Next costs no history read.
+    const generation = historyReadGeneration();
+    const forced = generation !== lastHistoryGeneration;
+    lastHistoryGeneration = generation;
     let cancelled = false;
-    void services.sessionList.refresh(params).then(() => {
-      if (cancelled) return;
-      const error = sidebarListStale()?.error;
-      if (error instanceof HistoryReadRefused && error.stepUp) setHistoryStepUp(error.stepUp);
-    });
+    void services.sessionList
+      .refresh(params, forced ? {} : { maxAgeMs: SIDEBAR_LIST_MAX_AGE_MS })
+      .then(() => {
+        if (cancelled) return;
+        const error = sidebarListStale()?.error;
+        if (error instanceof HistoryReadRefused && error.stepUp) setHistoryStepUp(error.stepUp);
+      });
     onCleanup(() => {
       cancelled = true;
     });

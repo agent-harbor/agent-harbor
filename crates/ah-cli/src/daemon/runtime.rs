@@ -2937,6 +2937,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             Some(state) => aggregator.with_reconnect_window(state.reconnect_window.clone()),
             None => aggregator,
         };
+        // The running sessions whose runner is on an older build than the
+        // installed one, shown `runner behind` over REST
+        // (`specs/Live-Upgrades.md` § Display).
+        if let Some(state) = direct_upstream_state.as_ref() {
+            state.runner_builds.install(crate::upgrade_cmd::runner_behind_source(
+                pid_file_path.clone(),
+            ));
+        }
         shutdown_aggregator = Some(AggregatorShutdownOnDrop(aggregator.clone()));
         if reconcile_stale_sessions_on_startup {
             // Once the grace period has told live sessions from the ones a

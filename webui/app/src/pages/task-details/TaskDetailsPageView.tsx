@@ -42,6 +42,8 @@ import { ShareControl } from '../../components/task-details/ShareControl';
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { OpenInIdeButton } from '../../components/task-details/OpenInIdeButton';
+import { LlmTrafficButton } from '../../components/llm-traffic/LlmTrafficButton';
+import { apiClient } from '~/lib/api';
 import { SnapshotBrowser } from '../../components/task-details/SnapshotBrowser';
 import { TaskHealthChips } from '../../components/task-details/TaskHealthChips';
 import { StartingPointSummary } from '../../components/task-details/StartingPointSummary';
@@ -736,16 +738,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               </Show>
             </div>
 
-            {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md). */}
+            {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray, with
+                the reason, when there is none (specs/LLM-Traffic-Sources.md). */}
             <Present when={focusedSessionId()}>
               {sessionId => (
-                <a
-                  class="hidden flex-shrink-0 rounded px-2 py-1 text-xs text-secondary hover:bg-surface-hover sm:inline"
-                  href={`/traffic/${encodeURIComponent(sessionId())}`}
-                  data-testid="llm-traffic-link"
-                >
-                  LLM traffic
-                </a>
+                <LlmTrafficButton
+                  sessionId={sessionId()}
+                  loadAvailability={id => apiClient.getLlmTrafficAvailability(id)}
+                />
               )}
             </Present>
 

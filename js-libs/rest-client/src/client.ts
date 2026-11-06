@@ -333,6 +333,7 @@ import type {
 } from './types.js';
 import { llmTrafficFilterQuery } from './llm-traffic.js';
 import type {
+  LlmTrafficAvailability,
   LlmTrafficExchangeDetail,
   LlmTrafficExportFormat,
   LlmTrafficFilter,
@@ -4315,6 +4316,15 @@ export class ApiClient {
     return this.request(
       `/sessions/${encodeURIComponent(sessionId)}/llm-traffic${query ? `?${query}` : ''}`,
     );
+  }
+
+  /**
+   * What every source of a session's traffic held
+   * (`GET /api/v1/sessions/{id}/llm-traffic/availability`,
+   * `specs/LLM-Traffic-Sources.md`). Cheap: the task page asks it on load.
+   */
+  async getLlmTrafficAvailability(sessionId: string): Promise<LlmTrafficAvailability> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/llm-traffic/availability`);
   }
 
   /**

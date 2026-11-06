@@ -3287,13 +3287,25 @@ pub struct SessionActivity {
     pub cache_warmth: Option<SessionCacheWarmth>,
     /// The session is `running`, but the daemon that answered restarted and
     /// has not heard from the session's recorder since: the recorder still
-    /// runs and is expected to reconnect (`specs/Live-Upgrades.md` § Display,
-    /// OD-5). Clients show it as `reconnecting`, never as `stopped`. It is a
-    /// field beside the status rather than a `SessionStatus`, because older
-    /// clients and servers reject a status they do not know. Absent (false)
-    /// otherwise, and from servers that predate it.
+    /// runs and is expected to reconnect. Clients show it as `reconnecting`,
+    /// never as `stopped`. It is a field beside the status rather than a
+    /// `SessionStatus`, because older clients and servers reject a status they
+    /// do not know. Absent (false) otherwise, and from servers that predate
+    /// it.
+    // specs/Live-Upgrades.md § Display, OD-5.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconnecting: bool,
+    /// The session is `running`, and its runner (the process that owns the
+    /// agent's terminal) is on an older Agent Harbor build than the one
+    /// installed on its host. This is information, not a pending upgrade:
+    /// an Agent Harbor update alone never restarts an agent, so the runner
+    /// moves to the installed build the next time its agent restarts anyway.
+    /// Clients show it as `runner behind`. Absent (false) otherwise, when the
+    /// host has no installed version to compare with, and from servers that
+    /// predate it.
+    // specs/Live-Upgrades.md § Display, § Detecting a pending upgrade (OD-14).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runner_behind: bool,
 }
 
 /// The state of a session's prompt-cache warmth estimate.

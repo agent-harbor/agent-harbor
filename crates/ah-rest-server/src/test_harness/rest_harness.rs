@@ -290,6 +290,7 @@ impl RestHarness {
             cache_warmth: cache_warmth.clone(),
             inbox: inbox.clone(),
             reconnect_window: reconnect_window.clone(),
+            runner_builds: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
