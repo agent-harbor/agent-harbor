@@ -8,6 +8,7 @@
  * route component.
  */
 
+import { Present } from '../../lib/Present';
 import { answerOwnedQuestion } from '../../lib/answer-owned-question';
 import { SIGN_IN_COMMAND } from '../../lib/chat-history-access';
 import { StepUpPrompt } from '../../components/data-access/StepUpPrompt';
@@ -481,7 +482,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               onClick={() => setTaskListVisible(visible => !visible)}
             />
             <HamburgerMenu sections={menuSections()} isActive={() => false} />
-            <Show when={focusedSessionId()}>
+            <Present when={focusedSessionId()}>
               {sessionId => (
                 <TaskPriorityLight
                   sessionId={sessionId()}
@@ -489,7 +490,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   active={active()}
                 />
               )}
-            </Show>
+            </Present>
             <div class="min-w-0 flex-1">
               <SessionBreadcrumbs
                 sessionPath={[
@@ -736,7 +737,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             </div>
 
             {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md). */}
-            <Show when={focusedSessionId()}>
+            <Present when={focusedSessionId()}>
               {sessionId => (
                 <a
                   class="hidden flex-shrink-0 rounded px-2 py-1 text-xs text-secondary hover:bg-surface-hover sm:inline"
@@ -746,7 +747,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                   LLM traffic
                 </a>
               )}
-            </Show>
+            </Present>
 
             <Show when={exportError()}>
               <span class="text-xs text-status-error" data-testid="conversation-export-error">
@@ -755,7 +756,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
             </Show>
           </div>
           {/* TDP-AREQ7: the session timeline, the bottom edge of the header. */}
-          <Show when={activityStrip()}>
+          <Present when={activityStrip()}>
             {strip => (
               <div class="hidden px-0 sm:block" data-testid="task-details-activity-strip">
                 <ActivityStrip
@@ -771,7 +772,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 />
               </div>
             )}
-          </Show>
+          </Present>
         </header>
 
         {/* Inbox Prioritization M5: the focused session's priority and
@@ -821,7 +822,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 />
               </div>
               <div class="flex-1 space-y-0.5 overflow-y-auto p-2">
-                <Show when={historyStepUp()}>
+                <Present when={historyStepUp()}>
                   {requirement => (
                     <StepUpPrompt
                       requirement={requirement()}
@@ -832,7 +833,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       onDismiss={() => setHistoryStepUp(null)}
                     />
                   )}
-                </Show>
+                </Present>
                 <Show when={sidebarListStale() && !historySignInRequired() && !historyStepUp()}>
                   {/* TDP-AREQ12: a refused or failed read keeps the last good list and says so. */}
                   <div
@@ -925,7 +926,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                           >
                             {chatItem.provider}
                           </button>
-                          <Show when={formatLastActivity(chatItem.updatedAt)}>
+                          <Present when={formatLastActivity(chatItem.updatedAt)}>
                             {label => (
                               <time
                                 class="ml-auto flex-shrink-0 font-mono text-[10px] text-muted"
@@ -936,7 +937,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                                 {label()}
                               </time>
                             )}
-                          </Show>
+                          </Present>
                         </div>
                         <Show when={accountLabel()}>
                           <div class="mt-1 ml-4 flex min-w-0">
@@ -1028,7 +1029,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                     </For>
                   </div>
                 </Show>
-                <Show when={timelineSeek()}>
+                <Present when={timelineSeek()}>
                   {seek => (
                     <div
                       class="truncate border-b border-bdr px-3 py-1 text-[11px] text-muted"
@@ -1038,7 +1039,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                       Read-only snapshot {seek().snapshotId}
                     </div>
                   )}
-                </Show>
+                </Present>
                 <Show
                   when={
                     clientMounted() &&
@@ -1272,17 +1273,17 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 grouped={contextFilesGrouped()}
                 totalCount={contextFilesTotalCount()}
               />
-              <Show when={openedReadonlyFile()}>
+              <Present when={openedReadonlyFile()}>
                 {opened => (
                   <OpenedFileReadonly
                     opened={opened()}
                     onClose={() => setOpenedReadonlyFile(null)}
                   />
                 )}
-              </Show>
-              <Show when={displayedDiffSummary()}>
+              </Present>
+              <Present when={displayedDiffSummary()}>
                 {summary => <TaskDiffSummary data={summary()} />}
-              </Show>
+              </Present>
               <div class="min-h-0 flex-1 overflow-y-auto">
                 <For each={filteredModifiedFiles()}>
                   {(file, index) => (

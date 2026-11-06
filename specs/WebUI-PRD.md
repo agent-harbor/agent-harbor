@@ -1593,6 +1593,74 @@ never an empty page. The page shows no internal data, so it needs no session.
 This does not decide the proposed sign-in gate above: a `401` on an internal
 page still does not redirect.
 
+### WSIGN-AREQ2: The sign-in pages look like Agent Harbor, and offer "Keep me signed in" `[status:proposed]`
+
+Operator decision, 2026-11-06 (ledger R31): the login page is designed to
+match the rest of Agent Harbor, and it offers a "Keep me signed in" option. The
+visual design is the WebUI page owner's (this requirement); the flow, the
+session and its lifetime belong to the hub's sign-in work (webui-term,
+[Self-Hosted-Fleet.md §3.9](Self-Hosted-Fleet.md#39-browser-access-to-the-hubs-webui-optional)).
+Today the OSS pages (`/auth/password`, `/auth/passkey`) are unstyled forms
+(a bare `<main>` with browser-default controls), so a signed-out visitor sees
+the one page that looks nothing like the product.
+
+- _Design:_ one shared View, `SignInShell`, used by every sign-in page of the
+  WebUI (`/auth/password`, `/auth/passkey`, and the device page; the hosted
+  platform's `/auth/login` page adopts it when its owner chooses, it is a
+  different repo). It is a page with no navigation, no page title or
+  placeholder of the page asked for (WSIGN-AREQ1, PLCS-AREQ1), so it carries
+  nothing from the app shell except the look:
+  - the page background and a centred card on the app's surface tokens
+    (`bg-surface-page`, card `bg-surface-card`, `border-bdr`, the same radius and
+    shadow as the dashboard cards), dark and light with the app's theme, 24 rem
+    wide at most, 16 px gutter on a phone;
+  - the Agent Harbor mark and name above the form, the heading ("Sign in") and
+    one line of context ("to the Agent Harbor hub", the hub's assigned name when
+    it has one);
+  - the fields on the app's input style (the one the dashboard's draft card
+    uses): visible label, 40 px tall, brand-cyan focus ring, `autocomplete`
+    and `inputmode` set, the password field with a show/hide toggle that is
+    a button with an accessible name;
+  - one primary button (brand cyan, full width) that shows a busy state while
+    the request is in flight and cannot be pressed twice;
+  - messages (a wrong or throttled password, an unreachable hub, the plain-HTTP
+    warning, the "this hub signs in with a passkey" notice) in a status region
+    with the app's error and warning colours and an icon, never colour alone;
+    `role="alert"` as today. The texts stay as `password-sign-in` and
+    `passkey-sign-in` produce them: this requirement changes the look, not
+    what is said or revealed (neither answer names any state of the hub);
+  - the alternative method as a secondary link under the form ("Use a passkey
+    instead" / "Use a password instead") only when the hub offers it;
+  - keyboard: Tab order label, field, toggle, checkbox, button; Enter submits;
+    focus starts in the first field; no animation beyond the focus ring and the
+    busy state (R26: nothing infinite).
+- _Keep me signed in:_ a checkbox under the password (and on the passkey page),
+  labelled "Keep me signed in on this device" with the hint "Not for shared
+  computers" and **unchecked by default**. Checked, the request carries
+  `keepSignedIn: true`; the hub then issues the longer-lived session (the
+  lifetime and whether it slides are the hub's, requirement and number in
+  Self-Hosted-Fleet.md §3.9, owned by webui-term: the page states no number).
+  When both factors are required the choice is made on the password step and the
+  ticket carries it to the passkey step, so it is asked once. The page stores
+  nothing about the choice (no `localStorage`, no cookie of its own): the next
+  visit starts unchecked. A hub that does not know the field ignores it, and the
+  page works unchanged. The checkbox is shown on a plain-HTTP non-localhost
+  origin too, next to the existing warning, which stays.
+- _Storybook and tests first:_ stories for the password form (default, busy,
+  wrong password, throttled, unreachable, plain-HTTP warning, passkey-only
+  notice, both factors with the passkey prompt, phone width, light and dark);
+  component tests for the keyboard contract, the busy state, the checkbox
+  default and that `keepSignedIn` is sent only when it is checked; a visual
+  regression baseline per theme; the existing sign-in tests
+  (`auth-pages.test.tsx`, `login-transport-flow.test.tsx`) keep passing
+  unchanged, which is how this proves it changed no behaviour. A Playwright
+  test against a real hub signs in with the box checked and asserts the
+  request body; whether the session outlives the browser is webui-term's test.
+- _Not in scope:_ the sign-in flow, the cookie, the server (webui-term); the
+  hosted platform's `LoginPage` (the platform repo; it can adopt `SignInShell`);
+  a "Forgot password" flow (the hub sets passwords with `ah server set-password`,
+  and the page's copy says so when the hub has none).
+
 ### Health Page (Electron only) `(proposed)`
 
 ☐ Proposed, pending the operator. The Electron app gets a Health page that mirrors

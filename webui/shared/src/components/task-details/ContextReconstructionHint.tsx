@@ -3,7 +3,8 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { Show, type JSX } from 'solid-js';
+import { Present } from '../common/Present';
+import { type JSX } from 'solid-js';
 
 import type { TaskDetailsContextReconstructionHintVM } from '../../viewmodel/task-details-context-reconstruction-vm.js';
 
@@ -18,7 +19,7 @@ export interface ContextReconstructionHintProps {
  */
 export function ContextReconstructionHint(props: ContextReconstructionHintProps): JSX.Element {
   return (
-    <Show when={props.hint}>
+    <Present when={props.hint}>
       {hint => (
         <div
           class={`
@@ -33,7 +34,7 @@ export function ContextReconstructionHint(props: ContextReconstructionHintProps)
           data-method={hint().method}
         >
           <span class="flex-none font-medium">{hint().label}</span>
-          <Show when={hint().warning}>
+          <Present when={hint().warning}>
             {warning => (
               <span
                 class="max-w-72 truncate text-secondary"
@@ -42,10 +43,10 @@ export function ContextReconstructionHint(props: ContextReconstructionHintProps)
                 {warning()}
               </span>
             )}
-          </Show>
+          </Present>
         </div>
       )}
-    </Show>
+    </Present>
   );
 }
 
