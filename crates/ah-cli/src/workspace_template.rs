@@ -489,6 +489,31 @@ fn resolve_practices(
         .collect()
 }
 
+/// The required options of a practice that have no default and no value from
+/// the template (its `practice_options`, `--set <practice>.<option>` included)
+/// or from the workspace file being merged into, in declaration order.
+fn missing_required_options(
+    manifest: &ExtraManifest,
+    practice_options: &BTreeMap<String, OptionValue>,
+    workspace_file: &toml::Table,
+) -> Vec<String> {
+    let stored = workspace_file
+        .get("extensions")
+        .and_then(|extensions| extensions.get(&manifest.name))
+        .and_then(|entry| entry.get("options"))
+        .and_then(toml::Value::as_table);
+    manifest
+        .options
+        .iter()
+        .filter(|option| option.required && option.default.is_none())
+        .filter(|option| {
+            !practice_options.contains_key(&format!("{}.{}", manifest.name, option.key))
+                && !stored.is_some_and(|table| table.contains_key(&option.key))
+        })
+        .map(|option| option.key.clone())
+        .collect()
+}
+
 /// Classify each override as a template option or a `<practice>.<option>`
 /// value, failing closed on anything else.
 fn split_overrides(
@@ -723,11 +748,38 @@ pub fn plan_workspace_template(
     let mut absent_practices: Vec<&str> = Vec::new();
     for practice in &practices {
         match &practice.manifest {
-            Some(_) => leaf(
-                &mut assignments,
-                &["extensions", &practice.name, "enabled"],
-                toml::Value::Boolean(true),
-            ),
+            Some(practice_manifest) => {
+                let missing = missing_required_options(
+                    practice_manifest,
+                    &resolved.practice_options,
+                    &base_table,
+                );
+                if missing.is_empty() {
+                    leaf(
+                        &mut assignments,
+                        &["extensions", &practice.name, "enabled"],
+                        toml::Value::Boolean(true),
+                    );
+                } else {
+                    // Enabled without a value for a required option, the
+                    // practice would refuse every launch whose prompt it
+                    // contributes to (an unresolved option fails prompt
+                    // assembly), exactly as an absent Extension would.
+                    let name = &practice.name;
+                    hints.push(format!(
+                        "practice '{name}' needs a value for its required option(s) {}, which \
+                         neither the template nor the workspace file sets: it is recorded in \
+                         workspace_template.enabled_practices but not enabled; re-run with {} to \
+                         enable it",
+                        missing.join(", "),
+                        missing
+                            .iter()
+                            .map(|key| format!("--set {name}.{key}=<value>"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    ));
+                }
+            }
             // Absent Extensions are reported together below; any other reason
             // (wrong category, unreadable manifest) is specific to the practice.
             None if practice.absent => absent_practices.push(practice.name.as_str()),

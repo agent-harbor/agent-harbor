@@ -2049,14 +2049,71 @@ mod tests {
         ] {
             assert!(practices.contains(&practice), "{practice} in {practices:?}");
         }
-        // The practices' Extensions do not exist yet: they are reported as setup
-        // hints and not enabled (a launch refuses a missing Extension).
+        // A built-in practice is enabled. The practices whose Extensions do not
+        // exist yet are reported as setup hints and not enabled (a launch
+        // refuses a missing Extension).
+        assert_eq!(
+            at(
+                &config,
+                &["extensions", "spec-driven-development", "enabled"]
+            )
+            .as_bool(),
+            Some(true)
+        );
+        let absent = output
+            .lines()
+            .find(|line| line.contains("practices not available"))
+            .unwrap_or_else(|| panic!("a hint for the absent practices: {output}"));
         assert!(
-            output.contains("practices not available")
-                && output.contains("spec-driven-development"),
+            absent.contains("workspace-coordinator") && !absent.contains("spec-driven-development"),
+            "{absent}"
+        );
+        // The built-in `agents-branch-workflow` requires `repository-class`,
+        // which the template does not set: enabled without it, every launch
+        // assembling its fragment would refuse, so it is a hint naming the
+        // `--set` that enables it, and not enabled.
+        assert!(
+            output.contains(
+                "practice 'agents-branch-workflow' needs a value for its required \
+                             option(s) repository-class"
+            ) && output.contains("--set agents-branch-workflow.repository-class=<value>"),
             "{output}"
         );
-        assert!(config.get("extensions").unwrap().get("spec-driven-development").is_none());
+        assert!(
+            config.get("extensions").unwrap().get("agents-branch-workflow").is_none(),
+            "{config:?}"
+        );
+        // With the class given, it is enabled and gets it.
+        let classed = tempfile::tempdir().expect("tempdir");
+        init(
+            &init_args("solo-full-company", |a| {
+                a.set = vec!["agents-branch-workflow.repository-class=product".into()];
+            }),
+            classed.path(),
+        )
+        .expect("init with the class");
+        let classed = read_toml(&classed.path().join(".agents/workspace.toml"));
+        assert_eq!(
+            at(
+                &classed,
+                &["extensions", "agents-branch-workflow", "enabled"]
+            )
+            .as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            at(
+                &classed,
+                &[
+                    "extensions",
+                    "agents-branch-workflow",
+                    "options",
+                    "repository-class"
+                ]
+            )
+            .as_str(),
+            Some("product")
+        );
 
         let roles = at(&config, &["org", "roles"]).as_array().unwrap();
         let role_ids: Vec<&str> =
@@ -2332,7 +2389,8 @@ mod tests {
             ("bogus_key=1", "unknown --set key 'bogus_key'"),
             ("monthly_spend_cap_usd=lots", "is not an integer"),
             ("daily_briefing_cron=every day", "cron"),
-            ("agents-branch-workflow.nope=1", "unknown --set key"),
+            // The built-in practice resolves, so its own schema refuses the key.
+            ("agents-branch-workflow.nope=1", "unknown option key 'nope'"),
             ("no-equals-sign", "KEY=VALUE"),
             ("=value", "empty key"),
         ];

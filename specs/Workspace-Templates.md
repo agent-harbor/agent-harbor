@@ -585,7 +585,13 @@ commands is [CLI → Workspace](CLI/workspace.md#ah-workspace-init)._
   make every launch in the workspace refuse, so such a practice (and its
   `practice_options`) is not enabled; it is recorded in
   `workspace_template.enabled_practices`, reported as a setup hint, and enabled
-  when the command is re-run after the Extension exists. The template's own
+  when the command is re-run after the Extension exists. A practice whose Extension
+  resolves but declares a required option with no default is treated the same
+  way while neither the template's `practice_options` (a `--set
+<practice>.<option>` included) nor the workspace file gives that option a
+  value: enabled without it, the practice would fail the prompt assembly of
+  every launch it contributes to (for example `agents-branch-workflow` without
+  `repository-class`). The hint names the `--set` that enables it. The template's own
   options are stored regardless, so `min_review_vendors` and the spend ceilings
   are readable from `extensions.<template>.options.*` whether or not
   `cross-vendor-review` exists.

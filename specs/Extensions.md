@@ -1678,7 +1678,13 @@ each declares its default enablement, which is the lowest-precedence value of it
 - **Resolution.** A built-in is a directory, resolved whole from one tier of the
   chain: the overlay's `extensions/<name>/`, else the base's, else the copy
   compiled into the binary (written once to a content-addressed directory under
-  `$AH_HOME/cache/builtin-extensions/` when its payload is needed). One tier's
+  `$AH_HOME/cache/builtin-extensions/` when its payload is needed; where
+  `$AH_HOME` is read-only, as for `ah agent start` inside
+  `ah sandbox --mode static`, under the user's private
+  `ah-builtin-extensions-<uid>` directory of the temporary directory instead,
+  used only when it is the user's own and closed to everyone else; and
+  `ah sandbox` writes the embedded copies before it starts its workload, for a
+  sandbox whose temporary directory is read-only too). One tier's
   manifest never describes another tier's payload. The chain is the one the
   configuration's **trusted** layers select: `ah-lib.path` and
   `ah-lib.overlay-path` from an untrusted layer (the in-tree repository files, a
