@@ -109,6 +109,16 @@ fn recorded(events: &[SessionEvent]) -> Vec<SessionEvent> {
     decode_events(&rows)
 }
 
+/// The `SessionGitCommitAttributed` events among `events`, without the
+/// `SessionGitCommitPatchId` events that follow them.
+fn commit_events(events: &[SessionEvent]) -> Vec<SessionEvent> {
+    events
+        .iter()
+        .filter(|event| matches!(event, SessionEvent::SessionGitCommitAttributed(_)))
+        .cloned()
+        .collect()
+}
+
 fn counters(store: &AnalyticsStore, metric: &Metric) -> u64 {
     let scope = Scope::Session(SESSION.to_string());
     store
@@ -158,19 +168,26 @@ fn test_session_git_commit_and_pr_attribution_derivations() {
         1_700_100_300,
     )
     .expect("finalize");
+    // Each commit, then its patch id in an event of its own (LU-AREQ7).
+    let commits = commit_events(&finalized);
     assert_eq!(
-        finalized.len(),
+        commits.len(),
         2,
         "two session commits; the external one is not attributed"
+    );
+    assert_eq!(
+        finalized.len(),
+        4,
+        "each commit has a patch id: {finalized:?}"
     );
     let fingerprints = RepoFingerprints::of(&repo, None).expect("fingerprints");
 
     let mut stream = finalized.clone();
     // The command-trace observer recorded the first commit too.
-    stream.push(finalized[0].clone());
+    stream.push(commits[0].clone());
     // A commit attributed to ANOTHER session (an unattributed external commit
     // from this session's point of view).
-    let mut foreign = finalized[1].clone();
+    let mut foreign = commits[1].clone();
     if let SessionEvent::SessionGitCommitAttributed(e) = &mut foreign {
         e.session_id = b"ses-someone-else".to_vec();
         e.commit_sha = external.as_bytes().to_vec();
@@ -178,7 +195,7 @@ fn test_session_git_commit_and_pr_attribution_derivations() {
     }
     stream.push(foreign);
     // A malformed frame naming the repository instead of fingerprinting it.
-    let mut leaky = finalized[1].clone();
+    let mut leaky = commits[1].clone();
     if let SessionEvent::SessionGitCommitAttributed(e) = &mut leaky {
         e.repo_fingerprint = b"github.com/acme/widgets".to_vec();
         e.commit_sha = "f".repeat(40).into_bytes();
@@ -650,7 +667,7 @@ async fn test_badge_commit_deduplication_across_sessions_and_rebases() {
     )
     .expect("finalize D");
     assert_eq!(
-        session_d.len(),
+        commit_events(&session_d).len(),
         1,
         "only the picked commit; fetched history is not D's"
     );

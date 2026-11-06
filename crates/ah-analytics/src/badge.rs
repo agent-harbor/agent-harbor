@@ -44,7 +44,7 @@ use ah_rest_api_contract::{
     BadgePullRequestState, SessionEvent, SessionGitCommitAttributedEvent,
     SessionPullRequestAttributedEvent,
 };
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 /// Whether `bytes` is 64 lowercase hex characters (a blinded fingerprint).
@@ -81,14 +81,13 @@ fn ascii(bytes: &[u8]) -> &str {
 }
 
 /// Whether a commit event counts for `session_id`: attributed to it, with
-/// well-formed fingerprints, commit id and (when present) patch id. The one
+/// well-formed fingerprints and commit id. The one
 /// rule both the session-tier counter and the per-user ledger apply.
 fn valid_commit(session_id: &str, e: &SessionGitCommitAttributedEvent) -> bool {
     e.session_id == session_id.as_bytes()
         && is_fingerprint(&e.repo_fingerprint)
         && is_fingerprint(&e.project_fingerprint)
         && is_object_id(&e.commit_sha)
-        && (e.patch_id_sha256.is_empty() || is_fingerprint(&e.patch_id_sha256))
 }
 
 /// Whether a request event names a real request of `session_id`'s.
@@ -108,12 +107,44 @@ pub struct BadgeObservations {
     pub pull_requests: Vec<BadgePullRequestObservation>,
 }
 
+/// The patch ids `session_id`'s `SessionGitCommitPatchId` events give its
+/// commits, by repository fingerprint and commit id. A patch id travels in an
+/// event of its own, after the commit event it refines, so that the commit
+/// event keeps the layout older builds decode (`specs/Live-Upgrades.md`
+/// LU-AREQ7). An event of another session, or with anything but a digest
+/// where a fingerprint, object id or patch id belongs, gives none; a commit
+/// with no such event (a merge, an empty commit, or a producer that predates
+/// patch ids) has none.
+fn commit_patch_ids<'e>(
+    session_id: &str,
+    events: &'e [SessionEvent],
+) -> HashMap<(&'e [u8], &'e [u8]), &'e [u8]> {
+    events
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::SessionGitCommitPatchId(e)
+                if e.session_id == session_id.as_bytes()
+                    && is_fingerprint(&e.repo_fingerprint)
+                    && is_object_id(&e.commit_sha)
+                    && is_fingerprint(&e.patch_id_sha256) =>
+            {
+                Some((
+                    (e.repo_fingerprint.as_slice(), e.commit_sha.as_slice()),
+                    e.patch_id_sha256.as_slice(),
+                ))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 /// Extract from `session_id`'s recorded events what the per-user ledger
 /// records (`specs/Public-Telemetry-Badges.md` § "Commit & PR Deduplication
 /// Ledger"), under exactly the validation [`GitThroughputDerivation`]
 /// applies: frames attributed to another session, or carrying anything but a
 /// digest where a fingerprint, object id or patch id belongs, are dropped.
 pub fn ledger_observations(session_id: &str, events: &[SessionEvent]) -> BadgeObservations {
+    let patch_ids = commit_patch_ids(session_id, events);
     let mut observations = BadgeObservations::default();
     for event in events {
         match event {
@@ -123,8 +154,9 @@ pub fn ledger_observations(session_id: &str, events: &[SessionEvent]) -> BadgeOb
                     repo_fingerprint: ascii(&e.repo_fingerprint).to_string(),
                     project_fingerprint: ascii(&e.project_fingerprint).to_string(),
                     commit_sha: ascii(&e.commit_sha).to_string(),
-                    patch_id_sha256: (!e.patch_id_sha256.is_empty())
-                        .then(|| ascii(&e.patch_id_sha256).to_string()),
+                    patch_id_sha256: patch_ids
+                        .get(&(e.repo_fingerprint.as_slice(), e.commit_sha.as_slice()))
+                        .map(|patch_id| ascii(patch_id).to_string()),
                     lines_added: e.lines_added,
                     lines_removed: e.lines_removed,
                     doc_lines_delta: e.doc_lines_delta,

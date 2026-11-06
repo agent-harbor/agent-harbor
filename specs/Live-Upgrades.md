@@ -151,6 +151,40 @@ changed layout, the successor logged `Failed to decode inner SessionEvent
 from SessionEventSeq ... OffsetSkipsVariableBytes(13)` for an older
 recorder's session, and those events were lost.
 
+Compatibility spans one fleet pin in both directions, because a failed
+hand-over hands the daemon back to the previous pin's build while the new
+pin's runners keep recording:
+
+- **Wire.** A build of pin N+1 decodes every event a build of pin N writes,
+  and writes every event pin N knows in the bytes pin N wrote. A new field is
+  a new variant appended to the union, emitted after the event it refines
+  ([Session-Events.md § Wire compatibility of the SSZ union](Session-Events.md#wire-compatibility-of-the-ssz-union)).
+  The golden bytes cover every variant: `session_event_wire_golden.rs` holds
+  the bytes of every pin build for one sample of each, checks both
+  directions, and is extended (never edited) from each pin's own commit when
+  that pin is cut.
+- **Database.** A build of pin N opens a database that pin N+1's build
+  migrated: the extra migrations are all newer than its own, so the store is
+  class `ahead` ([Local-State-Classes.md § Classes](Local-State-Classes.md#classes))
+  and opens read-write with nothing applied. A pin's migrations are therefore
+  backward compatible with the previous pin's build (new tables, new nullable
+  or defaulted columns; no drops, renames or rewrites of what the previous
+  build reads). No down migration runs on a rollback; the previous build uses
+  the database as the newer one left it.
+- **Builds before this rule.** Pin 11 (efe2c0ec9c0) and earlier refuse a
+  migration they do not know. A hand-over from such a build to one that adds a
+  migration cannot be rolled back until the fleet runs a build that classifies
+  `ahead`; see § Fleet Procedure.
+- **Checked per pin.** `just test-pin-compatibility` runs the golden bytes,
+  the decoders of older layouts and the `ahead` tests. It is part of cutting
+  every pin.
+
+_Observed 2026-11-06 in pin 12's review:_ candidate 9825f3f6 inserted
+`patch_id_sha256` into `SessionGitCommitAttributedEvent`, so commit events
+were lost between that build and pin 11 in both directions. It also added
+the telemetry-badge migration, after which a rollback to pin 11's daemon
+would refuse its own `daemon.sqlite`.
+
 ### LU-AREQ8: A safe checkpoint is the end of a turn
 
 A safe checkpoint is the end of a turn with no sub-agents running and no
@@ -1278,6 +1312,15 @@ Serves: LU-AREQ6. Until LU-M7 lands, the procedure is the interim one below.
 
 ☐ Planned: a pin is cut at a commit whose version no earlier pin had, since a
 fleet build bumps the build number ([Versioning-Strategy.md § Fleet Builds](Versioning-Strategy.md#fleet-builds)).
+
+**Cutting a pin.** The candidate passes `just test-pin-compatibility`
+(LU-AREQ7) before the pin is cut. A candidate that adds a migration needs a
+predecessor pin that classifies `ahead`, or its daemon hand-over cannot roll
+back. Pin 11 (efe2c0ec9c0) predates `ahead`.
+_Operator decision requested (2026-11-06):_ for pin 12, which adds the
+telemetry-badge migration over pin 11, either (a) roll out a bridge pin first
+(pin 11 plus the `ahead` runner change), or (b) accept that a failed pin-12
+hand-over leaves the daemon down until it is retried. Recommended: (a).
 
 **Target (after LU-M7).** `home-switch` runs `ah upgrade apply` as the user
 ([OD-8](#od-8-who-runs-ah-upgrade-apply-on-the-fleet))

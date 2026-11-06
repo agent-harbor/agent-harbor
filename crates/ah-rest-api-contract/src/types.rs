@@ -6473,18 +6473,6 @@ pub struct SessionGitCommitAttributedEvent {
         deserialize_with = "session_event_json::deserialize_utf8"
     )]
     pub commit_sha: Vec<u8>,
-    /// The commit's blinded patch id, 64 lowercase hex chars:
-    /// `SHA256("ah-badge-patch-v1:" || git patch-id --stable)`. Stable across
-    /// a rebase or cherry-pick that leaves the change itself unchanged, so
-    /// the per-user ledger counts such a commit once. Empty for a commit
-    /// without a patch (a merge, an empty commit), and absent from JSON
-    /// recorded before the field existed (decoded as empty).
-    #[serde(
-        default,
-        serialize_with = "session_event_json::serialize_utf8",
-        deserialize_with = "session_event_json::deserialize_utf8"
-    )]
-    pub patch_id_sha256: Vec<u8>,
     /// The commit's parent object ids, in parent order.
     #[serde(
         serialize_with = "session_event_json::serialize_utf8_vec",
@@ -6507,6 +6495,55 @@ pub struct SessionGitCommitAttributedEvent {
     #[ssz(with = "ssz_i64")]
     pub doc_lines_delta: i64,
     /// Unix timestamp (seconds) at which the commit was observed.
+    pub timestamp: u64,
+}
+
+/// Badge attribution: the blinded patch id of a commit that a
+/// [`SessionGitCommitAttributedEvent`] attributed, carried by
+/// [`SessionEvent::SessionGitCommitPatchId`].
+///
+/// Emitted right after the commit event it refines, and only for a commit
+/// that has a patch of its own. A reader that does not know this event still
+/// counts the commit, without the rebase/cherry-pick deduplication the patch
+/// id adds.
+//
+// A variant of its own, not a field of the commit event: runners send events
+// to the daemon as raw SSZ, and a build must decode what the previous fleet
+// pin's build writes and the reverse (specs/Live-Upgrades.md LU-AREQ7), so the
+// commit event keeps the layout it had before patch ids existed.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionGitCommitPatchIdEvent {
+    /// The session of the commit event this refines. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub session_id: Vec<u8>,
+    /// The commit event's `repo_fingerprint`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub repo_fingerprint: Vec<u8>,
+    /// The commit event's `commit_sha`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub commit_sha: Vec<u8>,
+    /// The commit's blinded patch id, 64 lowercase hex chars:
+    /// `SHA256("ah-badge-patch-v1:" || git patch-id --stable)`. Stable across
+    /// a rebase or cherry-pick that leaves the change itself unchanged, so
+    /// the per-user ledger counts such a commit once.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub patch_id_sha256: Vec<u8>,
+    /// The commit event's `timestamp`.
     pub timestamp: u64,
 }
 
@@ -6780,6 +6817,11 @@ pub enum SessionEvent {
     SessionRepoInventorySample(SessionRepoInventorySampleEvent),
     /// Badge attribution: a deep-research brief the session produced.
     SessionDeepResearchCompleted(SessionDeepResearchCompletedEvent),
+    /// Badge attribution: the patch id of the commit the preceding
+    /// `SessionGitCommitAttributed` named. Appended last so every earlier SSZ
+    /// union index is unchanged; a reader that does not know it drops it and
+    /// keeps the commit.
+    SessionGitCommitPatchId(SessionGitCommitPatchIdEvent),
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -6902,6 +6944,7 @@ impl SessionEvent {
             SessionEvent::SessionPullRequestAttributed(event) => event.timestamp,
             SessionEvent::SessionRepoInventorySample(event) => event.timestamp,
             SessionEvent::SessionDeepResearchCompleted(event) => event.timestamp,
+            SessionEvent::SessionGitCommitPatchId(event) => event.timestamp,
         }
     }
 

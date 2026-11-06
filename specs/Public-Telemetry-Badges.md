@@ -142,13 +142,16 @@ When an Agent Harbor session executes on an enrolled executor, local daemon, or 
      - `repo_fingerprint`: 64-hex-char SHA-256 digest of the repository identity
      - `project_fingerprint`: 64-hex-char SHA-256 digest of the project identity
      - `commit_sha`: 40-hex-char or 64-hex-char Git object ID created during the session
-     - `patch_id_sha256`: 64-hex-char blinded patch id, `hex(SHA256("ah-badge-patch-v1:" || patch_id))`, where `patch_id` is what `git patch-id --stable` prints for the commit's `git diff-tree -p -M --root` patch. A rebase, cherry-pick or `git am` that replays the same change keeps it while the commit id changes. Empty for a commit with no patch of its own (a merge, an empty commit); JSON recorded before the field existed decodes as empty. It is private data like the fingerprints (§ "Privacy & Redaction Rules", item 4)
      - `parent_shas`: parent commit OIDs
      - `authored_at`: RFC 3339 timestamp
      - `lines_added`: `u64` (`git diff-tree --numstat` additions excluding binary files)
      - `lines_removed`: `u64` (`git diff-tree --numstat` deletions excluding binary files)
      - `doc_lines_delta`: `i64` (net line delta in documentation paths: `*.md`, `*.org`, `*.rst`, `docs/**`, `specs/**`; SSZ carries it as the two's-complement bits of a `u64`, since SSZ has no signed integer)
      - `timestamp`: Unix seconds at which the commit was observed (every `SessionEvent` carries one)
+   - `SessionGitCommitPatchId`, emitted right after the `SessionGitCommitAttributed` it refines, for a commit that has a patch of its own (not for a merge or an empty commit). It is a separate event, not a field of the commit event, because runners send events to the daemon as SSZ and the commit event keeps the layout earlier builds decode ([Live-Upgrades.md](Live-Upgrades.md) LU-AREQ7); a build that predates it drops it and still counts the commit:
+     - `session_id`, `repo_fingerprint`, `commit_sha`: those of the commit event it refines
+     - `patch_id_sha256`: 64-hex-char blinded patch id, `hex(SHA256("ah-badge-patch-v1:" || patch_id))`, where `patch_id` is what `git patch-id --stable` prints for the commit's `git diff-tree -p -M --root` patch. A rebase, cherry-pick or `git am` that replays the same change keeps it while the commit id changes. It is private data like the fingerprints (§ "Privacy & Redaction Rules", item 4)
+     - `timestamp`: the commit event's
    - `SessionPullRequestAttributed`:
      - `session_id`: UUID / session identifier
      - `repo_fingerprint`: 64-hex-char digest
@@ -308,7 +311,7 @@ with badge-specific derivations that plug into `MetricProcessor`:
 `GitThroughputDerivation` (commits, lines, requests, inventory) and `DeepResearchDerivation`
 (`crates/ah-analytics/src/badge.rs`) write these at the session tier. A derivation counts an
 event only when its `session_id` is the session being replayed and its fingerprints (64
-lowercase hex), commit id (40 or 64 lowercase hex) and patch id (empty or 64 lowercase hex) are well formed; any other attribution
+lowercase hex), commit id (40 or 64 lowercase hex) and, on a `SessionGitCommitPatchId`, patch id (64 lowercase hex) are well formed; any other attribution
 frame — one recorded for another session, or carrying a raw name where a fingerprint belongs —
 is ignored. The per-user ledger reads the same events under the same validation. Within a session, commits deduplicate on `(repo_fingerprint, commit_sha)` (the range
 and the command trace may both record one), requests on `(repo_fingerprint, forge_kind,
