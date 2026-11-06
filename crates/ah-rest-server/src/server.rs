@@ -4486,6 +4486,7 @@ impl BoundServer {
                     session_listener,
                     gated.into_make_service_with_connect_info::<SocketAddr>(),
                 )
+                .tcp_nodelay(true)
                 .await
                 {
                     warn!(%error, "the session listener stopped");
@@ -4496,10 +4497,19 @@ impl BoundServer {
         // The peer address reaches handlers as `ConnectInfo`: the remote LLM
         // proxy routes refuse to issue a token over plain HTTP to a
         // non-loopback peer (`handlers::llm_proxy`, decision Q29).
+        //
+        // `TCP_NODELAY` on every accepted connection: the terminal WebSocket
+        // sends an echo and the agent's redraw as two small frames moments
+        // apart, and Nagle's algorithm holds the second until the client
+        // acknowledges the first, a whole network round trip later
+        // (specs/WebUI-Terminal-Size.md TSIZE-AREQ8;
+        // issues/2026-11-06-hub-listener-does-not-set-tcp-nodelay.org).
+        // https://www.rfc-editor.org/rfc/rfc896
         let rest_server = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
+        .tcp_nodelay(true)
         .with_graceful_shutdown(shutdown);
 
         // M3: the supervisor's per-bot workers run as a detached task
