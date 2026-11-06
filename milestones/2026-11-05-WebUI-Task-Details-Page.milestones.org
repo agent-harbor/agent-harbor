@@ -362,3 +362,6 @@
 *** Implementation Details
 *** Key Source Files
 *** Outstanding Tasks
+- Needs a macOS and a Windows host: regenerate the visual-regression baselines of the ten restyled dashboard tests (only the Linux ones were regenerated, 2026-11-06). Until then those tests fail on those platforms.
+- Not run in the session that wrote them (they need the live harness): the activity strip rewrite of =complete-rest-m12-time-travel-and-branch.spec.ts= and the 50-press count assertion in =e2e_task_details_next_presses.spec.ts=.
+- Known, not fixed: the files panel's open state is per page (the sessions sidebar and the Activity/Terminal choice are shared); the diff, summary and question links of the strip show the Activity view and scroll to =activity-<event id>= when the feed has such an anchor, which it does not yet.
