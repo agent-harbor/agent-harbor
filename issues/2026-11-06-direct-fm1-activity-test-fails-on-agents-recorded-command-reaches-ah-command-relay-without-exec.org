@@ -1,0 +1,47 @@
+#+TITLE: =direct_fm1_activity_reaches_history_logs_and_conversation= fails on agents: the recorded =sh= reaches =ah-command-relay= without =--exec= and exits 126
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor @ origin/agents c12740ab72, unmodified (detached checkout), on nixos-ci-bare-002 (NixOS, Linux 6.18.55, x86_64); run by =just test-rust-package-focused ah-cli -E 'binary(direct_session_activity) & test(direct_fm1)'= from an agent session's shell (installed agent-harbor-cli 0.6.16, whose shell commands run through =ah-command-relay=)
+  :area: ah-cli recorded launch (=ah agent record --agent-software codex=), command relay / runner agent record
+  :END:
+
+* Observed
+
+  #+begin_example
+  panicked at crates/ah-cli/tests/direct_session_activity.rs: recorder failed: <log>
+  # the recorder's output:
+  ah-command-relay: expected `--exec <program> -- <argv...>`
+  Error: Process exited with non-zero status: 126
+  #+end_example
+
+  The test records =sh -c "sleep 0.3; cp …; sleep 2"= with
+  =ah agent record --agent-software codex --headless --task-manager-socket …=.
+  The recorded command never runs: something hands it to =ah-command-relay=
+  with arguments the relay refuses.
+
+  It is a regression within agents: the same test passed at agents
+  4a415cbd7d on the same host and from the same agent shell earlier the
+  same day (run while landing LLM-Traffic-Sources M3), and fails at
+  c12740ab72, 24 commits later. Those commits add the runner agent record
+  (=crates/ah-agents/src/agent_record.rs=, =ah-tui= =record.rs=
+  =settle_runner_files= / =record_directly_spawned_agent=, b6fda9e94e) and
+  change =crates/ah-agents/src/binary_resolver.rs=. Not bisected, and not
+  yet tried from a shell outside an agent session, so whether the inherited
+  relay environment is a necessary condition is open. It is not the
+  inherited =AH_BIN= that broke the transparent-capture tests (8bfc61caa6):
+  it fails the same with =AH_BIN= unset, at agents be5a631cad merged with
+  the M3 work.
+
+* Expected
+
+  =specs/Live-Upgrades.md= § "Detecting a pending upgrade": recording the
+  spawned agent's identity must not change what the runner spawns. The
+  recorded command runs as given.
+
+* Next step
+
+  Run the test from a plain shell (no inherited =AH_*= relay variables) to
+  split host environment from code, then bisect 4a415cbd7d..c12740ab72.

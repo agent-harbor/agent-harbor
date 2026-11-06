@@ -3350,7 +3350,19 @@ async fn run_raw_tls_mitm_launch(
             "Starting raw MITM launch notification socket at {:?}",
             socket_path
         );
-        let server = NotificationSocketServer::bind(&socket_path).await?;
+        let mut server = NotificationSocketServer::bind(&socket_path).await?;
+        // LLM-Traffic-Sources: this wrapper runs the agent and captures its
+        // requests, so it declares the launch's sources, and only it knows
+        // whether bodies are recorded. Every connection gets the declaration
+        // first, however late the recorder connects (the sink below
+        // included), so it precedes every request.
+        server.set_greeting(
+            llm_api_proxy::notification_socket::ExpectedEventRequest::TrafficSourceRecords(
+                llm_api_proxy::notification_socket::local_capture_sources_declaration(
+                    llm_traffic_capture.is_some(),
+                ),
+            ),
+        );
         if let Some(sink) = notification_sink.as_deref() {
             // Before the child starts, so the recorder's one-shot sink is
             // taken by this launch and not by anything the agent runs.

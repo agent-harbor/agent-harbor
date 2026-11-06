@@ -3471,6 +3471,9 @@ impl AgentLaunch {
                 .unwrap_or(false),
             remote_starting_point,
             llm_proxy,
+            // `prepare_recorded_launch` above resolved the route: `llm_proxy`
+            // is set exactly when this is a remote-relay launch.
+            llm_route_resolved: true,
             anti_halting: None,
             // M-S3: the session's safety machinery. The state directory and
             // the Class 1 publisher are resolved below, next to the monitor's
