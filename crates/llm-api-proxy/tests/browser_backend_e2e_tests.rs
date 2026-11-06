@@ -166,6 +166,7 @@ async fn e2e_browser_backend_session_preparation() {
             rate_limit_rpm: None,
             timeout_seconds: None,
             auth_mode: AuthMode::BrowserBackend,
+            cloaking: false,
             browser_backend: Some(BrowserBackendConfig {
                 browser_profile_path: "/tmp/test-profile".to_string(),
                 provider_type: "claude".to_string(),
@@ -187,6 +188,7 @@ async fn e2e_browser_backend_session_preparation() {
                 base_url: "".to_string(),
                 headers: HashMap::new(),
                 auth_mode: AuthMode::BrowserBackend,
+                cloaking: false,
                 browser_backend: Some(BrowserBackendConfig {
                     browser_profile_path: "/tmp/test-profile".to_string(),
                     provider_type: "claude".to_string(),

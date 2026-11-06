@@ -273,8 +273,8 @@ From the operator's decision Q4 (2026-11-03).
 - **ACS-M2: Flags.** What the proxy does today, put behind configuration flags:
   agent-side switching, substitution under a source study or a blessing,
   cloaking (off by default, with its disclaimer, Q3), and stop and resume.
-  ◐ The remote proxy host's part is done (`ac993d8e0f`, 2026-11-05); the
-  device's part is open (§ Handoff).
+  ✓ Done: the remote proxy host's part (`ac993d8e0f`, 2026-11-05) and the
+  device's part (2026-11-06, § Configuration flags (ACS-M2)).
 - **ACS-M3: The gaps.** Whatever ACS-M1 finds missing, so that every
   combination the flags allow works: the source studies, the blessings
   (Q5), stop and resume, and the cloaking opt-in (with its host default and
@@ -312,19 +312,10 @@ remote part of ACS-M2.
 
 **Next, in order.**
 
-1. ACS-M2, the device's part:
-   - the local base-URL proxy (`crates/llm-api-proxy/src/proxy.rs`,
-     `send_provider_request`) forwards the agent's own headers and replaces
-     only the credential (Q6; review row 10);
-   - its forged identities (`send_subscription_request`,
-     `subscription_mode.rs`; review row 9) run only under
-     `cloaking = "on"` with `cloaking-risk-acknowledged = true`, and `ah`
-     prints the disclaimer; off, a subscription credential on that path is
-     refused before the agent starts (`llm_proxy_cloaking_disabled`);
-   - both cloaking keys are honoured from trusted layers only: add them to
-     `ah_config_types::policy_floor::SecurityCriticalKey` (an independent
-     review found they are settable from a repository's
-     `.agents/config.toml` today; nothing reads them yet).
+1. ~~ACS-M2, the device's part~~ — done 2026-11-06 (§ Configuration flags
+   (ACS-M2)): header forwarding (Q6, row 10), cloaking behind the opt-in
+   (row 9), and both cloaking keys in
+   `ah_config_types::policy_floor::SecurityCriticalKey`.
 2. ACS-M3 (source studies, blessings, stop and resume, the cloaking opt-in's
    host default and per-account override, then the `recorded` default).
 3. ACS-M4.
@@ -406,6 +397,60 @@ cloaking-risk-acknowledged = false # must be true for cloaking = "on" to take ef
   repository's `.agents/config.toml`, like the other security-critical
   credential keys ([Configuration.md](../Configuration.md)).
 
+  How it is applied. Both keys are security-critical keys of the policy
+  floor: `cloaking` is a ladder `on` < `off` and `cloaking-risk-acknowledged`
+  a boolean whose safe value is `false`, each with its safe value as its
+  default, so a repository's or workspace's value can only turn cloaking
+  off. The invoking user's own input (the `AH_*` environment layer) is
+  trusted for the user's own session, as for every security-critical key.
+  Under a third-party grant the accounts are not the invoking user's: both
+  keys are pinned to their safe values, and a request for either from any
+  layer refuses the launch with `third_party_cloaking_forbidden`. A
+  subscription login is one whose credential the launch reads as
+  `OAuthSubscription`. The disclaimer is printed only by a launch that
+  cloaks, so a launch whose credential is an API key prints none, whatever
+  the configuration says. `ah` asks the proxy for the permission per
+  provider (`cloaking: true` in the provider's `/prepare-session`
+  definition, absent by default), and the proxy refuses a subscription
+  request of a provider without it with `403` `llm_proxy_cloaking_disabled`
+  before anything is sent. That check guards against a client that does
+  not ask for the permission; it is not an authorization, since
+  `/prepare-session` takes the field from whoever prepares the session.
+
+- **Forwarding the agent's headers** (the device; row 10, decision Q6). The
+  base-URL proxy forwards the headers of the agent's request to the
+  provider, and replaces only the credential: it drops the agent's
+  `authorization`, `x-api-key`, `api-key`, `x-goog-api-key` (the agent's
+  key is the session key), the account it claims (`chatgpt-account-id`,
+  `openai-organization`, `openai-project`), its `cookie`, and the proxy's
+  own control headers (`x-ah-*`, `x-scenario-*`, which the proxy also
+  strips from every request it receives, so only the proxy sets them),
+  then sets the provider's configured headers and the account's credential
+  over them, a same-named agent header giving way, so each credential
+  header is sent once and with the account's value (before ACS-M2 the
+  proxy sent the configured credential header twice). It never forwards
+  the connection's own headers (`host`, `connection`, `keep-alive`,
+  `proxy-*`, `te`, `trailer`, `transfer-encoding`, `upgrade`, `expect`,
+  `sec-websocket-*`), the body's framing (`content-length`,
+  `content-type` and `content-encoding`: the proxy sends the body it
+  parsed, uncompressed, with its own) or `accept-encoding`, which would
+  stop the proxy's HTTP client decoding the answer. Headers are forwarded
+  only where the request is the agent's own: the agent's wire format is
+  the provider's (Anthropic to Anthropic, OpenAI Chat Completions or
+  Responses to an OpenAI-format provider), on the HTTP Messages, Chat
+  Completions and Responses routes. The routes whose request is not the
+  agent's HTTP request (Gemini's `generateContent` and Cursor's run
+  stream, which translate it, and the Responses WebSocket, whose headers
+  are its handshake's) read only the few headers they always read (the
+  session key, `user-agent`, `anthropic-version` and the conversation
+  identity headers), so of the agent's own headers only those reach the
+  provider there. A credential switch re-sends the same headers with the
+  alternate's credential. The subscription path (row 9) sends its own
+  forged identity instead and forwards nothing of the agent's. A request
+  routed to a local inference backend keeps the session key it has always
+  carried there, and drops the same claims, control and connection
+  headers.
+
 The remote proxy host reads the three keys at every capture session and
 every request (cached by the file's modification time and length), so an
 edit applies to tunnels already open. A file it cannot read or parse, or a
@@ -414,15 +459,17 @@ borrowed logins, no auth answers).
 
 ✓ Implemented 2026-11-03 for the remote proxy host (`substitution`,
 `borrowed-logins`, `answer-auth`; `crates/llm-api-proxy/tests/remote_interventions.rs`).
-☐ `cloaking` and `cloaking-risk-acknowledged` are parsed but not yet acted on.
 
-☐ The device's part, still to build: the base-URL proxy forwards the
+✓ Implemented 2026-11-06 for the device: the base-URL proxy forwards the
 agent's headers and replaces only the credential (row 10, decision Q6), its
 forged identities (row 9) run only under `cloaking = "on"` with the
 acknowledgement, and both cloaking keys are honoured from trusted layers
-only. Rows 2, 6, 11 and 12 get no flag (see the review's § What ACS-M2 puts
-behind flags). The default of `substitution` flips to `recorded` with ACS-M3
-(Q7).
+only (`crates/llm-api-proxy/tests/local_base_url_interventions.rs`,
+`crates/ah-cli/tests/acs_m2_base_url_cloaking.rs`). Rows 2, 6, 11 and 12
+get no flag (see the review's § What ACS-M2 puts behind flags). The
+base-URL proxy's own credential switch (row 10, column S) is not under
+`substitution`, which governs the remote proxy host only. The default of
+`substitution` flips to `recorded` with ACS-M3 (Q7).
 
 ## Decisions
 

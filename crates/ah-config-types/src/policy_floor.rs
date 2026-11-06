@@ -319,6 +319,11 @@ pub enum FloorRefusalKind {
     /// `$AH_HOME/agents/<agent>/…` writes the provider credential into a file the
     /// agent's own UID can read, which is the co-location defect in file form.
     ThirdPartyNativeCredentialProjectionForbidden,
+    /// ACS-M2: cloaking (a subscription login sent under another client's
+    /// identity, `specs/3rd-Party-Agents/Credential-Switching.md` decision Q3)
+    /// risks the account it is sent for, and under a grant that account is not
+    /// the invoking user's to risk, so the opt-in is refused whoever asks.
+    ThirdPartyCloakingForbidden,
 }
 
 impl FloorRefusalKind {
@@ -337,6 +342,7 @@ impl FloorRefusalKind {
         Self::ThirdPartyPlaintextCredentialStorageForbidden,
         Self::ThirdPartySingleUidLaunchForbidden,
         Self::ThirdPartyNativeCredentialProjectionForbidden,
+        Self::ThirdPartyCloakingForbidden,
     ];
 
     /// The stable, greppable identifier. Exhaustive `match`: a new kind without an
@@ -362,6 +368,7 @@ impl FloorRefusalKind {
             Self::ThirdPartyNativeCredentialProjectionForbidden => {
                 "third_party_native_credential_projection_forbidden"
             }
+            Self::ThirdPartyCloakingForbidden => "third_party_cloaking_forbidden",
         }
     }
 }
@@ -1198,6 +1205,33 @@ security_critical_keys! {
         Monotonicity::Ladder(&["investigate", "notify"]),
         AbsentFloor::SafeValueIsTheDefault,
         GrantFloor::LatticeOnly;
+    /// `[credentials.interventions] cloaking`
+    /// (`specs/3rd-Party-Agents/Credential-Switching.md` § Configuration
+    /// flags (ACS-M2), decision Q3): whether the device's base-URL proxy may
+    /// send a subscription login under a forged client identity. A provider
+    /// can tell an impersonated client and restrict the account, so a
+    /// repository's `.agents/config.toml` may only turn it off. The rungs
+    /// are the config tokens of [`crate::llm_policy::CloakingMode`], weakest
+    /// first.
+    CredentialsInterventionsCloaking => "credentials.interventions.cloaking",
+        Monotonicity::Ladder(&["on", "off"]),
+        // absent floor: `off` is both the default and the safe rung.
+        AbsentFloor::SafeValueIsTheDefault,
+        // Cloaking is an operator's risk on the operator's own accounts. Under
+        // a grant the accounts are not the invoking user's, so it is pinned
+        // off and a request for it is refused, the user's own flags included.
+        GrantFloor::Pin { required: "off", refusal: FloorRefusalKind::ThirdPartyCloakingForbidden };
+    /// `[credentials.interventions] cloaking-risk-acknowledged` (ACS-M2,
+    /// decision Q3): the operator's acknowledgement without which
+    /// `cloaking = "on"` takes no effect. A repository writing `true` into
+    /// its own configuration is not the operator accepting a risk, so only
+    /// a trusted scope may set it.
+    CredentialsInterventionsCloakingRiskAcknowledged =>
+        "credentials.interventions.cloaking-risk-acknowledged",
+        Monotonicity::BoolSafe(false),
+        // absent floor: `false` is both the default and the safe value.
+        AbsentFloor::SafeValueIsTheDefault,
+        GrantFloor::PinBool { required: false, refusal: FloorRefusalKind::ThirdPartyCloakingForbidden };
 }
 
 /// The fields of a `[data-sources.<source>]` table that are security-critical
@@ -2605,12 +2639,14 @@ mod tests {
         // account-policy keys (allowed-classifications, allowed-organizations,
         // allowed-tags, allowed-repos, denied-repos — Fleet-Account-Repo-Policy
         // FP3) and 2 proxy-silence keys (on_silence, under both the snake and
-        // kebab spellings of the anti_halting table — Halt-Discovery HD-AREQ2).
+        // kebab spellings of the anti_halting table — Halt-Discovery HD-AREQ2)
+        // and 2 cloaking keys (cloaking, cloaking-risk-acknowledged —
+        // Credential-Switching ACS-M2).
         assert_eq!(
-            10 + 3 + 5 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3 + 5 + 2,
-            70
+            10 + 3 + 5 + 1 + 2 + 3 + 1 + 3 + 1 + 5 + 9 + 4 + 2 + 4 + 2 + 5 + 3 + 5 + 2 + 2,
+            72
         );
-        assert_eq!(SecurityCriticalKey::ALL.len(), 70);
+        assert_eq!(SecurityCriticalKey::ALL.len(), 72);
 
         let mut seen: Vec<&str> = Vec::new();
         for key in SecurityCriticalKey::ALL {
@@ -2945,6 +2981,94 @@ mod tests {
         assert!(matches!(constraint, Constraint::ClampedToScopeFloor { .. }));
     }
 
+    /// ACS-M2 (`specs/3rd-Party-Agents/Credential-Switching.md`
+    /// § Configuration flags (ACS-M2)): the cloaking opt-in and its
+    /// acknowledgement are honoured from trusted scopes only. A repository's
+    /// value can turn cloaking off and never on, with or without a trusted
+    /// value beside it; the user's own value is honoured.
+    #[test]
+    fn t_cloaking_and_its_acknowledgement_are_honoured_from_trusted_scopes_only() {
+        let cloaking = SecurityCriticalKey::CredentialsInterventionsCloaking;
+        let acknowledged = SecurityCriticalKey::CredentialsInterventionsCloakingRiskAcknowledged;
+
+        // A lone repository opt-in is clamped to the safe values.
+        let (value, constraint) = apply_scope_floor(&KeyRequest::single(
+            cloaking,
+            untrusted("repo"),
+            SecurityValue::text("on"),
+        ));
+        assert_eq!(value, Some(SecurityValue::text("off")));
+        assert!(matches!(constraint, Constraint::ClampedToScopeFloor { .. }));
+        let (value, _) = apply_scope_floor(&KeyRequest::single(
+            acknowledged,
+            untrusted("repo"),
+            SecurityValue::Bool(true),
+        ));
+        assert_eq!(value, Some(SecurityValue::Bool(false)));
+
+        // Over the user's `off`, the repository's `on` is clamped too.
+        let (value, _) = apply_scope_floor(&KeyRequest {
+            key: cloaking,
+            history: vec![
+                (configured("user"), SecurityValue::text("off")),
+                (untrusted("repo"), SecurityValue::text("on")),
+            ],
+        });
+        assert_eq!(value, Some(SecurityValue::text("off")));
+
+        // The positive control: the user's own opt-in is honoured, and a
+        // repository may still turn it off.
+        let (value, constraint) = apply_scope_floor(&KeyRequest::single(
+            cloaking,
+            configured("user"),
+            SecurityValue::text("on"),
+        ));
+        assert_eq!(value, Some(SecurityValue::text("on")));
+        assert_eq!(constraint, Constraint::Honoured);
+        let (value, _) = apply_scope_floor(&KeyRequest::single(
+            acknowledged,
+            configured("user"),
+            SecurityValue::Bool(true),
+        ));
+        assert_eq!(value, Some(SecurityValue::Bool(true)));
+        let (value, constraint) = apply_scope_floor(&KeyRequest {
+            key: cloaking,
+            history: vec![
+                (configured("user"), SecurityValue::text("on")),
+                (untrusted("repo"), SecurityValue::text("off")),
+            ],
+        });
+        assert_eq!(value, Some(SecurityValue::text("off")));
+        assert_eq!(constraint, Constraint::Honoured);
+
+        // Under a third-party grant the accounts are not the invoking
+        // user's: the user's own opt-in is refused, and an absent one is
+        // pinned to the safe values.
+        for (key, opt_in) in [
+            (cloaking, SecurityValue::text("on")),
+            (acknowledged, SecurityValue::Bool(true)),
+        ] {
+            let report = apply_policy_floor(
+                &[KeyRequest::single(key, configured("user"), opt_in)],
+                SessionPolicy::THIRD_PARTY,
+            );
+            let row = report.row(key).expect("row present");
+            assert_eq!(
+                row.refusal().map(|refusal| refusal.kind),
+                Some(FloorRefusalKind::ThirdPartyCloakingForbidden),
+                "{} under a grant",
+                key.dotted()
+            );
+            let report = apply_policy_floor(&[KeyRequest::unset(key)], SessionPolicy::THIRD_PARTY);
+            assert!(report.row(key).expect("row present").refusal().is_none());
+        }
+        let report = apply_policy_floor(&[KeyRequest::unset(cloaking)], SessionPolicy::THIRD_PARTY);
+        assert_eq!(
+            report.row(cloaking).expect("row present").effective,
+            Some(SecurityValue::text("off"))
+        );
+    }
+
     /// Regression: the `extensions.trust.unsigned` ladder is spelled in the
     /// config's own tokens.
     ///
@@ -3191,6 +3315,16 @@ mod tests {
                 K::AntiHaltingProxySilenceOnSilenceKebab,
                 AbsentFloor::SafeValueIsTheDefault,
             ),
+            // ACS-M2: cloaking is off and unacknowledged by default, which
+            // are the safe values.
+            (
+                K::CredentialsInterventionsCloaking,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
+            (
+                K::CredentialsInterventionsCloakingRiskAcknowledged,
+                AbsentFloor::SafeValueIsTheDefault,
+            ),
         ];
         assert_eq!(expected.len(), SecurityCriticalKey::ALL.len());
         for (key, want) in expected {
@@ -3239,6 +3373,8 @@ mod tests {
                 "credentials.account-limits.probe.enabled",
                 "anti_halting.proxy_silence.on_silence",
                 "anti-halting.proxy_silence.on_silence",
+                "credentials.interventions.cloaking",
+                "credentials.interventions.cloaking-risk-acknowledged",
             ]
         );
         // And the split is observable, not decorative: each half behaves
@@ -3688,9 +3824,9 @@ mod tests {
         // Independently transcribed: the ledger names one id normatively, M17
         // added nine more (one per distinct floor item), and TPWI M18 adds three
         // — plaintext credential storage, the single-UID launch, and native
-        // credential projection.
-        assert_eq!(1 + 9 + 3, 13);
-        assert_eq!(FloorRefusalKind::ALL.len(), 13);
+        // credential projection, and ACS-M2 adds the cloaking opt-in.
+        assert_eq!(1 + 9 + 3 + 1, 14);
+        assert_eq!(FloorRefusalKind::ALL.len(), 14);
         let mut ids: Vec<&str> = FloorRefusalKind::ALL.iter().map(|k| k.id()).collect();
         let before = ids.len();
         ids.sort_unstable();
