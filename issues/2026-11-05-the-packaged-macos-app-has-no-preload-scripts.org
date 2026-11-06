@@ -1,0 +1,62 @@
+#+TITLE: The packaged macOS app has no preload scripts, so nothing in its window works
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-05
+  :observed_in: the Nix-built Agent Harbor.app of agent-harbor pin8 (f0c31f91), installed by home-switch on the operator's desktop
+  :area: electron-app build (vite.config.ts, package.json build:dev), nix/macos-app.nix, scripts/build-macos-electron-app.sh
+  :plan: [[file:../milestones/2026-11-05-macOS-App-Packaging-and-Fleet-View.milestones.org][MAF-M1]]
+  :END:
+
+* Observed
+
+  The operator: "clicking on anything doesn't work"; "Clicking on Account
+  limits doesn't do anything". DevTools:
+
+  #+begin_example
+  Unable to load preload script: /Applications/Agent Harbor.app/Contents/Resources/app/dist-electron/renderer/preload.mjs
+  Error: ENOENT: no such file or directory, open '.../dist-electron/renderer/preload.mjs'
+  #+end_example
+
+  =Contents/Resources/app/dist-electron/= held =index.js= (which loads
+  =renderer/preload.mjs= and =renderer/health-preload.mjs=) and the
+  =renderer/onboarding/= and =renderer/health/= renderers, and no preload.
+
+* Cause
+
+  db609145a (2026-11-04, the Health window) added =health-preload= as a second
+  input of the one preload build in =electron-app/vite.config.ts=.
+  =vite-plugin-electron/simple= builds a preload with
+  =output.inlineDynamicImports: true= (a sandboxed preload must be one
+  CommonJS file), and Rollup refuses that option with several inputs:
+
+  #+begin_example
+  error during build:
+  Invalid value for option "output.inlineDynamicImports" - multiple inputs are not supported when "output.inlineDynamicImports" is true.
+      at Object.closeBundle (.../vite-plugin-electron/dist/index.mjs:211:11)
+  #+end_example
+
+  =build:dev= ran =(vite build || true)=, so the failure did not fail the
+  build; =index.js= had already been written, and the two renderers come from
+  separate Vite configs. The DMG pipeline runs the same =build:dev=, so every
+  build since db609145a lacks the preloads. None was published: no tag
+  contains db609145a, and the one release run on such a commit (41948982353)
+  failed before packaging.
+
+  Found while fixing it: the browser-automation shell's preload path
+  (=../renderer/preload.mjs=) pointed outside =dist-electron= once bundled and
+  never loaded, and the app's error pages were unencoded =data:= URLs that
+  the first =#= cut short, so their error details never showed.
+
+* Fix
+
+  - One preload build per preload (=preloadBuild()=, the flat
+    =vite-plugin-electron= API with the same output options).
+  - =build:dev= runs =vite build= without =|| true=.
+  - =electron-app/bundle-files.json= lists what the main process loads;
+    =scripts/check-electron-app-payload.py= checks it in the Nix build, on
+    the finished bundle and in the DMG script.
+  - Tests: =scripts/test_check_electron_app_payload.py= (fails on the pin8
+    payload) and =electron-app/tests/packaged-app.spec.ts= (the built app's
+    preload, IPC and a click).

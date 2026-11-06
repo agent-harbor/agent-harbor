@@ -50,6 +50,6 @@ pub use detection::{
     detect_agents, detect_browser_profiles, detect_multiplexers, migrate_browser_cookies,
 };
 pub use types::{
-    BrowserMigrationResult, DetectedAgent, DetectedBrowserProfile, DetectedMultiplexer,
-    OnboardingState, ServiceCookieStatus, UserSelections,
+    BrowserMigrationResult, CredentialSource, DetectedAgent, DetectedBrowserProfile,
+    DetectedMultiplexer, OnboardingState, ServiceCookieStatus, UserSelections,
 };

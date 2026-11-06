@@ -523,12 +523,14 @@ Where it is recorded:
   `$TMPDIR/agent-harbor/request-capture/<agent>/<session>/`; owner-only, its
   path is in `launcher.json` as `tunnel_log`): one JSON line per request,
   `{"time", "method", "target", "host", "route", "outcome": "refused" |
-"tunnelled", "status", "code", "detail"}`. Opened tunnels are recorded too,
+"tunnelled", "status", "code", "cause", "detail"}` (`cause` since Q115). Opened tunnels are recorded too,
   so the file also says which hosts the agent reached and how. On Unix the
   file is opened without following a symbolic link, must be a regular file of
   the user with one link, and is made `0600` in a directory made `0700` (a
   directory of another user is refused, and the relay runs without the
-  file). The file is bounded: past 4 MiB it records refusals only, and past
+  file). Since Q115 the directories above it, from
+  `request-capture/` down, are `0700` too
+  ([§ Q115](#refusals-that-say-why-and-the-address-a-lookup-leaves-out-decision-q115)). The file is bounded: past 4 MiB it records refusals only, and past
   8 MiB one `{"outcome": "log_full"}` line and nothing more; the `tracing`
   log and the end-of-session line still count every refusal (the tally keeps
   at most 256 distinct host and code pairs, the rest counted as one).
@@ -536,8 +538,10 @@ Where it is recorded:
 request`; `debug` for an opened tunnel).
 - Once the agent has exited, when the terminal is the operator's again, one
   line on the relay's stderr names what it refused:
-  `[llm-api-proxy] device relay: refused N request(s) the agent made: <host>
-(<code>) xK, …; every tunnel is logged in <path>`.
+  `[llm-api-proxy] device relay: refused N request(s) the agent made: <host>:
+K <code> (<cause>), …; every tunnel is logged in <path>`, each host once,
+  most frequent first (Q115; before it `<host> (<code>) xK` in the order of
+  the codes' names).
 
 Nothing recorded is secret: a target is a host and a port, a refusal of the
 proxy is recorded by its status and code (the proxy never echoes the token),
@@ -720,7 +724,9 @@ call that fails **while connecting** is repeated before the launch is
 refused:
 
 - **Repeated:** a connection refused, reset or timed out while connecting,
-  an unreachable host or network, and a failed name resolution (including a
+  an unreachable host or network, a host that is down (`EHOSTDOWN`), a full
+  file table (`ENFILE`, or `EMFILE` for the process's own limit; since
+  Q115), and a failed name resolution (including a
   resolver that answers `EBUSY` or `EAI_AGAIN` for a `.local` name). These
   fail before the request is sent, so repeating a `POST` cannot open a second
   capture session or issue a second token. A name that does not resolve is
@@ -810,15 +816,18 @@ because the next 100 lookups all fail; the remembered address below can.
    made to. When a later lookup fails (an error, or no address), the relay
    dials the remembered address instead. The handshake still verifies the
    URL's host against the verified CA, so this changes only the route, never
-   what is trusted, as in Q93. A lookup that succeeds is always used, so a
-   proxy that moved to a new address is followed. Every completed handshake
+   what is trusted, as in Q93. A lookup that succeeds is tried first, so a
+   proxy that moved to a new address is followed; when none of its addresses
+   can be reached and it left the remembered address out, the remembered
+   address is dialled too (Q115). Every completed handshake
    replaces the remembered address. Until one has completed, there is
    nothing to fall back to.
 3. **It repeats a transient failure.** A lookup that failed (other than by
    timing out) with no remembered address to fall back to, or a connection
    that failed with one of Q103's transient I/O errors (refused, reset,
    aborted, not connected, an unreachable host or network, an address not
-   available, a busy resource, an interrupted call), is repeated
+   available, a busy resource, an interrupted call, and since Q115 a host
+   that is down and a full file table), is repeated
    after 250 ms, 500 ms, 1 s and 2 s (Q103's schedule). The budget belongs to
    **each tunnel**: a session runs for hours and opens thousands of tunnels,
    and one shared budget would be spent by the first blip. Each tunnel still
@@ -837,11 +846,12 @@ because the next 100 lookups all fail; the remembered address below can.
 When the budget is spent, the tunnel is refused `502`, and the code says
 which step failed:
 
-| Failure                                                       | Code                               | Detail                                                                                                                                                          |
-| ------------------------------------------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The lookup failed, and no remembered address could be reached | `remote_relay_proxy_lookup_failed` | `name lookup of <host> failed: <error>` (and, when the remembered address was tried, `; its last working address <address> failed too: …`), plus the retry note |
-| The connection failed or timed out                            | `remote_relay_proxy_unreachable`   | `no connection to <host>:<port> (<address>): <error>`, plus the retry note                                                                                      |
-| The handshake timed out                                       | `remote_relay_proxy_unreachable`   | `no TLS handshake with <host>:<port> (<address>): timed out after 30 s`                                                                                         |
+| Failure                                                                             | Code                               | Detail                                                                                                                                                          |
+| ----------------------------------------------------------------------------------- | ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The lookup failed, and no remembered address could be reached                       | `remote_relay_proxy_lookup_failed` | `name lookup of <host> failed: <error>` (and, when the remembered address was tried, `; its last working address <address> failed too: …`), plus the retry note |
+| The connection failed or timed out                                                  | `remote_relay_proxy_unreachable`   | `no connection to <host>:<port> (<address>): <error>`, plus the retry note                                                                                      |
+| The lookup answered, its addresses and the remembered one it left out failed (Q115) | `remote_relay_proxy_unreachable`   | `no connection to <host>:<port> (<address>): <error>; its last working address <address>, which the lookup left out, failed too: …`, plus the retry note        |
+| The handshake timed out                                                             | `remote_relay_proxy_unreachable`   | `no TLS handshake with <host>:<port> (<address>): timed out after 30 s`                                                                                         |
 
 The retry note is `(retried N times over S s as a transient connection
 failure)`, as in Q103. It is left out when the tunnel was not retried. Each
@@ -917,6 +927,147 @@ moments when no address works, such as a reconnect or a restarted listener.
   another CA's `localhost` certificate is refused and not remembered, the
   verified proxy is remembered, and a later failed lookup reaches it at that
   address with the handshake verified again.
+
+#### Refusals that say why, and the address a lookup leaves out (decision Q115)
+
+_Decision Q115 (2026-11-05)._
+
+**Why.** A Claude Code session on a macOS device answered every request with
+`ERR_PROXY_TUNNEL` for three and a half hours, until it was restarted. Its
+tunnel log held 255 refusals: 254 `remote_relay_proxy_unreachable` (`No route
+to host`, retried 4 times) and one `remote_relay_proxy_lookup_failed`, the
+moment the device's system file table was full. The route to the proxy host
+had failed, and from then on the proxy's `.local` name resolved, but only to
+the host's other addresses, every one unreachable. The address the relay had
+remembered, which had served its tunnels for two days, was no longer in the
+answer, and Rule 2 used a lookup that succeeds as it was. Whether that address
+was reachable during the outage is not known. The cause was also hard to read
+from what the session showed: the agent was told only "the remote LLM proxy
+could not be reached", and the end-of-session line named the single lookup
+failure first, because it ordered entries by the codes' names, which read as
+the cause of all 255.
+
+**Rule.**
+
+- **The address a lookup leaves out.** When every address a successful lookup
+  answers fails to connect, and the remembered address is not among them,
+  the attempt dials the remembered address as well before it counts as
+  failed (logged at `warn`). The lookup's answer is still tried first, so a
+  proxy that moved is followed, and the handshake still verifies the URL's
+  host against the verified CA, so only the route changes. When the
+  remembered address fails too, the refusal is `remote_relay_proxy_unreachable`
+  with both failures in its detail. The attempt is repeated only when both
+  failures are transient.
+- **More passing errors.** `EHOSTDOWN` (a host that is down), `ENFILE` (the
+  system's file table is full) and `EMFILE` (the process's own limit) are
+  transient, for the relay's dial and for the launch's calls (Q103), next to
+  the errors Q103 lists. Rust's `io::ErrorKind` leaves all three
+  `Uncategorized`, so before Q115 a connection that failed with one was
+  refused at once. A full table frees itself as other connections close.
+- **A cause in every refusal.** Each refusal the relay makes itself carries a
+  _cause_: the step that failed and the OS error class, with the error's
+  symbolic name, and no address. Examples: `No route to host (EHOSTUNREACH)`,
+  `proxy lookup failed: Too many open files in system (ENFILE); last working
+address: No route to host (EHOSTUNREACH)`, `connection timed out after 30 s`,
+  `the proxy's certificate is not the verified CA's`. The cause is used in
+  three places:
+  - the `message` of the relay's JSON answer to the agent's `CONNECT`, with
+    the retries, for example `proxy unreachable: No route to host
+(EHOSTUNREACH), retried 4 times`. The status stays `502 Bad Gateway`
+    and the `error` field stays the code. What an agent shows of the answer
+    is the agent's: Claude Code 2.1.312 shows `ERR_PROXY_TUNNEL` for any
+    refused `CONNECT` (§ The relay's tunnel log);
+  - a `"cause"` field in the tunnel log's line and in the `warn` event, next
+    to the `detail`, which can be cut at 256 characters before its last
+    failure;
+  - the end-of-session line, which counts refusals by host, code and cause,
+    and names each host once with its most frequent refusal first:
+    `refused 255 request(s) the agent made: api.anthropic.com: 254
+remote_relay_proxy_unreachable (No route to host (EHOSTUNREACH)), 1
+remote_relay_proxy_lookup_failed (…); every tunnel is logged in <path>`.
+    Hosts are named in the order of their totals.
+
+  None of these carries a header, a token, the capture session or a path. A
+  cause is built from an I/O error's class or a fixed sentence. Before Q115
+  the relay answered `the remote LLM proxy could not be reached` for every
+  failed dial.
+
+- **Room for tunnels.** The relay raises its own soft descriptor limit
+  (`RLIMIT_NOFILE`) at start, to the hard limit but at most 10240. macOS
+  starts a process with a soft limit of 256 and refuses a soft limit above
+  `OPEN_MAX` (10240), and every tunnel holds two of the relay's descriptors.
+  The agent it starts gets the limit the relay was started with, so the
+  relay changes nothing the agent sees. On the device two relays held 28
+  descriptors each after 47 hours, so no leak was found. The raise is
+  headroom for bursts of tunnels, and does nothing for a full system table
+  (`ENFILE`).
+- **The capture directories.** Every directory the launcher (`ah`) or the
+  relay creates on the path of the launch's directory is created `0700`, and
+  the existing ones of this user from `$TMPDIR/agent-harbor/request-capture/`
+  down to the session's directory are made `0700` (best effort above the
+  session's own). On the macOS device `request-capture/` and
+  `request-capture/claude/` were `0755`, so any local user could list the
+  session ids. `$TMPDIR/agent-harbor/` itself is shared with other features
+  and is left as it is. A directory of another user, or a symbolic link, is
+  never changed: each directory is opened without following a link, and its
+  owner and mode are checked and changed through that descriptor. A launch directory given by `AH_REQUEST_CAPTURE_OUT_DIR` is
+  made `0700`, and its parents are left as the operator made them.
+
+**Recovery.** Nothing in the relay caches a failure. A dial looks the name up
+again on every attempt, the remembered address changes only after a completed
+handshake, and the accept loop goes on after a failed `accept`. So once the
+cause clears, the next tunnel opens in the same relay. Not confirmed on a
+device: the agents of the relays that outlived the outage were idle. One way
+the relay could stay degraded is known but has not been observed. A lookup
+runs on tokio's blocking pool (512 threads), and `LOOKUP_TIMEOUT` abandons the
+wait, not the thread, so lookups that never return could fill the pool. Every
+lookup would then time out, and only the remembered address would serve.
+
+**Tests.**
+
+- `crates/llm-api-proxy/src/remote/relay.rs`, the real relay with its
+  listener, TLS and tunnel log, a loopback stand-in for the proxy, and an
+  injected lookup and connect:
+  - `the_relay_names_a_lookup_and_route_outage_and_recovers_without_a_restart`:
+    after a working tunnel, lookups fail with `ENFILE` and then `EMFILE`
+    while every connect fails with `EHOSTUNREACH`. Each tunnel is refused
+    `502` with a message naming the lookup's errno, the remembered address's
+    `EHOSTUNREACH` and the retries. With the lookup working again and the
+    route still down, the message is `proxy unreachable: … (EHOSTUNREACH),
+retried 4 times`, with no address or token. Once the faults clear, the
+    next tunnel opens in the same relay, and the end-of-session line names the
+    most frequent refusal first.
+  - `a_lookup_that_leaves_out_the_proven_address_still_opens_the_tunnel`:
+    the lookup answers only an address nothing listens on, and the tunnel
+    opens through the remembered address. Before Q115 it was refused.
+  - `the_relay_gives_back_every_descriptor_its_tunnels_open`: 26 rounds of a
+    served tunnel and every refusal the relay makes (proxy unreachable,
+    failed and timed-out lookup, untrusted certificate, the proxy's `403`, a
+    device target that refuses, a request that is not `CONNECT`). The
+    process's descriptor count is back at its baseline after the first round.
+    It runs in a process of its own: nextest's, or a child of the test
+    binary otherwise.
+- `relay_dial.rs`: the remembered address serves a lookup that left it out,
+  and the refusal names both when it fails too; `ENFILE`, `EMFILE` and
+  `EHOSTDOWN` are repeated and the dial succeeds once they clear; the cause
+  and the agent's message name the errno and the retries, with no address.
+  `transient.rs`: the three errors are transient, and the error class names
+  the errno.
+- `relay_log.rs`: the summary orders by frequency (1 lookup failure and 254
+  unreachable dials), and the file keeps the cause beside a long detail.
+- `fd_limit.rs`: from a soft limit of 256 the relay raises its own limit
+  (hard limit unchanged), and a child started with the restore still sees 256.
+- `crates/llm-api-proxy/src/capture_dir.rs`: every created directory is
+  `0700`, the existing `request-capture/` and `<agent>/` are tightened,
+  `agent-harbor/` and a sibling session are left alone, an operator's
+  parents are left alone, and a symbolic link's target is not changed.
+- `tests/device_relay.rs`
+  `device_relay_logs_every_refused_tunnel_with_its_host_and_reason` checks
+  the end-of-session line's new form, `127.0.0.1: 1
+remote_relay_tunnel_failed (Connection refused (ECONNREFUSED))`, from the
+  real relay binary.
+
+No flag, configuration key or environment variable is added.
 
 ## 🚧 Devcontainer and VM guests
 
@@ -1309,3 +1460,26 @@ ah-guest:<key>`, required on every request (`407`
   No flag is added. Pinning the address for the session was rejected (it
   cannot follow a proxy that moves), and so was one budget for the whole
   relay (the first blip of a long session would spend it).
+
+- **A relay that never tried the proxy's proven address, and refusals that
+  did not say why.** A Claude Code session on a macOS device was refused
+  every tunnel for three and a half hours. The proxy's `.local` name resolved
+  only to addresses that could not be reached, and the address the relay had
+  remembered was no longer in the answer, so the relay never dialled it. The
+  agent was told only that the proxy could not be reached. The
+  end-of-session line named a single lookup failure before 254 unreachable
+  dials, which read as the cause of all of them.
+
+  _Resolved (Q115, 2026-11-05):_ when every address of a successful lookup
+  fails and the remembered address is not among them, the attempt dials the
+  remembered address too. `EHOSTDOWN`, `ENFILE` and `EMFILE` are transient.
+  Each refusal carries a cause (the step and the OS error class, no address),
+  which is in the agent's `502` message, in the tunnel log's `cause` field
+  and in the end-of-session line. That line counts refusals by host, code and
+  cause, most frequent first. The relay raises its own soft descriptor limit
+  to at most 10240, and the agent keeps the limit it would have had. The
+  capture directories from `request-capture/` down are `0700`
+  ([§ Q115](#refusals-that-say-why-and-the-address-a-lookup-leaves-out-decision-q115)).
+  No flag is added. Treating a successful lookup as the only route (Q112)
+  was kept as the first choice. It is no longer the only one, because a
+  lookup can answer without the address that works.

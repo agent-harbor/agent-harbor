@@ -133,6 +133,13 @@ team, and the team's organization is the one whose isolation boundary applies.
   ([Organizational-Context.md](Organizational-Context.md)) and share/RBAC
   ([Session-Sharing.md](Session-Sharing.md)) check. Team membership never widens
   org-context authority; it gates which team's resources are reachable.
+- **The viewer-or-above gate.** Observing a team's sessions (the fleet monitoring stream,
+  `list`, `show`; [Fleet-Monitoring.md](Fleet-Monitoring.md) § Session visibility) requires
+  membership of the session's team at `viewer` or above. A session with no team (a personal
+  workspace) passes the gate for its own user. For a team with custom roles, a role counts as
+  "viewer or above" when it grants at least the access of the built-in `viewer`. The gate is
+  the first of three: the org-context grant `session.observe` and the `data_sources` scope
+  follow it.
 
 ## Executors
 

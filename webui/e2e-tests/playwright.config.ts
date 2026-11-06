@@ -342,6 +342,21 @@ export default defineConfig({
       testMatch: ['**/admin/**/*.spec.ts'],
     },
     {
+      name: 'task-details-tests',
+      fullyParallel: false,
+      use: {
+        browserName: desktopBrowserName,
+        ...desktopDevice,
+        baseURL: process.env.BASE_URL || 'http://localhost:3002',
+        ...nixBrowserLaunchOptions,
+      },
+      // The task details page redesign (specs/WebUI-Task-Details-Page.md): the
+      // header overlap check against the served Storybook (`STORYBOOK_URL`) and,
+      // as they land, the instant Next, terminal-and-sidebars and sidebar-list
+      // checks against an isolated hub.
+      testMatch: ['**/task-details/**/*.spec.ts'],
+    },
+    {
       name: 'portal-tests',
       fullyParallel: false,
       use: {

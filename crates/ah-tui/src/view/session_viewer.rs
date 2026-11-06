@@ -191,80 +191,65 @@ pub fn render_session_viewer_frame(
 
     let status_height = 1u16;
 
-    // Check if task entry should be positioned inline (at a specific line)
-    let inline_task_entry =
-        view_model.task_entry_visible && view_model.current_snapshot_index.is_some();
+    // The task entry is drawn at the bottom, between the terminal lines and
+    // the status row, with or without a selected moment
+    // (`specs/ah-agent-record.md` §6.0.1). A pane too short for it gives it
+    // every row above the status row, as `display_rows` leaves none for
+    // terminal lines.
+    let overlay_height = if view_model.task_entry_visible {
+        Some(
+            view_model
+                .task_entry
+                .full_height()
+                .min(area.height.saturating_sub(status_height)),
+        )
+    } else {
+        None
+    };
+    let has_overlay = overlay_height.is_some();
 
-    let pane_cursor = if inline_task_entry {
-        // Inline positioning: task entry is inserted between terminal lines
-        let chunks = Layout::default()
+    let chunks = if let Some(overlay) = overlay_height {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(0),
+                Constraint::Length(overlay),
+                Constraint::Length(status_height),
+            ])
+            .split(area)
+    } else {
+        Layout::default()
             .direction(Direction::Vertical)
             .constraints([Constraint::Min(1), Constraint::Length(status_height)])
-            .split(area);
+            .split(area)
+    };
 
-        let (terminal_area, status_area) = (chunks[0], chunks[1]);
-
-        let content =
-            render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
-        if task_entry_focused {
-            overlay_cursor = content.task_entry_cursor.map(OverlayCursor::at);
-        }
-
-        render_status_bar(frame, status_area, view_model, hit_registry, theme);
-        content.pane_cursor
+    let (terminal_area, draft_card_area, status_area) = if has_overlay {
+        (chunks[0], Some(chunks[1]), chunks[2])
     } else {
-        // Bottom positioning: task entry at bottom (legacy behavior or replay mode)
-        let overlay_height = if view_model.task_entry_visible {
-            Some(view_model.task_entry.full_height())
-        } else {
-            None
-        };
-        let has_overlay = overlay_height.is_some();
+        (chunks[0], None, chunks[1])
+    };
 
-        let chunks = if let Some(overlay) = overlay_height {
-            Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Min(1),
-                    Constraint::Length(overlay),
-                    Constraint::Length(status_height),
-                ])
-                .split(area)
-        } else {
-            Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(1), Constraint::Length(status_height)])
-                .split(area)
-        };
+    let content = render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
 
-        let (terminal_area, draft_card_area, status_area) = if has_overlay {
-            (chunks[0], Some(chunks[1]), chunks[2])
-        } else {
-            (chunks[0], None, chunks[1])
-        };
-
-        let content =
-            render_terminal_content(frame, terminal_area, view_model, hit_registry, theme);
-
-        if let Some(task_entry_area) = draft_card_area {
-            if view_model.task_entry_visible {
-                frame.render_widget(Clear, task_entry_area);
-                let entry_cursor = render_clipped_instruction_entry(
-                    frame,
-                    task_entry_area,
-                    &view_model.task_entry,
-                    theme,
-                );
-                if task_entry_focused {
-                    overlay_cursor =
-                        Some(entry_cursor.map_or_else(OverlayCursor::hidden, OverlayCursor::at));
-                }
+    if let Some(task_entry_area) = draft_card_area {
+        if view_model.task_entry_visible {
+            frame.render_widget(Clear, task_entry_area);
+            let entry_cursor = render_clipped_instruction_entry(
+                frame,
+                task_entry_area,
+                &view_model.task_entry,
+                theme,
+            );
+            if task_entry_focused {
+                overlay_cursor =
+                    Some(entry_cursor.map_or_else(OverlayCursor::hidden, OverlayCursor::at));
             }
         }
+    }
 
-        render_status_bar(frame, status_area, view_model, hit_registry, theme);
-        content.pane_cursor
-    };
+    render_status_bar(frame, status_area, view_model, hit_registry, theme);
+    let pane_cursor = content.pane_cursor;
 
     // The incremental search field is drawn over the status row, so it is
     // drawn after it (drawn before it, the status bar hid it).
@@ -523,8 +508,6 @@ struct TerminalContentCursors {
     /// (`specs/ah-agent-record.md` §6.0.6 CUR-AREQ2, CUR-AREQ4), when the
     /// agent's terminal has the focus; hidden otherwise.
     pane_cursor: FrameCursor,
-    /// The text cursor of the inline instruction entry, when it is drawn.
-    task_entry_cursor: Option<Position>,
 }
 
 /// The agent's cursor, as its program last set it.
@@ -668,26 +651,6 @@ fn render_terminal_content(
         theme,
     );
 
-    // Render task entry if visible
-    if display_structure.task_entry_height > 0 {
-        let task_entry_height = display_structure.task_entry_height as u16;
-
-        // Calculate terminal chunk for task entry
-        let terminal_chunk = Rect {
-            x: terminal_area.x,
-            y: terminal_area.y + current_row,
-            width: terminal_area.width,
-            height: task_entry_height,
-        };
-
-        // Render task entry
-        frame.render_widget(Clear, terminal_chunk);
-        cursors.task_entry_cursor =
-            render_clipped_instruction_entry(frame, terminal_chunk, &view_model.task_entry, theme);
-
-        current_row += task_entry_height;
-    }
-
     // Render after_task_entry lines
     let after_start_row = current_row;
     let _ = render_terminal_lines_span(
@@ -702,8 +665,8 @@ fn render_terminal_content(
 
     // The agent's cursor is the frame's while its terminal has the focus,
     // on the row that shows its grid row (§6.0.6 CUR-AREQ2): the spans are
-    // the viewports, so the scroll position and the inline instruction entry
-    // between them are accounted for, and a cursor scrolled off is hidden.
+    // the viewports, so the scroll position is accounted for, and a cursor
+    // scrolled off is hidden.
     if view_model.focus_element == SessionViewerFocusState::Terminal {
         let state = view_model.recording_terminal_state.borrow();
         cursors.pane_cursor = place_agent_cursor(

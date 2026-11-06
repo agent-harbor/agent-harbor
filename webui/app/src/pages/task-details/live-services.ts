@@ -10,7 +10,6 @@
 
 import { useNavigate, useParams, useSearchParams } from '@solidjs/router';
 
-import { useBreadcrumbs } from '../../contexts/BreadcrumbContext';
 import { usePlatform } from '../../contexts/PlatformContext';
 import { isSignInRequired } from '../../lib/chat-history-access';
 import { stepUpRequirement } from '../../lib/data-access';
@@ -139,7 +138,6 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
   const params = useParams();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { setBreadcrumbs } = useBreadcrumbs();
   const { capabilities } = usePlatform();
   return {
     api: apiClient,
@@ -157,7 +155,6 @@ export function createLiveTaskDetailsServices(): TaskDetailsServices {
       searchParams: () => searchParams as Record<string, string | string[] | undefined>,
       setSearchParams: (next, options) => setSearchParams(next, options),
     },
-    breadcrumbs: { set: setBreadcrumbs },
     platform: { capabilities },
   };
 }

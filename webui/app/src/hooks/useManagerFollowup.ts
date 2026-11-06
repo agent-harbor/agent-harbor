@@ -11,7 +11,7 @@
  * replace the polling later without changing this hook's public shape.
  */
 
-import { createSignal, onCleanup, onMount, type Accessor } from 'solid-js';
+import { createEffect, createSignal, on, onCleanup, onMount, type Accessor } from 'solid-js';
 import { apiClient } from '~/lib/api';
 import {
   ManagerFollowupVM,
@@ -21,6 +21,11 @@ import {
 import type { ActiveAgent } from '~/components/task-details/agent-roles';
 
 export interface UseManagerFollowupOptions {
+  /**
+   * The REST client. Defaults to the app's; the task details page passes its
+   * services' client (WTA-AREQ4) so a story or a test can supply a fake.
+   */
+  api?: typeof apiClient;
   /** The task whose Manager session we're addressing. */
   taskId: Accessor<string | undefined>;
   /**
@@ -71,6 +76,7 @@ export interface UseManagerFollowupResult {
 const DEFAULT_INBOX_NAME = 'instructions';
 
 export function useManagerFollowup(opts: UseManagerFollowupOptions): UseManagerFollowupResult {
+  const api = opts.api ?? apiClient;
   const inboxName = opts.inboxName ?? DEFAULT_INBOX_NAME;
   const pollMsClosed = opts.pollMsClosed ?? 5_000;
   const pollMsOpen = opts.pollMsOpen ?? 2_000;
@@ -84,7 +90,7 @@ export function useManagerFollowup(opts: UseManagerFollowupOptions): UseManagerF
       (async (text: string) => {
         const id = opts.taskId();
         if (!id) throw new Error('No task selected');
-        await apiClient.appendContextFile(id, inboxName, { text });
+        await api.appendContextFile(id, inboxName, { text });
       }),
   );
 
@@ -116,7 +122,7 @@ export function useManagerFollowup(opts: UseManagerFollowupOptions): UseManagerF
     const id = opts.taskId();
     if (!id) return;
     try {
-      const resp = await apiClient.getTaskSessions(id);
+      const resp = await api.getTaskSessions(id);
       vm.setActiveAgents(deriveActiveAgents(resp.sessions));
       syncFromVm();
     } catch {
@@ -134,8 +140,16 @@ export function useManagerFollowup(opts: UseManagerFollowupOptions): UseManagerF
     }, delay);
   }
 
+  // Read as soon as the task id is known, and again when it changes. The page
+  // resolves the id after it mounts, so a read made only on mount found no id
+  // and the row of live agents waited for the first poll.
+  createEffect(
+    on(opts.taskId, id => {
+      if (id) void refreshActiveAgents();
+    }),
+  );
+
   onMount(() => {
-    void refreshActiveAgents();
     schedulePoll();
   });
 

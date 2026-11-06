@@ -1129,6 +1129,12 @@ export interface InboxItem {
   /** The question's text, for a blocked question. */
   question?: string;
   cacheWarmth?: SessionCacheWarmth;
+  /**
+   * The connected server the item lives on, on a daemon that merges its
+   * fleet's inboxes; absent for the daemon's own items. With `id`, it
+   * identifies the item.
+   */
+  server?: string;
 }
 
 /** `GET /api/v1/inbox`. */
@@ -1138,6 +1144,11 @@ export interface InboxResponse {
   generatedAt: string;
   /** The next instant the order changes on its own (ISO 8601). */
   nextChangeAt?: string;
+  /**
+   * On a daemon that merges its fleet's inboxes: the connected servers whose
+   * inbox could not be read (their items are left out, not answered).
+   */
+  degraded?: { server: string; reason: string }[];
 }
 
 /**
@@ -5837,6 +5848,23 @@ export interface ExecutorSummaryResponse {
   available: number;
   /** Per-OS breakdown of executor counts (keys: "linux", "macos", "windows") */
   byOs: Record<string, OsExecutorCount>;
+  /**
+   * On a daemon connected to other servers, each one's own summary, by
+   * catalog name; the counts above include those without `error`
+   * (DAPP-AREQ3, specs/Agent-Harbor-GUI.md). Absent otherwise.
+   */
+  servers?: FleetServerExecutorSummary[];
+}
+
+/** One connected server's executor summary, relayed by the daemon. */
+export interface FleetServerExecutorSummary {
+  /** The `[servers.<name>]` catalog name */
+  server: string;
+  total: number;
+  available: number;
+  byOs: Record<string, OsExecutorCount>;
+  /** Why the server could not be asked; its counts are then not included */
+  error?: string;
 }
 
 // =============================================================================

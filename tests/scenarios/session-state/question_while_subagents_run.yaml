@@ -1,0 +1,28 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+# Session-state scenario (specs/Scenario-Format.md § Session-state scenarios).
+name: question_while_subagents_run
+agent: claude-code
+description: >-
+  A question asked while a sub-agent runs needs input at once (NI-AREQ1,
+  NI-OD4) and is not a checkpoint. Once answered the turn goes on, and its
+  Stop waits on the sub-agent again.
+steps:
+  - hook: UserPromptSubmit
+    expect: { state: working }
+  - transcript: { asyncAgentLaunched: { agentId: a1, description: Survey } }
+    expect: { state: working, subAgents: 1 }
+  - screen: question
+    expect: { state: waiting_on_operator, needsInput: true, checkpoint: false, subAgents: 1 }
+  - hook: Notification
+    expect: { state: waiting_on_operator, needsInput: true, subAgents: 1 }
+  - screen: idle_prompt
+    expect: { state: working, needsInput: false, subAgents: 1 }
+  - hook: Stop
+    expect: { state: waiting_on_background, needsInput: false, checkpoint: false, subAgents: 1 }
+  - transcript: { taskNotification: { taskId: a1, status: completed } }
+    expect: { state: waiting_on_background, subAgents: 0, queuedInput: 1 }
+  - transcript: { dequeue: {} }
+    expect: { state: working }
+  - hook: Stop
+    expect: { state: waiting_on_operator, needsInput: true, checkpoint: true }

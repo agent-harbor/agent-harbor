@@ -570,7 +570,7 @@ account a `health` object (the record, `state` as of now, and `why`).
 
 ### Operator-initiated switch
 
-`[status:proposed]` (2026-11-04). Serves:
+Approved 2026-11-05 (operator). Serves:
 [SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7).
 
 The operator may switch a session's account before any fault, from the session

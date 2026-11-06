@@ -9227,6 +9227,17 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     Some(ah_recorder::ipc::IpcCommand::Snapshot { response_tx, .. }) => {
                         let _ = response_tx.send(ah_recorder::ipc::Response::error("Snapshot requests use the passthrough snapshot channel".into()));
                     }
+                    Some(ah_recorder::ipc::IpcCommand::SubAgent { started, tool_use_id, response_tx }) => {
+                        // A sub-agent of the launch started or stopped (LU-M5): the tracker
+                        // holds it open until its stop, so a checkpoint waits for it.
+                        let signal = if started {
+                            ah_agent_activity::Signal::SubAgentStarted { id: tool_use_id }
+                        } else {
+                            ah_agent_activity::Signal::SubAgentFinished { id: tool_use_id }
+                        };
+                        apply_activity_and_forward(&activity, signal, true, &hook_feed, hook_events.as_ref()).await;
+                        let _ = response_tx.send(ah_recorder::ipc::Response::success(0, 0, ah_recorder::now_ns()));
+                    }
                     Some(ah_recorder::ipc::IpcCommand::TuiInjection { response_tx, .. }) => {
                         // The passthrough backend forwards input it does not
                         // own a composition model for, so it hosts no TUI
@@ -9982,6 +9993,87 @@ impl HeadlessMirror {
             );
         }
         let _ = out.flush();
+    }
+}
+
+/// Receive the next message for a `tokio::select!` arm, and stop firing once
+/// the channel is closed.
+///
+/// `UnboundedReceiver::recv` answers `None` at once, and on every later call,
+/// when all its senders are gone. An arm that ignores `None` then wins every
+/// turn of the loop and spins a core while the session is quiet; the session
+/// file watcher's arm did exactly that. The channels routed through this keep
+/// a sender for the recorder's whole run today, so for them this is a guard
+/// against a sender being moved later. After the close this logs once, clears
+/// `open`, and waits forever, so the arm only ever yields `Some`.
+async fn recv_until_closed<T>(
+    rx: &mut mpsc::UnboundedReceiver<T>,
+    open: &mut bool,
+    channel: &'static str,
+) -> Option<T> {
+    if *open {
+        if let Some(message) = rx.recv().await {
+            return Some(message);
+        }
+        *open = false;
+        debug!(
+            channel,
+            "channel closed; the recorder stops receiving from it"
+        );
+    }
+    std::future::pending().await
+}
+
+#[cfg(test)]
+mod recv_until_closed_tests {
+    use super::*;
+
+    /// How many times a `select!` loop over a closed channel and a timer
+    /// that fires once, after `quiet`, turns before the timer fires.
+    async fn turns_while_quiet(guarded: bool, quiet: Duration) -> usize {
+        let (tx, mut rx) = mpsc::unbounded_channel::<u32>();
+        drop(tx);
+        let mut open = true;
+        let deadline = tokio::time::sleep(quiet);
+        tokio::pin!(deadline);
+        let mut turns = 0usize;
+        loop {
+            turns += 1;
+            if guarded {
+                tokio::select! {
+                    _ = &mut deadline => return turns,
+                    message = recv_until_closed(&mut rx, &mut open, "test") => {
+                        if let Some(_message) = message {}
+                    }
+                }
+            } else {
+                tokio::select! {
+                    _ = &mut deadline => return turns,
+                    message = rx.recv() => {
+                        if let Some(_message) = message {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// A closed channel's arm stops firing: the loop waits for its other arms
+    /// instead of spinning on `None`, the shape that held quiet recorders at
+    /// one to two cores.
+    #[tokio::test]
+    async fn a_closed_channel_does_not_spin_the_select_loop() {
+        let quiet = Duration::from_millis(100);
+        // The hazard this guards against: the plain arm wins every turn.
+        let spinning = turns_while_quiet(false, quiet).await;
+        assert!(
+            spinning > 100,
+            "a plain recv() arm on a closed channel turned {spinning} times"
+        );
+        let waiting = turns_while_quiet(true, quiet).await;
+        assert!(
+            waiting <= 3,
+            "recv_until_closed let the loop turn {waiting} times"
+        );
     }
 }
 
@@ -12052,6 +12144,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // every way out of this function.
     let mut live_mouse_mirror = MouseMirror::new();
     let _live_mouse_guard = LiveMouseMirrorGuard;
+    // Whether each channel the loop receives from still has a sender; see
+    // `recv_until_closed`.
+    let mut tm_inject_open = true;
+    let mut tm_answer_open = true;
+    let mut tm_signal_open = true;
+    let mut session_resize_open = true;
+    let mut silence_event_open = true;
+    let mut llm_request_event_open = true;
+    let mut cmdtrace_snapshot_open = true;
     loop {
         trace!("Main loop tick start");
 
@@ -12628,7 +12729,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 tui_injection.submit(std::time::Instant::now(), |bytes| session.write_input(bytes).is_ok());
             }
             // Handle injected bytes coming from task manager socket (e.g., ACP prompt injection)
-            injected = tm_inject_rx.recv() => {
+            injected = recv_until_closed(&mut tm_inject_rx, &mut tm_inject_open, "task manager inject") => {
                 if let Some((origin, bytes)) = injected {
                     debug!(
                         ?origin,
@@ -12648,14 +12749,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         origin,
                         &bytes,
                     );
-                } else {
-                    debug!("Task manager inject channel closed");
                 }
             }
             // M14 human path: a human answer delivered for the currently PARKED
             // native-TUI question. Routes through the question pipe's
             // deliver_answer (recognize → drive → confirm), not a raw PTY write.
-            answer = tm_answer_rx.recv() => {
+            answer = recv_until_closed(&mut tm_answer_rx, &mut tm_answer_open, "task manager answer") => {
                 if let Some(bytes) = answer {
                     // HD-AREQ2: the least ambiguous human signal the
                     // recorder has. A person answered a question this
@@ -12672,12 +12771,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             debug!("no parked native-TUI question for the human answer");
                         }
                     }
-                } else {
-                    debug!("Task manager answer channel closed");
                 }
             }
             // Stop/terminate signals coming from task manager (dashboard Stop button).
-            sig = tm_signal_rx.recv() => {
+            sig = recv_until_closed(&mut tm_signal_rx, &mut tm_signal_open, "task manager signal") => {
                 if let Some(sig) = sig {
                     debug!(sig, "Received signal request from task manager");
                     #[cfg(unix)]
@@ -12739,12 +12836,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             termination_deadline = None;
                         }
                     }
-                } else {
-                    debug!("Task manager signal channel closed");
                 }
             }
             // Resizes coming from follower session socket (passthrough mode)
-            resize = session_resize_rx.recv() => {
+            resize = recv_until_closed(&mut session_resize_rx, &mut session_resize_open, "follower resize") => {
                 if let Some((cols, rows)) = resize {
                     if let Err(e) = pty_control.resize(cols, rows) {
                         warn!(error = %e, cols, rows, "Failed to apply follower-driven resize");
@@ -12792,12 +12887,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             }
             // HD-AREQ2: a session-silence incident — a session fact, written
             // with the monitor's own tag and forwarded to the daemon.
-            silence_event = silence_event_rx.recv() => {
+            silence_event = recv_until_closed(&mut silence_event_rx, &mut silence_event_open, "silence event") => {
                 if let Some(event) = silence_event {
                     record_anti_halting_event(&session, &mut daemon_client, &mut agent_event_idx, event).await;
                 }
             }
-            llm_request_event = llm_request_event_rx.recv() => {
+            llm_request_event = recv_until_closed(&mut llm_request_event_rx, &mut llm_request_event_open, "LLM request event") => {
                 if let Some(event) = llm_request_event {
                     if let Err(error) = write_session_event_record(
                         &session,
@@ -12863,6 +12958,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         &mut daemon_client,
                         &ev,
                     ).await;
+                } else {
+                    // The watcher ended (stopped, drained, or failed closed on a
+                    // session it could not follow). Without clearing the
+                    // receiver this arm answers `None` on every turn and spins
+                    // the loop: the defect that held quiet `ah claude --resume`
+                    // recorders at one to two cores.
+                    debug!("session file watcher ended; the recorder stops receiving from it");
+                    session_file_event_rx = None;
                 }
             }
             // FM1: periodically flush fusion items whose correlation counterpart
@@ -13579,6 +13682,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // Process IPC snapshot commands
             ipc_cmd = ipc_rx.recv() => {
                 match ipc_cmd {
+                    Some(ah_recorder::ipc::IpcCommand::SubAgent { response_tx, .. }) => {
+                        // Sub-agent signals feed the activity tracker, which the native
+                        // recorder does not host; refuse rather than report a signal that
+                        // was never applied.
+                        let _ = response_tx.send(ah_recorder::ipc::Response::error(
+                            "the native recorder does not track sub-agents".to_string(),
+                        ));
+                    }
                     Some(ah_recorder::ipc::IpcCommand::Snapshot { snapshot_id, label, tool_use_id, response_tx }) => {
                         let ts_ns = ah_recorder::now_ns();
                         debug!("Processing snapshot notification: id={}, label={}, tool_use_id={:?}", snapshot_id, label, tool_use_id);
@@ -13707,7 +13818,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // Process shim-triggered snapshots (CommandEnd from command trace bridge).
             // Every top-level tool process exit detected by the interpose shim
             // triggers a filesystem snapshot here, making snapshots agent-agnostic.
-            cmdtrace_req = cmdtrace_snapshot_rx.recv() => {
+            cmdtrace_req = recv_until_closed(&mut cmdtrace_snapshot_rx, &mut cmdtrace_snapshot_open, "command-trace snapshot") => {
                 if let Some(req) = cmdtrace_req {
                     if process_cmdtrace_snapshot_request(
                         &mut session,
@@ -14155,6 +14266,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             recording_seek_rpc: None,
             earliest_buffered_byte: 0,
             backlog_floor_rx: None,
+            follower_updates_rx: None,
             // Post-record playback is not a joined shared session.
             live_session_event_rx: None,
             shared_view_banner: None,
@@ -17784,6 +17896,8 @@ mod daemon_session_client_migration_tests {
             acp_sock: None,
             task_manager_sock: Some(task_manager_sock.clone()),
             build: None,
+            commit: None,
+            log_file: None,
         };
         write_pid_file_atomic(&pid_file, &pid_contents)?;
 

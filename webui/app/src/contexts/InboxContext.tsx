@@ -23,6 +23,7 @@ import {
   createContext,
   createEffect,
   createSignal,
+  on,
   onCleanup,
   onMount,
   useContext,
@@ -37,7 +38,7 @@ import { apiClient } from '../lib/api';
 import { currentRequestScope } from '../state/live-store';
 import { SessionContext } from './SessionContext';
 
-interface InboxContextValue {
+export interface InboxContextValue {
   /** The server's order (re-read on every change). */
   items: () => readonly InboxItem[];
   /** The item on screen, if the operator is on an inbox item's page. */
@@ -49,6 +50,12 @@ interface InboxContextValue {
   /** Whether the operator arrived on this page through Prev / Next. */
   arrivedByNavigation: () => boolean;
   canNext: () => boolean;
+  /** The session Next would open, so its page can be kept warm (TDP-AREQ1). */
+  nextSessionId: () => string | null;
+  /** The session Prev / Next is opening, until the page reaches it. */
+  openingSessionId: () => string | null;
+  /** The session Prev would open. */
+  prevSessionId: () => string | null;
   canPrev: () => boolean;
   next: () => void;
   prev: () => void;
@@ -64,7 +71,7 @@ interface InboxContextValue {
   refresh: () => void;
 }
 
-const InboxContext = createContext<InboxContextValue>();
+export const InboxContext = createContext<InboxContextValue>();
 
 /** The page an item opens: its session's task-details page. */
 export function inboxItemPath(item: InboxItem): string {
@@ -117,6 +124,17 @@ function takePlace(): SavedPlace | null {
   }
 }
 
+/** Whether the last segment of `pathname` is the item `id` (as written in a URL, or decoded). */
+function namesItem(pathname: string, id: string): boolean {
+  const segment = pathname.replace(/\/+$/, '').split('/').pop() ?? '';
+  if (segment === encodeURIComponent(id)) return true;
+  try {
+    return decodeURIComponent(segment) === id;
+  } catch {
+    return false;
+  }
+}
+
 export function InboxProvider(props: { children: JSX.Element }) {
   // The session list, when the app has one: its changes re-read the order.
   // Without it (a shell rendered alone) the inbox still works on its own
@@ -150,7 +168,7 @@ export function InboxProvider(props: { children: JSX.Element }) {
   // Set at unmount: a refresh still in flight then arms no timer.
   let disposed = false;
   // The session Prev / Next is opening, until its page reports it.
-  let openingSession: string | null = null;
+  const [opening, setOpening] = createSignal<string | null>(null);
   const refresh = () => {
     if (isServer || disposed) return;
     if (pending) {
@@ -193,27 +211,33 @@ export function InboxProvider(props: { children: JSX.Element }) {
   // Off the task-details pages nothing is on screen. On them the page
   // reports the session it focuses ([`InboxContextValue.show`]): a task
   // route names a task, whose focused session the page resolves.
-  createEffect(() => {
-    // The operator went somewhere other than the page Prev / Next opened.
-    if (
-      openingSession !== null &&
-      !location.pathname.includes(encodeURIComponent(openingSession))
-    ) {
-      openingSession = null;
-    }
-    if (!location.pathname.startsWith('/tasks/') && navigator.currentSessionId() !== null) {
-      navigator.leave();
-      setNavigated(null);
-      changed();
-    }
-  });
+  // Only a change of the URL runs this (not a change of `opening`): pressing Next
+  // sets `opening` while the URL still names the old item, and clearing it then
+  // would drop the very page about to be shown (TDP-AREQ1).
+  createEffect(
+    on(
+      () => location.pathname,
+      pathname => {
+        const target = opening();
+        // The operator went somewhere other than the page Prev / Next opened.
+        if (target !== null && !namesItem(pathname, target)) {
+          setOpening(null);
+        }
+        if (!pathname.startsWith('/tasks/') && navigator.currentSessionId() !== null) {
+          navigator.leave();
+          setNavigated(null);
+          changed();
+        }
+      },
+    ),
+  );
 
   const show = (sessionId: string) => {
     // While Prev / Next opens a page, the page being left may still report
     // its session; only the target counts until the page reaches it.
-    if (openingSession !== null) {
-      if (sessionId !== openingSession) return;
-      openingSession = null;
+    if (opening() !== null) {
+      if (sessionId !== opening()) return;
+      setOpening(null);
     }
     if (sessionId === navigator.currentSessionId()) return;
     navigator.show(sessionId);
@@ -223,7 +247,7 @@ export function InboxProvider(props: { children: JSX.Element }) {
 
   const go = (item: InboxItem | null) => {
     if (!item) return;
-    openingSession = item.session.id;
+    setOpening(item.session.id);
     setNavigated(item.session.id);
     changed();
     const path = inboxItemPath(item);
@@ -270,6 +294,9 @@ export function InboxProvider(props: { children: JSX.Element }) {
     arrivedByNavigation: () =>
       read(() => navigated() !== null && navigated() === navigator.currentSessionId()),
     canNext: () => read(() => navigator.peekNext() !== null),
+    openingSessionId: () => opening(),
+    nextSessionId: () => read(() => navigator.peekNext()?.session.id ?? null),
+    prevSessionId: () => read(() => navigator.peekPrev()?.session.id ?? null),
     canPrev: () => read(() => navigator.canPrev()),
     next: () => go(navigator.next()),
     prev: () => go(navigator.prev()),

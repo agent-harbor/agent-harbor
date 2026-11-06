@@ -3524,6 +3524,11 @@ pub struct InboxItem {
     /// The session's warmth estimate, as on the session list.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_warmth: Option<SessionCacheWarmth>,
+    /// The connected server the item lives on, on a daemon that merges its
+    /// fleet's inboxes into its own (the `[servers.<name>]` name); absent for
+    /// the daemon's own items. The pair (`server`, `id`) identifies an item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
 }
 
 /// `GET /api/v1/inbox`: every item waiting for the operator, in order.
@@ -3540,6 +3545,23 @@ pub struct InboxResponse {
     /// when to fetch again without polling. Absent when nothing is timed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_change_at: Option<DateTime<Utc>>,
+    /// The connected servers whose inbox could not be read, on a daemon that
+    /// merges its fleet's inboxes into its own: their items are left out,
+    /// not answered (`specs/Inbox-Prioritization.md` § "A fleet's inbox
+    /// through the local daemon"). Empty on a server with no fleet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub degraded: Vec<InboxDegradedServer>,
+}
+
+/// A connected server missing from a merged inbox, and why.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct InboxDegradedServer {
+    /// The `[servers.<name>]` name.
+    pub server: String,
+    /// Why its inbox could not be read, credential-free.
+    pub reason: String,
 }
 
 /// Body of `PATCH /api/v1/sessions/{id}`: the session fields a client may
@@ -6476,6 +6498,55 @@ pub struct SessionGitCommitAttributedEvent {
     pub timestamp: u64,
 }
 
+/// Badge attribution: the blinded patch id of a commit that a
+/// [`SessionGitCommitAttributedEvent`] attributed, carried by
+/// [`SessionEvent::SessionGitCommitPatchId`].
+///
+/// Emitted right after the commit event it refines, and only for a commit
+/// that has a patch of its own. A reader that does not know this event still
+/// counts the commit, without the rebase/cherry-pick deduplication the patch
+/// id adds.
+//
+// A variant of its own, not a field of the commit event: runners send events
+// to the daemon as raw SSZ, and a build must decode what the previous fleet
+// pin's build writes and the reverse (specs/Live-Upgrades.md LU-AREQ7), so the
+// commit event keeps the layout it had before patch ids existed.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionGitCommitPatchIdEvent {
+    /// The session of the commit event this refines. UTF-8 encoded.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub session_id: Vec<u8>,
+    /// The commit event's `repo_fingerprint`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub repo_fingerprint: Vec<u8>,
+    /// The commit event's `commit_sha`.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub commit_sha: Vec<u8>,
+    /// The commit's blinded patch id, 64 lowercase hex chars:
+    /// `SHA256("ah-badge-patch-v1:" || git patch-id --stable)`. Stable across
+    /// a rebase or cherry-pick that leaves the change itself unchanged, so
+    /// the per-user ledger counts such a commit once.
+    #[serde(
+        serialize_with = "session_event_json::serialize_utf8",
+        deserialize_with = "session_event_json::deserialize_utf8"
+    )]
+    pub patch_id_sha256: Vec<u8>,
+    /// The commit event's `timestamp`.
+    pub timestamp: u64,
+}
+
 /// Badge attribution: a pull/merge request a session created, updated or
 /// merged through the forge CLI (`gh pr …`, `glab mr …`).
 #[derive(
@@ -6746,6 +6817,11 @@ pub enum SessionEvent {
     SessionRepoInventorySample(SessionRepoInventorySampleEvent),
     /// Badge attribution: a deep-research brief the session produced.
     SessionDeepResearchCompleted(SessionDeepResearchCompletedEvent),
+    /// Badge attribution: the patch id of the commit the preceding
+    /// `SessionGitCommitAttributed` named. Appended last so every earlier SSZ
+    /// union index is unchanged; a reader that does not know it drops it and
+    /// keeps the commit.
+    SessionGitCommitPatchId(SessionGitCommitPatchIdEvent),
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -6868,6 +6944,7 @@ impl SessionEvent {
             SessionEvent::SessionPullRequestAttributed(event) => event.timestamp,
             SessionEvent::SessionRepoInventorySample(event) => event.timestamp,
             SessionEvent::SessionDeepResearchCompleted(event) => event.timestamp,
+            SessionEvent::SessionGitCommitPatchId(event) => event.timestamp,
         }
     }
 
@@ -12774,10 +12851,37 @@ pub struct ExecutorSummaryResponse {
     pub available: usize,
     /// Per-OS breakdown of executor counts.
     pub by_os: HashMap<String, OsExecutorCount>,
+    /// On a daemon connected to other servers (`[servers.<name>]`,
+    /// Self-Hosted-Fleet §3.8), each one's own summary, by catalog name.
+    /// The counts above include every entry that has no `error`
+    /// (DAPP-AREQ3, `specs/Agent-Harbor-GUI.md`). Absent on a server
+    /// connected to no other.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub servers: Vec<FleetServerExecutorSummary>,
+}
+
+/// One connected server's executor summary, as the daemon relays it in
+/// [`ExecutorSummaryResponse::servers`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct FleetServerExecutorSummary {
+    /// The `[servers.<name>]` catalog name.
+    pub server: String,
+    /// Its executors (0 when it could not be asked).
+    pub total: usize,
+    /// Its executors available for tasks (0 when it could not be asked).
+    pub available: usize,
+    /// Its per-OS breakdown (empty when it could not be asked).
+    #[serde(default)]
+    pub by_os: HashMap<String, OsExecutorCount>,
+    /// Why the server could not be asked; its counts are then not included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Per-OS executor count for the summary badge.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 pub struct OsExecutorCount {
     /// Total executors registered for this OS.

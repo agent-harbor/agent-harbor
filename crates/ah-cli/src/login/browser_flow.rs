@@ -60,7 +60,7 @@ pub const BROWSER_CMD_ENV: &str = "AH_LOGIN_BROWSER_CMD";
 
 /// How long to wait for the browser to deliver the authorization code before
 /// giving up (and suggesting the device flow).
-const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
+pub(crate) const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Request body for `POST /api/v1/auth/token` (snake_case; matches the
 /// platform's `TokenRequest`).
@@ -154,9 +154,12 @@ fn open_default_browser(url: &str) -> Result<()> {
 
 /// The result of the loopback callback: the authorization code and the `state`
 /// the browser echoed back (validated against the one we sent).
-struct Callback {
-    code: String,
-    state: Option<String>,
+pub(crate) struct Callback {
+    pub(crate) code: String,
+    pub(crate) state: Option<String>,
+    /// Every query parameter of the callback, for providers that return more
+    /// than `code` and `state` (QuickBooks adds `realmId`, the company id).
+    pub(crate) params: std::collections::HashMap<String, String>,
 }
 
 /// Drive the Authorization-Code + PKCE browser flow against `base_url` to
@@ -216,7 +219,7 @@ fn build_authorize_url(base_url: &str, redirect_uri: &str, state: &str, challeng
 /// Accept a single loopback connection, parse the `GET /callback?…` request
 /// line, reply with a friendly close-this-window page, and return the parsed
 /// `code` + `state`.
-async fn accept_callback(listener: &TcpListener) -> Result<Callback> {
+pub(crate) async fn accept_callback(listener: &TcpListener) -> Result<Callback> {
     loop {
         let (mut stream, _peer) = listener.accept().await.context("accept loopback callback")?;
         let target = match read_request_target(&mut stream).await? {
@@ -267,7 +270,11 @@ async fn accept_callback(listener: &TcpListener) -> Result<Callback> {
                 )
                 .await
                 .ok();
-                return Ok(Callback { code, state });
+                return Ok(Callback {
+                    code,
+                    state,
+                    params,
+                });
             }
             _ => {
                 write_http_response(
@@ -402,7 +409,7 @@ fn parse_query(query: &str) -> std::collections::HashMap<String, String> {
 }
 
 /// RFC 3986 unreserved-set percent-encoding for query-parameter values.
-fn percent_encode(value: &str) -> String {
+pub(crate) fn percent_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for b in value.bytes() {
         match b {

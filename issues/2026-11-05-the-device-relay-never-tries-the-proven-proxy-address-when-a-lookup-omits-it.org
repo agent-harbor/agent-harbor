@@ -1,0 +1,285 @@
+#+TITLE: The device relay never tries the proxy's proven address when a lookup succeeds without it, and its refusals name the cause only in its own log
+
+* Issue
+  :PROPERTIES:
+  :status: in-progress (fixed by decision Q115 on branch relay-lookup-retry, except what * Fix lists as still open)
+  :recorded: 2026-11-05
+  :observed_in: a macOS device's =llm-api-proxy raw-tls-mitm-launch --remote-proxy https://<proxy-host>.local:18443 …= relay (=ah --version= 0.6.16, but the build carries the Q104 tunnel log and the Q112 dial, which the =v0.6.16= tag of 2026-10-22 has neither of, so its exact commit is not known); code read at agent-harbor @ f1836528b (agents)
+  :area: crates/llm-api-proxy/src/remote/relay_dial.rs, crates/llm-api-proxy/src/remote/relay.rs, crates/llm-api-proxy/src/remote/relay_log.rs, crates/llm-api-proxy/src/remote/transient.rs, crates/ah-cli/src/agent_launchers.rs (=request_capture_out_dir=), crates/llm-api-proxy/src/capture_dir.rs, crates/llm-api-proxy/src/remote/fd_limit.rs
+  :END:
+
+  A remote-mode Claude Code session on a macOS device answered every API
+  call with =ERR_PROXY_TUNNEL= for about three and a half hours, until the
+  session was restarted. The report that reached the proxy's owner blamed a
+  failed name lookup cached for the life of the relay, during a moment when
+  the device's system file table was full. The relay's own tunnel log shows
+  something else: the route to the proxy host failed, and afterwards the
+  lookups succeeded but answered without the address that had worked for
+  two days, so the relay never tried that address again, although it had
+  remembered it as proven. Whether that address was reachable during the
+  outage is not known. Several smaller
+  findings came out of the same evidence and are recorded here with it,
+  because they share the module, the spec section and the tests.
+
+* Expected
+
+  specs/Remote-LLM-Proxy-Launch.md § "Transient failures while the agent
+  runs (decision Q112)", *Rule* 2:
+
+  #+begin_quote
+  When a later lookup fails (an error, or no address), the relay dials the
+  remembered address instead. […] A lookup that succeeds is always used, so a
+  proxy that moved to a new address is followed.
+  #+end_quote
+
+  and its *Recovery* list: "The relay never needs a restart to recover".
+
+  The spec does not decide the case observed here, a lookup that succeeds
+  but returns only addresses that fail. Not specified. Proposed: when every
+  address of a successful lookup fails transiently and the remembered
+  address is not among them, the attempt also dials the remembered address
+  before it counts as failed. The handshake still verifies the URL's host
+  against the verified CA, so this changes the route only, as Rule 2 says
+  for a failed lookup. A lookup that succeeds stays preferred, so a proxy
+  that moved is still followed.
+
+  § "The relay's tunnel log (decision Q104)" for the end-of-session line:
+  =<host> (<code>) xK, …=, one entry per host and code. The order of the
+  entries and the error class are not specified.
+
+* Observed
+
+** The outage, from the tunnel logs (=relay-tunnels.jsonl=)
+
+   Read by the proxy's owner on the device; quoted here with the device's
+   addresses replaced: =<A>= is the IPv4 address on which the proxy had
+   been reached for two days, =<B>= a second IPv4 address of the proxy
+   host on another network, =<C>= its link-local IPv6 address.
+
+   - In a relay that is still running (another session on the same device),
+     at 16:44Z lookups timed out (5000 ms) or failed, and dials of =<A>= got
+     timeouts, =Host is down (os error 64)= and =No route to host=: the route
+     to the proxy host really failed then.
+   - From 16:45Z on, lookups *succeeded*, but answered =<B>= and =<C>= only.
+     Every dial of them failed with =EHOSTUNREACH=. =<A>= was not in the
+     answer, so it was never dialled. Refusals went on at a lower rate until
+     about 20:53Z, in every session on the device.
+   - In the session that was restarted, 255 tunnels were refused:
+     - *254* =remote_relay_proxy_unreachable=: =no connection to
+       <proxy-host>.local:18443 (<B> | <C>): No route to host (os error 65)
+       (retried 4 times …)=;
+     - *1* =remote_relay_proxy_lookup_failed=, at 17:04Z: the lookup failed
+       with "nodename nor servname provided", and the remembered =<A>= failed
+       with "Too many ope…". The detail is cut at the log's 256-character
+       field limit, so neither =EMFILE= nor =ENFILE= can be told apart, and
+       the retry note at the end of the detail is lost.
+   - At 17:18Z the device's system file table was full (=kern.num_files=
+     at its limit); it was back to under a quarter of it by 20:42Z.
+   - At 21:00Z =dscacheutil= on the device returned all three addresses, and
+     a fresh =nc= reached =<A>= and =<B>=.
+
+   So the file-table exhaustion explains one refusal of 255. The other 254
+   are the route outage. Whether the omitted =<A>= would have shortened it
+   is not known: it was not dialled after 16:45Z, and it was reachable
+   again at 21:00Z.
+
+** Gap 1: a successful lookup is used even when it omits the only working address
+
+   =Dialer::attempt= (=relay_dial.rs=) falls back to the remembered address
+   only when the lookup fails or returns no address. When it returns
+   addresses, it calls =connect_any(&addrs)= and returns its failure.
+   =connect_any= moves the remembered address to the front only "when a
+   lookup returns it among several". The module documentation says it
+   plainly: "A lookup that succeeds is always used". With =<A>= remembered
+   and the lookup answering =<B>= and =<C>=, every tunnel spent its
+   3.75 s budget on two unreachable addresses and was refused.
+
+** Gap 2: the exit summary orders a single refusal before 254, and gives no error class
+
+   The report quoted the relay's end-of-session line as =refused 255
+   request(s) the agent made: api.anthropic.com
+   (remote_relay_proxy_lookup_failed)=, which led to the lookup diagnosis.
+   The code does not print a single code for a host: =TunnelLog::record=
+   (=relay_log.rs=) tallies refusals by =(host, code)=, and
+   =TunnelLog::summary_line= prints every pair as =<host> (<code>) xK=,
+   tested by =the_file_holds_every_event_and_the_summary_only_refusals=.
+   This code has been unchanged since it was added in cb5bb7630 (only
+   reformatted in 878f2fab6), so any build with the Q112 codes would have
+   printed:
+
+   #+begin_example
+   … refused 255 request(s) the agent made: api.anthropic.com (remote_relay_proxy_lookup_failed) x1, api.anthropic.com (remote_relay_proxy_unreachable) x254; every tunnel is logged in …
+   #+end_example
+
+   The quoted line has no =xK= count, which every entry carries, so it was
+   abbreviated somewhere between the terminal and the report. The full line
+   was not preserved. Inferred from the code, not measured on the device.
+   The defect that does exist is that the entries are ordered by the
+   =BTreeMap= key, host then code, so =…_lookup_failed x1= comes before
+   =…_unreachable x254=, and a reader who takes the first entry gets the
+   cause of one refusal in 255. The line names no error class either (=No
+   route to host=, =Too many open files=), which would have pointed at the
+   route at once.
+
+** Gap 3: the agent is told only "the remote LLM proxy could not be reached"
+
+   =forward_to_remote= (=relay.rs=) answers a failed dial =502 Bad Gateway=
+   with the JSON body ={"error": "<code>", "message": "the remote LLM proxy
+   could not be reached"}= (=respond_with_headers=). The code is in the
+   body, but the cause and the retries (=DialError::detail=) are only in the
+   tunnel log and the =tracing= log. Claude Code 2.1.312 shows a =CONNECT=
+   refusal as =ERR_PROXY_TUNNEL= without the body (§ The relay's tunnel log),
+   so what the agent displays cannot be promised; the relay's own answer can
+   still name the cause.
+
+** Gap 4: =EMFILE=, =ENFILE= and =EHOSTDOWN= are refused at once
+
+   =transient::is_transient_io= matches =io::ErrorKind=. Rust 1.94.1 maps
+   =EMFILE= ("Too many open files"), =ENFILE= ("Too many open files in
+   system") and =EHOSTDOWN= ("Host is down") to =ErrorKind::Uncategorized=
+   (measured with =io::Error::from_raw_os_error(…).kind()= in the dev
+   shell), so a connection that fails with any of them is not repeated. That
+   is spec-conformant (Q103's list has none of them), so it is recorded as
+   a question, not a defect: a full file table and a host that is "down"
+   for a moment are as passing as a busy resource.
+
+** Unconfirmed: "the relay stays failed for the life of the process"
+
+   Not shown either way. Every surviving relay's agent was idle once the
+   cause cleared, so no tunnel was attempted after it. Read in the code at
+   f1836528b, nothing caches a failure: =Dialer::dial= looks the name up
+   again for every attempt, =remembered= changes only after a completed
+   handshake, its mutex recovers from poisoning, and the accept loop
+   (=Relay::run=) sleeps 50 ms after a failed =accept= (for example
+   =EMFILE=) and goes on. One mechanism is open: =system_lookup= runs
+   =tokio::net::lookup_host=, which holds a thread of tokio's blocking pool
+   (512 by default) for as long as =getaddrinfo= runs, and =LOOKUP_TIMEOUT=
+   abandons the future, not the thread. Lookups that never return could fill
+   the pool, after which every lookup times out and only the remembered
+   address serves. Not observed.
+
+** File descriptors: no leak seen
+
+   The two surviving relays on the device had 28 file descriptors each after
+   about 47 hours (by =lsof= type: 8 unix, 7 REG, 3 KQUEUE, 3 CHR, 1 IPv4,
+   1 NPOLICY, …). No test checks that a tunnel, refused or not, gives back
+   its descriptors. The device's per-process soft limit was 256 (=ulimit -n=;
+   hard limit unlimited), which the relay does not raise.
+
+** The capture directories above the session are readable by other users
+
+   On the device =$TMPDIR/agent-harbor/request-capture/= and
+   =$TMPDIR/agent-harbor/request-capture/claude/= are =drwxr-xr-x=, so any
+   local user can list the session ids under them; the session directories
+   are =0700= and their files =0600=. =request_capture_out_dir=
+   (=agent_launchers.rs=) builds the path, and =run_launch= (=relay.rs=)
+   creates it with =std::fs::create_dir_all=, which applies the umask to
+   every directory it creates. =open_private_append= (=relay_log.rs=)
+   tightens only the tunnel log's own directory. Q104 specifies "=0600= in a
+   directory made =0700=" for the session directory; for the directories
+   above it, not specified. Proposed: every directory the launcher or the
+   relay creates on that path is =0700=, and one of this user's that it
+   finds wider is tightened.
+
+   The tunnel log itself records no header: =TunnelEvent::json_line= writes
+   only =time=, =method=, =target=, =host=, =route=, =outcome=, =status=,
+   =code= and =detail=. A target keeps only host and port
+   (=loggable_target=). A detail is a dial error, an address, the proxy's
+   name, or a fixed sentence for a refusal of the proxy, and never the
+   =Proxy-Authorization= value the relay holds.
+
+* Reproduction
+
+  Host: any Linux host with the dev shell. The =Lookup= of =Dialer::with= is
+  injectable, and =relay.rs= already replaces it in
+  =dial_remembers_only_an_address_that_completed_a_verified_handshake=.
+
+  1. Gap 1: a =Dialer= whose remembered address is a loopback listener and
+     whose scripted lookup answers one closed loopback port. Observed: =dial=
+     fails with =remote_relay_proxy_unreachable= after its retries; the
+     listener is never connected to.
+  2. Gap 2: =TunnelLog::record= one =remote_relay_proxy_lookup_failed= and
+     254 =remote_relay_proxy_unreachable= for one host. Observed:
+     =summary_line= names the single one first.
+  3. Gap 3: any relay test that refuses a provider =CONNECT= for an
+     unreachable proxy; the body's =message= carries no cause.
+
+* Suggested tests
+
+  - Relay-level scenario: a lookup that fails with =ENFILE= / =EMFILE= and
+    connections that fail with =EHOSTUNREACH= for a period, tunnels refused
+    with the named cause, then the fault cleared and the next tunnel served
+    by the same relay with no restart.
+  - The same relay with a lookup that answers without the remembered
+    address, which is the only reachable one: the tunnel is served through
+    it.
+  - Many tunnels through the real relay (served, and each refusal kind,
+    including lookup timeouts), then the process's descriptor count back at
+    its baseline.
+
+* Fix
+
+  Decision Q115, specs/Remote-LLM-Proxy-Launch.md § "Refusals that say why,
+  and the address a lookup leaves out (decision Q115)", on branch
+  =relay-lookup-retry=:
+
+  - Gap 1: =Dialer::connect_answered= (=relay_dial.rs=) dials the
+    remembered address when every address of a successful lookup failed and
+    the answer left it out. The answer is still tried first, and the
+    handshake still verifies the URL's host. If the remembered address fails
+    too, the refusal is =remote_relay_proxy_unreachable= with both failures.
+  - Gap 2: refusals are tallied by host, code and /cause/ (the step and the
+    OS error class, no address). =TunnelLog::summary_line= names each host
+    once, most frequent refusal first, for example =api.anthropic.com: 254
+    remote_relay_proxy_unreachable (No route to host (EHOSTUNREACH)), 1
+    remote_relay_proxy_lookup_failed (…)=. The tunnel log's line has a
+    =cause= field, so a detail cut at 256 characters no longer loses the
+    class.
+  - Gap 3: the relay's =502= answer has the cause and the retries in its
+    =message=, for example =proxy unreachable: No route to host
+    (EHOSTUNREACH), retried 4 times= or =proxy lookup failed: Too many open
+    files in system (ENFILE); last working address: …=. What Claude Code
+    shows of it is not promised.
+  - Gap 4: =EHOSTDOWN=, =ENFILE= and =EMFILE= are transient
+    (=transient::is_transient_io=, shared with the launch's Q103 retries).
+  - Descriptors: no leak was found, and a test now pins that.
+    =the_relay_gives_back_every_descriptor_its_tunnels_open= runs 26 rounds
+    of every tunnel outcome through the real relay and checks that the
+    process's descriptor count returns to its baseline. The relay raises its
+    own soft =RLIMIT_NOFILE= to the hard limit, at most 10240 (macOS's
+    =OPEN_MAX=), and restores the original limit for the agent it starts
+    (=remote/fd_limit.rs=).
+  - Capture directories: =capture_dir::create_private_dir_all= creates every
+    missing directory =0700=. It also tightens the existing ones of this
+    user from =request-capture/= down to the session, through a descriptor
+    opened without following a link (=O_NOFOLLOW=, =fchmod=). It is used by the
+    relay, the local =raw-tls-mitm-launch= and =ah='s remote and capture
+    launches. =agent-harbor/= is left as it is. The tunnel log records no
+    header value, and a =cause= is built only from an error class or a fixed
+    sentence.
+
+  Each test above fails when its fix is reverted (mutations run on
+  2026-11-06).
+
+  *Still open, which is why this issue is not closed:*
+
+  - Whether a relay that is already running stays failed after the cause
+    clears has not been confirmed on a device. The relays that outlived the
+    outage had idle agents. In the code nothing caches a failure, and
+    =the_relay_names_a_lookup_and_route_outage_and_recovers_without_a_restart=
+    shows recovery in the same relay with an injected =ENFILE= / =EMFILE=
+    lookup and =EHOSTUNREACH= connects. The next device occurrence, with the
+    new =cause= field in =relay-tunnels.jsonl=, should settle it.
+  - The blocking-pool mechanism under "Unconfirmed" is neither reproduced
+    nor fixed. A =getaddrinfo= that never returns cannot be produced on
+    demand through the real resolver, and the injected lookup does not use
+    the blocking pool. Until it is reproduced it stays recorded here, not
+    fixed.
+
+* Related
+
+  - specs/Remote-LLM-Proxy-Launch.md § "Transient failures while the agent
+    runs (decision Q112)", § "Transient connection failures (decision
+    Q103)", § "The relay's tunnel log (decision Q104)".
+  - issues/2026-10-31-remote-mode-connect-retry-misses-credential-refresh-hanging-connects-and-recorded-launches.org
+    (the launch-time half of the same retry rules; not this relay path).

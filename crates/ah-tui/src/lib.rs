@@ -15,6 +15,7 @@ pub mod compositor;
 pub mod dashboard_loop;
 pub mod error;
 pub mod event;
+pub mod follower_updates;
 pub mod golden;
 pub mod inline_prompt;
 pub mod live_keys;

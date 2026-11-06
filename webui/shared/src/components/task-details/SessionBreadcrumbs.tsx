@@ -10,6 +10,7 @@
  * as a panel below the breadcrumbs, showing the full execution DAG.
  */
 
+import { Present } from '../common/Present';
 import { createSignal, For, onCleanup, onMount, Show, type JSX } from 'solid-js';
 import type { SessionInfo, SessionGraphData } from '../../viewmodel/session-breadcrumbs-vm.js';
 import { SessionGraph } from './SessionGraph.js';
@@ -33,7 +34,12 @@ export interface SiblingSession {
 }
 
 export interface SessionBreadcrumbsProps {
-  workspaceName: string;
+  /**
+   * The workspace crumb. Omit it (with `onWorkspaceClick`) where the page has
+   * another way back to the dashboard: the task details page has the
+   * hamburger menu, and shows only the task trail (TDP-AREQ2).
+   */
+  workspaceName?: string;
   sessionPath: SessionPathEntry[];
   /** All sessions for the SessionGraph dropdown. */
   sessions?: SessionInfo[];
@@ -42,7 +48,7 @@ export interface SessionBreadcrumbsProps {
   /** Currently active session ID. */
   currentSessionId?: string;
   onNavigate: (sessionId: string) => void;
-  onWorkspaceClick: () => void;
+  onWorkspaceClick?: () => void;
   /** When present, renders the live-agents pill at the breadcrumb tail. */
   activeAgents?: readonly ActiveAgent[];
   /** Id of the agent currently targeted by the bottom InstructionsCard. */
@@ -66,6 +72,7 @@ export interface SessionBreadcrumbsProps {
 function ChevronSeparator(): JSX.Element {
   return (
     <svg
+      data-testid="breadcrumb-separator"
       class="w-3 h-3 text-muted flex-shrink-0"
       fill="none"
       stroke="currentColor"
@@ -101,6 +108,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
     onCleanup(() => document.removeEventListener('mousedown', onMouseDown));
   });
 
+  const hasWorkspace = () => props.workspaceName !== undefined;
   const managerAgent = () => props.activeAgents?.find(a => a.role === 'manager');
   const leafAgents = () => props.activeAgents?.filter(a => a.role !== 'manager') ?? [];
 
@@ -111,26 +119,28 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
       data-testid="session-breadcrumbs"
     >
       {/* Workspace link */}
-      <button
-        onClick={e => {
-          e.stopPropagation();
-          props.onWorkspaceClick();
-        }}
-        class="flex min-w-0 flex-[1_1_8rem] items-center gap-1.5 rounded px-2 py-1 text-secondary transition-colors hover:bg-surface-hover hover:text-heading sm:flex-none"
-        title="Go to workspace"
-        aria-label="Go to workspace"
-        data-testid="workspace-link"
-      >
-        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-          <path
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            stroke-width="2"
-            d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
-          />
-        </svg>
-        <span class="min-w-0 truncate text-xs sm:max-w-[120px]">{props.workspaceName}</span>
-      </button>
+      <Show when={hasWorkspace()}>
+        <button
+          onClick={e => {
+            e.stopPropagation();
+            props.onWorkspaceClick?.();
+          }}
+          class="flex min-w-0 flex-[1_1_8rem] items-center gap-1.5 rounded px-2 py-1 text-secondary transition-colors hover:bg-surface-hover hover:text-heading sm:flex-none"
+          title="Go to workspace"
+          aria-label="Go to workspace"
+          data-testid="workspace-link"
+        >
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+            <path
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              stroke-width="2"
+              d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-6l-2-2H5a2 2 0 00-2 2z"
+            />
+          </svg>
+          <span class="min-w-0 truncate text-xs sm:max-w-[120px]">{props.workspaceName}</span>
+        </button>
+      </Show>
 
       {/* Session path breadcrumbs (truncate middle for deep paths) */}
       <For
@@ -159,7 +169,10 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
 
           return (
             <>
-              <ChevronSeparator />
+              {/* The first segment follows the workspace crumb; without one nothing leads it. */}
+              <Show when={hasWorkspace() || index() > 0}>
+                <ChevronSeparator />
+              </Show>
 
               {/* Ellipsis placeholder */}
               <Show when={isEllipsis()}>
@@ -290,7 +303,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
             )}
           </For>
 
-          <Show when={managerAgent()}>
+          <Present when={managerAgent()}>
             {mgr => (
               <div
                 ref={el => {
@@ -358,7 +371,7 @@ export function SessionBreadcrumbs(props: SessionBreadcrumbsProps): JSX.Element 
                 </Show>
               </div>
             )}
-          </Show>
+          </Present>
         </div>
       </Show>
     </nav>

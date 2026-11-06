@@ -1223,6 +1223,8 @@ mod tests {
             acp_sock: None,
             task_manager_sock: Some(directory.path().join("task-manager.sock")),
             build: None,
+            commit: None,
+            log_file: None,
         };
         crate::pidfile::write_pid_file_atomic(&pid_file, &published).expect("publish");
         assert_eq!(
@@ -1543,6 +1545,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1614,6 +1618,8 @@ mod tests {
                             acp_sock: None,
                             task_manager_sock: None,
                             build: None,
+                            commit: None,
+                            log_file: None,
                         },
                     )?;
                     Ok(())
@@ -1682,6 +1688,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");
@@ -1774,6 +1782,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1813,6 +1823,8 @@ mod tests {
                         acp_sock: None,
                         task_manager_sock: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -1860,6 +1872,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1899,6 +1913,8 @@ mod tests {
                         acp_sock: None,
                         task_manager_sock: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -1948,6 +1964,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1989,6 +2007,8 @@ mod tests {
                         acp_sock: None,
                         task_manager_sock: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -2043,6 +2063,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -2082,6 +2104,8 @@ mod tests {
                         acp_sock: None,
                         task_manager_sock: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -2136,6 +2160,8 @@ mod tests {
                 acp_sock: None,
                 task_manager_sock: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -2175,6 +2201,8 @@ mod tests {
                         acp_sock: None,
                         task_manager_sock: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())

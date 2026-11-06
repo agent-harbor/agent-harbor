@@ -28,6 +28,11 @@ import { SudoApprovalVM } from '~/viewmodel/sudo-approval-vm';
 import type { ResolveSudoApprovalRequest, SudoApproval } from '@agent-harbor/rest-client';
 
 export interface UseSudoApprovalsOptions {
+  /**
+   * The REST client. Defaults to the app's; the task details page passes its
+   * services' client (WTA-AREQ4) so a story or a test can supply a fake.
+   */
+  api?: typeof apiClient;
   /** The session whose broker pending-approval stream we surface. */
   sessionId: Accessor<string | undefined>;
   /**
@@ -72,12 +77,13 @@ export interface UseSudoApprovalsResult {
 const DEFAULT_POLL_MS = 2_000;
 
 export function useSudoApprovals(opts: UseSudoApprovalsOptions): UseSudoApprovalsResult {
+  const api = opts.api ?? apiClient;
   const pollMs = opts.pollMs ?? DEFAULT_POLL_MS;
 
   const fetcher =
     opts.fetcher ??
     (async (sessionId: string): Promise<SudoApproval[]> => {
-      const resp = await apiClient.listSudoApprovals(sessionId);
+      const resp = await api.listSudoApprovals(sessionId);
       return resp.items;
     });
 
@@ -88,7 +94,7 @@ export function useSudoApprovals(opts: UseSudoApprovalsOptions): UseSudoApproval
       requestId: number,
       request: ResolveSudoApprovalRequest,
     ): Promise<boolean> => {
-      const resp = await apiClient.resolveSudoApproval(sessionId, requestId, request);
+      const resp = await api.resolveSudoApproval(sessionId, requestId, request);
       return resp.resolved;
     });
 

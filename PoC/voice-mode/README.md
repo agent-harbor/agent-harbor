@@ -55,6 +55,10 @@ Start it with `brain/run.sh` before any of the conversational prototypes.
 - Hosts are named `<host>.home.arpa`, never `<host>.local` (about 1 s per
   connection, `speech/README.md`). `check_fleet.py` checks that no `.local`
   default or old proxy host is left and that every dev shell enters.
+- API keys are never kept in the repository or a file. The Gemini key for
+  the cloud talker is sealed in the macOS login Keychain by
+  `just voice-gemini-key-setup` and handed to a run by
+  `keys/with-gemini-key` (`keys/README.md`).
 - Models and virtual environments live under
   `~/.cache/agent-harbor/voice-poc/`, never in the repository.
 - Each prototype's README says what to listen for and reports what was

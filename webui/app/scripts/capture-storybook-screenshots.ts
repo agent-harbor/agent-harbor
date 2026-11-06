@@ -11,6 +11,8 @@
  *
  * Options:
  *   --view <name>       Capture only this view group
+ *   --story <id>        Capture only this story id (repeatable; with --view,
+ *                       only the ids inside that group)
  *   --size <name>       Capture only this viewport size (wide|desktop|tablet|mobile)
  *   --storybook-url     Storybook URL (default: http://localhost:6006)
  *   --output-dir        Output directory (default: screenshots/)
@@ -62,6 +64,7 @@ interface ViewGroup {
  */
 function parseArgs(argv: string[]): {
   view?: string;
+  stories: string[];
   size?: string;
   storybookUrl: string;
   outputDir: string;
@@ -75,12 +78,18 @@ function parseArgs(argv: string[]): {
   let outputDir = resolve(__dirname, '../screenshots');
   let list = false;
   let themes: string[] = [];
+  const stories: string[] = [];
 
   for (let i = 0; i < args.length; i++) {
     switch (args[i]) {
       case '--view':
         view = args[++i];
         break;
+      case '--story': {
+        const id = args[++i];
+        if (id) stories.push(id);
+        break;
+      }
       case '--size':
         size = args[++i];
         break;
@@ -117,6 +126,7 @@ function parseArgs(argv: string[]): {
 
   return {
     ...(view !== undefined ? { view } : {}),
+    stories,
     ...(size !== undefined ? { size } : {}),
     storybookUrl,
     outputDir,
@@ -269,11 +279,27 @@ async function main(): Promise<void> {
   }
 
   // Determine which groups and sizes to capture
-  const targetGroups = opts.view ? { [opts.view]: viewGroups[opts.view]! } : viewGroups;
+  let targetGroups: Record<string, ViewGroup> = opts.view
+    ? { [opts.view]: viewGroups[opts.view]! }
+    : viewGroups;
+  if (opts.stories.length > 0) {
+    const wanted = new Set(opts.stories);
+    targetGroups = Object.fromEntries(
+      Object.entries(targetGroups)
+        .map(([k, g]) => [k, { ...g, storyIds: g.storyIds.filter(id => wanted.has(id)) }] as const)
+        .filter(([, g]) => g.storyIds.length > 0),
+    );
+    const found = new Set(Object.values(targetGroups).flatMap(g => g.storyIds));
+    const missing = opts.stories.filter(id => !found.has(id));
+    if (missing.length > 0) {
+      console.error(`Unknown story id(s): ${missing.join(', ')}`);
+      process.exit(1);
+    }
+  }
   const targetSizes = opts.size ? { [opts.size]: SIZES[opts.size]! } : SIZES;
 
   // Clean output directory on full regeneration (no filters)
-  if (!opts.view && !opts.size && existsSync(opts.outputDir)) {
+  if (!opts.view && !opts.size && opts.stories.length === 0 && existsSync(opts.outputDir)) {
     console.log(`Cleaning output directory: ${opts.outputDir}`);
     rmSync(opts.outputDir, { recursive: true });
   }

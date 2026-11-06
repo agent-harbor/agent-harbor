@@ -289,8 +289,10 @@ the host it runs on and the tmux window name it was launched as, with any
 `@manager`. This is the `host:window` slug agents quote
 (`nixos-ci-bare-002:hub-session-identity@agent-upgrades`). The hub reports
 it as the session's `handle`; a session launched without a name has none. The
-hub-session-identity work owns the handle. This requirement says what the
-terminal does with one.
+hub-session-identity work owns the handle, and
+[WebUI-PRD.md WSID-AREQ1](WebUI-PRD.md#wsid-areq1-a-session-shows-its-hostname-handle-the-one-agents-quote-statusproposed)
+says where the WebUI shows it. This requirement says what the terminal does
+with one.
 
 - **Shape.** A handle token is a host, then `:`, then a name:
   - **Host:** 1–253 letters, digits, `-`, `_` and `.`, starting with a

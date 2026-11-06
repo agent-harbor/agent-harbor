@@ -513,7 +513,8 @@ prek-watched *args:
 # Match the lint job in .github/workflows/ci.yml
 ci-lint:
     yarn install
-    {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} run --all-files
+    SKIP=clippy {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} run --all-files
+    {{PRECOMMIT_CMD}} {{PRECOMMIT_CONFIG}} run --all-files --hook-stage pre-push clippy-workspace
     # Note: Test catalog linting requires nightly Rust for rustdoc JSON generation.
     # Run `just ci-lint-test-catalog` separately if you have nightly toolchain available.
     # This is intentionally not integrated into the main ci-lint to avoid CI failures
@@ -1170,6 +1171,17 @@ test-rust-package-focused pkg *args: clean-ci-skipped-tests
 [positional-arguments]
 test-live-upgrades-viewer *args: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-cli --features attach-tui-seam --profile single -E "binary(live_upgrades_m3)" '"$({{quote-args}})"
+
+# Live-Upgrades LU-AREQ7: what lets a build run beside the previous fleet
+# pin's, in both directions, through a daemon hand-over and its rollback. The
+# SessionEvent SSZ golden bytes (the pinned build's bytes decode here, and this
+# build writes them), the decoders of older layouts, and the migration runner
+# opening a database a newer build migrated (class `ahead`). Run on every pin
+# candidate before the pin is cut (specs/Live-Upgrades.md § Fleet Procedure).
+[doc("Run the cross-pin compatibility checks a pin candidate must pass (LU-AREQ7)")]
+[positional-arguments]
+test-pin-compatibility *args: clean-ci-skipped-tests
+    "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p ah-rest-api-contract -p ah-core -p ah-db-migrations -p ah-local-db --profile single -E "binary(session_event_wire_golden) | binary(awaiting_input_kind_lu_m5) | binary(awaiting_input_mixed_build) | binary(commit_patch_id_mixed_build) | binary(newer_build_database) | (package(ah-db-migrations) & test(/newer_build/))" '"$({{quote-args}})"
 
 # Plugin Framework X10: the complete `ah-plugin-host` package — its unit tests
 # and the integration tests the generic `--lib` shard never runs — except the
@@ -2249,6 +2261,23 @@ test-appimage-linux-post-takeover-rollback-upgrade:
 # Download and validate local voice model caches.
 voice-models *args:
     python3 "{{root-dir}}/scripts/provision-voice-local-models.py" {{args}}
+
+# Get a Gemini API key for the voice PoC's cloud talker (VMP-M8), verify it
+# and seal it in the macOS login Keychain, where
+# PoC/voice-mode/keys/with-gemini-key reads it for the bench. Two routes:
+# `gcloud services api-keys create` (shows the account and project and asks
+# first) or Google AI Studio's key page; see PoC/voice-mode/keys/README.md.
+# The operator runs it from a terminal: the key is read with hidden input.
+#
+# A shebang recipe, so it bypasses `set shell` (scripts/nix-env.sh) on
+# purpose: it needs only bash, curl, /usr/bin/security and the operator's
+# own gcloud, and entering the repository's dev shell could start a long
+# Nix build before the operator is even asked anything.
+[doc("Get, verify and seal the voice PoC's Gemini API key (VMP-M8)")]
+[positional-arguments]
+voice-gemini-key-setup *args:
+    #!/usr/bin/env bash
+    exec "{{root-dir}}/PoC/voice-mode/keys/gemini-key-setup" "$@"
 
 # Generate sample WAVs for configured local TTS backends.
 voice-samples config="configs/voice/local-models.toml" output-dir=".ah/voice-samples" *args:
@@ -4443,10 +4472,10 @@ webui-check:
 electron-install:
     yarn workspace agent-harbor-gui install
 
-# Generate Electron app icons from source assets
+# Generate every app-icon asset (Electron, Linux sizes, favicons) from the
+# master in scripts/app_icon/master.json (BSG-AREQ1 in Brand-Style-Guide.md).
 electron-generate-icons:
-    @echo "Generating Electron app icons..."
-    nix-shell -p imagemagick librsvg --run "./scripts/generate-electron-icons.sh"
+    cd "{{root-dir}}" && python3 -m scripts.app_icon.generate
 
 # Build Node.js mock server for Electron integration tests
 # The electron test fixture spawns this server for mock mode testing
@@ -4716,6 +4745,14 @@ test-publish-release-workflow-contract:
 test-release-channel-ancestry-contract:
     @bash "{{root-dir}}/tests/release-channel-ancestry-contract-test"
 
+# BPP-M2j (temporary): release.yml's three Linux arm64 jobs print the memory,
+# cgroup and kernel-log facts of a failed Yarn install only after it fails,
+# without changing the job's result
+# (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org).
+# Executes the step's script with failing and working stubbed tools.
+test-arm64-yarn-failure-diagnostics-contract:
+    @bash "{{root-dir}}/tests/arm64-yarn-failure-diagnostics-contract-test"
+
 # DBISO-M5: the migration gates of specs/Database-Promotion-Gates.md in
 # synthetic repositories: the range check of the promotion gate (renumber,
 # edit, deletion, back-dated addition, collisions, recomputed manifest lines,
@@ -4777,6 +4814,17 @@ test-nix-package-channel:
 # Real portable release selector, committed-source checks and Cargo closures.
 test-electron-linux-release-channels:
     @python3 "{{root-dir}}/tests/electron_linux_release_channels.py"
+
+# Every release recipe builds, and refuses to package without, the preloads and
+# renderers the Electron windows load. `--contract-only` skips the real build.
+[positional-arguments]
+test-electron-build-outputs *args:
+    @python3 "{{root-dir}}/tests/electron_build_outputs_test.py" "$@"
+
+# Release outputs stay GC-rooted until copied. Uses the real Nix store with a
+# handful of tiny fixture paths.
+test-nix-gc-roots:
+    @python3 "{{root-dir}}/tests/nix_gc_roots_test.py"
 
 # Keep ah-cli's compile-time macOS launchd unit inside the filtered Nix
 # workspace source without admitting the whole packaging tree.
@@ -8022,10 +8070,10 @@ build-electron-linux-x64: electron-build-webui build-cli-linux-x64
     @echo "Swapping in portable musl-static CLI binaries for the Electron bundle..."
     just stage-electron-linux-portable-cli-x64
     @echo "Compiling Electron main process and preload scripts..."
-    # build:libs first: the main process bundles @agent-harbor/webui-shared
-    # (and its @agent-harbor/rest-client import), which resolve through their
-    # package `exports` to dist/ — absent on a fresh checkout.
-    cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
+    # build:dev is the complete build every release target runs: the shared
+    # libraries first (the main process bundles @agent-harbor/webui-shared), then
+    # the main process, both preloads and the onboarding and Health renderers.
+    cd electron-app && yarn generate-build-info && yarn build:dev
     # Explicit formats keep CLI architecture selection authoritative; a bare
     # --linux lets the YAML target list re-add every configured architecture.
     cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage deb rpm --x64
@@ -8045,10 +8093,10 @@ stage-electron-linux-portable-cli-x64 *args:
 build-electron-linux-arm64: electron-build-webui build-cli-linux-arm64
     @echo "Building Electron app for Linux arm64 (AppImage, deb, rpm)..."
     @echo "Compiling Electron main process and preload scripts..."
-    # build:libs first: the main process bundles @agent-harbor/webui-shared
-    # (and its @agent-harbor/rest-client import), which resolve through their
-    # package `exports` to dist/ — absent on a fresh checkout.
-    cd electron-app && yarn generate-build-info && yarn build:libs && yarn vite build
+    # build:dev is the complete build every release target runs: the shared
+    # libraries first (the main process bundles @agent-harbor/webui-shared), then
+    # the main process, both preloads and the onboarding and Health renderers.
+    cd electron-app && yarn generate-build-info && yarn build:dev
     cd electron-app && USE_SYSTEM_7ZA=true USE_SYSTEM_FPM=true USE_SYSTEM_MKSQUASHFS=true yarn electron-builder --publish never --linux AppImage deb rpm --arm64
     @echo "Linux arm64 packages built in electron-app/release/"
 
@@ -8191,7 +8239,9 @@ build-ai-agents-darwin:
     fi; \
     echo "Building AI agent binaries for macOS ($TRIPLE) via Nix..."; \
     echo "Building ai-coding-agents package..."; \
-    if ! NIX_OUT=$({{nix}} build .#ai-coding-agents --print-out-paths --no-link); then \
+    source "{{root-dir}}/scripts/lib/nix-gc-roots.sh"; \
+    ah_nix_gc_roots_begin; \
+    if ! NIX_OUT=$(ah_nix_build_rooted ai-coding-agents .#ai-coding-agents); then \
         echo "Error: nix build .#ai-coding-agents failed"; \
         exit 1; \
     elif [ -z "$NIX_OUT" ]; then \
@@ -8357,12 +8407,18 @@ build-sandbox-tools-darwin:
     fi
     @echo "Building portable sandbox-tools for macOS..."
     @mkdir -p nix-out/sandbox-tools
-    @SANDBOX_TOOLS_PATH=$({{nix}} build .#sandbox-tools-portable --print-out-paths --no-link) && \
-        echo "Copying sandbox-tools from $SANDBOX_TOOLS_PATH..." && \
-        chmod -R u+w nix-out/sandbox-tools 2>/dev/null || true && \
-        rm -rf nix-out/sandbox-tools/* && \
-        cp -r "$SANDBOX_TOOLS_PATH/bin" nix-out/sandbox-tools/ && \
-        cp -r "$SANDBOX_TOOLS_PATH/lib" nix-out/sandbox-tools/ 2>/dev/null || mkdir -p nix-out/sandbox-tools/lib
+    @source "{{root-dir}}/scripts/lib/nix-gc-roots.sh"; \
+        ah_nix_gc_roots_begin; \
+        SANDBOX_TOOLS_PATH=$(ah_nix_build_rooted sandbox-tools-portable .#sandbox-tools-portable); \
+        echo "Copying sandbox-tools from $SANDBOX_TOOLS_PATH..."; \
+        chmod -R u+w nix-out/sandbox-tools 2>/dev/null || true; \
+        rm -rf nix-out/sandbox-tools/*; \
+        cp -r "$SANDBOX_TOOLS_PATH/bin" nix-out/sandbox-tools/; \
+        if [ -d "$SANDBOX_TOOLS_PATH/lib" ]; then \
+            cp -r "$SANDBOX_TOOLS_PATH/lib" nix-out/sandbox-tools/; \
+        else \
+            mkdir -p nix-out/sandbox-tools/lib; \
+        fi
     @echo "Portable sandbox-tools ready in nix-out/sandbox-tools/"
 
 # Build the portable ONNX Runtime dylib closure for the macOS app bundle.
@@ -8380,11 +8436,13 @@ build-onnxruntime-portable-darwin:
     fi
     @echo "Building portable ONNX Runtime dylib closure for macOS..."
     @mkdir -p nix-out/onnxruntime
-    @ORT_PORTABLE_PATH=$({{nix}} build .#onnxruntime-portable --print-out-paths --no-link) && \
-        echo "Copying onnxruntime closure from $ORT_PORTABLE_PATH..." && \
-        chmod -R u+w nix-out/onnxruntime 2>/dev/null || true && \
-        rm -rf nix-out/onnxruntime/* && \
-        cp -r "$ORT_PORTABLE_PATH/lib" nix-out/onnxruntime/ && \
+    @source "{{root-dir}}/scripts/lib/nix-gc-roots.sh"; \
+        ah_nix_gc_roots_begin; \
+        ORT_PORTABLE_PATH=$(ah_nix_build_rooted onnxruntime-portable .#onnxruntime-portable); \
+        echo "Copying onnxruntime closure from $ORT_PORTABLE_PATH..."; \
+        chmod -R u+w nix-out/onnxruntime 2>/dev/null || true; \
+        rm -rf nix-out/onnxruntime/*; \
+        cp -r "$ORT_PORTABLE_PATH/lib" nix-out/onnxruntime/; \
         chmod -R u+w nix-out/onnxruntime/lib
     @echo "Portable onnxruntime ready in nix-out/onnxruntime/lib ($(ls -1 nix-out/onnxruntime/lib | wc -l | tr -d ' ') dylibs)"
 

@@ -248,6 +248,7 @@ export type {
   ProvisionExecutorRequest,
   // Executor types (M12)
   OsExecutorCount,
+  FleetServerExecutorSummary,
   ExecutorSummaryResponse,
   // Fleet availability types (M12.3)
   OsAvailability,

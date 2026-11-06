@@ -1,7 +1,8 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! The provider's client for the integration host's `provider.sock`.
+//! The provider's client for the integration host's `provider.sock` (on
+//! Windows, its provider pipe).
 //!
 //! This is deliberately the *provider* side only. The protocol's consent
 //! operations (session creation, intent capture, approval, rejection,
@@ -374,13 +375,73 @@ impl<S: Read + Write> ProviderClient<S> {
     }
 }
 
+/// The stream a provider reaches the host over: a Unix domain socket, or
+/// on Windows a named pipe (spec §"Encoding and transport" and §"The
+/// Windows transport").
 #[cfg(unix)]
-impl ProviderClient<std::os::unix::net::UnixStream> {
-    /// Connect to the host's provider socket
-    /// (`$XDG_RUNTIME_DIR/reproos-agent/provider.sock` on ReproOS).
+pub type HostStream = std::os::unix::net::UnixStream;
+/// The stream a provider reaches the host over: a Unix domain socket, or
+/// on Windows a named pipe (spec §"Encoding and transport" and §"The
+/// Windows transport").
+#[cfg(windows)]
+pub type HostStream = std::fs::File;
+
+/// Connect to the host channel at `path`: the provider socket
+/// (`$XDG_RUNTIME_DIR/reproos-agent/provider.sock` on ReproOS) or, on
+/// Windows, the provider pipe (`\\.\pipe\reproos-agent-<SID>-<nonce>-provider`)
+/// that `REPROOS_AGENT_SOCKET` names.
+#[cfg(unix)]
+pub fn connect_host(path: impl AsRef<std::path::Path>) -> std::io::Result<HostStream> {
+    std::os::unix::net::UnixStream::connect(path)
+}
+
+/// `SECURITY_IDENTIFICATION`: the host may identify this client and can
+/// never act as it (spec §"The Windows transport"; `CreateFileW`'s
+/// `dwFlagsAndAttributes`, https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-createfilew).
+#[cfg(windows)]
+pub const SECURITY_IDENTIFICATION: u32 = 1 << 16;
+
+/// How long [`connect_host`] waits for a free pipe instance.
+#[cfg(windows)]
+pub const PIPE_BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Connect to the host channel at `path`: the provider socket
+/// (`$XDG_RUNTIME_DIR/reproos-agent/provider.sock` on ReproOS) or, on
+/// Windows, the provider pipe (`\\.\pipe\reproos-agent-<SID>-<nonce>-provider`)
+/// that `REPROOS_AGENT_SOCKET` names.
+///
+/// On Windows the pipe is opened at identification level
+/// (`security_qos_flags` also sets `SECURITY_SQOS_PRESENT`), which is the
+/// level the host requires. The host keeps an unconnected instance ready
+/// after each connection, so `ERROR_PIPE_BUSY` is only the moment between
+/// the two and is retried for at most [`PIPE_BUSY_WAIT`].
+#[cfg(windows)]
+pub fn connect_host(path: impl AsRef<std::path::Path>) -> std::io::Result<HostStream> {
+    use std::os::windows::fs::OpenOptionsExt;
+    /// winerror.h `ERROR_PIPE_BUSY`.
+    const ERROR_PIPE_BUSY: i32 = 231;
+    let deadline = std::time::Instant::now() + PIPE_BUSY_WAIT;
+    loop {
+        match std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(path.as_ref())
+        {
+            Err(e)
+                if e.raw_os_error() == Some(ERROR_PIPE_BUSY)
+                    && std::time::Instant::now() < deadline =>
+            {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
+impl ProviderClient<HostStream> {
+    /// Connect to the host's provider channel (see [`connect_host`]).
     pub fn connect(path: impl AsRef<std::path::Path>) -> std::io::Result<Self> {
-        Ok(Self::from_stream(std::os::unix::net::UnixStream::connect(
-            path,
-        )?))
+        Ok(Self::from_stream(connect_host(path)?))
     }
 }

@@ -1,4 +1,4 @@
-3633
+3677
 "Fran\xE7ois"
 "fa\xE7ade"
 AAAAC
@@ -85,6 +85,7 @@ Bmin
 Bnewer
 Bootability
 Bosa
+Botfarm
 Bowser
 Brauner
 Breakpoint
@@ -95,6 +96,7 @@ Btrfs
 Buildroot
 Busyloop
 Bxxxx
+Byobu
 CAPBSET
 CBOR
 CCPA
@@ -212,6 +214,7 @@ ECONNREFUSED
 EDQUOT
 EEXIST
 EFGH
+EHOSTDOWN
 EHOSTUNREACH
 EINTR
 EINVAL
@@ -453,6 +456,7 @@ MVVM
 MaZiqc
 Macchiato
 Madaan
+Magnus
 Maildir
 Mailpit
 Mailspring
@@ -476,6 +480,7 @@ Miri
 Misordering
 Mitaka
 Moam
+Mochi
 Mockall
 Modelcontextprotocol
 Monospace
@@ -516,6 +521,7 @@ NTSTATUS
 NVRAM
 NXDOMAIN
 NXTHDR
+Nagle
 NetBSD
 NetBird
 Netavark
@@ -688,6 +694,7 @@ SETFL
 SETLK
 SETMASK
 SETPCAP
+SETPW
 SHASUMS
 SHORTBSDINFO
 SHOWNORMAL
@@ -730,6 +737,7 @@ STONITH
 SUIDSGID
 SVID
 SVIDs
+SVSB
 SWAYSOCK
 SZOMB
 Sandboxed
@@ -790,6 +798,7 @@ TIOCLINUX
 TIOCSCTTY
 TIOCSTI
 TIOCSWINSZ
+TLINK
 TOCTOU
 TOIP
 TOTP
@@ -799,6 +808,7 @@ TRACEEXEC
 TRACEME
 TRUNC
 TSAN
+TSIZE
 TSVECTOR
 TTFB
 TTFP
@@ -884,6 +894,7 @@ WCAG
 WCAP
 WCTP
 WDAG
+WDASH
 WEBAUTH
 WEXITED
 WEXITSTATUS
@@ -897,6 +908,7 @@ WNOWAIT
 WRONLY
 WSAEACCES
 WSAEPROVIDERFAILEDINIT
+WSIGN
 WSIM
 WTERMSIG
 WUNTRACED
@@ -915,6 +927,7 @@ Workstreams
 Worktrees
 XFAIL
 XOAUTH
+XOFF
 XPOST
 XTIMES
 Xcodegen
@@ -932,6 +945,7 @@ Zameer
 Zaqar
 Zulip
 Zuzu
+abduco
 abuf
 accctrl
 accelerants
@@ -983,6 +997,7 @@ aiohttp
 aiohttps
 aiplatform
 aiserver
+ajix
 alertmanager
 alertname
 aligninig
@@ -1092,7 +1107,9 @@ backpressured
 backstore
 backstores
 backtab
+bannabe
 baprs
+bartram
 basebackup
 basedir
 baselined
@@ -1165,6 +1182,7 @@ bunx
 bursty
 businessaicode
 busyloop
+buttram
 bwrap
 byteorder
 bytestreams
@@ -1174,6 +1192,7 @@ calcsize
 callchain
 callsite
 callsites
+calster
 camelCase
 campplus
 cand
@@ -1198,6 +1217,7 @@ cdrkit
 cdrom
 cdylib
 cdylibs
+celine
 centralised
 cestef
 cfdkim
@@ -1412,7 +1432,9 @@ delaycompress
 delegatable
 deletability
 demuxed
+denib
 dentry
+denub
 depfile
 descheduled
 deserialize
@@ -1502,6 +1524,7 @@ drwxrwxr
 dryrun
 dscl
 dspeaker
+dtach
 dtolnay
 dtruss
 dualui
@@ -1623,6 +1646,7 @@ fdinfo
 fdopendir
 fdtype
 fediverse
+femi
 fenix
 fetchurl
 fflags
@@ -1909,6 +1933,7 @@ interprocess
 intptr
 intr
 ints
+inventivehq
 invokable
 invtsc
 ioctl
@@ -2018,6 +2043,7 @@ learnprompting
 leijun
 lgetxattr
 lgwin
+lhex
 libadwaita
 libagentharborfs
 libah
@@ -2104,11 +2130,14 @@ localstack
 localstripe
 lockdown
 lockfiles
+lockie
+locky
 loginwindow
 lookback
 losetup
 lowerdir
 lowio
+lowkey
 lremovexattr
 lrodata
 lscp
@@ -2130,6 +2159,7 @@ mailserver
 maint
 makecache
 malloc
+maltimer
 managername
 mangen
 manpages
@@ -2192,6 +2222,8 @@ misframing
 misorder
 misroute
 missingok
+mizzah
+mizzor
 mkcp
 mkdirat
 mkfifo
@@ -2410,6 +2442,7 @@ ocid
 ocpus
 octocrab
 ofid
+ofius
 oftc
 ogsr
 ogue
@@ -2768,6 +2801,7 @@ renameat
 renameatx
 renamex
 renderable
+reowned
 reparent
 reparented
 reparenting
@@ -2901,6 +2935,7 @@ securebits
 securityd
 seedable
 selftest
+selina
 semop
 semtimedop
 semwait
@@ -3016,6 +3051,7 @@ splittable
 sqlalchemy
 sqlx
 squashfs
+sres
 srwxr
 srwxrwx
 sshconfig
@@ -3147,6 +3183,8 @@ tabnew
 tagid
 tagname
 tagxref
+taicho
+taichou
 tailnet
 tailscale
 tailscaled
@@ -3170,6 +3208,7 @@ tdir
 teardown
 teardowns
 telco
+telos
 teloxide
 tempfail
 tempfile
@@ -3213,6 +3252,7 @@ tini
 tinyirc
 titanet
 titlebar
+tlink
 tlnp
 tlsv
 tmpa
@@ -3239,6 +3279,7 @@ tpmdev
 tpmrm
 tpmstate
 tqdm
+tracecheck
 tracee
 tracefs
 tracepoint
@@ -3554,6 +3595,8 @@ wkhwhzsxsa
 wmctrl
 wmedia
 wmkdir
+wokey
+woolba
 wopen
 workdirs
 worklist
@@ -3625,6 +3668,7 @@ zfsutils
 zhao
 zhipu
 zipformer
+ziphyr
 zmouse
 zombifying
 zram

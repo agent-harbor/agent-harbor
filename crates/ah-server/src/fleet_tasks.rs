@@ -15,8 +15,8 @@
 
 use ah_rest_api_contract::Session;
 use ah_rest_api_contract::{
-    CreateTaskRequest, CreateTaskResponse, ExecutorInventory, FleetServer, ProblemDetails,
-    SessionOrigin,
+    CreateTaskRequest, CreateTaskResponse, ExecutorInventory, ExecutorSummaryResponse, FleetServer,
+    InboxResponse, ProblemDetails, SessionOrigin,
 };
 use ah_rest_client::{RestClient, RestClientError};
 use ah_rest_server::fleet_upstream::{
@@ -119,6 +119,24 @@ impl UpstreamBroker {
             .map_err(|error| upstream_error(server, error))
     }
 
+    /// `server`'s own executor summary (its `GET /api/v1/executors/summary`).
+    pub async fn fleet_executor_summary(
+        &self,
+        server: &str,
+    ) -> Result<ExecutorSummaryResponse, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .get_executor_summary()
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
+    /// `server`'s inbox (its `GET /api/v1/inbox`).
+    pub async fn fleet_inbox(&self, server: &str) -> Result<InboxResponse, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client.get_inbox().await.map_err(|error| upstream_error(server, error))
+    }
+
     /// Create `request` on `server` (its `POST /api/v1/tasks`).
     pub async fn create_fleet_task(
         &self,
@@ -199,12 +217,23 @@ impl FleetUpstream for UpstreamBroker {
         self.fleet_executors(server).await
     }
 
+    async fn executor_summary(
+        &self,
+        server: &str,
+    ) -> Result<ExecutorSummaryResponse, FleetUpstreamError> {
+        self.fleet_executor_summary(server).await
+    }
+
     async fn create_task(
         &self,
         server: &str,
         request: &CreateTaskRequest,
     ) -> Result<CreateTaskResponse, FleetUpstreamError> {
         self.create_fleet_task(server, request).await
+    }
+
+    async fn inbox(&self, server: &str) -> Result<InboxResponse, FleetUpstreamError> {
+        self.fleet_inbox(server).await
     }
 
     fn sessions(&self) -> Vec<FleetSession> {

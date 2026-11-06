@@ -7,7 +7,7 @@
 //! allowing the Electron GUI to use the same backend as the CLI wizard.
 
 use crate::{ServerError, ServerResult, config::DeploymentMode, state::AppState};
-use ah_core::onboard::{DetectedBrowserProfile, OnboardingState, UserSelections};
+use ah_core::onboard::{CredentialSource, DetectedBrowserProfile, OnboardingState, UserSelections};
 use axum::extract::{Json, State};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -107,6 +107,11 @@ pub struct AgentInfo {
     pub installed: bool,
     /// Whether the agent is authenticated
     pub authenticated: bool,
+    /// Whether the credential is already held by Agent Harbor (vault or registry)
+    pub already_synced: bool,
+    /// Provenance of the agent credential
+    #[schema(value_type = String)]
+    pub credential_source: CredentialSource,
     /// Path to agent config (if available)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
@@ -491,6 +496,8 @@ pub async fn get_status(
             name: a.id.clone(),
             installed: a.available,
             authenticated: a.authenticated,
+            already_synced: a.already_synced,
+            credential_source: a.credential_source,
             config_path: None, // TODO: Add config_path to DetectedAgent
         })
         .collect();
@@ -924,6 +931,7 @@ mod tests {
             services: vec![ServiceCookieStatus {
                 service: "ChatGPT".to_string(),
                 has_cookies: true,
+                already_synced: false,
             }],
         }
     }

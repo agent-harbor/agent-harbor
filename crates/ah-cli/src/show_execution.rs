@@ -151,6 +151,29 @@ pub struct FollowerOptions {
     /// frame and desynchronize the session for good; routing every frame
     /// through the one task makes that unrepresentable.
     pub control_rx: Option<tokio::sync::mpsc::UnboundedReceiver<FollowerToServer>>,
+    /// Where the agent's terminal size is reported, from each
+    /// [`ServerToFollower::Resize`] (a snapshot starts with one), in order with
+    /// the output written to stdout: the report is made after the output that
+    /// precedes it was written, and before the output after it. `None` for
+    /// consumers that draw into a terminal whose size is not theirs to set.
+    pub resize_sink: Option<ResizeSink>,
+}
+
+/// A callback taking the agent's terminal size `(cols, rows)`
+/// ([`FollowerOptions::resize_sink`]).
+#[derive(Clone)]
+pub struct ResizeSink(Arc<dyn Fn(u16, u16) + Send + Sync>);
+
+impl ResizeSink {
+    pub fn new(report: impl Fn(u16, u16) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(report))
+    }
+}
+
+impl std::fmt::Debug for ResizeSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResizeSink")
+    }
 }
 
 impl Default for FollowerOptions {
@@ -163,6 +186,7 @@ impl Default for FollowerOptions {
             backlog_floor_tx: None,
             exit_status_tx: None,
             control_rx: None,
+            resize_sink: None,
         }
     }
 }
@@ -327,6 +351,7 @@ where
     let reader_echo = predictive_echo.clone();
     let reader_floor_tx = options.backlog_floor_tx.clone();
     let reader_exit_tx = options.exit_status_tx.clone();
+    let reader_resize_sink = options.resize_sink.clone();
     let mut reader_task = tokio::spawn(async move {
         for frame in buffered_frames {
             if handle_server_frame(
@@ -336,6 +361,7 @@ where
                 clock_origin,
                 &reader_floor_tx,
                 &reader_exit_tx,
+                &reader_resize_sink,
             )
             .await
             {
@@ -351,6 +377,7 @@ where
                 clock_origin,
                 &reader_floor_tx,
                 &reader_exit_tx,
+                &reader_resize_sink,
             )
             .await
             {
@@ -460,6 +487,7 @@ async fn handle_server_frame<O>(
     clock_origin: StdInstant,
     backlog_floor_tx: &Option<crossbeam_channel::Sender<u64>>,
     exit_status_tx: &Option<crossbeam_channel::Sender<u32>>,
+    resize_sink: &Option<ResizeSink>,
 ) -> bool
 where
     O: AsyncWrite + Unpin + Send + 'static,
@@ -485,6 +513,9 @@ where
         }
         ServerToFollower::Resize { cols, rows } => {
             debug!(cols, rows, "session socket resize");
+            if let Some(sink) = resize_sink {
+                (sink.0)(cols, rows);
+            }
             false
         }
         ServerToFollower::CommandChunk(chunk) => {

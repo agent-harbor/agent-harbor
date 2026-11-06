@@ -1,0 +1,308 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ *
+ * TDP-AREQ1 (specs/WebUI-Task-Details-Page.md): "when I click the Next button,
+ * this is an immediate change (just something in the DOM gets hidden and
+ * another thing gets unhidden)" (operator, 2026-11-05).
+ *
+ * The production route is rendered over fake services with an inbox whose
+ * selector names a next item. The test asserts that the next item's page is
+ * already in the DOM, hidden and inert; that choosing Next makes no request
+ * and builds no page, it only flips which wrapper is visible; and that a
+ * warm page does nothing a person could notice: no window shortcuts, no
+ * "seen" mark for the inbox.
+ *
+ * Mocks: the services (fixtures; counted so the click path can be proven free
+ * of requests), the memory router, and a stub inbox context (its real
+ * navigator is covered by inbox-vm.test.ts). The pages themselves are real.
+ */
+
+import { cleanup, render, screen, waitFor } from '@solidjs/testing-library';
+import { MemoryRouter, Route, createMemoryHistory, useParams } from '@solidjs/router';
+import { Suspense, createSignal } from 'solid-js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { InboxContext, type InboxContextValue } from '../../contexts/InboxContext';
+import TaskDetailsRoute from '../../routes/(app)/tasks/[id]';
+import { StorybookProviders } from '../../stories/MockProviders';
+import {
+  createMockTaskDetailsServices,
+  defaultTaskDetailsFixture,
+} from '../../stories/pages/task-details-mock-services';
+import { TaskDetailsServicesProvider } from '../task-details/services-context';
+import type { TaskDetailsServices } from '../task-details/services';
+
+afterEach(() => {
+  cleanup();
+  fixture = baseFixture;
+});
+
+const baseFixture = defaultTaskDetailsFixture();
+let fixture = baseFixture;
+const SHOWN = fixture.taskId;
+const NEXT = 'task-next';
+
+/** The services, with every REST call counted by method name. */
+function countedServices(navigated: string[]): { services: TaskDetailsServices; calls: string[] } {
+  const base = createMockTaskDetailsServices(fixture, navigated);
+  const calls: string[] = [];
+  const api = new Proxy(base.api, {
+    get(target, property, receiver) {
+      const value = Reflect.get(target, property, receiver) as unknown;
+      if (typeof property !== 'string' || typeof value !== 'function') return value;
+      return (...args: unknown[]) => {
+        calls.push(property);
+        return (value as (...a: unknown[]) => unknown)(...args);
+      };
+    },
+  });
+  return { services: { ...base, api }, calls };
+}
+
+function stubInbox(
+  shows: string[],
+  neighbours: {
+    next: () => string | null;
+    prev: () => string | null;
+    opening: () => string | null;
+  },
+): InboxContextValue {
+  return {
+    items: () => [],
+    current: () => null,
+    itemFor: () => null,
+    position: () => null,
+    arrivedByNavigation: () => false,
+    canNext: () => true,
+    canPrev: () => false,
+    next: () => undefined,
+    prev: () => undefined,
+    open: () => undefined,
+    show: id => {
+      shows.push(id);
+    },
+    serverNow: () => Date.now(),
+    setPriority: async (_id, priority) => priority,
+    refresh: () => undefined,
+    nextSessionId: neighbours.next,
+    openingSessionId: neighbours.opening,
+    prevSessionId: neighbours.prev,
+  } as InboxContextValue;
+}
+
+async function renderRoute(options: { q?: string } = {}) {
+  const navigated: string[] = [];
+  const shows: string[] = [];
+  const { services: counted, calls } = countedServices(navigated);
+  // The sessions list store is app-wide: record every read any page asks of it.
+  const listReads: Array<Record<string, unknown>> = [];
+  const services: TaskDetailsServices = {
+    ...counted,
+    sessionList: {
+      ...counted.sessionList,
+      refresh: (params, ...rest) => {
+        listReads.push({ ...(params as Record<string, unknown>) });
+        return counted.sessionList.refresh(params, ...rest);
+      },
+    },
+  };
+  const [nextId, setNextId] = createSignal<string | null>(NEXT);
+  const [prevId, setPrevId] = createSignal<string | null>(null);
+  const [openingId, setOpeningId] = createSignal<string | null>(null);
+  // What the real inbox does when Next is pressed: it says it is opening the
+  // item and moves its answers on, and the route follows.
+  const pressNext = () => {
+    setOpeningId(NEXT);
+    setPrevId(SHOWN);
+    setNextId(null);
+  };
+  const history = createMemoryHistory();
+  history.set({ value: `/tasks/${SHOWN}` });
+  render(() => (
+    <StorybookProviders>
+      <InboxContext.Provider
+        value={stubInbox(shows, { next: nextId, prev: prevId, opening: openingId })}
+      >
+        <MemoryRouter history={history}>
+          <Route
+            path="/tasks/:id"
+            component={() => {
+              // The live services read the route id from the router; so does this one.
+              const params = useParams();
+              return (
+                <TaskDetailsServicesProvider
+                  services={{
+                    ...services,
+                    router: {
+                      ...services.router,
+                      routeId: () => params['id'],
+                      searchParams: () => (options.q ? { q: options.q } : {}),
+                    },
+                  }}
+                >
+                  <TaskDetailsRoute />
+                </TaskDetailsServicesProvider>
+              );
+            }}
+          />
+        </MemoryRouter>
+      </InboxContext.Provider>
+    </StorybookProviders>
+  ));
+  await waitFor(() => expect(screen.getAllByTestId('warm-item')).toHaveLength(2));
+  // Settled: both pages read what they need.
+  await waitFor(() =>
+    expect(screen.getAllByTestId('task-details-activity-panel')[0]?.textContent).toContain(
+      'OAuth2',
+    ),
+  );
+  return { history, navigated, shows, calls, listReads, pressNext };
+}
+
+const item = (id: string) =>
+  screen.getAllByTestId('warm-item').find(el => el.getAttribute('data-session-id') === id)!;
+
+describe('task details: the next item is warm', () => {
+  it('tdp_areq1_the_next_page_is_in_the_dom_hidden_and_inert_while_the_shown_one_is_visible', async () => {
+    await renderRoute();
+    const shown = item(SHOWN);
+    const warm = item(NEXT);
+    expect(shown.hasAttribute('hidden')).toBe(false);
+    expect(shown.hasAttribute('inert')).toBe(false);
+    expect(warm.hasAttribute('hidden')).toBe(true);
+    expect(warm.hasAttribute('inert')).toBe(true);
+    expect(warm.getAttribute('aria-hidden')).toBe('true');
+    // The warm page is a whole page, not a placeholder.
+    expect(warm.querySelector('[data-testid="task-details"]')).not.toBeNull();
+  });
+
+  it('tdp_areq12_a_warm_page_never_rewrites_the_shared_sessions_list_query', async () => {
+    const { listReads } = await renderRoute({ q: 'oauth' });
+    // Every read of the shared store after the pages settled is the shown page's query.
+    await waitFor(() => expect(listReads.length).toBeGreaterThan(0));
+    expect(listReads.at(-1)).toMatchObject({ q: expect.stringContaining('oauth') });
+    for (const read of listReads)
+      expect(read).toMatchObject({ q: expect.stringContaining('oauth') });
+  });
+
+  it('tdp_areq1_choosing_next_only_flips_visibility_and_builds_and_requests_nothing', async () => {
+    const { history, calls, pressNext } = await renderRoute();
+    const warm = item(NEXT);
+    const shownBefore = item(SHOWN);
+    const callsBefore = calls.length;
+
+    pressNext();
+    history.set({ value: `/tasks/${NEXT}` });
+
+    // The very same elements swap roles (no page was built).
+    await waitFor(() => expect(warm.hasAttribute('hidden')).toBe(false));
+    expect(item(NEXT)).toBe(warm);
+    expect(item(SHOWN)).toBe(shownBefore);
+    expect(warm.hasAttribute('hidden')).toBe(false);
+    expect(warm.hasAttribute('inert')).toBe(false);
+    expect(warm.getAttribute('aria-hidden')).toBeNull();
+    expect(shownBefore.hasAttribute('hidden')).toBe(true);
+    expect(shownBefore.hasAttribute('inert')).toBe(true);
+    // ...and nothing was requested on the click path.
+    expect(calls.length).toBe(callsBefore);
+    // The page that was left stays warm: it is the new Prev.
+    expect(screen.getAllByTestId('warm-item').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('tdp_areq1_a_warm_page_binds_no_window_shortcuts', async () => {
+    const { navigated } = await renderRoute();
+    // Esc leaves the task page: once, by the shown page, not once per page.
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    expect(navigated).toEqual(['/']);
+  });
+
+  it('tdp_areq1_a_warm_page_records_no_seen_mark_only_the_shown_page_does', async () => {
+    const { history, shows } = await renderRoute();
+    // One mark, though two pages are mounted (the fake answers every id with one session).
+    expect(shows).toHaveLength(1);
+    history.set({ value: `/tasks/${NEXT}` });
+    await waitFor(() => expect(shows).toHaveLength(2));
+  });
+
+  it('tdp_areq1_a_warm_page_has_its_terminal_attached_so_the_switch_finds_it_live', async () => {
+    // The viewer's remembered view is the terminal, so every page opens on it.
+    fixture = { ...baseFixture, centerView: 'terminal' };
+    const { history, pressNext } = await renderRoute();
+    // Both pages mounted their terminal: the warm one is already following.
+    await waitFor(() => expect(screen.queryAllByTestId('center-view-terminal')).toHaveLength(2));
+    const warmTerminal = item(NEXT).querySelector('[data-testid="center-view-terminal"]')!;
+    pressNext();
+    history.set({ value: `/tasks/${NEXT}` });
+    await waitFor(() => expect(item(NEXT).hasAttribute('hidden')).toBe(false));
+    // Showing it kept the very same terminal element: nothing was rebuilt.
+    expect(item(NEXT).querySelector('[data-testid="center-view-terminal"]')).toBe(warmTerminal);
+  });
+
+  it('tdp_areq1_a_page_far_from_the_inbox_is_not_kept_after_the_operator_leaves_it', async () => {
+    const { history } = await renderRoute();
+    history.set({ value: '/tasks/elsewhere' });
+    await waitFor(() => expect(screen.queryByTestId('task-details')).not.toBeNull());
+    const ids = screen.getAllByTestId('warm-item').map(el => el.getAttribute('data-session-id'));
+    expect(ids).not.toContain(SHOWN);
+    expect(ids).toContain('elsewhere');
+    expect(ids).toContain(NEXT);
+    vi.restoreAllMocks();
+  });
+});
+
+describe('task details: a page that is still loading never blanks the app', () => {
+  it('tdp_areq1_a_loading_page_suspends_its_own_boundary_not_the_apps_root', async () => {
+    // The app root is `<Suspense>{children}</Suspense>` with no fallback (app.tsx):
+    // a resource that registers with it removes the whole app from the screen
+    // until it settles. Each page's resources must register with that page's own
+    // boundary instead, so a page that is loading shows its own loading view and
+    // every other page stays on screen. Found by the real-browser check of Next:
+    // the whole body was empty for a moment after the click.
+    const base = createMockTaskDetailsServices(fixture);
+    const api = new Proxy(base.api, {
+      get(target, property, receiver) {
+        if (property === 'getSession') {
+          // A read that has not answered yet: the page is loading.
+          return () => new Promise(() => undefined);
+        }
+        return Reflect.get(target, property, receiver);
+      },
+    });
+    const history = createMemoryHistory();
+    history.set({ value: `/tasks/${SHOWN}` });
+    render(() => (
+      <StorybookProviders>
+        <Suspense fallback={<div data-testid="root-fallback" />}>
+          <TaskDetailsServicesProvider services={{ ...base, api }}>
+            <MemoryRouter history={history}>
+              <Route
+                path="/tasks/:id"
+                component={() => {
+                  const params = useParams();
+                  return (
+                    <TaskDetailsServicesProvider
+                      services={{
+                        ...base,
+                        api,
+                        router: { ...base.router, routeId: () => params['id'] },
+                      }}
+                    >
+                      <TaskDetailsRoute />
+                    </TaskDetailsServicesProvider>
+                  );
+                }}
+              />
+            </MemoryRouter>
+          </TaskDetailsServicesProvider>
+        </Suspense>
+      </StorybookProviders>
+    ));
+    await new Promise(resolve => setTimeout(resolve, 400));
+    expect(screen.queryByTestId('root-fallback'), 'the app root did not suspend').toBeNull();
+    expect(
+      screen.queryByTestId('task-details-loading'),
+      "the page's own loading view",
+    ).not.toBeNull();
+  });
+});

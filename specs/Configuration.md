@@ -1046,6 +1046,7 @@ Examples:
 - `enrollment.workspace-roots`: array of strings (absolute paths; default: unset) — the directories an enrolled executor serves hosted session workspaces from: a hosted workspace root, and an `ExecuteAgent` `cwd`, is served only inside one of them, and never when it is, is inside, or contains one of the daemon's own directories ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations), "Workspace roots"). Unset, the executor serves the home of the account its agent sessions run as (`/home/agent` for the built-in account; the user's home for a user's own daemon, whose sessions run as that user; nothing for a service daemon whose sessions' identities are resolved per session: a Windows service, or a Unix one with neither `agent-session-user` nor the `agent` account) and its default agent workspace — never the directory holding every user's home, which on a multi-user executor would let one session's operations reach another user's. An empty array serves only the default agent workspace; a relative entry is logged and ignored. Read from the host's own layers (system, user, environment), never a workspace's. `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list) overrides it for the daemon process; the NixOS module's `services.agent-harbor.enrollment-daemon.workspaceRoots` sets that variable for the unit.
 - `ui-default`: string — back-compat alias for `ui`.
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
+- `terminal-local-echo`: `boolean` (default `true`) — WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Off in read-only views, recorded replays and ended sessions whatever the value. A viewer can also turn it off in the panel for that browser only. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2). Delivery to the browser is an open question there.
 - `editor`: string — editor command.
 - `log-level`: string — log level (see also the [Logging keys](#logging-keys)).
 - `service-base-url`: string — WebUI/REST fetch base URL (also `[sharing].share-base-url` fallback).
@@ -1544,6 +1545,43 @@ time-to-prepare-draft = "1m"       # when the draft is prepared, from the item e
 time-to-answer = "10m"             # when an auto-answer category is answered for the operator
 drafter = "campaign-manager"       # campaign-manager | fresh-agent
 ```
+
+### `[voice.desktop]` Section: the Manager's name
+
+☐ Planned (approved 2026-11-03 by Zahary Karadjov, Manager naming decisions
+MN-Q1, MN-Q8 and MN-Q10;
+[Voice-Channel.md → Configuration](Voice-Channel.md#manager-name-configuration)).
+This section defines the value names only. Like every other setting, each can
+be stored in any writable scope, and the scope is the user's choice: the user
+scope names the Manager of every workspace that does not set its own, and the
+repo scope (shared with the repository's other users) or the repo-user scope
+(personal) of a workspace root names that workspace's Manager.
+
+```toml
+[voice.desktop]
+# leader = "Vega"       # example only: set when the user names the Manager; no default
+leader_suffix = ""      # optional word required after the name; default empty
+```
+
+- `voice.desktop.leader`: string, no default — the Manager's name, the word
+  that opens an always-on utterance (for example, a user who named the Manager
+  Vega says `Vega, run the tests`). Unset, the Manager has no name and
+  always-on listening does not run for that workspace; while no workspace has
+  a name, switching `background.always-on-voice` on is refused with
+  `NoManagerName` (MN-Q14, decided 2026-11-04 by Zahary Karadjov). It is written
+  by the onboarding step, by Settings → Voice, by hand, or, in the user scope,
+  by `ah onboard --manager-name <NAME>` for a script (MN-Q15, decided
+  2026-11-04 by Zahary Karadjov; that it writes the user scope awaits the
+  operator's review).
+  No built-in value takes its place: `Harbor` is not a default. Two workspaces
+  may not resolve to the same name
+  ([Voice-Channel.md → How the listener learns every name](Voice-Channel.md#how-the-listener-learns-every-name)).
+- `voice.desktop.leader_suffix`: string, default empty — a word the listener
+  requires after the name (`please` makes the phrase `Vega, please …`).
+- `background.always-on-voice`: boolean, default `false` — always-on listening.
+  It is a resident mode: onboarding, the tray item and Settings switch it with
+  `set_mode(ResidentMode::AlwaysOnVoice, …)`
+  ([User-Onboarding.md → Data Structures](User-Onboarding.md#data-structures)).
 
 ### `[inbox]` Section
 

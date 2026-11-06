@@ -25,6 +25,7 @@
  * do with it (debouncing, the URL, the REST request).
  */
 
+import { Present } from '../common/Present';
 import { For, Show, createMemo, createSignal, createUniqueId, type JSX } from 'solid-js';
 
 import {
@@ -279,7 +280,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
             class="absolute top-full right-0 left-0 z-30 mt-1 overflow-hidden rounded-lg border border-bdr bg-surface-elevated shadow-lg"
             data-testid="history-completion-popup"
           >
-            <Show when={shownError()}>
+            <Present when={shownError()}>
               {error => (
                 <div
                   class="border-b border-bdr-subtle px-2.5 py-1.5 text-[11px] text-status-error"
@@ -288,7 +289,7 @@ export function HistorySearch(props: HistorySearchProps): JSX.Element {
                   {error().message}
                 </div>
               )}
-            </Show>
+            </Present>
             <ul
               id={listboxId}
               role="listbox"

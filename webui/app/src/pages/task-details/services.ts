@@ -16,7 +16,6 @@ import type { Accessor } from 'solid-js';
 
 import type { apiClient } from '../../lib/api.js';
 import type { PlatformCapabilities } from '../../contexts/PlatformContext';
-import type { BreadcrumbItem } from '../../contexts/BreadcrumbContext';
 import type { StepUpRequirement } from '../../lib/data-access';
 import type { CenterView } from '../../viewmodel/center-view-vm';
 import type { HistoryFacets } from '@agent-harbor/webui-shared/lib/history-completion';
@@ -70,6 +69,5 @@ export interface TaskDetailsServices {
   terminalLinkDirectory: SessionLinkDirectoryStore;
   preferences: PreferencesService;
   router: RouterService;
-  breadcrumbs: { set(crumbs: BreadcrumbItem[]): void };
   platform: { capabilities: Accessor<PlatformCapabilities> };
 }

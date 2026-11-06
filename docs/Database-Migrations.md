@@ -224,6 +224,11 @@ modified`). Changing a statement, keyword, literal or identifier of a
    [fixture tests](../specs/Database-Promotion-Gates.md#fixture-tests) prove
    it: earlier releases must open and use what your migration produced, and
    every earlier release's data must still be readable.
+   The same holds on `agents` between fleet pins, which no gate proves: a
+   failed daemon hand-over gives the database back to the previous pin's
+   build, which opens it as class `ahead`
+   ([Live-Upgrades.md](../specs/Live-Upgrades.md) LU-AREQ7). Down
+   migrations are never run for a rollback.
 9. **The build embeds what the tree has (DBISO-AREQ11).** `build.rs` of each
    crate that embeds migrations tracks its migration roots, so adding a file
    rebuilds the crate. `ah health` prints the embedded head and set digest;

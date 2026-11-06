@@ -16,7 +16,7 @@ import { FleetLaunchNotices } from './FleetLaunchNotices';
 import { TaskFeedHeader } from './TaskFeedHeader';
 import { TaskFeedDraftsSection } from './draft/TaskFeedDraftsSection';
 import { TaskFeedSessionsSection } from './session/TaskFeedSessionsSection';
-import { TaskFeedTasksSection } from './task/TaskFeedTasksSection';
+import { TaskFeedTasksSection, taskSessionIds } from './task/TaskFeedTasksSection';
 
 type TaskFeedProps = {
   draftTasks?: DraftTask[];
@@ -181,10 +181,6 @@ export const TaskFeed = (props: TaskFeedProps) => {
         {announcementText()}
       </div>
 
-      <TaskFeedHeader
-        {...(props.initialSessions ? { initialSessions: props.initialSessions } : {})}
-      />
-
       <section
         class="flex-1 overflow-y-auto"
         role="region"
@@ -215,12 +211,21 @@ export const TaskFeed = (props: TaskFeedProps) => {
             {...(props.repositoryCatalog ? { repositoryCatalog: props.repositoryCatalog } : {})}
           />
 
+          {/* The filters sit between the drafts and the sessions they filter, as in
+              the reviewed design (the Pages/Dashboard story). */}
+          <TaskFeedHeader
+            {...(props.initialSessions ? { initialSessions: props.initialSessions } : {})}
+          />
+
           <Show
             when={(props.initialTasks?.tasks.length ?? 0) > 0}
             fallback={<TaskFeedSessionsSection initialSessions={props.initialSessions} />}
           >
             <TaskFeedTasksSection tasks={props.initialTasks!.tasks} />
-            <TaskFeedSessionsSection initialSessions={props.initialSessions} fleetOnly />
+            <TaskFeedSessionsSection
+              initialSessions={props.initialSessions}
+              besideTasks={taskSessionIds(props.initialTasks!.tasks)}
+            />
           </Show>
         </div>
       </section>

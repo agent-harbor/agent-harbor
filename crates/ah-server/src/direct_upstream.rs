@@ -59,11 +59,11 @@ use ah_recorder::format::Record;
 
 use crate::session_adoption::RecordedLifecycle;
 use ah_rest_api_contract::{
-    DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_PATH, DAEMON_CHANNEL_REQUEST_EVENT,
-    DAEMON_FILE_CONTENT_MAX_BYTES, DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer,
-    DaemonFileContent, DirectSessionRegistration, ListSessionFilesQuery,
-    ListSessionFsSnapshotsQuery, LogQuery, RecordingAppendRequest, RecordingFinalizeRequest,
-    SessionFileDiffQuery, SessionFileQuery, SessionStatus,
+    DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_HELLO_EVENT, DAEMON_CHANNEL_PATH,
+    DAEMON_CHANNEL_REQUEST_EVENT, DAEMON_FILE_CONTENT_MAX_BYTES, DIRECT_SESSION_ORIGIN_HEADER,
+    DaemonChannelHello, DaemonDiffAnswer, DaemonFileContent, DirectSessionRegistration,
+    ListSessionFilesQuery, ListSessionFsSnapshotsQuery, LogQuery, RecordingAppendRequest,
+    RecordingFinalizeRequest, SessionFileDiffQuery, SessionFileQuery, SessionStatus,
 };
 use ah_rest_client::event_stream::SseItem;
 use ah_rest_client::{RestClient, RestClientError};
@@ -402,6 +402,8 @@ struct Inner {
     /// One reverse-stream worker per server, held by the server's first name
     /// (see [`reverse_stream_names`]).
     channels: Mutex<BTreeMap<String, JoinHandle<()>>>,
+    /// Which catalog entry holds the reverse stream to each hub ([`HubsHeld`]).
+    hubs_held: HubsHeld,
     supervisor: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -509,6 +511,7 @@ impl DirectUpstream {
                 live: Mutex::new(HashSet::new()),
                 workers: Mutex::new(BTreeMap::new()),
                 channels: Mutex::new(BTreeMap::new()),
+                hubs_held: HubsHeld::default(),
                 supervisor: Mutex::new(None),
             }),
         };
@@ -684,7 +687,8 @@ fn reverse_stream_names<'a>(
 /// `/` for an empty path. A URL that does not parse is its own key.
 ///
 /// Two URLs that reach one server by different addresses (a LAN and a VPN name,
-/// say) have different keys: the server reports no identity to compare.
+/// say) have different keys; the hub id of each stream's `hello` tells the
+/// workers apart ([`HubsHeld`]).
 fn canonical_server_url(url: &str) -> String {
     url::Url::parse(url).map_or_else(|_| url.to_string(), |parsed| parsed.to_string())
 }
@@ -1523,19 +1527,77 @@ pub fn upstream_record(record: &Record) -> Record {
 
 type AttachInputs = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<Vec<u8>>>>>;
 
+/// Which catalog entry holds the reverse stream to each hub this daemon
+/// reaches, by the hub id its `hello` names. Two entries that reach one hub by
+/// two addresses would otherwise each hold a stream, and the hub, which keeps
+/// one per machine, would end each as the other opened (observed: a stream
+/// reopened every 20 ms, logged at INFO each time, on fleet hosts whose
+/// catalog names the hub by its LAN name and its VPN address).
+type HubsHeld = Arc<Mutex<HashMap<String, String>>>;
+
+/// One catalog entry's hold on a hub in [`HubsHeld`], released when dropped:
+/// when the stream ends, and also when its worker is aborted (the entry left the
+/// catalog, or the daemon shuts down), so a standby entry never waits on a
+/// holder that is gone.
+struct HubHold {
+    held: HubsHeld,
+    hub: String,
+    server: String,
+}
+
+impl Drop for HubHold {
+    fn drop(&mut self) {
+        let mut held = lock(&self.held);
+        if held.get(&self.hub) == Some(&self.server) {
+            held.remove(&self.hub);
+        }
+    }
+}
+
+/// Whether the `count`th reopening of a reverse stream is worth an INFO line:
+/// the first and every power of two after it, so a stream that keeps being
+/// reopened is reported at a falling rate instead of on every reopening.
+fn reopen_is_reported(count: u64) -> bool {
+    count.is_power_of_two()
+}
+
 async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
     // The wait before the next attempt. It grows while the server refuses the
     // stream or ends it soon after opening, so a stream that keeps being
     // replaced is not reopened at wire speed.
     let mut backoff = Duration::ZERO;
-    // Whether the next open is news: the first one, or one after a healthy
-    // stream ended or an open failed. Any other reopening is routine: debug.
-    let mut announce = true;
+    // How many times this worker reopened the stream after its first open.
+    let mut reopens: u64 = 0;
+    let mut opened_before = false;
+    // The hub this entry reached last time, from its `hello`; and which other
+    // entry was last reported as holding it, so standing by is said once.
+    let mut hub_id: Option<String> = None;
+    let mut reported_holder: Option<String> = None;
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let Some(status) = inner.pool.status_of(&server) else {
             return;
         };
+        // Another entry of this daemon holds the stream to the same hub: do
+        // not open one, which would end it.
+        let holder = hub_id.as_ref().and_then(|hub| {
+            lock(&inner.hubs_held).get(hub).filter(|holder| **holder != server).cloned()
+        });
+        if let Some(holder) = holder {
+            if reported_holder.as_deref() != Some(holder.as_str()) {
+                info!(
+                    event = "upstream_reverse_stream_shared",
+                    server = %server,
+                    holder = %holder,
+                    "this server is the same hub as another catalog entry, which holds its reverse stream"
+                );
+                reported_holder = Some(holder);
+            }
+            let wait = inner.config.poll_interval;
+            drop(inner);
+            tokio::time::sleep(wait).await;
+            continue;
+        }
         let client = (status.state == ConnectionState::Online)
             .then(|| inner.pool.client(&server))
             .flatten();
@@ -1563,33 +1625,72 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
             Err(err) => {
                 debug!(server = %server, error = %scrubbed_error(&err), "cannot open the reverse stream; retrying");
                 backoff = next_channel_backoff(backoff, &inner.config);
-                announce = true;
                 let wait = backoff;
                 drop(inner);
                 tokio::time::sleep(wait).await;
                 continue;
             }
         };
-        if announce {
-            info!(server = %server, "reverse stream open");
+        if !opened_before {
+            info!(event = "upstream_reverse_stream_opened", server = %server, "reverse stream open");
+            opened_before = true;
         } else {
-            debug!(server = %server, "reverse stream reopened");
+            reopens += 1;
+            if reopen_is_reported(reopens) {
+                info!(
+                    event = "upstream_reverse_stream_opened",
+                    server = %server,
+                    reopens,
+                    "reverse stream reopened"
+                );
+            } else {
+                debug!(server = %server, reopens, "reverse stream reopened");
+            }
         }
-        announce = false;
         let opened_at = Instant::now();
         let config = inner.config.clone();
         let inputs: AttachInputs = Arc::default();
         let local = inner.local.clone();
+        let hubs_held = inner.hubs_held.clone();
         drop(inner);
-        loop {
+        // This stream's hold on its hub for this daemon, and whether it found
+        // another entry already holding it.
+        let mut hold: Option<HubHold> = None;
+        let mut shared = false;
+        let reason = loop {
             let item = match tokio::time::timeout(config.channel_idle_timeout, stream.next()).await
             {
                 Ok(Some(Ok(item))) => item,
-                Ok(Some(Err(_))) | Ok(None) | Err(_) => break,
+                Ok(Some(Err(_))) => break "error",
+                Ok(None) => break "eof",
+                Err(_) => break "idle_timeout",
             };
             let SseItem::Event(event) = item else {
                 continue;
             };
+            if event.event.as_deref() == Some(DAEMON_CHANNEL_HELLO_EVENT) {
+                let Ok(hello) = serde_json::from_str::<DaemonChannelHello>(&event.data) else {
+                    continue;
+                };
+                let mut held = lock(&hubs_held);
+                match held.get(&hello.hub_id) {
+                    Some(other) if *other != server => shared = true,
+                    _ => {
+                        held.insert(hello.hub_id.clone(), server.clone());
+                        drop(held);
+                        hold = Some(HubHold {
+                            held: hubs_held.clone(),
+                            hub: hello.hub_id.clone(),
+                            server: server.clone(),
+                        });
+                    }
+                }
+                hub_id = Some(hello.hub_id);
+                if shared {
+                    break "shared";
+                }
+                continue;
+            }
             if event.event.as_deref() != Some(DAEMON_CHANNEL_REQUEST_EVENT) {
                 continue;
             }
@@ -1598,15 +1699,34 @@ async fn run_channel_worker(weak: std::sync::Weak<Inner>, server: String) {
                 continue;
             };
             handle_request(request, &client, &device_id, &local, &inputs);
-        }
-        // Every attachment of this stream ends with it.
+        };
+        // Every attachment of this stream ends with it, and so does its hold.
         lock(&inputs).clear();
+        drop(hold);
+        debug!(
+            event = "upstream_reverse_stream_closed",
+            server = %server,
+            lived_ms = u64::try_from(opened_at.elapsed().as_millis()).unwrap_or(u64::MAX),
+            reason,
+            "reverse stream closed"
+        );
+        if shared {
+            // The holder's stream was just replaced by this one; closing it
+            // lets the holder reopen, and this entry stands by from now on.
+            debug!(server = %server, "reverse stream closed: another entry holds this hub");
+            if let Some(inner) = weak.upgrade() {
+                let wait = inner.config.poll_interval;
+                drop(inner);
+                tokio::time::sleep(wait).await;
+            }
+            continue;
+        }
+        reported_holder = None;
         // A stream that lived a third of the idle timeout (one keep-alive
         // interval, 15 s, by default) was healthy: reopen it at once. One that
         // ended sooner is retried after a growing backoff.
         if opened_at.elapsed() >= config.channel_idle_timeout / 3 {
             backoff = Duration::ZERO;
-            announce = true;
             debug!(server = %server, "reverse stream closed; reopening");
         } else {
             backoff = next_channel_backoff(backoff, &config);
@@ -2229,13 +2349,12 @@ impl LocalSessions for AppStateLocalSessions {
             .task_controller
             .as_ref()
             .ok_or_else(|| "this daemon serves no terminals".to_string())?;
-        let recording = match self.state.config.recordings_dir.as_ref() {
-            Some(dir) => {
-                ah_rest_server::handlers::recording_rpc::held_recording_path(dir, session_id)
-                    .map_err(|err| err.to_string())?
-            }
-            None => None,
-        };
+        // Where the session's recorder wrote `recording.ahr`, which need not be
+        // the daemon's `--recordings-dir` (they differ on a daemon without
+        // AH_HOME); without it a gap in the stream cannot be repainted.
+        let recording =
+            ah_rest_server::handlers::recording_rpc::session_recording_on(&self.state, session_id)
+                .map_err(|err| err.to_string())?;
         let painted = ah_rest_server::terminal_snapshot::subscribe_screen(
             controller.as_ref(),
             session_id,
