@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Build the Nix app on m1 from the committed tree and run tests/packaged-app.spec.ts and tests/startup-timing.spec.ts against it (and packaged-app.spec.ts against a copy with its preloads removed, which must fail). Regenerate public-repo/api/openapi.json for the ExecutorSummaryResponse.servers field and run the ah-rest-server relay test. Agree the inbox relay owner with the inbox session (nixos-ci-bare-003:inbox@agent-upgrades), then MAF-M4 and MAF-M5. The operator approves the DAPP-AREQ1..3 spec section.
-  :last_updated: 2026-11-05
-  :current_milestone: MAF-M1
-  :executive_summary: The Nix app of f0c31f91 shipped without its preloads (a failed preload build hidden by `vite build || true`); fixed with per-preload builds and a payload check in every macOS build. Loading state and the hub's executors in the app in progress; hub inbox and notifications planned.
+  :next_steps: The manager pins agents (pin12) and home-switches the operator's desktop (MAF-M6). The inbox session lands the hub inbox merge in GET /api/v1/inbox (its draft in specs/Inbox-Prioritization.md, 67231fe34, awaits approval); then MAF-M4 and the hub half of MAF-M5. Live checks on m1 once its daemon runs a build of agents: the badge's hub executor count (MAF-M3). The operator approves the DAPP-AREQ1..3 spec section.
+  :last_updated: 2026-11-06
+  :current_milestone: MAF-M4
+  :executive_summary: The Nix app of f0c31f91 shipped without its preloads (a failed preload build hidden by `vite build || true`); fixed with per-preload builds and a payload check in every macOS build. The loading state and the hub's executor count are on agents and pass against a Nix app built from agents (9825f3f65); the hub inbox waits for the inbox session's relay.
   :status: active
   :END:
 
@@ -42,7 +42,7 @@
 
 ** MAF-M1: Every window of the packaged app works (DAPP-AREQ1)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on:
    :complexity: medium
    :requires: os.macos
@@ -58,7 +58,8 @@
     - [x] Issue: [[file:../issues/2026-11-05-the-packaged-macos-app-has-no-preload-scripts.org][the packaged macOS app has no preload scripts]].
     - [x] Adversarial review (separate reviewer, 2026-11-05): 14 findings, of which the fixed ones are the executor-relay recursion and double counting, the loading page cancelled under =WEBUI_URL=, the missing OpenAPI regeneration, the notification kinds, "No executors" for an unreachable hub, asking offline servers, formatting, the preload-error listener, the test's WebUI-ready condition and capture retry, and stale comments; the inbox relay (MAF-M4) and the Linux/Windows checker run are tracked as open.
     - [x] The Nix app built on m1 (=8qsh98dw…-agent-harbor-macos-app-0.6.16=) passes the payload check inside its build (=electronAppDist= and the finished bundle) and =tests/packaged-app.spec.ts=; a copy with its preload removed fails both.
-    - [ ] Pushed to =agents=; hashes sent to the manager for the next pin.
+    - [x] On =agents= (landed 2026-11-06 as 9e3206d130a, with a9215b5ba9e for the hooks' formatting; upstream's 01b9de71fea had made the same per-preload split); for pin12.
+    - [x] The Nix app built on m1 from =agents= 9825f3f65 (=wswkrzm4…-agent-harbor-macos-app-0.6.16=) passes =tests/packaged-app.spec.ts= (3 runs, 2026-11-06).
 
 *** Spec Changes
     - spec: specs/Agent-Harbor-GUI.md
@@ -97,7 +98,7 @@
 
 ** MAF-M2: A branded loading state at once (DAPP-AREQ2)
    :PROPERTIES:
-   :status: partially_completed
+   :status: completed
    :depends_on:
    :complexity: small
    :END:
@@ -108,7 +109,8 @@
     - [x] Measured (m1, unpackaged app, =ah webui= taking 3 s): before, the window first appeared at 3.8 s of main-process uptime, already on the WebUI (it was created hidden and nothing was loaded until =ah webui= was ready and the GUI token fetched); after, it appears at 0.8–1.1 s on the loading page, and the WebUI's top bar replaces it at about 5 s.
     - [x] The error pages set their own colours (the window background is now dark) and are percent-encoded: as unencoded =data:text/html,= URLs the first =#= cut them off, so their error details never showed.
     - [x] With =WEBUI_URL= the WebUI load waits for the loading page to commit, so it does not cancel it (adversarial review finding 3).
-    - [ ] The packaged-app case of the timing test against the Nix-built app, and a measurement of the operator's real start (=ah webui= of the real daemon) with the packaged app.
+    - [x] The packaged-app case of the timing test against the Nix app built from =agents= 9825f3f65: window visible at 0.71–0.79 s on the loading page, WebUI top bar at 3.9–4.3 s (3 runs, 2026-11-06). The test reads the status line through the frame (=mainFrame.executeJavaScript=): a Playwright locator, like =webContents.executeJavaScript=, first waits for the WebUI navigation the packaged app starts at once, and then reads the WebUI.
+    - [ ] The operator's real start (=ah webui= of the real daemon) with the packaged app, on the operator's desktop after pin12 (MAF-M6).
 
 *** Spec Changes
     - spec: specs/Agent-Harbor-GUI.md
@@ -131,7 +133,7 @@
     - test_name: the packaged app shows the loading page while its WebUI loads
       file: electron-app/tests/startup-timing.spec.ts
       description: The same against the packaged copy whose WebUI serves its first page 3 s late.
-      status: failing 2026-11-05 on m1 against 8qsh98dw… as expected (that build predates the loading page: window first visible at 3453 ms); to be re-run on a build of the pushed tree
+      status: passing 2026-11-06 on m1 against the Nix app of agents 9825f3f65 (3 runs: visible at 712–785 ms with "Starting Agent Harbor…", top bar at 3893–4304 ms); failing 2026-11-05 against 8qsh98dw…, which predates the loading page (window first visible at 3453 ms), as required
 
 ** MAF-M3: The hub's executors in the app (DAPP-AREQ3 item 2)
    :PROPERTIES:
@@ -151,17 +153,17 @@
     - test_name: daemon_summary_counts_the_connected_hubs_executors
       file: crates/ah-rest-server/tests/executor_summary_fleet_relay.rs
       description: A real server with a stand-in upstream of three hubs (answering, refusing, never answering): the hub's counts are added, every server listed, the silent one with "no answer within 3 s", and the request answers within 10 s.
-      status: pending
+      status: passing 2026-11-05 on m1 (the file's 3 tests)
 
     - test_name: a_server_connected_to_none_keeps_the_old_shape
       file: crates/ah-rest-server/tests/executor_summary_fleet_relay.rs
       description: Without connected servers the response has no servers field.
-      status: pending
+      status: passing 2026-11-05 on m1 (the file's 3 tests)
 
     - test_name: the_local_scope_asks_no_connected_server
       file: crates/ah-rest-server/tests/executor_summary_fleet_relay.rs
       description: A ?scope=local request (what a daemon asks another server for) asks no connected server.
-      status: pending
+      status: passing 2026-11-05 on m1 (the file's 3 tests)
 
     - test_name: ExecutorSummaryVM server rows
       file: webui/app/src/viewmodel/__tests__/executor-summary-vm.test.ts
