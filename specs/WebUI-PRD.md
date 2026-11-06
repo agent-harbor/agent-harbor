@@ -1559,14 +1559,30 @@ when I'm not authenticated should take me to a login screen (including the
 home page). Once I log in, I should reach the original page I've requested."
 This supersedes "A 401 on another page does not redirect to the form in local
 mode" for a server that requires sign-in (a hub with REST authentication, the
-hosted platform). Design:
+hosted platform). Owner: the webui-signin session (taken over from
+webui-term on 2026-11-06). Design:
 
 - A page whose first API read answers `401` (or a server that reports sign-in
   required in its capabilities) replaces itself with the sign-in page: the
   password form (`/auth/password`, or the passkey page in `passkey` mode) on
   a single-user hub, `/auth/login` on the hosted platform. It shows no part
   of the page that was asked for.
-- The requested path, query and fragment go along as `next`. After sign-in
+- _How a single-user page knows._ `GET /api/v1/auth/webui/sign-in` (open, no
+  session) also answers `required`: `true` when the server is a single-user
+  hub with REST authentication configured, `false` otherwise. The WebUI
+  reads it before the first page renders. With `required: true` the login
+  redirect is on (`setHostedLoginRedirectEnabled`'s single-user counterpart)
+  and its target is the password form, or the passkey page in `passkey` mode.
+  With `required: false` (a workstation daemon reached through its one-time
+  link) a `401` still does not redirect, as before. The WebUI then asks
+  `GET /api/v1/auth/webui/session` (WSIGN-AREQ3); a `401` there redirects at
+  once, before any page's own reads, so a signed-out visit never draws a
+  page and then replaces it.
+- A `401` that reaches the error boundary while the redirect is on renders
+  the interim "Sign in required" state ("Taking you to the sign-in page..."),
+  never "Something went wrong".
+- The requested path, query and fragment go along as `next` (today's
+  `loginRedirectTarget` drops the fragment; it keeps it). After sign-in
   the browser goes to `next` only when it is a path on this origin (it starts
   with one `/` and not `//` or `/\`, has no scheme and no host); otherwise
   to `/` (`resolvePostLoginTarget`).
@@ -1596,16 +1612,21 @@ page still does not redirect.
 ### WSIGN-AREQ2: The sign-in pages look like Agent Harbor, and offer "Keep me signed in" `[status:proposed]`
 
 Operator decision, 2026-11-06 (ledger R31): the login page is designed to
-match the rest of Agent Harbor, and it offers a "Keep me signed in" option. The
-visual design is the WebUI page owner's (this requirement); the flow, the
-session and its lifetime belong to the hub's sign-in work (webui-term,
-[Self-Hosted-Fleet.md §3.9](Self-Hosted-Fleet.md#39-browser-access-to-the-hubs-webui-optional)).
+match the rest of Agent Harbor, and it offers a "Keep me signed in" option.
+Operator report, 2026-11-06, verbatim: "The login page is still not designed
+to match the style of the rest of agent harbor." This requirement, the flow,
+the session and its lifetime are owned by the webui-signin session (moved from
+webui-term and agreed with the page owner, webui-taskpage, on 2026-11-06;
+webui-taskpage reviews the screenshots). The session and its lifetime are
+WSIGN-AREQ3 and WSIGN-AREQ4 below and
+[Self-Hosted-Fleet.md §3.9](Self-Hosted-Fleet.md#39-browser-access-to-the-hubs-webui-optional).
 Today the OSS pages (`/auth/password`, `/auth/passkey`) are unstyled forms
 (a bare `<main>` with browser-default controls), so a signed-out visitor sees
 the one page that looks nothing like the product.
 
-- _Design:_ one shared View, `SignInShell`, used by every sign-in page of the
-  WebUI (`/auth/password`, `/auth/passkey`, and the device page; the hosted
+- _Design:_ one shared View, `SignInShell` (in
+  `webui/shared/src/components/sign-in/`, so the platform's `LoginPage` can
+  import it), used by every sign-in page of the WebUI (`/auth/password`, `/auth/passkey`, and the device page; the hosted
   platform's `/auth/login` page adopts it when its owner chooses, it is a
   different repo). It is a page with no navigation, no page title or
   placeholder of the page asked for (WSIGN-AREQ1, PLCS-AREQ1), so it carries
@@ -1615,8 +1636,8 @@ the one page that looks nothing like the product.
     shadow as the dashboard cards), dark and light with the app's theme, 24 rem
     wide at most, 16 px gutter on a phone;
   - the Agent Harbor mark and name above the form, the heading ("Sign in") and
-    one line of context ("to the Agent Harbor hub", the hub's assigned name when
-    it has one);
+    one line of context ("to the Agent Harbor hub"; the hub's assigned name is
+    not shown, since the sign-in methods answer does not carry it);
   - the fields on the app's input style (the one the dashboard's draft card
     uses): visible label, 40 px tall, brand-cyan focus ring, `autocomplete`
     and `inputmode` set, the password field with a show/hide toggle that is
@@ -1628,7 +1649,23 @@ the one page that looks nothing like the product.
     with the app's error and warning colours and an icon, never colour alone;
     `role="alert"` as today. The texts stay as `password-sign-in` and
     `passkey-sign-in` produce them: this requirement changes the look, not
-    what is said or revealed (neither answer names any state of the hub);
+    what is said or revealed (neither answer names any state of the hub),
+    with the two additions below;
+  - _no password set_ (SETPW-AREQ3, `401 password_not_set`): a notice, not
+    an error, that names the exact command the hub sent (`command`, for
+    example `ah server set-password` or
+    `AH_HOME=/var/lib/agent-harbor ah server set-password`) in a code block
+    with a copy button, and the second way,
+    `ah server set-password --server <name>` from a computer whose `ah` reaches
+    this hub. The password field stays, so the page works once it is set;
+  - _throttled_ (`429` with `Retry-After`): "Too many attempts. Try again in
+    N s.", where N counts down once a second from `Retry-After` to zero. The
+    button is disabled until it reaches zero, and then the message clears.
+    The countdown is the only timer on the page, and it stops at zero. A
+    second line says "Your password was not changed.", and a wait of a
+    minute or more also names the local time it ends, so a lockout never
+    reads as a forgotten password. The `429` body's message states the wait
+    the same way (taken from webui-term's handoff draft, 2026-11-06);
   - the alternative method as a secondary link under the form ("Use a passkey
     instead" / "Use a password instead") only when the hub offers it;
   - keyboard: Tab order label, field, toggle, checkbox, button; Enter submits;
@@ -1638,8 +1675,7 @@ the one page that looks nothing like the product.
   labelled "Keep me signed in on this device" with the hint "Not for shared
   computers" and **unchecked by default**. Checked, the request carries
   `keepSignedIn: true`; the hub then issues the longer-lived session (the
-  lifetime and whether it slides are the hub's, requirement and number in
-  Self-Hosted-Fleet.md §3.9, owned by webui-term: the page states no number).
+  lifetimes and how they slide are WSIGN-AREQ4: the page states no number).
   When both factors are required the choice is made on the password step and the
   ticket carries it to the passkey step, so it is asked once. The page stores
   nothing about the choice (no `localStorage`, no cookie of its own): the next
@@ -1647,19 +1683,182 @@ the one page that looks nothing like the product.
   page works unchanged. The checkbox is shown on a plain-HTTP non-localhost
   origin too, next to the existing warning, which stays.
 - _Storybook and tests first:_ stories for the password form (default, busy,
-  wrong password, throttled, unreachable, plain-HTTP warning, passkey-only
-  notice, both factors with the passkey prompt, phone width, light and dark);
+  wrong password, throttled with its countdown, no password set with this
+  hub's command, unreachable, plain-HTTP warning, passkey-only notice, both
+  factors with the passkey prompt, phone width, light and dark);
   component tests for the keyboard contract, the busy state, the checkbox
   default and that `keepSignedIn` is sent only when it is checked; a visual
   regression baseline per theme; the existing sign-in tests
   (`auth-pages.test.tsx`, `login-transport-flow.test.tsx`) keep passing
   unchanged, which is how this proves it changed no behaviour. A Playwright
   test against a real hub signs in with the box checked and asserts the
-  request body; whether the session outlives the browser is webui-term's test.
-- _Not in scope:_ the sign-in flow, the cookie, the server (webui-term); the
-  hosted platform's `LoginPage` (the platform repo; it can adopt `SignInShell`);
+  request body; whether the session outlives the browser and a restart is
+  WSIGN-AREQ3's and WSIGN-AREQ4's test.
+- _Not in scope:_ the hosted platform's `LoginPage` (the platform repo; it can adopt `SignInShell`);
   a "Forgot password" flow (the hub sets passwords with `ah server set-password`,
   and the page's copy says so when the hub has none).
+
+### WSIGN-AREQ3: A sign-in survives a hub restart, and can be revoked `[status:proposed]`
+
+Operator decision, 2026-11-06, relayed by the manager session (agent-upgrades):
+a WebUI session is lost at every hub restart or pin upgrade, because the
+secrets are an in-memory map of SHA-256 digests (`crate::data_auth::UiAuth`)
+with a 12-hour life. "Persist the digests (with expiry and revocation) in the
+hub DB." What stays: a 256-bit random secret handed to the browser once, only
+its digest kept, the cookie `HttpOnly` and `SameSite=Strict`. Owner:
+webui-signin. Design:
+
+- _What is persisted._ A **web session**, the cookie session of a browser: one
+  minted by a password sign-in, a passkey sign-in or a redeemed one-time link
+  (SETPW-AREQ4). A login code (two minutes, single use) and the Electron GUI's
+  token (bound to its control-socket connection) stay in memory only, as today.
+- _Table._ `webui_sessions` in the server's own database (the SQLite
+  `daemon.sqlite` of a hub or workstation; the PostgreSQL migration set has
+  the same table): `secret_digest` (hex SHA-256 of the secret, primary key),
+  `method` (`password`, `passkey` or `login-link`), `keep_signed_in` (0 or 1),
+  `created_at`, `last_used_at`, `expires_at` (Unix seconds) and `revoked_at`
+  (null until revoked). No secret, no client address and no user agent is
+  stored. A server built without a database (the embedded server, unit tests)
+  keeps web sessions in memory, as today.
+- _Minting._ The row is written before the cookie is sent. If the write
+  fails, the sign-in answers `503` with no cookie, and the failure is logged
+  (WSIGN-AREQ6). Live web sessions are bounded by `MAX_OUTSTANDING_UI_SECRETS`,
+  as the in-memory UI secrets are; a sign-in beyond it answers `503`.
+- _Checking._ At start the server loads every row that is neither revoked nor
+  expired, and answers each request from memory, with no database read per
+  request. Rows that expired or were revoked are deleted at start and once an
+  hour; the hourly pass spares a row for two minutes past its recorded expiry,
+  because memory may have slid it within the last minute.
+- _Ordering._ (Amended 2026-11-06 after review.) A mint writes its row and
+  adds the session to memory as one step that a "revoke every session"
+  cannot fall between, and the live count stays under the bound across
+  concurrent mints. A sign-in reads a revocation generation before it checks
+  the credential and mints only if no "revoke every session" ran since, so a
+  sign-in that proved the old password cannot outlive the change.
+- _Sliding._ Each authenticated request moves the session's expiry forward
+  (WSIGN-AREQ4) in memory. The new `last_used_at` and `expires_at` are written
+  at most once a minute per session, so a restart costs a session at most a
+  minute of its sliding.
+- _Revocation._ `POST /api/v1/auth/webui/sign-out` (cookie, same-origin, as
+  every state-changing cookie request) marks the cookie's session revoked,
+  writes that before it answers `204`, and clears the cookie (`Max-Age=0`).
+  The WebUI's account menu offers "Sign out". Setting the password through the
+  admin API (SETPW-AREQ2) revokes every web session, since a changed password
+  means the old one may be known. Setting it with the local file write
+  (`ah server set-password` on the hub) cannot reach the running hub's memory,
+  so it ends no session, and the command says so and names `--server` for
+  the way that does.
+- _Reading one's session._ `GET /api/v1/auth/webui/session` answers `200
+{"method", "keepSignedIn", "expiresAt"}` for the cookie's live web session,
+  and `401` otherwise. For a "keep me signed in" session it also re-sends the
+  cookie with a fresh `Max-Age` (WSIGN-AREQ4). The WebUI calls it once per
+  page load (WSIGN-AREQ1).
+- Checks (`crates/ah-rest-server/tests/webui_sessions.rs`, each on a real
+  SQLite file shared by two server instances started one after the other):
+  `webui_session_survives_a_restart`, `webui_sign_out_revokes_across_a_restart`,
+  `webui_session_expired_before_a_restart_is_refused`,
+  `webui_session_database_holds_no_secret` (the database file's bytes do not
+  contain the secret), and `webui_session_mint_fails_closed` (a database that
+  refuses the write yields `503` and no cookie).
+
+### WSIGN-AREQ4: "Keep me signed in" chooses a browser-length or a long session `[status:proposed]`
+
+Operator decision, 2026-11-06, verbatim: "I think there should be an option
+'Keep me signed in' on the login page." Relayed with it: unchecked, a short
+sliding session that ends with the browser; checked, a long one (days),
+sliding on use; both lifetimes configurable. Owner: webui-signin. Design:
+
+- _The request._ `POST /api/v1/auth/password/session` and `POST
+/api/v1/auth/passkey/sign-in/session` take an optional `keepSignedIn`
+  boolean (absent means `false`). In `password+passkey` mode the password step
+  records the choice with the ticket it issues, and the passkey step uses that
+  recorded choice, so a value sent to the passkey step with a ticket is
+  ignored. A redeemed one-time link is a browser-length session.
+- _Unchecked (a browser-length session)._ The cookie has neither `Max-Age`
+  nor `Expires`, so it ends when the browser does. On the hub the session
+  ends after `webui.session-idle-hours` (default 12) without a request, and
+  each request starts that period again.
+- _Checked (a long session)._ The cookie has `Max-Age` of
+  `webui.keep-signed-in-days` (default 30) in seconds. The session ends after
+  that many days without a request, and each request starts the period again.
+  `GET /api/v1/auth/webui/session` re-sends the cookie with the full
+  `Max-Age`, so the browser's copy slides too.
+- _Configuration._ Both keys are under `[webui]` in the user configuration of
+  the server, read at start (`crates/ah-cli/src/webui_sign_in.rs`). Each is a
+  whole number: hours from 1 to 168, days from 1 to 400 (browsers cap a
+  cookie's lifetime at 400 days,
+  <https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-the-max-age-attribute>).
+  A value outside its range, or not a whole number, is replaced by the default
+  and logged as an error.
+- Checks: `webui_browser_session_cookie_has_no_max_age`,
+  `webui_kept_session_cookie_has_max_age` (in `webui_sessions.rs`),
+  `webui_session_slides_on_use` (a unit test of `crate::webui_session` with an
+  injected clock, since a real session cannot be left idle for hours),
+  `webui_keep_signed_in_rides_the_ticket`
+  (`webui_passkey_sign_in.rs`), and `webui_session_lifetimes_from_configuration`
+  (`webui_sign_in.rs` unit tests).
+
+### WSIGN-AREQ5: Behind TLS the cookie is `Secure`, and the client is the real one `[status:proposed]`
+
+Operator decision, 2026-11-06, relayed by the manager session: add `Secure`
+when the request came over HTTPS; nginx on 443 is coming
+([Self-Hosted-Fleet.md §3.3.1](Self-Hosted-Fleet.md)); trust
+`X-Forwarded-Proto` only from a configured proxy. Owner: webui-signin. Design:
+
+- _Configuration._ `webui.trusted-proxies` under `[webui]`: a list of IP
+  addresses (default empty). A request whose socket peer is one of them is a
+  proxied request. For one, the scheme is the last `X-Forwarded-Proto` entry
+  and the client address is the last `X-Forwarded-For` entry: the entries the
+  proxy wrote, after any the client sent. For every other request the two
+  headers are ignored, the scheme is `http` and the client is the socket's
+  peer. An entry that does not parse leaves the scheme `http` and the client
+  the peer (and the client entry is logged); an address with a port
+  (`192.0.2.5:1234`, `[2001:db8::1]:443`) is read without it. Trusting a
+  loopback address trusts every process on the host, including its agents,
+  to name the client, so the server logs a warning at start when the list
+  holds one; a proxy address no local agent uses is preferred.
+- _The cookie._ Every `Set-Cookie` for `ah_ui_session` (sign-in, refresh,
+  sign-out) adds `Secure` when the request's scheme is `https`.
+- _The client address._ The password throttle and the sign-in log
+  (WSIGN-AREQ6) key on that client address, so browsers behind one proxy do
+  not share a throttle bucket, and a client cannot choose its bucket.
+- The proxy configuration this expects is nginx's
+  `proxy_set_header X-Forwarded-Proto $scheme;` and
+  `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`
+  (<https://nginx.org/en/docs/http/ngx_http_proxy_module.html#var_proxy_add_x_forwarded_for>).
+- Checks (`webui_sessions.rs`): `webui_cookie_is_secure_only_through_a_trusted_proxy`
+  (a forged `X-Forwarded-Proto: https` from an untrusted peer gets no
+  `Secure`) and `webui_throttle_keys_on_the_forwarded_client`.
+
+### WSIGN-AREQ6: Every sign-in outcome is logged and counted `[status:proposed]`
+
+Operator report, 2026-11-06, relayed by the manager session: the hub logs
+nothing about sign-in. The operator's correction the same day shows why it
+matters: a `too_many_attempts` they saw came from two probes from
+`127.0.0.1` within a second, not from a lockout of theirs, and nothing was
+logged that could tell the cases apart. Log every outcome at info level, with its time, address
+and outcome and never the password, and add a counter. Owner: webui-signin.
+Design:
+
+- _One line per outcome_, at `info` on the `ah_audit` target, event
+  `webui_sign_in`, with `method` (`password`, `passkey`, `login-link` or
+  `sign-out`), `outcome` and `client` (WSIGN-AREQ5's address, or `unknown`).
+  The time is the log line's own. The outcomes are `signed_in`,
+  `passkey_pending`, `wrong_password`, `password_not_set`, `throttled` (with
+  `retry_after_s`), `wrong_passkey`, `cross_site`, `not_offered`,
+  `invalid_link`, `signed_out`, `not_signed_in` (a sign-out with no live
+  session) and `error`. A line never holds a password, a secret, a ticket, a
+  challenge or a digest. The throttled, cross-site and not-offered outcomes,
+  which return early today, are logged too. A request the tenant middleware
+  refuses before it reaches a sign-in route (a sign-out with a dead cookie on
+  a hub) is logged by the middleware's own `auth_failure` line instead.
+- _Counter._ The server counts each `(method, outcome)` since it started.
+  `GET /api/v1/auth/webui/sign-in/stats` answers `{"since": <Unix seconds>,
+"counts": {"password.signed_in": 3, …}}` to the owner (a header credential,
+  or a web session's cookie), and `401` to anyone else.
+- Checks: `every_sign_in_outcome_is_logged_once` (captures the `ah_audit`
+  events of each outcome and asserts the fields and the absence of the
+  password) and `sign_in_stats_count_each_outcome` (`webui_sessions.rs`).
 
 ### WSID-AREQ1: A session shows its `<host>:<name>` handle, the one agents quote `[status:proposed]`
 

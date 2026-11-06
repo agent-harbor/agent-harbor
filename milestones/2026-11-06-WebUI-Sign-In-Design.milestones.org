@@ -1,8 +1,8 @@
-#+TITLE: WebUI Sign-In Design: the sign-in pages match Agent Harbor
+#+TITLE: WebUI Sign-In Design Milestones
 
 * Document
   :PROPERTIES:
-  :next_steps: M1 starts once webui-term confirms the keepSignedIn field of the sign-in request (message sent 2026-11-06); stories and tests come first.
+  :next_steps: M1: stories and failing component tests first, then SignInShell; send the baseline screenshots to webui-taskpage for review.
   :last_updated: 2026-11-06
   :current_milestone: M0
   :END:
@@ -14,8 +14,9 @@
   :END:
 
   Operator decision of 2026-11-06 (ledger row R31). The requirement is
-  WSIGN-AREQ2 in specs/WebUI-PRD.md. The visual design is the WebUI page
-  owner's; the flow, the session cookie and its lifetime are webui-term's.
+  WSIGN-AREQ2 in specs/WebUI-PRD.md. Owned by webui-signin since 2026-11-06
+  (agreed with webui-taskpage, which reviews the screenshots); the session and
+  its lifetime are [[file:2026-11-06-WebUI-Sign-In-Sessions.milestones.org][the sign-in sessions milestone]].
 
 * Milestones
 
@@ -27,7 +28,7 @@
 
 *** Deliverables
     - [x] WSIGN-AREQ2 with design and observable checks in specs/WebUI-PRD.md
-    - [ ] The keepSignedIn field of the request and the session lifetime confirmed by webui-term in Self-Hosted-Fleet.md §3.9
+    - [x] The keepSignedIn field of the request and the session lifetimes: WSIGN-AREQ4
 
 *** Verification
     - test_name: just lint-specs
@@ -45,9 +46,9 @@
    :END:
 
 *** Deliverables
-    - [ ] SignInShell View with stories (default, busy, wrong password, throttled, unreachable, plain-HTTP warning, passkey-only notice, both factors, phone width, light and dark)
-    - [ ] /auth/password and /auth/passkey on SignInShell, with the Keep me signed in checkbox
-    - [ ] Visual regression baselines per theme (Linux)
+    - [x] SignInShell View in webui/shared/src/components/sign-in/ with stories (default, busy, wrong password, throttled with its countdown, no password set with the hub's command, unreachable, plain-HTTP warning, passkey-only notice, both factors, phone width, light and dark)
+    - [x] /auth/password and /auth/passkey on SignInShell, with the Keep me signed in checkbox
+    - [x] Visual regression baselines per theme (Linux): webui/e2e-tests/tests/sign-in/e2e_sign_in_shell_visual.spec.ts
 
 *** Verification
     - test_name: wsign_areq2_keep_signed_in_is_sent_only_when_checked
@@ -65,7 +66,7 @@
     - test_name: e2e_webui_sign_in_keep_signed_in_request
       description: Playwright against a real hub: sign in with the box checked and assert the request body carries keepSignedIn
       status: pending
-      file: webui/e2e-tests/tests/e2e_webui_sign_in_keep_signed_in.spec.ts
+      file: webui/e2e-tests/sign-in/e2e_webui_sign_in_keep_signed_in.spec.ts
 
 *** Implementation Details
 *** Key Source Files
