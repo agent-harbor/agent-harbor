@@ -180,15 +180,73 @@ impl BuiltinCatalog {
     /// The directory of built-in `name` for the payload loader, materializing
     /// an embedded one on first use. `Ok(None)` when there is no such
     /// built-in.
+    ///
+    /// An embedded built-in is written under the cache root
+    /// (`$AH_HOME/cache/builtin-extensions`). Where that cannot be written —
+    /// `ah agent start` run inside `ah sandbox --mode static`, whose
+    /// `$AH_HOME` is read-only — it is written under the user's private
+    /// temporary root instead ([`private_temp_cache_root`]). A default-enabled
+    /// built-in is in every launch's Extension set, so without the fallback
+    /// such a launch would be refused for an Extension the user never chose.
     pub fn materialized_dir(&self, name: &str) -> Result<Option<PathBuf>> {
         let Some(entry) = self.entries.get(name) else {
             return Ok(None);
         };
-        let root = self
-            .cache_root
-            .clone()
-            .context("no Agent Harbor configuration directory to hold built-in Extensions")?;
-        entry.materialize(&root).map(Some)
+        if matches!(entry.location, Location::Directory(_)) {
+            return entry.materialize(Path::new("")).map(Some);
+        }
+        let primary = match &self.cache_root {
+            Some(root) => match entry.materialize(root) {
+                Ok(dir) => return Ok(Some(dir)),
+                Err(error) => error,
+            },
+            None => anyhow::anyhow!(
+                "no Agent Harbor configuration directory to hold built-in Extensions"
+            ),
+        };
+        let fallback = private_temp_cache_root()
+            .and_then(|root| entry.materialize(&root))
+            .with_context(|| {
+                format!(
+                    "built-in Extension {}: the cache could not be written ({primary:#}), nor \
+                     the private temporary fallback",
+                    builtin_reference(name)
+                )
+            })?;
+        tracing::debug!(
+            extension = name,
+            cache_error = %format!("{primary:#}"),
+            dir = %fallback.display(),
+            "built-in Extension materialized in the private temporary fallback"
+        );
+        Ok(Some(fallback))
+    }
+
+    /// Write every embedded built-in's on-disk copy into the cache root now,
+    /// answering one line per built-in that could not be written. A launcher
+    /// about to run a workload whose `$AH_HOME` will be read-only (`ah sandbox
+    /// --mode static -- ah agent start`) calls this from the trusted side, so
+    /// the sandboxed `ah` finds the copies its launch resolves instead of
+    /// failing to write them. Built-ins that resolve to a directory need no
+    /// copy.
+    pub fn materialize_embedded(&self) -> Vec<String> {
+        let Some(root) = &self.cache_root else {
+            return vec![
+                "no Agent Harbor configuration directory to hold built-in Extensions".to_string(),
+            ];
+        };
+        self.entries
+            .values()
+            .filter(|entry| matches!(entry.location, Location::Embedded(_)))
+            .filter_map(|entry| {
+                entry.materialize(root).err().map(|error| {
+                    format!(
+                        "built-in Extension {}: {error:#}",
+                        builtin_reference(&entry.name)
+                    )
+                })
+            })
+            .collect()
     }
 
     /// The default-enablement document: `extensions.<name>.enabled` for every
@@ -489,6 +547,56 @@ fn default_cache_root() -> Option<PathBuf> {
     ah_core::ah_base_config_dir().map(|base| base.join("cache").join("builtin-extensions"))
 }
 
+/// The fallback cache root for embedded built-ins: a directory of the current
+/// user's own under the temporary directory (`TMPDIR`, which a sandbox points
+/// at a directory it can write), `ah-builtin-extensions-<uid>`.
+///
+/// The temporary directory is shared with other users, so on Unix the
+/// directory is created `0700` and an existing one is used only when it is a
+/// real directory (not a symbolic link) owned by this user and closed to
+/// everyone else; anything else is refused rather than trusted to hold the
+/// built-in a launch will run with. Its content is content-addressed like the
+/// primary cache's, so concurrent launches share it.
+fn private_temp_cache_root() -> Result<PathBuf> {
+    let base = std::env::temp_dir();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+        // This process's effective uid, without `unsafe` (the crate forbids
+        // it): the owner of an anonymous file it creates in the same directory.
+        let uid = tempfile::tempfile_in(&base)
+            .and_then(|probe| probe.metadata())
+            .with_context(|| format!("create a file in {}", base.display()))?
+            .uid();
+        let root = base.join(format!("ah-builtin-extensions-{uid}"));
+        match std::fs::DirBuilder::new().mode(0o700).create(&root) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("create {}", root.display()));
+            }
+        }
+        let metadata = std::fs::symlink_metadata(&root)
+            .with_context(|| format!("inspect {}", root.display()))?;
+        if !metadata.is_dir() || metadata.uid() != uid || metadata.permissions().mode() & 0o077 != 0
+        {
+            bail!(
+                "{} is not a private directory of this user (it must be a directory owned by \
+                 uid {uid} with mode 0700), so built-in Extensions are not materialized there",
+                root.display()
+            );
+        }
+        Ok(root)
+    }
+    #[cfg(not(unix))]
+    {
+        // The Windows temporary directory is per user.
+        let root = base.join("ah-builtin-extensions");
+        std::fs::create_dir_all(&root).with_context(|| format!("create {}", root.display()))?;
+        Ok(root)
+    }
+}
+
 /// Read and validate one built-in's manifest from wherever it resolved.
 fn read_builtin(name: &str, dir: AssetDir) -> Result<BuiltinExtension> {
     let tier = dir.tier();
@@ -619,6 +727,45 @@ mod tests {
         std::fs::write(dir.join("skills").join(format!("{name}.md")), "# skill\n").unwrap();
     }
 
+    /// An embedded built-in whose cache root cannot be written (a read-only
+    /// `$AH_HOME`, as inside `ah sandbox --mode static`) is materialized in the
+    /// user's private temporary fallback instead of being reported missing, and
+    /// the copy carries the built-in's manifest.
+    #[test]
+    fn test_unwritable_cache_root_falls_back_to_the_private_temporary_root() {
+        let scratch = tempfile::tempdir().unwrap();
+        // A regular file where the cache's parent directory would be: creating
+        // the cache fails whoever runs the test (root included).
+        let blocker = scratch.path().join("not-a-directory");
+        std::fs::write(&blocker, "").unwrap();
+        let catalog = BuiltinCatalog::discover(&AhLib::embedded())
+            .with_cache_root(blocker.join("builtin-extensions"));
+        let dir = catalog
+            .materialized_dir("spec-driven-development")
+            .expect("the fallback materializes the built-in")
+            .expect("the built-in exists");
+        let fallback = private_temp_cache_root().unwrap();
+        assert!(
+            dir.starts_with(&fallback),
+            "{} under {}",
+            dir.display(),
+            fallback.display()
+        );
+        assert!(dir.join(EXTENSION_MANIFEST_FILENAME).is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&fallback).unwrap().permissions().mode();
+            assert_eq!(mode & 0o077, 0, "the fallback root is private: {mode:o}");
+        }
+        // With a writable cache root the primary cache is used.
+        let writable = scratch.path().join("cache");
+        let catalog =
+            BuiltinCatalog::discover(&AhLib::embedded()).with_cache_root(writable.clone());
+        let dir = catalog.materialized_dir("spec-driven-development").unwrap().unwrap();
+        assert!(dir.starts_with(&writable), "{}", dir.display());
+    }
+
     #[test]
     fn test_overlay_builtins_contribute_declared_defaults_unless_shadowed() {
         let overlay = tempfile::tempdir().unwrap();
@@ -632,13 +779,17 @@ mod tests {
             AssetTier::Overlay
         );
 
+        // The overlay sits over the embedded ah-lib, whose built-ins contribute
+        // their own declared defaults beside the overlay's: the default-enabled
+        // `spec-driven-development` practice (Enabled-Practices EP3).
         let empty = tempfile::tempdir().unwrap();
         let none_installed = DirExtensionStore::new(vec![empty.path().to_path_buf()]);
         assert_eq!(
             catalog.default_enablement_document(&none_installed),
             Some(serde_json::json!({ "extensions": {
                 "on-by-default": { "enabled": true },
-                "off-by-default": { "enabled": false }
+                "off-by-default": { "enabled": false },
+                "spec-driven-development": { "enabled": true }
             }}))
         );
 
@@ -648,7 +799,10 @@ mod tests {
         let store = DirExtensionStore::new(vec![installed.path().join(BUILTIN_CATEGORY)]);
         assert_eq!(
             catalog.default_enablement_document(&store),
-            Some(serde_json::json!({ "extensions": { "off-by-default": { "enabled": false } } }))
+            Some(serde_json::json!({ "extensions": {
+                "off-by-default": { "enabled": false },
+                "spec-driven-development": { "enabled": true }
+            }}))
         );
         let layered = LayeredExtensionStore::new(&store, &catalog);
         assert_eq!(
@@ -741,8 +895,18 @@ mod tests {
             "{:?}",
             listing.problems
         );
-        // Another category lists nothing; `plain` has no category at all.
-        assert!(layered.list_by_category("practice").entries.is_empty());
+        // Another category lists none of these fixtures (`plain` has no
+        // category at all), only Extensions of that category: here the
+        // embedded ah-lib's built-in practices.
+        let practices = layered.list_by_category("practice");
+        assert!(
+            practices.entries.iter().all(|entry| entry.manifest.has_category("practice")
+                && !entry.name.starts_with("tpl-")
+                && entry.name != "plain"),
+            "{:?}",
+            practices.entries.iter().map(|entry| &entry.name).collect::<Vec<_>>()
+        );
+        assert!(practices.entries.iter().any(|entry| entry.name == "spec-driven-development"));
         // The layered store resolves both layers by name.
         assert!(layered.extension_names().contains(&"plain".to_string()));
         assert!(layered.extension_names().contains(&"tpl-c".to_string()));

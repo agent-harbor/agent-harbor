@@ -152,6 +152,24 @@ pub(crate) fn all_monitoring_capabilities(events: &[SessionEvent]) -> Vec<serde_
         .collect()
 }
 
+/// The session's sources declaration: the LAST `llm_traffic_sources` event
+/// (`specs/LLM-Traffic-Sources.md` § "The sources declaration"), which is the
+/// one a reader applies.
+pub(crate) fn sources_declaration(
+    events: &[SessionEvent],
+) -> ah_rest_api_contract::llm_traffic_sources::SourcesDeclaration {
+    use ah_rest_api_contract::llm_traffic_sources::TrafficSourceEvent;
+    events
+        .iter()
+        .rev()
+        .filter_map(|event| match TrafficSourceEvent::from_event(event) {
+            Some(TrafficSourceEvent::Sources(declaration)) => Some(declaration),
+            _ => None,
+        })
+        .next()
+        .expect("AHR did not contain a sources declaration")
+}
+
 pub(crate) fn llm_request_events(
     events: &[SessionEvent],
 ) -> Vec<&ah_rest_api_contract::types::SessionLlmRequestEvent> {
@@ -189,6 +207,77 @@ pub(crate) fn file_size(path: &Path) -> u64 {
 
 pub(crate) fn ah_path() -> PathBuf {
     workspace_binary_path("ah", "ah-cli")
+}
+
+/// The variables an `ah` session exports to the processes it launches, which
+/// a test run from inside a session (every fleet agent's) inherits and which
+/// must not reach the `ah` under test:
+///
+/// - `AH_BIN`: `ah <agent>` re-launches itself through the program it names,
+///   so an inherited one swaps the build under test for the installed one
+///   (issue 2026-11-06-transparent-capture-tests-inherit-an-enclosing-sessions-ah-bin-so-the-ah-under-test-hands-its-launch-to-the-installed-one);
+/// - the enclosing session's identity and channels: its id, recorder, command
+///   trace, notification, fork and daemon-spawn sockets, runtime root and
+///   activation store, which would attach the launch under test to it;
+/// - its monitoring and capture state, which describe the enclosing session's
+///   agent, not this one;
+/// - its log file, Nix store and GC-root paths, snapshot and interception
+///   settings, and the agent binary override it was launched with.
+///
+/// Named rather than matched by prefix: the test runner sets `AH_*` variables
+/// of its own (`AH_REST_PORT`, `AH_SBX_HELPER_BIN`, `AH_CMDTRACE_SHIM`, …)
+/// that the launches need. The list is the environment an `ah` session's agent
+/// was observed with on 2026-11-06; a variable a session starts exporting
+/// later has to be added here.
+///
+/// Two inherited variables are deliberately left alone: `AH_SANDBOX_TOOLS_DIR`,
+/// which the development shell sets too, and the enclosing session's
+/// command-trace shim in `LD_PRELOAD`, which this list cannot take away from
+/// the test process itself; the tests that a stacked shim breaks detect it
+/// and say so (`stacked_shims.rs`, `shim_injection_smoke.rs`).
+pub(crate) const ENCLOSING_SESSION_LAUNCH_ENV: &[&str] = &[
+    "AH_BIN",
+    "AH_SESSION_ID",
+    "AH_AGENT_LAUNCHED_BY",
+    "AH_RECORDER_IPC_SOCKET",
+    "AH_CMDTRACE_SOCKET",
+    "AH_CMDTRACE_LOG",
+    "AH_NOTIFICATION_SOCKET",
+    "AH_NOTIFICATION_SINK_SOCKET",
+    "AH_SESSION_FORK_SOCKET",
+    "AH_DAEMON_SPAWN_SOCKET",
+    "AH_DAEMON_SPAWN_PID_FILE",
+    "AH_DAEMON_SPAWN_OWNER_PID",
+    "AH_RUNTIME_ROOT",
+    "AH_RUNTIME_ROOT_CHANNEL",
+    "AH_ACTIVATION_STORE",
+    "AH_MONITORING",
+    "AH_MONITORING_CAPABILITIES",
+    "AH_REQUEST_CAPTURE_ACTIVE",
+    "AH_LOG_FILE",
+    "AH_NIX_STORE_BIN",
+    "AH_NIX_GC_ROOTS_DIR",
+    "AH_CONTINUOUS_SNAPSHOTS",
+    "AH_STATIC_SYSCALL_INTERCEPTION_METHOD",
+    "AH_CLAUDE_BINARY",
+];
+
+/// Remove [`ENCLOSING_SESSION_LAUNCH_ENV`] from a launch of the `ah` under
+/// test. Call it before setting the launch's own variables, so a test that
+/// sets one of them on purpose (an agent binary override) keeps its value.
+pub(crate) fn clear_enclosing_session_env(cmd: &mut tokio::process::Command) {
+    clear_enclosing_session_env_with(|key| {
+        cmd.env_remove(key);
+    });
+}
+
+/// [`clear_enclosing_session_env`] for a launch built some other way (a
+/// pseudo-terminal's `portable_pty::CommandBuilder`, which copies this
+/// process's environment when it is created): `remove` removes one variable.
+pub(crate) fn clear_enclosing_session_env_with(mut remove: impl FnMut(&str)) {
+    for key in ENCLOSING_SESSION_LAUNCH_ENV {
+        remove(key);
+    }
 }
 
 pub(crate) fn llm_api_proxy_path() -> PathBuf {

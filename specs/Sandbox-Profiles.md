@@ -97,10 +97,14 @@ it. Observed: a dependency-boundary test over `cargo metadata`.
 
 Non-goal / non-negotiable constraint: no sandbox kind or backend wraps an
 external sandbox tool (Firejail, bubblewrap). On Linux, `local` is the native
-sandbox tailored for Agent Harbor (`sandbox-core`). Rationale: the native
-sandbox is purpose-built for this threat model, and external, often setuid,
-tools add dependencies and attack surface. Observed: no such kind in the schema
-or code.
+sandbox tailored for Agent Harbor (`sandbox-core`). Operator's decision of
+2026-10-09: bubblewrap was retired by
+[Bwrap-Retirement](../milestones/2026-09-29-Bwrap-Retirement.milestones.org)
+and Firejail is likewise not wanted, so a `firejail` or `bwrap` kind or backend
+still named by a spec or milestone is something to remove, not to implement.
+Rationale: the native sandbox is purpose-built for this threat model, and
+external, often setuid, tools add dependencies and attack surface. Observed: no
+such kind in the schema or code.
 
 ## Vocabulary
 

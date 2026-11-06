@@ -461,3 +461,232 @@ async fn test_webui_terminal_viewers_size_the_pty_to_the_smallest_active() {
 
     harness.shutdown();
 }
+
+/// The frames a binary (`framing=binary`) attach sends until `done` says
+/// enough arrived, decoded. A text frame (none is expected) fails the test.
+async fn binary_frames_until<S>(
+    ws: &mut S,
+    mut done: impl FnMut(&[TaskManagerMessage]) -> bool,
+) -> Vec<TaskManagerMessage>
+where
+    S: futures::Stream<Item = Result<WsMessage, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    use ah_rest_server::handlers::sessions::decode_framed_for_test;
+    let mut frames = Vec::new();
+    while !done(&frames) {
+        let msg = tokio::time::timeout(Duration::from_secs(3), ws.next())
+            .await
+            .unwrap_or_else(|_| panic!("timed out; the binary frames so far: {frames:?}"))
+            .expect("terminal WS stream ended")
+            .expect("terminal WS frame error");
+        match msg {
+            WsMessage::Binary(bytes) => {
+                frames.push(decode_framed_for_test(&bytes).expect("a follower-protocol frame"));
+            }
+            WsMessage::Ping(_) | WsMessage::Pong(_) => {}
+            other => panic!("unexpected frame on the binary framing: {other:?}"),
+        }
+    }
+    frames
+}
+
+/// The screen `frames` paint on a fresh terminal: resizes and output, in order.
+fn paint_frames(frames: &[TaskManagerMessage]) -> ScreenModel {
+    let mut screen = ScreenModel::new(80, 24);
+    for frame in frames {
+        match frame {
+            TaskManagerMessage::PtyResize((cols, rows)) => screen.resize(*cols, *rows),
+            TaskManagerMessage::PtyData(bytes) => screen.process(bytes),
+            _ => {}
+        }
+    }
+    screen
+}
+
+/// Push a long-running full-screen agent's output: modes and a header drawn
+/// once at the start, then far more incremental redraws than the in-memory
+/// backlog keeps, so the header and the modes have left it.
+async fn push_long_full_screen_session(controller: &TestTaskController, session_id: &str) {
+    controller.push(session_id, TaskManagerMessage::BacklogFloor(0)).await;
+    controller.push(session_id, TaskManagerMessage::PtyResize((100, 30))).await;
+    controller
+        .push(
+            session_id,
+            TaskManagerMessage::PtyData(
+                b"\x1b[?2004h\x1b[?1049h\x1b[H\x1b[1mHEADER-DRAWN-ONCE\x1b[0m".to_vec(),
+            ),
+        )
+        .await;
+    for i in 0..3000 {
+        controller
+            .push(
+                session_id,
+                TaskManagerMessage::PtyData(format!("\x1b[12;4Hstatus {i:05}").into_bytes()),
+            )
+            .await;
+    }
+}
+
+/// TMUX-AREQ3 (`specs/Terminal-Multiplexers/tmux.md`): the terminal stream
+/// `ah session view` reads begins with the session's current screen, then
+/// live bytes from that point. It draws a session's terminal into a model of
+/// its own over the binary framing; given the retained frames of a long
+/// session it drew a byte tail that assumes a screen, cursor and modes it
+/// never saw — the scrambled view the operator reported (2026-11-05). With
+/// `backlog=screen` it is painted from a snapshot on the agent's grid: the
+/// screen with its attributes, the cursor, the alternate screen and the
+/// input modes. (A scroll region is not restored: the terminal model does
+/// not expose it; `ah_recorder::screen_snapshot`.)
+#[tokio::test]
+async fn tmux_areq3_terminal_stream_starts_with_snapshot() {
+    let controller = Arc::new(TestTaskController::new());
+    let harness = RestHarness::start(controller.clone()).await;
+    let session_id = harness.create_session().await;
+    push_long_full_screen_session(&controller, &session_id).await;
+
+    let url = harness.terminal_ws_url(&session_id, "framing=binary&backlog=screen");
+    let (mut ws, _resp) = connect_async(&url).await.expect("terminal WS connects");
+    let start = binary_frames_until(&mut ws, |frames| {
+        frames.iter().any(|f| matches!(f, TaskManagerMessage::PtyData(_)))
+    })
+    .await;
+    // The snapshot's PTY offset (the end of the stream), then the agent's
+    // grid, then one frame that repaints it.
+    let output_len: u64 = b"\x1b[?2004h\x1b[?1049h\x1b[H\x1b[1mHEADER-DRAWN-ONCE\x1b[0m".len()
+        as u64
+        + (0..3000).map(|i| format!("\x1b[12;4Hstatus {i:05}").len() as u64).sum::<u64>();
+    assert_eq!(
+        start.first(),
+        Some(&TaskManagerMessage::BacklogFloor(output_len)),
+        "{start:?}"
+    );
+    assert_eq!(
+        start.get(1),
+        Some(&TaskManagerMessage::PtyResize((100, 30))),
+        "{start:?}"
+    );
+    assert_eq!(
+        start.len(),
+        3,
+        "one snapshot frame, not the retained frames: {start:?}"
+    );
+    let screen = paint_frames(&start);
+    let text = screen.screen().contents();
+    assert!(text.contains("HEADER-DRAWN-ONCE"), "{text}");
+    assert!(text.contains("status 02999"), "{text}");
+    assert!(screen.screen().alternate_screen(), "the alternate screen");
+    assert!(screen.screen().bracketed_paste(), "bracketed paste");
+    // The cursor where the last redraw left it (row 12, after "status 02999"),
+    // and the header's drawing attributes.
+    assert_eq!(screen.screen().cursor_position(), (11, 15), "the cursor");
+    let header = screen.screen().cell(0, 0).expect("the header's first cell");
+    assert!(header.bold(), "the header is drawn bold");
+    assert!(
+        !screen.screen().cell(11, 3).expect("a status cell").bold(),
+        "the status line is not"
+    );
+
+    controller
+        .push(&session_id, TaskManagerMessage::PtyData(b"LIVE".to_vec()))
+        .await;
+    let live = binary_frames_until(&mut ws, |frames| !frames.is_empty()).await;
+    assert_eq!(live, vec![TaskManagerMessage::PtyData(b"LIVE".to_vec())]);
+
+    harness.shutdown();
+}
+
+/// The binary framing's default is unchanged: `ah session attach` writes it
+/// to the user's own terminal, and is sent the retained frames.
+#[tokio::test]
+async fn a_binary_follower_by_default_is_sent_the_retained_frames() {
+    let controller = Arc::new(TestTaskController::new());
+    let harness = RestHarness::start(controller.clone()).await;
+    let session_id = harness.create_session().await;
+    controller.push(&session_id, TaskManagerMessage::BacklogFloor(0)).await;
+    controller.push(&session_id, TaskManagerMessage::PtyResize((100, 30))).await;
+    controller.push(&session_id, TaskManagerMessage::PtyData(b"one".to_vec())).await;
+    controller.push(&session_id, TaskManagerMessage::PtyData(b"two".to_vec())).await;
+
+    let url = harness.terminal_ws_url(&session_id, "framing=binary");
+    let (mut ws, _resp) = connect_async(&url).await.expect("terminal WS connects");
+    let start = binary_frames_until(&mut ws, |frames| frames.len() >= 3).await;
+    assert_eq!(
+        start,
+        vec![
+            TaskManagerMessage::PtyResize((100, 30)),
+            TaskManagerMessage::PtyData(b"one".to_vec()),
+            TaskManagerMessage::PtyData(b"two".to_vec()),
+        ]
+    );
+
+    harness.shutdown();
+}
+
+/// An idle session whose recorder reconnected after this server restarted
+/// (its first announcement is a floor past the start) and has drawn nothing
+/// since: the server retains no frame of it. `ah session view` showed only
+/// its footer until the agent next drew. A binary follower asking for the
+/// screen is painted it from the session's recording.
+#[tokio::test]
+async fn a_binary_follower_of_an_idle_session_is_painted_from_its_recording() {
+    use ah_recorder::format::{RecData, RecResize, Record};
+    use ah_recorder::writer::{AhrWriter, WriterConfig};
+
+    let recordings = tempfile::tempdir().expect("tempdir");
+    let controller = Arc::new(TestTaskController::new());
+    let config = ah_rest_server::ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
+        api_key: None,
+        enable_cors: true,
+        acp: ah_rest_server::config::AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().expect("ACP bind addr"),
+            ..ah_rest_server::config::AcpConfig::default()
+        },
+        recordings_dir: Some(recordings.path().to_path_buf()),
+        local_recordings_dir: Some(recordings.path().to_path_buf()),
+        ..ah_rest_server::ServerConfig::default()
+    };
+    let harness = RestHarness::start_with_config(controller.clone(), config).await;
+    let session_id = harness.create_session().await;
+
+    let drawn = b"\x1b[?1049h\x1b[H\x1b[1mWELCOME-TO-THE-AGENT\x1b[0m\x1b[20;3H> ".to_vec();
+    let recording = recordings.path().join(&session_id).join("recording.ahr");
+    std::fs::create_dir_all(recording.parent().expect("session dir")).expect("mkdir");
+    let mut writer = AhrWriter::create(&recording, WriterConfig::default()).expect("AHR writer");
+    writer
+        .append_record(Record::Resize(RecResize::new(1, 90, 25)))
+        .expect("resize record");
+    writer
+        .append_record(Record::Data(RecData::new(2, 0, drawn.clone())))
+        .expect("data record");
+    writer.finalize().expect("finalize AHR");
+    controller
+        .push(
+            &session_id,
+            TaskManagerMessage::BacklogFloor(drawn.len() as u64),
+        )
+        .await;
+
+    let url = harness.terminal_ws_url(&session_id, "framing=binary&backlog=screen");
+    let (mut ws, _resp) = connect_async(&url).await.expect("terminal WS connects");
+    let start = binary_frames_until(&mut ws, |frames| {
+        frames.iter().any(|f| matches!(f, TaskManagerMessage::PtyData(_)))
+    })
+    .await;
+    assert!(
+        start.contains(&TaskManagerMessage::PtyResize((90, 25))),
+        "the agent's grid: {start:?}"
+    );
+    let screen = paint_frames(&start);
+    let text = screen.screen().contents();
+    assert!(text.contains("WELCOME-TO-THE-AGENT"), "{text}");
+    assert!(screen.screen().alternate_screen(), "the alternate screen");
+    assert_eq!(
+        screen.screen().cursor_position(),
+        (19, 4),
+        "the cursor where the agent left it"
+    );
+
+    harness.shutdown();
+}

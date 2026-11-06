@@ -1513,6 +1513,10 @@ pub async fn prepare_agent_command(
         }
     }
     let out_dir = crate::agent_launchers::request_capture_out_dir(agent_software, &session_id);
+    // Created owner-only before anything is written into it (a held login's
+    // placeholder, cursor-agent's configuration), decision Q115.
+    llm_api_proxy::capture_dir::create_private_dir_all(&out_dir)
+        .with_context(|| format!("create the launch's directory {}", out_dir.display()))?;
     // The session home, for an agent whose login lives in it.
     let session_home = config.uses_isolated_home().then(|| config.home_dir.clone());
     // Claude Code's placeholder lives in a directory of its own (its
@@ -1621,8 +1625,11 @@ pub async fn prepare_agent_command(
         agent_software,
         &relay,
         &proxy_bin,
-        &out_dir,
-        dial,
+        RelaySite {
+            out_dir: &out_dir,
+            dial,
+            inside_local_sandbox: in_linux_namespace_sandbox,
+        },
         PlaceholderLaunch {
             home: placeholder_home.as_ref(),
             env: &placeholder_env,
@@ -2066,6 +2073,19 @@ fn cursor_session_config_dir(
 /// grok's extra root bundle variable (grok 1.0.52, `xai-grok-extra-ca`).
 pub(crate) const GROK_EXTRA_CA_BUNDLE_ENV: &str = "GROK_EXTRA_CA_BUNDLE";
 
+/// Where a launch's relay runs ([`wrap_in_relay`]).
+struct RelaySite<'a> {
+    /// The launch's directory (the relay's `--out-dir`).
+    out_dir: &'a Path,
+    /// Where the relay opens its connection to the remote proxy, when that is
+    /// not the proxy URL's own address (`--remote-proxy-dial`).
+    dial: Option<std::net::SocketAddr>,
+    /// The relay runs inside the Linux namespace sandbox
+    /// ([`RelayPlacement::LinuxNamespaceSandbox`]), which seals the
+    /// recorder's notification socket directory read-only.
+    inside_local_sandbox: bool,
+}
+
 /// Build the relay command around the prepared agent command.
 // Off Unix and Windows the credential hand-off refuses the launch before the
 // relay is built, so everything after it is unreachable there.
@@ -2075,10 +2095,14 @@ fn wrap_in_relay(
     agent: AgentSoftware,
     relay: &PreparedRelay,
     proxy_bin: &str,
-    out_dir: &Path,
-    dial: Option<std::net::SocketAddr>,
+    site: RelaySite<'_>,
     placeholder: PlaceholderLaunch<'_>,
 ) -> anyhow::Result<tokio::process::Command> {
+    let RelaySite {
+        out_dir,
+        dial,
+        inside_local_sandbox,
+    } = site;
     let PlaceholderLaunch {
         home: placeholder_home,
         env: placeholder_env,
@@ -2086,7 +2110,7 @@ fn wrap_in_relay(
         credential_shim,
         bridged,
     } = placeholder;
-    std::fs::create_dir_all(out_dir)
+    llm_api_proxy::capture_dir::create_private_dir_all(out_dir)
         .with_context(|| format!("create the relay's directory {}", out_dir.display()))?;
     // The relay and the agent read the CA from the launch's directory, which
     // every substrate makes visible; the relay re-checks its fingerprint.
@@ -2146,6 +2170,20 @@ fn wrap_in_relay(
     if let Some(dial) = dial {
         args.push("--remote-proxy-dial".into());
         args.push(dial.to_string().into());
+    }
+    // specs/LLM-Traffic-Sources.md: the relay reports the session's traffic
+    // sources (the proxy's request records, its own tunnel records) to the
+    // recorder over the same notification endpoint a capture wrapper uses.
+    if let Some((socket, sink)) = crate::agent_launchers::request_capture_notification_endpoint(
+        &relay.capture_session_id,
+        inside_local_sandbox,
+    ) {
+        args.push("--notification-socket".into());
+        args.push(socket.into());
+        if let Some(sink) = sink {
+            args.push("--notification-sink".into());
+            args.push(sink.into());
+        }
     }
     // Google's OAuth and API hosts reach the proxy only for a session whose
     // placeholder needs them (agy's Google login, decision Q32); every other

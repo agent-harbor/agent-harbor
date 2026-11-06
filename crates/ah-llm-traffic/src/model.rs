@@ -224,6 +224,9 @@ pub struct ExchangeSummary {
     pub redactions: u32,
     /// Whether the bodies are in the recording.
     pub bodies: BodiesState,
+    /// Where the record came from.
+    #[serde(default)]
+    pub origin: ExchangeOrigin,
 }
 
 /// What kind of conversation a thread is.
@@ -318,6 +321,144 @@ pub struct TrafficList {
     /// Links to the session's other views.
     #[serde(default)]
     pub links: TrafficLinks,
+    /// What every source of the session's traffic held
+    /// (`specs/LLM-Traffic-Sources.md` § "Availability").
+    #[serde(default)]
+    pub availability: TrafficAvailability,
+    /// The device relay's tunnel records, redacted, in order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnels: Vec<TunnelSummary>,
+}
+
+/// Where an exchange's record came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum ExchangeOrigin {
+    /// The session's own capture (`LlmRequest`, `LlmTraffic`).
+    #[default]
+    Session,
+    /// The remote LLM proxy's capture-session log (metadata only).
+    RemoteProxy,
+}
+
+/// A source of a session's traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum SourceKind {
+    /// The session's own events.
+    #[default]
+    SessionEvents,
+    /// The remote LLM proxy's capture-session log.
+    ProxyCapture,
+    /// The device relay's tunnel log.
+    RelayTunnels,
+}
+
+/// What one source held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum SourceState {
+    /// Records were found.
+    Read,
+    /// The source was in use and read, and held nothing.
+    Empty,
+    /// Recording was off, so the source recorded nothing by design.
+    Off,
+    /// The source was in use and could not be read.
+    Unreachable,
+    /// The session runs and nothing has arrived from the source yet.
+    Pending,
+    /// The session did not use the source.
+    #[default]
+    NotApplicable,
+}
+
+/// The overall availability of a session's traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum AvailabilityState {
+    /// Some exchange has captured bodies.
+    Bodies,
+    /// There are records, but no bodies.
+    Metadata,
+    /// Established: there is no traffic. The only state in which a surface
+    /// may say so, and in which the task page's button is disabled.
+    None,
+    /// No records, and it cannot be established that there are none.
+    #[default]
+    Unknown,
+}
+
+/// One source's report.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct SourceReport {
+    /// The source.
+    pub kind: SourceKind,
+    /// What it held.
+    pub state: SourceState,
+    /// How many records it contributed.
+    pub records: u64,
+    /// A stable code, when the state needs one (`unreachable`, `off`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// One sentence, redacted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// `GET /api/v1/sessions/{id}/llm-traffic/availability`, and the list's
+/// `availability`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct TrafficAvailability {
+    /// The overall state.
+    pub state: AvailabilityState,
+    /// A stable code (`captured`, `metadata_only`, `proxy_metadata_only`,
+    /// `recording_off`, `capture_off`, `no_requests`, `source_unreachable`,
+    /// `source_pending`, `sources_not_declared`).
+    pub reason: String,
+    /// One sentence for a person, redacted.
+    pub detail: String,
+    /// Every source, in a fixed order: session events, proxy, tunnels.
+    pub sources: Vec<SourceReport>,
+}
+
+/// One tunnel record of the device relay, redacted.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "camelCase")]
+pub struct TunnelSummary {
+    /// The relay's 1-based order.
+    pub seq: u64,
+    /// When (Unix milliseconds), when the record's time parses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_ms: Option<u64>,
+    /// `CONNECT` for every tunnel.
+    pub method: String,
+    /// `host:port`.
+    pub target: String,
+    /// `remote_proxy`, `device` or `none`.
+    pub route: String,
+    /// Whether the agent was refused.
+    pub refused: bool,
+    /// The status the agent was answered.
+    pub status: u16,
+    /// The refusal's code.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// The refusal's cause.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause: Option<String>,
+    /// More detail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// The kind of a content block.

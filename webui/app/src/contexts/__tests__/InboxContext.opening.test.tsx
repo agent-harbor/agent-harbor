@@ -16,7 +16,7 @@
  */
 
 import { cleanup, render, waitFor } from '@solidjs/testing-library';
-import { MemoryRouter, Route, createMemoryHistory } from '@solidjs/router';
+import { MemoryRouter, useNavigate, Route, createMemoryHistory } from '@solidjs/router';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { InboxProvider, useInbox, type InboxContextValue } from '../InboxContext';
@@ -41,12 +41,16 @@ vi.mock('../../lib/api', () => ({
 
 afterEach(cleanup);
 
+/** Moves the route, as the router does when the operator goes somewhere. */
+let navigateTo: (path: string) => void = () => undefined;
+
 async function renderInbox(): Promise<InboxContextValue> {
   const history = createMemoryHistory();
   history.set({ value: '/tasks/sess-a' });
   let captured: InboxContextValue | undefined;
   function Capture() {
     captured = useInbox();
+    navigateTo = useNavigate();
     return <div data-testid="route" />;
   }
   render(() => (
@@ -88,5 +92,14 @@ describe('InboxProvider: the item being opened', () => {
     // opening item is not on its way any more once the URL is not its own.
     inbox.show('sess-other');
     expect(inbox.openingSessionId()).toBe('sess-b');
+  });
+
+  it('tdp_areq1_an_item_whose_id_only_starts_with_the_opening_one_ends_the_opening', async () => {
+    const inbox = await renderInbox();
+    inbox.next();
+    expect(inbox.openingSessionId()).toBe('sess-b');
+    // `/tasks/sess-bcd` contains `sess-b` but is another item.
+    navigateTo('/tasks/sess-bcd');
+    await waitFor(() => expect(inbox.openingSessionId()).toBeNull());
   });
 });

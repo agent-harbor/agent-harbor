@@ -1,0 +1,43 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Codex, moment 3: final reply.
+state: final_reply_idle
+moment: moment3_end
+items:
+  - {
+      id: header.agent_version,
+      native: 'OpenAI Codex \(v0\.144\.1\)',
+      activity: 'v0\.144\.1',
+      known_gap: AF-M5,
+    }
+  - {
+      id: header.model,
+      native: 'model:\s+gpt-5\.2-codex',
+      activity: 'gpt-5\.2-codex',
+      known_gap: AF-M5,
+    }
+  - { id: header.cwd, native: 'directory:\s+~', activity: 'directory:?\s+~', known_gap: AF-M5 }
+  - { id: mode.permission, native: 'permissions:\s+YOLO mode', activity: 'YOLO', known_gap: AF-M5 }
+  - {
+      id: user_prompt.text,
+      native: 'Run echo command to print hello',
+      activity: 'Run echo command to print hello',
+      known_gap: AF-M5,
+    }
+  - {
+      id: tool_call.args,
+      native: 'Ran echo "hello from terminal" > terminal-output\.txt',
+      activity: 'echo "hello from terminal" > terminal-output\.txt',
+    }
+  - { id: tool_output.no_output_marker, native: '\(no output\)', activity: '\(no output\)' }
+  - {
+      id: final_reply.text,
+      native: 'I executed the echo command',
+      activity: 'I executed the echo command',
+    }
+  - id: final_reply.attributed_as_reply
+    native: 'I executed the echo command'
+    activity: '┤ (ASSISTANT|REPLY)\b'
+    activity_absent: 'THOUGHT[\s\S]*I executed the echo command'
+    known_gap: AF-M5

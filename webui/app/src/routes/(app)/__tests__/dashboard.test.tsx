@@ -18,6 +18,9 @@ const listSessionsMock = vi.hoisted(() => vi.fn());
 
 vi.mock('@solidjs/router', () => ({
   createAsync: createAsyncMock,
+  // The server-rendered variant's data functions are defined with `cache` when
+  // the services module loads; this test never calls them.
+  cache: (fn: unknown) => fn,
   useSearchParams: () => [{}, setSearchParamsMock],
 }));
 

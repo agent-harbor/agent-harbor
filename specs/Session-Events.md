@@ -186,9 +186,19 @@ decoding the stream while a newer one is in use:
    an event (for example `SessionAwaitingInputKind` refines the park it follows),
    the producer emits the event the older peers understand first, then the
    refinement. A peer that predates the refinement drops only that event.
-4. **Golden bytes pin the rules.** Each rule that matters has a test with the
-   shipped bytes as a fixed vector (`awaiting_input_kind_lu_m5.rs`,
+4. **Golden bytes pin the rules.** `session_event_wire_golden.rs` holds the
+   bytes the fleet pins' builds write for one sample of every variant (nested
+   structs filled in, enums at their last variant). The current build must
+   decode each to the same sample and write each sample to the same bytes,
+   and a variant the fixture lacks must come after every variant it has. The
+   fixture is extended from each pin's own commit when the pin is cut, never
+   edited. Narrower vectors pin individual rules
+   (`awaiting_input_kind_lu_m5.rs`,
    `legacy_awaiting_input_bytes_still_decode_and_are_unchanged`).
+5. **A layout that shipped by mistake still decodes.** When a build reshaped a
+   variant, the decoder recognises that build's bytes and turns them into the
+   current events (`SessionEventSeqPayload::decode_events`: the awaiting-input
+   kind of d1cc792b, the commit patch id of 9825f3f6).
 
 _Operator decision requested (LU-M5, 2026-11-03):_ rule 3's "a peer drops the
 refinement and keeps the stream" is the assumed behaviour of the decoders in

@@ -528,7 +528,11 @@ repos:
       # staged paths belong to plus their reverse dependencies in the
       # workspace, chosen by scripts/hooks/clippy-scope.py, which falls back
       # to the whole workspace for paths that affect every crate. Pre-push
-      # (`clippy-workspace`) and CI lint the whole workspace.
+      # (`clippy-workspace`) lints the whole workspace, except that a push
+      # changing no file a crate compiles lints nothing, and a retry of a
+      # tree that passed, or of its clean merge with the remote tip, reuses
+      # that pass (scripts/hooks/clippy-push-gate.py). CI lints the whole
+      # workspace.
       # docs/contributors/how-to-fix-pre-commit-issues.md states the rule.
       - id: clippy
         name: clippy (touched packages and their dependents)
@@ -540,6 +544,52 @@ repos:
           if [ -n "${NIX_BUILD_TOP:-}" ] && [ -z "${IN_NIX_SHELL:-}" ]; then
             echo "Skipping clippy in nix build." >&2
             exit 0
+          fi
+          # Stopgap: run this entry, and so every cargo it starts, without the
+          # Agent Harbor command-trace shim preloaded. Under the 0.6.16 shim a
+          # child forked by a multithreaded cargo could block on a shim mutex
+          # before it exec-ed, holding the build directory lock, so every later
+          # clippy waited forever (issues/2026-11-04-a-commit-hook-hangs-on-a-
+          # cargo-chain-orphaned-by-a-killed-hook.org). Remove this block once
+          # the fleet pin carries 6b0c64351b and 27b83fd013.
+          #
+          # Unsetting LD_PRELOAD here is not enough: a shim loaded into this
+          # shell puts itself back into the environment of every execve it
+          # makes (stackable-hooks auto-propagation, which also drops the
+          # other entries). So the entry re-runs itself through `env` with the
+          # shim dropped from LD_PRELOAD (colon- or space-separated) and
+          # DYLD_INSERT_LIBRARIES (colon-separated) and every other library
+          # kept. The `env` process loads the shim once more, and
+          # AH_CMDTRACE_DISABLE_AUTO_PROPAGATION, set before it loads, stops
+          # that copy from carrying itself on into the command: on Linux its
+          # execvp passes through anyway, but on macOS dyld interposes the
+          # execve that execvp makes. The shim is recognised by the file
+          # names it ships under.
+          if [ -z "${AH_CLIPPY_HOOK_SHIM_DROPPED:-}" ]; then
+            UNSET=()
+            SET=()
+            for var in LD_PRELOAD DYLD_INSERT_LIBRARIES; do
+              kept=""
+              dropped=0
+              # ld.so splits LD_PRELOAD on colons and spaces, dyld splits
+              # DYLD_INSERT_LIBRARIES on colons only.
+              separators=":"
+              if [ "$var" = LD_PRELOAD ]; then separators=": "; fi
+              IFS="$separators" read -r -a entries <<< "${!var:-}"
+              for entry in "${entries[@]}"; do
+                case "${entry##*/}" in
+                  libah_command_trace_shim.so|libah_command_trace_shim.dylib|ah_command_trace_shim.so|ah_command_trace_shim.dylib|ah-trace-shim.so|ah-trace-shim.dylib)
+                    dropped=1 ;;
+                  *) kept="${kept:+$kept:}$entry" ;;
+                esac
+              done
+              if [ "$dropped" = 0 ]; then continue; fi
+              if [ -n "$kept" ]; then SET+=("$var=$kept"); else UNSET+=(-u "$var"); fi
+            done
+            if [ "$((${#UNSET[@]} + ${#SET[@]}))" -gt 0 ]; then
+              # `env` takes its options before the assignments.
+              AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 exec env "${UNSET[@]}" "${SET[@]}" AH_CLIPPY_HOOK_SHIM_DROPPED=1 bash -c "$BASH_EXECUTION_STRING" "$0" "$@"
+            fi
           fi
           MODE="$1"
           shift
@@ -568,7 +618,18 @@ repos:
           # against a 1.94 toolchain, reporting lints 1.94 does not have.
           scripts/check-cargo-subcommand-toolchain.sh clippy || exit 1
           case "$MODE" in
-            workspace) SCOPE="--workspace $EXCLUDES" ;;
+            workspace)
+              # The pre-push run. scripts/hooks/clippy-push-gate.py skips a
+              # tree that already passed with the same lint inputs, narrows a
+              # clean merge of a passed commit with the remote tip to what the
+              # merge changed, and otherwise lints the whole workspace. It
+              # prints `skip`, or a record token (`-`: do not record) and the
+              # package arguments. It keys passes on this entry text too.
+              PLAN="$(CLIPPY_HOOK_ENTRY="$BASH_EXECUTION_STRING" python3 scripts/hooks/clippy-push-gate.py plan "--features=$FEATURES" $EXCLUDES -- "$MODE" "$@")" || PLAN="- --workspace $EXCLUDES"
+              if [ "$PLAN" = skip ]; then exit 0; fi
+              RECORD="${PLAN%% *}"
+              SCOPE="${PLAN#* }"
+              ;;
             scoped)
               # `--exclude` is valid only with `--workspace`, so the selector
               # drops excluded packages from a `-p` list itself. Empty output
@@ -586,12 +647,17 @@ repos:
           # CARGO_TARGET_DIR is inherited from the dev shell (one per checkout,
           # nix/devshell.nix), so these runs share artefacts with each other and
           # with the clippy runs a developer starts by hand.
-          exec cargo clippy --locked $SCOPE --tests --all-targets $FEATURES --no-deps -- -D warnings
+          cargo clippy --locked $SCOPE --tests --all-targets $FEATURES --no-deps -- -D warnings || exit $?
+          # Only a passing pre-push run is recorded.
+          if [ -n "${RECORD:-}" ] && [ "$RECORD" != - ]; then
+            CLIPPY_HOOK_ENTRY="$BASH_EXECUTION_STRING" exec python3 scripts/hooks/clippy-push-gate.py record "--token=$RECORD" "--features=$FEATURES" $EXCLUDES -- "$MODE" "$@"
+          fi
           ' --
         args: [scoped]
         language: system
-        # Rust sources, plus the files clippy-scope.py treats as affecting
-        # every crate (its GLOBAL_PATHS) and per-crate manifests.
+        # Rust sources, per-crate manifests, the root Cargo.lock (which the
+        # selector narrows by its diff against HEAD), plus the files
+        # clippy-scope.py treats as affecting every crate (its GLOBAL_PATHS).
         files: (\.rs|(^|/)Cargo\.toml|^Cargo\.lock|^\.cargo/config(\.toml)?|^\.?clippy\.toml|^rust-toolchain(\.toml)?|^scripts/rustc-workspace-wrapper\.sh|^scripts/hooks/clippy-scope\.py)$
         exclude: (^vendor/|^third_party/)
         # The selector needs every staged path in one invocation.
@@ -603,11 +669,13 @@ repos:
         entry: *clippy-entry
         args: [workspace]
         language: system
-        files: (\.rs|(^|/)Cargo\.toml|^Cargo\.lock|^\.cargo/config(\.toml)?|^\.?clippy\.toml|^rust-toolchain(\.toml)?|^scripts/rustc-workspace-wrapper\.sh|^scripts/hooks/clippy-scope\.py)$
-        exclude: (^vendor/|^third_party/)
+        # Every push runs the entry, and clippy-push-gate.py decides from the
+        # pushed range whether anything a crate compiles changed. A `files`
+        # pattern cannot: crates also compile non-Rust files (include_str!,
+        # build-script inputs), and prek passes a hook no deleted path.
+        always_run: true
         pass_filenames: false
         stages: [pre-push, manual]
-        types: [file]
 
       - id: verify-clippy-scope
         name: verify the pre-commit clippy package selection
@@ -619,6 +687,30 @@ repos:
         entry: python3 -m unittest scripts/test_clippy_scope.py
         language: system
         files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-scope|test_clippy_scope|hook_test_env)\.py)$
+        pass_filenames: false
+
+      - id: verify-clippy-push-gate
+        name: verify the pre-push clippy result cache
+        # A cached pass that is reused wrongly lets a lint reach the branch.
+        # The tests push through the real hook to a local bare remote: a
+        # retry of a passed tree skips, a clean rebase lints only what came
+        # in (and its lints still block), a push of only a file a crate
+        # compiles lints, one of nothing a crate compiles does not, and a
+        # hand-resolved conflict, a changed lint input or a corrupted cache
+        # lints the whole workspace.
+        entry: python3 -m unittest scripts/test_clippy_push_gate.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-push-gate|hooks/clippy-scope|test_clippy_push_gate|hook_test_env)\.py)$
+        pass_filenames: false
+
+      - id: verify-clippy-hook-preload
+        name: verify the clippy hooks drop the command-trace shim
+        # The stopgap in `clippy-entry`: cargo runs with the command-trace
+        # shim removed from LD_PRELOAD and DYLD_INSERT_LIBRARIES, other
+        # preloaded libraries kept. Remove with that block.
+        entry: python3 -m unittest scripts/test_clippy_hook_preload.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:test_clippy_hook_preload|hook_test_env)\.py|scripts/check-cargo-subcommand-toolchain\.sh)$
         pass_filenames: false
 
       # ========================================================================
@@ -649,7 +741,9 @@ repos:
         entry: cspell --no-must-find-files --no-progress --cache --config .cspell.json --exclude .obsidian/**
         language: system
         files: \.(md)$
-        exclude: ^\.ah/
+        # The pinned branching-policy snapshot is upstream text checked by
+        # SHA-256 (fixtures/metacraft-branching-policy/SOURCE.toml).
+        exclude: ^(\.ah/|fixtures/metacraft-branching-policy/)
         types: [file]
 
       # ========================================================================
@@ -693,7 +787,9 @@ repos:
         entry: python3 scripts/hooks/run-node-tool.py markdownlint-cli2 --no-globs --
         language: system
         files: \.md$
-        exclude: ^third_party/
+        # The pinned branching-policy snapshot must stay byte-identical to
+        # upstream: SOURCE.toml records a SHA-256 per file.
+        exclude: ^(third_party/|fixtures/metacraft-branching-policy/)
         types: [file]
 
       - id: markdownlint-fix
@@ -707,7 +803,9 @@ repos:
         entry: python3 scripts/hooks/run-node-tool.py markdownlint-cli2 --fix --no-globs --
         language: system
         files: \.md$
-        exclude: ^third_party/
+        # The pinned branching-policy snapshot must stay byte-identical to
+        # upstream: SOURCE.toml records a SHA-256 per file.
+        exclude: ^(third_party/|fixtures/metacraft-branching-policy/)
         types: [file]
 
       # ========================================================================

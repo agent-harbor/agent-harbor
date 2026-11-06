@@ -16,15 +16,16 @@
 
 ** Executor table
 
-   | Host              | Queue, in order                | Why                                    |
-   |-------------------+--------------------------------+----------------------------------------|
-   | nixos-ci-bare-003 | M1, M2, M3, M4, M5, M6, M7, M9 | every milestone that needs no macOS    |
-   | m1                | M8                             | the macOS terminal check (M8 needs it) |
+   | Host              | Queue, in order                    | Why                                                                         |
+   |-------------------+------------------------------------+-----------------------------------------------------------------------------|
+   | nixos-ci-bare-003 | M1, M2, M3, M4, M5, M6, M7, M9     | all platform-neutral work, in dependency order                              |
+   | m1                | M8                                 | the macOS terminal check, once m1's main workspace can cut a campaign again |
 
-   First assigned 2026-11-05 by fleet load: xps-nixos, home-pc, arch,
-   high-mem-server and nixos-ci-bare-001/002/004 were full. Reassigned by the
-   manager on 2026-11-05: nixos-ci-bare-003 took over M2, M4, M6 and M7 from
-   m1, which keeps only M8. M10 has no host until the operator decides.
+   Assigned 2026-11-05 by fleet load: xps-nixos, home-pc, arch, high-mem-server and
+   nixos-ci-bare-001/002/004 were full, and m1's `repro branch` failed (its main
+   workspace's `nixpkgs` and `third-party/*` clones reference a missing legacy object
+   cache), so its proxy and daemon queue moved to nixos-ci-bare-003. M10 has no host
+   until the operator decides.
 
 ** External steps (approved before the campaign starts)
 

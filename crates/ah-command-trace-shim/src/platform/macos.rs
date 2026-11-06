@@ -111,6 +111,11 @@ fn initialize_shim() {
 
     // Store the state globally
     let _ = SHIM_STATE.set(std::sync::Mutex::new(state.clone()));
+    // Latch the exec-time veto's configuration now, while this process is
+    // the image the loader started: the first exec hook to ask may run in a
+    // child forked from a multithreaded process, which must not initialise
+    // anything (`crate::fork_window`).
+    let _ = crate::exec_veto::config();
 
     // Decision-making is shared with Linux and Windows. Raw TLS request
     // capture uses this library only for connect(2) redirection inside the

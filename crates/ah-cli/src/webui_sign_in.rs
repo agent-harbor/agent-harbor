@@ -12,12 +12,29 @@
 //! - `assigned-name`: the home name the inventory assigned to this hub
 //!   (`<name>.home.arpa`). It is the passkey RP ID. Its rendering source is
 //!   pending (OQ-PWL1); until it is set, no passkey is offered.
+//!
+//! Three more keys set the web sessions (WebUI-PRD WSIGN-AREQ4, WSIGN-AREQ5):
+//!
+//! - `session-idle-hours`: how long a browser-length session lives without a
+//!   request, 1 to 168 (default 12).
+//! - `keep-signed-in-days`: how long a "Keep me signed in" session lives
+//!   without a request, 1 to 400 (default 30; browsers cap a cookie at 400 days,
+//!   <https://httpwg.org/http-extensions/draft-ietf-httpbis-rfc6265bis.html#name-the-max-age-attribute>).
+//! - `trusted-proxies`: the IP addresses of TLS proxies in front of the server,
+//!   whose `X-Forwarded-Proto` and `X-Forwarded-For` are believed (default none).
+//!
+//! A value out of range or of the wrong type is replaced by the default and
+//! logged as an error; an entry of `trusted-proxies` that is not an address is
+//! dropped and logged.
 
+use std::net::IpAddr;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use ah_rest_server::webui_passkey::{
     WebuiSignInConfig, WebuiSignInMode, detect_passkey_relying_party,
 };
+use ah_rest_server::webui_session::{SessionLifetimes, WebuiSessionConfig};
 use serde_json::Value;
 
 /// The WebUI sign-in settings of this user's configuration, with the passkey
@@ -74,6 +91,66 @@ pub fn webui_sign_in_from(resolved: &Value, passkey_file: PathBuf) -> WebuiSignI
     }
 }
 
+/// The web session settings of this user's configuration. A configuration that
+/// fails to load gives the defaults: no proxy is trusted, which is the safe side.
+pub fn configured_webui_session() -> WebuiSessionConfig {
+    match crate::config::load_config(None, None, None) {
+        Ok(config) => webui_session_from(&config.resolved_json),
+        Err(_) => WebuiSessionConfig::default(),
+    }
+}
+
+/// The web session settings in `resolved`, the resolved configuration.
+pub fn webui_session_from(resolved: &Value) -> WebuiSessionConfig {
+    let defaults = SessionLifetimes::default();
+    let hours = whole_number_in(resolved, "/webui/session-idle-hours", 1, 168);
+    let days = whole_number_in(resolved, "/webui/keep-signed-in-days", 1, 400);
+    let lifetimes = SessionLifetimes {
+        browser_idle: hours.map_or(defaults.browser_idle, |hours| {
+            Duration::from_secs(hours * 3600)
+        }),
+        kept: days.map_or(defaults.kept, |days| Duration::from_secs(days * 86_400)),
+    };
+    let trusted_proxies = match resolved.pointer("/webui/trusted-proxies") {
+        None => Vec::new(),
+        Some(Value::Array(entries)) => entries
+            .iter()
+            .filter_map(|entry| match entry.as_str().map(str::parse::<IpAddr>) {
+                Some(Ok(address)) => Some(address),
+                _ => {
+                    tracing::error!(entry = %entry, "webui.trusted-proxies: not an IP address; ignored");
+                    None
+                }
+            })
+            .collect(),
+        Some(_) => {
+            tracing::error!("webui.trusted-proxies must be a list of IP addresses; no proxy is trusted");
+            Vec::new()
+        }
+    };
+    WebuiSessionConfig {
+        lifetimes,
+        trusted_proxies,
+    }
+}
+
+/// The whole number at `pointer`, when it is one from `min` to `max`. Absent is
+/// `None` quietly; anything else is `None` and logged.
+fn whole_number_in(resolved: &Value, pointer: &str, min: u64, max: u64) -> Option<u64> {
+    let value = resolved.pointer(pointer)?;
+    match value.as_u64() {
+        Some(number) if (min..=max).contains(&number) => Some(number),
+        _ => {
+            tracing::error!(
+                key = %pointer.trim_start_matches('/').replace('/', "."),
+                value = %value,
+                "must be a whole number from {min} to {max}; the default is used"
+            );
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! Pure tests of the configuration reader. They pass a JSON document in, so
@@ -124,5 +201,55 @@ mod tests {
         let config = webui_sign_in_from(&json!({"webui": {"sign-in": "passkey"}}), file());
         assert_eq!(config.mode, WebuiSignInMode::Passkey);
         assert!(!config.passkey_offered());
+    }
+
+    #[test]
+    fn webui_session_lifetimes_from_configuration() {
+        let defaults = webui_session_from(&json!({}));
+        assert_eq!(defaults, WebuiSessionConfig::default());
+        assert_eq!(
+            defaults.lifetimes.browser_idle,
+            Duration::from_secs(12 * 3600)
+        );
+        assert_eq!(defaults.lifetimes.kept, Duration::from_secs(30 * 86_400));
+
+        let set = webui_session_from(&json!({"webui": {
+            "session-idle-hours": 2,
+            "keep-signed-in-days": 400,
+            "trusted-proxies": ["127.0.0.1", "::1", "nginx.local"],
+        }}));
+        assert_eq!(set.lifetimes.browser_idle, Duration::from_secs(2 * 3600));
+        assert_eq!(set.lifetimes.kept, Duration::from_secs(400 * 86_400));
+        let expected: Vec<IpAddr> = vec!["127.0.0.1".parse().unwrap(), "::1".parse().unwrap()];
+        assert_eq!(set.trusted_proxies, expected, "a name is not an address");
+
+        for bad in [json!(0), json!(401), json!(1.5), json!("12"), json!(-1)] {
+            let config = webui_session_from(
+                &json!({"webui": {"session-idle-hours": bad, "keep-signed-in-days": bad}}),
+            );
+            assert_eq!(
+                config.lifetimes,
+                SessionLifetimes::default(),
+                "{bad} falls back"
+            );
+        }
+        assert_eq!(
+            webui_session_from(&json!({"webui": {"session-idle-hours": 169}}))
+                .lifetimes
+                .browser_idle,
+            Duration::from_secs(12 * 3600),
+            "hours stop at a week"
+        );
+        assert_eq!(
+            webui_session_from(&json!({"webui": {"keep-signed-in-days": 401}}))
+                .lifetimes
+                .kept,
+            Duration::from_secs(30 * 86_400)
+        );
+        assert!(
+            webui_session_from(&json!({"webui": {"trusted-proxies": "127.0.0.1"}}))
+                .trusted_proxies
+                .is_empty()
+        );
     }
 }

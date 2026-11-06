@@ -28,6 +28,7 @@
  * data, so the shared viewer gains no write action.
  */
 
+import { Present } from '../../lib/Present';
 import { For, Show, createResource, createSignal } from 'solid-js';
 
 import { SessionTimelineScrubber } from './SessionTimelineScrubber';
@@ -186,7 +187,7 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
   };
 
   return (
-    <Show when={timeline()}>
+    <Present when={timeline()}>
       {tl => (
         <section
           class="border-t border-bdr bg-surface-muted px-4 py-3"
@@ -199,7 +200,7 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
             disabled={seeking()}
           />
 
-          <Show when={seekState()}>
+          <Present when={seekState()}>
             {st => (
               <div class="mt-3" data-testid="scrubbed-moment">
                 <pre
@@ -230,7 +231,7 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
                   </div>
                 </Show>
 
-                <Show when={diff()}>
+                <Present when={diff()}>
                   {d => (
                     <div
                       class="mt-2 rounded border border-bdr"
@@ -240,7 +241,7 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
                       <DiffViewer content={d().content} filePath="" />
                     </div>
                   )}
-                </Show>
+                </Present>
 
                 {/* Full-tree AgentHarborFS SnapshotBrowser (Session-Sharing M16).
                     Renders the whole session snapshot tree at the scrubbed
@@ -268,10 +269,10 @@ export function SharedSessionTimeline(props: SharedSessionTimelineProps) {
                 </Show>
               </div>
             )}
-          </Show>
+          </Present>
         </section>
       )}
-    </Show>
+    </Present>
   );
 }
 

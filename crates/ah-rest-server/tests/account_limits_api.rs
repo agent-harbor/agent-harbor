@@ -1639,8 +1639,10 @@ async fn e2e_account_limits_endpoints_refuse_tenant_zero_and_session_tokens_with
     let cookie_secret = server
         .ui_auth
         .exchange_login_code(&code)
+        .await
         .expect("exchange")
-        .expect("a WebUI session");
+        .expect("a WebUI session")
+        .0;
     let cookie = format!("ah_ui_session={cookie_secret}");
     for route in ["", "/claude%3Awork-a"] {
         let (status, body, _) = read(
@@ -3380,8 +3382,10 @@ async fn e2e_account_limits_refresh_post_cookie_rule() {
     let secret = server
         .ui_auth
         .exchange_login_code(&code)
+        .await
         .expect("exchange")
-        .expect("a WebUI session");
+        .expect("a WebUI session")
+        .0;
     let cookie = format!("ah_ui_session={secret}");
     let url = server.url("/codex%3Awork-b/refresh");
 
@@ -4423,7 +4427,13 @@ async fn e2e_al39_only_a_device_credential_pushes_roster_facts_and_status() {
     let code = server.ui_auth.mint(UiCredentialKind::LoginCode).expect("login code");
     let cookie = format!(
         "ah_ui_session={}",
-        server.ui_auth.exchange_login_code(&code).expect("exchange").expect("a session")
+        server
+            .ui_auth
+            .exchange_login_code(&code)
+            .await
+            .expect("exchange")
+            .expect("a session")
+            .0
     );
     let post_with_cookie = |body: ah_rest_api_contract::AccountLimitObservationsBatch| {
         let request = http

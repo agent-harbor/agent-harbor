@@ -566,12 +566,17 @@ where
                         }
                         Command::SwitchTui => run_tui(&input_state).await,
                         Command::Palette => {
+                            // While the palette is open, the agent's output goes to the
+                            // screen model only, so it cannot draw over the palette's rows;
+                            // the screen is repainted from the model when it closes.
+                            input_state.suspended.store(true, std::sync::atomic::Ordering::SeqCst);
                             next = palette_session(
                                 std::mem::take(&mut rest),
                                 &mut stdin,
                                 snapshots.get().copied().unwrap_or_default(),
                             )
                             .await;
+                            input_state.suspended.store(false, std::sync::atomic::Ordering::SeqCst);
                             repaint_agent(&input_state).await;
                         }
                     }

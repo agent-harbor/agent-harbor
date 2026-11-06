@@ -1,0 +1,47 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+# Claude Code, moment 2: Bash tool call running.
+state: tool_call
+moment: moment2_mid
+items:
+  - {
+      id: header.model,
+      native: 'Opus 4\.8 \(1M context\)',
+      activity: 'Opus 4\.8',
+      known_gap: AF-M5,
+    }
+  - {
+      id: header.billing,
+      native: 'API Usage Billing',
+      activity: 'API Usage Billing',
+      known_gap: AF-M5,
+    }
+  - { id: header.cwd, native: '/tmp/\.tmp\w+', activity: '/tmp/\.tmp\w+', known_gap: AF-M5 }
+  - {
+      id: user_prompt.text,
+      native: 'Run echo command to print hello',
+      activity: 'Run echo command to print hello',
+      known_gap: AF-M5,
+    }
+  - { id: tool_call.name, native: 'Bash\(', activity: 'Bash' }
+  - {
+      id: tool_call.args,
+      native: 'Bash\(echo "hello from terminal" > terminal-output\.txt\)',
+      activity: 'echo "hello from terminal" > terminal-output\.txt',
+    }
+  - { id: tool_call.state_running, native: 'Running…', activity: 'RUNNING Bash' }
+  - { id: status_line.spinner, native: 'Schlepping…', activity: 'Schlepping', known_gap: AF-M5 }
+  - { id: status_line.tokens, native: '↓ 14 tokens', activity: '14 tokens', known_gap: AF-M5 }
+  - {
+      id: status_line.interrupt_hint,
+      native: 'esc to interrupt',
+      activity: 'esc to interrupt',
+      known_gap: AF-M5,
+    }
+  - {
+      id: mode.permission,
+      native: 'bypass permissions on',
+      activity: 'bypass permissions',
+      known_gap: AF-M5,
+    }

@@ -79,6 +79,9 @@ pub async fn run_dashboard(deps: TuiDependencies) -> Result<(), Box<dyn std::err
     if let Some(source) = deps.account_limits.clone() {
         view_model.set_account_limits_source(source);
     }
+    if let Some(source) = deps.inbox.clone() {
+        view_model.set_inbox_source(source);
+    }
 
     // Start background loading of workspace data
     view_model.start_background_loading();

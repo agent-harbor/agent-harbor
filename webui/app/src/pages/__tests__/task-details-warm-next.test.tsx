@@ -23,6 +23,8 @@ import { MemoryRouter, Route, createMemoryHistory, useParams } from '@solidjs/ro
 import { Suspense, createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { createSessionListStore } from '../../state/session-list-store';
+import type { ChatHistorySessionItemDto } from '../task-details/history-types';
 import { InboxContext, type InboxContextValue } from '../../contexts/InboxContext';
 import TaskDetailsRoute from '../../routes/(app)/tasks/[id]';
 import { StorybookProviders } from '../../stories/MockProviders';
@@ -71,6 +73,7 @@ function stubInbox(
   return {
     items: () => [],
     current: () => null,
+    degraded: () => [],
     itemFor: () => null,
     position: () => null,
     arrivedByNavigation: () => false,
@@ -91,10 +94,20 @@ function stubInbox(
   } as InboxContextValue;
 }
 
-async function renderRoute() {
+async function renderRoute(options: { q?: string } = {}) {
   const navigated: string[] = [];
   const shows: string[] = [];
-  const { services, calls } = countedServices(navigated);
+  const { services: counted, calls } = countedServices(navigated);
+  // The sessions list store is app-wide: record every READ it makes of the hub (not every
+  // request for one: a fresh list is not read again).
+  const listReads: Array<Record<string, unknown>> = [];
+  const services: TaskDetailsServices = {
+    ...counted,
+    sessionList: createSessionListStore<ChatHistorySessionItemDto>(async params => {
+      listReads.push({ ...params });
+      return { ok: true, items: [] };
+    }),
+  };
   const [nextId, setNextId] = createSignal<string | null>(NEXT);
   const [prevId, setPrevId] = createSignal<string | null>(null);
   const [openingId, setOpeningId] = createSignal<string | null>(null);
@@ -122,7 +135,11 @@ async function renderRoute() {
                 <TaskDetailsServicesProvider
                   services={{
                     ...services,
-                    router: { ...services.router, routeId: () => params['id'] },
+                    router: {
+                      ...services.router,
+                      routeId: () => params['id'],
+                      searchParams: () => (options.q ? { q: options.q } : {}),
+                    },
                   }}
                 >
                   <TaskDetailsRoute />
@@ -141,7 +158,7 @@ async function renderRoute() {
       'OAuth2',
     ),
   );
-  return { history, navigated, shows, calls, pressNext };
+  return { history, navigated, shows, calls, listReads, pressNext };
 }
 
 const item = (id: string) =>
@@ -159,6 +176,27 @@ describe('task details: the next item is warm', () => {
     expect(warm.getAttribute('aria-hidden')).toBe('true');
     // The warm page is a whole page, not a placeholder.
     expect(warm.querySelector('[data-testid="task-details"]')).not.toBeNull();
+  });
+
+  it('tdp_areq12_a_warm_page_never_rewrites_the_shared_sessions_list_query', async () => {
+    const { listReads } = await renderRoute({ q: 'oauth' });
+    // Every read of the shared store after the pages settled is the shown page's query.
+    await waitFor(() => expect(listReads.length).toBeGreaterThan(0));
+    expect(listReads.at(-1)).toMatchObject({ q: expect.stringContaining('oauth') });
+    for (const read of listReads)
+      expect(read).toMatchObject({ q: expect.stringContaining('oauth') });
+  });
+
+  it('plb_history_budget_pressing_next_makes_no_further_history_read', async () => {
+    const { history, listReads, pressNext } = await renderRoute();
+    await waitFor(() => expect(listReads.length).toBeGreaterThan(0));
+    const before = listReads.length;
+    pressNext();
+    history.set({ value: `/tasks/${NEXT}` });
+    await waitFor(() => expect(item(NEXT).hasAttribute('hidden')).toBe(false));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    // The list was read when the first page opened; Next shows another page of the same list.
+    expect(listReads.length).toBe(before);
   });
 
   it('tdp_areq1_choosing_next_only_flips_visibility_and_builds_and_requests_nothing', async () => {

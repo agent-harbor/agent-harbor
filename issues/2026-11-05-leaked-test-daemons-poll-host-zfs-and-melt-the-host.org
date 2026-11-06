@@ -112,3 +112,16 @@
   - The guard fails a run on every daemon that outlived its test, including
     ones that predate this change's tests; expect it to surface existing
     leakers on its first runs.
+  - Seen 2026-11-06 on nixos-ci-bare-002: =just test-rust-package-focused
+    ah-cli -E 'binary(recorder_terminal_input_e2e)'= ran 16 of 16 tests green,
+    and the guard failed the run on 6 daemons that outlived their tests. They
+    came from =real_claude_placeholder_launch_asks_no_api_key_question= (2),
+    =real_claude_tui_accepts_keys_through_the_recorder=,
+    =real_codex_first_esc_closes_the_hooks_review=,
+    =real_codex_tui_accepts_keys_through_the_recorder= and
+    =ssh_from_a_recorded_session_is_intact=. Each was between 3 and 4 minutes
+    old at the check. Every one of these tests launches =ah <agent>= in a
+    private tmux server and auto-starts a daemon through it (=server start=,
+    then =daemon serve --daemon-child=). That daemon is not released when the
+    test ends, so these launches share one leak rather than each test
+    leaking on its own. The guard stopped all six.

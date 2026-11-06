@@ -90,7 +90,7 @@ and pushing them to an OpenTelemetry collector.
 
 ### FOBS-AREQ4: No credential in a log, a status document or a metric
 
-☐ Planned (✓ for the events landed in [§8](#8-implementation)).
+⚠ Partial: logs and the status documents are scrubbed ([§8](#8-implementation)); the metrics of [§5](#5-metrics) are not implemented yet.
 Non-negotiable constraint, from the operator's task rules: "Logs must never
 contain them; the spec must say so and tests must check it." Operator
 decision, 2026-11-04 (D8): text another process sent is kept and scrubbed.
@@ -99,9 +99,13 @@ No log record, introspection answer or metric of the four processes carries
 a token, API key, password, cookie, `Authorization` or `Cookie` header, or
 any value starting `ahpx_`, `ahps_` or `ahct_`. Every error text that came
 from another process passes through
-`ah_rest_api_contract::redaction::redact_secrets` before it is logged or
+`ah_rest_api_contract::redaction::redact_secrets` before it is stored or
 reported; the text is kept, so a hub's explanation of a refusal still
-reaches the operator.
+reaches the operator. Every log record, whatever its call site, passes
+`ah_rest_api_contract::redaction::redact_secret_tokens` on its way to the
+log: that scrub replaces only secrets recognised by their own shape, because
+the key/value patterns of `redact_secrets` would run past a field to the end
+of a JSON record and corrupt it.
 
 - _Rationale:_ logs and status are copied into issues, chats and agent
   context; a credential there is disclosed.
@@ -221,8 +225,9 @@ of each direct session for this.
   `executor.recovered` transitions are derived by the fleet monitor
   ([Fleet-Monitoring.md](Fleet-Monitoring.md) § Events, D16): the transition is the
   moment the "last heard" of that device crosses the threshold below, in either
-  direction. The threshold is a hub setting this requirement leaves to be fixed
-  (no value is chosen here); the fleet monitor adds none of its own where this one exists.
+  direction. The threshold is the `degraded` threshold defined under FOBS-AREQ11: a
+  count of missed heartbeats, applied to the device's "last heard" age. The fleet
+  monitor adds none of its own where this one exists.
 - _Rationale:_ a healthy quiet session re-registers rarely, so its last
   registration alone looks stale.
 - _Observed:_ a session that uploads but does not re-register shows a
@@ -233,22 +238,35 @@ of each direct session for this.
 ☐ Planned. Operator decision, 2026-11-04 (D12).
 
 `GET /api/v1/executors` reports, as `health`, the presence state the hub
-holds for each executor (`available`, `degraded`, `offline`, …), and
+holds for each executor (`available`, `stale`, `degraded`, `lost`, …), and
 `healthy=true` matches `available` only. Each executor also carries
-`lastHeartbeatAt` and `connectedAt`.
+`lastHeartbeatAt` and `connectedAt`. The states, and the missed-heartbeat counts
+that separate them, are those of
+[Executor-Enrollment.md](Executor-Enrollment.md) § 6.7.1, which is the one
+presence state machine; this requirement adds no states of its own.
 
-- The transition into and out of `offline` is the source of the fleet monitor's
-  `executor.unreachable` and `executor.recovered` for an enrolled executor
+- Entering `degraded` (3 missed heartbeats by default) is the source of the fleet
+  monitor's `executor.unreachable` for an enrolled executor, and leaving it is the
+  source of `executor.recovered`
   ([Fleet-Monitoring.md](Fleet-Monitoring.md) § Events, D16), so the two notions of an
-  executor being gone cannot disagree. The heartbeat age at which an executor reads
-  `offline` is the same threshold as in FOBS-AREQ10 and is not set here.
+  executor being gone cannot disagree. `stale` (1 missed heartbeat) is a display state
+  for `ah hubs` and `GET /api/v1/executors` and raises nothing; `lost` (6 missed
+  heartbeats) starts the `reattach_window` and raises no further event.
+- **The thresholds are counted in missed heartbeats, not seconds**, at the executor's
+  configured heartbeat interval: `stale_after_missed` 1, `degraded_after_missed` 3 and
+  `lost_after_missed` 6, fleet-wide hub settings kept next to the interval. At the 5 s
+  default interval that is 5 s, 15 s and 30 s; at a 30 s interval, 30 s, 90 s and 180 s.
+  _This is a manager decision (relayed 2026-11-06), not an operator one, and the
+  operator can override the counts._ The same `degraded_after_missed` count applies to
+  FOBS-AREQ10 for a direct daemon, as the age of its "last heard" divided by the
+  heartbeat interval of its reverse stream.
 - _Rationale:_ every executor reads `healthy` today, so the filter filters
   nothing.
-- _Observed:_ an executor whose heartbeats stopped reads `offline`.
+- _Observed:_ an executor whose heartbeats stopped reads `degraded`, then `lost`.
 
 ### FOBS-AREQ12: A connection attempt that gets no answer ends
 
-☐ Planned. Operator decision, 2026-11-04 (D9): configurable, 15 s by default.
+⚠ Partial: the 15 s bound is implemented for the executor's dial to the fleet endpoint; the setting that changes it is planned. Operator decision, 2026-11-04 (D9): configurable, 15 s by default.
 
 A QUIC handshake to a server that does not answer gives up after a bounded
 time and is retried with the existing back-off. The bound is a setting,
@@ -360,8 +378,9 @@ Serves [FOBS-AREQ1](#fobs-areq1-key-transitions-are-named-events) and
   two, and the operator's description is free text that may hold anything).
   A credential is identified only by its digest prefix, and only where a
   refusal must name which one. Error text another process sent, in any of the
-  four processes, is logged only after
-  `ah_rest_api_contract::redaction::redact_secrets`
+  four processes, is stored and reported only after
+  `ah_rest_api_contract::redaction::redact_secrets`, and every log record
+  passes `redact_secret_tokens` at the log's writer
   ([FOBS-AREQ4](#fobs-areq4-no-credential-in-a-log-a-status-document-or-a-metric)).
   Tests check this ([§6](#6-tests)).
 
@@ -422,13 +441,13 @@ intended behaviour. A session routed nowhere is reported by
 
 ### 3.4 Relay and tunnel
 
-| Event                               | Level                                              | Fields                                                    | When                                                                                                                                                       |
-| ----------------------------------- | -------------------------------------------------- | --------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `executor_connect_attempt`          | INFO on the first attempt of a streak, DEBUG after | `enrollment`, `dialed_address`, `attempt`                 | The executor dials the hub; the field names the address dialed.                                                                                            |
-| `executor_handshake_timed_out`      | WARN                                               | `enrollment`, `dialed_address`, `timeout_ms`              | A QUIC handshake gets no answer within a bounded time ([FOBS-AREQ12](#fobs-areq12-a-connection-attempt-that-gets-no-answer-ends); 15 s unless configured). |
-| `enrollment_identity_expired`       | WARN                                               | `enrollment`, `not_after`                                 | An install or reconnect finds the SVID expired.                                                                                                            |
-| `live_relay_stalled` / `_resumed`   | WARN / INFO                                        | `session_id`, `stalled_ms`, `input_held`, `input_refused` | The live recorder misses its heartbeat, and recovers.                                                                                                      |
-| `session_tunnel_opened` / `_closed` | INFO                                               | `session_id`, `peer`, `reason`                            | A cross-machine session tunnel.                                                                                                                            |
+| Event                               | Level                                              | Fields                                                    | When                                                                                                                                                         |
+| ----------------------------------- | -------------------------------------------------- | --------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `executor_connect_attempt`          | INFO on the first attempt of a streak, DEBUG after | `enrollment`, `dialed_address`, `attempt`                 | The executor dials the hub; the field names the address dialed.                                                                                              |
+| `executor_handshake_timed_out`      | WARN                                               | `enrollment`, `dialed_address`, `timeout_ms`              | A QUIC handshake gets no answer within a bounded time ([FOBS-AREQ12](#fobs-areq12-a-connection-attempt-that-gets-no-answer-ends); 15 s unless configured). ✓ |
+| `enrollment_identity_expired`       | WARN                                               | `enrollment`, `not_after`                                 | An install or reconnect finds the SVID expired.                                                                                                              |
+| `live_relay_stalled` / `_resumed`   | WARN / INFO                                        | `session_id`, `stalled_ms`, `input_held`, `input_refused` | The live recorder misses its heartbeat, and recovers.                                                                                                        |
+| `session_tunnel_opened` / `_closed` | INFO                                               | `session_id`, `peer`, `reason`                            | A cross-machine session tunnel.                                                                                                                              |
 
 ### 3.5 LLM proxy
 
@@ -726,6 +745,19 @@ marked ✓:
   `ah_rest_api_contract::redaction::redact_secrets` matches `ahpx_`, `ahps_`
   and `ahct_` tokens, which also masks them in what an external viewer of a
   shared session sees.
+- **[FOBS-AREQ4](#fobs-areq4-no-credential-in-a-log-a-status-document-or-a-metric):**
+  every record a process writes through `ah_logging` passes
+  `redact_secret_tokens` at its writer (`ah_logging::RedactingMakeWriter`, installed
+  by `init_with_writer`, which every `ah_logging` entry point uses); the LLM
+  proxy, which installs its own subscriber, wraps its writer in the same
+  type. So the daemon, the hub and the executor (the `ah` and `ah-rest-server`
+  binaries) and the proxy log no token of a recognised shape, whichever call
+  site logs it. The status
+  documents keep a remote error scrubbed too: `last_error` of an upstream
+  server (`ah_server::server_pool`), of an enrollment
+  (`EnrollmentRuntimeStatus::record_error`) and of a fleet's registry row
+  (`ah_cli::fleet`), and every description `describe_error` and the session
+  router's `describe_failure` give of a server's answer.
 - **[FOBS-AREQ5](#fobs-areq5-the-hub-knows-which-daemon-records-each-session):**
   `ah_rest_api_contract::DirectSessionDaemon` in every registration, filled
   by `registered_daemon` in [runtime.rs](../crates/ah-cli/src/daemon/runtime.rs);

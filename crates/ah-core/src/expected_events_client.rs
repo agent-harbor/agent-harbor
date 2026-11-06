@@ -125,6 +125,32 @@ pub enum ExpectedEventRequest {
     /// new traffic has closed the incident that said so. Appended last so the
     /// SSZ union indices of the earlier variants are unchanged.
     ProxySilence(ProxySilenceData),
+    /// A record of one of the session's LLM traffic sources from the device
+    /// relay of a remote-relay launch (`specs/LLM-Traffic-Sources.md`): its
+    /// sources declaration, a batch of the remote proxy's request records,
+    /// a batch of its own tunnel records, or a source's status. The recorder
+    /// writes it as a `SessionEvent::Orchestration` of the same `kind`.
+    /// Appended last so the SSZ union indices of the earlier variants are
+    /// unchanged.
+    TrafficSourceRecords(TrafficSourceRecordsData),
+}
+
+/// One traffic-source record ([`ExpectedEventRequest::TrafficSourceRecords`]).
+///
+/// The payload is the JSON of
+/// `ah_rest_api_contract::llm_traffic_sources` for `kind`, versioned there,
+/// so this wire type does not change when the payloads gain fields.
+#[derive(Clone, Debug, Default, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct TrafficSourceRecordsData {
+    /// Agent Harbor session identifier (UTF-8; empty when unknown).
+    pub session_id: Vec<u8>,
+    /// The Orchestration `kind` (UTF-8): `llm_traffic_sources`,
+    /// `llm_proxy_requests`, `relay_tunnels` or `llm_traffic_source_status`.
+    pub kind: Vec<u8>,
+    /// The payload JSON (UTF-8).
+    pub payload: Vec<u8>,
+    /// When the relay sent it (ns since the Unix epoch).
+    pub sent_at_ns: u64,
 }
 
 /// One request's absorbed-overload episode
@@ -918,6 +944,25 @@ mod tests {
     /// union selector 9: the proxy-side enum appends the same variant last,
     /// and the proxy's own test pins the same selector, so a silence incident
     /// decodes here as itself rather than as another variant.
+    /// SSZ round trip of `ExpectedEventRequest::TrafficSourceRecords`, pinned
+    /// to union selector 10: both copies of the enum append it last
+    /// (specs/LLM-Traffic-Sources.md), so a relay's record decodes on the
+    /// recorder's side as itself.
+    #[test]
+    fn test_expected_event_request_traffic_source_records_roundtrip() {
+        let data = TrafficSourceRecordsData {
+            session_id: b"sess-traffic".to_vec(),
+            kind: b"llm_proxy_requests".to_vec(),
+            payload: br#"{"captureSessionId":"cs-1","records":[]}"#.to_vec(),
+            sent_at_ns: 1_793_959_200_000_000_000,
+        };
+        let request = ExpectedEventRequest::TrafficSourceRecords(data.clone());
+        let encoded = request.as_ssz_bytes();
+        assert_eq!(encoded[0], 10, "union selector of TrafficSourceRecords");
+        let decoded = ExpectedEventRequest::from_ssz_bytes(&encoded).expect("decode");
+        assert_eq!(decoded, ExpectedEventRequest::TrafficSourceRecords(data));
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn test_expected_event_request_proxy_silence_roundtrip() {

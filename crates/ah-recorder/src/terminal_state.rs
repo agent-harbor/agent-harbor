@@ -656,6 +656,15 @@ impl TerminalState {
     /// frame captured is compared with nothing before it: it must not be
     /// compacted into the lines kept here.
     fn keep_held_lines_across_full_reset(&mut self) {
+        // A model nothing was drawn on has no lines to keep: its rows are the
+        // blank grid it was made with, and no moment stands on them. A
+        // terminal follower (`ah session view`) starts every attach this way:
+        // the screen snapshot it is painted from begins with a full reset, and
+        // keeping its blank grid put a screenful of empty "history" above the
+        // agent's screen, where the view then opened (2026-11-05).
+        if self.is_pristine() {
+            return;
+        }
         let screen = self.parser.screen();
         let parser_lines = screen.used_scrollback_lines() + screen.size().0 as usize;
         for row in 0..parser_lines {
@@ -874,6 +883,17 @@ impl TerminalState {
 
     /// Check if the current screen is blank (all rows empty or whitespace-only).
     /// Used to avoid capturing empty frames before the TUI app has written any content.
+    /// Whether nothing has been drawn on this model or recorded against it:
+    /// a blank screen, no scrollback (the parser's or the frame
+    /// scrollback), no line dropped and no snapshot.
+    fn is_pristine(&self) -> bool {
+        self.snapshots.is_empty()
+            && self.frame_scrollback_plain.is_empty()
+            && self.parser.screen().used_scrollback_lines() == 0
+            && self.lines_dropped() == 0
+            && self.is_screen_blank()
+    }
+
     fn is_screen_blank(&self) -> bool {
         let screen = self.parser.screen();
         let rows = screen.size().0 as usize;
@@ -7758,6 +7778,37 @@ mod tests {
                  it or be reported as dropped (oldest held {oldest_held})"
             );
         }
+    }
+
+    /// A full reset as the first thing a model is fed keeps nothing: there is
+    /// nothing drawn to keep. A terminal follower is painted from a screen
+    /// snapshot that begins with one; keeping the blank grid it started with
+    /// put a screenful of empty lines above the agent's screen
+    /// (2026-11-05, `ah session view`).
+    #[test]
+    fn a_full_reset_of_a_model_nothing_was_drawn_on_keeps_no_lines() {
+        let mut state = TerminalState::new_with_scrollback(40, 120, 1000);
+        state.resize(100, 29);
+        state.process_data(b"\x1bc\x1b[HFIRST-ROW\x1b[3;10HTHIRD-ROW");
+        assert_eq!(
+            state.frame_scrollback_line_count(),
+            0,
+            "no blank history kept"
+        );
+        assert_eq!(state.total_output_lines_in_memory(), 29, "just the screen");
+        assert_eq!(
+            state.line_content(InMemoryLineIndex(0)).trim_end(),
+            "FIRST-ROW",
+            "the first line held is the screen's first row"
+        );
+
+        // Once something was drawn, a reset keeps it as before (section 7.7).
+        state.process_data(b"\x1bcafter");
+        assert_eq!(
+            state.frame_scrollback_line_count(),
+            29,
+            "the drawn screen is kept"
+        );
     }
 
     /// A full reset (`ESC c`) clears the screen the agent sees but keeps the

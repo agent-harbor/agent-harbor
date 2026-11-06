@@ -1,0 +1,95 @@
+#+TITLE: ah branch create --fs-snapshots agentharborfs fails on macOS: the ah-fs-snapshots-daemon is not running and cannot be spawned on demand (privileged /var/run socket)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor on =m4= (macOS 26.5.1, build 25F80, Apple Silicon), ah =~/.nix-profile/bin/ah= =0.6.16-dev=. Probed from =gpu-server-002= via a detached script (raw ssh to m4 is flaky). Non-dev-mode (production socket resolution).
+  :area: AgentHarborFS provider daemon lifecycle on macOS (=crates/ah-fs-snapshots/src/agentharborfs.rs=, the daemon client/supervisor spawn in =crates/ah-fs-snapshots-daemon/=), and the macOS launchd packaging (=nix/macos-app.nix=, =infra= darwin =launchd.daemons.ah-fs-snapshots-daemon=)
+  :END:
+
+* Observed
+
+  On =m4=, =ah health= ranks AgentHarborFs the **primary** provider:
+  #+begin_example
+  [ok] Provider: AgentHarborFs (score: 70)
+       - AgentHarborFS control-plane integration available on this platform
+  FUSE (AgentHarborFS backend): OK
+  #+end_example
+
+  But creating a branch fails. With a real workspace (=~/ah/dev=):
+  #+begin_example
+  ah branch create --name <slug> --cwd ~/ah/dev \
+      --fs-snapshots agentharborfs --working-copy cow-overlay --json
+  #+end_example
+  #+begin_example
+  INFO ah_cli::agent::workspace: Starting workspace preparation (mode: CowOverlay, provider: AgentHarborFs)
+  INFO ah_fs_snapshots::agentharborfs: AgentHarborFS mode selected mode=Interpose platform="macos"
+  INFO ah_fs_snapshots::agentharborfs: Using AgentHarborFS interpose mode
+  INFO ah_fs_snapshots::agentharborfs: No existing AgentHarborFS daemon found, spawning new daemon
+  WARN ah_fs_snapshots_daemon::client: interpose hints unsupported by daemon, falling back:
+       Failed to connect to daemon: daemon socket
+       "/var/run/agent-harbor/ah-fs-snapshots-daemon" cannot be inspected:
+       No such file or directory (os error 2)
+  ERROR ah_cli::agent::workspace: Failed to prepare isolated workspace: Provider error:
+       start a new AgentHarborFS daemon: failed to launch AgentHarborFS interpose daemon
+       via supervisor: Failed to connect to daemon: daemon socket
+       "/var/run/agent-harbor/ah-fs-snapshots-daemon" cannot be inspected:
+       No such file or directory (os error 2)
+  Error: Generic database error: Provider 'agentharborfs' failed to prepare cow-overlay
+       working-copy mode: ... Try --fs-snapshots=git or --fs-snapshots=auto
+  #+end_example
+
+  Two things are wrong:
+  1. The privileged daemon that must serve
+     =/var/run/agent-harbor/ah-fs-snapshots-daemon= is **not running** on =m4=,
+     and =ah= then tries to spawn one on demand "via supervisor" and fails
+     (a non-privileged user cannot create/bind that root-owned =/var/run= path).
+  2. The selected mode is =Interpose=, **not =FSKit=** — the preferred macOS
+     backend was not chosen (likely the FSKit system extension is not enabled),
+     so the flow fell to interpose, which then depends on the same absent
+     daemon.
+
+* Expected
+
+  =specs/FS-Snapshots/FS-Snapshots-Overview.md= decides that the daemon is an
+  installed, privileged service on macOS, not an on-demand user spawn:
+  - :440 — "The =ah-fs-snapshots-daemon= is a privileged helper process ...
+    **required on Linux and macOS**".
+  - :485-497 (Linux) — the system socket is "Listened on by the **installed
+    service**" (systemd socket unit / NixOS module), root-owned; Linux also
+    offers a *user-started* socket under =/run/user/{uid}=.
+  - :501-503 (macOS) — macOS lists **only** the privileged socket
+    =/var/run/agent-harbor/ah-fs-snapshots-daemon=; there is **no** macOS
+    user-started socket path, so the Linux user-spawn path does not translate.
+  And the infra already expects a launchd service:
+  =infra/flake.nix:2369,2378= require
+  =desktopDarwinConfigs.<host>.config.launchd.daemons.ah-fs-snapshots-daemon=
+  (it reports "missing launchd.daemons.ah-fs-snapshots-daemon" otherwise), and
+  =nix/macos-app.nix= bundles the =ah-fs-snapshots-daemon= binary.
+
+  So on macOS the daemon MUST run as an installed **launchd** service serving
+  =/var/run/agent-harbor/= (the macOS parallel of the Linux systemd socket
+  unit), and =ah branch create= must rely on it — not on an on-demand user
+  spawn of a privileged system daemon. When the service is absent, the error
+  must be actionable ("the AgentHarborFS daemon is not running; enable the
+  launchd service"), not an opaque supervisor-spawn failure.
+
+* Suggested direction
+
+  1. Ensure the launchd =ah-fs-snapshots-daemon= is **defined and loaded** on
+     macOS hosts (investigate why it is absent on =m4=; the =infra/flake.nix=
+     check at :2378 flags a host missing it). If =m4='s darwin config omits it,
+     add it; if it is defined but not loaded/crashing, fix the load.
+  2. Make =ah='s daemon-client give an actionable "daemon not running — enable
+     the launchd service" error on macOS instead of attempting (and failing) an
+     on-demand privileged spawn.
+  3. Separately, determine why =FSKit= was not selected on =m4= (interpose
+     fallback): FSKit is the preferred macOS backend and should be chosen when
+     the system extension is available. Track as a sub-point or sibling issue.
+
+* Cross-references
+  - This blocks the AgentHarborFS branch trial on macOS; tracked as an interim
+    milestone of that trial (dotfiles =docs/agentharborfs-dogfood-notes.md=).
+  - =issues/2026-11-06-ah-branch-create-agentharborfs-on-linux-requires-the-workspace-inside-an-agentharborfs-mount.org= (the Linux sibling precondition).
+  - =issues/2026-11-05-a-failed-quarantine-destroy-fails-every-reconcile-pass-on-a-mac.org= (a different macOS FSKit reconcile defect).

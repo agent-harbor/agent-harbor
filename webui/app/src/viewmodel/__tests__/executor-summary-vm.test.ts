@@ -340,3 +340,49 @@ describe('Executor Summary ViewModel Tests', () => {
     });
   });
 });
+
+// =============================================================================
+// Connected servers (DAPP-AREQ3, specs/Agent-Harbor-GUI.md)
+// =============================================================================
+
+describe('ExecutorSummaryVM server rows', () => {
+  it('has no rows on a server connected to no other', () => {
+    expect(new ExecutorSummaryVM(createSummary()).serverRows).toEqual([]);
+  });
+
+  it('shows each connected server with its count, and an unreachable one as such', () => {
+    const vm = new ExecutorSummaryVM(
+      createSummary({
+        total: 9,
+        available: 7,
+        servers: [
+          { server: 'hub', total: 9, available: 7, byOs: {} },
+          { server: 'old-hub', total: 0, available: 0, byOs: {}, error: 'no answer within 3 s' },
+        ],
+      }),
+    );
+    expect(vm.countText).toBe('7/9 executors');
+    expect(vm.serverRows).toEqual([
+      { server: 'hub', countText: '7/9', error: null, color: 'text-yellow-400' },
+      {
+        server: 'old-hub',
+        countText: 'unreachable',
+        error: 'no answer within 3 s',
+        color: 'text-red-400',
+      },
+    ]);
+  });
+
+  it('does not claim "No executors" when a connected server could not be asked', () => {
+    const vm = new ExecutorSummaryVM(
+      createSummary({
+        total: 0,
+        available: 0,
+        servers: [
+          { server: 'hub', total: 0, available: 0, byOs: {}, error: 'the server is offline' },
+        ],
+      }),
+    );
+    expect(vm.countText).toBe('No executors (1 server unreachable)');
+  });
+});

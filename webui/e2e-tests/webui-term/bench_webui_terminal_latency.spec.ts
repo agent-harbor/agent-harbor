@@ -744,6 +744,17 @@ test('bench_webui_terminal_latency_hub', async ({ page }) => {
     await waitFor('the executor to bind the session socket', 240_000, log, async () =>
       fs.existsSync(path.join(executor.socketDir, `${sessionId}.sock`)) ? true : undefined,
     );
+    const hold = process.env.TERMINAL_LATENCY_REMOTE_HOLD;
+    if (hold) {
+      // Remote-probe mode: publish the isolated hub's coordinates and keep it up
+      // until `<hold>.stop` appears; `remote_echo_probe.mjs` runs on another machine.
+      const port = new URL(hub.restBase).port;
+      fs.writeFileSync(hold, JSON.stringify({ port, sessionId, apiKey: hub.apiKey }));
+      await waitFor('the remote probe to finish', 1_800_000, log, async () =>
+        fs.existsSync(`${hold}.stop`) ? true : undefined,
+      );
+      return;
+    }
     await page.goto(`${hub.restBase}/auth/password`, { waitUntil: 'domcontentloaded' });
     await page.locator('#webui-password').fill(PASSWORD);
     await page.getByRole('button', { name: 'Sign in' }).click();

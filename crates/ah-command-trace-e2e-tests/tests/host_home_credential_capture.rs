@@ -509,6 +509,7 @@ async fn run_without_terminal(
 ) -> Outcome {
     let log_path = unique_log(label);
     let mut cmd = Command::new(ah_path());
+    clear_enclosing_session_env(&mut cmd);
     cmd.args(args).current_dir(&world.workspace);
     for key in env.1 {
         cmd.env_remove(key);
@@ -587,6 +588,10 @@ fn run_on_terminal_driven(
         }
         None => CommandBuilder::new(ah_path()),
     };
+    // The builder copied this process's environment; an enclosing `ah`
+    // session's launch variables must not reach the `ah` under test (the
+    // redirecting shell passes its environment on unchanged).
+    clear_enclosing_session_env_with(|key| cmd.env_remove(key));
     cmd.args(args);
     cmd.cwd(&world.workspace);
     for key in env.1 {

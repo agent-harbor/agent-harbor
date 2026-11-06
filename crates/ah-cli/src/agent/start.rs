@@ -95,6 +95,16 @@ const RECORD_TASK_PROMPT_ENV: &str = "AH_RECORD_TASK_PROMPT";
 const SELECTION_REFRESH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(6);
 const PRESERVE_NATIVE_SESSION_FILES_ENV: &str = "AH_PRESERVE_NATIVE_SESSION_FILES";
 const MAX_REMOTE_CREDENTIAL_FILE_BYTES: u64 = 1024 * 1024;
+/// The refusal of a base-URL proxy launch whose subscription login would need
+/// cloaking while it is off (`specs/3rd-Party-Agents/Credential-Switching.md`
+/// § Configuration flags (ACS-M2)). The proxy refuses with the same code.
+const LLM_PROXY_CLOAKING_DISABLED: &str = "llm_proxy_cloaking_disabled";
+/// Printed once by a launch that cloaks (decision Q3).
+const BASE_URL_CLOAKING_DISCLAIMER: &str = "warning: cloaking is on for this session: the LLM API \
+     proxy sends its subscription login under another client's identity. A provider can tell an \
+     impersonated client by behaviour other than its headers, so cloaked requests may be refused \
+     or the account restricted. [credentials.interventions] cloaking-risk-acknowledged = true \
+     accepts that risk for the accounts this session uses.";
 const VM_SESSION_DAEMON_PUBLICATION_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const VM_SESSION_DAEMON_RESTART_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 const REMOTE_STARTING_POINT_TOOL_ID: &str = "ah-remote-starting-point";
@@ -8512,6 +8522,23 @@ impl AgentStartArgs {
                 agent_software.cli_arg()
             );
         };
+        // What this launch runs, for the runner that started it, so its daemon
+        // can tell when a newer executable is installed
+        // (`specs/Live-Upgrades.md` § Detecting a pending upgrade). Only when
+        // the runner named a file for it and this is its own child, and only
+        // for an agent on this host: a devcontainer or VM runs its own
+        // executable, which this host's resolution does not see. The version
+        // is the session's own.
+        if matches!(
+            self.execution_target(),
+            ExecutionTarget::Host | ExecutionTarget::LocalSandbox
+        ) {
+            ah_agents::agent_record::record_this_launch(agent_software, None);
+        } else {
+            // Nothing to record, but the claim is this launch's: no launch
+            // under it may take the session's file.
+            ah_agents::agent_record::decline_this_launch();
+        }
 
         // Check if this ACP launch explicitly requested direct local socket
         // forwarding. Recorded sessions usually inherit AH_TASK_MANAGER_SOCKET
@@ -10746,6 +10773,14 @@ impl AgentStartArgs {
         let base_url = credential_materials.provider_kind.base_url();
         let model_mappings = Self::proxy_model_mappings(credential_materials.provider_kind);
 
+        // ACS-M2, decision Q3: the base-URL proxy can send a subscription
+        // login only under a forged client identity, so such a session runs
+        // only under the cloaking opt-in, and is refused here, before the
+        // proxy is asked for anything and before the agent starts.
+        let cloaking = Self::base_url_cloaking_for_launch(
+            credential_materials.credential_info.auth_mode,
+            self.base_url_cloaking_allowed(),
+        )?;
         let auth_mode_str =
             Self::proxy_auth_mode_str(credential_materials.credential_info.auth_mode);
         let provider_headers = ah_credentials::provider_headers::provider_headers(
@@ -10800,6 +10835,9 @@ impl AgentStartArgs {
                     "base_url": base_url,
                     "headers": provider_headers,
                     "auth_mode": auth_mode_str,
+                    // The proxy's own check of the same opt-in: it refuses
+                    // the forged path for a provider without it.
+                    "cloaking": cloaking,
                     "alternate_credentials": alternate_credentials_json,
                     "dynamic_credential_source": credential_materials.dynamic_credential_source.clone()
                 }
@@ -11411,6 +11449,62 @@ impl AgentStartArgs {
                 .await
                 .with_context(|| format!("Failed to write {}", target.display()))?;
             Self::set_owner_read_write_permissions(&target).await?;
+        }
+        Ok(true)
+    }
+
+    /// Whether this launch's configuration opts into cloaking
+    /// (`[credentials.interventions] cloaking = "on"` with
+    /// `cloaking-risk-acknowledged = true`), as the policy floor resolves the
+    /// two keys, so a repository's `.agents/config.toml` cannot opt in.
+    ///
+    /// A configuration that does not load opts into nothing: cloaking is
+    /// off by default, and a launch that would need it is then refused
+    /// rather than cloaked on a value nobody could read.
+    fn base_url_cloaking_allowed(&self) -> bool {
+        let repo_path = self.session_repo_root();
+        match crate::config::load_config(repo_path.as_deref(), None, None) {
+            Ok(result) => result.clamped_keys.base_url_cloaking(),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "Failed to load the configuration; the base-URL proxy does not cloak"
+                );
+                false
+            }
+        }
+    }
+
+    /// Whether a base-URL proxy session with a credential of `auth_mode`
+    /// cloaks (`specs/3rd-Party-Agents/Credential-Switching.md`
+    /// § Configuration flags (ACS-M2), decision Q3; review row 9).
+    ///
+    /// Only a subscription login needs cloaking on this path: the proxy
+    /// sends it under Claude Code's or Codex's identity. With the opt-in it
+    /// cloaks, and the disclaimer is printed once for the launch; without
+    /// it the launch is refused with [`LLM_PROXY_CLOAKING_DISABLED`]. Any
+    /// other credential never cloaks, whatever the configuration says.
+    fn base_url_cloaking_for_launch(
+        auth_mode: AgentAuthMode,
+        cloaking_allowed: bool,
+    ) -> anyhow::Result<bool> {
+        if auth_mode != AgentAuthMode::OAuthSubscription {
+            return Ok(false);
+        }
+        if !cloaking_allowed {
+            anyhow::bail!(
+                "{LLM_PROXY_CLOAKING_DISABLED}: the LLM API proxy at --llm-api-proxy-url can send \
+                 this session's subscription login only by making its requests look like another \
+                 client (cloaking), which is off. Use an API key, run without \
+                 --llm-api-proxy-url, or opt in with [credentials.interventions] cloaking = \"on\" \
+                 and cloaking-risk-acknowledged = true in your own configuration"
+            );
+        }
+        // The user's notice, not log noise: the "CLI user interface output"
+        // escape hatch of `specs/Logging-Guidelines.md`.
+        #[allow(clippy::disallowed_methods)]
+        {
+            eprintln!("{BASE_URL_CLOAKING_DISCLAIMER}");
         }
         Ok(true)
     }

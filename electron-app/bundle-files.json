@@ -1,0 +1,17 @@
+{
+  "description": "Every file the Electron main process (dist-electron/index.js) loads relative to its own directory, as paths relative to dist-electron/. scripts/check-electron-app-payload.py fails a build whose payload lacks one (the Nix app's electronAppDist, the DMG pipeline, and a finished Agent Harbor.app); scripts/test_check_electron_app_payload.py fails when src/main gains a join(__dirname, ...) path that is listed neither here nor under notPackaged.",
+  "files": [
+    "index.js",
+    "renderer/preload.mjs",
+    "renderer/health-preload.mjs",
+    "renderer/onboarding/index.html",
+    "renderer/health/index.html"
+  ],
+  "preloads": ["renderer/preload.mjs", "renderer/health-preload.mjs"],
+  "notPackaged": {
+    "'cli', binaryName": "ah-webui-subprocess.ts: the `ah` of an unpackaged development bundle; a packaged app uses Contents/Resources/cli/ah.",
+    "'..', '..', '..', '..', 'target'": "ah-webui-subprocess.ts and background-process.ts: the cargo target directory of an unpackaged development run, only when CARGO_TARGET_DIR is unset.",
+    "'..', '..', '..'": "browser-automation/playwright-manager.ts: the repository root of a development checkout, only when AGENT_HARBOR_REPO_ROOT is unset.",
+    "'..', '..', 'assets', 'tray-icons'": "tray.ts: the retired Electron tray; index.ts does not import it (the Tier-1 Background Process owns the tray icon), so it is not in the bundle."
+  }
+}

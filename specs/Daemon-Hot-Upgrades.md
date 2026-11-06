@@ -545,6 +545,19 @@ Default path:
 The manifest is advisory and recoverable. The daemon validates runner liveness
 by connecting to `runner_control_socket` and checking the process ID.
 
+In the default directory, wherever the manifest is,
+`{session_id}.agent.json` records what the agent runs and how a new launch
+would resolve it: `software`, `executable`,
+`canonical_executable`, `identity`, `version` and `resolution`, as the
+process that launched the agent resolved them
+([Live-Upgrades.md § Detecting a pending upgrade](Live-Upgrades.md#detecting-a-pending-upgrade)).
+There `software` is the agent's command name (`claude`), not the
+`claude-code` spelling above. The runner the recorder implements today
+writes the schema `agent-harbor.runner-manifest.v1`
+(`crates/ah-tui/src/record.rs`), only when `--runner-manifest` names a path;
+LU-M6 writes it, and the agent file, for every recorded session at the
+default path above.
+
 ### Runner Registration
 
 Runner to daemon registration should be a new opening handshake. It can live in

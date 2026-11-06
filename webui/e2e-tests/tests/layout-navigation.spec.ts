@@ -123,8 +123,8 @@ test.describe('Layout and Navigation Tests', () => {
     // Wait for client-side JavaScript to load and execute
     await page.waitForFunction(() => !!document.querySelector('header h1'), { timeout: 20000 });
 
-    // Check that the task feed header is visible (now a span with "Existing tasks" text)
-    await expect(page.locator('span:has-text("Existing tasks")')).toBeVisible();
+    // Check that the task feed's filters are visible (the compact filter pills)
+    await expect(page.getByRole('group', { name: 'Task filters' })).toBeVisible();
 
     // Wait a moment for content to load
     await page.waitForTimeout(2000);
@@ -381,8 +381,8 @@ test.describe('Layout and Navigation Tests', () => {
     const draftCard = page.locator('[data-testid="draft-task-card"]').first();
     await expect(draftCard).toBeVisible();
 
-    // Task feed header should be visible (now a span with "Existing tasks" text)
-    await expect(page.locator('span:has-text("Existing tasks")')).toBeVisible();
+    // The task feed's filters should be visible (the compact filter pills)
+    await expect(page.getByRole('group', { name: 'Task filters' })).toBeVisible();
   });
 
   test('Session cards display status information', async ({ page }) => {
