@@ -20,6 +20,10 @@
     let
       inherit (pkgs.stdenv.hostPlatform) isDarwin isLinux;
 
+      # util-linux's flock(1) alone, for the hook installer's lock (see the
+      # file for why not all of util-linux).
+      flockOnly = import ./flock-only.nix { inherit pkgs; };
+
       # Use the regular nixpkgs input from nixos-modules for packages that require Swift
       # The current pkgs comes from nixpkgs-unstable which may have versions not in cache
       # See: https://github.com/NixOS/nixpkgs/pull/350674 (mpv Swift requirement)
@@ -322,6 +326,9 @@
           # Prek: Rust-based pre-commit alternative for fast hook execution
           # https://github.com/j178/prek
           pkgs.prek
+          # flock(1), which scripts/install-git-hooks.sh prefers for its install
+          # lock; macOS has none of its own.
+          flockOnly
 
           # Filesystem testing
           self'.packages.pjdfstest # POSIX filesystem test suite for FUSE testing

@@ -7,7 +7,7 @@ import { A } from '@solidjs/router';
 import { createEffect, Show, type JSX } from 'solid-js';
 
 import { usePlatform } from '~/contexts/PlatformContext';
-import { redirectToLogin } from '~/lib/auth-redirect';
+import { getLoginRoute, redirectToLogin } from '~/lib/auth-redirect';
 
 interface HostedAuthGateProps {
   children: JSX.Element;
@@ -38,7 +38,7 @@ function HostedAuthDenied(props: { authenticated: boolean; requireAdmin: boolean
     props.authenticated && props.requireAdmin
       ? 'Your current account does not have permission to view the admin area.'
       : 'Sign in with an authorized account to continue.';
-  const linkHref = () => (props.authenticated ? '/' : '/auth/login');
+  const linkHref = () => (props.authenticated ? '/' : getLoginRoute());
   const linkText = () => (props.authenticated ? 'Back to Agent Harbor' : 'Sign in');
 
   return (
@@ -64,9 +64,12 @@ function HostedAuthDenied(props: { authenticated: boolean; requireAdmin: boolean
 export function HostedAuthGate(props: HostedAuthGateProps) {
   const platform = usePlatform();
 
+  // `accessRequired` covers hosted auth and a single-user hub that requires
+  // sign-in (WSIGN-AREQ1); the hub's session is resolved while `loading`, so no
+  // page behind the gate is constructed before it is known.
   const checkingAccess = () =>
     platform.loading() || (platform.authRequired() && platform.sessionLoading());
-  const hasAuthenticatedAccess = () => !platform.authRequired() || platform.authenticated();
+  const hasAuthenticatedAccess = () => !platform.accessRequired() || platform.accessGranted();
   const hasRequiredRole = () =>
     !platform.authRequired() || !props.requireAdmin || platform.isPlatformAdmin();
   const canRender = () => hasAuthenticatedAccess() && hasRequiredRole();
@@ -91,7 +94,7 @@ export function HostedAuthGate(props: HostedAuthGateProps) {
         when={canRender()}
         fallback={
           <HostedAuthDenied
-            authenticated={platform.authenticated()}
+            authenticated={platform.accessRequired() && platform.accessGranted()}
             requireAdmin={props.requireAdmin === true}
           />
         }

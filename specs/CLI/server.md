@@ -575,7 +575,7 @@ OPTIONS
 ### ah server set-password
 
 ```text
-ah server set-password [--password-file <PATH>]
+ah server set-password [--password-file <PATH>] [--server <NAME|URL> | --db-path <PATH>]
 ```
 
 DESCRIPTION
@@ -594,8 +594,10 @@ variable takes it. The command refuses a password under 12 characters or over
 The hash is written to `webui-password.json` beside the daemon database
 (`daemon.sqlite`), owner-only (`0600`), replacing any earlier hash. The plaintext
 is never written, logged or echoed. A running hub reads the file at each
-sign-in, so no restart is needed. Sessions already signed in stay valid until
-they expire (12 hours) or the hub restarts.
+sign-in, so no restart is needed. Written this way, the password ends no
+session already signed in (the running hub keeps them in memory, and they
+outlive a restart, WebUI-PRD WSIGN-AREQ3); the command says so. Set over
+`--server`, the hub revokes every WebUI session.
 
 OPTIONS
 
@@ -609,13 +611,18 @@ OPTIONS
 Operator request R4, 2026-11-05: the operator ran `set-password` on their Mac
 and the hash went to the Mac's own state, which no hub reads; the hub then
 refused every sign-in. The command says which server the password is for
-before and after it writes: the hub it reached with `--server`, else the
-hub running on this machine for this environment (its pid file names its
-database), else the database named by `--db-path`, `AH_DAEMON_DB_PATH` or
-`AH_HOME`. When none applies — no hub runs here and nothing names a
-database — it refuses and says how to target the hub (run it on the hub's
-machine with the hub's `AH_HOME`, or `--server <name>`), instead of writing
-a hash nothing reads. Check: `set_password_targets_the_running_hub` and
+before and after it writes, in this order (amended 2026-11-06 by
+webui-signin: an explicit `--db-path` is taken before a running server, and
+the running server's database is the one this environment resolves, since
+its pid file names none): the hub it reached with `--server`; the database
+named by `--db-path`; the server running on this machine for this
+environment (the pid file this environment resolves names a live process),
+and then it warns when that server has no REST authentication, since its
+WebUI never asks for the password; the database named by
+`AH_DAEMON_DB_PATH` or `AH_HOME`. When none applies — no server runs here
+and nothing names a database — it refuses and says how to target the hub
+(run it on the hub's machine as the hub's user, `--server <name>`, or
+`--db-path`), instead of writing a hash nothing reads. Check: `set_password_targets_the_running_hub` and
 `set_password_without_a_hub_refuses` (`crates/ah-cli/tests`).
 
 #### SETPW-AREQ2: `--server` sets the password over the hub's admin API `[status:proposed]`
@@ -634,7 +641,13 @@ warns that the password crosses the network in the clear. Check:
 Operator request, 2026-11-05: "no password is set on this hub" is told apart
 from "wrong password". `POST /api/v1/auth/password/session` answers `401
 password_not_set` when the hub has no usable password (none set, or its file
-unreadable), saying how to set one, and `401 invalid_password` for a wrong
+unreadable), saying how to set one: the body adds `command`, the exact
+command for this hub, `ah server set-password --db-path <its database>`
+(always with `--db-path`: the hub cannot tell which default the visitor's shell
+would resolve, since `AH_HOME` and `AH_DAEMON_DB_PATH` differ between them),
+and `user`, the account the hub runs as. Both are sent only while no password
+is usable, the one time a visitor needs them; they name a path and an account
+name, not a credential, and `401 invalid_password` for a wrong
 one; only the latter counts against the throttle. This supersedes
 Self-Hosted-Fleet.md §3.9's "the same 401 … whether or not a password is
 set". The form shows the reason. Check: `password_sign_in_tells_unset_from_wrong`.
@@ -645,7 +658,9 @@ set". The form shows the reason. Check: `password_sign_in_tells_unset_from_wrong
 hub's address as the user configuration names it (`webui.assigned-name`, else
 the machine's host name), never `0.0.0.0`. A session redeemed from the link
 admits the WebUI's routes as a password session does, since the link is
-minted only through the owner's control socket on that machine. Check:
+minted only through the owner's control socket on that machine. It is a web
+session of method `login-link` (WebUI-PRD WSIGN-AREQ3): persisted, and
+browser-length (WSIGN-AREQ4). Check:
 `login_url_names_a_reachable_host` and `ui_login_session_reaches_the_dashboard`.
 
 ### ah server autostart / ah server remote-tasks

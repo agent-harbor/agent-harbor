@@ -49,6 +49,12 @@ import {
   type TerminalGridSize,
 } from '../../components/task-details/TerminalPanel';
 import { computeTerminalViewLayout, type CellMetrics } from '../../lib/terminal-layout';
+import { createRelayedPanel, relayedPanelErrorText } from '../../lib/relayed-panel';
+import {
+  createSidebarStateStore,
+  type SidebarStateStore,
+  type SidebarStateStorage,
+} from '../../lib/sidebar-state';
 import { type FilePreviewState } from '../../components/task-details/FileDiff';
 import { sharingPolicyFromCapabilities } from '../../components/task-details/ShareControl';
 import {
@@ -62,7 +68,10 @@ import { useModifiedFiles } from '../../hooks/useModifiedFiles';
 import { useContextFiles } from '../../hooks/useContextFiles';
 import { useTokenUsage } from '../../hooks/useTokenUsage';
 import { useManagerFollowup } from '../../hooks/useManagerFollowup';
-import { fileInspectionEmptyState } from '../../lib/session-inspection-errors';
+import {
+  fileInspectionEmptyState,
+  sessionFilesErrorText,
+} from '../../lib/session-inspection-errors';
 import { timelineMomentsToSessionEvents } from '../../lib/session-timeline-events';
 import { useSudoApprovals } from '../../hooks/useSudoApprovals';
 import { useDomainApprovals } from '../../hooks/useDomainApprovals';
@@ -247,6 +256,11 @@ function taskSessionAgent(session: TaskSessionsResponse['sessions'][number]): st
   return typeof agent === 'string' ? agent : undefined;
 }
 
+/** The HTTP status of a failed API call, when it has one. */
+function errorStatus(error: unknown): number | undefined {
+  return error instanceof ApiClientError ? error.status : undefined;
+}
+
 function describeApiError(error: unknown, fallback: string): string {
   if (error instanceof ApiClientError) {
     return error.apiError?.detail ?? error.message;
@@ -313,16 +327,24 @@ import type { TaskDetailsServices } from './services';
 export interface TaskDetailsViewerState {
   centerViewChoice: [Accessor<CenterView | null>, Setter<CenterView | null>];
   taskListVisible: [Accessor<boolean>, Setter<boolean>];
+  /** The per-session sidebar state (PLB-AREQ8), kept above the page. */
+  sidebars: SidebarStateStore;
 }
 
-/** The viewer's choices, started from the remembered view. */
+/**
+ * The viewer's choices, started from the remembered view. The sidebar state is
+ * loaded from the browser's `sessionStorage` (or `storage`), so a page rebuilt
+ * from this state keeps the sidebars the viewer had.
+ */
 export function createTaskDetailsViewerState(
   services: Pick<TaskDetailsServices, 'preferences'>,
   taskListVisible = true,
+  storage?: SidebarStateStorage | undefined,
 ): TaskDetailsViewerState {
   return {
     centerViewChoice: createSignal<CenterView | null>(services.preferences.readCenterView()),
     taskListVisible: createSignal(taskListVisible),
+    sidebars: createSidebarStateStore(storage),
   };
 }
 
@@ -386,7 +408,20 @@ export function createTaskDetailsPageVM(
   const [showSemanticSearch, setShowSemanticSearch] = createSignal(false);
   const [isTaskListVisible, setTaskListVisible] =
     options.viewer?.taskListVisible ?? createSignal(options.taskListVisible ?? true);
-  const [isFilesVisible, setFilesVisible] = createSignal(options.filesVisible ?? true);
+  // The files sidebar is per session and lives in the store the viewer owns, above
+  // the page (PLB-AREQ8): a remount or a task switch keeps it. The page option is
+  // only the answer for a session the store has never seen.
+  const sidebars: SidebarStateStore = options.viewer?.sidebars ?? createSidebarStateStore();
+  const sidebarSessionKey = (): string => focusedSessionId() ?? browserTaskId() ?? '';
+  const isFilesVisible = (): boolean => {
+    const stored = sidebars.entries()[sidebarSessionKey()];
+    return stored ? stored.filesVisible : (options.filesVisible ?? true);
+  };
+  const setFilesVisible = (next: boolean | ((previous: boolean) => boolean)): void => {
+    const key = sidebarSessionKey();
+    const value = typeof next === 'function' ? next(isFilesVisible()) : next;
+    sidebars.update(key, { filesVisible: value });
+  };
   const [promptSubmissionState, setPromptSubmissionState] = createSignal<
     'idle' | 'submitting' | 'unconfirmed' | 'confirmed'
   >('idle');
@@ -413,7 +448,6 @@ export function createTaskDetailsPageVM(
   // an activity-text file link. Modified files open via the diff path instead.
   const [openedReadonlyFile, setOpenedReadonlyFile] = createSignal<OpenedReadonlyFile | null>(null);
   const [diffError, setDiffError] = createSignal<string | null>(null);
-  const [sessionFilesError, setSessionFilesError] = createSignal<string | null>(null);
   // Session-Analytics M4: recorded-changes browser panel (opened by the
   // "N changes recorded · S MB" chip) and a live footprint override applied
   // after a reclaim so the header chip updates without a refetch.
@@ -421,13 +455,14 @@ export function createTaskDetailsPageVM(
   const [footprintOverride, setFootprintOverride] = createSignal<SessionSnapshotFootprint | null>(
     null,
   );
-  const taskDetailsLayout = createMemo(
-    () =>
-      new TaskDetailsLayoutVM({
-        initialTaskListVisible: isTaskListVisible(),
-        initialFilesVisible: isFilesVisible(),
-      }),
-  );
+  // A function, not a memo: the files visibility depends on the focused session, which
+  // is defined further down, so it must not be read while the page is being built.
+  // Reads inside the View stay reactive.
+  const taskDetailsLayout = () =>
+    new TaskDetailsLayoutVM({
+      initialTaskListVisible: isTaskListVisible(),
+      initialFilesVisible: isFilesVisible(),
+    });
 
   // M8 — center-panel view switch (Activity ⇄ Terminal), mirroring the TUI
   // native-TUI ⇄ Activity switch. It changes the center column only: the
@@ -467,13 +502,14 @@ export function createTaskDetailsPageVM(
   // The centre column's width, estimated from the sidebars as they are: 640 px
   // beside an open files sidebar (384 px), and that width again when it is closed.
   // The real column is flex; this only decides the scale and scroll hints.
-  const terminalViewLayout = createMemo(() =>
+  // A function, not a memo, for the same reason as `taskDetailsLayout`: it reads the
+  // files visibility of the focused session, which is not defined yet at this point.
+  const terminalViewLayout = () =>
     computeTerminalViewLayout({
       grid: terminalGrid(),
       metrics: TERMINAL_CELL_METRICS,
       availableWidthPx: isFilesVisible() ? 640 : 640 + 384,
-    }),
-  );
+    });
 
   // TDP-AREQ16: the switch changes the centre column only. The sidebars keep
   // their visibility, the file open in them and their scroll, and the switch
@@ -508,6 +544,11 @@ export function createTaskDetailsPageVM(
     () => !taskSessionsSettled() || taskSessionsData.loading,
   );
 
+  // The session list is read only to draw the session's descendants (the session selector, the
+  // leaf to focus). The page never waits on it: the session itself is fetched on its own and
+  // shows first, and a slow list (200 sessions took 9 s on macOS) fills the graph in afterwards.
+  // It is a plain signal, not a resource: reading a pending resource's value would suspend the
+  // page, which is the very wait this avoids.
   const standaloneSessionGraphSource = createMemo(() => {
     const id = browserTaskId();
     if (!id || taskSessionsResolving()) return undefined;
@@ -515,43 +556,88 @@ export function createTaskDetailsPageVM(
     if ((taskSessions?.sessions?.length ?? 0) > 0) return undefined;
     return id;
   });
-
-  const [standaloneSessionGraphData] = createResource(
-    standaloneSessionGraphSource,
-    async (id): Promise<TaskSessionsResponse | null> => {
+  const [standaloneSessionGraph, setStandaloneSessionGraph] =
+    createSignal<TaskSessionsResponse | null>(null);
+  // The graph is dropped only when the route moves to another session. A refetch of the task's
+  // sessions (after a branch is made) flips the source off and on again for the same id, and the
+  // graph already drawn stays while the list is read again.
+  let graphFor: string | undefined;
+  // Once the operator has acted on the page before the list returns (a click, a key, a scroll, a
+  // branch point, a timeline seek), focus stays on the session they are looking at: the late list
+  // may still fill the selector in but never moves the page under their hands. Per route id.
+  const [focusLocked, setFocusLocked] = createSignal(false);
+  const noteUserActivity = () => {
+    if (standaloneSessionGraph() === null && standaloneSessionGraphSource() !== undefined) {
+      setFocusLocked(true);
+    }
+  };
+  createEffect(() => {
+    const root = pageRoot();
+    if (!root) return;
+    const events = ['pointerdown', 'keydown', 'wheel', 'touchstart'] as const;
+    for (const name of events) root.addEventListener(name, noteUserActivity, true);
+    // Scroll does not bubble, so it is caught in the capture phase.
+    root.addEventListener('scroll', noteUserActivity, true);
+    onCleanup(() => {
+      for (const name of events) root.removeEventListener(name, noteUserActivity, true);
+      root.removeEventListener('scroll', noteUserActivity, true);
+    });
+  });
+  // The page's own state counts as acting too: a pending branch point, a timeline seek, a chosen
+  // session. They are set only by the operator (the focus change below clears them).
+  createEffect(() => {
+    if (pendingBranchPoint() !== null || timelineSeek() !== null || selectedSessionId() !== null) {
+      noteUserActivity();
+    }
+  });
+  createEffect(() => {
+    const id = standaloneSessionGraphSource();
+    if (!id || !clientMounted()) {
+      if (browserTaskId() !== graphFor) {
+        graphFor = undefined;
+        setStandaloneSessionGraph(null);
+      }
+      return;
+    }
+    if (id !== graphFor) {
+      graphFor = id;
+      setStandaloneSessionGraph(null);
+      setFocusLocked(false);
+    }
+    let cancelled = false;
+    onCleanup(() => {
+      cancelled = true;
+    });
+    void (async () => {
+      let graph: TaskSessionsResponse | null = null;
       try {
         const response = await services.api.listSessions({ perPage: 200 });
         const sessions = buildStandaloneSessionDagFromSessionList({
           routeSessionId: id,
           sessions: response.items,
         });
-        if (sessions.length === 0) return null;
-        return {
-          task_id: id,
-          sessions,
-          total: sessions.length,
-        };
+        if (sessions.length > 0) graph = { task_id: id, sessions, total: sessions.length };
       } catch {
-        return null;
+        graph = null;
       }
-    },
-    clientOnlyResourceOptions,
-  );
+      if (!cancelled) setStandaloneSessionGraph(prev => graph ?? (graphFor === id ? prev : null));
+    })();
+  });
 
   const taskSessionGraph = createMemo(() => {
     const taskSessions = taskSessionsData.latest;
     if ((taskSessions?.sessions?.length ?? 0) > 0) return taskSessions;
-    return standaloneSessionGraphData.latest;
+    return standaloneSessionGraph() ?? undefined;
   });
 
+  // The route id is the standalone session while the task has no sessions of its own; the list's
+  // graph, whenever it arrives, does not change that.
   const standaloneSessionId = createMemo(() => {
     const id = browserTaskId();
     if (!id) return undefined;
     if (taskSessionsResolving()) return undefined;
     const taskSessions = taskSessionsData.latest;
     if ((taskSessions?.sessions?.length ?? 0) > 0) return undefined;
-    const fallbackSessions = standaloneSessionGraphData.latest;
-    if ((fallbackSessions?.sessions?.length ?? 0) > 0) return undefined;
     return id;
   });
 
@@ -576,8 +662,16 @@ export function createTaskDetailsPageVM(
     clientOnlyResourceOptions,
   );
 
+  // The graph that decides which session is focused. The list's graph is left out once the
+  // operator has acted before it arrived.
+  const focusGraph = createMemo(() => {
+    const own = taskSessionsData.latest;
+    if ((own?.sessions?.length ?? 0) > 0) return own;
+    return focusLocked() ? undefined : (standaloneSessionGraph() ?? undefined);
+  });
+
   const focusedSessionId = createMemo(() => {
-    const taskSessions = taskSessionGraph();
+    const taskSessions = focusGraph();
     if (taskSessionsResolving()) {
       return undefined;
     }
@@ -740,6 +834,11 @@ export function createTaskDetailsPageVM(
     onCleanup(unsubscribe);
   });
 
+  // The LLM traffic button's availability check goes through the page's services like every
+  // other read, so the fake services answer it and nothing reaches the network (WTA-AREQ5).
+  const loadLlmTrafficAvailability = (sessionId: string) =>
+    services.api.getLlmTrafficAvailability(sessionId);
+
   const taskDetailsResolving = createMemo(() =>
     isTaskDetailsRouteResolving({
       hasResolvedTask: task() != null,
@@ -806,17 +905,11 @@ export function createTaskDetailsPageVM(
   // Session-Analytics M4: the session's recorded changes (filesystem snapshots)
   // + footprint, backing the header "N changes recorded · S MB" chip and the
   // Snapshot Browser reclamation surface.
-  const [sessionFsSnapshotsData, { refetch: refetchSessionFsSnapshots }] = createResource(
+  // A relayed panel (PLB-AREQ7): it never holds the page while the machine answers.
+  const sessionFsSnapshotsData = createRelayedPanel(
     focusedSessionId,
-    async sessionId => {
-      if (!sessionId) return null;
-      try {
-        return await services.api.listSessionFsSnapshots(sessionId);
-      } catch {
-        return null;
-      }
-    },
-    clientOnlyResourceOptions,
+    sessionId => services.api.listSessionFsSnapshots(sessionId),
+    error => relayedPanelErrorText(errorStatus(error), 'Failed to read the recorded changes'),
   );
 
   const scrubberTimeline = createMemo<ScrubberTimeline | null>(() => {
@@ -1204,24 +1297,27 @@ export function createTaskDetailsPageVM(
     };
   });
 
-  const [sessionFilesData] = createResource(
+  // The changed files are a relayed panel (PLB-AREQ7): the page does not wait for
+  // them, and a machine that does not answer shows "not answering, retry" in the panel.
+  const sessionFilesData = createRelayedPanel(
     sessionFileBrowsingTarget,
-    async target => {
-      if (!target) return null;
-      setSessionFilesError(null);
-      try {
-        return await services.api.listSessionFiles(target.sessionId, {
-          page: 1,
-          perPage: 100,
-          ...(target.snapshotId ? { snapshotId: target.snapshotId } : {}),
-        });
-      } catch (error) {
-        setSessionFilesError(describeApiError(error, 'Failed to inspect session files'));
-        return null;
-      }
-    },
-    clientOnlyResourceOptions,
+    target =>
+      services.api.listSessionFiles(target.sessionId, {
+        page: 1,
+        perPage: 100,
+        ...(target.snapshotId ? { snapshotId: target.snapshotId } : {}),
+      }),
+    error =>
+      // A fleet session's files are not relayed by this daemon (404): say where they are
+      // instead of reporting the missing relay as "Session not found".
+      sessionFilesErrorText(errorStatus(error), task()?.labels, () =>
+        relayedPanelErrorText(
+          errorStatus(error),
+          describeApiError(error, 'Failed to inspect session files'),
+        ),
+      ),
   );
+  const sessionFilesError = () => sessionFilesData.error;
 
   const sessionFileBrowsingAvailable = createMemo(
     () =>
@@ -2177,7 +2273,7 @@ export function createTaskDetailsPageVM(
     pendingFeedbackItems,
     promptSubmissionState,
     recordedChanges,
-    refetchSessionFsSnapshots,
+    refetchSessionFsSnapshots: sessionFsSnapshotsData.refetch,
     requestSessionFileDiff,
     scrubberTimeline,
     searchQuery,
@@ -2235,6 +2331,7 @@ export function createTaskDetailsPageVM(
     terminalViewerSize,
     setTerminalViewerSize,
     setPageRoot,
+    loadLlmTrafficAvailability,
     terminalRecordingUrl,
     terminalViewLayout,
     terminalWatchOnly,

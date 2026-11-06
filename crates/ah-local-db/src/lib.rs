@@ -85,6 +85,7 @@ pub mod telemetry_badges;
 pub mod tenant;
 pub mod vault_storage;
 pub mod vm_lifecycle;
+pub mod webui_sessions;
 pub mod workflow_runs;
 pub mod workspace_catalog;
 pub mod workspace_feed;
@@ -172,6 +173,9 @@ pub use enrollment::{
 
 /// Replay / retry state of the provider-neutral inbound message API.
 pub use inbound_email_nonces::{InboundEmailNonceStore, NonceClaim, NonceState};
+
+/// WebUI sessions that outlive a restart (WebUI-PRD WSIGN-AREQ3).
+pub use webui_sessions::{WebuiSessionRow, WebuiSessionStore};
 
 /// The owners of the login mailboxes (the production login-mailbox entry
 /// point, Inbound Email M3B): the tenant-scoped owner rows whose mailbox ids

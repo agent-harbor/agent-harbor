@@ -242,6 +242,44 @@ pub struct CommandEnd {
     pub end_time_ns: u64,
 }
 
+/// [`Request::CommandEnd`]'s index in the `Request` union, its first byte on
+/// the wire.
+const COMMAND_END_UNION_INDEX: u8 = 3;
+
+/// The size of [`CommandEnd`]'s SSZ encoding: every field is fixed-size
+/// (`u64`, `u32`, `u32`, `u64`).
+const COMMAND_END_SSZ_LEN: usize = 8 + 4 + 4 + 8;
+
+/// The size of a whole `CommandEnd` request frame on the trace socket: the
+/// `u32` little-endian length prefix, the union index, and the body.
+pub const COMMAND_END_FRAME_LEN: usize = 4 + 1 + COMMAND_END_SSZ_LEN;
+
+impl CommandEnd {
+    /// The complete length-prefixed frame of `Request::CommandEnd(self)`,
+    /// exactly what [`crate::encode_ssz`] and the client's framing produce,
+    /// built on the stack.
+    ///
+    /// For a sender that must not allocate: the shim reports a reaped child
+    /// from a wait hook that may be running inside a `SIGCHLD` handler, where
+    /// only async-signal-safe work is allowed
+    /// (https://man7.org/linux/man-pages/man7/signal-safety.7.html).
+    /// `command_end_frame_matches_the_ssz_encoding` keeps it in step with
+    /// the derived encoding.
+    /// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+    #[must_use]
+    pub fn encode_request_frame(&self) -> [u8; COMMAND_END_FRAME_LEN] {
+        let mut frame = [0u8; COMMAND_END_FRAME_LEN];
+        let body_len = (1 + COMMAND_END_SSZ_LEN) as u32;
+        frame[0..4].copy_from_slice(&body_len.to_le_bytes());
+        frame[4] = COMMAND_END_UNION_INDEX;
+        frame[5..13].copy_from_slice(&self.command_id.to_le_bytes());
+        frame[13..17].copy_from_slice(&self.exit_code.to_le_bytes());
+        frame[17..21].copy_from_slice(&self.signal.to_le_bytes());
+        frame[21..29].copy_from_slice(&self.end_time_ns.to_le_bytes());
+        frame
+    }
+}
+
 /// File write event detected by shim.
 ///
 /// This event is generated when the shim intercepts a file write operation,
@@ -313,6 +351,42 @@ mod union_compatibility_tests {
     use super::*;
     use crate::encode_ssz;
     use ssz::Decode;
+
+    /// The stack-built `CommandEnd` frame is byte-for-byte the derived SSZ
+    /// encoding behind the client's `u32` length prefix.
+    /// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
+    #[test]
+    fn command_end_frame_matches_the_ssz_encoding() {
+        for end in [
+            CommandEnd {
+                command_id: 0,
+                exit_code: 0,
+                signal: 0,
+                end_time_ns: 0,
+            },
+            CommandEnd {
+                command_id: 4_194_303,
+                exit_code: 255,
+                signal: 9,
+                end_time_ns: 1_793_875_062_391_000_123,
+            },
+            CommandEnd {
+                command_id: u64::MAX,
+                exit_code: u32::MAX,
+                signal: u32::MAX,
+                end_time_ns: u64::MAX,
+            },
+        ] {
+            let body = encode_ssz(&Request::CommandEnd(end.clone()));
+            let mut expected = (body.len() as u32).to_le_bytes().to_vec();
+            expected.extend_from_slice(&body);
+            assert_eq!(end.encode_request_frame().as_slice(), expected.as_slice());
+            assert_eq!(
+                Request::from_ssz_bytes(&end.encode_request_frame()[4..]).expect("decodes"),
+                Request::CommandEnd(end)
+            );
+        }
+    }
 
     /// Appending a union variant must leave every existing encoding readable.
     ///

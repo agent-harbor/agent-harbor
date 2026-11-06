@@ -1372,7 +1372,7 @@ impl RegistryServer {
     }
 
     /// The WebUI's session cookie, from a redeemed login code.
-    fn webui_cookie(&self) -> String {
+    async fn webui_cookie(&self) -> String {
         let code = self
             .ui_auth
             .mint(ah_rest_server::data_auth::UiCredentialKind::LoginCode)
@@ -1380,8 +1380,10 @@ impl RegistryServer {
         let secret = self
             .ui_auth
             .exchange_login_code(&code)
+            .await
             .expect("redeem the login code")
-            .expect("a WebUI session");
+            .expect("a WebUI session")
+            .0;
         format!("ah_ui_session={secret}")
     }
 }
@@ -1740,7 +1742,7 @@ async fn e2e_credentials_reads_require_a_data_credential() {
         .await
         .expect("head");
     assert_eq!(head.status(), StatusCode::OK, "GUI HEAD");
-    let cookie = server.webui_cookie();
+    let cookie = server.webui_cookie().await;
     for path in reads {
         let (status, body, _) = send_scanned(
             &format!("cookie {path}"),

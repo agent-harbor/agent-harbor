@@ -61,6 +61,7 @@ pub mod state;
 pub(crate) mod switch_coordinator;
 #[cfg(all(test, unix))]
 pub(crate) mod test_process;
+pub mod traffic_report;
 pub mod transient;
 
 pub use auth::{

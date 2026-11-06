@@ -374,6 +374,20 @@ export default defineConfig({
       testMatch: ['**/portal/**/*.spec.ts'],
     },
     {
+      name: 'sign-in-tests',
+      fullyParallel: false,
+      use: {
+        browserName: desktopBrowserName,
+        ...desktopDevice,
+        baseURL: process.env.BASE_URL || 'http://localhost:3002',
+        ...nixBrowserLaunchOptions,
+      },
+      // WSIGN-AREQ2 (specs/WebUI-PRD.md): the visual baseline of the sign-in
+      // pages, per theme and at a phone width, against the served Storybook
+      // (`STORYBOOK_URL`), as the task-details overlap check does.
+      testMatch: ['**/tests/sign-in/**/*.spec.ts'],
+    },
+    {
       name: 'visual-regression-tests',
       fullyParallel: false,
       use: {

@@ -144,7 +144,7 @@ describe('Task details live wiring', () => {
       'task-details-file-inspection-errors',
       [
         `route=${routePath}`,
-        `declares_sessionFilesError=${source.includes('const [sessionFilesError')}`,
+        `declares_sessionFilesError=${source.includes('const sessionFilesError = () => sessionFilesData.error')}`,
         `declares_diffError=${source.includes('const [diffError')}`,
         `uses_describeApiError=${source.includes('describeApiError(error')}`,
         `uses_fileInspectionEmptyState=${source.includes('fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading())')}`,
@@ -155,7 +155,9 @@ describe('Task details live wiring', () => {
       ].join('\n'),
     );
 
-    expect(source, `log: ${logPath}`).toContain('const [sessionFilesError');
+    expect(source, `log: ${logPath}`).toContain(
+      'const sessionFilesError = () => sessionFilesData.error',
+    );
     expect(source, `log: ${logPath}`).toContain('const [diffError');
     expect(source, `log: ${logPath}`).toContain('describeApiError(error');
     expect(source, `log: ${logPath}`).toContain('const fileInspectionLoading = createMemo');

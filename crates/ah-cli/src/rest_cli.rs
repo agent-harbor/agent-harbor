@@ -402,6 +402,14 @@ impl RestTarget {
         self.request_json(Method::POST, path, Some(body)).await
     }
 
+    pub async fn put_json<T: DeserializeOwned, B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        self.request_json(Method::PUT, path, Some(body)).await
+    }
+
     pub async fn patch_json<T: DeserializeOwned, B: Serialize>(
         &self,
         path: &str,
