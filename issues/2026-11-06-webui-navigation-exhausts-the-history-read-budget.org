@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed-page-side
   :recorded: 2026-11-06
   :observed_in: fleet hub on macbook-2012, agent-harbor pin12 (de4b88fa8ae), headless Chromium, read-only
   :area: WebUI sidebar session list (=GET /api/v1/chat-history/sessions?limit=100=), the hub's data-source read budget
@@ -44,3 +44,19 @@
   =2026-11-06-webui-real-hub-next-prev-and-history-budget.mjs= (FAILs on any
   chat-history 429 during the run). Against a hub with budget left, count
   the =/chat-history/sessions= calls per Next press: it should be zero.
+
+* Resolution (webui-taskpage, 2026-11-06)
+
+  Cause on the page side: the sidebar's list effect re-ran each time a page was
+  shown (the page promoted by Next became active) and asked the hub for
+  =GET /chat-history/sessions?limit=100= again. The list store now takes a freshness
+  window: showing a page again reuses a list read successfully a minute ago with
+  the same query and makes no request; a changed query, an expired list and the
+  Retry button read as before, and a failed read is never fresh. Tests:
+  =plb_history_budget_*= in =state/__tests__/session-list-store.test.ts= and
+  =pages/__tests__/task-details-warm-next.test.tsx= (Next makes no further read).
+
+  Still open elsewhere: a cold open reads the list once, and each page of the
+  warm pool shares that read; the hub's budget of 1000 per hour and its 429
+  answer are the hub's. The =/sessions/<id>/files= 500 and 503 are the files
+  panel's relay (webui-pageperf).

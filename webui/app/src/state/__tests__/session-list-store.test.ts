@@ -94,4 +94,42 @@ describe('session list store', () => {
     expect(store.state().items.map(row => row.id)).toEqual(['a', 'b']);
     expect(store.state().hasLoaded).toBe(true);
   });
+
+  it('plb_history_budget_a_list_read_a_minute_ago_with_the_same_query_is_not_read_again', async () => {
+    let clock = 1_000;
+    let reads = 0;
+    const store = createSessionListStore<Row>(
+      async () => {
+        reads += 1;
+        return rows('a', 'b');
+      },
+      () => clock,
+    );
+    await store.refresh({ limit: '100' }, { maxAgeMs: 60_000 });
+    clock += 30_000;
+    // Next, Prev, a page shown again: nothing is requested.
+    await store.refresh({ limit: '100' }, { maxAgeMs: 60_000 });
+    await store.refresh({ limit: '100' }, { maxAgeMs: 60_000 });
+    expect(reads).toBe(1);
+    // A different query, an expired list and a forced refresh (Retry) all read.
+    await store.refresh({ limit: '100', q: 'x' }, { maxAgeMs: 60_000 });
+    expect(reads).toBe(2);
+    clock += 61_000;
+    await store.refresh({ limit: '100', q: 'x' }, { maxAgeMs: 60_000 });
+    expect(reads).toBe(3);
+    await store.refresh({ limit: '100', q: 'x' });
+    expect(reads).toBe(4);
+  });
+
+  it('plb_history_budget_a_failed_read_is_never_fresh_so_a_refused_list_is_retried', async () => {
+    let reads = 0;
+    const store = createSessionListStore<Row>(async () => {
+      reads += 1;
+      return reads === 1 ? { ok: false, error: new ApiClientError('x', 429) } : rows('a');
+    });
+    await store.refresh({}, { maxAgeMs: 60_000 });
+    await store.refresh({}, { maxAgeMs: 60_000 });
+    expect(reads).toBe(2);
+    expect(store.state().items).toHaveLength(1);
+  });
 });
