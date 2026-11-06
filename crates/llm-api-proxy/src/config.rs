@@ -64,6 +64,7 @@ impl Default for ProxyConfig {
                 rate_limit_rpm: Some(50), // Anthropic rate limit
                 timeout_seconds: Some(300),
                 auth_mode: AuthMode::default(),
+                cloaking: false,
                 browser_backend: None,
             },
         );
@@ -81,6 +82,7 @@ impl Default for ProxyConfig {
                 rate_limit_rpm: Some(10000), // OpenAI rate limit
                 timeout_seconds: Some(60),
                 auth_mode: AuthMode::default(),
+                cloaking: false,
                 browser_backend: None,
             },
         );
@@ -100,6 +102,7 @@ impl Default for ProxyConfig {
                 rate_limit_rpm: Some(1000), // OpenRouter rate limit
                 timeout_seconds: Some(60),
                 auth_mode: AuthMode::default(),
+                cloaking: false,
                 browser_backend: None,
             },
         );
@@ -117,6 +120,7 @@ impl Default for ProxyConfig {
                 rate_limit_rpm: None,
                 timeout_seconds: None,
                 auth_mode: AuthMode::default(),
+                cloaking: false,
                 browser_backend: None,
             },
         );
@@ -277,6 +281,14 @@ pub struct ProviderConfig {
     /// supplies `Authorization: Bearer`.
     #[serde(default)]
     pub auth_mode: AuthMode,
+
+    /// Whether an `OAuthSubscription` credential may be sent under the
+    /// forged client identity of `subscription_mode` (cloaking;
+    /// `specs/3rd-Party-Agents/Credential-Switching.md` § Configuration
+    /// flags (ACS-M2), decision Q3). Off by default: such a request is then
+    /// refused with `llm_proxy_cloaking_disabled`.
+    #[serde(default)]
+    pub cloaking: bool,
 
     /// Browser backend configuration (required when auth_mode is BrowserBackend).
     #[serde(default)]

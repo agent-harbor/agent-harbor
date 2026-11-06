@@ -592,6 +592,13 @@ Configuration keys are therefore split into two classes:
     and `deny-urls` — a repository or workspace layer may pause screen
     capture and add deny-list entries, never resume capture or remove an
     entry (see [`[screen-activity]`](#screen-activity-section)).
+  - `[credentials.interventions] cloaking` and `cloaking-risk-acknowledged`
+    — cloaking sends a subscription login under another client's identity,
+    which a provider may answer by restricting the account, so a
+    repository or workspace layer may only turn it off and cannot
+    acknowledge the risk, and a third-party grant pins both off
+    (`third_party_cloaking_forbidden`; see
+    [Credential-Switching.md § Configuration flags (ACS-M2)](3rd-Party-Agents/Credential-Switching.md#configuration-flags-acs-m2)).
   - `[anti_halting.proxy_silence] on_silence` — `investigate` launches an
     agent session that reads a stalled session's evidence and files issues
     into a repository, so a repository or workspace layer may only set
