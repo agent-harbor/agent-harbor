@@ -5,7 +5,7 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1-M4 are done. Follow-ups: M3 Outstanding Tasks (route resolution for the REST executor launches; the capture-wrapper-unavailable regression issue).
+  :next_steps: M1-M4 are done. Follow-up: M3 Outstanding Tasks (route resolution for the REST executor launches).
   :last_updated: 2026-11-06
   :executive_summary: The traffic view reports per source what it found and says "no traffic" only when that is established; proxy records and relay tunnels are shown when the session's events carry them; the task page button is gray with a tooltip only for an established none; the remote proxy serves a capture session's records to its owner. The recorder records the device's records and sends them, with the monitoring record and LlmRequests, to the daemon, so a hub that holds only the daemon's upload shows a remote-relay session's requests; the capture wrappers and the direct launchers' recordings declare their sources (M3; launches with an unresolved route stay undeclared, see M3 Outstanding Tasks).
   :current_milestone: M3
@@ -162,14 +162,13 @@
       description: ah-llm-traffic; each recorder/wrapper declaration settles availability as the reason table says.
       status: passing
     - test_name: default_capture_ahr_records_llm_request_without_opt_in_env
-      description: Existing e2e, now also asserting the wrapper's local-mitm declaration; the sandboxed and no-monitoring cases assert theirs. The wrapper-unavailable case's added none assertion is not reached: that test fails earlier on agents (issue 2026-11-06-capture-wrapper-unavailable-e2e-claims-capture-on-agents).
+      description: Existing e2e, now also asserting the wrapper's local-mitm declaration; the sandboxed and no-monitoring cases assert theirs. The wrapper-unavailable case asserts capture none (passing once agents 8bfc61caa6 stopped the suite inheriting an enclosing AH_BIN).
       status: passing
 
 
 *** Outstanding Tasks
     - Launches whose launcher does not resolve the LLM route (the REST executor's passthrough recordings, a hand-run ah agent record -- ah agent start) are not declared by the recorder unless monitoring is off: a recorded ah agent start can open a remote capture session by itself, so such a session reads sources_not_declared rather than risk a false none. Closing it needs those launchers to resolve the route before the recorder starts and set RecordArgs::llm_route_resolved (AH_RECORD_LLM_ROUTE_RESOLVED), as the direct launchers now do. Spec § "Who declares" states this.
-    - capture_wrapper_unavailable_records_degraded_capability fails on agents 4a415cbd7d without this change (issues/2026-11-06-capture-wrapper-unavailable-e2e-claims-capture-on-agents.org), so its new capture-none assertion is unverified end to end; the same rule is covered by an_unbound_capture_declares_capture_none.
-    - The whole e2e suite was not run from an agent shell: the suite inherits that session's capture variables. The no-monitoring test now strips them; other tests in transparent_capture_ahr.rs may need the same.
+    - ah-cli direct_fm1_activity_reaches_history_logs_and_conversation fails on agents c12740ab72 without this change (issues/2026-11-06-direct-fm1-activity-test-fails-on-agents-recorded-command-reaches-ah-command-relay-without-exec.org); the stand-in daemon it shares with recorder_traffic_sources.rs (common/daemon_stand_in.rs) is unaffected: all 13 recorder cases pass.
 
 *** Implementation Details
 

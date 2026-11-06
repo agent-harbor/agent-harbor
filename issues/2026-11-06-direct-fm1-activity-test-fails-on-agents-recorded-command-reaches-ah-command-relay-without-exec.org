@@ -30,7 +30,10 @@
   =settle_runner_files= / =record_directly_spawned_agent=, b6fda9e94e) and
   change =crates/ah-agents/src/binary_resolver.rs=. Not bisected, and not
   yet tried from a shell outside an agent session, so whether the inherited
-  relay environment is a necessary condition is open.
+  relay environment is a necessary condition is open. It is not the
+  inherited =AH_BIN= that broke the transparent-capture tests (8bfc61caa6):
+  it fails the same with =AH_BIN= unset, at agents be5a631cad merged with
+  the M3 work.
 
 * Expected
 
