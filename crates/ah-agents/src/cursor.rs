@@ -26,7 +26,7 @@ impl CursorAgent {
         // claude/codex/opencode/goose/grok/gemini/qwen/copilot/amp). Only when
         // nothing is resolved do we fall back to a plain `cursor-agent` PATH lookup.
         let resolved =
-            binary_resolver::resolve_preferred_binary("cursor-agent", "AH_CURSOR_BINARY");
+            binary_resolver::resolve_agent_binary(ah_domain_types::AgentSoftware::CursorCli);
         let binary_path = match resolved.source {
             ResolvedBinarySource::Fallback => which::which("cursor-agent")
                 .ok()

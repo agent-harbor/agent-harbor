@@ -856,9 +856,12 @@ pub struct AntiGravityAgent {
 
 impl AntiGravityAgent {
     pub fn new() -> Self {
-        let env_val = std::env::var("AH_ANTIGRAVITY_BINARY").ok();
-        let which_val = which::which("agy").ok().and_then(|p| p.to_str().map(ToOwned::to_owned));
-        let binary_path = env_val.or(which_val).unwrap_or_else(|| "agy".to_string());
+        // `AH_ANTIGRAVITY_BINARY` as written, else `agy` on `PATH`, else the
+        // bare name (`binary_resolver::launch_resolution`).
+        let binary_path = crate::binary_resolver::resolve_agent_binary(
+            ah_domain_types::AgentSoftware::AntiGravity,
+        )
+        .path;
         Self { binary_path }
     }
 
