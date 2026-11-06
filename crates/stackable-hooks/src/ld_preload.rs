@@ -180,6 +180,81 @@ pub unsafe fn resolve_original(
     real
 }
 
+/// [`later_copy_original`]'s cached answer for a symbol that this copy hooks
+/// and dispatches itself: a non-null address no real function has (an
+/// aligned dangling pointer).
+const DISPATCH_HERE: *mut c_void = core::ptr::dangling_mut::<c_void>();
+
+/// # Safety
+///
+/// The real function a later copy's exported hook passes `symbol` to, or
+/// null when the hook dispatches as usual (DESIGN.md, Linux, item 3).
+///
+/// A copy is a later copy for `symbol` when another stackable-hooks copy that
+/// hooks it is loaded before it ([`an_earlier_copy_hooks`]). ELF interposition
+/// binds callers of the symbol to an earlier definition, so a call reaching
+/// this copy's exported hook came from an earlier copy's dispatcher, as its
+/// real function: an older earlier copy resolves its real function with
+/// `dlsym(RTLD_NEXT)` alone, which finds this hook. That dispatcher has
+/// already run the shared hook chain, so the hook passes the call to the real
+/// function ([`resolve_original`], which skips every copy) instead of
+/// dispatching it again, which would recurse until the stack overflows. The
+/// one other way in, a caller that looks the symbol up in this copy's own
+/// handle (`dlsym(handle, …)`), then reaches the real function without the
+/// hooks.
+///
+/// `cache` is the hook's own static: null until decided, [`DISPATCH_HERE`],
+/// or the real function. It is decided on the first call while other copies
+/// are loaded; with one copy loaded this is a single atomic load.
+pub unsafe fn later_copy_original(
+    symbol: &'static str,
+    cache: &core::sync::atomic::AtomicPtr<c_void>,
+) -> *const c_void {
+    if !other_copies_loaded() {
+        return core::ptr::null();
+    }
+    match cache.load(Ordering::Acquire) {
+        DISPATCH_HERE => return core::ptr::null(),
+        decided if !decided.is_null() => return decided,
+        _ => {}
+    }
+    let decided = if an_earlier_copy_hooks(symbol) {
+        resolve_original(symbol, "", core::ptr::null()) as *mut c_void
+    } else {
+        DISPATCH_HERE
+    };
+    cache.store(decided, Ordering::Release);
+    if decided == DISPATCH_HERE {
+        core::ptr::null()
+    } else {
+        decided
+    }
+}
+
+/// Whether a stackable-hooks copy that hooks `symbol` is loaded before this
+/// copy (in link-map order), so that its `dlsym(RTLD_NEXT)` can find this
+/// copy's hook. A library that interposes `symbol` without being such a copy
+/// does not count: under it alone this copy's hooks still run. The order is
+/// asked rather than which definition wins `dlsym(RTLD_DEFAULT)`, because an
+/// unrelated interposer (or the main program) ahead of an older copy wins
+/// that lookup while the older copy's resolver still lands here.
+unsafe fn an_earlier_copy_hooks(symbol: &'static str) -> bool {
+    // This copy's own object, found from a function that is not exported:
+    // the address of an exported one may be the interposing copy's.
+    let this_copy = object_of(count_copies as *const c_void);
+    if this_copy.is_null() {
+        return false;
+    }
+    let mut object = this_copy;
+    while !(*object).l_prev.is_null() {
+        object = (*object).l_prev;
+        if is_stackable_copy(object, symbol) {
+            return true;
+        }
+    }
+    false
+}
+
 /// The propagation registry every stackable-hooks library exports, by which
 /// a loaded copy is counted (every version since 0.6.16 has it).
 const COPY_MARKER: &[u8] = b"__STACKABLE_PROPAGATION_REGISTRY\0";
@@ -812,7 +887,23 @@ macro_rules! __stackable_hook_impl {
                 link_section = concat!(".gnu.linkonce.t.", stringify!($real_fn))
             )]
             #[no_mangle]
+            #[allow(unreachable_code)] // Required for hooks on diverging functions (e.g., exit -> !)
+            #[allow(clippy::diverging_sub_expression)] // Required for hooks on diverging functions
             pub unsafe extern "C" fn $real_fn($($v : $t),*) -> $r {
+                // Called as an earlier copy's real function, the hook passes
+                // the call on rather than dispatching it a second time
+                // (`later_copy_original`).
+                static ORIGINAL: ::core::sync::atomic::AtomicPtr<::core::ffi::c_void> =
+                    ::core::sync::atomic::AtomicPtr::new(::core::ptr::null_mut());
+                let original = $crate::ld_preload::later_copy_original(
+                    concat!(stringify!($real_fn), "\0"),
+                    &ORIGINAL,
+                );
+                if !original.is_null() {
+                    let real_fn: unsafe extern "C" fn($($t),*) -> $r =
+                        ::core::mem::transmute(original);
+                    return real_fn($($v),*);
+                }
                 [<__stackable_dispatch_ $real_fn>]($($v),*)
             }
 

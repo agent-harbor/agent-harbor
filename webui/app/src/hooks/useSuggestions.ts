@@ -16,7 +16,14 @@
  * exposes the reactive `pendingCount` for the pending-proposal count indicator.
  */
 
-import { createSignal, onCleanup, onMount, type Accessor } from 'solid-js';
+import { createEffect, createSignal, on, onCleanup, onMount, type Accessor } from 'solid-js';
+import {
+  isEndpointMissing,
+  POLL_HIDDEN_MS,
+  POLL_IDLE_MS,
+  startBackedOffPoll,
+  type BackedOffPoll,
+} from '../lib/backed-off-poll';
 import { apiClient } from '~/lib/api';
 import { SuggestionVM } from '~/viewmodel/suggestion-vm';
 import type {
@@ -151,12 +158,16 @@ export function useSuggestions(opts: UseSuggestionsOptions): UseSuggestionsResul
     setPendingCount(vm.pendingCount);
   }
 
+  // The endpoint answered 404 for the current session (a hub session the daemon does not
+  // relay it for): the poll parks until the session changes.
+  let missing = false;
   async function refresh(): Promise<void> {
     const id = opts.sessionId();
     // Focused session changed: drop the previous session's queue before
     // fetching, so a stale card never lingers on the new session.
     if (id !== lastSessionId) {
       lastSessionId = id;
+      missing = false;
       vm.setSuggestions([]);
       syncFromVm();
     }
@@ -169,32 +180,47 @@ export function useSuggestions(opts: UseSuggestionsOptions): UseSuggestionsResul
     }
     try {
       await vm.refresh();
+      missing = false;
       syncFromVm();
-    } catch {
+    } catch (error) {
+      missing = isEndpointMissing(error);
       // Silent — leaving the last-known state is better than crashing the task
       // view on a transient list-endpoint failure.
     }
   }
 
-  let pollTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function schedulePoll(): void {
-    if (pollMs === 0) return;
-    if (pollTimer) clearTimeout(pollTimer);
-    pollTimer = setTimeout(async () => {
-      await refresh();
-      schedulePoll();
-    }, pollMs);
-  }
+  let poller: BackedOffPoll | undefined;
 
   onMount(() => {
-    void refresh();
-    schedulePoll();
+    if (pollMs === 0) {
+      void refresh();
+      return;
+    }
+    // Polls at once, then backs off while nothing is pending (PLB-AREQ10).
+    poller = startBackedOffPoll({
+      poll: async () => {
+        await refresh();
+        if (missing) return 'gone';
+        return hasPending() ? 'busy' : 'quiet';
+      },
+      activeMs: pollMs,
+      idleMs: POLL_IDLE_MS,
+      hiddenMs: POLL_HIDDEN_MS,
+    });
   });
 
-  onCleanup(() => {
-    if (pollTimer) clearTimeout(pollTimer);
-  });
+  // A new session is asked once, even when the last one was parked on a 404.
+  createEffect(
+    on(
+      opts.sessionId,
+      () => {
+        poller?.pollNow();
+      },
+      { defer: true },
+    ),
+  );
+
+  onCleanup(() => poller?.stop());
 
   return {
     vm,

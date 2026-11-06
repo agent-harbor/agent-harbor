@@ -730,6 +730,18 @@ impl DeviceRelay {
         })
     }
 
+    /// The reader of this session's capture-session records on the remote
+    /// proxy (`specs/LLM-Traffic-Sources.md` § "Proxy capture records").
+    /// `None` for a guest relay: its session's recorder is the guest's.
+    pub fn capture_records_reader(&self) -> Option<CaptureRecordsReader> {
+        if self.inner.guest_access.is_some() {
+            return None;
+        }
+        Some(CaptureRecordsReader {
+            inner: Arc::clone(&self.inner),
+        })
+    }
+
     /// Serve connections until the task is dropped. Connections are tasks of
     /// this one, so dropping it ends every tunnel too, not only the listener.
     pub async fn run(self) {
@@ -1119,6 +1131,128 @@ impl ShimLinkError {
     }
 }
 
+/// The most bytes of a capture-records answer the reader accepts: a page of
+/// [`super::capture::MAX_REQUEST_RECORDS_PER_PAGE`] metadata lines is far
+/// smaller.
+const MAX_RECORDS_ANSWER_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Why a capture session's records were not read
+/// ([`CaptureRecordsReader::read_after`]). No variant carries the token.
+#[derive(Debug, thiserror::Error)]
+pub enum RecordsReadError {
+    /// The remote proxy could not be reached.
+    #[error("the remote LLM proxy could not be reached")]
+    Unreachable,
+    /// The TLS handshake with the remote proxy failed.
+    #[error("TLS to the remote LLM proxy failed: {0}")]
+    Tls(String),
+    /// The remote proxy refused the read.
+    #[error("the remote LLM proxy refused the capture records read: {status} {code}")]
+    Refused {
+        /// The answer's status.
+        status: u16,
+        /// The answer's error code, when it carried one.
+        code: String,
+    },
+    /// The answer was not a records page.
+    #[error("the remote LLM proxy's capture records answer is malformed: {0}")]
+    Malformed(String),
+    /// The connection failed.
+    #[error("capture records read I/O: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl RecordsReadError {
+    /// The stable reason code a source status reports it by
+    /// (`specs/LLM-Traffic-Sources.md` § "Proxy capture records").
+    pub fn reason(&self) -> &'static str {
+        match self {
+            Self::Unreachable | Self::Io(_) => "proxy_log_unreachable",
+            Self::Tls(_) => "proxy_log_tls_failed",
+            Self::Refused { .. } => "proxy_log_refused",
+            Self::Malformed(_) => "proxy_log_malformed",
+        }
+    }
+}
+
+/// Reads the session's capture-session request records from the remote proxy
+/// (`GET /.well-known/agent-harbor/capture-sessions/{id}/requests`), on the
+/// relay's own trust and credential ([`DeviceRelay::capture_records_reader`]).
+pub struct CaptureRecordsReader {
+    inner: Arc<RelayInner>,
+}
+
+impl CaptureRecordsReader {
+    /// The capture session whose records are read.
+    pub fn capture_session_id(&self) -> &str {
+        &self.inner.capture_session_id
+    }
+
+    /// The records after line `after`, one page.
+    pub async fn read_after(
+        &self,
+        after: u64,
+    ) -> Result<super::capture::CaptureRequestsPage, RecordsReadError> {
+        use super::capture::WELL_KNOWN_CAPTURE_SESSIONS;
+        let mut remote = dial_remote(&self.inner).await.map_err(|error| match error {
+            RemoteDialError::Unreachable(error) => {
+                tracing::debug!(%error, "capture records: the remote proxy could not be reached");
+                RecordsReadError::Unreachable
+            }
+            RemoteDialError::Tls(error) => RecordsReadError::Tls(error.to_string()),
+        })?;
+        let mut head = format!(
+            "GET {WELL_KNOWN_CAPTURE_SESSIONS}/{id}/requests?after={after} HTTP/1.1\r\nHost: \
+             {authority}\r\nProxy-Authorization: {authorization}\r\nConnection: close\r\n\r\n",
+            id = self.inner.capture_session_id,
+            authority = self.inner.proxy_authority,
+            authorization = self.inner.authorization,
+        )
+        .into_bytes();
+        let sent = async {
+            remote.write_all(&head).await?;
+            remote.flush().await
+        }
+        .await;
+        // It held the token; scrubbed before it is freed.
+        head.iter_mut().for_each(|byte| *byte = 0);
+        sent?;
+        let (answer, mut body) =
+            tokio::time::timeout(STEP_TIMEOUT, read_head(&mut remote)).await.map_err(|_| {
+                RecordsReadError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "no answer head",
+                ))
+            })??;
+        let text = String::from_utf8_lossy(&answer);
+        let status = text
+            .split_whitespace()
+            .nth(1)
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        // `Connection: close`: the body ends with the connection.
+        tokio::time::timeout(
+            STEP_TIMEOUT,
+            (&mut remote)
+                .take(MAX_RECORDS_ANSWER_BYTES.saturating_sub(body.len() as u64))
+                .read_to_end(&mut body),
+        )
+        .await
+        .map_err(|_| {
+            RecordsReadError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, "body"))
+        })??;
+        if status != 200 {
+            let code = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|value| value["error"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            return Err(RecordsReadError::Refused { status, code });
+        }
+        serde_json::from_slice(&body)
+            .map_err(|error| RecordsReadError::Malformed(error.to_string()))
+    }
+}
+
 /// An open shim link: the TLS connection after the proxy's `101`, and any
 /// bytes of the shim protocol read past the `101`'s head.
 pub type OpenShimLink = (tokio_rustls::client::TlsStream<TcpStream>, Vec<u8>);
@@ -1460,6 +1594,13 @@ pub struct RelayLaunch {
     /// (`--remote-proxy-credential-shim-*`; its key is on the credential
     /// pipe).
     pub credential_shim: Option<super::shim_link::CredentialShimLaunch>,
+    /// The recorder's notification socket (`--notification-socket`): the
+    /// relay binds it and reports the session's traffic sources on it
+    /// ([`super::traffic_report`]). `None` reports nothing.
+    pub notification_socket: Option<PathBuf>,
+    /// The recorder's notification sink (`--notification-sink`), for a relay
+    /// the sandbox keeps from binding where the recorder connects.
+    pub notification_sink: Option<PathBuf>,
     /// The agent command and its arguments.
     pub command: Vec<String>,
 }
@@ -1484,6 +1625,8 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
         strip_cmdtrace_skip_guard,
         session_hosts,
         credential_shim,
+        notification_socket,
+        notification_sink,
         command,
     } = launch;
     let Some(program) = command.first() else {
@@ -1541,7 +1684,47 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
     }
     let relay_addr = relay.local_addr()?;
     let shim_link = relay.credential_shim_link();
+    let records_reader = relay.capture_records_reader();
     let relay_task = tokio::spawn(relay.run());
+    // The session's traffic sources, reported to the recorder
+    // (specs/LLM-Traffic-Sources.md). The socket is bound, and the sink
+    // taken, before the agent starts, so nothing the agent runs can take
+    // them first. A socket that cannot be bound reports nothing and leaves
+    // the agent's traffic unaffected.
+    let traffic_report = match notification_socket.as_deref() {
+        Some(socket) => {
+            match super::traffic_report::ReportSocket::start(socket, notification_sink.as_deref())
+                .await
+            {
+                Ok(report_socket) => {
+                    let capture_session_id = records_reader
+                        .as_ref()
+                        .map(|reader| reader.capture_session_id().to_string())
+                        .unwrap_or_default();
+                    let reporter = super::traffic_report::TrafficReporter::new(
+                        report_socket.sender(),
+                        records_reader,
+                        Arc::clone(&tunnel_log),
+                        capture_session_id,
+                        remote.origin().to_string(),
+                    );
+                    let (stop, stopped) = tokio::sync::oneshot::channel();
+                    let task = tokio::spawn(reporter.run_until(stopped));
+                    Some((report_socket, stop, task))
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        socket = %socket.display(),
+                        %error,
+                        "device relay: cannot bind the notification socket; the session's \
+                         traffic records will not reach the recorder"
+                    );
+                    None
+                }
+            }
+        }
+        None => None,
+    };
 
     let metadata = serde_json::json!({
         "mode": "remote-relay",
@@ -1628,6 +1811,13 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
     }
     relay_task.abort();
     let _ = relay_task.await;
+    // The final report: every tunnel the relay answered is logged now, and
+    // the proxy has logged the agent's last request.
+    if let Some((report_socket, stop, task)) = traffic_report {
+        let _ = stop.send(());
+        let _ = task.await;
+        report_socket.finish().await;
+    }
     // The agent has exited, so the terminal is the operator's again: say
     // what the relay refused (decision Q104).
     if let Some(line) = tunnel_log.summary_line() {

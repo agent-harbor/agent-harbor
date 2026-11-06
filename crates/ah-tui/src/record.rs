@@ -11239,6 +11239,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 let _ = llm_request_event_tx.send(event);
                             }
                         }
+                        Ok(ah_core::expected_events_client::ExpectedEventRequest::TrafficSourceRecords(data)) => {
+                            // specs/LLM-Traffic-Sources.md: the device relay's
+                            // traffic-source records. Writing them to the
+                            // session and sending them to the daemon is
+                            // milestone M3 of LLM-Traffic-Sources; until then
+                            // they are accepted and not recorded.
+                            debug!(
+                                kind = %String::from_utf8_lossy(&data.kind),
+                                bytes = data.payload.len(),
+                                "traffic-source record received; not yet recorded (LLM-Traffic-Sources M3)"
+                            );
+                        }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::ProxySilence(data)) => {
                             // HD-AREQ2. The proxy says the session has gone
                             // silent and how its last exchange ended; the

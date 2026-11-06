@@ -118,4 +118,19 @@ describe('task details: the sidebars keep their state across the view switch', (
     const sidebarReads = calls.slice(before).filter(name => name !== 'getSessionTerminalWsUrl');
     expect(sidebarReads).toEqual([]);
   });
+
+  // PLB-AREQ8: a remount of the page (the route rebuilds its ViewModels) keeps the
+  // files sidebar the viewer closed. The second render reads the session storage the
+  // first one wrote, through a viewer state it creates itself.
+  it('plb_areq8_the_files_sidebar_survives_a_page_remount', async () => {
+    window.sessionStorage.clear();
+    const first = await renderedPage();
+    first.page.setFilesVisible(false);
+    await settle();
+    expect(first.page.isFilesVisible()).toBe(false);
+
+    cleanup();
+    const remounted = await renderedPage();
+    expect(remounted.page.isFilesVisible()).toBe(false);
+  });
 });

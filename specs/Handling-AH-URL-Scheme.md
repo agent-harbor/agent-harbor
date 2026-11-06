@@ -168,6 +168,9 @@ The `agent-harbor://` scheme transports task intents into the local AH system. T
   or a chat-history session id `<provider>:<profile>:<thread>`, which the same
   WebUI page serves; see "URL Forms and Validation")
 - `agent-harbor://task/<id>?tui=1` → Also launch the TUI follow view
+- `agent-harbor://task/<id>?ide=<editor>` (☐ proposed) → Open the session's
+  workspace in the user's editor instead of the task page; see
+  [Opening the session's workspace in an editor](#opening-the-sessions-workspace-in-an-editor-statusproposed)
 - `agent-harbor://task/<id>?feedback=<feedback_id>` → Open the task page with that
   feedback request open (`/tasks/<id>?feedback=<feedback_id>`, the route a
   feedback delivery link names); the Tier-1 tray opens its feedback
@@ -503,6 +506,140 @@ Hermetic; no browser, display or Mac.
 | L5  | Who is primary                   | Earliest live dashboard with a local window; `ah tui --primary` claims.                                   |
 | L6  | Where the registry lives         | The user's daemon, in memory, lease-based.                                                                |
 | L7  | Window choice when unsure        | Activate the application only; never raise a guessed window.                                              |
+
+## Opening the session's workspace in an editor `[status:proposed]`
+
+Reported by the operator on 2026-11-06: the "Open IDE" button of the hub's
+WebUI, clicked in a browser, opened the Agent Harbor app on the task page.
+Captured here as proposed; it becomes authoritative when the developer
+confirms it. Implemented as proposed in the Electron app and the WebUI
+(2026-11-06, `electron-app/src/main/open-in-editor.ts`), pending that
+confirmation and a live check on the operator's Mac.
+
+[REST-Service/API.md](REST-Service/API.md) § "IDE launch is not a REST
+concern" gives the button to this scheme, and the user preference
+`open_ide_preference` (`vscode`, `cursor`, `windsurf`) names the editor; this
+section says what the link means and what the app does with it, which no spec
+said before. Investigated 2026-11-06:
+
+| #   | Fact                                                                                                                                                                                                                                                                                                                               | Where                                                                              |
+| --- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- |
+| E1  | The WebUI's button emits `agent-harbor://task/<id>?ide=<editor>&session=…&workspace=<path>&host=<host>&container=…&devcontainerWorkspace=…`. Without a stored preference it sends `ide=vscode`.                                                                                                                                    | `webui/shared/src/viewmodel/open-ide-vm.ts` `buildOpenIdeTaskUrl`                  |
+| E2  | The app ignores every parameter but `tui`, `feedback` and `surface`, so the link opens the task page: what the operator saw.                                                                                                                                                                                                       | `electron-app/src/main/protocol-handler.ts` `parseTaskUrl`                         |
+| E3  | A session the daemon relays from a connected server carries the server's name in the label `agentHarbor.server`. Its `workspace.host` names the machine that ran it when that machine registered it (`nixos-ci-bare-004`); such machines withhold the workspace path from the hub (`withheld: ["workspace", …]`, `mountPath: ""`). | `crates/ah-rest-server/src/handlers/fleet_sessions.rs`; observed on m1, 2026-11-06 |
+| E4  | Nothing maps a connected server or an executor to an SSH destination: the server catalog holds a URL only.                                                                                                                                                                                                                         | `crates/ah-config-types/src/server.rs` `ServerEntry`                               |
+| E5  | No code launches an editor on a workspace.                                                                                                                                                                                                                                                                                         | searched `crates/`, `electron-app/`                                                |
+
+### AUL-AREQ3: "Open IDE" opens the session's workspace in the user's editor
+
+☐ Proposed. In the Electron app, a task link that carries `ide` opens the
+session's workspace in an editor and does not change the app's window.
+Observed: for a session on this machine, the chosen editor opens its workspace
+folder; for a session that ran on another machine, the editor opens a
+Remote-SSH window on that machine, on the workspace folder when its path is
+known; the user who never chose an editor is asked once, and the choice is
+remembered and used from then on; when the editor cannot be opened, the user is
+told why. Why: the operator expected the editor, not the app's task page.
+
+### The link
+
+```text
+agent-harbor://task/<id>?ide=vscode|cursor|windsurf|ask[&session=<session_id>]
+```
+
+- **`ide` makes a task link an editor request.** Without it the link means
+  what it meant before (the task page). With it, `feedback` and `tui` are
+  ignored: the window does not change. `ask` means "the user's editor, asking
+  for it if none is set"; WebUIs send `ask` when no preference is stored
+  instead of assuming VS Code. Another value is refused.
+- **The session** is `session` when it is a valid id, else `<id>`.
+- **The link names no host and no folder.** The `workspace`, `host`,
+  `container` and `devcontainerWorkspace` that earlier WebUIs send are accepted
+  and ignored. The app reads the session from its own daemon
+  (`GET /api/v1/sessions/<id>` on the origin of the WebUI it loaded) and takes
+  the machine and the folder from there: a link can come from any web page, and
+  one that chose the host and the folder could open the user's editor, with the
+  user's SSH keys, on a machine and a path of the link's choosing.
+
+### Which editor
+
+1. The editor the link names, when it names one: the user picked it in the
+   button's menu.
+2. Otherwise the daemon's `open_ide_preference`
+   (`GET /api/v1/user/preferences`).
+3. Otherwise the app asks: a dialog lists the editors installed on this
+   machine (those with a registered `vscode:`, `cursor:` or `windsurf:` URL
+   handler) and Cancel. The choice is stored with
+   `PUT /api/v1/user/preferences` and is not asked again; Cancel opens nothing.
+   With no editor installed, the dialog says so and opens nothing.
+
+The editor is opened through its URL scheme (`shell.openExternal`), not its
+command-line tool, which an app started from the Dock does not find on `PATH`.
+
+### Where it opens
+
+- **This machine** (no `agentHarbor.server` label and no `workspace.host`):
+  `<editor>://file<path>/`, the workspace folder.
+- **A VM or a container** (`workspace.snapshotProvider` `vm` or
+  `devcontainer`) opens nothing and says so; see Devcontainers below.
+- **Another machine**: the SSH destination is `workspace.host` when the
+  session names the machine that ran it; else the host name of the connected
+  server's URL (`GET /api/v1/fleet/servers`, `macbook-2012.home.arpa` for
+  `http://macbook-2012.home.arpa:39030`). A `workspace.host` equal to the
+  server's name names no machine (the daemon's stand-in for a session of a
+  server it cannot reach) and the URL's host is used. Nothing opens, with the
+  reason, when the server is not in the list, when its URL host is a loopback
+  address (a tunnel: the host is not known), or when the server placed the
+  session on one of its executors (`agentHarbor.executorId`) and no machine is
+  named: the folder is on the executor, whose host the session does not give. The editor opens
+  `<editor>://vscode-remote/ssh-remote+<destination><path>`. The destination
+  must be a host name (`[A-Za-z0-9._-]`, starting and ending with a letter or
+  digit); the user's `~/.ssh/config` resolves it.
+- **The path** is `workspace.mountPath` when it is absolute and has no control
+  character; each segment is percent-encoded in the URL.
+- **The path is not known** (withheld by the machine that ran the session, or
+  empty): the app opens nothing and says so: "<machine> does not share the
+  workspace folder of this session", with a button that copies
+  `ssh <destination>` and one that opens the task page.
+- **Devcontainers** are not covered: no server fills `devcontainerDetails`
+  yet.
+- **Failures** (the session is not found, the daemon does not answer, the
+  editor refuses the URL) show a dialog with the reason and open nothing. A
+  link that arrives before the app's WebUI is up waits for it, the newest
+  winning, for at most 60 s; then the user is told the editor could not be
+  opened.
+
+The hosted and self-hosted WebUI in a browser without the app keep the
+popover with the SSH and editor commands (`OpenInIdeButton`).
+
+### Test strategy
+
+- Parsing (`protocol-handler.test.ts`): `ide` values, `ask`, a refused value,
+  `session`, the ignored parameters, and that a task link without `ide` still
+  opens the task page.
+- Resolution and launch (`open-in-editor.test.ts`), with the daemon's answers,
+  the URL handlers and the dialog injected: local, remote by `workspace.host`,
+  remote by the server's URL, an unknown server, a withheld path, an unsafe
+  host or path, each editor's URL, the preference read, asked once and stored,
+  Cancel, no editor installed, and that `workspace` and `host` from the link
+  never reach the editor URL.
+- WebUI (`open-ide-vm.test.ts`, `OpenInIdeButton.test.tsx`): `ide=ask` and a
+  "not set" menu entry without a stored preference; the editor picked is
+  stored and named.
+- The built app (`electron-app/tests/open-ide-link.spec.ts`), with a stand-in
+  daemon and the editors' URL handlers recorded: asked once and stored, the
+  link's host and folder ignored, Remote-SSH for a hub session, a link without
+  `ide` unchanged.
+- NEEDS-LIVE: the operator's Mac with VS Code and Cursor, a local session and a
+  hub session that shares its path.
+
+### Open design choices
+
+| #   | Choice                                      | Recommended default                                                                                                                                                                                                                     |
+| --- | ------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| E-1 | The workspace path of a fleet machine's run | Withheld today, so most hub sessions cannot open their folder. Let the machine that ran a session disclose its workspace path to the session's owner (the hub relays it to the owner only), or let the owner's daemon ask that machine. |
+| E-2 | SSH destination override                    | A `ssh` key in `[servers.<name>]` and per executor, when a host name does not resolve over SSH.                                                                                                                                         |
+| E-3 | Confirming before an editor opens           | None: the link cannot choose the machine or the folder, only one of the user's own sessions. Add a confirmation for remote destinations if a web page opening the user's own session unasked is a concern.                              |
 
 ## End‑to‑end behavior
 

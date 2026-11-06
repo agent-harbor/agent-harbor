@@ -382,6 +382,17 @@ h3 {
 }
 
 /**
+ * PLB-AREQ9: no page keeps an infinite pulse, ping or bounce running. Tailwind's
+ * `animate-pulse` and friends repeat forever, and a dashboard with a dozen of them
+ * keeps the renderer busy while idle (8 % CPU measured on the hub's dashboard). Each
+ * now runs a few cycles and stops on its last frame, so the status it shows stays
+ * visible without costing CPU. Reduced motion already runs each for one cycle.
+ */
+:is(.animate-pulse, .animate-ping, .animate-bounce):not(.motion-running) {
+  animation-iteration-count: 3;
+}
+
+/**
  * Component-level reduced motion class.
  * Can be applied programmatically via the useReducedMotion hook.
  */

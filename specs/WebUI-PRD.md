@@ -22,8 +22,26 @@ The WebUI provides a browser-based experience for creating, monitoring, and mana
 
 - Full web IDE. The WebUI integrates with external IDEs.
 - Replacing VCS flows. It assists delivery (PR/branch/patch) but does not host repos.
+- Showing money for sessions (WUI-AREQ1).
 
-### Related Documents
+### WUI-AREQ1: No dollar costs in the UI
+
+Operator's decision of 2026-10-13, given while specifying
+[Inbox-Prioritization.md](Inbox-Prioritization.md). No WebUI or TUI surface
+shows a dollar value derived from API prices for a session, a task or an inbox
+item: no per-session cost, no "$ saved", no cache stake in money. The server's
+cost figures are API-price computations, which are not what a subscriber pays
+and are hard to get right; a separate future plan will estimate the value each
+subscription delivers. Until then the UI shows time-based signals instead
+("cache warm, 3:12 left"), and cost-like quantities stay internal, expressed in
+price-free units such as base-input-token equivalents and used only for ranking
+and thresholds. Budget administration specs that quote dollars on user-facing
+cards ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md), draft) are to be
+reconciled with this requirement before they are implemented.
+_Rationale:_ the operator's decision above.
+_Observed by:_ the inbox line format in
+[Inbox-Prioritization.md § Explanation](Inbox-Prioritization.md#explanation),
+which carries no currency, price or cost.
 
 - **Design system**: [Design-System.md](Design-System/Design-System.md) — semantic tokens, typography, spacing, component patterns
 - **Design brief**: [WebUI-Design-Brief.md](Design-System/WebUI-Design-Brief.md) — visual review criteria for this product

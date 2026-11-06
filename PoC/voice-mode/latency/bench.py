@@ -689,7 +689,7 @@ def export(out, stamp, stem, threshold, excluded=None, why=None):
     t = threshold
     everyday = isinstance(t, guard.EverydayThreshold)
     lines = [f"# Latency bench: {doc['conductor_host']} conductor, {doc['talker_host']} talker", "",
-             "<!-- cspell:ignore bargein nosmart -->", "",
+             "<!-- cspell:ignore bargein nosmart minicpm -->", "",
              f"Bench session `{stamp}`, exported {doc['generated']}. Every run, accepted or rejected, with the "
              f"load of both hosts: [{js.name}]({js.name}) (validated by `check_results.py`"
              f"{' --host-mode m1-mini' if everyday else ''}).", ""]
@@ -718,8 +718,9 @@ def export(out, stamp, stem, threshold, excluded=None, why=None):
                   "The runs after them that found the talker recovering were rejected and run again.", ""]
     reasons = {}
     for r in rejected:
-        for why in r["bench"].get("rejected") or []:
-            kind = re.sub(r"[0-9.]+", "N", why)  # "conductor host load before N > N"
+        # Not `why`: that is the exclusion reason, written below.
+        for reason in r["bench"].get("rejected") or []:
+            kind = re.sub(r"[0-9.]+", "N", reason)  # "conductor host load before N > N"
             reasons[kind] = reasons.get(kind, 0) + 1
     if reasons:
         lines += ["Rejections by reason (a rejected attempt can have several):", ""]

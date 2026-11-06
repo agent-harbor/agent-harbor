@@ -253,10 +253,22 @@ the new ones to the recorder in the same message. The recorder writes them as
 "method", "target", "host", "route", "outcome", "status", "code", "cause",
 "detail"}], "final": false}`, the fields of the tunnel log line. `seq` restarts
 at 1 in each relay launch, so a record is named by its capture session and
-its `seq`. The file is unchanged and stays the
-operator's on-device record. Its limits
-([Remote-LLM-Proxy-Launch.md § The relay's tunnel log](Remote-LLM-Proxy-Launch.md#the-relays-tunnel-log-decision-q104))
-bound what is sent too: past the soft limit, only refusals are sent.
+its `seq`. The file is unchanged and stays the operator's on-device record
+([Remote-LLM-Proxy-Launch.md § The relay's tunnel log](Remote-LLM-Proxy-Launch.md#the-relays-tunnel-log-decision-q104)).
+What is sent is bounded the way the file is, by counts rather than bytes:
+past 2,000 opened tunnels only refusals are sent, and past 10,000 records
+nothing more is; the file and the end-of-session tally still see every
+request.
+
+**Transport.** The relay binds the notification socket the launcher names
+(`--notification-socket`, the recorder's when it offers one) and, inside the
+Linux sandbox, also delivers to the recorder's sink (`--notification-sink`),
+as the capture wrapper does. It waits up to five seconds for the recorder to
+connect before it declares the sources, since a notification with no reader
+is dropped. A notification carries at most 500 records, so none reaches the
+recorder's 1 MiB message bound; the `final` flag is on the last chunk only.
+The recorder accepts the `TrafficSourceRecords` message from M2 on, and
+records it from M3.
 
 After the agent exits, the wrapper sends one final batch for each remote
 source, empty when nothing is new. So a reader can tell a source that was
