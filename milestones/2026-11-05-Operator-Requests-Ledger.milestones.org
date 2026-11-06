@@ -132,6 +132,16 @@ the fleet."
 - R22: webui-taskpage history-budget fix, agent-harbor fa74c9b0967. SDS-AREQ6 amendment still open with sds-human-pace.
 - Pin 12: dotfiles dc3eb0c, agent-harbor de4b88fa. The manager did not say which request it closes; no row updated until it does.
 
+** Landings, afternoon 2026-11-06 (manager batch; hashes checked on origin unless marked)
+
+- R31 / R4: sign-in landed, 1f4c04355 (webui-signin). Open: set-password's database resolution.
+- Stuck Enter after a paste, typed-burst half: 6662a0c33 and bc306132b (viewer-enter). Open: the --resume case. No request row yet; belongs with the terminal input work (R2/R26).
+- LU-M3 test setup: d675fcaeb5 and its merge 3265bb3b88 (lu-suite-red); lu-m3's 028a6d021 and 2bb9d9714. Open: the hidden-cursor-after-eviction bug and LU-M4. Belongs to the smooth-upgrades decision row.
+- macOS app fixes, Open IDE (AUL-AREQ3) and the ps-once-per-list task-page speed-up: branch macos-app e37b28d75, being landed by ah-worktree-leaks. NOT VERIFIED: e37b28d75 does not resolve in the agent-harbor checkout. Belongs to R30.
+- ACS hand-off: e59597f2f7. Successor nixos-ci-bare-002:acs-device. No request row named by the manager; recorded here.
+- LU-M6 step 1: 285a02880 (ah-live-upgrades). Belongs to the smooth-upgrades decision row.
+- dotfiles fleet tooling: bead68e, f812921, 8ad27f2 (fleet-attention), 7c54294 and 565db51 (send), 9df4a49 (--name). Belongs to R32 (the ai --name and fleet-campaign parts).
+
 ** R17–R21 notes (relayed by agent-upgrades, 2026-11-05 ~13:10 EET)
 
 - R20: the cited issue =issues/2026-11-05-webui-terminal-grid-ignores-the-session-size.org=
