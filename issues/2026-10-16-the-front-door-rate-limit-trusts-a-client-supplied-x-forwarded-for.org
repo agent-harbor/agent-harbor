@@ -33,6 +33,18 @@
   =/api/v1/inbound-email/= routes that does not name a usable adapter key, depend on this
   per-IP limit.
 
+  /2026-11-05, the self-hosted fleet hub (code reading at agents
+  08d6ef6d2):/ the hub on macbook-2012 runs this middleware with its REST
+  listener on =0.0.0.0:39030=, reachable from the home LAN and NetBird. A
+  client there sends no =X-Forwarded-For=, so =client_ip= is ="unknown"=
+  and the hub applies no rate limit to anyone, including the WebUI
+  password sign-in if that path goes through this middleware (not
+  checked). The nginx terminator planned for the hub (Self-Hosted-Fleet.md
+  § 3.3.1) sets =X-Forwarded-For= to the TCP peer rather than appending to
+  it, so requests through 443 are keyed by the real client; port 39030
+  stays directly reachable until the operator approves closing it
+  (SHF-AREQ3), and nothing on that path changes.
+
 * Expected
 
   =specs/Communication-Channels.md= §"Inbound email: agent mailboxes", "Rate limits": requests
