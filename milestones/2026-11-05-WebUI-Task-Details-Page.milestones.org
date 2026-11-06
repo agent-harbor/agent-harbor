@@ -120,7 +120,7 @@
 
 ** M3: Terminal view without Instructions Card (TDP-AREQ4)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M1
    :END:
 
@@ -129,9 +129,9 @@
 
 *** Verification
     - test_name: tdp_areq4_terminal_fills_to_footer
-      description: Playwright: the terminal bottom edge reaches the footer edge
-      status: pending
-      file: webui/e2e-tests/tests/task-details/e2e_task_details_terminal_card.spec.ts
+      description: Real daemon and PTY: in the Terminal view the terminal host's bottom edge is the footer's top edge (measured 869.5 px and 869.5 px) with the Instructions Card hidden and inert
+      status: passing
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_terminal_view.spec.ts
 
     - test_name: tdp_areq4_a_question_is_answered_in_the_terminal_the_page_opens_on
       description: Real daemon and PTY: the page opens on the Terminal with no click, the Instructions Card is hidden and inert, a stand-in agent asks its question in its own TUI and the answer typed into the terminal reaches it (the manager's call of 2026-11-05: Terminal stays the default, questions included)
@@ -251,7 +251,7 @@
 
 ** M7: Activity and Terminal switch by visibility (TDP-AREQ11)
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :depends_on: M3
    :END:
 
@@ -265,9 +265,9 @@
       status: passing
       file: webui/app/src/routes/(app)/__tests__/task-details-terminal-switch.test.tsx
     - test_name: tdp_areq11_toggle_creates_no_websocket_and_keeps_node
-      description: Playwright: zero new WebSockets and the same terminal DOM node across toggles
-      status: pending
-      file: webui/e2e-tests/tests/task-details/e2e_task_details_view_toggle.spec.ts
+      description: Real daemon and PTY: three round trips between Activity and Terminal create no WebSocket (counted when made) and bring back the same terminal panel and xterm nodes, still showing the screen
+      status: passing
+      file: webui/e2e-tests/tests/task-details/e2e_task_details_terminal_view.spec.ts
 
 *** Implementation Details
 *** Key Source Files
