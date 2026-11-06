@@ -17,6 +17,9 @@
 //!   object needs no new field.
 //! - `GET /api/v1/sessions/{id}` of a fleet session answers the server's own
 //!   view of it, with the origin labels added ([`fleet_session_view`]).
+//! - `PATCH /api/v1/sessions/{id}` of a fleet session (a priority change)
+//!   is the server's own, with the origin labels added to its answer
+//!   (`handlers::sessions::update_session`).
 //! - `GET /api/v1/sessions/{id}/events` of a fleet session follows the index
 //!   ([`fleet_session_events`]): a `status` event now and on every change.
 //!   That is what keeps the session cards live; it raises nothing.
@@ -92,7 +95,7 @@ pub fn find_fleet_session(upstream: &dyn FleetUpstream, session_id: &str) -> Opt
 }
 
 /// Set `entry`'s origin as `labels`: its server and, when known, its executor.
-fn set_origin_labels(labels: &mut HashMap<String, String>, entry: &FleetSession) {
+pub(crate) fn set_origin_labels(labels: &mut HashMap<String, String>, entry: &FleetSession) {
     labels.insert(TASK_SERVER_LABEL.to_string(), entry.server.clone());
     match &entry.executor {
         Some(executor) => {
