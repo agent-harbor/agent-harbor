@@ -90,9 +90,23 @@
   stand-in never ran. Before the fix it fails with "the ah under test handed
   its launch to the AH_BIN this test inherited".
 
-  Not covered: =secret_shield_matrix.rs=, =cost_accounting.rs= and
-  =passthrough_follow_mode.rs= launch =ah= without that module. Whether an inherited =AH_BIN= changes their
-  results was not checked; they keep their own environment handling.
+  Checked and left as they are: =secret_shield_matrix.rs=,
+  =cost_accounting.rs= and =passthrough_follow_mode.rs= launch =ah= without
+  that module, through subcommands that do not re-launch through =AH_BIN=
+  (=ah agent record=, =ah session cost=, =ah show-sandbox-execution=).
+  =ah agent record= reads it only to start a daemon
+  (=daemon_spawn_args_for_recording=), which these launches never do: they
+  pass no =--task-manager-socket=, and no =ah= runs in the recorded tree.
+  Measured on =be5a631cad= (2026-11-06): each binary run with an inherited
+  =AH_BIN= naming a stand-in that logs every call and then runs the real
+  =ah= passed (3, 4 and 1 tests) with no call to the stand-in, and none of
+  them failed in the full package run on =99d38376bb= with an =ah=
+  session's whole environment. The positive control for this probe is the
+  "only =AH_BIN=" row of Observed: through the same
+  =just test-rust-package= path, an =AH_BIN= set outside reached the
+  degraded-capability test's launch and made it fail. An inherited
+  =AH_BIN= does not reach what these three test, so they keep their own
+  environment handling.
 
 * Verification
 
