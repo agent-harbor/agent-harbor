@@ -26,7 +26,7 @@
 import { ErrorBoundary, Show, type JSX } from 'solid-js';
 
 import { classifyAppError, describeAppError } from '~/lib/app-error-kinds';
-import { LOGIN_ROUTE, getLoginRedirectPolicy, redirectToLogin } from '~/lib/auth-redirect';
+import { getLoginRedirectPolicy, getLoginRoute, redirectToLogin } from '~/lib/auth-redirect';
 
 const PANEL_CLASS =
   'w-full max-w-md rounded-lg border border-bdr bg-surface-card p-6 text-center shadow-sm';
@@ -49,7 +49,7 @@ function UnauthenticatedState() {
         <p class="mt-3 text-sm text-secondary">
           Your session is not signed in. Taking you to the sign-in page...
         </p>
-        <a class={ACTION_CLASS} href={LOGIN_ROUTE}>
+        <a class={ACTION_CLASS} href={getLoginRoute()}>
           Sign in
         </a>
       </section>
@@ -102,8 +102,10 @@ function UnknownErrorState(props: { error: unknown; reset: () => void }) {
 
 /** Renders the interim state for an escaped error instead of a crash page. */
 function AppErrorFallback(props: { error: unknown; reset: () => void }) {
-  // A 401 means "go and sign in" only where there is a sign-in page. Without
-  // hosted auth (local mode, Electron) it is reported like any other failure.
+  // A 401 means "go and sign in" only where there is a sign-in page: hosted auth,
+  // or a single-user hub that requires sign-in (WSIGN-AREQ1), which must never
+  // show "Something went wrong" for it. Elsewhere (a workstation, Electron) it
+  // is reported like any other failure.
   const kind = () => {
     const classified = classifyAppError(props.error);
     return classified === 'unauthenticated' && getLoginRedirectPolicy() === 'disabled'

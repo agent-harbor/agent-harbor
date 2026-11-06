@@ -18,6 +18,7 @@ import { AppErrorBoundary } from '../AppErrorBoundary';
 import {
   LOGIN_ROUTE,
   resetLoginRedirectLatch,
+  enableSingleUserLoginRedirect,
   setHostedLoginRedirectEnabled,
 } from '~/lib/auth-redirect';
 
@@ -73,6 +74,24 @@ describe('AppErrorBoundary', () => {
     // The interim state still offers a manual way in, because navigation can be
     // blocked (an embedded webview, a stubbed location).
     expect(screen.getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe(LOGIN_ROUTE);
+  });
+
+  it("sends a 401 to the hub's own sign-in page on a hub that requires sign-in (WSIGN-AREQ1)", () => {
+    resetLoginRedirectLatch();
+    enableSingleUserLoginRedirect('/auth/password');
+    render(() => (
+      <AppErrorBoundary>
+        <Boom error={unauthorizedError()} />
+      </AppErrorBoundary>
+    ));
+
+    expect(screen.getByTestId('app-error-unauthenticated')).toBeTruthy();
+    expect(screen.queryByTestId('app-error-unknown')).toBeNull();
+    expect(screen.queryByText('Something went wrong')).toBeNull();
+    expect(replaceSpy).toHaveBeenCalledWith('/auth/password');
+    expect(screen.getByRole('link', { name: 'Sign in' }).getAttribute('href')).toBe(
+      '/auth/password',
+    );
   });
 
   it('reports a 401 as a failure, without redirecting, when there is no hosted sign-in', () => {

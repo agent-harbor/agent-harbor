@@ -3,22 +3,33 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Password sign-in of the OSS single-user hub (`specs/Self-Hosted-Fleet.md`
- * §3.9, step 2a). The form and the request live in `~/lib/password-sign-in`.
+ * §3.9, step 2a), drawn by the shared `PasswordSignInView` on `SignInShell`
+ * (`specs/WebUI-PRD.md`, WSIGN-AREQ2). The request lives in
+ * `~/lib/password-sign-in`; this route owns the page's state.
  *
  * The password is cleared from the form at submit, so it is not left in the
- * page while the request is in flight, and it is never stored.
+ * page while the request is in flight, and it is never stored. "Keep me signed
+ * in" starts unchecked on every visit and is sent only when checked
+ * (WSIGN-AREQ4); the page stores nothing about it.
  *
  * When the hub requires both factors (`webui.sign-in = "password+passkey"`), the
  * password step returns a sign-in ticket held only in this page's memory, and
- * the passkey prompt follows on the same page. When the hub offers a passkey
- * alone, the form is replaced by a link to `/auth/passkey`
- * (`specs/WebUI-PRD.md`, `specs/Self-Hosted-Fleet.md` §3.9).
+ * the passkey prompt follows on the same page; the hub carries the "keep me
+ * signed in" choice with the ticket. When the hub offers a passkey alone, the
+ * form is replaced by a link to `/auth/passkey`.
+ *
+ * A throttled attempt counts its wait down once a second, with the button
+ * disabled, and the message clears at zero. That countdown is the page's only
+ * timer, and it stops at zero.
  */
 
-import { createSignal, onMount, Show } from 'solid-js';
+import { createSignal, onMount } from 'solid-js';
 import { Title } from '@solidjs/meta';
-import { A, useSearchParams } from '@solidjs/router';
+import { useSearchParams } from '@solidjs/router';
+import { PasswordSignInView } from '@agent-harbor/webui-shared/components/sign-in/index';
+import type { SignInNotice } from '@agent-harbor/webui-shared/components/sign-in/index';
 import { resolvePostLoginTarget } from '~/lib/auth-redirect';
+import { createThrottleWait } from '~/lib/countdown';
 import {
   isInsecureRemoteOrigin,
   passwordSignInMessage,
@@ -27,16 +38,23 @@ import {
 import { fetchSignInMethods, passkeyMessage, signInWithPasskey } from '~/lib/passkey-sign-in';
 import type { SignInMethods } from '~/lib/passkey-sign-in';
 
+/** The line for a hub that could not be reached. */
+const UNREACHABLE_MESSAGE = 'The hub could not be reached. Try again.';
+
 function PasswordSignInForm() {
   const [searchParams] = useSearchParams();
   const [password, setPassword] = createSignal('');
-  const [message, setMessage] = createSignal<string | null>(null);
+  const [keepSignedIn, setKeepSignedIn] = createSignal(false);
+  const [message, setMessage] = createSignal<SignInNotice | null>(null);
+  const [notSet, setNotSet] = createSignal<{ command: string; user: string } | null>(null);
   const [busy, setBusy] = createSignal(false);
+  const [passkeyPending, setPasskeyPending] = createSignal(false);
   const [methods, setMethods] = createSignal<SignInMethods | null>(null);
   const insecure = () => isInsecureRemoteOrigin(new URL(window.location.href));
   // Until the hub has answered, the form is shown; a hub that offers no password
   // (`passkey` mode) replaces it with the link to the passkey page.
   const passwordOffered = () => methods()?.password !== false;
+  const wait = createThrottleWait(() => setMessage(null));
 
   onMount(() => {
     fetchSignInMethods()
@@ -51,88 +69,71 @@ function PasswordSignInForm() {
     window.location.replace(resolvePostLoginTarget('/', next));
   };
 
-  const onSubmit = async (event: SubmitEvent) => {
-    event.preventDefault();
-    if (busy()) {
+  const onSubmit = async () => {
+    if (busy() || wait.seconds() > 0) {
       return;
     }
     const value = password();
     setPassword('');
     setBusy(true);
     setMessage(null);
+    setNotSet(null);
     try {
-      const outcome = await submitPassword(value);
+      const outcome = await submitPassword(value, keepSignedIn());
       if (outcome.kind === 'signed-in') {
         signedIn();
         return;
       }
       if (outcome.kind === 'ticket') {
         // Both factors are required: the passkey prompt completes the sign-in.
-        const passkey = await signInWithPasskey(outcome.ticket);
+        setPasskeyPending(true);
+        const passkey = await signInWithPasskey(outcome.ticket, keepSignedIn()).finally(() =>
+          setPasskeyPending(false),
+        );
         if (passkey.kind === 'signed-in') {
           signedIn();
           return;
         }
-        setMessage(passkeyMessage(passkey));
+        if (passkey.kind === 'throttled') {
+          wait.start(passkey.retryAfterSeconds);
+        }
+        setMessage({ tone: 'error', text: passkeyMessage(passkey) });
         return;
       }
-      setMessage(passwordSignInMessage(outcome));
+      if (outcome.kind === 'not-set') {
+        setNotSet({ command: outcome.command, user: outcome.user });
+        return;
+      }
+      if (outcome.kind === 'throttled') {
+        wait.start(outcome.retryAfterSeconds);
+      }
+      setMessage({ tone: 'error', text: passwordSignInMessage(outcome) });
     } catch {
-      setMessage('The hub could not be reached. Try again.');
+      setMessage({ tone: 'error', text: UNREACHABLE_MESSAGE });
     } finally {
       setBusy(false);
     }
   };
 
+  // While a throttle wait runs, its message follows the countdown.
+  const shownMessage = (): SignInNotice | null => wait.notice() ?? message();
+
   return (
-    <main class="mx-auto flex max-w-sm flex-col gap-4 p-6">
-      <h1 class="text-xl font-semibold">Sign in to the Agent Harbor hub</h1>
-      <Show when={insecure()}>
-        <p role="alert" class="text-sm">
-          This page is not encrypted. The password would cross the network unprotected. Open the hub
-          over HTTPS, or on this computer at localhost.
-        </p>
-      </Show>
-      <Show
-        when={passwordOffered()}
-        fallback={
-          <p class="text-sm">
-            This hub signs in with a passkey.{' '}
-            <A href="/auth/passkey" class="underline">
-              Sign in with a passkey
-            </A>
-            .
-          </p>
-        }
-      >
-        <form class="flex flex-col gap-3" onSubmit={onSubmit}>
-          <label class="flex flex-col gap-1 text-sm" for="webui-password">
-            Password
-            <input
-              id="webui-password"
-              name="password"
-              type="password"
-              autocomplete="current-password"
-              required
-              disabled={busy()}
-              value={password()}
-              onInput={event => setPassword(event.currentTarget.value)}
-              class="rounded border px-2 py-1"
-            />
-          </label>
-          <button type="submit" disabled={busy()} class="rounded border px-3 py-1">
-            Sign in
-          </button>
-        </form>
-      </Show>
-      <Show when={message()}>
-        {text => (
-          <p role="alert" class="text-sm">
-            {text()}
-          </p>
-        )}
-      </Show>
-    </main>
+    <PasswordSignInView
+      password={password()}
+      onPasswordInput={setPassword}
+      keepSignedIn={keepSignedIn()}
+      onKeepSignedInChange={setKeepSignedIn}
+      busy={busy()}
+      passkeyPending={passkeyPending()}
+      waitSeconds={wait.seconds()}
+      message={shownMessage()}
+      notSet={notSet()}
+      insecureOrigin={insecure()}
+      passwordOffered={passwordOffered()}
+      passkeyHref="/auth/passkey"
+      onSubmit={() => void onSubmit()}
+    />
   );
 }
 
