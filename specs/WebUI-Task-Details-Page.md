@@ -137,6 +137,19 @@ In the Terminal view the Instructions Card is not rendered.
   test id is absent in Terminal and present with the same draft in Activity.
   A Playwright test checks the terminal element's bottom edge reaches the
   footer edge.
+- _Questions:_ the Terminal is the default view of every coding session, a
+  session that waits on a question included (decided 2026-11-05 by the manager:
+  "keep Terminal as the default, questions included"). With the terminal
+  displayed the agent's native TUI owns input, its own question menu or input
+  box, so a question is answered in the terminal and the page makes no special
+  case that opens on Activity for a waiting session. The structured question
+  card lives in the Activity view and is there when the viewer chooses it. If the
+  operator later wants waiting questions to open on Activity, it is a one-line
+  change of the default in `centerViewFor` (`viewmodel/center-view-vm.ts`).
+  _Observed:_ a Playwright test against a real daemon and a real session on a
+  PTY: the page opens on the Terminal without a click, a stand-in agent asks its
+  question in its TUI, the answer is typed into the terminal and the agent
+  receives it, and the Instructions Card offers no second input.
 
 ### TDP-AREQ5: Priority is a light with a menu in the top bar
 
