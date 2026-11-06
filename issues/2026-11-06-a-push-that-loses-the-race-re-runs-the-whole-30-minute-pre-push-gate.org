@@ -1,0 +1,92 @@
+#+TITLE: A push that loses the race re-runs the whole 30-minute pre-push gate
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-11-06): scripts/hooks/clippy-push-gate.py; filed in the UX hunt, reported by the fleet manager
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor @ origin/agents 36854f728d
+  :area: .pre-commit-config.yaml (clippy-workspace, pre-push), scripts/hooks/clippy-scope.py
+  :END:
+
+* Observed
+
+  On =agents= the pre-push gate runs the =clippy-workspace= hook (clippy on
+  the whole workspace), the repro clean-tree and published-HEAD checks and
+  the lock record. On loaded fleet hosts it takes about 30 minutes. Because
+  =agents= is busy, another session often pushes while the gate runs.
+  GitHub then rejects the push, the session fetches and merges or rebases
+  onto =origin/agents=, and the retry runs the whole gate again, although
+  the tree it checked has already passed and only the incoming changes
+  are new.
+
+  Evidence from 2026-11-06:
+  - a fleet session lost the race three times (its LU-M6 step 1,
+    285a02880);
+  - two other sessions also retried repeatedly;
+  - in the UX hunt, the push of fa84731413 spent 916 s in the gate, was
+    rejected with "cannot lock ref 'refs/heads/agents'", and then spent
+    70 s on its retry.
+
+* Expected
+
+  A retry after a lost race costs about as much as the change it picked
+  up, not a full lint:
+
+  - Pushing a tree that has already passed the gate, with the same lint
+    inputs, does not lint it again.
+  - When the pushed tree is the clean merge of a tree that passed with
+    =origin/agents= (a merge or a rebase without conflict resolution), the
+    gate lints only the crates the incoming changes touch, plus their
+    reverse dependencies. It uses the commit-scoped selection,
+    =clippy-scope.py=, applied to the incoming diff.
+  - Every other push runs the whole lint, as now.
+  - The whole lint at pre-push for a new tree, and the whole lint in CI,
+    stay.
+
+* Decision (manager, 2026-11-06)
+
+  Cache the gate result keyed by the checked tree. After a clean merge of
+  =origin/agents=, re-check only what the merge changed, using the crate
+  selection. Keep the whole lint at pre-push and in CI.
+
+* Resolution
+
+  =scripts/hooks/clippy-push-gate.py= decides what the =clippy-workspace=
+  hook lints on a push, from the passing pre-push runs it records in
+  =$(git rev-parse --git-common-dir)/ah-clippy-push-gate/=:
+
+  - The pushed tree already passed with the same lint inputs: nothing.
+  - =git merge-tree --write-tree <passed commit> <remote tip>= yields
+    exactly the pushed tree: the =clippy-scope.py= selection applied to the
+    difference from the passed tree, plus the packages that compile a
+    changed non-Rust file (=include_str!=, =include!=, =#[folder]=, a build
+    script, a symlink), which that selection never counts. The remote tip is prek's
+    =PRE_COMMIT_FROM_REF=, which prek sets only when the remote ref exists.
+  - Anything else: the whole workspace. CI (=GITHUB_ACTIONS=) neither reads
+    nor writes the cache.
+
+  The key, the cache rules and the tests:
+  =docs/contributors/how-to-fix-pre-commit-issues.md=, "Pre-push: a retry
+  reuses the pass it lost the race with".
+
+  Measured on a 32-core host at load 21-30, in a scratch clone pushing to a
+  local bare remote. Our change was one line in =ah-cli= (35 crates
+  including reverse dependencies), and the incoming change was one line in
+  a leaf crate:
+
+  | push                                                    | pre-push stage |
+  |---------------------------------------------------------+----------------|
+  | first push, cold target directory                       | 1253 s         |
+  | first push, warm target directory                       | 560 s          |
+  | retry after the rebase, whole lint (the old behaviour)  | 520 s, 316 s   |
+  | retry after the rebase, narrowed to one crate, 1st time | 180 s          |
+  | retry after the rebase, narrowed to one crate           | 45 s           |
+  | retry of the same tree                                  | 2.6 s          |
+
+  The first narrowed run costs more than later ones. =-p <crate>= unifies
+  dependency features over the selected crate only, so the dependencies are
+  re-checked once for that feature set (322 units). Clippy takes 98-99 % of the
+  stage. The rest of the prek pre-push stage takes under 3 s. The repro
+  part of the gate (=repro check --mode=pre-push=, timed by hand in a
+  developer workspace) took 4.3 s. The lock-record publication is one small
+  git push and was not timed.
+
