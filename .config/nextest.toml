@@ -221,30 +221,6 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 filter = 'package(=ah-tui) & binary(=account_limits_page_hub)'
 setup = 'build-ah-for-account-limits-tests'
 
-# ── ah-source-snapshot's real-Git recursive fixture ──────────────────────
-# `builds_deterministic_recursive_snapshot_without_host_metadata_or_untracked_files`
-# builds three real repositories and wires submodules between them before it
-# snapshots anything: 5 `init_test_repository`, 9 `commit_all` and 34 bare
-# `run_git` calls in a 697-line body, so fifty-odd `git` processes, each one
-# spawned. That is the work, not a spin.
-#
-# The default budget is `period = "30s", terminate-after = 2` -- killed at 60s
-# -- and this test sits just under it: `SLOW [> 30.000s]` on a healthy
-# aarch64-darwin run (41362274436), then `TIMEOUT [ 60.022s]` on a loaded one
-# (41826591051), 22 ms past the line. Process spawn costs more on macOS than
-# on Linux, which is why darwin is where it crossed.
-#
-# 120s x 2 gives four times the room it needs on a quiet runner without
-# removing the bound: a genuine hang still ends, at 240s. The selector is a
-# name pattern rather than the one test that failed, so a sibling
-# recursive-fixture test inherits the budget instead of rediscovering it.
-# Verified with `cargo nextest list -p ah-source-snapshot`: this is currently
-# the only test in the package whose name carries `recursive` (the other
-# `recursive_*` identifiers there are helpers, not tests).
-[[profile.default.overrides]]
-filter = 'package(=ah-source-snapshot) & test(/recursive/)'
-slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
-
 [profile.default]
 fail-fast = false
 
@@ -479,6 +455,32 @@ hang-diagnosis-fixtures = { max-threads = 1 }
 # broader override can preempt its full-worker reservation.
 filter = 'package(ah-vm-recipe) & binary(agent_harbor_recipe) & test(production_webui_csr_builds_offline_with_complete_yarn_cache)'
 threads-required = "num-test-threads"
+
+# ── ah-source-snapshot's real-Git recursive fixture ──────────────────────
+# `builds_deterministic_recursive_snapshot_without_host_metadata_or_untracked_files`
+# builds three real repositories and wires submodules between them before it
+# snapshots anything: 5 `init_test_repository`, 9 `commit_all` and 34 bare
+# `run_git` calls in a 697-line body, so fifty-odd `git` processes, each one
+# spawned. That is the work, not a spin.
+#
+# The default budget is `period = "30s", terminate-after = 2` -- killed at 60s
+# -- and this test sits just under it: `SLOW [> 30.000s]` on a healthy
+# aarch64-darwin run (41362274436), then `TIMEOUT [ 60.022s]` on a loaded one
+# (41826591051), 22 ms past the line. Process spawn costs more on macOS than
+# on Linux, which is why darwin is where it crossed.
+#
+# 120s x 2 gives four times the room it needs on a quiet runner without
+# removing the bound: a genuine hang still ends, at 240s. The selector is a
+# name pattern rather than the one test that failed, so a sibling
+# recursive-fixture test inherits the budget instead of rediscovering it.
+# Verified with `cargo nextest list -p ah-source-snapshot`: this is currently
+# the only test in the package whose name carries `recursive` (the other
+# `recursive_*` identifiers there are helpers, not tests).
+# Placed after the production WebUI reservation above, which must stay the
+# first `default` override (nextest applies the first match).
+[[profile.default.overrides]]
+filter = 'package(=ah-source-snapshot) & test(/recursive/)'
+slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # Root and platform integration tests that install the signed-context
