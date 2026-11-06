@@ -80,6 +80,42 @@
     minutes. Observed (inferred from the cases above): an exit-130 completion
     first.
 
+* Further evidence: Linux, a session that was not resumed (traffic-index, 2026-11-06)
+
+  Recorded by the =traffic-index= session on nixos-ci-bare-003 (Linux),
+  Claude Code 2.1.312, =ah 0.6.16-dev (channel release)=, launched with
+  =ai --ah-lite=. The agent saw no resume, so the detaches are not explained
+  by a session watcher that loses a resumed file (the inference above).
+
+  - Measured: 25 of the session's =run_in_background= Bash calls (cargo
+    builds, =just test-rust-package= runs, commits with their pre-commit
+    hooks, =git push= through the pre-push gate, and =until grep ...; do
+    sleep 10; done= waits) received the synthetic completion
+    ("failed with exit code 130", =Exit code: 130 (synthetic - process
+    backgrounded)=). Their =CLASSIFICATION= lines: =unknown= 19 times (for
+    example =cmd-18e55cb30039905b-69=), =deadlock= 4 times
+    (=cmd-18e55bd38ead9aed-36=), =waiting_for_event= 2 times
+    (=cmd-18e5616f0cb9d000-fe=). Several other long background
+    commands in the same session were not detached and completed normally;
+    what tells them apart was not established.
+  - Measured: the =deadlock= class was given to a foreground cargo build
+    that was only waiting on the cargo build lock another build held
+    ("Blocking waiting for file lock on artifact directory"). A
+    =waiting_for_event= detach hit an =until grep -q ...; do sleep 10; done=
+    loop the agent had written to wait on a log line.
+  - Measured, a cost the original report does not show: a detached run kept
+    running, and the agent, told it had failed, started the same command
+    again. Two runs of one test suite then built side by side and fought
+    over the cargo lock until one was killed with =ah agent kill=. One run
+    started with its output redirected to a file; the second
+    run's =>= truncated the file the first was still writing.
+  - Measured: =ah agent list-background= worked in this session (it listed
+    the detached commands, and =ah agent kill <id>= stopped them), unlike
+    the related issue's report. Once it printed =Error: session's
+    anti-halting= after its rows, with no further text.
+  - The Monitor workaround below was used throughout, with the same
+    30-minute re-arming.
+
 * Workaround in use
 
   The fleet now runs these waits inside a Claude Code Monitor tool
