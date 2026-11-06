@@ -1,0 +1,46 @@
+#+TITLE: After a --resume, Claude Code leaves its "background tasks didn't finish" turn unrun, and a note sent then waits in the composer
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: fleet ah 0.6.16-dev pin 12 (de4b88fa8, yhlm2c95) and n6g2v3l3 (2026-11-05), Claude Code 2.1.312, =ai --ah-lite claude --resume=
+  :area: Claude Code under =ah claude= (request capture via =llm-api-proxy raw-tls-mitm-launch=, OAuth); not yet attributed
+  :END:
+
+* Observed
+
+  - nixos-ci-bare-003 =ah-live-upgrades@agent-upgrades=, 2026-11-06. The
+    recorder started at 10:26:15 local. Claude Code's own screen (the
+    session's =recording.ahr=, =ah agent replay --fast --at=) stayed blank
+    until 10:26:44. The manager's bracketed paste and first Enter were read
+    at startup, and the note showed in the composer at 10:26:50. At
+    08:26:53.2Z (10:26:53 local) the transcript enqueues and dequeues a
+    =<task-notification>= ("5 background shell command tasks didn't finish
+    before the previous session ended") and writes it as a user record. It
+    writes no =api-request= until 08:27:47.6Z, when a third Enter submitted
+    the note and both went out in one request. In between, the screen
+    showed the note in the composer and no spinner.
+  - nixos-ci-bare-003 =hub-launch@agent-upgrades=, 2026-11-05: the same
+    sequence. The notification was recorded at 12:08:24Z, then nothing was
+    recorded until an Enter at 13:53:01Z, 1 h 45 min later.
+
+* Not reproduced
+
+  The same transcript was cut back to its state before the restart and
+  resumed in an isolated HOME, against the LLM API Proxy test server. That
+  was tried with plain =claude --resume= and with =ah claude= at pin 12,
+  pasting 12 s after the composer appeared, and 3 s and 10 s after launch.
+  Every run ran the notification's turn at once and submitted the note on
+  the first Enter. The fleet run differs in two ways:
+  - its requests go through request capture
+    (=llm-api-proxy raw-tls-mitm-launch=, =HTTPS_PROXY= and a custom CA);
+  - it authenticates with an OAuth token, not an API key.
+
+* Next
+
+  Reproduce with request capture enabled and an OAuth-style credential. If
+  the turn also stays unrun with Claude Code alone, the defect is Claude
+  Code's and belongs upstream. Until then, a sender confirms delivery
+  through the transcript; one more Enter, sent when the screen shows no
+  spinner, has submitted the note every time it was tried.
