@@ -333,6 +333,133 @@ struct RecorderNotificationEndpoint {
     sink: Option<CaptureNotificationSink>,
     /// Own the directories of the endpoints the recorder allocated.
     scopes: Vec<ah_core::task_manager_wire::ScopedSocketPath>,
+    /// Why no request capture runs, when that is known before the launch
+    /// starts: what the recorder's sources declaration says at start
+    /// ([`recorder_sources_declaration`]). `None` when a capture wrapper may
+    /// run (it declares), or when an enclosing capture records the traffic.
+    uncaptured: Option<UncapturedLaunch>,
+    /// The recorded command runs inside an enclosing request capture
+    /// (`AH_REQUEST_CAPTURE_ACTIVE`), whose launch declares the traffic it
+    /// records: this recorder declares nothing of its own.
+    nested: bool,
+}
+
+/// Why a recorded launch has no request capture, as its sources declaration
+/// states it (`specs/LLM-Traffic-Sources.md` § "The sources declaration").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UncapturedLaunch {
+    /// Monitoring is disabled: the recorder's `--no-monitoring`, or the
+    /// recorded `ah agent start --no-monitoring`.
+    MonitoringDisabled,
+    /// Monitoring is on, and request capture is turned off
+    /// (`AH_REQUEST_CAPTURE` disabled).
+    CaptureNotRequested,
+    /// Monitoring is on and capture was not turned off, but no capture
+    /// wrapper runs the agent: the command is not a launch one wraps, its
+    /// helpers are missing, or the wrapper never attached.
+    NoCaptureWrapper,
+}
+
+/// The sources declaration the recorder writes for its own launch, or `None`
+/// when someone else declares it or nothing is settled yet
+/// (`specs/LLM-Traffic-Sources.md` § "The sources declaration").
+///
+/// A capture wrapper declares the launches it runs: the local capture wrapper
+/// `local-mitm` (only it knows whether it records bodies), the device relay
+/// `remote-relay`. The recorder declares only what no wrapper can: that
+/// nothing records the session's traffic, and why.
+///
+/// A launch that may be a remote-relay launch (`remote_relay_possible`:
+/// [`remote_relay_possible`]) is the relay's to declare whatever happens on
+/// this side: a reader applies the last declaration, and the proxy holds the
+/// traffic of a relay the recorder cannot see. Only disabled monitoring
+/// overrides it, because then the launch records nothing by design.
+fn recorder_sources_declaration(
+    remote_relay_possible: bool,
+    uncaptured: Option<UncapturedLaunch>,
+) -> Option<ah_rest_api_contract::llm_traffic_sources::SourcesDeclaration> {
+    use ah_rest_api_contract::llm_traffic_sources::{
+        CAPTURE_NONE, OFF_CAPTURE_NOT_REQUESTED, OFF_MONITORING_DISABLED, SourcesDeclaration,
+    };
+    match uncaptured? {
+        UncapturedLaunch::MonitoringDisabled => {
+            Some(SourcesDeclaration::recording_off(OFF_MONITORING_DISABLED))
+        }
+        _ if remote_relay_possible => None,
+        UncapturedLaunch::CaptureNotRequested => {
+            Some(SourcesDeclaration::recording_off(OFF_CAPTURE_NOT_REQUESTED))
+        }
+        UncapturedLaunch::NoCaptureWrapper => {
+            Some(SourcesDeclaration::own_capture(CAPTURE_NONE, false))
+        }
+    }
+}
+
+/// Whether the recorded launch may route its LLM traffic through a device
+/// relay to the remote proxy: the launcher said it does (`llm_proxy`, even a
+/// value the metadata cannot parse), or it did not resolve the route at all
+/// ([`RecordArgs::llm_route_resolved`]).
+fn remote_relay_possible(args: &RecordArgs) -> bool {
+    args.llm_proxy.is_some() || !args.llm_route_resolved
+}
+
+/// The session event of [`recorder_sources_declaration`].
+fn recorder_sources_declaration_event(
+    session_id: Option<&str>,
+    remote_relay_possible: bool,
+    uncaptured: Option<UncapturedLaunch>,
+) -> Option<SessionEvent> {
+    recorder_sources_declaration(remote_relay_possible, uncaptured).map(|declaration| {
+        ah_rest_api_contract::llm_traffic_sources::TrafficSourceEvent::Sources(declaration)
+            .to_event(session_id, recorder_event_timestamp())
+    })
+}
+
+/// Whether the recorder sends `event` to its daemon as well as writing it to
+/// its recording (`specs/LLM-Traffic-Sources.md` § "To the hub"): the hub
+/// receives only what the daemon uploads, so every event it needs to report a
+/// session's traffic goes there — the captured `LlmRequest`s, the
+/// traffic-source events and the monitoring record. `LlmTraffic` bodies stay
+/// in the recording: they are large, and sending them is the fleet recording
+/// setting's decision (`specs/LLM-Request-Capture.md`). Judged by kind, so
+/// no payload is parsed.
+fn sent_to_daemon(event: &SessionEvent) -> bool {
+    match event {
+        SessionEvent::LlmRequest(_) => true,
+        SessionEvent::Orchestration(orchestration) => {
+            ah_rest_api_contract::llm_traffic_sources::TrafficSourceEvent::is_traffic_source_kind(
+                &orchestration.kind,
+            )
+        }
+        _ => false,
+    }
+}
+
+/// The session event of one traffic-source record a capture wrapper sent
+/// (`ExpectedEventRequest::TrafficSourceRecords`), attributed to this
+/// recorder's session; `None`, logged, for anything that is not one of the
+/// wrapper kinds (`TrafficSourceEvent::event_from_wire` refuses a forged
+/// monitoring record).
+fn traffic_source_event_from_wire(
+    data: &ah_core::expected_events_client::TrafficSourceRecordsData,
+    session_id: Option<&str>,
+) -> Option<SessionEvent> {
+    let event = ah_rest_api_contract::llm_traffic_sources::TrafficSourceEvent::event_from_wire(
+        &data.kind,
+        &data.payload,
+        session_id,
+        recorder_event_timestamp(),
+    );
+    if event.is_none() {
+        // The kind is the sender's: logged bounded (the known kinds are far
+        // shorter), never its payload.
+        warn!(
+            kind = %String::from_utf8_lossy(&data.kind[..data.kind.len().min(64)]),
+            bytes = data.payload.len(),
+            "Ignoring a traffic-source record of an unknown kind or payload"
+        );
+    }
+    event
 }
 
 /// The recorder's notification sink (`specs/LLM-Request-Capture.md` § "The
@@ -374,10 +501,27 @@ fn recorder_notification_socket(args: &RecordArgs) -> Result<RecorderNotificatio
         socket: None,
         sink: None,
         scopes: Vec::new(),
+        uncaptured: None,
+        nested: request_capture::request_capture_nested(request_capture::process_env),
     };
     if args.no_monitoring {
+        endpoint.uncaptured = (!endpoint.nested).then_some(UncapturedLaunch::MonitoringDisabled);
         return Ok(endpoint);
     }
+    // Why capture will not run, when the switches already say so, whichever
+    // way the socket comes: most specific first, the recorded launch's own
+    // monitoring switch, then the capture setting. A wrapper that runs
+    // anyway declares after this, and a reader applies the last declaration.
+    let switched_off = if agent_start_args_disable_monitoring(&args.args) {
+        Some(UncapturedLaunch::MonitoringDisabled)
+    } else if RequestCaptureSetting::from_env(request_capture::process_env)
+        == RequestCaptureSetting::Disabled
+    {
+        Some(UncapturedLaunch::CaptureNotRequested)
+    } else {
+        None
+    };
+    endpoint.uncaptured = switched_off.filter(|_| !endpoint.nested);
     if let Some(socket) = args
         .notification_socket
         .clone()
@@ -395,6 +539,12 @@ fn recorder_notification_socket(args: &RecordArgs) -> Result<RecorderNotificatio
                 && !agent_start_args_disable_monitoring(&args.args)
                 && request_capture_wrapper_prereqs_available();
         if !capture_wraps_the_command {
+            // Not switched off and still not wrapped: no wrapper runs, unless
+            // an enclosing capture records this traffic (nested), whose
+            // launch declares it.
+            if switched_off.is_none() && !endpoint.nested {
+                endpoint.uncaptured = Some(UncapturedLaunch::NoCaptureWrapper);
+            }
             return Ok(endpoint);
         }
         let scope = allocate_scoped_recorder_socket("notify-", "events.sock")
@@ -511,6 +661,12 @@ const CAPTURED_REQUEST_DRAIN_IDLE: Duration = Duration::from_millis(200);
 /// (`specs/Inbox-Prioritization.md` § "Anchor"), so losing it would date the
 /// session's cache by an earlier request. The foreground recorder does the
 /// same in its notification listener.
+///
+/// The capture's traffic-source records (`specs/LLM-Traffic-Sources.md`) go
+/// the same way. When no capture ever attaches, `never_attached` (the
+/// recorder's own sources declaration, [`recorder_sources_declaration`]) is
+/// recorded and sent instead.
+#[allow(clippy::too_many_arguments)]
 async fn forward_captured_llm_requests(
     socket_path: String,
     capture_sink: Option<CaptureNotificationSink>,
@@ -519,18 +675,29 @@ async fn forward_captured_llm_requests(
     sink: Option<mpsc::Sender<SessionEvent>>,
     stop: Arc<AtomicBool>,
     attached_capability: Option<SessionEvent>,
+    never_attached: Option<SessionEvent>,
 ) {
     let Some(client) =
         attach_to_request_capture(&socket_path, capture_sink, || stop.load(Ordering::SeqCst)).await
     else {
+        if let Some(event) = never_attached {
+            let tag = ah_recorder::format::session_event_kind_tag(&event);
+            if let Err(error) =
+                forward_passthrough_session_event(&feed, sink.as_ref(), event, tag).await
+            {
+                warn!(%error, "Failed to record the uncaptured launch's sources declaration");
+            }
+        }
         return;
     };
     // The start profile could not claim a capture nobody had seen yet; now
     // one is attached, and the last capability event in the recording is the
-    // authoritative one.
+    // authoritative one. The daemon gets it too, for the hub.
     if let Some(event) = attached_capability {
         let tag = ah_recorder::format::session_event_kind_tag(&event);
-        if let Err(error) = forward_passthrough_session_event(&feed, None, event, tag).await {
+        if let Err(error) =
+            forward_passthrough_session_event(&feed, sink.as_ref(), event, tag).await
+        {
             warn!(%error, "Failed to record the attached request-capture capability");
         }
     }
@@ -606,6 +773,19 @@ async fn forward_captured_request(
             let tag = ah_recorder::format::session_event_kind_tag(&event);
             if let Err(error) = forward_passthrough_session_event(feed, sink, event, tag).await {
                 warn!(%error, "Failed to record a captured LLM request");
+                return std::ops::ControlFlow::Break(());
+            }
+            std::ops::ControlFlow::Continue(())
+        }
+        // `specs/LLM-Traffic-Sources.md`: a wrapper's declaration and the
+        // relay's records, for the recording and the daemon.
+        Ok(ah_core::expected_events_client::ExpectedEventRequest::TrafficSourceRecords(data)) => {
+            let Some(event) = traffic_source_event_from_wire(&data, session_id) else {
+                return std::ops::ControlFlow::Continue(());
+            };
+            let tag = ah_recorder::format::session_event_kind_tag(&event);
+            if let Err(error) = forward_passthrough_session_event(feed, sink, event, tag).await {
+                warn!(%error, "Failed to record a traffic-source record");
                 return std::ops::ControlFlow::Break(());
             }
             std::ops::ControlFlow::Continue(())
@@ -722,28 +902,10 @@ fn monitoring_capabilities_value(
     }
 }
 
-/// Build the serialized `SessionEvent::Orchestration` payload carrying the
-/// monitoring-capabilities profile, written to the AHR as an
-/// `EVENT_TAG_SESSION_INFO` `RecAgentEvent`. Shared by the foreground
-/// `execute()` path (via [`write_monitoring_capabilities_event`]) and the
-/// headless passthrough path (via `PassthroughRecorder::write_session_info_record`).
-fn monitoring_capabilities_record_payload(
-    session_id: Option<&str>,
-    no_monitoring: bool,
-    has_notification_socket: bool,
-    secret_shielding: SecretShieldingPosture,
-    session_watcher_active: bool,
-) -> Result<Vec<u8>> {
-    Ok(serde_json::to_vec(&monitoring_capabilities_session_event(
-        session_id,
-        no_monitoring,
-        has_notification_socket,
-        secret_shielding,
-        session_watcher_active,
-    ))?)
-}
-
-/// The `SessionEvent::Orchestration` of [`monitoring_capabilities_record_payload`].
+/// The `SessionEvent::Orchestration` carrying the monitoring-capabilities
+/// profile, written to the AHR as an `EVENT_TAG_SESSION_INFO` `RecAgentEvent`
+/// and sent to the daemon, by the foreground path
+/// ([`write_monitoring_capabilities_event`]) and the headless passthrough path.
 fn monitoring_capabilities_session_event(
     session_id: Option<&str>,
     no_monitoring: bool,
@@ -769,27 +931,52 @@ fn monitoring_capabilities_session_event(
     })
 }
 
+/// Write the monitoring capability record to the AHR and send it to the
+/// daemon, which the hub receives it from (`specs/LLM-Traffic-Sources.md`
+/// § "To the hub": a hub without it cannot tell an uncaptured session from
+/// one whose capture it has not received).
+#[allow(clippy::too_many_arguments)]
 fn write_monitoring_capabilities_event(
     session: &RecordingSession,
+    daemon: &mut impl SessionEventSink,
     session_id: Option<&str>,
     no_monitoring: bool,
     has_notification_socket: bool,
     secret_shielding: SecretShieldingPosture,
     session_watcher_active: bool,
 ) -> Result<()> {
-    let record_payload = monitoring_capabilities_record_payload(
-        session_id,
-        no_monitoring,
-        has_notification_socket,
-        secret_shielding,
-        session_watcher_active,
-    )?;
-    session.append_record(ah_recorder::Record::AgentEvent(RecAgentEvent::new(
-        ah_recorder::now_ns(),
-        0,
-        EVENT_TAG_SESSION_INFO,
-        record_payload,
-    )))
+    record_session_info_event(
+        session,
+        daemon,
+        monitoring_capabilities_session_event(
+            session_id,
+            no_monitoring,
+            has_notification_socket,
+            secret_shielding,
+            session_watcher_active,
+        ),
+    )
+}
+
+/// Write `event`, a fact about the session's setup, to the AHR as an
+/// `EVENT_TAG_SESSION_INFO` record, and send it to the daemon. Each copy is
+/// independent of the other: the daemon is sent the event even when the AHR
+/// write fails, whose error is returned.
+fn record_session_info_event(
+    session: &RecordingSession,
+    daemon: &mut impl SessionEventSink,
+    event: SessionEvent,
+) -> Result<()> {
+    let written = serde_json::to_vec(&event).map_err(anyhow::Error::from).and_then(|payload| {
+        session.append_record(ah_recorder::Record::AgentEvent(RecAgentEvent::new(
+            ah_recorder::now_ns(),
+            0,
+            EVENT_TAG_SESSION_INFO,
+            payload,
+        )))
+    });
+    daemon.deliver(event);
+    written
 }
 
 /// Map the inner agent's exit success/failure to the terminal session
@@ -1616,6 +1803,7 @@ mod session_metadata_tests {
             fs_snapshots: None,
             remote_starting_point: None,
             llm_proxy: None,
+            llm_route_resolved: false,
             rows: None,
             headless: false,
             non_interactive: false,
@@ -2248,6 +2436,26 @@ fn write_session_event_record(
     )))
 }
 
+/// Write one event of the notification listener (an `LlmRequest`, a body
+/// chunk, a traffic-source record, …) to the AHR, and send it to the daemon
+/// when the hub needs it ([`sent_to_daemon`]). The daemon gets it even when
+/// the AHR write fails, whose error is returned.
+fn record_listener_event(
+    session: &RecordingSession,
+    daemon: &mut impl SessionEventSink,
+    event: &SessionEvent,
+    event_idx: u32,
+) -> Result<()> {
+    let written = write_session_event_record(session, event, event_idx, EVENT_TAG_AGENT_MESSAGE);
+    if sent_to_daemon(event) {
+        daemon.deliver(event.clone());
+    }
+    written
+}
+
+/// Join the notification listener (within `listener_timeout`), then write
+/// every event it queued with `write_event`. Returns how many of those were
+/// `LlmRequest`s.
 async fn drain_post_exit_llm_request_events<F>(
     listener_task: Option<tokio::task::JoinHandle<()>>,
     llm_request_event_rx: &mut mpsc::UnboundedReceiver<SessionEvent>,
@@ -2282,7 +2490,12 @@ where
             warn!(%error, "Failed to write queued LLM request event to AHR");
         } else {
             *agent_event_idx = agent_event_idx.saturating_add(1);
-            drained += 1;
+            // Only requests count: the queue also carries traffic-source
+            // records and bodies, and the count decides whether the
+            // capture artifacts must be read to recover lost requests.
+            if matches!(event, SessionEvent::LlmRequest(_)) {
+                drained += 1;
+            }
         }
     }
     drained
@@ -4549,6 +4762,7 @@ mod request_capture_record_tests {
             Some(sink_tx),
             Arc::clone(&stop),
             None,
+            None,
         ));
         let mut capture = tokio::time::timeout(PATIENCE, listener.accept())
             .await
@@ -4646,6 +4860,7 @@ mod request_capture_record_tests {
             Some(sink_tx),
             Arc::clone(&stop),
             Some(capability),
+            None,
         ));
 
         let mut capture = ah_ipc::connect(&sink_path).await.expect("the capture connects");
@@ -4683,6 +4898,17 @@ mod request_capture_record_tests {
             panic!("the captured request is recorded");
         };
         assert_eq!(recorded.model, b"sandboxed-model");
+        // The session's daemon gets the capturing profile too, first, so a hub
+        // can tell this capture from none (`specs/LLM-Traffic-Sources.md`
+        // § "To the hub").
+        let Some(SessionEvent::Orchestration(sent_profile)) =
+            tokio::time::timeout(PATIENCE, sink_rx.recv())
+                .await
+                .expect("the capability is sent")
+        else {
+            panic!("the session first gets the capability profile");
+        };
+        assert_eq!(sent_profile.kind, b"monitoring_capabilities");
         let Some(SessionEvent::LlmRequest(sent)) = tokio::time::timeout(PATIENCE, sink_rx.recv())
             .await
             .expect("the request is sent")
@@ -4702,6 +4928,257 @@ mod request_capture_record_tests {
             .await
             .expect("the forwarder returns")
             .expect("the forwarder does not panic");
+    }
+
+    /// LLM-Traffic-Sources M3: the recorder declares a launch's sources only
+    /// when no wrapper does, and never over a remote-relay launch's relay
+    /// unless monitoring is off (`specs/LLM-Traffic-Sources.md` § "The
+    /// sources declaration").
+    #[test]
+    fn the_recorder_declares_only_what_no_wrapper_declares() {
+        use UncapturedLaunch::*;
+        use ah_rest_api_contract::llm_traffic_sources::{
+            CAPTURE_NONE, OFF_CAPTURE_NOT_REQUESTED, OFF_MONITORING_DISABLED, SourcesDeclaration,
+        };
+        // An offered socket: the wrapper declares.
+        assert_eq!(recorder_sources_declaration(false, None), None);
+        assert_eq!(recorder_sources_declaration(true, None), None);
+        for remote_relay in [false, true] {
+            assert_eq!(
+                recorder_sources_declaration(remote_relay, Some(MonitoringDisabled)),
+                Some(SourcesDeclaration::recording_off(OFF_MONITORING_DISABLED)),
+                "monitoring off records nothing by design (remote relay: {remote_relay})"
+            );
+        }
+        assert_eq!(
+            recorder_sources_declaration(false, Some(CaptureNotRequested)),
+            Some(SourcesDeclaration::recording_off(OFF_CAPTURE_NOT_REQUESTED))
+        );
+        assert_eq!(
+            recorder_sources_declaration(false, Some(NoCaptureWrapper)),
+            Some(SourcesDeclaration::own_capture(CAPTURE_NONE, false))
+        );
+        // The proxy holds a remote-relay launch's traffic: only the relay says
+        // what it holds.
+        assert_eq!(
+            recorder_sources_declaration(true, Some(CaptureNotRequested)),
+            None
+        );
+        assert_eq!(
+            recorder_sources_declaration(true, Some(NoCaptureWrapper)),
+            None
+        );
+    }
+
+    /// A launch is ruled out of remote relay only when its launcher resolved
+    /// the route and found none; a recorded `ah agent start` nobody resolved
+    /// may go remote by itself.
+    #[test]
+    fn only_a_resolved_local_route_rules_out_a_relay() {
+        let mut args = super::session_metadata_tests::minimal_record_args();
+        assert!(remote_relay_possible(&args), "unresolved");
+        args.llm_route_resolved = true;
+        assert!(!remote_relay_possible(&args), "resolved local");
+        args.llm_proxy = Some("not even json".to_string());
+        assert!(
+            remote_relay_possible(&args),
+            "resolved remote, however malformed"
+        );
+    }
+
+    /// LLM-Traffic-Sources § "To the hub": the daemon is sent what a hub needs
+    /// to report a session's traffic, and never its bodies.
+    #[test]
+    fn the_daemon_is_sent_the_traffic_metadata_and_not_the_bodies() {
+        use ah_rest_api_contract::llm_traffic_sources::{
+            CAPTURE_LOCAL_MITM, KIND_PROXY_REQUESTS, KIND_RELAY_TUNNELS, KIND_SOURCE_STATUS,
+            SourcesDeclaration, TrafficSourceEvent,
+        };
+        let orchestration = |kind: &str| {
+            SessionEvent::Orchestration(ah_rest_api_contract::types::SessionOrchestrationEvent {
+                kind: kind.as_bytes().to_vec(),
+                target_session_id: None,
+                description: None,
+                payload: Some(b"{}".to_vec()),
+                timestamp: 0,
+            })
+        };
+        let declaration =
+            TrafficSourceEvent::Sources(SourcesDeclaration::own_capture(CAPTURE_LOCAL_MITM, false))
+                .to_event(None, 0);
+        let profile = monitoring_capabilities_session_event(
+            None,
+            false,
+            true,
+            SecretShieldingPosture::Off,
+            false,
+        );
+        let request = session_event_from_llm_api_call(
+            llm_call(serde_json::json!({"input_tokens": 1, "output_tokens": 1})),
+            Some("s"),
+        );
+        for event in [
+            declaration,
+            profile,
+            request,
+            orchestration(KIND_PROXY_REQUESTS),
+            orchestration(KIND_RELAY_TUNNELS),
+            orchestration(KIND_SOURCE_STATUS),
+        ] {
+            assert!(sent_to_daemon(&event), "{event:?}");
+        }
+        let body = SessionEvent::LlmTraffic(ah_rest_api_contract::SessionLlmTrafficEvent {
+            exchange_id: b"x".to_vec(),
+            part: b"request".to_vec(),
+            chunk_index: 0,
+            chunk_count: 1,
+            head: Vec::new(),
+            body: b"{}".to_vec(),
+            timestamp: 0,
+        });
+        assert!(!sent_to_daemon(&body), "bodies stay in the recording");
+        assert!(!sent_to_daemon(&orchestration("session_metadata")));
+    }
+
+    /// The passthrough recorder records a capture wrapper's traffic-source
+    /// records and sends them to the session's daemon; a forged monitoring
+    /// record is refused. When no capture ever attaches, its own declaration
+    /// is recorded and sent instead. Real IPC socket, real frames, the
+    /// forwarder's real channels.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn passthrough_forwards_traffic_source_records_and_declares_an_unattached_capture() {
+        use ah_rest_api_contract::llm_traffic_sources::{
+            CAPTURE_REMOTE_RELAY, KIND_SOURCES, SourcesDeclaration, TrafficSourceEvent,
+        };
+        use ssz::Encode as _;
+        use tokio::io::AsyncWriteExt as _;
+        const PATIENCE: Duration = Duration::from_secs(10);
+        let recorded = |feed: ah_recorder::passthrough_recorder::SessionEventFeed| {
+            serde_json::from_slice::<SessionEvent>(&feed.payload).expect("a session event")
+        };
+        let wire = |event: &TrafficSourceEvent| {
+            ah_core::expected_events_client::ExpectedEventRequest::TrafficSourceRecords(
+                ah_core::expected_events_client::TrafficSourceRecordsData {
+                    session_id: Vec::new(),
+                    kind: event.kind().as_bytes().to_vec(),
+                    payload: event.payload_json(),
+                    sent_at_ns: 1,
+                },
+            )
+        };
+
+        let scope =
+            allocate_scoped_recorder_socket("notify-sources-", "events.sock").expect("socket");
+        let mut listener =
+            ah_ipc::IpcListener::bind(scope.path()).expect("bind the notification socket");
+        let (feed_tx, mut feed_rx) = mpsc::channel(8);
+        let (sink_tx, mut sink_rx) = mpsc::channel(8);
+        let stop = Arc::new(AtomicBool::new(false));
+        let forwarder = tokio::spawn(forward_captured_llm_requests(
+            scope.path().to_string_lossy().into_owned(),
+            None,
+            Some("sources-session".to_string()),
+            feed_tx,
+            Some(sink_tx),
+            Arc::clone(&stop),
+            None,
+            recorder_sources_declaration_event(
+                Some("sources-session"),
+                false,
+                Some(UncapturedLaunch::NoCaptureWrapper),
+            ),
+        ));
+        let mut capture = tokio::time::timeout(PATIENCE, listener.accept())
+            .await
+            .expect("the forwarder connects")
+            .expect("accept the forwarder");
+        let declaration = TrafficSourceEvent::Sources(SourcesDeclaration::own_capture(
+            CAPTURE_REMOTE_RELAY,
+            false,
+        ));
+        let forged = TrafficSourceEvent::Monitoring(serde_json::json!({ "enabled": false }));
+        for request in [wire(&forged), wire(&declaration)] {
+            let frame = request.as_ssz_bytes();
+            let length = u32::try_from(frame.len()).expect("frame length");
+            capture.write_all(&length.to_le_bytes()).await.expect("write frame length");
+            capture.write_all(&frame).await.expect("write frame");
+        }
+        capture.flush().await.expect("flush frames");
+
+        let in_recording = recorded(
+            tokio::time::timeout(PATIENCE, feed_rx.recv())
+                .await
+                .expect("the declaration is recorded")
+                .expect("the feed is open"),
+        );
+        let sent = tokio::time::timeout(PATIENCE, sink_rx.recv())
+            .await
+            .expect("the declaration is sent")
+            .expect("the sink is open");
+        for event in [&in_recording, &sent] {
+            assert_eq!(
+                TrafficSourceEvent::from_event(event),
+                Some(declaration.clone()),
+                "only the declaration arrives, the forged record is refused"
+            );
+            let SessionEvent::Orchestration(orchestration) = event else {
+                unreachable!("a declaration is an orchestration event");
+            };
+            assert_eq!(
+                orchestration.target_session_id.as_deref(),
+                Some(&b"sources-session"[..]),
+                "attributed to the recorder's session"
+            );
+        }
+        stop.store(true, Ordering::SeqCst);
+        drop(capture);
+        tokio::time::timeout(PATIENCE, forwarder)
+            .await
+            .expect("the forwarder returns")
+            .expect("the forwarder does not panic");
+        assert!(feed_rx.try_recv().is_err(), "nothing else is recorded");
+
+        // No capture binds the socket: the recorder's own declaration.
+        let unbound =
+            allocate_scoped_recorder_socket("notify-none-", "events.sock").expect("socket");
+        let (feed_tx, mut feed_rx) = mpsc::channel(8);
+        let (sink_tx, mut sink_rx) = mpsc::channel(8);
+        let stopped = Arc::new(AtomicBool::new(true));
+        tokio::time::timeout(
+            PATIENCE,
+            forward_captured_llm_requests(
+                unbound.path().to_string_lossy().into_owned(),
+                None,
+                Some("sources-session".to_string()),
+                feed_tx,
+                Some(sink_tx),
+                stopped,
+                None,
+                recorder_sources_declaration_event(
+                    Some("sources-session"),
+                    false,
+                    Some(UncapturedLaunch::NoCaptureWrapper),
+                ),
+            ),
+        )
+        .await
+        .expect("a stopped forwarder returns");
+        for event in [
+            recorded(feed_rx.recv().await.expect("the declaration is recorded")),
+            sink_rx.recv().await.expect("the declaration is sent"),
+        ] {
+            let SessionEvent::Orchestration(orchestration) = &event else {
+                panic!("a declaration, got {event:?}");
+            };
+            assert_eq!(orchestration.kind, KIND_SOURCES.as_bytes());
+            let Some(TrafficSourceEvent::Sources(declared)) =
+                TrafficSourceEvent::from_event(&event)
+            else {
+                panic!("a declaration");
+            };
+            assert_eq!(declared.session_events.capture, "none");
+        }
     }
 
     /// A capture that binds the notification socket (an unsandboxed launch)
@@ -6251,7 +6728,26 @@ pub struct RecordArgs {
     /// command-line option. It never carries the device token.
     #[arg(skip = std::env::var(RECORD_LLM_PROXY_ENV).ok())]
     pub llm_proxy: Option<String>,
+
+    /// The launcher resolved the launch's LLM route before starting the
+    /// recorder: [`Self::llm_proxy`] is set exactly when it is a remote-relay
+    /// launch. A direct launcher (`ah claude`, …) resolves it
+    /// (`remote_llm_proxy::prepare_recorded_launch`); a recorded `ah agent
+    /// start` started any other way may resolve remote mode by itself, out of
+    /// the recorder's sight. Only with the route resolved does the recorder
+    /// declare that nothing captured a monitored launch
+    /// ([`recorder_sources_declaration`]), since a relay it cannot see would
+    /// hold the traffic.
+    ///
+    /// Set by an in-process launcher, or from [`RECORD_LLM_ROUTE_RESOLVED_ENV`]
+    /// (`1`) for a recorder started as a command.
+    #[arg(skip = std::env::var(RECORD_LLM_ROUTE_RESOLVED_ENV).is_ok_and(|value| value == "1"))]
+    pub llm_route_resolved: bool,
 }
+
+/// The environment variable a launcher that resolved the LLM route sets to
+/// `1` ([`RecordArgs::llm_route_resolved`]).
+pub const RECORD_LLM_ROUTE_RESOLVED_ENV: &str = "AH_RECORD_LLM_ROUTE_RESOLVED";
 
 /// The environment variable a launcher hands the recorder the remote LLM
 /// proxy's session metadata in ([`RecordArgs::llm_proxy`]).
@@ -9106,6 +9602,8 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         socket: passthrough_notification_socket,
         sink: passthrough_capture_sink,
         scopes: _passthrough_notification_scopes,
+        uncaptured: passthrough_uncaptured,
+        nested: passthrough_nested,
     } = recorder_notification_socket(&args)?;
     if let Some(socket) = &passthrough_notification_socket {
         env_vars.push(("AH_NOTIFICATION_SOCKET".to_string(), socket.clone()));
@@ -9301,6 +9799,9 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
 
     let passthrough_session_id = args.session_id.clone();
     let passthrough_no_monitoring = args.no_monitoring;
+    // A launch that may be remote-relay is the relay's to declare
+    // (`recorder_sources_declaration`).
+    let passthrough_remote_relay = remote_relay_possible(&args);
     let passthrough_session_metadata = session_metadata_event(&args);
     // REST/task-manager-owned recorders must not outlive their server parent.
     // Standalone recordings retain their existing independent lifetime.
@@ -9415,22 +9916,53 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // Always persist the truthful host monitoring profile. For remote-command
     // sessions `session_watcher_active` is false because semantic native events
     // come from the guest uploader, never host discovery.
-    match monitoring_capabilities_record_payload(
+    //
+    // It, and the sources declaration of a launch nothing captures, go to the
+    // daemon too: the hub receives only what the daemon uploads
+    // (`specs/LLM-Traffic-Sources.md` § "To the hub").
+    let start_profile = monitoring_capabilities_session_event(
         passthrough_session_id.as_deref(),
         passthrough_no_monitoring,
         false,
         initial_secret_shielding_posture(passthrough_no_monitoring, false),
         session_watcher_active,
-    ) {
-        Ok(payload) => {
-            if let Err(error) = recorder.write_session_info_record(0, payload) {
-                warn!(%error, "Failed to write monitoring capabilities event to passthrough AHR");
+    );
+    let start_declaration = recorder_sources_declaration_event(
+        passthrough_session_id.as_deref(),
+        passthrough_remote_relay,
+        passthrough_uncaptured,
+    );
+    let declared_at_start = start_declaration.is_some();
+    for (event, description) in std::iter::once((start_profile, "monitoring capabilities event"))
+        .chain(start_declaration.map(|event| (event, "sources declaration")))
+    {
+        match serde_json::to_vec(&event) {
+            Ok(payload) => {
+                if let Err(error) = recorder.write_session_info_record(0, payload) {
+                    warn!(%error, %description, "Failed to write to the passthrough AHR");
+                }
+            }
+            Err(error) => {
+                warn!(%error, %description, "Failed to serialize for the passthrough AHR")
             }
         }
-        Err(error) => {
-            warn!(%error, "Failed to build monitoring capabilities event for passthrough AHR");
+        if let Some(forwarder) = &event_forwarder {
+            forwarder.send(event, description).await;
         }
     }
+    // With a notification socket offered, the launch's sources are its
+    // wrapper's to declare; if none ever attaches, this is declared instead —
+    // unless the start already declared why, or an enclosing capture records
+    // this traffic.
+    let passthrough_never_attached = (!declared_at_start && !passthrough_nested)
+        .then(|| {
+            recorder_sources_declaration_event(
+                passthrough_session_id.as_deref(),
+                passthrough_remote_relay,
+                Some(UncapturedLaunch::NoCaptureWrapper),
+            )
+        })
+        .flatten();
 
     // FM1 (passthrough): a local native watcher forwards parsed events into the
     // recorder's fusion buffer. The remote path never enters this branch.
@@ -9456,6 +9988,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             event_forwarder.as_ref().map(|forwarder| forwarder.sender()),
             session_watcher_stop.clone(),
             attached_capability,
+            passthrough_never_attached,
         ))
     });
     let hook_feed = feed_tx.clone();
@@ -10596,8 +11129,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         socket: notification_socket_path,
         sink: capture_notification_sink,
         scopes: _notification_socket_scopes,
+        uncaptured: notification_uncaptured,
+        nested: notification_nested,
     } = recorder_notification_socket(&args)?;
     let has_notification_socket = notification_socket_path.is_some();
+    // A launch that may be remote-relay is the relay's to declare
+    // (`recorder_sources_declaration`).
+    let remote_relay_launch = remote_relay_possible(&args);
     if let Some(capture_sink) = capture_notification_sink.as_ref() {
         pty_config.env_vars.push((
             ah_core::expected_events_client::NOTIFICATION_SINK_ENV.into(),
@@ -11408,16 +11946,18 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             }
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::TrafficSourceRecords(data)) => {
-                            // specs/LLM-Traffic-Sources.md: the device relay's
-                            // traffic-source records. Writing them to the
-                            // session and sending them to the daemon is
-                            // milestone M3 of LLM-Traffic-Sources; until then
-                            // they are accepted and not recorded.
-                            debug!(
-                                kind = %String::from_utf8_lossy(&data.kind),
-                                bytes = data.payload.len(),
-                                "traffic-source record received; not yet recorded (LLM-Traffic-Sources M3)"
-                            );
+                            // specs/LLM-Traffic-Sources.md: a capture
+                            // wrapper's declaration and the device relay's
+                            // records. The main loop writes them to the AHR
+                            // and sends them to the daemon
+                            // (`sent_to_daemon`), in arrival order with the
+                            // LLM requests.
+                            if let Some(event) = traffic_source_event_from_wire(
+                                &data,
+                                llm_request_session_id.as_deref(),
+                            ) {
+                                let _ = llm_request_event_tx.send(event);
+                            }
                         }
                         Ok(ah_core::expected_events_client::ExpectedEventRequest::ProxySilence(data)) => {
                             // HD-AREQ2. The proxy says the session has gone
@@ -12035,6 +12575,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         initial_secret_shielding_posture(args.no_monitoring, has_notification_socket);
     if let Err(error) = write_monitoring_capabilities_event(
         &session,
+        &mut daemon_client.daemon,
         args.session_id.as_deref(),
         args.no_monitoring,
         has_notification_socket,
@@ -12043,6 +12584,20 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     ) {
         warn!(%error, "Failed to write monitoring capabilities event to AHR");
     }
+    // A launch nothing captures declares so now; one whose notification
+    // socket is offered waits for its wrapper's declaration, or declares at
+    // the end that none attached.
+    let declared_at_start = recorder_sources_declaration_event(
+        args.session_id.as_deref(),
+        remote_relay_launch,
+        notification_uncaptured,
+    );
+    let declared_at_start = declared_at_start.is_some_and(|event| {
+        if let Err(error) = record_session_info_event(&session, &mut daemon_client.daemon, event) {
+            warn!(%error, "Failed to write the sources declaration to AHR");
+        }
+        true
+    });
 
     // Set up write_reply callback on TerminalState for DSR responses
     {
@@ -13226,16 +13781,19 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             }
             llm_request_event = recv_until_closed(&mut llm_request_event_rx, &mut llm_request_event_open, "LLM request event") => {
                 if let Some(event) = llm_request_event {
-                    if let Err(error) = write_session_event_record(
+                    if let Err(error) = record_listener_event(
                         &session,
+                        &mut daemon_client.daemon,
                         &event,
                         agent_event_idx,
-                        EVENT_TAG_AGENT_MESSAGE,
                     ) {
                         warn!(%error, "Failed to write LLM request event to AHR");
                     } else {
                         agent_event_idx = agent_event_idx.saturating_add(1);
-                        llm_request_events_written = llm_request_events_written.saturating_add(1);
+                        // Only requests count (see the post-exit drain).
+                        if matches!(event, SessionEvent::LlmRequest(_)) {
+                            llm_request_events_written = llm_request_events_written.saturating_add(1);
+                        }
                     }
                 }
             }
@@ -14256,7 +14814,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         &mut agent_event_idx,
         Duration::from_secs(2),
         |event, event_idx| {
-            write_session_event_record(&session, event, event_idx, EVENT_TAG_AGENT_MESSAGE)
+            record_listener_event(&session, &mut daemon_client.daemon, event, event_idx)
         },
     )
     .await;
@@ -14285,11 +14843,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 Ok(events) => {
                     let mut reconstructed = 0usize;
                     for event in events {
-                        if let Err(error) = write_session_event_record(
+                        if let Err(error) = record_listener_event(
                             &session,
+                            &mut daemon_client.daemon,
                             &event,
                             agent_event_idx,
-                            EVENT_TAG_AGENT_MESSAGE,
                         ) {
                             warn!(
                                 %error,
@@ -14328,10 +14886,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // socket and no request was captured), or a runtime shielding degrade the
     // proxy reported (an `on`-mode unscannable forward or a strict-mode
     // block). The last capability event in an AHR is the authoritative one.
+    let capture_observed = notification_capture_attached.load(Ordering::SeqCst)
+        || llm_request_events_written.saturating_add(llm_request_events_recovered) > 0;
     if let Some((capture_attached, shielding_posture)) = superseding_monitoring_capability(
         has_notification_socket,
-        notification_capture_attached.load(Ordering::SeqCst)
-            || llm_request_events_written.saturating_add(llm_request_events_recovered) > 0,
+        capture_observed,
         initial_shielding_posture,
         secret_shielding_degraded.load(Ordering::SeqCst),
     ) {
@@ -14343,6 +14902,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         }
         if let Err(error) = write_monitoring_capabilities_event(
             &session,
+            &mut daemon_client.daemon,
             args.session_id.as_deref(),
             args.no_monitoring,
             capture_attached,
@@ -14350,6 +14910,23 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             session_watcher_active,
         ) {
             warn!(%error, "Failed to write superseding monitoring capability event to AHR");
+        }
+    }
+    // The notification socket was offered and no capture wrapper ever
+    // attached to it, so no wrapper declared the launch's sources: the
+    // recorder declares that capture did not run — unless it already declared
+    // why at start, or an enclosing capture records this traffic.
+    if has_notification_socket && !capture_observed && !declared_at_start && !notification_nested {
+        if let Some(event) = recorder_sources_declaration_event(
+            args.session_id.as_deref(),
+            remote_relay_launch,
+            Some(UncapturedLaunch::NoCaptureWrapper),
+        ) {
+            if let Err(error) =
+                record_session_info_event(&session, &mut daemon_client.daemon, event)
+            {
+                warn!(%error, "Failed to write the uncaptured launch's sources declaration to AHR");
+            }
         }
     }
 
@@ -18598,7 +19175,7 @@ mod fm1_recorder_fusion_tests {
     #[cfg(unix)]
     use super::{
         SecretShieldingPosture, fusion_feed_from_session_file_event,
-        monitoring_capabilities_record_payload,
+        monitoring_capabilities_session_event,
     };
     use ah_agents::{CodexSessionWatcher, SessionFileWatcher};
     use ah_recorder::{AhrEvent, AhrReader, AhrWriter, PtyEvent, RecordingSession, WriterConfig};
@@ -18763,13 +19340,13 @@ mod fm1_recorder_fusion_tests {
         // Persist the monitoring-capabilities profile (event_fusion=full) into
         // the AHR before run, exactly as the launcher does when the watcher is
         // active.
-        let caps_payload = monitoring_capabilities_record_payload(
+        let caps_payload = serde_json::to_vec(&monitoring_capabilities_session_event(
             None,
             false,
             false,
             SecretShieldingPosture::Off,
             true,
-        )
+        ))
         .unwrap();
         recorder.write_session_info_record(0, caps_payload).unwrap();
 

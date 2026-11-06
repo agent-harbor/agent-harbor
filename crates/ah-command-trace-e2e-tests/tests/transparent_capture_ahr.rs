@@ -492,6 +492,14 @@ async fn no_monitoring_ahr_records_degraded_capability_without_llm_events() {
     assert_eq!(monitoring["enabled"], false);
     assert_eq!(monitoring["llm_request_capture"], false);
     assert_eq!(monitoring["event_fusion"], "session-files-only");
+    // LLM-Traffic-Sources M3: the launch declares that it records nothing by
+    // design, so a reader may say "none" (`recording_off`).
+    let declaration = sources_declaration(&events);
+    assert_eq!(declaration.recording, "off");
+    assert_eq!(
+        declaration.off_reason.as_deref(),
+        Some("monitoring_disabled")
+    );
 }
 
 /// A stand-in agent for the host-home launch composition, launched through its
@@ -817,6 +825,14 @@ fn assert_uncaptured_recording(launch: &HostHomeLaunch, agent: &StandInAgent, la
         "the agent must not be told that its requests are captured: {context}"
     );
     assert_eq!(launch.agent_capabilities["enabled"], true, "{context}");
+    // LLM-Traffic-Sources M3: with no wrapper to declare, the recorder
+    // declares that capture did not run (`capture_off`), never local capture.
+    let declaration = sources_declaration(&launch.events);
+    assert_eq!(declaration.recording, "on", "{context}");
+    assert_eq!(
+        declaration.session_events.capture, "none",
+        "an uncaptured launch declares capture none: {context}"
+    );
 }
 
 /// HL3 (G2): when `llm-api-proxy` cannot be found, the launch fails open and
@@ -1138,6 +1154,18 @@ async fn default_capture_ahr_records_llm_request_without_opt_in_env() {
         launch.agent_capabilities["llm_request_capture"], true,
         "the agent is told that its requests are captured; {context}"
     );
+    // LLM-Traffic-Sources M3: the capture wrapper declares the launch's
+    // sources, and records no bodies without the opt-in.
+    let declaration = sources_declaration(&launch.events);
+    assert_eq!(declaration.recording, "on", "{context}");
+    assert_eq!(
+        declaration.session_events.capture, "local-mitm",
+        "the capture wrapper declares local capture; {context}"
+    );
+    assert!(
+        !declaration.session_events.bodies,
+        "no bodies without record-llm-traffic-in-ahr; {context}"
+    );
 }
 
 /// A **sandboxed** launch's captured requests reach the recorder
@@ -1228,6 +1256,13 @@ async fn sandboxed_capture_reaches_the_recorder_through_the_notification_sink() 
     assert_eq!(monitoring["event_fusion"], "full", "{context}");
     assert_eq!(
         monitoring["transport"], "transparent-mitm-or-proxy",
+        "{context}"
+    );
+    // LLM-Traffic-Sources M3: the wrapper's declaration reaches the recorder
+    // through the sink too.
+    assert_eq!(
+        sources_declaration(&launch.events).session_events.capture,
+        "local-mitm",
         "{context}"
     );
 }
