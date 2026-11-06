@@ -149,19 +149,19 @@
    :END:
 
 *** Deliverables
-    - [ ] activity-strip-vm: idle spans, nearest event, event links; fixtures for mostly idle, mostly active, empty and running sessions
+    - [X] activity-strip-vm: idle spans, nearest event, event links; fixtures for mostly idle, mostly active, empty and running sessions
     - [ ] ActivityStrip component with popup, stories first, replacing the body of SessionTimelineScrubber
     - [ ] Strip drawn as the bottom edge of the task header; Create Branch and click-to-seek reachable from the popup
 
 *** Verification
     - test_name: tdp_areq7_idle_spans_from_fixture_data
       description: Idle spans come from feedback intervals and turn end to prompt gaps; server idleSpans take precedence; a Manager continuation is not idle
-      status: pending
-      file: webui/shared/src/viewmodel/activity-strip-vm.test.ts
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/activity-strip-vm.test.ts
     - test_name: tdp_areq7_nearest_event_lookup
       description: Closest event wins, ties go to the earlier, nothing beyond 24 px of strip width, empty list gives none
-      status: pending
-      file: webui/shared/src/viewmodel/activity-strip-vm.test.ts
+      status: passing
+      file: webui/app/src/viewmodel/__tests__/activity-strip-vm.test.ts
     - test_name: tdp_areq7_event_links_open_the_item
       description: Commit links to its diff, moment to the seek, compaction to its summary, session and sub-agent to the session, question to its card
       status: pending
