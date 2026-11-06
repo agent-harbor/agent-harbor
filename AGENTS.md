@@ -139,6 +139,10 @@ have been failing, run just that test on `origin/agents` with
   inside the development environment (`repro exec -- prek run --files ...` on
   Windows), including every changed and untracked file in the explicit list.
   This checkout does not currently define a `just prek-changed` recipe.
+- When you rebase a branch or merge `origin/agents` into it, follow
+  `docs/contributors/how-to-rebase-branches-and-resolve-conflicts.md`; in
+  particular re-sync the `platform` submodule afterwards, or `cargo --locked`
+  and the pre-push gate refuse the tree.
 
 ## 🧪 Testing Tips
 
