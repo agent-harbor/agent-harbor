@@ -1,0 +1,46 @@
+#+TITLE: A few task-page navigations use up the hub's hourly history read budget and the sidebar collapses to one row
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: fleet hub on macbook-2012, agent-harbor pin12 (de4b88fa8ae), headless Chromium, read-only
+  :area: WebUI sidebar session list (=GET /api/v1/chat-history/sessions?limit=100=), the hub's data-source read budget
+  :owner: webui-taskpage (the page's calls); the budget's cost per list is for the hub owner to confirm
+  :END:
+
+* Observed
+
+  1. =GET /api/v1/chat-history/sessions?limit=100= answers 429 on every call:
+     "the snippets-per-hour read budget is exhausted (1000 of 1000 used in
+     the last hour)", =retryAfterSeconds= 3375 (about 56 minutes).
+  2. The WebUI issues that call on a cold open of =/tasks/<id>= and on every
+     Next press (one per navigation in all five presses measured, each 429).
+  3. With the call refused the sidebar shows "Too many requests. Showing the
+     last list. Retry" and a single row, "Session 1", instead of the list
+     (398 rows on a cold open before the budget ran out). The operator keeps
+     the page but loses the session list for the rest of the hour, and Retry
+     cannot help.
+  4. Separately, =GET /sessions/<id>/files?page=1&perPage=100= answered 500
+     once and 503 once in the run, 0.4-0.6 s when it works. The 10 s stall of
+     pin8 (503 after ~10.5 s) is gone: a cold open now reaches the terminal
+     in 1.7 s.
+
+  Part of the 1000 was my own earlier read-only runs on this hub today, but a
+  few dozen navigations by one operator are enough to reach it if a list of
+  100 costs up to 100 snippets; that cost per call was not measured because
+  the budget is already empty (it can be measured on an isolated hub).
+
+* Expected
+
+  Navigating between tasks must not spend the history read budget: the
+  sidebar's list should come from the session list the page already holds, or
+  from one cached history list per page load, not one per navigation. When the
+  budget does run out the sidebar keeps the rows it had, and the 429 shows
+  its retry time instead of "Retry".
+
+* Reproduction
+
+  =2026-11-06-webui-real-hub-next-prev-and-history-budget.mjs= (FAILs on any
+  chat-history 429 during the run). Against a hub with budget left, count
+  the =/chat-history/sessions= calls per Next press: it should be zero.

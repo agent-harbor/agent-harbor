@@ -1,0 +1,47 @@
+#+TITLE: Next and Prev in the task page alternate between two sessions and never walk the queue
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: fleet hub on macbook-2012, agent-harbor pin12 (de4b88fa8ae), headless Chromium, read-only
+  :area: WebUI task page header, Next and Prev buttons
+  :owner: webui-taskpage
+  :END:
+
+* Observed
+
+  Open a running session that is in the inbox queue (99 items) and press the
+  header's Next button repeatedly, 2.5 s apart. The position badge and route
+  alternate between two sessions:
+
+  : start        e4422c1d
+  : Next → 1 of 99  ba87c4df
+  : Next → 2 of 99  e4422c1d
+  : Next → 1 of 99  ba87c4df
+  : Next → 2 of 99  e4422c1d   (and so on, six presses)
+  : Prev → 1 of 99, 2 of 99, 1 of 99, 2 of 99
+
+  Item 3 of 99 is never reached. The stale-read crash of pin11 does not
+  occur (240 rapid key presses and 8 button clicks: no error boundary), so
+  f5cad30a56c holds. This is a different fault: Next steps from item 2 to
+  item 1 where it should go to item 3, so the operator cannot work through
+  the queue with Next.
+
+* Expected
+
+  Next advances one item in the inbox order each press (1, 2, 3, …); Prev
+  goes back. Nothing in the spec makes position 2 → 1 a Next.
+
+* Not established
+
+  Whether the cause is the inbox ordering changing under the press (the
+  badge went 98 → 99 during the run), the route being the source of truth
+  while the queue cursor is stale, or the failed history list (see
+  =2026-11-06-webui-navigation-exhausts-the-history-read-budget.org=).
+  Nothing was marked handled; the run only issues GETs.
+
+* Reproduction
+
+  =2026-11-06-webui-real-hub-next-prev-and-history-budget.mjs= (read-only;
+  FAILs when fewer than four distinct positions appear in six Next presses).
