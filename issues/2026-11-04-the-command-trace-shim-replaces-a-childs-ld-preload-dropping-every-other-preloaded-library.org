@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed (2026-11-06, 5f77d61369; the opt-out question under "Open" is a product decision left undecided)
   :recorded: 2026-11-04
   :observed_in: installed agent-harbor-cli 0.6.16 (/nix/store/rzz4gqzpvbc2s8wx6sgf55i5fn7w3zfq-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so, preloaded by an =ai --ah-lite claude= session) on nixos-ci-bare-002 (NixOS, Linux 6.18.55, x86_64); source checked at agent-harbor =origin/agents= 15e69c837
   :area: crates/ah-command-trace-shim (environment handed to exec / posix_spawn children)
@@ -97,7 +97,7 @@
   starts. =ENV_HIDE_PRELOAD= only removes =LD_PRELOAD= from the shim's own
   process environment, at load, and only when asked.
 
-* Fix (branch =ahlite-tui=)
+* Fix (5f77d61369)
 
   =modify_envp_with_injection= keeps the value the child's environment has
   and appends each propagated library it does not already name
