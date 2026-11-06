@@ -123,13 +123,18 @@ fn set_password_without_a_hub_refuses() {
     );
 }
 
-#[test]
-fn set_password_targets_the_running_hub() {
-    let root = namespace_root();
-    let daemon = PrivateDaemon::new(root.path());
-
-    // A real server of this namespace's own.
+/// Start a real server in `daemon`'s namespace, on `database` when given (as
+/// `AH_DAEMON_DB_PATH`, the variable that chooses the database the REST
+/// server opens), and wait for its pid file to advertise REST. Returns the
+/// child and its pid.
+fn start_private_server(
+    daemon: &PrivateDaemon,
+    database: Option<&Path>,
+) -> (std::process::Child, u32) {
     let mut start = Command::new(private_daemon::ah_binary());
+    if let Some(database) = database {
+        start.env("AH_DAEMON_DB_PATH", database);
+    }
     daemon.configure(&mut start);
     isolate_home(&mut start, daemon.home());
     start
@@ -153,6 +158,66 @@ fn set_password_targets_the_running_hub() {
         assert!(Instant::now() < deadline, "the server did not start");
         std::thread::sleep(Duration::from_millis(100));
     };
+    (server, pid)
+}
+
+/// The issue of 2026-11-06 (set-password writes beside the database this shell
+/// resolves): a server whose database this shell does not name. Its pid file
+/// is the one this shell finds, but the server was started with its own
+/// `AH_DAEMON_DB_PATH`, which this shell does not have. The hash must land
+/// beside the database the server opened, which its pid file names.
+#[test]
+fn set_password_follows_the_database_the_running_server_reports() {
+    let root = namespace_root();
+    let daemon = PrivateDaemon::new(root.path());
+    let hub_state = daemon.home().join("hub-state");
+    std::fs::create_dir_all(&hub_state).expect("create the hub's state directory");
+    let hub_database = hub_state.join("hub.sqlite");
+    let (mut server, pid) = start_private_server(&daemon, Some(&hub_database));
+
+    let record = read_pid_file_opt(&daemon.pid_file()).expect("read").expect("a pid file");
+    assert_eq!(
+        record.database.as_deref(),
+        Some(hub_database.as_path()),
+        "the pid file names the database"
+    );
+
+    // The shell: same namespace (so the same pid file), no AH_DAEMON_DB_PATH,
+    // so it would resolve `<AH_HOME>/daemon.sqlite` by itself.
+    let mut command = Command::new(private_daemon::ah_binary());
+    daemon.configure(&mut command);
+    command.env_remove("AH_DAEMON_DB_PATH");
+    isolate_home(&mut command, daemon.home());
+    command.current_dir(daemon.home()).args(["server", "set-password"]);
+    let output = run_with_stdin(command, &format!("{PASSWORD}\n"));
+    let (stdout, stderr) = (text(&output.stdout), text(&output.stderr));
+    let _ = server.kill();
+    let _ = server.wait();
+    assert!(
+        output.status.success(),
+        "stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(stdout.contains(&format!("pid {pid}")), "{stdout}");
+    assert!(
+        stdout.contains(&hub_database.display().to_string()),
+        "it names the server's database: {stdout}"
+    );
+
+    let file = hub_state.join(PASSWORD_FILE_NAME);
+    assert_eq!(
+        password_files(daemon.home()),
+        vec![file.clone()],
+        "the hash is beside the server's database, and nowhere else"
+    );
+    assert!(WebuiPasswordStore::new(Some(file)).verify(PASSWORD));
+}
+
+#[test]
+fn set_password_targets_the_running_hub() {
+    let root = namespace_root();
+    let daemon = PrivateDaemon::new(root.path());
+
+    let (mut server, pid) = start_private_server(&daemon, None);
 
     let mut command = Command::new(private_daemon::ah_binary());
     daemon.configure(&mut command);

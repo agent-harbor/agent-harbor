@@ -9253,7 +9253,17 @@ pub async fn update_session(
 ) -> ServerResult<Json<SessionView>> {
     // Authorization first: a caller who may not see the session learns
     // nothing about which bodies it would have accepted.
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let fleet = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+        Ok(_) => None,
+        // Self-Hosted-Fleet M15: a session of one of the daemon's connected
+        // servers changes on that server (`specs/Inbox-Prioritization.md`
+        // § "A fleet's inbox through the local daemon", acting on an item).
+        Err(ServerError::SessionNotFound(missing)) => match fleet_session_of(&state, &session_id) {
+            Some(found) => Some(found),
+            None => return Err(ServerError::SessionNotFound(missing)),
+        },
+        Err(error) => return Err(error),
+    };
     // axum answers a body it cannot deserialize with 422; this endpoint's
     // contract is 400 for an unknown level, the same as every other invalid
     // request here.
@@ -9263,6 +9273,14 @@ pub async fn update_session(
             "nothing to update: the body names no field (supported: priority)".to_string(),
         ));
     };
+
+    if let Some((upstream, entry)) = fleet {
+        let mut session = upstream
+            .update_session_priority(&entry.server, &entry.session_id, priority)
+            .await?;
+        crate::handlers::fleet_sessions::set_origin_labels(&mut session.task.labels, &entry);
+        return Ok(Json(SessionView::new(session)));
+    }
 
     let previous = state
         .session_store
