@@ -132,6 +132,7 @@ warm") and so that the cache boost can be defined as one step.
 | TOML    | `[inbox] default-priority = "normal"`                                                                                                                                  |
 | REST    | `priority` on `CreateTaskRequest`; `PATCH /api/v1/sessions/{id}` with `{ "priority": "high" }`; `priority` on every session in list and detail responses               |
 | WebUI   | A priority control on the session card menu, the task details header and the inbox item; in the inbox, keys `1`–`4` set `urgent` to `low` when no text field has focus |
+| TUI     | On the dashboard, keys `1`–`4` set the focused card's session to `urgent` through `low` ([TUI Dashboard](#tui-dashboard))                                              |
 
 The CLI flag is precedence-participating and follows the standard chain
 ([Configuration](Configuration.md)): CLI flags, then `AH_*` environment, then the
@@ -619,8 +620,40 @@ confidence and drafter, and a **Send draft** button. The explanation line gains
 - **Dashboard.** A sort option "Inbox order" that applies the selector to the task
   list.
 
-The TUI dashboard and the activity TUI get the same order and indicators in a
-follow-up milestone; they call the same `ah_llm_cost::warmth`.
+## TUI Dashboard
+
+The TUI dashboard renders the server's order from `GET /api/v1/inbox`, as the
+WebUI does, and computes none of its own. It reads the inbox of the server it
+shows: the remote server in remote mode, otherwise the local daemon, which
+merges its fleet's inboxes into its own
+([A fleet's inbox through the local daemon](#a-fleets-inbox-through-the-local-daemon)).
+
+- **Order.** The cards of waiting sessions lead, in the server's order. The other
+  cards follow in the dashboard's own order. Only the order shown changes: the
+  focused card stays focused wherever it moves, so a card is never replaced while
+  it is read ([Stability](#stability)).
+- **Cards.** A waiting session's card shows its priority chip (except `normal`)
+  and its warmth indicator ("warm 12m", "likely warm", "expiring", "cold", or
+  nothing for `neutral` and `unknown`) on its status row. Its explanation line
+  is the card's first line, with the countdown kept live from the response's
+  `generatedAt`. Chips and countdowns use the WebUI's wording. A card has no
+  chips while its session is not in the inbox.
+- **Keys**, when no text field has focus: `]` focuses the shown card of the top
+  item excluding the focused card (Next), and `[` walks back through the cards
+  Next left (Prev). Next uses the order last read: the dashboard reads it again
+  whenever it can have changed (below), so that order is the recomputed one. On a focused card, `1`–`4` set its session's priority, `urgent`
+  to `low`, with `PATCH /api/v1/sessions/{id}`. The order changes when the
+  server's does.
+- **When it reads.** On start, at the response's `nextChangeAt` (at least a second
+  after the read, as a merged `nextChangeAt` can already be past), after a priority
+  change, including one made while a read was under way, and when a card's state changes (a session may have entered or left the
+  inbox), rather than by polling. After a failed read it tries again within 30
+  seconds, keeping the last order it had.
+- Items relayed from a connected server (`item.server`) are sessions this
+  dashboard has no card for. They take no part in its order yet.
+
+The activity TUI's inbox controls are specified in
+[Agent-Activity-TUI-PRD.md → Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line).
 
 ## Cost-Aware Auto-Answer Timing
 
