@@ -456,6 +456,7 @@ pub(crate) async fn record_codex_through_proxy(run: CodexRecordRun) -> CodexReco
 
     let ahr = dir.join("session.ahr");
     let mut cmd = Command::new(&ah);
+    crate::capture_ahr::clear_enclosing_session_env(&mut cmd);
     cmd.args(["agent", "record", "--headless", "--out-file"])
         .arg(&ahr)
         .arg("--notification-socket")

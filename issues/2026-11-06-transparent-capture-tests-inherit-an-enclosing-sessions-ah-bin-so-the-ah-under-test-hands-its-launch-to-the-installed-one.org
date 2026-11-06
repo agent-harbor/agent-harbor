@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: fixed
   :recorded: 2026-11-06
   :observed_in: agent-harbor @ 99d38376bb (origin/agents, unmodified), nixos-ci-bare-002, from inside an ah session (a fleet session launched by ai --ah-lite)
   :area: crates/ah-command-trace-e2e-tests/tests/transparent_capture_ahr.rs (the child launch's environment, around the env_remove list of the host-home launch), crates/ah-cli/src/agent_launchers.rs (build_no_record_command_from_args_at reads AH_BIN)
@@ -51,29 +51,51 @@
     instead whenever it runs from inside an =ah= session, which is how every
     fleet agent runs it. The failure here is the visible case; a passing
     test there can be just as wrong.
-  - It is a plausible cause of the single failure of
-    =amp_launch_reports_capture_capability_truthfully= recorded on
-    2026-11-03 in specs/3rd-Party-Agents/Credential-Switching.md § Handoff
-    (claim =true=, zero captured requests; same file, same launch
-    harness). That cannot be proven from the one past run: on =99d38376bb=
-    the amp test passed three focused runs and one full package run, all
-    with the session's environment including =AH_BIN=.
+  - The 2026-11-03 failure of
+    =amp_launch_reports_capture_capability_truthfully= that the ACS handoff
+    recorded is explained by another defect, not by this one (a first
+    version of this issue suggested otherwise): the test asserting the degraded profile after Remote-LLM-Proxy-Coverage G6
+    made =ampcode.com= a captured host, resolved by =2954ecaa50=
+    (issues/2026-11-06-two-request-capture-e2e-tests-fail-on-agents-amp-claims-capture-and-sandboxed-capture-does-not-launch.org).
+    On =99d38376bb= the amp test passed three focused runs and one full
+    package run, all with the session's environment including =AH_BIN=.
   - The two =stacked_shims= tests and
     =shim_injection_smoke shim_without_socket_is_silent_unless_its_log_is_asked_for=
     also fail in a session's environment, but they detect the enclosing
     shim and say so in their failure message; this test gives no such hint.
 
-* Fix (not made here)
+* Fix
 
-  Launch the =ah= under test with =AH_BIN= set to that binary (or removed),
-  and remove the rest of an enclosing session's identity
-  (=AH_SESSION_ID=, =AH_RECORDER_IPC_SOCKET=, =AH_MONITORING*=,
-  =AH_CMDTRACE_*=) the way =crates/ah-cli/tests/monitor_bootstrap_harness.rs=
-  =insulate= does, in one helper the package's launch harnesses share. A
-  regression test: run the degraded-capability launch with
-  =AH_BIN= pointing at a stand-in =ah= that records its invocation, and
-  assert the stand-in never ran.
+  =tests/support/capture_ahr.rs= names the variables an =ah= session
+  exports to its launches (=ENCLOSING_SESSION_LAUNCH_ENV=: =AH_BIN=, the
+  session's identity, sockets and channels, its monitoring and capture
+  state, its log, Nix and snapshot settings and the agent binary override),
+  and =clear_enclosing_session_env= (=clear_enclosing_session_env_with= for
+  a pseudo-terminal launch) removes them from a launch of the =ah= under
+  test before the launch sets its own. Every =ah= launch of the files that
+  share that module calls it: =transparent_capture_ahr.rs= (three
+  launches), =llm_traffic_capture_ahr.rs=, =host_home_credential_capture.rs=
+  (its command launch and its pseudo-terminal launch) and
+  =support/codex_proxy_record.rs= (the =ah agent record= launch of
+  =llm_traffic_capture_ahr= and =codex_overload_prevented_halt=). An
+  enclosing session's command-trace shim in =LD_PRELOAD= is left alone: it
+  is loaded in the test process itself, and the tests it breaks say so. The list is named, not matched by
+  prefix, because the test runner sets =AH_*= variables of its own that the
+  launches need.
+
+  Regression test:
+  =transparent_capture_ahr the_ah_under_test_never_runs_an_inherited_ah_bin=
+  sets =AH_BIN= in the test process to a stand-in that records that it ran
+  (and then runs the real =ah= with =AH_BIN= cleared), and asserts the
+  stand-in never ran. Before the fix it fails with "the ah under test handed
+  its launch to the AH_BIN this test inherited".
+
+  Not covered: =secret_shield_matrix.rs=, =cost_accounting.rs= and
+  =passthrough_follow_mode.rs= launch =ah= without that module. Whether an inherited =AH_BIN= changes their
+  results was not checked; they keep their own environment handling.
 
 * Verification
 
-  The table above, with =AH_BIN= set, passes.
+  The four test binaries pass in a clean environment and with an =ah=
+  session's full environment, =AH_BIN= included (see the commit that fixes
+  this issue).
