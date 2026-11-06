@@ -335,8 +335,9 @@ then a push to `agents`.
   fail on `agents` with or without ACS-M2:
   `issues/2026-11-02-two-remote-proxy-tests-fail-on-agents-for-reasons-older-than-q111.org`.
 - `llm-api-proxy::codex_overload_absorption`, run from inside an `ah`
-  session, is the verification still to do for the nested-shim issue above.
-  Run it only in a memory-capped unit: before `0d108c7e86` it exhausted the
+  session: ✓ 25 of 25 passed on 2026-11-06 in a 16 GB-capped unit with the
+  session's preload (recorded in the nested-shim issue above). Keep running
+  it only in a memory-capped unit: before `0d108c7e86` it exhausted the
   host's memory twice.
 - `ah-command-trace-e2e-tests::transparent_capture_ahr amp_launch_reports_capture_capability_truthfully`
   failed once in a full run of that package on 2026-11-03 (claim `true`,
