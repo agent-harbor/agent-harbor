@@ -205,6 +205,9 @@ pub mod tui_session;
 // launch of a running session's agent would resolve now
 // (`specs/Live-Upgrades.md` § Detecting a pending upgrade).
 pub mod binary_resolver;
+// What a running session's agent runs, for pending-upgrade detection
+// (`specs/Live-Upgrades.md` § Detecting a pending upgrade).
+pub mod agent_record;
 pub mod snapshot;
 
 // Output matchers for terminal line mapping

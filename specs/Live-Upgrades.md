@@ -876,8 +876,8 @@ Serves: LU-AREQ3, LU-AREQ4.
 
 At launch the runner records, in its manifest
 ([Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)),
-its own build identity and an `agent` object, additive to the manifest
-schema:
+its own build identity, and beside the manifest an `agent` record (the
+agent file below):
 
 - `software`: the agent, as its command name (`claude`, `codex`, `agy`, …);
 - `executable`: the agent executable the launch resolved, and
@@ -892,15 +892,44 @@ schema:
   override variable and its value when set, the real user home, and the
   `PATH`, as the launch had them.
 
-The executable is resolved by the **launcher**, not read from the runner's
-own command: the runner is often handed `ah` itself (`ah agent record … --
-ah claude …`), and the agent is resolved by the process it starts. The
-launcher resolves it as that process will, from the environment it will
-have (the launcher's, with the runner's `--env` overrides applied, the last
-of a repeated variable winning, case-insensitively on Windows), and hands it
-to the runner. A manifest without `agent` (a runner that predates it, or a
-launch that resolved no local executable) has no pending upgrade: nothing
-tells what its agent runs.
+The executable is resolved by the process that **launches the agent**, not
+read from the runner's own command, which is often `ah` itself (`ah agent
+record … -- ah claude --no-record …`). There the agent is resolved by that
+inner `ah <agent>`, through the table the daemon recomputes with, so it
+records what it resolved: the runner names the session's agent file in its
+child's environment (`AH_RUNNER_AGENT_FILE`: `{session_id}.agent.json` in
+the default manifest directory, wherever the manifest is, written 0600 on
+Unix), and
+the inner launch writes the `agent` object there once its executor has
+resolved the agent. The daemon finds it by the session id alone. When the
+runner's command is the agent itself (no inner launch: a command not named
+`ah` or `agent-harbor`), the runner records the file it spawns, with what a
+new launch would resolve from the same environment, before it spawns it.
+Either way the resolution inputs are the environment the agent is launched
+from: the runner's, with its `--env` overrides applied (the last of a
+repeated variable winning, case-insensitively on Windows). The runner creates the file empty, and only
+the first launch that finds it so writes it (a launch that resolves nothing
+writes a value no reader takes for a record): the agent and everything it
+starts inherit the variable, so a nested `ah` launch inside the session, or
+a re-run inside a local sandbox, would otherwise overwrite the session's
+record. The inner launch may be the runner's child or its grandchild (the
+runner's command supervisor forks it), so the claim, not the process tree,
+decides. A launch that records nothing (an agent in a devcontainer or VM),
+and a runner that spawns something other than `ah` and records nothing,
+close the claim the same way. The runners directory and its parent must be
+this user's and writable by no one else; under a parent like `/tmp`
+(`AH_SOCKET_DIR=/tmp`) the runner writes neither file, and logs why. A devcontainer or VM
+launch records nothing: its agent runs an executable this host's resolution
+does not see. A runner started inside a runner of the same session (whose
+environment already names that session's agent file) leaves the files to the
+outer one. A session without
+that file (a runner that predates it, or a launch that resolved no local
+executable) has no pending upgrade: nothing tells what its agent runs.
+
+Every recorded session's runner writes its manifest, at the default path of
+[Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)
+unless `--runner-manifest` names another, and removes it, with the agent
+file, when it exits.
 
 The daemon recomputes, whenever the activation store's current version
 changes and every 10 minutes, what a **new** launch of each running session's
@@ -922,11 +951,16 @@ A `home-switch` changes the profile directories those name.
 A session has an **upgrade pending** when a new launch would run another
 file: the canonical path a new launch resolves differs from the recorded
 `canonical_executable`, or it is the same path and its `identity` differs.
+A path under `/nix/store` never changes in place, so it is the same file
+whatever the store's own deduplication with hard links does to its
+inode. Elsewhere the inode counts: an npm package keeps a fixed
+modification time, so a reinstall of the same size changes only that.
 A Nix profile switch changes the store path behind the same profile link,
 so canonical paths are compared, not the paths as written. The pending
 state reads `claude 2.1.312 → 2.1.320`: the new version is the new
-executable's `--version`, probed as the launcher probes it, and the arrow is
-shown without it when the probe fails. A resolution that finds nothing (the
+executable's `--version`, probed as the launcher probes it, and a version
+that is not known (a probe that fails, a session that reported none) reads
+`?` (`pending agent 2.1.312→?`). A resolution that finds nothing (the
 agent was uninstalled) is not an upgrade, and leaves the session alone.
 
 An Agent Harbor update alone never restarts a running agent ([OD-14](#od-14-whether-an-agent-harbor-only-update-restarts-agents)): agents
@@ -1289,8 +1323,13 @@ Serves: LU-AREQ3, LU-AREQ6.
     opening it, so it neither creates nor locks anything there. A source it
     cannot read (the current pointer, the daemon's session list, a reference
     file) is reported on its own line, and the rest is still printed.
-  - The policy and the agent upgrade state come with LU-M6 (§ Agent
-    Upgrades); until then the line carries the runner build only.
+  - The policy is the one `[upgrades]` gives the session's agent (§ Policy),
+    and the upgrade state is `pending agent <from>→<to>` (§ Detecting a
+    pending upgrade), read from the agent file the session's runner keeps;
+    `-` when there is none. A configuration it cannot read is reported on a
+    `policy` line, and the policy reads `-`. The states that follow from a
+    policy acting (`waiting for checkpoint`, `upgrading`, `failed`) come with
+    the version transitions.
 - The WebUI's session list and session page show the same state as a badge;
   during `upgrading` the terminal panel shows the placeholder the viewers
   show.

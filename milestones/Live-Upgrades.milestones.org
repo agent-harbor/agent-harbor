@@ -344,13 +344,16 @@
         =resolve_agent_binary=), and the same resolution from given inputs
         for a daemon (=resolve_launch_executable=). Antigravity's entry is
         its launch's: =AH_ANTIGRAVITY_BINARY= as written, then =PATH=.
-      - [ ] The runner manifest's =agent= object, filled by the launcher
-        (the runner is often handed =ah= itself), with the file identity
-        that tells an in-place install; the manifest at its default path for
-        every recorded session (the launchers pass none today, so only tests
-        and package hooks get one); the daemon's recomputation (on a
-        current-version change and every 10 minutes); and the pending state
-        in =ah upgrade status= and the =UPGRADE= column.
+      - [X] The agent record (=ah_agents::agent_record=), with the file
+        identity that tells an in-place install, written by the launch that
+        resolves the agent (the inner =ah <agent>=, through
+        =AH_RUNNER_AGENT_FILE=) or by the runner when it spawns the agent
+        itself; every recorded session's manifest at its default path,
+        removed with the agent file when the runner exits; the policy and
+        =pending agent <from>→<to>= in =ah upgrade status=.
+      - [ ] The pending state on the daemon's session rows and in the
+        =UPGRADE= column (=--upgrade-pending=), with the daemon's
+        recomputation on a current-version change and every 10 minutes.
       - [X] =runner behind= (LU-M7, 6874e72a5).
     - [ ] =[upgrades]= configuration: =agent-policy= (=new-sessions=, the
       default, and =eager=) and =wait-for-background=. No runner policy: an

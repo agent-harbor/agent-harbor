@@ -2149,7 +2149,7 @@ async fn upgrade_status_reports_the_daemon_and_each_runner_against_the_installed
         has_line(
             "lu-status-behind\t",
             &old_root.display().to_string(),
-            "\trunner behind"
+            "\trunner behind\tnew-sessions\t-"
         ),
         "{stdout}"
     );
@@ -2157,7 +2157,7 @@ async fn upgrade_status_reports_the_daemon_and_each_runner_against_the_installed
         has_line(
             "lu-status-current\t",
             &new_root.display().to_string(),
-            "\tcurrent"
+            "\tcurrent\tnew-sessions\t-"
         ),
         "{stdout}"
     );
@@ -2485,5 +2485,102 @@ async fn upgrade_apply_hands_an_older_daemon_over_to_the_installed_version() -> 
     assert_eq!(read_pid_file(&env.pid_file)?.pid, successor.pid);
 
     let _ = unsafe { libc::kill(successor.pid as libc::pid_t, libc::SIGTERM) };
+    Ok(())
+}
+
+/// A pending agent upgrade in `ah upgrade status` (`specs/Live-Upgrades.md`
+/// § Detecting a pending upgrade, § Display) against a real daemon and
+/// runner: the session's runner names its agent file in the runners
+/// directory, the launch's record names the file a profile link resolved
+/// to, and once the link names a newer build the session reads `pending
+/// agent ?→<new version>` (the session reported no version) under the
+/// default policy; it reads `-` while the link still names the recorded file.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn upgrade_status_reports_a_pending_agent_upgrade() -> Result<()> {
+    let test_name = "upgrade_status_reports_a_pending_agent_upgrade";
+    let env = M3Env::new(test_name)?;
+    std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
+
+    let daemon = spawn_daemon(&env, "pending-agent", None, None, None)?;
+    wait_for_pid(&env, "pending-agent", None).await?;
+    let runner = spawn_runner(&env, "lu-pending-agent", "pending-agent")?;
+    wait_for_events(&env, "lu-pending-agent", 1).await?;
+
+    // The launch's record: the agent a profile link resolved to.
+    let home = env.root.join("home");
+    let profile_bin = env.root.join("profile-bin");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&profile_bin)?;
+    let old = env.root.join("store-claude-old");
+    let new = env.root.join("store-claude-new");
+    ah_test_process_tree::write_executable(&old, "#!/bin/sh\necho '2.1.312 (Claude Code)'\n")?;
+    ah_test_process_tree::write_executable(&new, "#!/bin/sh\necho '2.1.320 (Claude Code)'\n")?;
+    let link = profile_bin.join("claude");
+    std::os::unix::fs::symlink(&old, &link)?;
+    let record = ah_agents::agent_record::AgentRecord::resolve(
+        ah_domain_types::AgentSoftware::Claude,
+        ah_agents::agent_record::ResolutionInputs {
+            override_value: None,
+            home: Some(home.clone()),
+            path: Some(profile_bin.clone().into_os_string()),
+        },
+        None,
+    )
+    .context("a record of the old build")?;
+    let agent_file = env.runtime_dir.join("runners").join("lu-pending-agent.agent.json");
+    assert!(
+        agent_file.parent().is_some_and(Path::is_dir),
+        "the runner settled its runners directory"
+    );
+    record.write(&agent_file)?;
+
+    let status = |label: &'static str| {
+        let mut cmd = env.command();
+        cmd.args(["upgrade", "status"]).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let evidence_dir = env.evidence_dir.clone();
+        async move {
+            let output = cmd.output().await.context("running ah upgrade status")?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stdout.log")),
+                &output.stdout,
+            )?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stderr.log")),
+                &output.stderr,
+            )?;
+            anyhow::Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+    };
+    let row = |stdout: &str| {
+        stdout
+            .lines()
+            .find(|line| line.starts_with("lu-pending-agent\t"))
+            .map(str::to_string)
+    };
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let before = loop {
+        let stdout = status("upgrade-status-before").await?;
+        if let Some(row) = row(&stdout) {
+            break row;
+        }
+        if Instant::now() >= deadline {
+            bail!("the session was never listed: {stdout}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(before.ends_with("\tnew-sessions\t-"), "{before}");
+
+    std::fs::remove_file(&link)?;
+    std::os::unix::fs::symlink(&new, &link)?;
+    let after = row(&status("upgrade-status-after").await?).context("the session is listed")?;
+    assert!(
+        after.ends_with("\tnew-sessions\tpending agent ?→2.1.320"),
+        "{after}"
+    );
+
+    drop(runner);
+    daemon.stop().await;
     Ok(())
 }

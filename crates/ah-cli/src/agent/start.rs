@@ -8522,6 +8522,23 @@ impl AgentStartArgs {
                 agent_software.cli_arg()
             );
         };
+        // What this launch runs, for the runner that started it, so its daemon
+        // can tell when a newer executable is installed
+        // (`specs/Live-Upgrades.md` § Detecting a pending upgrade). Only when
+        // the runner named a file for it and this is its own child, and only
+        // for an agent on this host: a devcontainer or VM runs its own
+        // executable, which this host's resolution does not see. The version
+        // is the session's own.
+        if matches!(
+            self.execution_target(),
+            ExecutionTarget::Host | ExecutionTarget::LocalSandbox
+        ) {
+            ah_agents::agent_record::record_this_launch(agent_software, None);
+        } else {
+            // Nothing to record, but the claim is this launch's: no launch
+            // under it may take the session's file.
+            ah_agents::agent_record::decline_this_launch();
+        }
 
         // Check if this ACP launch explicitly requested direct local socket
         // forwarding. Recorded sessions usually inherit AH_TASK_MANAGER_SOCKET

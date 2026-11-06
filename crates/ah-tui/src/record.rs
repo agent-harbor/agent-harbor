@@ -6600,6 +6600,168 @@ impl RuntimeRootPinStatus {
     }
 }
 
+/// Removes the runner manifest and agent file this recorder placed at their
+/// default path when it exits (`specs/Live-Upgrades.md` § Detecting a pending
+/// upgrade). A manifest at a path `--runner-manifest` named is the caller's
+/// and is left.
+#[must_use]
+pub struct RunnerFilesGuard {
+    paths: Vec<PathBuf>,
+}
+
+impl Drop for RunnerFilesGuard {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            if let Err(error) = fs::remove_file(path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    warn!(path = %path.display(), %error, "could not remove a runner file");
+                }
+            }
+        }
+    }
+}
+
+/// The value the agent's environment gives `key`: the last `--env` entry
+/// that sets it (as the child's environment applies them in order),
+/// case-insensitively on Windows, else this process's own.
+fn child_env_value(args: &RecordArgs, key: &str) -> Option<std::ffi::OsString> {
+    let matches = |name: &str| {
+        if cfg!(windows) {
+            name.eq_ignore_ascii_case(key)
+        } else {
+            name == key
+        }
+    };
+    args.env_vars
+        .iter()
+        .rev()
+        .find_map(|entry| entry.split_once('=').filter(|(name, _)| matches(name)))
+        .map(|(_, value)| std::ffi::OsString::from(value))
+        .or_else(|| env::var_os(key))
+}
+
+/// Settle where this runner's manifest and agent file go, before either is
+/// written and before the agent starts (`specs/Live-Upgrades.md` § Detecting
+/// a pending upgrade, `specs/Daemon-Hot-Upgrades.md` § Session Runner
+/// Manifest):
+///
+/// - a recorded session (one with a session id) gets a manifest at the
+///   default path when `--runner-manifest` names none;
+/// - the session's agent file (in the runners directory, wherever the
+///   manifest is) is named in the child's environment
+///   ([`ah_agents::agent_record::AGENT_FILE_ENV`]), for the inner
+///   `ah <agent>` launch that resolves the agent;
+/// - when this runner spawns the agent itself (its command is not this `ah`),
+///   it records the agent from the environment the agent will have.
+///
+/// Idempotent: [`execute`] settles and then may hand its arguments to
+/// [`execute_with_passthrough_api`], which settles again.
+pub fn settle_runner_files(args: &mut RecordArgs) -> Option<RunnerFilesGuard> {
+    // Only a recorded session has a manifest and an agent file a daemon
+    // looks for: by its session id, in the runners directory.
+    let session_id = args.session_id.clone()?;
+    let dir = ah_core::task_manager_wire::runner_manifests_dir();
+    let default_manifest = dir.join(ah_core::task_manager_wire::runner_manifest_file_name(
+        &session_id,
+    ));
+    let agent_file = ah_core::task_manager_wire::runner_agent_file_for_manifest(&default_manifest);
+    let assignment = format!(
+        "{}={}",
+        ah_agents::agent_record::AGENT_FILE_ENV,
+        agent_file.display()
+    );
+    if args.env_vars.contains(&assignment) {
+        // Settled already, by the caller that handed these arguments on.
+        return None;
+    }
+    if env::var_os(ah_agents::agent_record::AGENT_FILE_ENV).as_deref()
+        == Some(agent_file.as_os_str())
+    {
+        // A runner nested inside this session's own runner: the files are
+        // the outer runner's, and stay so.
+        return None;
+    }
+    if let Err(error) = ah_agents::agent_record::create_owner_only_dir(&dir) {
+        warn!(dir = %dir.display(), %error, "could not create the runner manifest directory");
+        return None;
+    }
+    let mut placed = vec![agent_file.clone()];
+    if args.runner_manifest.is_none() {
+        placed.push(default_manifest.clone());
+        args.runner_manifest = Some(default_manifest);
+    }
+    // The claim the first launch in this runner's tree writes
+    // ([`ah_agents::agent_record::record_this_launch`]); this runner writes
+    // it itself when it spawns the agent.
+    if let Err(error) = ah_agents::agent_record::create_claim(&agent_file) {
+        warn!(path = %agent_file.display(), %error, "could not create the agent file");
+    }
+    args.env_vars.push(assignment);
+    record_directly_spawned_agent(args, &agent_file);
+    Some(RunnerFilesGuard { paths: placed })
+}
+
+/// When this runner's command is the agent itself rather than an inner
+/// `ah <agent>` launch, record the file it spawns, and what a new launch
+/// would resolve from the environment the agent will have.
+fn record_directly_spawned_agent(args: &RecordArgs, agent_file: &Path) {
+    let path = child_env_value(args, "PATH");
+    let spawned =
+        ah_agents::binary_resolver::resolve_command_path_in(&args.command, path.as_deref());
+    // An `ah` launcher (this executable, a wrapper or another build of it)
+    // starts the agent itself and claims the record there
+    // ([`ah_agents::agent_record::record_this_launch`]).
+    if let Some(spawned) = &spawned {
+        let named_ah = matches!(
+            spawned.file_name().and_then(OsStr::to_str),
+            Some("ah" | "ah.exe" | "agent-harbor" | "agent-harbor.exe")
+        );
+        let is_this_ah = match (spawned.canonicalize(), env::current_exe()) {
+            (Ok(spawned), Ok(exe)) => exe.canonicalize().is_ok_and(|exe| exe == spawned),
+            _ => false,
+        };
+        if named_ah || is_this_ah {
+            return;
+        }
+    }
+    let record = spawned.as_deref().and_then(|spawned| {
+        let software = args
+            .agent_software
+            .as_deref()
+            .and_then(|value| value.parse::<AgentSoftware>().ok())?;
+        let resolution = ah_agents::binary_resolver::launch_resolution(software)?;
+        let inputs = ah_agents::agent_record::ResolutionInputs {
+            override_value: child_env_value(args, resolution.override_env_var),
+            home: ah_core::resolve_real_user_home(),
+            path: path.clone(),
+        };
+        ah_agents::agent_record::AgentRecord::resolve_spawned(
+            software,
+            inputs,
+            Some(spawned),
+            args.agent_version.clone(),
+        )
+    });
+    let written = match record {
+        Some(record) => record
+            .write(agent_file)
+            .inspect_err(|error| {
+                warn!(path = %agent_file.display(), %error, "could not write the agent record");
+            })
+            .is_ok(),
+        None => false,
+    };
+    if !written {
+        // This runner spawns the agent and records nothing for it (no agent
+        // software, nothing that resolves): the claim is closed, so no `ah`
+        // the agent starts takes the session's file.
+        debug!("no local agent executable to record");
+        if let Err(error) = ah_agents::agent_record::close_claim(agent_file) {
+            warn!(path = %agent_file.display(), %error, "could not close the agent file");
+        }
+    }
+}
+
 fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -> Result<()> {
     let Some(path) = args.runner_manifest.as_ref() else {
         return Ok(());
@@ -6638,13 +6800,13 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
             "status": pin_status.as_manifest_status(),
             "reason": pin_status.manifest_reason(),
         },
+        "agent_file": args.session_id.as_deref().map(ah_core::task_manager_wire::runner_agent_file),
         "started_at_unix_ms": chrono::Utc::now().timestamp_millis(),
     });
 
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(&manifest)?)
-        .with_context(|| format!("writing temporary runner manifest {}", tmp.display()))?;
-    fs::rename(&tmp, path)
+    // Owner-only: the manifest names the session's command line, prompt
+    // included, and may sit in a shared `/tmp` fallback.
+    ah_agents::agent_record::write_owner_only(path, &serde_json::to_vec_pretty(&manifest)?)
         .with_context(|| format!("publishing runner manifest {}", path.display()))?;
     Ok(())
 }
@@ -8879,6 +9041,9 @@ async fn forward_passthrough_session_event(
 }
 
 pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
+    // Where the manifest and the agent file go, before anything is written
+    // or spawned; removed again when this runner exits.
+    let _runner_files = settle_runner_files(&mut args);
     // A nested recording never takes over its enclosing recorder's socket.
     let (session_socket, _own_session_socket) = claim_session_socket(args.session_socket.take())?;
     args.session_socket = session_socket;
@@ -10195,6 +10360,9 @@ mod recv_until_closed_tests {
 
 /// Execute the record command
 pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> {
+    // Where the manifest and the agent file go, before anything is written
+    // or spawned; removed again when this runner exits.
+    let _runner_files = settle_runner_files(&mut args);
     // Reject programmatically constructed invalid arguments before trace files,
     // manifests, terminal setup, sockets, or child processes are touched.
     let explicit_dimensions = explicit_recording_terminal_dimensions(args.cols, args.rows)?;
@@ -15438,6 +15606,162 @@ mod runner_manifest_tests {
         fn failure_hint(&self) -> String {
             format!("full test log: {}", self.path.display())
         }
+    }
+
+    /// A recorded session's runner gets its manifest at the default path,
+    /// names the agent file beside it in the child's environment once, and
+    /// removes both when it exits; an explicit manifest is the caller's and is
+    /// kept (`specs/Live-Upgrades.md` § Detecting a pending upgrade).
+    #[test]
+    fn a_recorded_session_settles_its_manifest_and_agent_file() {
+        let _env_lock = ENV_LOCK.lock().expect("env lock");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _socket_dir = EnvGuard::set("AH_SOCKET_DIR", dir.path());
+        // A `claude` the agent's environment would resolve, so that a runner
+        // that mistook its `ah` command for the agent would record one.
+        let home = dir.path().join("home");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        #[cfg(unix)]
+        ah_test_process_tree::write_executable(bin.join("claude"), "#!/bin/sh\n").unwrap();
+        let _home = EnvGuard::set("_AH_TEST_HOME", &home);
+        let path_env = format!("PATH={}", bin.display());
+        let mut args = RecordArgs::parse_from([
+            "record",
+            "--session-id",
+            "demo/session",
+            "--agent-software",
+            "claude",
+            "--env",
+            &path_env,
+            "--env",
+            "AH_CLAUDE_BINARY=",
+            std::env::current_exe().unwrap().to_str().unwrap(),
+        ]);
+        let given = args.env_vars.clone();
+        let guard = super::settle_runner_files(&mut args).expect("default-path files are placed");
+        let manifest = dir.path().join("runners").join("demo%2Fsession.json");
+        assert_eq!(args.runner_manifest.as_deref(), Some(manifest.as_path()));
+        let agent_file = dir.path().join("runners").join("demo%2Fsession.agent.json");
+        let assignment = format!("AH_RUNNER_AGENT_FILE={}", agent_file.display());
+        let settled = [given.clone(), vec![assignment.clone()]].concat();
+        assert_eq!(args.env_vars, settled);
+        // The command is this process's own executable, standing for `ah`:
+        // the inner launch records the agent, so the runner only creates the
+        // claim it will write.
+        assert_eq!(std::fs::metadata(&agent_file).unwrap().len(), 0);
+
+        assert!(
+            super::settle_runner_files(&mut args).is_none(),
+            "settled once"
+        );
+        assert_eq!(args.env_vars, settled);
+
+        // A runner nested inside this session's runner leaves its files be.
+        {
+            let _nested = EnvGuard::set("AH_RUNNER_AGENT_FILE", &agent_file);
+            let mut nested =
+                RecordArgs::parse_from(["record", "--session-id", "demo/session", "true"]);
+            assert!(super::settle_runner_files(&mut nested).is_none());
+            assert!(nested.runner_manifest.is_none() && nested.env_vars.is_empty());
+        }
+
+        write_runner_manifest(&args, &RuntimeRootPinStatus::NotConfigured).expect("manifest");
+        std::fs::write(&agent_file, b"{}").unwrap();
+        let written: Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest).unwrap()).unwrap();
+        assert_eq!(
+            written["agent_file"],
+            serde_json::json!(agent_file),
+            "{written:#}"
+        );
+        drop(guard);
+        assert!(
+            !manifest.exists() && !agent_file.exists(),
+            "removed on exit"
+        );
+
+        let explicit = dir.path().join("explicit.json");
+        let mut args = RecordArgs::parse_from([
+            "record",
+            "--session-id",
+            "s2",
+            "--runner-manifest",
+            explicit.to_str().unwrap(),
+            "true",
+        ]);
+        // The manifest stays where the caller named it; the agent file is the
+        // session's, in the runners directory, and the runner removes it.
+        let guard = super::settle_runner_files(&mut args).expect("the agent file is placed");
+        assert_eq!(args.runner_manifest.as_deref(), Some(explicit.as_path()));
+        let agent_file = dir.path().join("runners").join("s2.agent.json");
+        assert_eq!(
+            args.env_vars,
+            [format!("AH_RUNNER_AGENT_FILE={}", agent_file.display())]
+        );
+        // Its command (`true`) is not `ah` and names no agent: the runner
+        // records nothing and closes the claim, so no `ah` under it takes it.
+        assert_eq!(std::fs::read(&agent_file).unwrap(), b"{}\n");
+        std::fs::write(&explicit, b"{}").unwrap();
+        drop(guard);
+        assert!(explicit.exists() && !agent_file.exists());
+
+        let mut unrecorded = RecordArgs::parse_from(["record", "true"]);
+        assert!(super::settle_runner_files(&mut unrecorded).is_none());
+        assert!(unrecorded.runner_manifest.is_none() && unrecorded.env_vars.is_empty());
+    }
+
+    /// A runner whose command is the agent itself records it, resolved from
+    /// the environment the agent will have: the last `--env PATH=` wins.
+    #[cfg(unix)]
+    #[test]
+    fn a_runner_that_spawns_the_agent_records_it() {
+        let _env_lock = ENV_LOCK.lock().expect("env lock");
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _socket_dir = EnvGuard::set("AH_SOCKET_DIR", dir.path());
+        // No preferred directory of the real home may outrank the test's `PATH`.
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let _home = EnvGuard::set("_AH_TEST_HOME", &home);
+        let stale = dir.path().join("stale-bin");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let store = dir.path().join("store-claude");
+        ah_test_process_tree::write_executable(&store, "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink(&store, bin.join("claude")).unwrap();
+        ah_test_process_tree::write_executable(stale.join("claude"), "#!/bin/sh\n").unwrap();
+        let stale_path = format!("PATH={}", stale.display());
+        let path = format!("PATH={}", bin.display());
+        let mut args = RecordArgs::parse_from([
+            "record",
+            "--session-id",
+            "direct",
+            "--agent-software",
+            "claude",
+            "--agent-version",
+            "2.1.320",
+            "--env",
+            &stale_path,
+            "--env",
+            &path,
+            // Not the dev shell's override: the test's `PATH` decides.
+            "--env",
+            "AH_CLAUDE_BINARY=",
+            "claude",
+        ]);
+        let _guard = super::settle_runner_files(&mut args).expect("placed");
+        let record = ah_agents::agent_record::AgentRecord::read(
+            &dir.path().join("runners").join("direct.agent.json"),
+        )
+        .expect("the runner recorded the agent");
+        assert_eq!(record.canonical_executable, store.canonicalize().unwrap());
+        assert_eq!(record.version.as_deref(), Some("2.1.320"));
+        assert_eq!(
+            record.resolution.path.as_deref(),
+            Some(bin.display().to_string().as_str())
+        );
     }
 
     #[test]
