@@ -2819,11 +2819,26 @@ impl Server {
                     "/auth/password/session",
                     post(crate::webui_password::password_session),
                 )
+                // SETPW-AREQ2: the owner sets the WebUI password over the admin
+                // API (`ah server set-password --server`). Not tenant-exempt.
+                .route(
+                    "/auth/webui-password",
+                    axum::routing::put(crate::webui_password::set_password),
+                )
                 // Self-Hosted-Fleet §3.9 (step 2b): the passkey sign-in. The sign-in
                 // routes authenticate their own caller; enrolment needs a WebUI session.
                 .route(
                     "/auth/webui/sign-in",
                     get(crate::webui_passkey::sign_in_methods),
+                )
+                // WSIGN-AREQ3 and WSIGN-AREQ6: the browser's own session, its
+                // sign-out, and the sign-in counters. Not tenant-exempt: on a hub
+                // with REST authentication they need the session or a credential.
+                .route("/auth/webui/session", get(crate::webui_session::session))
+                .route("/auth/webui/sign-out", post(crate::webui_session::sign_out))
+                .route(
+                    "/auth/webui/sign-in/stats",
+                    get(crate::webui_session::sign_in_stats),
                 )
                 .route(
                     "/auth/passkey/sign-in/options",

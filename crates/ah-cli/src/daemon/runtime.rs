@@ -1461,6 +1461,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             // database (`ah server set-password` writes the same file).
             webui_password_path: Some(webui_password_path),
             webui_sign_in: crate::webui_sign_in::configured_webui_sign_in(webui_passkey_path),
+            // WSIGN-AREQ4, WSIGN-AREQ5: web session lifetimes and trusted proxies.
+            webui_session: crate::webui_sign_in::configured_webui_session(),
             // SDS9: the Apple Messages history adapter reads its foreign store
             // through this binary's `ah history read-apple-messages`, in a
             // process that never holds the history key.
