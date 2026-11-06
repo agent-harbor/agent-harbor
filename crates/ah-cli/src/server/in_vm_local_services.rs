@@ -4945,6 +4945,21 @@ impl LocalServices for InVmLocalServices {
         }
     }
 
+    /// Host mode's answer to `EndSession` (D8): nothing on disk is released.
+    /// The session's per-run state (its working-directory registration, its
+    /// AgentHarborFS branch handle, its recorder) is released when its agent
+    /// exits, and a run still going keeps it. Its workspace, its snapshots and
+    /// its recording are kept exactly as before `EndSession` existed: a host
+    /// that runs sessions itself never deletes a user's workspace when the
+    /// server says the session ended.
+    async fn end_session(&self, session_id: &str) -> Result<(), PullRpcError> {
+        debug!(
+            component = "in-vm-local-services",
+            session_id, "the server ended the session; host mode keeps its workspace"
+        );
+        Ok(())
+    }
+
     async fn get_session_diff(&self, session_id: &str) -> Result<SessionDiffPayload, PullRpcError> {
         // SC9: resolve the session's working directory. The map is
         // populated by `execute_agent`. A session that never ran on THIS

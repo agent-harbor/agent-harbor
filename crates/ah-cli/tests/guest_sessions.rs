@@ -319,6 +319,10 @@ fn samples(workspace: &str) -> Vec<PullRpcRequest> {
             session_id: s.clone(),
         },
         PullRpcRequest::ResumeAgent(sample_resume(&s)),
+        // Last: it ends the session's guest.
+        PullRpcRequest::EndSession {
+            session_id: s.clone(),
+        },
     ]
 }
 
@@ -380,12 +384,13 @@ fn verb_name(request: &PullRpcRequest) -> &'static str {
         | PullRpcRequest::Workspace { .. }
         | PullRpcRequest::ExecuteOperation(_)
         | PullRpcRequest::CancelOperation { .. }
-        | PullRpcRequest::ResumeAgent(_) => request.method_name(),
+        | PullRpcRequest::ResumeAgent(_)
+        | PullRpcRequest::EndSession { .. } => request.method_name(),
     }
 }
 
 /// How many variants [`verb_name`] lists.
-const VERB_COUNT: usize = 21;
+const VERB_COUNT: usize = 22;
 
 fn without_credentials(request: &PullRpcRequest) -> PullRpcRequest {
     let mut request = request.clone();
@@ -505,7 +510,146 @@ async fn guest_session_forwards_every_session_scoped_verb() {
         matches!(&response, PullRpcResponse::Error(e) if e.code == GUEST_SESSION_NOT_FOUND_CODE),
         "{response:?}"
     );
-    guest_router.teardown_session(SESSION, "test end").await.expect("teardown");
+    // The last sample, EndSession, ended the guest.
+    assert!(guest_router.live_sessions().await.is_empty());
+}
+
+/// Launch `session_id`'s guest through the dispatcher.
+async fn launch(services: &RetainingLocalServices, session_id: &str, workspace: &std::path::Path) {
+    let response = dispatch(
+        services,
+        PullRpcRequest::ExecuteAgent {
+            session_id: Some(session_id.to_string()),
+            agent: "sh".to_string(),
+            prompt: Some("true".to_string()),
+            cwd: Some(workspace.display().to_string()),
+            model: None,
+            acp_agent_cmd: None,
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: Vec::new(),
+            credential_env: Vec::new(),
+            credential_reference: None,
+            credential_projection: None,
+            output_files: Vec::new(),
+            prompt_snapshot: None,
+        },
+    )
+    .await;
+    assert!(
+        matches!(&response, PullRpcResponse::Error(e) if e.code == "served_by_the_guest"),
+        "{response:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn end_session_tears_down_the_guest() {
+    let mut log = FailureLog::new("guest-sessions", "end-session-tears-down");
+    let guests = tempfile::tempdir().expect("guests");
+    let provisioner = FakeGuestProvisioner::local(guests.path(), env!("CARGO_BIN_EXE_ah"));
+    let guest_dir = provisioner.guest_dir(SESSION);
+    let workspace = provisioner.layout(SESSION).workspaces().join("repo");
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let guest_router = router(
+        guests.path(),
+        seen.clone(),
+        Arc::new(Tripwire::default()),
+        provisioner,
+    )
+    .await;
+    let services = RetainingLocalServices::new(
+        guest_router.clone(),
+        Arc::new(AgentResultRetention::new(RetentionPolicy::default())),
+    );
+    launch(&services, SESSION, &workspace).await;
+    assert!(
+        guest_dir.exists(),
+        "the guest exists while its session runs"
+    );
+
+    let ended = dispatch(
+        &services,
+        PullRpcRequest::EndSession {
+            session_id: SESSION.to_string(),
+        },
+    )
+    .await;
+    log.note(&format!(
+        "end: {ended:?}; guest saw {:?}",
+        seen.lock().unwrap().requests
+    ));
+    assert_eq!(ended, PullRpcResponse::Ack, "log: {}", log.path().display());
+    assert!(
+        !guest_dir.exists(),
+        "the guest, its disk and its key are gone"
+    );
+    assert!(guest_router.live_sessions().await.is_empty());
+    assert!(
+        matches!(
+            seen.lock().unwrap().requests.last(),
+            Some(GuestRequest::Shutdown)
+        ),
+        "the runner was asked to stop"
+    );
+    // A redelivered EndSession is no error, and the session is not served again.
+    assert_eq!(
+        dispatch(
+            &services,
+            PullRpcRequest::EndSession {
+                session_id: SESSION.to_string()
+            }
+        )
+        .await,
+        PullRpcResponse::Ack
+    );
+    let after = dispatch(
+        &services,
+        PullRpcRequest::GetSessionDiff {
+            session_id: SESSION.to_string(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&after, PullRpcResponse::Error(e) if e.code == GUEST_SESSION_NOT_FOUND_CODE),
+        "{after:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_past_its_deadline_is_torn_down_without_end_session() {
+    let mut log = FailureLog::new("guest-sessions", "deadline-backstop");
+    let guests = tempfile::tempdir().expect("guests");
+    let provisioner = FakeGuestProvisioner::local(guests.path(), env!("CARGO_BIN_EXE_ah"));
+    let guest_dir = provisioner.guest_dir(SESSION);
+    let workspace = provisioner.layout(SESSION).workspaces().join("repo");
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let config = GuestRuntimeConfig {
+        max_session_lifetime: Duration::from_secs(2),
+        ..GuestRuntimeConfig::default()
+    };
+    let mut options = GuestSessionOptions::without_runtime(config);
+    options.provisioner = Some(Arc::new(provisioner));
+    options.transports = Arc::new(RecordingFactory(seen.clone()));
+    options.host = Arc::new(Tripwire::default());
+    options.deadline_sweep_interval = Duration::from_millis(200);
+    let guest_router = GuestSessionServices::start(options).await;
+    let services = RetainingLocalServices::new(
+        guest_router.clone(),
+        Arc::new(AgentResultRetention::new(RetentionPolicy::default())),
+    );
+    launch(&services, SESSION, &workspace).await;
+    assert!(guest_dir.exists());
+    let started = std::time::Instant::now();
+    while guest_dir.exists() && started.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    log.note(&format!("gone after {:?}", started.elapsed()));
+    assert!(
+        !guest_dir.exists(),
+        "no EndSession came, and the deadline ended the guest; log: {}",
+        log.path().display()
+    );
+    assert!(guest_router.live_sessions().await.is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

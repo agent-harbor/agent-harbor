@@ -40,10 +40,10 @@
 //! (`guest_runtime_unavailable`) and reports `bare`. It never falls back to
 //! running a session on the host.
 //!
-//! **A guest ends** once its deadline passes (D5,
-//! [`GuestSessionServices::sweep_deadlines_once`]); the server's explicit end
-//! of a session (`EndSession`, D8) arrives in the next stage of Batch K2c-1.
-//! An idle-linger timer is not the mechanism.
+//! **A guest ends** when the server says its session ended (`EndSession`, D8:
+//! the router tears it down), or, as a backstop, once its deadline passes
+//! (D5, [`GuestSessionServices::sweep_deadlines_once`]). An idle-linger timer
+//! is not the mechanism.
 //!
 //! **No shared filesystem between guests (D9).** Each guest is its own
 //! machine: nothing here assumes two sessions on one host see each other's
@@ -106,6 +106,8 @@ pub fn guest_route(request: &PullRpcRequest) -> GuestRoute {
         | PullRpcRequest::Workspace { .. } => GuestRoute::Forward,
         PullRpcRequest::Heartbeat { .. }
         | PullRpcRequest::Goodbye { .. }
+        // The host tears the session's guest down (D8).
+        | PullRpcRequest::EndSession { .. }
         // Answered by the retention wrapper on the host; the router forwards
         // it to the guest only to rejoin a launch whose SSH session dropped.
         | PullRpcRequest::AwaitAgentResult { .. } => GuestRoute::Host,
@@ -968,5 +970,10 @@ impl LocalServices for GuestSessionServices {
         _request: ah_executor_control_proto::ResumeAgentRequest,
     ) -> Result<ah_executor_control_proto::ResumeAgentPayload, PullRpcError> {
         Err(unsupported("resume_agent"))
+    }
+
+    /// The session ended on the server (D8): destroy its guest.
+    async fn end_session(&self, session_id: &str) -> Result<(), PullRpcError> {
+        self.teardown_session(session_id, "the server ended the session").await
     }
 }

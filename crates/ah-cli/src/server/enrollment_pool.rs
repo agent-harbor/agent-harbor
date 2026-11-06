@@ -2475,7 +2475,29 @@ async fn advertised_features(
     let session_shape = crate::server::guest_sessions::advertised_session_shape(None).to_feature();
     features.retain(|f| f.name != session_shape.name);
     features.push(session_shape);
+    // This executor understands `EndSession` (D8), so the gateway delivers it
+    // the end of every session placed here. A protocol capability, appended
+    // after the manifest merge like the shape.
+    let session_end = session_end_feature();
+    features.retain(|f| f.name != session_end.name);
+    features.push(session_end);
     features
+}
+
+/// The `sessions.end` feature (Executor-Enrollment §6.8, Batch K2c-1): this
+/// executor understands `EndSession`.
+pub fn session_end_feature() -> ah_domain_types::executor_features::FeatureDescriptor {
+    use ah_domain_types::executor_features::{
+        FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,
+    };
+    FeatureDescriptor {
+        name: FeatureName::new(ah_executor_control_proto::SESSION_END_FEATURE)
+            .expect("sessions.end is a valid feature name"),
+        version: ah_executor_control_proto::SESSION_END_FEATURE_VERSION.to_string(),
+        attributes: std::collections::BTreeMap::new(),
+        scope: FeatureScope::SystemWide,
+        health: FeatureHealth::Available,
+    }
 }
 
 /// The runner of task operations' programs for `entry`'s organization, with
