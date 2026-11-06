@@ -862,6 +862,8 @@ After using the page on the real fleet the operator called it "very user-unfrien
         - **Tests**: the snapshot model round-trips (feeding its snapshot to a fresh terminal reproduces screen, cursor and modes); the hub keeps it across recorder reconnects (resent bytes skipped, a gap rebuilt from `recording.ahr`); the WebSocket serves `hello` + snapshot to a follower that attaches after the start of the stream has left the in-memory backlog, and `mode=auto` grants read-only to a role without `executor.attach_terminal`; unit tests for the panel (hello, focus, default view and its memory); and a headless-browser test against a real daemon and a real session that renders a screen painted before the backlog's horizon, types into it, and pastes with bracketed paste.
       - **Click-to-open in the terminal**: File paths in the xterm.js buffer are linkified from the executor's source map, which arrives as ordinary session events on the existing `GET /api/v1/sessions/{id}/events` stream (`RecAgentEvent` link-span records) and is overlaid on the terminal grid by `anchor_byte` — the same correlation snapshot indicators use, no new PTY frame. Clicking opens in the files/diff sidebar via the same map-driven logic as activity-text links (see [`Click-To-Open-File.md`](Click-To-Open-File.md)).
       - **Smart links** (operator decision 2026-11-05, R24: _"Smart processing of the terminal output in the WebUI such that certain things like session identifiers and file paths are automatically turned into clickable links. File paths are loaded in the sidebar. Session names switch to other sessions."_): beyond the executor spans above, the panel recognizes session ids (UUIDs and short ids of 8 or more characters), session names the hub knows (`description`, `@<label>`, `<host>:<label>`), file paths with `:line[:col]`, and `http(s)` URLs in its own buffer through an xterm.js link provider, never by rewriting the byte stream. A token links only once it resolves: sessions against the hub's session list, paths through the executor span, then `resolve-path`, then a file-metadata check. A file opens in the files sidebar at its line, a session switches the page by a client-side route change (warmed on hover, TDP-AREQ1 and TDP-AREQ14), a URL opens in a new tab. Links are underlined with a tooltip naming the action, reachable from the keyboard (Ctrl+Shift+L, **Links…**), followed by read-only viewers too, and correct across wrapped rows and the alternate screen. Requirements TLINK-AREQ1 to TLINK-AREQ8: [WebUI-Terminal-Links.md](WebUI-Terminal-Links.md).
+||||||| parent of ac762bf01bd (feat(webui): spec and predictor core for live-terminal local echo)
+      - **Predictive local echo (planned)**: Over a slow link, printable keystrokes are drawn dim at once and reconciled with the server's echo. Adaptive by measured round trip, on by default, toggleable per viewer, and off in read-only views. See [Live Terminal: Predictive Local Echo](#live-terminal-predictive-local-echo-planned) (LECHO-AREQ1..7).
     - **Event Timeline**: Scrollable, time-travel-enabled activity stream
       - **Event Types**: Thinking events, tool usage, file edits, status updates
       - **Fidelity (authoritative requirements AFID-AREQ1–7, `[status:proposed]`, operator request R19, 2026-11-05)**: the timeline preserves every fact the third-party agent's native TUI shows for each state (header, user prompt, thinking, status line, tool calls with full arguments, full tool output behind an expand, edits with their diff hunks, sub-agents as attributed cards with their nested events and a working drill-down, questions with option descriptions/previews/recommended flag, permission prompts, errors, compaction, plan mode, todos, cost/context, idle) in at least the native detail, in native order, with true attribution, no silent truncation, and truthful indicators. Plan, todo, error and status events produce cards. Tests assert a per-state checklist derived from the native screen, not the last accepted output. Full text: [Activity-View-Fidelity.md](Activity-View-Fidelity.md).
@@ -1405,6 +1407,89 @@ A compact filter bar sits between draft cards and existing task cards:
   Route-level tests assert that tenant-lifecycle, fleet, and host-management routes/controls are
   absent from the customer WebUI and that their APIs reject customer tokens.
 
+#### Live Terminal: Predictive Local Echo (PLANNED)
+
+> **Status:** ☐ Planned. Implementation: [Webui-Predictive-Local-Echo.milestones.org](../milestones/Webui-Predictive-Local-Echo.milestones.org).
+> Design reference: VS Code's terminal typeahead (MIT, microsoft/vscode `src/vs/workbench/contrib/terminalContrib/typeAhead/`).
+> Mosh's prediction engine (GPL-3.0) is a design reference only; no code is used.
+
+Over a remote link, the live terminal (above) shows a typed character only after the
+round trip to the agent's echo. This section adds predictive local echo: the panel draws
+printable keystrokes at once, dim, and then reconciles them with the server's output.
+
+**Decision record.** Operator, 2026-11-06, relayed by the fleet manager `agent-upgrades`:
+"I've been using mosh with the agent's TUIs and it's mostly fine. Let's adopt the VS Code
+solution. We can make it a toggle in the configuration (on by default)."
+
+##### LECHO-AREQ1 — Typed characters appear before the server echoes them
+
+- **Outcome:** on a high-latency link, a viewer sees each printable character they type
+  appear in the live terminal without waiting for the agent's echo.
+- **Rationale:** the operator has used mosh's prediction with agent TUIs and found it "mostly
+  fine"; the adopted design is VS Code's.
+- **Observed:** with injected echo latency, the glyph is written at keystroke time, and the
+  server's echo later confirms it (milestone M1, `predicts-at-keystroke-time`).
+
+##### LECHO-AREQ2 — On by default, configurable, and toggleable per viewer
+
+- **Outcome:** local echo is on for every viewer unless the configuration key
+  `terminal-local-echo` ([Configuration.md](Configuration.md#keys)) is `false`, or the viewer
+  turns it off in the panel. The per-viewer toggle is local to that browser and changes
+  nothing for other viewers or for the agent.
+- **Decision record:** operator, 2026-11-06, "We can make it a toggle in the configuration (on by default)."
+- **Observed:** the default is `true`, and a toggled-off panel writes no prediction
+  (milestone M2, `config-default-on`, `viewer-toggle-off`).
+
+##### LECHO-AREQ3 — Predictions appear only when the link is slow
+
+- **Outcome:** predictions are shown only while the measured round trip (keystroke to its
+  echo) is at or above the threshold. Below it, the viewer sees the server's output alone.
+  The feature turns on and off by measured round trip, so no setting has to be tuned by hand.
+- **Observed:** with an echo under the threshold, nothing is predicted; over it, predictions
+  are shown (milestone M1, `no-prediction-under-threshold`, `enables-over-threshold`).
+
+##### LECHO-AREQ4 — The server's output is the record
+
+- **Outcome:** after any server output, the grid the viewer sees equals what it would show
+  without predictions. A wrong prediction is removed at the first server output that
+  disagrees with it. Predictions are never sent to the agent; only the keystroke is.
+- **Observed:** the injected-latency harness ends with the grid equal to the echoed text at
+  every latency, and a mispredicted character is rolled back (milestone M1,
+  `rolls-back-on-mismatch`, `grid-equals-echo`).
+
+##### LECHO-AREQ5 — Predicted text is drawn dim
+
+- **Outcome:** a predicted character is drawn in a faint style (SGR 2), so the viewer can tell
+  it from confirmed output.
+- **Observed:** a prediction is written as `ESC[2m` + text + `ESC[22m` (milestone M1, `dim-style`).
+
+##### LECHO-AREQ6 — It never predicts where the echo cannot be trusted
+
+- **Outcome:**
+  - no prediction in a read-only or observer view, a recorded replay, or an ended session;
+  - none while the program is on the alternate screen;
+  - none after repeated misses, which suspend predictions for a while. Agent TUIs such as
+    Claude Code and Codex redraw their own input box, and predictions against that redraw
+    are wrong.
+- **Observed:** each case has a unit test; the real-agent fixtures are milestone M3.
+
+##### LECHO-AREQ7 — The borrowed design is credited
+
+- **Outcome:** the implementation derives from VS Code's MIT-licensed typeahead. Its
+  copyright and licence notice stay in the source. No code from mosh (GPL-3.0) is copied.
+- **Rationale:** this workspace is AGPL-3.0-only; the design can be reused with attribution,
+  and the GPL code cannot be copied into it.
+- **Observed:** the notice is present in `webui/shared/src/lib/terminal-local-echo.ts`.
+
+##### Open questions (for the developer)
+
+1. **How the browser learns `terminal-local-echo`.** The key lives in the agent's
+   configuration; a browser has no access to it. The panel's default is on either way. The
+   served-settings path is to be confirmed before M2.
+2. **Threshold values.** The predictor uses 30 ms on and 15 ms off (VS Code's default,
+   with its half-threshold hysteresis). Mosh's SRTT trigger is 30 ms on and 20 ms off. Confirm
+   or choose.
+
 #### Scheduled Tasks View (PLANNED)
 
 The Scheduled Tasks view is a sibling of the regular task feed,
@@ -1592,6 +1677,111 @@ hosted sign-in is on, otherwise the password form `/auth/password`. It is
 never an empty page. The page shows no internal data, so it needs no session.
 This does not decide the proposed sign-in gate above: a `401` on an internal
 page still does not redirect.
+
+### WSIGN-AREQ2: The sign-in pages look like Agent Harbor, and offer "Keep me signed in" `[status:proposed]`
+
+Operator decision, 2026-11-06 (ledger R31): the login page is designed to
+match the rest of Agent Harbor, and it offers a "Keep me signed in" option. The
+visual design is the WebUI page owner's (this requirement); the flow, the
+session and its lifetime belong to the hub's sign-in work (webui-term,
+[Self-Hosted-Fleet.md §3.9](Self-Hosted-Fleet.md#39-browser-access-to-the-hubs-webui-optional)).
+Today the OSS pages (`/auth/password`, `/auth/passkey`) are unstyled forms
+(a bare `<main>` with browser-default controls), so a signed-out visitor sees
+the one page that looks nothing like the product.
+
+- _Design:_ one shared View, `SignInShell`, used by every sign-in page of the
+  WebUI (`/auth/password`, `/auth/passkey`, and the device page; the hosted
+  platform's `/auth/login` page adopts it when its owner chooses, it is a
+  different repo). It is a page with no navigation, no page title or
+  placeholder of the page asked for (WSIGN-AREQ1, PLCS-AREQ1), so it carries
+  nothing from the app shell except the look:
+  - the page background and a centred card on the app's surface tokens
+    (`bg-surface-page`, card `bg-surface-card`, `border-bdr`, the same radius and
+    shadow as the dashboard cards), dark and light with the app's theme, 24 rem
+    wide at most, 16 px gutter on a phone;
+  - the Agent Harbor mark and name above the form, the heading ("Sign in") and
+    one line of context ("to the Agent Harbor hub", the hub's assigned name when
+    it has one);
+  - the fields on the app's input style (the one the dashboard's draft card
+    uses): visible label, 40 px tall, brand-cyan focus ring, `autocomplete`
+    and `inputmode` set, the password field with a show/hide toggle that is
+    a button with an accessible name;
+  - one primary button (brand cyan, full width) that shows a busy state while
+    the request is in flight and cannot be pressed twice;
+  - messages (a wrong or throttled password, an unreachable hub, the plain-HTTP
+    warning, the "this hub signs in with a passkey" notice) in a status region
+    with the app's error and warning colours and an icon, never colour alone;
+    `role="alert"` as today. The texts stay as `password-sign-in` and
+    `passkey-sign-in` produce them: this requirement changes the look, not
+    what is said or revealed (neither answer names any state of the hub);
+  - the alternative method as a secondary link under the form ("Use a passkey
+    instead" / "Use a password instead") only when the hub offers it;
+  - keyboard: Tab order label, field, toggle, checkbox, button; Enter submits;
+    focus starts in the first field; no animation beyond the focus ring and the
+    busy state (R26: nothing infinite).
+- _Keep me signed in:_ a checkbox under the password (and on the passkey page),
+  labelled "Keep me signed in on this device" with the hint "Not for shared
+  computers" and **unchecked by default**. Checked, the request carries
+  `keepSignedIn: true`; the hub then issues the longer-lived session (the
+  lifetime and whether it slides are the hub's, requirement and number in
+  Self-Hosted-Fleet.md §3.9, owned by webui-term: the page states no number).
+  When both factors are required the choice is made on the password step and the
+  ticket carries it to the passkey step, so it is asked once. The page stores
+  nothing about the choice (no `localStorage`, no cookie of its own): the next
+  visit starts unchecked. A hub that does not know the field ignores it, and the
+  page works unchanged. The checkbox is shown on a plain-HTTP non-localhost
+  origin too, next to the existing warning, which stays.
+- _Storybook and tests first:_ stories for the password form (default, busy,
+  wrong password, throttled, unreachable, plain-HTTP warning, passkey-only
+  notice, both factors with the passkey prompt, phone width, light and dark);
+  component tests for the keyboard contract, the busy state, the checkbox
+  default and that `keepSignedIn` is sent only when it is checked; a visual
+  regression baseline per theme; the existing sign-in tests
+  (`auth-pages.test.tsx`, `login-transport-flow.test.tsx`) keep passing
+  unchanged, which is how this proves it changed no behaviour. A Playwright
+  test against a real hub signs in with the box checked and asserts the
+  request body; whether the session outlives the browser is webui-term's test.
+- _Not in scope:_ the sign-in flow, the cookie, the server (webui-term); the
+  hosted platform's `LoginPage` (the platform repo; it can adopt `SignInShell`);
+  a "Forgot password" flow (the hub sets passwords with `ah server set-password`,
+  and the page's copy says so when the hub has none).
+
+### WSID-AREQ1: A session shows its `<host>:<name>` handle, the one agents quote `[status:proposed]`
+
+Operator decision, 2026-11-06 (ledger R32): the WebUI shows the tmux
+`host:window` slug as the session's identifier, the same string agents quote in
+terminal output. The handle itself (its grammar, its uniqueness, its
+resolution from terminal output) belongs to hub-session-identity and
+webui-term-links; this requirement is only how the WebUI shows it.
+
+- _Source:_ the page never builds a handle. It shows the string the server sends
+  on the session record as `handle` (`<host>:<name>`, for example
+  `nixos-ci-bare-001:webui-pageperf`), exactly as sent, character for
+  character: no trimming of the host, no case change. A session without one (an
+  older server, a session with no terminal) shows no handle and no placeholder;
+  the page does not fall back to the raw session id as a "handle".
+- _Task details page:_ the handle is a monospace chip in the header's info row,
+  next to the agent label, with a copy button ("Copy handle", `aria-label`
+  naming the handle) and the full handle as its text, never truncated in the
+  middle (on a phone the info row wraps, TDP-AREQ9). The page title and the
+  breadcrumb's current segment stay as they are.
+- _Session list and cards:_ the sidebar's session rows and the dashboard's
+  session cards show the handle as a second, muted monospace line under the
+  title (cards: in the meta line); a long handle truncates at its end with the
+  whole handle in the `title` attribute.
+- _Search:_ the sidebar search matches the handle (a substring of
+  `host:name`, or the `handle:` filter of the history query), so a handle
+  copied from terminal output finds its session.
+- _Test:_ `wsid_areq1_displayed_handle_equals_the_tmux_slug`. Unit/component
+  level: for a fixture whose `handle` is `host:name` the chip, the list row and
+  the card each render that exact text, and a session without `handle` renders
+  none of the three. End to end (real daemon, as in
+  `e2e_task_details_terminal_view.spec.ts`): start a session, read the tmux
+  window name the daemon created (`tmux list-windows -F '#{window_name}'` on
+  the host, joined to the host name as hub-session-identity defines it) and
+  assert the chip's text equals it.
+- _Depends on:_ the `handle` field of the session record (hub-session-identity
+  owns it; field name proposed here, to be confirmed in its spec).
 
 ### Health Page (Electron only) `(proposed)`
 

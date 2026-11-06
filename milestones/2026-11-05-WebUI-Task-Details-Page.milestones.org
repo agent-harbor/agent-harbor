@@ -203,6 +203,18 @@
       description: Route over fake services: the next page is in the DOM hidden, inert and aria-hidden; choosing Next flips the same elements and makes no REST call; a warm page does not answer Escape (the one window shortcut asserted; Ctrl+M and the priority keys are gated the same way but not yet asserted) and records no seen mark. Focus and keystrokes of a warm terminal are asserted in the next entry
       status: passing
       file: webui/app/src/pages/__tests__/task-details-warm-next.test.tsx
+    - test_name: tdp_areq1_a_page_that_throws_once_is_built_again_and_never_reaches_the_app_boundary
+      description: A page whose data layer throws while rendering is built again once by itself and the app's boundary is never reached; a page that keeps throwing shows its own Try again
+      status: passing
+      file: webui/app/src/pages/__tests__/task-details-swap-stress.test.tsx
+    - test_name: tdp_areq1_rapid_next_through_a_dozen_items_never_reaches_the_error_boundary
+      description: Rapid Next, Prev back and forth, an item vanishing between preload and click, and Next pressed straight after a cold load, through the real router, never throw
+      status: passing
+      file: webui/app/src/pages/__tests__/task-details-swap-stress.test.tsx
+    - test_name: present_accessor_never_goes_stale
+      description: Present's accessor answers the last present value where a plain Show's throws, and its child is still disposed
+      status: passing
+      file: webui/app/src/lib/__tests__/Present.test.tsx
     - test_name: tdp_areq1_warm_terminal_drops_keystrokes_takes_no_focus_and_is_upgraded_in_place
       description: A warm terminal is attached (a socket exists) but forwards no keystroke and takes no focus; showing it enables both on the same terminal and socket (no second terminal, no second socket)
       status: passing
