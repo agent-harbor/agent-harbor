@@ -41,26 +41,39 @@ export type ListReadResult<T> =
 
 export interface SessionListStore<T> {
   state: Accessor<SessionListState<T>>;
-  /** Reads the list with `params`; resolves when a read started after this call ends. */
-  refresh(params: Record<string, string>): Promise<void>;
+  /**
+   * Reads the list with `params`; resolves when a read started after this call ends.
+   * With `maxAgeMs`, a list that was read successfully with the same `params` less than
+   * that long ago is kept as it is and nothing is requested: Next and Prev re-show a page,
+   * they are not a reason to spend the hub's hourly read budget again (a hub that counts
+   * reads refused every further one, 2026-11-06). A failed read never counts as fresh.
+   */
+  refresh(params: Record<string, string>, options?: { maxAgeMs?: number }): Promise<void>;
 }
 
 /** Creates a store whose list is read by `read`. */
 export function createSessionListStore<T>(
   read: (params: Record<string, string>) => Promise<ListReadResult<T>>,
+  now: () => number = Date.now,
 ): SessionListStore<T> {
   const [state, setState] = createSignal<SessionListState<T>>(initialListState<T>());
   let latestParams: Record<string, string> = {};
+  /** The query of the last successful read and when it finished. */
+  let lastGood: { key: string; at: number } | null = null;
+  const keyOf = (params: Record<string, string>) =>
+    JSON.stringify(Object.entries(params).sort(([a], [b]) => a.localeCompare(b)));
 
   const flight = new SingleFlight(async () => {
     setState(current => startRefresh(current));
     let result: ListReadResult<T>;
+    const readParams = latestParams;
     try {
-      result = await read(latestParams);
+      result = await read(readParams);
     } catch (error) {
       // A read that throws is a failed read, never an empty list.
       result = { ok: false, error };
     }
+    lastGood = result.ok ? { key: keyOf(readParams), at: now() } : null;
     setState(current =>
       result.ok ? applySuccess(current, result.items) : applyFailure(current, result.error),
     );
@@ -68,7 +81,15 @@ export function createSessionListStore<T>(
 
   return {
     state,
-    refresh(params) {
+    refresh(params, options) {
+      if (
+        options?.maxAgeMs !== undefined &&
+        lastGood !== null &&
+        lastGood.key === keyOf(params) &&
+        now() - lastGood.at < options.maxAgeMs
+      ) {
+        return Promise.resolve();
+      }
       latestParams = params;
       return flight.request();
     },

@@ -344,7 +344,7 @@ fn darwin_process(pid: libc::pid_t) -> Option<DarwinProcess> {
             size,
         )
     };
-    (written == size).then(|| DarwinProcess {
+    (written == size).then_some(DarwinProcess {
         start_time: info.pbi_start_tvsec,
         pgid: info.pbi_pgid as libc::pid_t,
         zombie: info.pbi_status == libc::SZOMB,
