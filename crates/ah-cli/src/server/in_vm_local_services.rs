@@ -262,7 +262,7 @@ pub struct InVmLocalServices {
     /// session being uploaded, instead of a REST credential from the
     /// environment (`AH_REST_TOKEN` / `AH_REST_BEARER`).
     pub recording_credentials:
-        Option<crate::server::recording_credentials::FleetRecordingCredentials>,
+        Option<Arc<dyn crate::server::recording_credentials::RecordingCredentialSource>>,
     /// The hosted workspace verb's state: per-file write locks and this
     /// executor's AgentHarborFS snapshot service
     /// ([`crate::server::executor_workspace`]). Shared by every clone, so the
@@ -436,9 +436,9 @@ impl InVmLocalServices {
     /// ([`Self::recording_credentials`]).
     pub fn with_recording_credentials(
         mut self,
-        credentials: crate::server::recording_credentials::FleetRecordingCredentials,
+        credentials: impl crate::server::recording_credentials::RecordingCredentialSource + 'static,
     ) -> Self {
-        self.recording_credentials = Some(credentials);
+        self.recording_credentials = Some(Arc::new(credentials));
         self
     }
 
@@ -4892,7 +4892,7 @@ impl LocalServices for InVmLocalServices {
         let context = crate::server::archived_resume_executor::ExecutorResumeContext {
             executor: &executor,
             server_url: self.server_url.as_deref(),
-            credentials: self.recording_credentials.as_ref(),
+            credentials: self.recording_credentials.as_deref(),
             check_cwd: &check_cwd,
             runs_as_daemon: &runs_as_daemon,
         };
@@ -5620,7 +5620,8 @@ impl LocalServices for InVmLocalServices {
                     Some(credentials) => {
                         let credential = credentials.for_session(&session_id);
                         let initial = credential.initial().await;
-                        AhrUploader::new_with_renewal(url, recordings_root, initial, credential)
+                        let renewal: Arc<dyn ah_rest_client::CredentialRenewal> = credential;
+                        AhrUploader::new_with_renewal(url, recordings_root, initial, renewal)
                     }
                     None => AhrUploader::new(url, recordings_root),
                 };
