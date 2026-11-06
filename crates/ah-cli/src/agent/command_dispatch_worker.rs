@@ -551,6 +551,11 @@ async fn deliver(
                 // would run the agent whenever the owner happened to end, long
                 // after the caller was told it was refused; the caller asks
                 // again instead.
+                // A guest-mode host's refusals (Batch K2c) are its configuration's
+                // answer: a redelivery is refused the same way.
+                code if ah_executor_control_proto::guest::TERMINAL_GUEST_CODES.contains(&code) => {
+                    ErrorClass::Terminal
+                }
                 code if code == ah_executor_control_proto::RESUME_AGENT_UNAVAILABLE_CODE
                     || code == ah_executor_control_proto::RESUME_SOURCE_REFUSED_CODE
                     || code == ah_executor_control_proto::RESUME_SOURCE_UNUSABLE_CODE
