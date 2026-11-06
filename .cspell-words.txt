@@ -48,3 +48,5 @@ HSID
 PSIDTS
 SAPISID
 FMON
+AFID
+taskpage

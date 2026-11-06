@@ -32,6 +32,8 @@
 import { ApiClientError } from './errors.js';
 import type {
   InboxResponse,
+  ResolvePathRequest,
+  ResolvePathResponse,
   SessionPriority,
   AdminCustomer,
   AdminCustomerDetail,
@@ -71,6 +73,8 @@ import type {
   CreateTaskRequest,
   CreateWorkspaceRequest,
   CatalogWorkspace,
+  WorkspaceOrgChartResponse,
+  WorkspaceTemplateCatalogResponse,
   EnrollWorkspaceRequest,
   ExecutionProfilePreview,
   ExecutionProfilePreviewRequest,
@@ -3415,6 +3419,29 @@ export class ApiClient {
   }
 
   /**
+   * Fetches a workspace's Org-Chart & Heartbeat projection
+   * (`GET /api/v1/workspaces/{id}/org-chart`): roles, people, escalation
+   * chains, persistent agents, heartbeats and the spend circuit-breaker. Live
+   * fields are absent when their source was not read (see `liveSources`).
+   *
+   * @param id - Workspace identity (`ws_<ULID>`)
+   * @returns The projection
+   */
+  async getWorkspaceOrgChart(id: string): Promise<WorkspaceOrgChartResponse> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/org-chart`);
+  }
+
+  /**
+   * Lists the installed and built-in Workspace Templates
+   * (`GET /api/v1/extensions?category=workspace-template`).
+   *
+   * @returns The template catalog and any unreadable-manifest problems
+   */
+  async listWorkspaceTemplates(): Promise<WorkspaceTemplateCatalogResponse> {
+    return this.request('/extensions?category=workspace-template');
+  }
+
+  /**
    * Previews a launch's execution contract
    * (`POST /api/v1/execution-profiles/preview`): the resolved fields with
    * their origins, the dependency closure and field-level diagnostics. Pure:
@@ -4226,6 +4253,20 @@ export class ApiClient {
     return this.request(
       `/sessions/${encodeURIComponent(id)}/files/${encodeBranchFilePath(path)}${suffix ? `?${suffix}` : ''}`,
     );
+  }
+
+  /**
+   * Resolves one path token against the session's workspace
+   * (`POST /api/v1/sessions/{id}/resolve-path`, specs/Click-To-Open-File.md
+   * § Transport). The server runs the executor's resolver on the workspace it
+   * holds or reaches; the candidates are ranked, and none means the token names
+   * nothing there.
+   */
+  async resolveSessionPath(id: string, request: ResolvePathRequest): Promise<ResolvePathResponse> {
+    return this.request<ResolvePathResponse>(`/sessions/${encodeURIComponent(id)}/resolve-path`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
   }
 
   /**

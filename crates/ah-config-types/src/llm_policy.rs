@@ -15,6 +15,7 @@
 //! | `[credentials.routing]` / `[[credentials.routing.rules]]` | [`CredentialRoutingConfig`] / [`CredentialRoutingRule`] |
 //! | `[manager_agent.llm-policy]` | [`ManagerLlmPolicyConfig`] |
 //! | `[credentials.switching]` | [`CredentialSwitchingConfig`] |
+//! | `[credentials.interventions]` | [`CredentialInterventionsConfig`] |
 //!
 //! The policy itself — which layers may say what, and how the sets combine —
 //! lives in [`crate::policy_floor`] (the per-key monotonic floor) and in
@@ -239,51 +240,9 @@ pub struct CredentialRoutingConfig {
     pub rules: Vec<CredentialRoutingRule>,
 }
 
-/// `[manager_agent.llm-policy] triage-mode`.
-#[derive(
-    Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema,
-)]
-#[serde(rename_all = "kebab-case")]
-pub enum TriageMode {
-    /// The Manager uses the full workspace's intersection like any session.
-    #[default]
-    Intersection,
-    /// When the full workspace's intersection is empty the Manager triages from
-    /// the manifest only, with member worktrees parked, under this section's own
-    /// provider/account policy (`RAR-AREQ5`).
-    ManifestOnly,
-}
-
-/// `[manager_agent.llm-policy]` — the Manager's own credential policy for
-/// manifest-only triage of a workspace whose repositories have disjoint
-/// policies.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub struct ManagerLlmPolicyConfig {
-    /// `intersection` (default) or `manifest-only`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub triage_mode: Option<TriageMode>,
-    /// Providers the Manager may use while triaging from the manifest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed_providers: Option<Vec<String>>,
-    /// Accounts the Manager may use while triaging from the manifest.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub allowed_accounts: Option<Vec<String>>,
-}
-
-/// `[manager_agent]` as far as this crate types it.
-///
-/// Only `llm-policy` is typed here. The section's other keys (`enabled`,
-/// `heartbeat_interval_secs`, `[manager_agent.heartbeat]`, …) belong to the
-/// Manager Agent loop driver (`specs/Manager-Agent.md` §"Configuration"), so the
-/// table deliberately does **not** deny unknown fields.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(rename_all = "kebab-case")]
-pub struct ManagerAgentConfig {
-    /// `[manager_agent.llm-policy]`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub llm_policy: Option<ManagerLlmPolicyConfig>,
-}
+// Keep the existing public paths while sharing these self-contained types with
+// config-core's build-time schema generator.
+pub use crate::manager::{ManagerAgentConfig, ManagerLlmPolicyConfig, TriageMode};
 
 /// `[credentials.switching]`.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
@@ -311,6 +270,71 @@ pub struct CredentialSwitchingConfig {
     /// `401` never marks an account.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_failure_min_count: Option<u32>,
+}
+
+/// `[credentials.interventions]`: where the proxies may change an agent's
+/// credential or identity (`specs/3rd-Party-Agents/Credential-Switching.md`
+/// § Configuration flags (ACS-M2), ACS-AREQ1). Every key is optional; an
+/// unset key keeps today's behaviour, except `cloaking`, which is off.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case", deny_unknown_fields)]
+pub struct CredentialInterventionsConfig {
+    /// Remote proxy host: whether the proxy may substitute a credential for
+    /// any agent version (`unrestricted`, the default until ACS-M3), or only
+    /// for one whose strategy row records a source study or a blessing
+    /// (`recorded`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub substitution: Option<SubstitutionPolicy>,
+    /// Remote proxy host: whether OpenCode and Goose sessions may be served
+    /// by held Codex ChatGPT and grok logins (decisions Q39, Q57). Default
+    /// `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub borrowed_logins: Option<bool>,
+    /// Remote proxy host: whether the proxy answers the agent's own auth
+    /// requests (refresh grants, token-info, OIDC discovery, Cursor's key
+    /// exchange) for the logins it holds or serves. Default `true`; `false`
+    /// serves no account that needs them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_auth: Option<bool>,
+    /// The device: whether the local base-URL proxy may cloak a request as
+    /// another client (decision Q3). Default `off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloaking: Option<CloakingMode>,
+    /// The device: the operator's acknowledgement of cloaking's risk;
+    /// `cloaking = "on"` takes effect only with `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloaking_risk_acknowledged: Option<bool>,
+}
+
+/// `credentials.interventions.substitution`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum SubstitutionPolicy {
+    /// Substitute for every agent version (today's behaviour, decision Q4).
+    #[default]
+    Unrestricted,
+    /// Substitute only for an agent version whose strategy row records an
+    /// intervention (a source study or a blessing, ACS-AREQ1 rules 2 and 3).
+    Recorded,
+}
+
+/// `credentials.interventions.cloaking`.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum CloakingMode {
+    /// Never cloak (the default, decision Q3).
+    #[default]
+    Off,
+    /// Cloak where the base-URL proxy needs it, once the risk is
+    /// acknowledged.
+    On,
 }
 
 /// Strategy for selecting which credential account to use when multiple are available.

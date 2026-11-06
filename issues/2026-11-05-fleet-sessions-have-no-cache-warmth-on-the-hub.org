@@ -1,0 +1,122 @@
+#+TITLE: Fleet sessions have no cache-warmth estimate on the hub: remote mode records no LLM request, and a direct registration carries no auth mode
+
+* Issue
+  :PROPERTIES:
+  :status: open (gap 1 is the Unified Capture Path work; gap 2 fixed on the hub, its remaining input belongs to gap 1)
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor agents @ f96ffd6306b (code read); the fleet's =ai --ah-lite= sessions, whose LLM proxy runs on a remote proxy host (macbook-2012), reported to the hub on nixos-ci-bare-003
+  :area: crates/llm-api-proxy (raw-tls-mitm-launch --remote-proxy, the device relay), crates/ah-cli (remote-mode launch), crates/ah-rest-api-contract/src/direct_sessions.rs (DirectSessionRegistration), crates/ah-rest-server/src/cache_warmth.rs (surface identification inputs)
+  :milestone: milestones/2026-10-14-Inbox-Prioritization.milestones.org (its next_steps name this gap); specs/Unified-Capture-Path.md UCP-M1, UCP-M2
+  :END:
+
+* Observed
+
+  The inbox's server-side cache-warmth estimate
+  ([[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]] § Cache
+  Warmth) is =unknown= for every fleet session on the hub. Its third and most
+  useful source, captured traffic, needs each session-tied request's start time,
+  model, provider host and cache read and write token counts on the hub. None
+  reach it.
+
+* Expected
+
+  [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]] § Sources,
+  item 3, and § Where it lives: the hub's tracker estimates from each captured
+  =LlmRequest= of the session, with its surface identified from the provider
+  host, the model, the agent and the auth mode of the session's credentials
+  account.
+
+* What forwards the request metadata, and where it stops
+
+  The specified path is the session's own recording, not a separate channel:
+
+  1. The device's capture sends each exchange's notification to the session's
+     recorder, which writes an =LlmRequest= event (request start, model,
+     provider host, usage with cache read and write tokens, the serving
+     account; never a body or a credential) into the session's AHR
+     ([[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] § Captured
+     Data Model).
+  2. The host's daemon registers the direct session with the hub
+     (=PUT /api/v1/sessions/{id}/direct=) and streams its AHR frames
+     (=POST /api/v1/sessions/{id}/recording/append=)
+     ([[file:../specs/Auto-Daemonization.md][Auto-Daemonization.md]] § AHR
+     streaming upstream; Self-Hosted-Fleet M20).
+  3. The hub publishes the uploaded events to its session store, whose
+     observer is the cache-warmth tracker.
+
+  No spec has the proxy host forward request metadata to the hub; its
+  per-session metadata log stays on the proxy host.
+
+** Step 3 works
+
+   =crates/ah-rest-server/tests/direct_session_cache_warmth.rs=
+   (=direct_session_uploaded_llm_requests_feed_the_hub_cache_warmth=)
+   registers a direct session as a fleet host's daemon does, uploads an AHR
+   frame holding a captured =LlmRequest= as its origin, and reads the hub's
+   estimate: the anchor is the request's start and the prefix its whole
+   prompt (122,040 tokens). Step 2's end-to-end path (a real hub and host
+   daemon) is measured in =crates/ah-cli/tests/direct_sessions_reach_hub_m20.rs=.
+
+** Gap 1: remote mode records no LLM request (step 1)
+
+   Every =ai --ah-lite= session runs in remote mode. There the device starts
+   no capture: a relay forwards the agent's TLS to the remote proxy, which
+   decrypts it and sends nothing back. The recorder gets no notification, so
+   the AHR has no =LlmRequest= and the daemon has nothing to upload
+   ([[file:../specs/Unified-Capture-Path.md][Unified-Capture-Path.md]] § The
+   problem, item 1).
+
+   - Owner: the Unified Capture Path work. UCP-AREQ2 requires exactly this,
+     and its design (the local capture listener with the remote proxy as its
+     upstream) is decided (UCP-Q1 to UCP-Q6, 2026-11-01 to 2026-11-03) but not
+     implemented: there is no UCP milestone file and no code. UCP-M1 (Claude
+     Code, Linux, unsandboxed) is enough for the fleet's Claude Code sessions
+     on Linux hosts; UCP-M2 covers every agent, the sandbox and macOS.
+
+** Gap 2: the hub could not identify the surface (fixed on the hub, 2026-11-05)
+
+   With the request on the hub, the estimate stayed =unknown= with no surface:
+   the auth mode came from the session's own endpoint, else from the hub's
+   credential registry for the request's serving account, else from the
+   provider key the hub handed the agent. A direct registration names none of
+   these, and the serving account of a remote-mode session is the proxy
+   host's, which the hub's registry does not hold.
+
+   The plan state already reaches the hub: serve-remote pushes each account's
+   limit windows (=Account-Limits-Dashboard.md= AL17, sink (c)), and the
+   tracker reads plan state from that store. Those windows also name the
+   account's limit provider, which is what the auth mode is read from. So
+   the hub now asks its registry (the default organization's only), then its
+   account limits (=cache_warmth::DatabaseAuthModes=, chained after the
+   registry in =dependencies.rs=), and asks again when an account's limits
+   change while its mode is still unknown, since the windows can arrive after
+   the first request:
+   =direct_session_requests_on_a_proxy_host_account_get_a_capture_estimate=
+   pushes a proxy host's window for =claude:fleet-max=, uploads a request
+   served by that account, and gets a =capture= estimate with a state and a
+   deadline;
+   =direct_session_request_before_its_account_windows_gets_a_capture_estimate_later=
+   uploads the request first and pushes the window after it. Inbox-Prioritization.md § How the REST server does it, surface
+   identification inputs, is amended to say so.
+
+   What remains for this gap belongs to gap 1's owner: the request must name
+   its serving account. The device learns the account the capture session
+   was bound to (=CaptureSessionIssued.account=, kept as =launch.selected=),
+   but not a switch the proxy host makes in the middle of the session, so
+   once UCP-M1 makes the device capture each request, its
+   =servingCredentialAccount= is certain only if the remote proxy reports the
+   serving account on each response (UCP's design does not say how yet).
+
+* Suggested direction
+
+  1. Implement UCP-M1, then UCP-M2, with the remote proxy reporting the
+     serving account on each response so the device's =LlmRequest= carries
+     it. Nothing else on the hub needs to change for the estimate to work.
+  2. The model and auth-mode fields of the direct registration, which the
+     Inbox-Prioritization milestone assigns to the hub-session-identity work,
+     still matter for the activity-only estimate (no captured request).
+
+* Related
+
+  - [[file:2026-10-27-a-session-launched-directly-on-a-fleet-host-never-reaches-the-fleet-hub.org][A session launched directly on a fleet host never reaches the fleet hub]]
+  - [[file:2026-11-02-a-direct-session-on-the-hub-has-no-label-without-description-and-no-branch-or-commit.org][A direct session on the hub has no label without a description]]

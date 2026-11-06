@@ -20,6 +20,13 @@ use std::process::{Command, Output, Stdio};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
+// `NOTICE` and `stdout_json` below are used only by the three
+// `#[cfg(target_os = "linux")]` tests -- the stdout comparisons the module
+// doc explains are Linux-only. Ungated they are dead on every other
+// platform, and `-D warnings` makes that `error: could not compile ah-cli
+// (test "desktop_doctor_alias")`, which fails the workspace clippy hook and
+// so blocks every commit from a macOS worktree, whatever it touched.
+#[cfg(target_os = "linux")]
 const NOTICE: &str = "ah desktop doctor is deprecated";
 
 struct Sandbox {
@@ -73,6 +80,7 @@ impl Sandbox {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn stdout_json(output: &Output) -> Value {
     serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
         panic!(

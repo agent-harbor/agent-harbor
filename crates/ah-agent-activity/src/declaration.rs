@@ -67,14 +67,18 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
         resume_argv: "claude --resume {id}",
         idle_prompt: "❯ ",
         turn_end_report: Some("Stop hook"),
-        sub_agent_report: None,
-        background_store: "background shells are relay keepers reparented to the supervisor",
+        sub_agent_report: Some(
+            "PreToolUse on the Agent tool opens a sub-agent, keyed by its tool_use_id; SubagentStop closes it, keyed through the parent transcript's toolUseResult.agentId",
+        ),
+        background_store: "background shells are relay keepers reparented to the supervisor; tasks, Monitors and wakeups are in the transcripts (the task ledger, Session-Activity-States.md T1-T9)",
         watcher_classes: "a non-relayed child shell of claude is a Monitor",
         observability: Observability {
             tool_executions: true,
             sub_agents: true,
             watchers: true,
             background: true,
+            // Wakeups are read from the transcripts by the task ledger; until
+            // the recorder runs it (NI-M3) they stay unobservable.
             schedules: false,
             queued_input: true,
         },
@@ -84,7 +88,7 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
             rearms_background: false,
         }),
         tested_versions: &["2.1.312"],
-        quirks: "the harness blocks a standalone `sleep` in tool calls. SubagentStop is the spec's unmeasured assumption, so no sub-agent report is declared until a scenario shows it. The turn-end signal is AH's awaiting-input state, fed by its Stop hook.",
+        quirks: "the harness blocks a standalone `sleep` in tool calls. The Agent tool runs in the background: its PreToolUse hook fires at the call and SubagentStop after the sub-agent finishes (measured on 2.1.312, probe-subagent.sh, where the sub-agent finished before the main Stop). A sub-agent that outlives the turn finishes after the main Stop, which then fires with it running (most background sub-agents of the recorded sessions in Session-Activity-States.md § Evidence). The turn-end signal is AH's awaiting-input state, fed by its Stop hook.",
     },
     LiveUpgradeDeclaration {
         agent: "codex",

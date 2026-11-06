@@ -82,7 +82,7 @@ use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 /// The long-lived stream the pool holds per server: the tray-metrics feed,
 /// which every `ah server` serves and which emits a frame every two seconds.
@@ -210,6 +210,11 @@ pub struct ServerPoolConfig {
     /// recognized at its first frame after 10 s, and one without a stream at
     /// its first probe.
     pub stability_window: Duration,
+    /// How often a server that stays unreachable is reported again at WARN
+    /// (`upstream_server_reconnect_failed`, with the outage so far). The
+    /// failures in between are DEBUG (specs/Fleet-Observability.md
+    /// FOBS-AREQ14).
+    pub offline_report_interval: Duration,
     /// Transport settings; [`PersistentTransport::version`] is chosen per URL
     /// by the pool and ignored here.
     pub transport: PersistentTransport,
@@ -233,6 +238,11 @@ pub struct ServerPoolConfig {
     pub single_address_connect_timeout: Duration,
     /// How long a fallback serves before `url` is re-probed (OQ-SF1). Default 60 s.
     pub reprobe_interval: Duration,
+    /// Whether a transport error is macOS Local Network privacy refusing the
+    /// connection: [`macos_local_network_refusal`] in production. A test on
+    /// another platform, where that refusal cannot be produced, replaces it to
+    /// exercise how the pool reports one.
+    pub local_network_refusal: fn(&(dyn std::error::Error + 'static)) -> bool,
 }
 
 /// The connect timeout of one address of `entry`: the per-address cap for a
@@ -253,6 +263,7 @@ impl Default for ServerPoolConfig {
             probe_timeout: Duration::from_secs(10),
             stream_idle_timeout: Duration::from_secs(45),
             stability_window: Duration::from_secs(10),
+            offline_report_interval: Duration::from_secs(10 * 60),
             transport: PersistentTransport::default(),
             stream_path: DEFAULT_STREAM_PATH.to_string(),
             probe_path: DEFAULT_PROBE_PATH.to_string(),
@@ -261,6 +272,7 @@ impl Default for ServerPoolConfig {
             address_attempt_cap: DEFAULT_ADDRESS_ATTEMPT_CAP,
             single_address_connect_timeout: Duration::from_secs(5),
             reprobe_interval: DEFAULT_REPROBE_INTERVAL,
+            local_network_refusal: macos_local_network_refusal,
         }
     }
 }
@@ -812,6 +824,9 @@ fn notify(inner: &PoolInner, each: impl Fn(&dyn UpstreamObserver)) {
 struct Ending {
     kind: FailureKind,
     message: String,
+    /// The connection was probably refused by macOS Local Network privacy
+    /// ([`refused_by_local_network_privacy`]).
+    local_network_refused: bool,
 }
 
 impl Ending {
@@ -819,7 +834,18 @@ impl Ending {
         Self {
             kind,
             message: message.into(),
+            local_network_refused: false,
         }
+    }
+
+    /// This ending, marked as a refusal by macOS Local Network privacy: its
+    /// message names the cause ([`LOCAL_NETWORK_REFUSED`]) when `refused`.
+    fn refused_by_local_network(mut self, refused: bool) -> Self {
+        if refused && !self.local_network_refused {
+            self.message = format!("{LOCAL_NETWORK_REFUSED}: {}", self.message);
+            self.local_network_refused = true;
+        }
+        self
     }
 }
 
@@ -930,6 +956,12 @@ struct Outage {
     since: Option<std::time::Instant>,
     /// The failed attempts and dropped connections of the streak.
     failures: u32,
+    /// Whether the streak's local-network refusal has been reported
+    /// ([`LOCAL_NETWORK_REFUSED_REMEDY`]): once per outage.
+    local_network_alerted: bool,
+    /// When the streak was last reported at WARN; the next WARN comes
+    /// [`ServerPoolConfig::offline_report_interval`] later.
+    last_warned: Option<std::time::Instant>,
 }
 
 impl Outage {
@@ -1035,33 +1067,63 @@ async fn run_connection(
         failures = failures.saturating_add(1);
         let delay = config.backoff.delay(failures, jitter.next_unit());
         state.outage.failed();
-        // The server's own error text may quote what it was sent.
+        // The server's own error text may quote what it was sent; the log and
+        // the status (`last_error`) carry only the scrubbed text (FOBS-AREQ4).
         let error = ah_rest_api_contract::redaction::redact_secrets(&ending.message);
+        // A server that stays unreachable is reported again at WARN on a fixed
+        // period, with the outage so far (specs/Fleet-Observability.md
+        // FOBS-AREQ14); the failures in between stay DEBUG.
+        let report_again = state
+            .outage
+            .last_warned
+            .is_some_and(|at| at.elapsed() >= config.offline_report_interval);
+        let outage_ms = state.outage.duration_ms();
+        if ending.local_network_refused && !state.outage.local_network_alerted {
+            // Not a WARN among the streak's DEBUG repeats: retrying cannot end
+            // this outage, only an operator can (specs/Live-Upgrades.md).
+            state.outage.local_network_alerted = true;
+            error!(
+                event = "upstream_server_local_network_refused",
+                server = %name,
+                error = %error,
+                "{LOCAL_NETWORK_REFUSED_REMEDY}"
+            );
+        }
         let alive = with_slot(&weak, &name, generation, |slot, inner| {
             let was = slot.status.state;
             slot.status.state = ConnectionState::Offline;
             slot.status.consecutive_failures = failures;
             slot.status.next_retry_ms = Some(delay.as_millis() as u64);
             slot.status.last_failure = Some(ending.kind);
-            slot.status.last_error = Some(ending.message.clone());
+            slot.status.last_error = Some(error.clone());
             slot.status.online_since = None;
             if was != ConnectionState::Offline {
-                // The one WARN of the failure streak; its repeats are DEBUG, and
-                // the connection that ends it reports it (`upstream_server_online`,
-                // `recovered=true`).
+                // The streak's first WARN; its repeats are DEBUG, but for the
+                // periodic WARN below, and the connection that ends it reports
+                // it (`upstream_server_online`, `recovered=true`).
                 warn!(
                     event = "upstream_server_reconnect_failed",
                     server = %name,
                     failures = state.outage.failures,
                     failure = ?ending.kind,
                     error = %error,
-                    "upstream server offline; retrying (repeats are logged at DEBUG until it recovers)"
+                    "upstream server offline; retrying (repeats are DEBUG, with a WARN every 10 minutes while it stays offline)"
                 );
                 let _ = inner.events.send(PoolEvent::Presence {
                     server: name.clone(),
                     online: false,
                 });
                 notify(inner, |observer| observer.presence_changed(&name, false));
+            } else if report_again {
+                warn!(
+                    event = "upstream_server_reconnect_failed",
+                    server = %name,
+                    failures = state.outage.failures,
+                    outage_ms,
+                    failure = ?ending.kind,
+                    error = %error,
+                    "upstream server still offline; retrying"
+                );
             } else {
                 debug!(
                     event = "upstream_server_reconnect_failed",
@@ -1078,6 +1140,11 @@ async fn run_connection(
                 delay,
             });
         });
+        // The streak's first failure, which logs its WARN, and each periodic
+        // repeat restart the clock.
+        if state.outage.last_warned.is_none() || report_again {
+            state.outage.last_warned = Some(std::time::Instant::now());
+        }
         if !alive {
             return;
         }
@@ -1135,17 +1202,25 @@ async fn open_address(
     // Set when the same address must be tried again over another transport.
     let mut retry: Option<(usize, String)> = None;
     let mut last_refusal = String::from("no address was tried");
+    // Whether an address's refusal was macOS Local Network privacy's: the
+    // walk's ending then says so, whichever way it ends.
+    let mut local_network_refused = false;
     loop {
         let (index, address) = match retry.take() {
             Some((index, address)) => (index, address),
             None => match run.next(std::time::Instant::now()) {
                 Ok((index, address, _)) => (index, address),
-                Err(AddressFailure::DeadlineExhausted) => return Err(deadline_exhausted()),
+                Err(AddressFailure::DeadlineExhausted) => {
+                    return Err(
+                        deadline_exhausted().refused_by_local_network(local_network_refused)
+                    );
+                }
                 Err(AddressFailure::AllAddressesRefused) => {
                     return Err(Ending::new(
                         FailureKind::AllAddressesRefused,
                         format!("every address refused the connection: {last_refusal}"),
-                    ));
+                    )
+                    .refused_by_local_network(local_network_refused));
                 }
             },
         };
@@ -1167,15 +1242,18 @@ async fn open_address(
         // deadline to answer.
         let wait = deadline.saturating_duration_since(std::time::Instant::now());
         if wait.is_zero() {
-            return Err(deadline_exhausted());
+            return Err(deadline_exhausted().refused_by_local_network(local_network_refused));
         }
-        let answer =
-            match tokio::time::timeout(wait, client.open_event_stream(&config.stream_path)).await {
-                Ok(answer) => answer,
-                // No response headers before the deadline: the walk is out of
-                // budget, which is not a connect failure.
-                Err(_elapsed) => return Err(deadline_exhausted()),
-            };
+        let answer = match tokio::time::timeout(wait, client.open_event_stream(&config.stream_path))
+            .await
+        {
+            Ok(answer) => answer,
+            // No response headers before the deadline: the walk is out of
+            // budget, which is not a connect failure.
+            Err(_elapsed) => {
+                return Err(deadline_exhausted().refused_by_local_network(local_network_refused));
+            }
+        };
         match answer {
             Ok(stream) => {
                 run.answered(index, std::time::Instant::now());
@@ -1203,6 +1281,7 @@ async fn open_address(
                 run.refused(index);
             }
             Err(err) if is_refusal(&err) => {
+                local_network_refused |= transport_refused_by_local_network(&err, config);
                 last_refusal = describe_error(&err);
                 run.refused(index);
             }
@@ -1220,7 +1299,7 @@ async fn open_address(
                 if matches!(err, RestClientError::ServerError { .. }) {
                     run.answered(index, std::time::Instant::now());
                 }
-                return Err(classify(&err));
+                return Err(classify(&err, config).refused_by_local_network(local_network_refused));
             }
         }
     }
@@ -1475,8 +1554,10 @@ async fn probe(client: &RestClient, config: &ServerPoolConfig) -> Result<Duratio
     {
         Ok(Ok(_)) => Ok(started.elapsed()),
         Ok(Err(err)) => {
-            let classified = classify(&err);
-            Err(Ending::new(FailureKind::ProbeFailed, classified.message))
+            // The probe's own kind, with the cause the error carries.
+            let mut ending = classify(&err, config);
+            ending.kind = FailureKind::ProbeFailed;
+            Err(ending)
         }
         Err(_) => Err(Ending::new(
             FailureKind::ProbeFailed,
@@ -1500,7 +1581,7 @@ fn is_protocol_mismatch(err: &RestClientError) -> bool {
     }
 }
 
-fn classify(err: &RestClientError) -> Ending {
+fn classify(err: &RestClientError, config: &ServerPoolConfig) -> Ending {
     let kind = match err {
         RestClientError::Http(http) if http.is_connect() || http.is_timeout() => {
             FailureKind::Unreachable
@@ -1517,14 +1598,72 @@ fn classify(err: &RestClientError) -> Ending {
         _ => FailureKind::Protocol,
     };
     Ending::new(kind, describe_error(err))
+        .refused_by_local_network(transport_refused_by_local_network(err, config))
+}
+
+/// Whether `err` is a transport error the config's check
+/// ([`ServerPoolConfig::local_network_refusal`]) reads as a Local Network refusal.
+fn transport_refused_by_local_network(err: &RestClientError, config: &ServerPoolConfig) -> bool {
+    match err {
+        RestClientError::Http(http) => (config.local_network_refusal)(http),
+        _ => false,
+    }
+}
+
+/// The production [`ServerPoolConfig::local_network_refusal`]: the macOS check
+/// on macOS, never elsewhere.
+pub fn macos_local_network_refusal(err: &(dyn std::error::Error + 'static)) -> bool {
+    refused_by_local_network_privacy(err, cfg!(target_os = "macos"))
+}
+
+/// The cause a failure names when [`refused_by_local_network_privacy`] holds,
+/// in front of the transport error (so `last_error` in the server list says it).
+const LOCAL_NETWORK_REFUSED: &str =
+    "probably refused by macOS Local Network privacy (no route to a reachable host)";
+
+/// What the pool logs, once per outage, when a connection was refused that way.
+const LOCAL_NETWORK_REFUSED_REMEDY: &str = "macOS refuses this daemon access to the \
+     local network, and retrying cannot end it: macOS charges a daemon's access to the \
+     process that started it, a daemon handed over from an SSH session loses it when that \
+     session ends, and a background daemon cannot ask for it. Run the hand-over again \
+     (`ah server activate-installed-version`; `home-switch` on a Home Manager host) from \
+     a terminal window in the Mac's GUI session (specs/Live-Upgrades.md, \"macOS Local \
+     Network access\")";
+
+/// Whether a transport error is how macOS Local Network privacy refuses a
+/// process: its connect fails with `EHOSTUNREACH` ("No route to host") although
+/// the route exists, the kernel's network policy (NECP) having denied the flow.
+/// Only on macOS (`macos`); elsewhere the error means what it says. A genuinely
+/// unroutable host on a Mac reads the same, so the message says "probably".
+fn refused_by_local_network_privacy(err: &(dyn std::error::Error + 'static), macos: bool) -> bool {
+    if !macos {
+        return false;
+    }
+    let mut cause = Some(err);
+    while let Some(error) = cause {
+        if error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|io| io.kind() == std::io::ErrorKind::HostUnreachable)
+        {
+            return true;
+        }
+        cause = error.source();
+    }
+    false
 }
 
 /// A description of `err` that never carries a URL (which could hold
 /// userinfo) or a header: transport errors are rendered from their source
 /// chain, server errors from their status and title. A renewal's own message
 /// is a user-facing sentence that never contains a credential
-/// ([`CredentialRenewal`]).
+/// ([`CredentialRenewal`]). The result is scrubbed of credentials either
+/// way: a server's title or an error's cause may quote one
+/// (specs/Fleet-Observability.md FOBS-AREQ4).
 pub(crate) fn describe_error(err: &RestClientError) -> String {
+    ah_rest_api_contract::redaction::redact_secrets(&describe_error_unscrubbed(err))
+}
+
+fn describe_error_unscrubbed(err: &RestClientError) -> String {
     match err {
         RestClientError::Http(http) => {
             let what = if http.is_connect() {
@@ -1585,6 +1724,76 @@ fn redact_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server's title that quotes a credential is described scrubbed, for
+    /// every caller of `describe_error` (lifecycle sync, routing, adaptive
+    /// streams; specs/Fleet-Observability.md FOBS-AREQ4).
+    #[test]
+    fn a_server_title_quoting_a_token_is_described_scrubbed() {
+        let error = RestClientError::ServerError {
+            status: reqwest::StatusCode::FORBIDDEN,
+            details: Box::new(ah_rest_api_contract::ProblemDetails {
+                problem_type: "about:blank".to_string(),
+                title: "token ahps_canary-0123456789 is not allowed here".to_string(),
+                status: Some(403),
+                detail: String::new(),
+                errors: Default::default(),
+            }),
+        };
+        let described = describe_error(&error);
+        assert!(described.starts_with("server answered 403"), "{described}");
+        assert!(described.ends_with(" is not allowed here"), "{described}");
+        assert!(!described.contains("ahps_"), "{described}");
+    }
+
+    /// A transport error over an I/O cause, as hyper wraps a failed connect.
+    /// Hand-built because the refusal it stands for (macOS NECP denying a
+    /// flow) cannot be produced on a Linux test host, and `reqwest::Error`
+    /// has no public constructor; the chain walk is what is under test.
+    #[derive(Debug)]
+    struct ConnectFailed(std::io::Error);
+
+    impl std::fmt::Display for ConnectFailed {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("client error (Connect)")
+        }
+    }
+
+    impl std::error::Error for ConnectFailed {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.0)
+        }
+    }
+
+    /// The 2026-11-05 m3 outage: after a hand-over over SSH, every connect of
+    /// the new daemon failed with `EHOSTUNREACH` ("reason: NECP" in the
+    /// kernel log) while the hub answered from a shell. On macOS that cause,
+    /// anywhere in the chain, reads as a Local Network refusal; elsewhere, or
+    /// for another cause, it does not.
+    #[test]
+    fn a_no_route_connect_failure_on_macos_reads_as_a_local_network_refusal() {
+        let no_route = ConnectFailed(std::io::Error::from(std::io::ErrorKind::HostUnreachable));
+        let refused = ConnectFailed(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        let broken_pipe = ConnectFailed(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        assert!(refused_by_local_network_privacy(&no_route, true));
+        assert!(
+            refused_by_local_network_privacy(&no_route.0, true),
+            "the I/O error itself counts too"
+        );
+        assert!(
+            !refused_by_local_network_privacy(&no_route, false),
+            "only on macOS"
+        );
+        assert!(!refused_by_local_network_privacy(&refused, true));
+        assert!(
+            !refused_by_local_network_privacy(&broken_pipe, true),
+            "the cut of an open flow is not the evidence; the refused reconnect is"
+        );
+        assert!(
+            LOCAL_NETWORK_REFUSED_REMEDY.contains("terminal window in the Mac's GUI session"),
+            "the alert names the remedy"
+        );
+    }
 
     #[test]
     fn backoff_doubles_from_initial_up_to_the_cap() {

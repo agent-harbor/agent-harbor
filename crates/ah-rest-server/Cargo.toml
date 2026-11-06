@@ -437,6 +437,8 @@ ah-migrate = { path = "../ah-migrate" }
 # handlers run (the rest-server can't impersonate a second tenant via
 # HTTP in single-user mode).
 ah-notification-routing = { workspace = true }
+# NI-M1: the session-state scenario files, replayed through the shipped inbox fold.
+ah-scenario-format = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
 ah-test-paths = { workspace = true }
 # Stand-in executables the tests write and then run are written without the

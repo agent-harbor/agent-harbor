@@ -1046,6 +1046,7 @@ Examples:
 - `enrollment.workspace-roots`: array of strings (absolute paths; default: unset) — the directories an enrolled executor serves hosted session workspaces from: a hosted workspace root, and an `ExecuteAgent` `cwd`, is served only inside one of them, and never when it is, is inside, or contains one of the daemon's own directories ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations), "Workspace roots"). Unset, the executor serves the home of the account its agent sessions run as (`/home/agent` for the built-in account; the user's home for a user's own daemon, whose sessions run as that user; nothing for a service daemon whose sessions' identities are resolved per session: a Windows service, or a Unix one with neither `agent-session-user` nor the `agent` account) and its default agent workspace — never the directory holding every user's home, which on a multi-user executor would let one session's operations reach another user's. An empty array serves only the default agent workspace; a relative entry is logged and ignored. Read from the host's own layers (system, user, environment), never a workspace's. `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list) overrides it for the daemon process; the NixOS module's `services.agent-harbor.enrollment-daemon.workspaceRoots` sets that variable for the unit.
 - `ui-default`: string — back-compat alias for `ui`.
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
+- `terminal-local-echo`: `boolean` (default `true`) — WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Off in read-only views, recorded replays and ended sessions whatever the value. A viewer can also turn it off in the panel for that browser only. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2). Delivery to the browser is an open question there.
 - `editor`: string — editor command.
 - `log-level`: string — log level (see also the [Logging keys](#logging-keys)).
 - `service-base-url`: string — WebUI/REST fetch base URL (also `[sharing].share-base-url` fallback).
@@ -1515,6 +1516,25 @@ The `manager.auto-answer` knob is the **hard capability gate**; the Manager's au
 (the timing bias in [Manager-Agent.md](Manager-Agent.md#autonomy-bias)) is an orthogonal
 refinement that may still defer an enabled category early.
 
+`manager.auto-answer-timing` chooses **when** the Manager evaluates a waiting item, where
+`auto-answer` chooses whether it may answer:
+
+```toml
+[manager]
+auto-answer-timing = "cache-deadline"   # elapsed (default) | cache-deadline | earliest
+```
+
+- **Flag**: `--auto-answer-timing <MODE>` on `ah task`. Declared as an `Option` with no clap
+  default.
+- **ENV**: `AH_AUTO_ANSWER_TIMING`.
+- **REST**: `manager.autoAnswerTiming` on `CreateTaskRequest`.
+
+**Precedence**: the standard chain, as for `auto-answer`. The default, `elapsed`, is applied
+after the layers merge. An invalid value in any layer is an error naming that layer, even when a
+higher layer overrides it. The modes, the fire margin and what the Manager may do at the
+deadline are specified in
+[Inbox-Prioritization.md → Deadline-anchored timing](Inbox-Prioritization.md#deadline-anchored-timing).
+
 ☐ Proposed: the answering timeline adds four keys beside `auto-answer`, specified in
 [Agent-Question-Automation.md → The answering timeline](Agent-Question-Automation.md#the-answering-timeline):
 
@@ -1525,6 +1545,43 @@ time-to-prepare-draft = "1m"       # when the draft is prepared, from the item e
 time-to-answer = "10m"             # when an auto-answer category is answered for the operator
 drafter = "campaign-manager"       # campaign-manager | fresh-agent
 ```
+
+### `[voice.desktop]` Section: the Manager's name
+
+☐ Planned (approved 2026-11-03 by Zahary Karadjov, Manager naming decisions
+MN-Q1, MN-Q8 and MN-Q10;
+[Voice-Channel.md → Configuration](Voice-Channel.md#manager-name-configuration)).
+This section defines the value names only. Like every other setting, each can
+be stored in any writable scope, and the scope is the user's choice: the user
+scope names the Manager of every workspace that does not set its own, and the
+repo scope (shared with the repository's other users) or the repo-user scope
+(personal) of a workspace root names that workspace's Manager.
+
+```toml
+[voice.desktop]
+# leader = "Vega"       # example only: set when the user names the Manager; no default
+leader_suffix = ""      # optional word required after the name; default empty
+```
+
+- `voice.desktop.leader`: string, no default — the Manager's name, the word
+  that opens an always-on utterance (for example, a user who named the Manager
+  Vega says `Vega, run the tests`). Unset, the Manager has no name and
+  always-on listening does not run for that workspace; while no workspace has
+  a name, switching `background.always-on-voice` on is refused with
+  `NoManagerName` (MN-Q14, decided 2026-11-04 by Zahary Karadjov). It is written
+  by the onboarding step, by Settings → Voice, by hand, or, in the user scope,
+  by `ah onboard --manager-name <NAME>` for a script (MN-Q15, decided
+  2026-11-04 by Zahary Karadjov; that it writes the user scope awaits the
+  operator's review).
+  No built-in value takes its place: `Harbor` is not a default. Two workspaces
+  may not resolve to the same name
+  ([Voice-Channel.md → How the listener learns every name](Voice-Channel.md#how-the-listener-learns-every-name)).
+- `voice.desktop.leader_suffix`: string, default empty — a word the listener
+  requires after the name (`please` makes the phrase `Vega, please …`).
+- `background.always-on-voice`: boolean, default `false` — always-on listening.
+  It is a resident mode: onboarding, the tray item and Settings switch it with
+  `set_mode(ResidentMode::AlwaysOnVoice, …)`
+  ([User-Onboarding.md → Data Structures](User-Onboarding.md#data-structures)).
 
 ### `[inbox]` Section
 
@@ -1812,6 +1869,17 @@ auth-failure-min-count = 2
 # Hard cap on the live sessions one account serves under SelectionStrategy::Auto.
 # The remote LLM proxy host applies it across every device's capture sessions.
 max-concurrent-per-account = 2
+
+[credentials.interventions]
+# Where the proxies may change an agent's credential or identity (ACS-AREQ1).
+# The first three keys are read by the remote LLM proxy host; an unset key keeps
+# today's behaviour.
+substitution = "unrestricted"    # unrestricted | recorded (only versions with a study or blessing)
+borrowed-logins = true           # OpenCode and Goose on held Codex and grok logins
+answer-auth = true               # answer the agent's own auth requests for held/served logins
+# The device (planned, ACS-M2): the local base-URL proxy's cloaking, off by default.
+cloaking = "off"                 # off | on
+cloaking-risk-acknowledged = false
 ```
 
 - **Types.** `ah_config_types::repo::RepoLlmPolicyConfig` (`[repo.llm-policy]`, also the
@@ -1851,6 +1919,15 @@ RoutingRuleMatch, DefaultUnmatchedPolicy}` (`[credentials.routing]`, carried by
   (`ah_cli::agent::wait_out::resolve_wait_out_threshold`); a malformed flag or variable
   fails the launch naming its origin. The resolved value reaches the LLM API proxy's
   automated credential switcher in `/prepare-session` (`RAR5`).
+- **`[credentials.interventions]`** (`ah_config_types::llm_policy::CredentialInterventionsConfig`)
+  is specified in
+  [3rd-Party-Agents/Credential-Switching.md § Configuration flags (ACS-M2)](3rd-Party-Agents/Credential-Switching.md#configuration-flags-acs-m2).
+  The remote LLM proxy reads `substitution`, `borrowed-logins` and `answer-auth` from
+  the file given to `serve-remote --credentials-config`, at every capture session and
+  request, so an edit applies to open tunnels without a restart. A file it cannot
+  read or parse, or a table that does not parse (an unknown key, a misspelt value), is
+  read as the strictest setting: `recorded`, no borrowed logins, no auth answers.
+  `cloaking` and `cloaking-risk-acknowledged` are read by no component yet.
 - **`auth-failure-persists-for`** and **`auth-failure-min-count`**
   (`[credentials.switching]`) are read by the remote LLM proxy host only, from the
   configuration file given to `serve-remote --credentials-config`, like the cap and the

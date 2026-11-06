@@ -165,6 +165,20 @@ fn applied_from_rows(rows: Vec<(i64, String, bool, Vec<u8>)>) -> Vec<AppliedMigr
         .collect()
 }
 
+/// Log a database a newer build migrated (class `ahead`,
+/// `specs/Local-State-Classes.md`): it opens as usual, and the operator learns
+/// which build is behind.
+fn report_newer_build(backend: &str, newer: &[i64]) {
+    if !newer.is_empty() {
+        tracing::warn!(
+            backend,
+            newer_versions = ?newer,
+            "the database was migrated by a newer build; opening it without applying anything \
+             (class ahead, specs/Local-State-Classes.md)"
+        );
+    }
+}
+
 fn legacy_refusal(backend: &str, generation: &SchemaGeneration) -> Result<()> {
     if let SchemaGeneration::Legacy(evidence) = generation {
         return Err(Error::Legacy(format!(
@@ -243,8 +257,16 @@ pub async fn sqlite_migrations_are_current(
         return Ok(false);
     }
     let applied = sqlite_applied_migrations(connection, config.tracking_table).await?;
-    Ok(plan_migrations(migrator, &applied, &config.transition)
-        .is_ok_and(|plan| plan.pending.is_empty() && plan.checksum_upgrades.is_empty()))
+    let Ok(plan) = plan_migrations(migrator, &applied, &config.transition) else {
+        return Ok(false);
+    };
+    let current = plan.pending.is_empty() && plan.checksum_upgrades.is_empty();
+    if current {
+        // Most opens of a database a newer build migrated end here, so this
+        // is where they are reported.
+        report_newer_build("SQLite", &plan.newer);
+    }
+    Ok(current)
 }
 
 /// Apply every pending migration of `migrator` to a SQLite database, recording
@@ -293,6 +315,7 @@ async fn run_sqlite_migrations_inner(
 
     let applied = sqlite_applied_migrations(connection, table).await?;
     let plan = plan_migrations(migrator, &applied, &config.transition)?;
+    report_newer_build("SQLite", &plan.newer);
     let update = format!("UPDATE {table} SET checksum = ? WHERE version = ? AND checksum = ?");
     for upgrade in &plan.checksum_upgrades {
         upgrade_sqlite_checksum(connection, upgrade, &update).await?;
@@ -399,6 +422,7 @@ async fn run_postgres_migrations_inner(
 
     let applied = postgres_applied_migrations(connection, table).await?;
     let plan = plan_migrations(migrator, &applied, &config.transition)?;
+    report_newer_build("PostgreSQL", &plan.newer);
     let update = format!("UPDATE {table} SET checksum = $1 WHERE version = $2 AND checksum = $3");
     for upgrade in &plan.checksum_upgrades {
         upgrade_postgres_checksum(connection, upgrade, &update).await?;

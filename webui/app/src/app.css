@@ -371,6 +371,17 @@ h3 {
 }
 
 /**
+ * The task details page while its Terminal view is shown: no infinite CSS
+ * animation. The status dot's pulse and the timeline marker's ping keep the
+ * compositor busy and delay terminal echo by about 25 ms
+ * (issues/2026-11-05-webui-terminal-keystroke-to-echo-latency.org, R26). The
+ * page root carries `data-center-view`; the Activity view keeps its animations.
+ */
+[data-center-view='terminal'] :is(.animate-pulse, .animate-ping, .animate-bounce) {
+  animation: none;
+}
+
+/**
  * Component-level reduced motion class.
  * Can be applied programmatically via the useReducedMotion hook.
  */

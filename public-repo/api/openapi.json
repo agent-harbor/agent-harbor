@@ -4318,6 +4318,15 @@
           "none"
         ]
       },
+      "AutoAnswerTiming": {
+        "type": "string",
+        "description": "When the Manager's decision for a waiting item is evaluated.",
+        "enum": [
+          "elapsed",
+          "cache-deadline",
+          "earliest"
+        ]
+      },
       "AutocompleteCommand": {
         "type": "object",
         "description": "Shell command match for the command palette (prefix-matched, case-sensitive).",
@@ -8888,6 +8897,13 @@
               "type": "string"
             }
           },
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetServerExecutorSummary"
+            },
+            "description": "On a daemon connected to other servers (`[servers.<name>]`,\nSelf-Hosted-Fleet §3.8), each one's own summary, by catalog name.\nThe counts above include every entry that has no `error`\n(DAPP-AREQ3, `specs/Agent-Harbor-GUI.md`). Absent on a server\nconnected to no other."
+          },
           "total": {
             "type": "integer",
             "description": "Total number of registered executors.",
@@ -8937,6 +8953,14 @@
           }
         },
         "additionalProperties": false
+      },
+      "ExtensionCatalogSource": {
+        "type": "string",
+        "description": "Where a Workspace Template Extension was found.",
+        "enum": [
+          "built-in",
+          "installed"
+        ]
       },
       "ExtraCredentialInfo": {
         "type": "object",
@@ -10671,6 +10695,48 @@
           }
         }
       },
+      "FleetServerExecutorSummary": {
+        "type": "object",
+        "description": "One connected server's executor summary, as the daemon relays it in\n[`ExecutorSummaryResponse::servers`].",
+        "required": [
+          "server",
+          "total",
+          "available"
+        ],
+        "properties": {
+          "available": {
+            "type": "integer",
+            "description": "Its executors available for tasks (0 when it could not be asked).",
+            "minimum": 0
+          },
+          "byOs": {
+            "type": "object",
+            "description": "Its per-OS breakdown (empty when it could not be asked).",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/OsExecutorCount"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the server could not be asked; its counts are then not included."
+          },
+          "server": {
+            "type": "string",
+            "description": "The `[servers.<name>]` catalog name."
+          },
+          "total": {
+            "type": "integer",
+            "description": "Its executors (0 when it could not be asked).",
+            "minimum": 0
+          }
+        }
+      },
       "FleetShape": {
         "type": "object",
         "description": "Shape requirements for a multi-OS fleet.\n\nDefines the number of hosts required per operating system. Each field is\noptional; an absent field means no requirement for that OS.\n\n# Validation\n\n- For `FleetMode::MultiOs`, at least one OS must have requirements\n- Each OS requirement's bounds must be valid (min <= max)\n\n# Examples\n\n```json\n{\n  \"linux\": { \"min\": 1, \"max\": 2 },\n  \"macos\": { \"min\": 1 }\n}\n```",
@@ -10907,6 +10973,24 @@
           "recent"
         ]
       },
+      "InboxDegradedServer": {
+        "type": "object",
+        "description": "A connected server missing from a merged inbox, and why.",
+        "required": [
+          "server",
+          "reason"
+        ],
+        "properties": {
+          "reason": {
+            "type": "string",
+            "description": "Why its inbox could not be read, credential-free."
+          },
+          "server": {
+            "type": "string",
+            "description": "The `[servers.<name>]` name."
+          }
+        }
+      },
       "InboxItem": {
         "type": "object",
         "description": "One item of `GET /api/v1/inbox`, in the next-item selector's order\n(`specs/Inbox-Prioritization.md` § \"Next-Item Selector\"). Carries no\nstake: the ranking weight is internal and never leaves the server.",
@@ -10980,6 +11064,13 @@
             ],
             "description": "The question's text, for a blocked question."
           },
+          "server": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The connected server the item lives on, on a daemon that merges its\nfleet's inboxes into its own (the `[servers.<name>]` name); absent for\nthe daemon's own items. The pair (`server`, `id`) identifies an item."
+          },
           "session": {
             "$ref": "#/components/schemas/InboxSessionSummary"
           }
@@ -11004,6 +11095,13 @@
           "generatedAt"
         ],
         "properties": {
+          "degraded": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InboxDegradedServer"
+            },
+            "description": "The connected servers whose inbox could not be read, on a daemon that\nmerges its fleet's inboxes into its own: their items are left out,\nnot answered (`specs/Inbox-Prioritization.md` § \"A fleet's inbox\nthrough the local daemon\"). Empty on a server with no fleet."
+          },
           "generatedAt": {
             "type": "string",
             "format": "date-time",
@@ -11047,6 +11145,10 @@
           },
           "id": {
             "type": "string"
+          },
+          "label": {
+            "type": "string",
+            "description": "How clients name the session, filled by the server from the fields\nabove ([`InboxSessionSummary::label`]), so every client shows the same\nwords. Absent from a server that predates it."
           },
           "status": {
             "$ref": "#/components/schemas/SessionStatus"
@@ -12699,6 +12801,17 @@
               "$ref": "#/components/schemas/AutoAnswerCategory"
             },
             "description": "The set of categories Agent Harbor may auto-answer for this task."
+          },
+          "autoAnswerTiming": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AutoAnswerTiming",
+                "description": "When the Manager evaluates a waiting item (`--auto-answer-timing`,\n`specs/Inbox-Prioritization.md` § \"Deadline-anchored timing\").\nOmitted means the default `elapsed`."
+              }
+            ]
           },
           "questionAutomation": {
             "oneOf": [
@@ -16256,12 +16369,20 @@
             "items": {},
             "description": "Last three public events, oldest first, for initial activity rendering."
           },
+          "reconnecting": {
+            "type": "boolean",
+            "description": "The session is `running`, but the daemon that answered restarted and\nhas not heard from the session's recorder since: the recorder still\nruns and is expected to reconnect. Clients show it as `reconnecting`,\nnever as `stopped`. It is a field beside the status rather than a\n`SessionStatus`, because older clients and servers reject a status they\ndo not know. Absent (false) otherwise, and from servers that predate\nit."
+          },
           "reported_outcome": {
             "type": [
               "string",
               "null"
             ],
             "description": "The `outcome:` the session's own report states — `done`, `partial`,\n`blocked` or `failed` — once it has settled with one\n(`specs/Sub-Session-Reporting.md` § \"How the result reaches the\nparent\": \"Triage without opening every report\"). The agent's claim,\nvalidated against that closed vocabulary; `ah session report <id>` has\nAgent Harbor's annotations on it."
+          },
+          "runner_behind": {
+            "type": "boolean",
+            "description": "The session is `running`, and its runner (the process that owns the\nagent's terminal) is on an older Agent Harbor build than the one\ninstalled on its host. This is information, not a pending upgrade:\nan Agent Harbor update alone never restarts an agent, so the runner\nmoves to the installed build the next time its agent restarts anyway.\nClients show it as `runner behind`. Absent (false) otherwise, when the\nhost has no installed version to compare with, and from servers that\npredate it."
           }
         }
       },
@@ -18663,6 +18784,29 @@
               }
             ],
             "description": "Badge attribution: a deep-research brief the session produced."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionGitCommitPatchIdEvent",
+                "description": "Badge attribution: the patch id of the commit the preceding\n`SessionGitCommitAttributed` named. Appended last so every earlier SSZ\nunion index is unchanged; a reader that does not know it drops it and\nkeeps the commit."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_git_commit_patch_id"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: the patch id of the commit the preceding\n`SessionGitCommitAttributed` named. Appended last so every earlier SSZ\nunion index is unchanged; a reader that does not know it drops it and\nkeeps the commit."
           }
         ]
       },
@@ -19367,6 +19511,61 @@
             "type": "integer",
             "format": "int64",
             "description": "Unix timestamp (seconds) at which the commit was observed.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionGitCommitPatchIdEvent": {
+        "type": "object",
+        "description": "Badge attribution: the blinded patch id of a commit that a\n[`SessionGitCommitAttributedEvent`] attributed, carried by\n[`SessionEvent::SessionGitCommitPatchId`].\n\nEmitted right after the commit event it refines, and only for a commit\nthat has a patch of its own. A reader that does not know this event still\ncounts the commit, without the rebase/cherry-pick deduplication the patch\nid adds.",
+        "required": [
+          "session_id",
+          "repo_fingerprint",
+          "commit_sha",
+          "patch_id_sha256",
+          "timestamp"
+        ],
+        "properties": {
+          "commit_sha": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The commit event's `commit_sha`."
+          },
+          "patch_id_sha256": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The commit's blinded patch id, 64 lowercase hex chars:\n`SHA256(\"ah-badge-patch-v1:\" || git patch-id --stable)`. Stable across\na rebase or cherry-pick that leaves the change itself unchanged, so\nthe per-user ledger counts such a commit once."
+          },
+          "repo_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The commit event's `repo_fingerprint`."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The session of the commit event this refines. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The commit event's `timestamp`.",
             "minimum": 0
           }
         }
@@ -20927,7 +21126,6 @@
           "repo_fingerprint",
           "tracked_code_loc",
           "tracked_doc_loc",
-          "tracked_test_count",
           "timestamp"
         ],
         "properties": {
@@ -20968,9 +21166,12 @@
             "minimum": 0
           },
           "tracked_test_count": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "format": "int64",
-            "description": "Discovered test count.",
+            "description": "The repository's test count as a test catalog or the session's test\nrunner reported it; `None` when neither reported one. Unknown is not\nzero: a reader shows no test count for it rather than `0`, and JSON\nomits the field. SSZ carries it as `Union[None, uint64]`, the\nencoding every other optional field of this crate uses.",
             "minimum": 0
           }
         }
@@ -23850,6 +24051,228 @@
           "cancelled"
         ]
       },
+      "TemplateDirectoryNode": {
+        "type": "object",
+        "description": "A directory the template scaffolds.",
+        "required": [
+          "path",
+          "hasReadme"
+        ],
+        "properties": {
+          "hasReadme": {
+            "type": "boolean",
+            "description": "Whether a starter `README.md` is written when none exists."
+          },
+          "path": {
+            "type": "string",
+            "description": "Workspace-relative path."
+          }
+        }
+      },
+      "TemplateEscalationNode": {
+        "type": "object",
+        "description": "One escalation chain of a template.",
+        "required": [
+          "category",
+          "roles"
+        ],
+        "properties": {
+          "category": {
+            "type": "string",
+            "description": "A dotted request category, or `default`."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The role ids, in priority order."
+          }
+        }
+      },
+      "TemplateOptionNode": {
+        "type": "object",
+        "description": "One declared `[[options]]` entry of a template (`--set <key>=<value>`).",
+        "required": [
+          "key",
+          "type",
+          "required"
+        ],
+        "properties": {
+          "default": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The default, spelled as `--set` takes it (`true`, `2500`, `ask`)."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Help text."
+          },
+          "enumValues": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The allowed values of an `enum` option."
+          },
+          "key": {
+            "type": "string",
+            "description": "The option key."
+          },
+          "label": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Form label."
+          },
+          "required": {
+            "type": "boolean",
+            "description": "The template does not resolve without a value."
+          },
+          "type": {
+            "type": "string",
+            "description": "`string`, `bool`, `int`, `enum`, `secret-ref` or `duration`."
+          }
+        }
+      },
+      "TemplateRoleNode": {
+        "type": "object",
+        "description": "A role the template contributes to `[org.roles]`.",
+        "required": [
+          "id",
+          "grants"
+        ],
+        "properties": {
+          "department": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The department the role owns."
+          },
+          "grants": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Granted request categories (dotted), or `*`."
+          },
+          "id": {
+            "type": "string",
+            "description": "The role id."
+          },
+          "monthlySpendUsd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The monthly spend envelope as written in the manifest: a USD integer,\n`unlimited`, or a `${options.<key>}` reference."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable title."
+          }
+        }
+      },
+      "TemplateScheduleNode": {
+        "type": "object",
+        "description": "A recurring heartbeat the template installs.",
+        "required": [
+          "id",
+          "cron",
+          "target"
+        ],
+        "properties": {
+          "cron": {
+            "type": "string",
+            "description": "The cron expression as written (may hold a `${options.<key>}`)."
+          },
+          "department": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The department served."
+          },
+          "id": {
+            "type": "string",
+            "description": "The schedule id."
+          },
+          "ownerRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The accountable role."
+          },
+          "target": {
+            "type": "string",
+            "description": "What runs it (`@coordinator`)."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable title."
+          }
+        }
+      },
+      "TemplateTriggerNode": {
+        "type": "object",
+        "description": "An event trigger the template installs.",
+        "required": [
+          "id",
+          "source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "The trigger id."
+          },
+          "mode": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The delivery mode."
+          },
+          "ownerRole": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The accountable role."
+          },
+          "source": {
+            "type": "string",
+            "description": "The source adapter (`http-webhook`)."
+          },
+          "target": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What handles the event."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Human-readable title."
+          }
+        }
+      },
       "TokenUsage": {
         "type": "object",
         "description": "Provider-token-usage superset captured for an LLM API exchange.",
@@ -24741,6 +25164,142 @@
           "ready",
           "error"
         ]
+      },
+      "WorkspaceTemplateCatalogResponse": {
+        "type": "object",
+        "description": "`GET /api/v1/extensions?category=workspace-template`.",
+        "required": [
+          "extensions",
+          "problems"
+        ],
+        "properties": {
+          "extensions": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WorkspaceTemplateExtension"
+            },
+            "description": "The usable templates, sorted by name."
+          },
+          "problems": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "One line per Extension whose manifest could not be read (reported,\nnever dropped)."
+          }
+        }
+      },
+      "WorkspaceTemplateExtension": {
+        "type": "object",
+        "description": "A Workspace Template Extension (`categories = [\"workspace-template\"]`).",
+        "required": [
+          "name",
+          "version",
+          "description",
+          "categories",
+          "source",
+          "autonomyMode",
+          "enabledPractices",
+          "recommendedConnectors",
+          "options",
+          "directories",
+          "roles",
+          "escalation",
+          "schedules",
+          "triggers"
+        ],
+        "properties": {
+          "autonomyMode": {
+            "$ref": "#/components/schemas/OrgAutonomyMode",
+            "description": "The operating model."
+          },
+          "categories": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The Extension's categories."
+          },
+          "description": {
+            "type": "string",
+            "description": "One-line description."
+          },
+          "directories": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateDirectoryNode"
+            },
+            "description": "Directories scaffolded."
+          },
+          "enabledPractices": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Practices the template enables."
+          },
+          "escalation": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateEscalationNode"
+            },
+            "description": "Escalation chains, sorted by category."
+          },
+          "name": {
+            "type": "string",
+            "description": "The Extension name (`--template <name>`)."
+          },
+          "options": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateOptionNode"
+            },
+            "description": "The `--set` options."
+          },
+          "recommendedConnectors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Connectors suggested for `--with`."
+          },
+          "roles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateRoleNode"
+            },
+            "description": "Roles contributed."
+          },
+          "schedules": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateScheduleNode"
+            },
+            "description": "Recurring heartbeats."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ExtensionCatalogSource",
+            "description": "Built in or installed."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Display title."
+          },
+          "triggers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/TemplateTriggerNode"
+            },
+            "description": "Event triggers."
+          },
+          "version": {
+            "type": "string",
+            "description": "Extension version."
+          }
+        }
       }
     }
   }

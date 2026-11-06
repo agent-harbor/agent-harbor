@@ -987,6 +987,12 @@ impl Server {
             // under `/tasks/:id`. See `handlers::sdk::ask`.
             .route("/ask", post(handlers::sdk::ask))
             // Task management
+            // Workspace Template catalog (Workspace-Templates M6): the one
+            // category of `GET /extensions` that exists today.
+            .route(
+                "/extensions",
+                get(handlers::workspace_templates::list_extensions),
+            )
             // Extras management (EX5) — list/info/add/remove/install/publish
             .route(
                 "/extras",
@@ -3684,9 +3690,39 @@ async fn real_hosted_healthz() -> &'static str {
 ///
 /// Every boot error maps to [`ServerError`] so the server FAILS CLOSED — it never
 /// finishes constructing (and therefore never binds / serves) on an unsafe or
-/// misconfigured database. `validate_security_config` already guaranteed a
-/// PostgreSQL `database_path`, a non-empty JWT secret/issuer/audience, and a
-/// 32-byte SSO KEK before this runs.
+/// misconfigured database.
+///
+/// # What is already guaranteed here, and where the DSN comes from
+///
+/// The provenance is the counter-intuitive part, and the shorter version of this
+/// comment cost a plan: it said only "`validate_security_config` already
+/// guaranteed a PostgreSQL `database_path`", which sent TPWI M29's bring-up
+/// looking for a `postgres://` `database_path` in a TOML file — where it is a
+/// REFUSAL. Both halves of that are true of different values, so the
+/// distinction is spelled out rather than compressed:
+///
+/// * The three DSNs arrive ONLY through the serving-only `EnvironmentFile`, as
+///   `AH_SERVING_DATABASE_URL`, `AH_WORKER_DATABASE_URL` and
+///   `AH_MAINTENANCE_DATABASE_URL`. `crate::config::resolve_real_hosted_database_urls`
+///   refuses a PostgreSQL `database_path` **in the configuration file**, refuses
+///   any of the three **in TOML**, and has no migration-credential fallback
+///   (`config.rs`'s `real_hosted_database_environment_rejects_owner_visibility_before_resolution`
+///   and `real_hosted_database_environment_requires_both_restricted_urls` cover
+///   every arm).
+/// * All three are PostgreSQL — forced-RLS tenant isolation is a PostgreSQL
+///   mechanism — and `config.database_path` **equals** `AH_SERVING_DATABASE_URL`.
+///   So the RESOLVED `database_path` reaching this function is a PostgreSQL URL,
+///   while a CONFIGURED one is a refusal: the serving process may not retain a
+///   separate owner/migration DSN.
+/// * Exactly-32-byte `AH_ORG_CONTEXT_HMAC_KEY`, SDK-token HMAC key
+///   (`crate::sdk_auth::SDK_TOKEN_HMAC_KEY_ENV`) and executor credential key
+///   (`ah_local_db::EXECUTOR_CREDENTIAL_KEY_ENV`).
+/// * A non-empty JWT secret, at least one issuer and at least one audience.
+/// * A 32-byte enterprise-SSO KEK (`SSO_SECRETS_KEK`).
+///
+/// That is eight guarantees; the superseded sentence named three and left the
+/// one that matters most ambiguous. `real_hosted_config_is_accepted` is the
+/// positive control for the set.
 async fn boot_real_hosted_cell(
     config: &ServerConfig,
 ) -> ServerResult<ah_platform_api::hosted_cell::HostedCell> {

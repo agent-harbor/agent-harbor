@@ -31,6 +31,28 @@ pub const DAEMON_CHANNEL_PATH: &str = "/daemon-channel";
 /// The SSE event name of every reverse-stream request.
 pub const DAEMON_CHANNEL_REQUEST_EVENT: &str = "request";
 
+/// The SSE event name of the first event of every reverse stream: which hub
+/// process the stream reached ([`DaemonChannelHello`]).
+pub const DAEMON_CHANNEL_HELLO_EVENT: &str = "hello";
+
+/// The data of the [`DAEMON_CHANNEL_HELLO_EVENT`] a hub sends first on every
+/// reverse stream.
+///
+/// A hub keeps one reverse stream per machine. A daemon whose catalog reaches
+/// one hub by two addresses (a LAN name and a VPN address) cannot tell from
+/// the URLs that they are one hub; `hub_id` tells it, so it holds one stream
+/// instead of two that evict each other.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DaemonChannelHello {
+    /// Names the hub process for as long as it runs: every stream that reaches
+    /// it carries the same id.
+    pub hub_id: String,
+    /// This stream's generation for the machine; a newer stream of the
+    /// machine has a larger one.
+    pub generation: u64,
+}
+
 /// The content type of a daemon's attach answer: one length-prefixed JSON
 /// `AttachOk`/`AttachErr`, then follower-protocol frames.
 pub const DAEMON_ATTACH_STREAM_CONTENT_TYPE: &str = "application/vnd.ah.attach-stream";

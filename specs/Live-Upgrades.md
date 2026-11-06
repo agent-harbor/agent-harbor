@@ -151,6 +151,40 @@ changed layout, the successor logged `Failed to decode inner SessionEvent
 from SessionEventSeq ... OffsetSkipsVariableBytes(13)` for an older
 recorder's session, and those events were lost.
 
+Compatibility spans one fleet pin in both directions, because a failed
+hand-over hands the daemon back to the previous pin's build while the new
+pin's runners keep recording:
+
+- **Wire.** A build of pin N+1 decodes every event a build of pin N writes,
+  and writes every event pin N knows in the bytes pin N wrote. A new field is
+  a new variant appended to the union, emitted after the event it refines
+  ([Session-Events.md § Wire compatibility of the SSZ union](Session-Events.md#wire-compatibility-of-the-ssz-union)).
+  The golden bytes cover every variant: `session_event_wire_golden.rs` holds
+  the bytes of every pin build for one sample of each, checks both
+  directions, and is extended (never edited) from each pin's own commit when
+  that pin is cut.
+- **Database.** A build of pin N opens a database that pin N+1's build
+  migrated: the extra migrations are all newer than its own, so the store is
+  class `ahead` ([Local-State-Classes.md § Classes](Local-State-Classes.md#classes))
+  and opens read-write with nothing applied. A pin's migrations are therefore
+  backward compatible with the previous pin's build (new tables, new nullable
+  or defaulted columns; no drops, renames or rewrites of what the previous
+  build reads). No down migration runs on a rollback; the previous build uses
+  the database as the newer one left it.
+- **Builds before this rule.** Pin 11 (efe2c0ec9c0) and earlier refuse a
+  migration they do not know. A hand-over from such a build to one that adds a
+  migration cannot be rolled back until the fleet runs a build that classifies
+  `ahead`; see § Fleet Procedure.
+- **Checked per pin.** `just test-pin-compatibility` runs the golden bytes,
+  the decoders of older layouts and the `ahead` tests. It is part of cutting
+  every pin.
+
+_Observed 2026-11-06 in pin 12's review:_ candidate 9825f3f6 inserted
+`patch_id_sha256` into `SessionGitCommitAttributedEvent`, so commit events
+were lost between that build and pin 11 in both directions. It also added
+the telemetry-badge migration, after which a rollback to pin 11's daemon
+would refuse its own `daemon.sqlite`.
+
 ### LU-AREQ8: A safe checkpoint is the end of a turn
 
 A safe checkpoint is the end of a turn with no sub-agents running and no
@@ -410,7 +444,7 @@ person expects the pane to behave as if the agent ran in it:
   becomes a resize frame. `SIGHUP` (pane closed) ends only the viewer: the
   session keeps running detached, and `ah session attach --running` reopens
   a window for it ([OD-1](#od-1-what-closing-the-pane-of-a-foreground-launch-means); today it ends the session).
-- **Closing the session.** The live viewer's close command (the `Ctrl+^`
+- **Closing the session.** The live viewer's close command (the `Ctrl+6`
   leader, then `F10`) stops the session: the agent is asked to exit, then
   signalled.
 - **The same commands.** The attach viewer offers everything the in-process
@@ -543,6 +577,12 @@ declaration provides one, from the agent's own report.
 | `draft`           | the half-typed input line; kept outside the capture (§ Safe checkpoint)                              |
 
 ### Safe checkpoint (LU-AREQ8)
+
+The checkpoint and the inbox's "needs input" are two predicates over the
+same activity record and session state, defined in
+[Session-Activity-States.md § States](Session-Activity-States.md#states);
+the sub-agents and background work of Claude Code come from its task
+ledger there (☐ NI-M2, NI-M4).
 
 A **safe checkpoint** is the end of a turn with no sub-agents running and no
 pending tool executions:
@@ -1163,9 +1203,55 @@ Serves: LU-AREQ3, LU-AREQ6.
   `failed (<reason>)`, `pending (checkpoint unobservable)`, and `runner
   behind` (information only, not pending). `--upgrade-pending` and
   `--runner-behind` filter.
+  - `runner behind` is judged by the daemon, as `ah upgrade status` judges a
+    runner build (below), and carried on the session list and detail
+    responses as `runner_behind: true`, beside
+    `reconnecting`. It is an additive field, absent when false and from
+    daemons that predate it, so older clients and servers read the row
+    unchanged. It is a separate flag rather than one more column value
+    because a session can have an agent upgrade pending and an old runner at
+    once; `--runner-behind` finds both. The column shows the agent upgrade
+    state when there is one, else `runner behind`.
+  - `ah session list` prints the column the way it prints `reconnecting`: the
+    value after the status columns, nothing when it is empty. The filters are
+    applied by the client to every `running` session (they imply
+    `--status running` and the whole list, not one page), so they work against a server
+    that has no such query parameter; such a server marks no session, and the
+    filtered list is empty.
 - `ah upgrade status` prints the installed version, the daemon's version,
   and one line per running session with its runner build, agent version,
   policy and upgrade state.
+  - The installed version is the runtime root the activation store's current
+    pointer names, for the daemon that store governs (§ Daemon replacement:
+    the one its activation recorded). An environment that names no store, or
+    a store that governs another daemon (an isolated `AH_HOME`), has none,
+    and then no build is `behind`.
+  - The daemon's version is the executable its PID file's payload identity
+    names: `current` when it lies under the installed root, `behind` when it
+    does not, `unknown` when there is no installed version or the identity
+    names no executable.
+  - A session's runner build is the runtime root of the runner live reference
+    that names the session (the reference the recorder writes in the
+    activation store, `session_id` in its metadata) and whose process still
+    runs: `current` under the installed root, `runner behind` otherwise, and
+    `unknown` when no such reference exists (a runner whose environment pins
+    no root). Should two live references name one session (a leftover whose
+    death cannot be told, § Stale runner references), the newer one counts.
+    Sessions that are not `running` are not listed, and neither is a
+    reference that names no listed session.
+  - Builds are judged by path, as the daemon replacement rule judges them:
+    one installed version reached through a root outside the current one (a
+    profile wrapper's store path, while the current pointer names a version
+    directory) reads `behind`.
+  - The agent version is the one the recorder reported, blank when it
+    reported none.
+  - It never starts a daemon: it reads the PID file, and with no daemon
+    running it says so and lists no sessions. It reads the store without
+    opening it, so it neither creates nor locks anything there. A source it
+    cannot read (the current pointer, the daemon's session list, a reference
+    file) is reported on its own line, and the rest is still printed.
+  - The policy and the agent upgrade state come with LU-M6 (§ Agent
+    Upgrades); until then the line carries the runner build only.
 - The WebUI's session list and session page show the same state as a badge;
   during `upgrading` the terminal panel shows the placeholder the viewers
   show.
@@ -1175,6 +1261,26 @@ Serves: LU-AREQ3, LU-AREQ6.
   whose runner is on an old build with `--runner-behind`.
 - During a viewer or agent upgrade the session stays `running`. It is never
   shown `stopped`, `failed` or `paused` because of an upgrade.
+- `reconnecting` ([OD-5](#od-5-the-status-of-a-session-during-the-reconnect-window)):
+  a `running` session whose recorder has not registered with the daemon since
+  the daemon started, and whose recorder process, as recorded by the previous
+  daemon (§ Daemon replacement), still runs. The session list and detail
+  responses carry it as `reconnecting: true` beside the status, which stays
+  `running`: a new `SessionStatus` would be rejected by older clients and by
+  the hub. It is set at the daemon's start for each session it found recorded
+  whose recorder process lives, and cleared when one of the session's
+  recorder connections (its control link or its event producer) registers,
+  or when that process exits. This holds whether or not the start reconciles
+  its sessions (a hot hand-over's successor does not): a session whose
+  recorder is gone will never reconnect, so it is never shown as if it would.
+  A direct session's recorder runs on another machine and is never awaited.
+  A session that is not `running` is never `reconnecting`.
+  `ah session list` prints it as a `reconnecting` column right after the
+  status, the way it prints `awaiting input`, so the status column stays the
+  word `--status` takes; `ah session show` prints a `Recorder:` line. It is
+  this daemon's view of its own links: it lives in the daemon's memory, is
+  not uploaded with the session row, and a hub lists such a session as
+  `running`.
 
 ## CLI
 
@@ -1194,6 +1300,41 @@ ah upgrade (<AGENT>… | --all | --session <SESSION_ID>…) [--asap | --now]
   every viewer to upgrade in place, and (3) applies the agent policy (the
   configured one, or `--policy` for this run) to every running session. It
   reports one line per session and exits non-zero if any step failed.
+  - Step (1) judges the daemon as `ah upgrade status` does (§ Display). A
+    daemon that is `behind`, or `unknown` while there is an installed
+    version, is handed over by repeating the activation that installed the
+    current version: the same installed-version directory, storage mode,
+    version id, runtime channel, daemon executable and runtime pin, read from
+    the current pointer's metadata, where the activation records them. A
+    managed activation records them as an external one does; before this
+    step it recorded nothing, not even the daemon it handed over, so its
+    pointer governed only the default daemon.
+    - The runtime pin is recorded since this step. A pointer that predates it
+      is repeated without one, and the successor then has no GC root rather
+      than the one of whichever build ran `apply`; the line says so. A `nix`
+      installation is never repeated without its pin, because its daemon
+      cannot launch sessions without one: the step fails and names the
+      activation (`home-switch`) to run instead.
+    - Only the pointer's own version runs: an installed-version directory
+      that is not the pointer's root, or a daemon executable outside it,
+      fails the step.
+    - `unknown` is a daemon whose identity names no executable, which
+      predates LU-M1, so it is restarted. The activation keeps a daemon whose
+      executable is the installed daemon executable reached through a link
+      outside the root, and the line says `kept by the activation`.
+    - A `current` daemon is left alone. With no daemon running there is
+      nothing to hand over (the next client starts the current build), and
+      with no installed version there is nothing to hand over to: both are
+      reported, not failures. A daemon that exits before the activation
+      reaches it is reported as not running.
+    - A current pointer that cannot be read, or a hand-over that fails (it
+      rolls back, § Daemon replacement), fails the step.
+    - The step is the activation, so like every activation it then stops the
+      user's idle isolated daemons of older builds (§ Daemon replacement).
+  - It prints `daemon\t<what it did>`, then a line per later step. Until
+    LU-M4 and LU-M6 land, steps (2) and (3) print
+    `viewers\tnot available in this build` and
+    `agents\tnot available in this build` and do not fail the command.
 - `ah upgrade <AGENT>…` (for example `ah upgrade claude codex`): LU-AREQ4
   ([OD-13](#od-13-what-upgrade-now-waits-for)). It upgrades every running session of the named agents (`--all`:
   of every agent), or the sessions given with `--session`, to the
@@ -1221,6 +1362,23 @@ Serves: LU-AREQ6. Until LU-M7 lands, the procedure is the interim one below.
 
 ☐ Planned: a pin is cut at a commit whose version no earlier pin had, since a
 fleet build bumps the build number ([Versioning-Strategy.md § Fleet Builds](Versioning-Strategy.md#fleet-builds)).
+
+**Cutting a pin.** The candidate passes `just test-pin-compatibility`
+(LU-AREQ7) before the pin is cut, and the golden bytes are extended from the
+pin's own commit. A candidate whose migrations the current pin cannot open is
+preceded by a **bridge pin**: the current pin's commit plus only the change
+that lets it open them, rolled out first, so that a failed hand-over to the
+candidate can always fall back. This applies whenever a pin carries a
+migration that the build it replaces would refuse; since `ahead`, that is
+only a migration the previous pin cannot read (a flatten, or a
+backward-incompatible change).
+_Manager decision (agent-upgrades, 2026-11-06), under LU-AREQ7 and the
+operator's rule that upgrades never disrupt work:_ bridge pins are used
+because a hand-over must always be able to fall back, and a bridge that hands
+over cleanly costs nothing visible. Pin 12 adds the telemetry-badge migration
+over pin 11 (efe2c0ec9c0), which predates `ahead`. Its bridge, pin 11b, is
+6222559f486 on branch `pin11b-bridge`: efe2c0ec9c0 plus only the `ahead`
+runner change of f278fb110 (`crates/ah-db-migrations` and its tests).
 
 **Target (after LU-M7).** `home-switch` runs `ah upgrade apply` as the user
 ([OD-8](#od-8-who-runs-ah-upgrade-apply-on-the-fleet))
@@ -1509,6 +1667,28 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
     a store path since collected; nothing then starts at login until a
     client starts the daemon.
 
+  - **macOS Local Network access.** macOS lets a process reach hosts on
+    the local network only with the Local Network permission of the
+    process it is charged to (its "responsible" process, inherited from
+    whoever started it), and a background process cannot ask for it.
+    _Observed 2026-11-05 on m3_ (issue
+    `2026-11-05-a-mac-daemon-handed-over-over-ssh-loses-the-lan-hub-when-the-session-ends`):
+    the pin-8 successor, started by an activation that ran over SSH, was
+    charged to that SSH session (`com.apple.sshd-keygen-wrapper`). It reached
+    the hub for 105 s. About 4 s after the session exited, the kernel's
+    network policy (NECP) cut its open connections and has refused every new
+    one to the LAN hub with `EHOSTUNREACH`, while a shell on the Mac still
+    reaches the hub. Inferred from that one trace, not yet tested
+    separately: access follows the live responsible process, so a daemon
+    started from a terminal window keeps it while that terminal app runs,
+    and one handed over from SSH keeps it only while the session lasts. The
+    daemon keeps retrying with new connections. The server pool reports the
+    refusal once per outage at ERROR (`upstream_server_local_network_refused`)
+    and in the server's `last_error`, naming the remedy: run the hand-over
+    again from a terminal window in the Mac's GUI session. How a rollout
+    keeps the permission across upgrades is
+    [OD-21](#od-21-local-network-access-of-a-mac-daemon-across-upgrades).
+
   - The Agent Harbor app bundle's own LaunchAgent (users without Nix) runs
     the bundled CLI. It is the product path and outside the fleet's module.
 
@@ -1547,11 +1727,46 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
     named could not serve here.
   - _Display:_ the visible `reconnecting` state of
     [OD-5](#od-5-the-status-of-a-session-during-the-reconnect-window)
-    (shown as such, never as `stopped`) is part of LU-M7 (§ Display),
-    together with the `UPGRADE` column. Until then, such a session reads
-    `running` during the window, which its live runner makes true. It
+    (shown as such, never as `stopped`) is part of LU-M7 (§ Display). It
     cannot be a new `SessionStatus`: older clients, and the hub, reject an
     unknown status, so it is an additive field of the session view.
+    _Implemented_ in LU-M7: the daemon's recording aggregator keeps the set
+    of sessions it awaits (`ah_rest_server::reconnect_window`) and the REST
+    session list and detail report it
+    (`crates/ah-server/tests/daemon_restart_adoption.rs`,
+    `a_session_awaiting_its_live_recorder_reads_reconnecting`).
+
+### Stale runner references
+
+A recorder that pins its runtime root records a `Runner` live reference in the
+activation store and removes it when it exits. A recorder killed outright (an
+OOM kill, a host crash) leaves the reference behind. Until 2026-11-05 the
+successor's pre-drain validation refused any runner reference whose pid was
+dead, so one such leftover blocked every later hand-over on the host: the
+pin-7 rollout failed on nixos-ci-bare-002 with "live runner reference … points
+at dead pid 563153", left from a crash hours earlier (issue
+`2026-11-05-a-runner-reference-left-by-a-crash-blocks-every-hand-over`). The
+same leftover also made every later daemon start skip its stale-session
+reconciliation, which counts live runner references the same way.
+
+The rule now: neither the hand-over nor the start's reconciliation counts a
+runner reference whose process is gone, and the hand-over removes it once the
+live references have passed validation, so a hand-over that fails leaves the
+store as it found it. Nothing is signalled. The process is gone when its pid
+is dead (or a zombie), or when the pid belongs to another process, one whose
+start time differs from the start time the reference records
+(`process_start_ticks`, the Linux `/proc/<pid>/stat` start time, written by
+recorders from this change on). When the start times cannot be compared (an
+older reference records none; off Linux there is none to read), a live pid
+counts as the runner: wall-clock times cannot stand in, since a process's
+start time is derived from the boot time and moves with every clock step, and
+such a pid never blocked a hand-over. A reference whose runner is alive is
+validated and adopted as before, and its unsupported protocol version still
+aborts the hand-over. A reference whose removal fails is logged and does not
+block the hand-over. Known limit: a recorder running in another pid namespace
+records a pid this rule reads in the daemon's; no production path writes one.
+Test: `e2e_public_activation_reaps_runner_references_whose_process_is_gone`
+(`crates/ah-cli/tests/daemon_hot_upgrade_m3.rs`).
 
 ## Tests
 
@@ -1882,6 +2097,30 @@ Every new release of an agent is outside its declaration's
 - (c) Upgrade without a probe and warn.
 
 **Decided (2026-11-03):** (a), with a fuller probe: Agent Harbor ships the scenario mock's scenario files with its payload, and the probe runs the new executable through them (§ Versions no declaration covers). The probe skip that (a) gave the forced upgrade is a separate `--no-probe` flag; `--now` does not skip it.
+
+### OD-21: Local Network access of a Mac daemon across upgrades
+
+A Mac's daemon reaches a LAN hub only while the process it is charged to
+holds, or is exempt from, the Local Network permission (§ Daemon replacement,
+"macOS Local Network access"). A successor started over SSH loses it when
+the session ends.
+
+- (a) The predecessor starts its successor, which then inherits the
+  predecessor's attribution (normally the terminal app the first daemon was
+  started from); the activation only asks for the hand-over. This holds
+  while that chain began in a permitted app, and inherits a lost permission
+  as well (m3's current daemon would pass its broken attribution on).
+- (b) The daemon is its own responsible process with a stable code-signing
+  identity (a stably signed `ah`, or a signed helper app holding the
+  permission), approved once in System Settings › Privacy & Security ›
+  Local Network; an upgrade keeps the identity, so the approval holds.
+  Needs a signing identity in the Nix build.
+- (c) Keep the hand-over as it is, and make the fleet procedure run the Mac
+  rollouts' activation from a terminal window in the GUI session; the ERROR
+  alert catches a rollout that does not.
+
+**Not decided.** The alert and the remedy it names ship now; the choice
+between (a), (b) and (c) is the operator's.
 
 ## Remote LLM Proxy Upgrades (proposed, awaiting operator approval)
 

@@ -1,0 +1,207 @@
+#+TITLE: The WebUI terminal adds about 25 ms between a key and its echo; infinite CSS animations on the task page cause it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor 0.6.16 (the pin the fleet hub runs), headless Chromium on nixos-ci-bare-004, loopback
+  :area: WebUI task details page and its terminal panel (xterm.js 5.5, DOM renderer); the hub's terminal WebSocket relay
+  :owner: webui-term (the terminal panel and xterm options); the status-dot animations are the task page's, so webui-taskpage for those
+  :requirement: operator request R26 (2026-11-05): "I can feel a slight lag when interacting with the terminal in the WebUI. It's worth profiling where unnecessary latency might be injected."
+  :END:
+
+* Summary
+
+  The server path is not the problem. From a typed byte reaching the hub to
+  the echo leaving it takes about 0.8 ms at p50 (hub with an enrolled
+  executor) and 0.7 ms (workstation daemon). In the browser the same echo
+  takes 26 ms p50 from keydown to the DOM, 33 ms at p95. About 30 ms of
+  that is added by the page: while any infinite CSS animation runs, Chromium
+  delivers the WebSocket message and runs xterm's render on the next 60 Hz
+  frame instead of at once. Disabling the animations takes keydown → DOM from
+  26.4 to 2.1 ms p50 (33.5 to 2.6 ms p95) with nothing else changed.
+
+* Method
+
+  =webui/e2e-tests/webui-term/bench_webui_terminal_latency.spec.ts= (new; the
+  benchmark a fix is measured by). Two real topologies, each an isolated
+  =AH_HOME=, nothing mocked:
+
+  - =hub=: =ah server start= with an enrolled executor
+    (=ah server enrollment-agent=), the browser signed in at =/auth/password=,
+    the session placed on the executor.
+  - =workstation=: =ah daemon serve= launches the session (server-resident
+    path with the recorder). This daemon serves the WebUI only from a build
+    (=AH_WEBUI_DIR=), none was available, so only the raw client ran there.
+
+  The agent is a stand-in on a real PTY that echoes each byte as =k<n>= and
+  logs, with =time.time_ns()=, when it read the byte and when it wrote the
+  echo. Browser, hub and agent share a machine, so all clocks agree. The
+  browser marks (=performance.timeOrigin + performance.now()=) come from an
+  init script: keydown (capture), =WebSocket.send=, the first =message=
+  listener, a =MutationObserver= on the DOM, then the next animation frame.
+  A raw Node =ws= client drives and observes the same endpoint with no
+  browser. Tracing, video and screenshots are off: Playwright's per-action
+  DOM snapshot costs the page's main thread milliseconds per keystroke and
+  was first measured as latency.
+
+* Per-hop table (ms, 120 keystrokes, 220 ms apart, after 10 warm-up)
+
+  | hop | what | p50 | p95 |
+  |-----+------+-----+-----|
+  | H1 | keydown → =WebSocket.send= (xterm input handler) | 0.1 | 0.2 |
+  | H2 | send → agent read (hub → executor → PTY write → read) | 0.4 | 0.5 |
+  | H3 | agent read → echo written (the stand-in) | 0.02 | 0.03 |
+  | H4 | echo written → =message= in the page (PTY read, recorder, terminal model, fan-out, browser receive) | 9.3 | 16.2 |
+  | H5 | message → DOM updated (xterm parse + render, DOM renderer) | 16.6 | 17.0 |
+  | toDom | H1 to H5, keydown → DOM updated | 26.4 | 33.5 |
+  | H6 | DOM updated → next animation frame (a measurement artifact: the DOM was updated inside a frame) | 16.2 | 16.5 |
+
+  The same keystrokes with no browser (raw WebSocket client, send → frame
+  received): hub 0.8-0.9 ms p50 / 0.9-1.3 p95; workstation 0.7-0.8 p50 /
+  1.9-2.1 p95. Its parts: send → agent read 0.4, agent 0.02, echo → frame 0.3-0.4.
+  So hops H2 and H4 are ~0.4 ms each on the server side; the other 8.9 ms of H4
+  is the browser's, and H5's 16.6 ms is the render waiting for a frame.
+
+  The server's internals (hub relay, executor stream, PTY write, recorder,
+  terminal model, snapshot, fan-out) are not separable from outside: their
+  sum is that ~0.8 ms. Reading the code agrees: the relay
+  (=relay_terminal_ws_direct=, =crates/ah-rest-server/src/handlers/sessions.rs=)
+  has no timer, batch or flush interval and forwards each frame as it arrives.
+
+* The cause
+
+  Controls, same machine, same Chromium:
+
+  | page | keydown → DOM p50 / p95 (ms) |
+  |------+------------------------------|
+  | bare page, WebSocket echo, no xterm (key → message) | 1.6 / 2.8 |
+  | bare xterm.js 5.5 (DOM renderer, 80x24), echo server | 1.0 / 1.5 |
+  | the same page plus two infinite CSS animations (=pulse=, =ping=) | 24.9 / 33.1 |
+  | the WebUI task page | 26.4 / 33.5 |
+  | the WebUI task page, every CSS animation disabled | 2.1 / 2.6 |
+
+  A Chromium timeline of one keystroke on the WebUI page shows the main
+  thread idle for about 10.5 ms after the keydown handler, then a frame; the
+  echo's message task runs only after it. The task page runs three infinite
+  animations (found with =document.getAnimations()=):
+
+  - =<span class="... animate-pulse">= the active-status dot,
+  - =<div class="... animate-ping">= the cyan ring beside it,
+  - =<span class="xterm-cursor xterm-cursor-blink">= the terminal cursor.
+
+  Disabling any one or two leaves the delay in place (pulse, ping, cursor,
+  pulse+ping: key → DOM 41-43 ms total, H4 7.5-8.9, H5 16.6-16.8); only
+  disabling all three removes it. They also make the page recalculate style
+  14-17 times per keystroke instead of 2-4.
+
+  Caveat: measured in headless Chromium (software compositor, 60 Hz timer).
+  Whether a GPU-composited Chrome on the operator's Mac delays the message
+  the same way is unproven; the benchmark runs there unchanged
+  (=PLAYWRIGHT_CHROMIUM_EXECUTABLE= and =AH_BIN= pointing at that machine's
+  Chrome and =ah=). Every animation-driven frame is main-thread work in any
+  case.
+
+* Suspects checked and not found
+
+  - Per-frame JSON and base64: well under a millisecond (a 60-byte echo is a
+    ~150-byte frame).
+  - Waiting on the recording before forwarding: the whole server path is
+    0.8 ms with the recorder running.
+  - Polling intervals and flush timers in the relay: none on this path. The
+    recorder's periodic writer (250 ms budget, =ah-recorder/src/writer.rs=)
+    is on the write side and did not show.
+  - xterm's DOM renderer: with animations off, parse + render is 1.6 ms p50
+    (80x24). Larger grids were not measured; the renderer comparison with the
+    WebGL addon is open (no canvas is present today).
+  - Real hub, read-only (macbook-2012, from nixos-ci-bare-004): WebSocket
+    ping RTT 0.8-1.1 ms p50 (p95 2-41 ms under load), socket open 52 ms
+    (187 ms for a session on nixos-ci-bare-001), the first frame arrives with
+    the open, output frames are not coalesced (gaps as small as 0.2 ms, 60-100
+    byte frames). The origin time of real output cannot be read without
+    touching the session, so no per-hop figure exists for it.
+
+* Unconfirmed risk: no =TCP_NODELAY=
+
+  =axum::serve= (axum 0.7.9, =crates/ah-rest-server/src/server.rs=) does not
+  set =TCP_NODELAY= on accepted sockets, and nothing else in the REST server
+  does (=grep nodelay= finds it only in other crates and in tests). The
+  benchmark's =RAWB= row has the agent write two small frames 1 ms apart;
+  on loopback they arrive 0.97 ms apart, so no Nagle hold-back showed. A
+  real LAN or NetBird link, where delayed ACKs are in play, was not
+  measured. Measure it on one before changing anything.
+
+* Expected
+
+  Keydown → DOM updated at most a few milliseconds at p50 and under 15 ms
+  at p95 on loopback, which the page achieves once its infinite animations
+  are gone (2.1 / 2.6 ms measured). The terminal cursor may still blink: do it
+  with a timer that toggles a class twice a second, so the page is not
+  frame-driven between toggles; the status dot and ring need to be static
+  or run only while the terminal does not have focus.
+
+* Reproduction
+
+  From =webui/e2e-tests/webui-term= (needs =python3= on PATH, a Chromium and
+  the repo's =node_modules=):
+
+  : AH_BIN=$(command -v ah) PLAYWRIGHT_CHROMIUM_EXECUTABLE=$(command -v chromium) \
+  :   TERMINAL_LATENCY_P95_BUDGET_MS=15 \
+  :   node ../../../node_modules/playwright/cli.js test bench_webui_terminal_latency.spec.ts -g hub
+
+  Today it fails (=toDom= p95 33.5 against 15). With
+  =TERMINAL_LATENCY_EXPERIMENT=noanim= (every CSS animation disabled by an
+  injected style) it passes at 2.6, which is the proof that the animations
+  are the cause. The other experiments: =pulse=, =ping=, =cursor=, =contain=
+  (CSS containment on the panel) and =nosidebar=: the last two change
+  nothing. =TERMINAL_LATENCY_TRACE_DUMP=1= prints one keystroke's main-thread
+  timeline. Results are also written as JSON under
+  =target/test-logs/webui-e2e/webui-term/=.
+
+  The test to run before and after a fix: =bench_webui_terminal_latency_hub=
+  (browser and raw client) and =bench_webui_terminal_latency_workstation=
+  (raw client; the browser part runs when =AH_WEBUI_DIR= holds a build).
+  Proposed budget, for the owner to set: =toDom= p95 under 15 ms.
+
+* Not done
+
+  - The workstation daemon's browser path (no WebUI build available here).
+  - A headed, GPU-composited Chrome (the operator's own), and a real LAN hop.
+  - Grids larger than 80x24 and the WebGL addon.
+
+* Follow-up, 2026-11-06 (R26 continued)
+
+** The animations fix (872d82b65413) measured
+   WebUI built from the =agents= tip (=yarn run build:client= then
+   =scripts/build-csr.sh=), served by the same isolated hub, headless
+   Chromium, 120 keystrokes:
+
+   | | before p50 / p95 | after p50 / p95 |
+   | toDom (keydown to DOM updated) | 26.4 / 33.5 | 3.6 / 11.3 |
+   | H5 (xterm parse and render) | 16.6 / 17.0 | 1.6 / 6.3 |
+
+   The 15 ms toDom budget passes (=TERMINAL_LATENCY_P95_BUDGET_MS=15=).
+   What remains is the page's own work: H1 0.2, H2 0.8, H4 0.6, H5 1.6 ms
+   p50. H6 (9.8 p50) is the wait for the next frame, a measurement
+   artifact. Nothing else we add shows up on loopback.
+
+** The network leg, and TCP_NODELAY
+   The hub does not set =TCP_NODELAY=; with a round trip to the client, a
+   second small frame arrives a round trip late. See
+   =issues/2026-11-06-hub-listener-does-not-set-tcp-nodelay.org=. Filed
+   with a repro (=webui/e2e-tests/webui-term/bench_terminal_nagle.sh=).
+
+** The operator's Mac
+   The benchmark ran in the Google Chrome 156 on m1-mini (headed, the
+   operator's real browser), against an isolated hub on that Mac and the
+   fixed WebUI. The numbers are not usable as latency: the Mac was
+   saturated (load average 168 to 226 on 10 cores, 0% idle, 73% system
+   time, 118 running processes: dozens of Claude sessions, 124 =bash=
+   polling loops, 12 concurrent =fleet-campaign census=, 48 Chrome
+   renderer helpers, WindowServer at 28%). Only 10 of 100 keystrokes
+   matched; H4 (agent write to browser message) was 134 ms p50, the
+   page's own render (H5) 1.2 ms. The lag the operator feels is very
+   likely this Mac's CPU starvation, which no change to our code removes.
+   Re-run on a quiet machine (or when the Mac's load drops) for a clean
+   figure: =PLAYWRIGHT_HEADLESS=false PLAYWRIGHT_CHROMIUM_EXECUTABLE=
+   '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'=.

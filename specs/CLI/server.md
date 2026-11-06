@@ -600,6 +600,53 @@ they expire (12 hours) or the hub restarts.
 OPTIONS
 
 - `--password-file <PATH>`: Read the password from the first line of this file.
+- `--server <NAME|URL>`: Set the password on that hub, over its admin API
+  (`PUT /api/v1/auth/webui-password`), with the catalog entry's credential.
+- `--db-path <PATH>`: Store the hash beside this daemon database.
+
+#### SETPW-AREQ1: The command names the hub it sets the password for `[status:proposed]`
+
+Operator request R4, 2026-11-05: the operator ran `set-password` on their Mac
+and the hash went to the Mac's own state, which no hub reads; the hub then
+refused every sign-in. The command says which server the password is for
+before and after it writes: the hub it reached with `--server`, else the
+hub running on this machine for this environment (its pid file names its
+database), else the database named by `--db-path`, `AH_DAEMON_DB_PATH` or
+`AH_HOME`. When none applies — no hub runs here and nothing names a
+database — it refuses and says how to target the hub (run it on the hub's
+machine with the hub's `AH_HOME`, or `--server <name>`), instead of writing
+a hash nothing reads. Check: `set_password_targets_the_running_hub` and
+`set_password_without_a_hub_refuses` (`crates/ah-cli/tests`).
+
+#### SETPW-AREQ2: `--server` sets the password over the hub's admin API `[status:proposed]`
+
+`PUT /api/v1/auth/webui-password` with `{"password": "…"}` sets the hash on
+the hub. It needs an `Authorization` credential of the hub's owner (an API
+key or bearer token; a browser cookie is refused) and REST authentication
+configured on the server, so a workstation daemon without authentication
+does not offer it. It answers `200 {"status":"set"}`, never the hash or the
+password, and is audited. Over plain HTTP to a non-loopback hub the command
+warns that the password crosses the network in the clear. Check:
+`webui_password_set_over_the_admin_api` (`crates/ah-rest-server/tests`).
+
+#### SETPW-AREQ3: Sign-in says why it failed `[status:proposed]`
+
+Operator request, 2026-11-05: "no password is set on this hub" is told apart
+from "wrong password". `POST /api/v1/auth/password/session` answers `401
+password_not_set` when the hub has no usable password (none set, or its file
+unreadable), saying how to set one, and `401 invalid_password` for a wrong
+one; only the latter counts against the throttle. This supersedes
+Self-Hosted-Fleet.md §3.9's "the same 401 … whether or not a password is
+set". The form shows the reason. Check: `password_sign_in_tells_unset_from_wrong`.
+
+#### SETPW-AREQ4: The one-time link signs the whole WebUI in, at an address that opens `[status:proposed]`
+
+`ah webui --login-url` on a hub prints a link another machine can open: the
+hub's address as the user configuration names it (`webui.assigned-name`, else
+the machine's host name), never `0.0.0.0`. A session redeemed from the link
+admits the WebUI's routes as a password session does, since the link is
+minted only through the owner's control socket on that machine. Check:
+`login_url_names_a_reachable_host` and `ui_login_session_reaches_the_dashboard`.
 
 ### ah server autostart / ah server remote-tasks
 

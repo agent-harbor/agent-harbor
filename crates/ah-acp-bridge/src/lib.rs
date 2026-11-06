@@ -244,6 +244,10 @@ pub fn session_event_to_notification(
             "[commit attributed] +{} / -{} lines",
             evt.lines_added, evt.lines_removed
         )),
+        ApiSessionEvent::SessionGitCommitPatchId(evt) => agent_chunk(&format!(
+            "[commit patch id] {}",
+            bytes_to_string(&evt.commit_sha)
+        )),
         ApiSessionEvent::SessionPullRequestAttributed(evt) => agent_chunk(&format!(
             "[pull request attributed] {} #{} {}",
             evt.forge_kind.as_str(),
@@ -251,8 +255,10 @@ pub fn session_event_to_notification(
             evt.state.as_str()
         )),
         ApiSessionEvent::SessionRepoInventorySample(evt) => agent_chunk(&format!(
-            "[repository inventory] {} code lines, {} doc lines, {} tests",
-            evt.tracked_code_loc, evt.tracked_doc_loc, evt.tracked_test_count
+            "[repository inventory] {} code lines, {} doc lines, {}",
+            evt.tracked_code_loc,
+            evt.tracked_doc_loc,
+            evt.test_count_label()
         )),
         ApiSessionEvent::SessionDeepResearchCompleted(evt) => agent_chunk(&format!(
             "[deep research completed] {}",
@@ -1337,6 +1343,13 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "lines_added": evt.lines_added,
             "lines_removed": evt.lines_removed,
             "doc_lines_delta": evt.doc_lines_delta,
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::SessionGitCommitPatchId(evt) => json!({
+            "type": "session_git_commit_patch_id",
+            "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
+            "commit_sha": bytes_to_string(&evt.commit_sha),
+            "patch_id_sha256": bytes_to_string(&evt.patch_id_sha256),
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::SessionPullRequestAttributed(evt) => json!({

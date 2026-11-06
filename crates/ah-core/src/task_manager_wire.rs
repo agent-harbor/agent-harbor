@@ -378,13 +378,17 @@ impl SessionEventSeqPayload {
     /// Decode the events the frame carries, in order. A frame from a build that
     /// encoded the awaiting-input kind as a third field of the park (commit
     /// d1cc792b and the builds of its window) decodes into the park and its
-    /// kind, so a mixed fleet keeps the park it would otherwise drop
+    /// kind, so a mixed fleet keeps the park it would otherwise drop. Likewise
+    /// a commit attribution of build 9825f3f6, which carried the patch id
+    /// inside the commit event, decodes into the commit and its patch id
     /// (`specs/Live-Upgrades.md` LU-AREQ7; `specs/Session-Events.md` § Wire
     /// compatibility).
     pub fn decode_events(&self) -> Result<Vec<SessionEvent>, ssz::DecodeError> {
         match <SessionEvent as Decode>::from_ssz_bytes(&self.event_bytes) {
             Ok(event) => Ok(vec![event]),
-            Err(error) => legacy_awaiting_input(&self.event_bytes).ok_or(error),
+            Err(error) => legacy_awaiting_input(&self.event_bytes)
+                .or_else(|| legacy_commit_with_patch_id(&self.event_bytes))
+                .ok_or(error),
         }
     }
 }
@@ -3374,4 +3378,71 @@ fn legacy_awaiting_input(bytes: &[u8]) -> Option<Vec<SessionEvent>> {
             },
         ),
     ])
+}
+
+/// The commit attribution as build 9825f3f6 (the first pin-12 candidate)
+/// encoded it: the patch id inserted between the commit id and the parents.
+/// Every other build carries the patch id in its own union variant, after the
+/// commit event, so that the commit event keeps one layout across pins.
+#[derive(SszDecode)]
+struct LegacyCommitAttributedWithPatchIdEvent {
+    session_id: Vec<u8>,
+    repo_fingerprint: Vec<u8>,
+    project_fingerprint: Vec<u8>,
+    commit_sha: Vec<u8>,
+    patch_id_sha256: Vec<u8>,
+    parent_shas: Vec<Vec<u8>>,
+    authored_at: Vec<u8>,
+    lines_added: u64,
+    lines_removed: u64,
+    /// The `i64` as its two's-complement `u64` (`ssz_i64`).
+    doc_lines_delta: u64,
+    timestamp: u64,
+}
+
+/// The events of a 9825f3f6 commit attribution frame: the commit, then its
+/// patch id when it had one. `None` when the bytes are not that frame, so the
+/// caller reports the original error.
+fn legacy_commit_with_patch_id(bytes: &[u8]) -> Option<Vec<SessionEvent>> {
+    use ah_rest_api_contract::{SessionGitCommitAttributedEvent, SessionGitCommitPatchIdEvent};
+    let commit_selector =
+        SessionEvent::SessionGitCommitAttributed(SessionGitCommitAttributedEvent {
+            session_id: Vec::new(),
+            repo_fingerprint: Vec::new(),
+            project_fingerprint: Vec::new(),
+            commit_sha: Vec::new(),
+            parent_shas: Vec::new(),
+            authored_at: Vec::new(),
+            lines_added: 0,
+            lines_removed: 0,
+            doc_lines_delta: 0,
+            timestamp: 0,
+        })
+        .as_ssz_bytes()[0];
+    if bytes.first().copied() != Some(commit_selector) {
+        return None;
+    }
+    let legacy = LegacyCommitAttributedWithPatchIdEvent::from_ssz_bytes(&bytes[1..]).ok()?;
+    let patch_id = (!legacy.patch_id_sha256.is_empty()).then(|| {
+        SessionEvent::SessionGitCommitPatchId(SessionGitCommitPatchIdEvent {
+            session_id: legacy.session_id.clone(),
+            repo_fingerprint: legacy.repo_fingerprint.clone(),
+            commit_sha: legacy.commit_sha.clone(),
+            patch_id_sha256: legacy.patch_id_sha256,
+            timestamp: legacy.timestamp,
+        })
+    });
+    let commit = SessionEvent::SessionGitCommitAttributed(SessionGitCommitAttributedEvent {
+        session_id: legacy.session_id,
+        repo_fingerprint: legacy.repo_fingerprint,
+        project_fingerprint: legacy.project_fingerprint,
+        commit_sha: legacy.commit_sha,
+        parent_shas: legacy.parent_shas,
+        authored_at: legacy.authored_at,
+        lines_added: legacy.lines_added,
+        lines_removed: legacy.lines_removed,
+        doc_lines_delta: legacy.doc_lines_delta as i64,
+        timestamp: legacy.timestamp,
+    });
+    Some(std::iter::once(commit).chain(patch_id).collect())
 }

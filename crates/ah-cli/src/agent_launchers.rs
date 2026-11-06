@@ -863,11 +863,9 @@ pub(crate) fn request_capture_out_dir(agent: AgentSoftware, session_id: &str) ->
     std::env::var_os("AH_REQUEST_CAPTURE_OUT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            std::env::temp_dir()
-                .join("agent-harbor")
-                .join("request-capture")
-                .join(agent.cli_arg())
-                .join(session_id)
+            // Shared with the relay, which makes it owner-only from the root down
+            // (decision Q115).
+            llm_api_proxy::capture_dir::default_out_dir(agent.cli_arg(), session_id)
         })
 }
 
@@ -1700,8 +1698,8 @@ fn find_native_command_trace_shim_for_proxy(proxy_bin: &str) -> Option<PathBuf> 
 /// capture proxy needs for its CA, artifacts or socket. A `false` is logged,
 /// because the launch then runs uncaptured.
 fn capture_dir_is_writable(dir: &Path) -> bool {
-    let writable =
-        std::fs::create_dir_all(dir).and_then(|()| tempfile::NamedTempFile::new_in(dir).map(drop));
+    let writable = llm_api_proxy::capture_dir::create_private_dir_all(dir)
+        .and_then(|()| tempfile::NamedTempFile::new_in(dir).map(drop));
     if let Err(error) = &writable {
         tracing::warn!(
             dir = %dir.display(),

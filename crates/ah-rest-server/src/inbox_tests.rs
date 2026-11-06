@@ -7,9 +7,12 @@
 
 use std::time::Duration;
 
+use ah_domain_types::SessionPriority;
 use ah_inbox::InboxItemKind as Kind;
 use ah_rest_api_contract::{
-    AwaitingInputKind, SessionAgentQuestionKind, SessionDeliverer, SessionEvent, SessionStatus,
+    AwaitingInputKind, InboxBoost, InboxBoostReason, InboxDegradedServer, InboxItem, InboxItemKind,
+    InboxResponse, InboxSessionSummary, SessionAgentQuestionKind, SessionDeliverer, SessionEvent,
+    SessionStatus,
 };
 
 use super::*;
@@ -110,6 +113,24 @@ fn test_wait_fold_parks_and_releases() {
     // a non-terminal status changes nothing.
     let resumed = SessionEvent::session_resumed(SessionDeliverer::Human, at(51));
     assert_eq!(WaitFold::of(&[parked(50), resumed]).waiting(), None);
+    let input = SessionEvent::user_input("go on".to_string(), "text", None, None, at(51));
+    assert_eq!(
+        WaitFold::of(&[parked(50), input]).waiting(),
+        None,
+        "user input"
+    );
+    let tool = SessionEvent::tool_use(
+        "Bash".to_string(),
+        "ls".to_string(),
+        "t-1".to_string(),
+        ah_rest_api_contract::SessionToolStatus::Started,
+        at(51),
+    );
+    assert_eq!(
+        WaitFold::of(&[parked(50), tool]).waiting(),
+        None,
+        "a tool call"
+    );
     assert_eq!(
         WaitFold::of(&[parked(50), status(51, SessionStatus::Completed)]).waiting(),
         None
@@ -286,4 +307,195 @@ fn test_inbox_settings_resolve_from_config() {
             "{error}"
         );
     }
+}
+
+/// An item's title is the session's description, else its prompt's title;
+/// a placeholder prompt (the "Unknown task" a session without a task row
+/// reads back, or a launcher's "claude session") is no title at all, so the
+/// clients fall back to the agent, host and short id instead of showing it.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#navigation
+#[test]
+fn test_inbox_title_skips_placeholder_prompts() {
+    assert_eq!(
+        inbox_title(Some("Fix the parser"), "Unknown task", false).as_deref(),
+        Some("Fix the parser")
+    );
+    assert_eq!(
+        inbox_title(None, "Fix the flaky test in ah-tui", false).as_deref(),
+        Some("Fix the flaky test in ah-tui")
+    );
+    for placeholder in [
+        "Unknown task",
+        "",
+        "  ",
+        "claude session",
+        "ah codex: codex session",
+    ] {
+        assert_eq!(
+            inbox_title(None, placeholder, false),
+            None,
+            "{placeholder:?}"
+        );
+        assert_eq!(
+            inbox_title(Some(placeholder), "Unknown task", false),
+            None,
+            "{placeholder:?}"
+        );
+    }
+    assert_eq!(
+        inbox_title(None, "Fix the parser", true),
+        None,
+        "a withheld prompt is not shown"
+    );
+}
+
+/// A wire item for the merge tests: `id` on its server, at `priority`,
+/// boosted until `boost_until` (seconds after T0) when given, entered at
+/// `entered` seconds.
+fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: u64) -> InboxItem {
+    InboxItem {
+        id: id.to_string(),
+        kind: InboxItemKind::EndedTurn,
+        session: InboxSessionSummary {
+            id: id.to_string(),
+            title: None,
+            host: None,
+            agent: ah_domain_types::AgentSoftware::Claude,
+            status: SessionStatus::Stopped,
+            label: String::new(),
+        },
+        priority,
+        effective_priority: priority,
+        boost: boost_until.map(|until| InboxBoost {
+            reason: InboxBoostReason::Recent,
+            reasons: vec![InboxBoostReason::Recent],
+            deadline: Some(time(until)),
+        }),
+        position: 0,
+        explanation: String::new(),
+        entered_at: time(entered),
+        question: None,
+        cache_warmth: None,
+        server: None,
+    }
+}
+
+fn served(items: Vec<InboxItem>, next_change: Option<u64>) -> InboxResponse {
+    InboxResponse {
+        items,
+        generated_at: time(0),
+        next_change_at: next_change.map(time),
+        degraded: Vec::new(),
+    }
+}
+
+fn merged_ids(inbox: &InboxResponse) -> Vec<String> {
+    inbox
+        .items
+        .iter()
+        .map(|item| match &item.server {
+            Some(server) => format!("{server}:{}", item.id),
+            None => item.id.clone(),
+        })
+        .collect()
+}
+
+/// The fleet merge takes the best of the servers' first items by the rules
+/// the items show, keeps each server's own order, tags and renumbers the
+/// items, takes the earliest next change, and lists an unreachable server
+/// as degraded instead of dropping it silently.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon
+#[test]
+fn test_fleet_inbox_merge_order() {
+    use SessionPriority::{High, Low, Normal, Urgent};
+
+    // Rules 1-4 across servers: a hub's high item before a local normal one;
+    // boosted before not, the earlier boost deadline first.
+    let local = served(
+        vec![
+            wire("l-boost-late", Normal, Some(900), 10),
+            wire("l-plain", Normal, None, 1),
+        ],
+        Some(900),
+    );
+    let hub = served(
+        vec![
+            wire("h-urgent", Urgent, None, 50),
+            wire("h-boost-soon", Normal, Some(300), 20),
+            wire("h-low", Low, None, 0),
+        ],
+        Some(300),
+    );
+    let inbox = merge_fleet_inboxes(local, vec![("hub".to_string(), Ok(hub))]);
+    assert_eq!(
+        merged_ids(&inbox),
+        [
+            "hub:h-urgent",
+            "hub:h-boost-soon",
+            "l-boost-late",
+            "l-plain",
+            "hub:h-low"
+        ]
+    );
+    let positions: Vec<u32> = inbox.items.iter().map(|item| item.position).collect();
+    assert_eq!(
+        positions,
+        [1, 2, 3, 4, 5],
+        "renumbered over the merged list"
+    );
+    assert_eq!(
+        inbox.next_change_at,
+        Some(time(300)),
+        "the earliest of the servers'"
+    );
+    assert!(inbox.degraded.is_empty());
+
+    // Each server's own order stands where the items look alike: a1 before
+    // a2 on server a (its stake), although a2 is older. b sits between them
+    // by age; a comparator mixing "server order" with "older first" could
+    // loop here, the merge of first items cannot.
+    let a = served(
+        vec![wire("a1", High, None, 30), wire("a2", High, None, 10)],
+        None,
+    );
+    let b = served(vec![wire("b", High, None, 20)], None);
+    let inbox = merge_fleet_inboxes(
+        served(Vec::new(), None),
+        vec![("b".to_string(), Ok(b)), ("a".to_string(), Ok(a))],
+    );
+    assert_eq!(merged_ids(&inbox), ["b:b", "a:a1", "a:a2"]);
+
+    // Ties go to the local item, then to servers by name.
+    let tie = || served(vec![wire("t", Normal, None, 5)], None);
+    let inbox = merge_fleet_inboxes(
+        tie(),
+        vec![
+            ("zeta".to_string(), Ok(tie())),
+            ("alpha".to_string(), Ok(tie())),
+        ],
+    );
+    assert_eq!(merged_ids(&inbox), ["t", "alpha:t", "zeta:t"]);
+
+    // An unreachable server is degraded; the local items are served.
+    let inbox = merge_fleet_inboxes(
+        tie(),
+        vec![(
+            "hub".to_string(),
+            Err("not reachable now: connecting".to_string()),
+        )],
+    );
+    assert_eq!(merged_ids(&inbox), ["t"]);
+    assert_eq!(
+        inbox.degraded,
+        [InboxDegradedServer {
+            server: "hub".to_string(),
+            reason: "not reachable now: connecting".to_string()
+        }]
+    );
 }

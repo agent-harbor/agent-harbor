@@ -23,6 +23,10 @@ asarUnpack:
   - 'node_modules/playwright'
   - 'node_modules/playwright-core'
 
+# Refuse to package a build missing a preload or renderer the windows load
+# (scripts/check-build-outputs.mjs).
+beforePack: ./build-resources/beforePack.cjs
+
 # macOS FSKit extension signing — inside-out order (Apple TN2206):
 #   1. afterPack.cjs signs the extension with extension-specific entitlements
 #      (app-sandbox + fskit.fsmodule) and embeds provisioning profiles

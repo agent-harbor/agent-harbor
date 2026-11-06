@@ -180,6 +180,40 @@ If any step before the local exit (1–3) fails, the session stays on the curren
 the command reports the failure; the agent continues unaffected. After the server confirms
 (step 3+), recovery is the server's responsibility via the standard lease/continuation paths.
 
+### Notification feed and registration (amendment from fleet monitoring)
+
+The hub keeps a per-session notification feed and an attention level that the fleet monitor
+([`Fleet-Monitoring.md`](Fleet-Monitoring.md) § Events and § Architecture) reads. A session id
+is registered with the hub by exactly one daemon at a time (the **current registrant**, which
+holds the event **epoch**), and the hub rejects any other registration of an existing session
+id. Migration is the one authenticated exception, and it is wired into the flow above as follows:
+
+- **Step 1 (drain).** Beside the AHR flush, the daemon's notification **outbox drains to the
+  hub and blocks until acknowledged**, so the hub holds every event and attention level the
+  old executor produced before the handoff.
+- **Step 2 (mark).** When the requesting principal asks for the switch, the server marks a
+  **pending migration** of the session. The mark is what authorizes the target's registration.
+- **Step 3 (supersede).** When the local agent exits, the hub **supersedes** the old
+  registrant: it sends it `superseded`, and the old daemon stops registering and relaying for
+  that session. The old registrant's late events are informational and never make the session
+  actionable.
+- **Step 6 (register is the move).** The target daemon's registration of the session id,
+  presented with the pending-migration mark, **is** the move. It takes an epoch above the
+  highest the hub has accepted, so question and option ids of the old epoch stay recognizable
+  as old.
+- **Queues and journals.** The old executor's notification queue and attention/executor
+  journal stay there as history; the target starts its own journal under the new epoch. The
+  old epoch's unsent events are still accepted from the registrant that held it.
+- **Term.** The hub-side action is called _supersede_, so it does not collide with the
+  migration **fence** of step 1, which means the filesystem snapshot fence only.
+
+Known gap: supersession at step 3 and registration at step 6 are not atomic, so a failure
+between them (for example, no target could be provisioned) leaves no current registrant until
+the server's recovery path re-registers the session
+([`Fleet-Monitoring.md`](Fleet-Monitoring.md) § Known issues after review round 10, item 4
+records the suggested fix: supersede together with the target's registration, or give the old
+registrant a migration-abort re-registration).
+
 ## Content-Addressed Snapshot Identity and Presence-Skip
 
 The "snapshot already here ⇒ skip the transfer" optimization needs a **cryptographically

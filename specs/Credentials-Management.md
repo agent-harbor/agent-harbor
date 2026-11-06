@@ -2856,6 +2856,72 @@ background drain the hold cannot stop, so its recent quantile rate enters the sa
 ([Concurrency](#mas-placement)), and intervals where it dominates are dropped from the
 calibration. No calibration means "capacity unknown", and the model has no plan.
 
+<a id="mas-plan-cost"></a>
+
+**Plan cost and the dollar capacity $K$** (operator decision, 2026-11-04).
+The same calibration, with API-equivalent dollars as the unit, prices subscription traffic in
+money. It serves the session cost of
+[LLM-Request-Capture.md § LRC-AREQ2](LLM-Request-Capture.md#lrc-areq2), the cost segment of the
+[session viewer status bar](Session-Viewer-Status-Bar.md#svsb-areq6) and the plan-worth listing of
+[Account-Limits-Dashboard.md § AL-AREQ12](Account-Limits-Dashboard.md#al-areq12). It deliberately
+goes beyond [Platform-Analytics.md](../platform/specs/Platform-Analytics.md), which stops at the
+API-equivalent cost and makes no capacity assumption; that spec's position holds for the platform's
+analytics, and this estimate is labelled as one wherever it is shown.
+
+- **$K$.** $K_w(a, c, m)$ is the API-equivalent USD (list prices of
+  `crates/ah-llm-cost/data/price-table.toml`) that one full window $w$ (`rolling_5h`, `weekly`)
+  of account $a$ holds for model class $c$ in speed mode $m$.
+- **Prior.** Before any measurement $K$ comes from the versioned prior table
+  `crates/ah-llm-cost/data/plan-capacity-priors.toml`: per `(provider, plan, model class, window)`
+  it gives $K^{lo}, K^{med}, K^{hi}$ (5th, 50th, 95th percentile), the cache and model mix the
+  sources measured, the basis (reported or inferred), the confidence, the sample size, the date the
+  row took effect and its sources. A plan rename or limit change is a new dated row, never an
+  edit. A class without a row derives its prior from the table's `[weights]`. The prior is
+  log-normal: $\mu_0 = \ln K^{med}$, $\sigma_0 = (\ln K^{hi} - \ln K^{lo}) / (2 \cdot 1.645)$. The
+  row's cache mix is rescaled to the account's own: the prior's $K$ is multiplied by the ratio of
+  the account's API-equivalent dollars per window-percent at the account's mix to that at the row's
+  mix, computed with the same price table.
+- **Measurement.** The account's served API-equivalent dollars per request
+  ([LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1)), weighted by model class and mode, regressed by
+  Theil-Sen against the window's `used_percent` movement as for $\hat L_w$ above, gives
+  $\hat K_w$ and its spread; on the log scale $\sigma_m = \text{spread} / \hat K_w$. Intervals
+  dominated by background drain are dropped, as above.
+- **Update.** The estimate is the precision-weighted combination
+  $\mu = (\mu_0/\sigma_0^2 + \ln \hat K_w/\sigma_m^2) / (1/\sigma_0^2 + 1/\sigma_m^2)$, with
+  $\sigma^{-2} = \sigma_0^{-2} + \sigma_m^{-2}$, so it moves from the prior to the measurement as
+  increments accrue (no measurement: the prior; fewer than 5 increments: no measurement term). Its
+  state is `prior` (no measurement term), `measured` (the prior's weight
+  $\sigma^2/\sigma_0^2$ below 10%) or `blended`, and its interval is
+  $e^{\mu \pm 1.645\sigma}$. A measurement outside the current estimate's 99% interval for 24 hours
+  of increments restarts the measurement from the change, and the step is recorded (a provider
+  changing a plan's limits).
+- **Plan cost of a request.**
+  $\text{plan cost} = \text{API-equivalent} / K_w \times P_w$, where $P_w$ is the account's plan
+  price per window: `plan_price_usd_month`
+  ([Account-Limits-Dashboard.md § Plan worth](Account-Limits-Dashboard.md#al-areq12)) divided by
+  the windows of kind $w$ in a month (`weekly`: 4.35). $w$ is the weekly window when the account
+  has one, else its longest window with an estimate. An account with no estimate (no prior row and
+  no measurement) or no plan price has no plan cost; an API-key account's plan cost is its
+  API-equivalent cost.
+
+The prior table's main rows (`version = "2026-11-04.1"`; weekly windows, median and 90% range,
+API-equivalent USD; month = week × 4.35; the file has the 5-hour rows, mixes, notes and sources):
+
+| Plan (price/month)                                     | Weekly $K$ (lo / med / hi) | Month (med) | Basis, confidence              | Main sources                                                                                                                                                     |
+| ------------------------------------------------------ | -------------------------- | ----------- | ------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Claude Pro ($20)                                       | 125 / 155 / 271            | ~675        | reported, medium-high (n = 79) | [wokey](https://wokey.ai/claude-usage-limits), [SemiAnalysis](https://explainx.ai/blog/semianalysis-claude-vs-chatgpt-subscription-api-value-limit-testing-2026) |
+| Claude Max ($100; formerly Max 5x)                     | 520 / 775 / 1,316          | ~3,370      | inferred, low-medium           | [Botfarm](https://botfarm.run/blog/claude-max-true-price/), SemiAnalysis                                                                                         |
+| Claude Ultra ($200; formerly Max 20x, from 2026-10-30) | 1,100 / 1,550 / 2,700      | ~6,700      | reported, medium-high (n = 18) | wokey, SemiAnalysis, Botfarm                                                                                                                                     |
+| ChatGPT Plus ($20), Codex                              | 49 / 60 / 66               | ~260        | inferred, low-medium           | [inventivehq](https://inventivehq.com/blog/codex-subscription-usage-measured)                                                                                    |
+| ChatGPT Pro ($100), Codex                              | 243 / 350 / 380            | ~1,500      | reported, medium (n = 1)       | inventivehq, SemiAnalysis                                                                                                                                        |
+| ChatGPT Pro ($200), Codex                              | 480 / 650 / 670            | ~2,800      | reported, medium (n = 1)       | inventivehq, SemiAnalysis                                                                                                                                        |
+| Google AI Pro ($20)                                    | 130 / 200 / 400            | ~870        | inferred, low                  | [Code Assist quotas](https://developers.google.com/gemini-code-assist/resources/quotas)                                                                          |
+| SuperGrok ($30)                                        | 70 / 90 / 110              | ~390        | inferred, very low             | [tracecheck](https://tracecheck.dev/grok-build/usage-limits/)                                                                                                    |
+
+Each range includes the roughly 20% spread between accounts on the same plan. API credits bundled
+with a plan that the coding agent cannot spend (Anthropic's monthly Platform credits on Max and
+Ultra) are not counted.
+
 **Shared windows.** Models that share one window share its capacity. Their holds on that account
 add, and when the sum exceeds $c_a$ it is scaled down in proportion to $v_M$ and
 `reserve_infeasible` is raised for the models cut.
@@ -4296,6 +4362,9 @@ the design only where the findings say so.
     desktop, IDE and CLI, and Claude Code's `/usage` excludes other devices. Who can settle it:
     account-limits (a served-units series per account from `LlmRequest` events or proxy counters)
     plus one live comparison (probe P10). _(EV8, EV22)_
+    Approved 2026-11-05 (operator): the served series is the per-request usage record of
+    [LLM-Request-Capture.md LRC-AREQ1](LLM-Request-Capture.md#lrc-areq1), and the dollar calibration
+    of [Plan cost](#mas-plan-cost) uses it; probe P10 is that calibration's first live check.
 
 13. Does any provider report a window that rolls continuously (no reset instant), and how does the
     store record its length and its refill, given that `reset_at_ms` is then absent or moving?

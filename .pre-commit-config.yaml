@@ -375,12 +375,14 @@ repos:
         # was previously clippy-only, which is how `cargo build -p ah-cli` in the
         # two milestone hooks stayed unlocked: an unlocked resolve rewrites the
         # cross-platform Cargo.lock mid-run, and prek reports that as "files were
-        # modified by this hook".
+        # modified by this hook". The Python scripts a hook runs are scanned
+        # too (the clippy hook's package selector runs `cargo metadata`), so
+        # scripts/hooks/ is in the list.
         entry: >-
           bash -c 'python3 -m unittest scripts/test_check_rust_gates_locked.py &&
           exec python3 scripts/check_rust_gates_locked.py'
         language: system
-        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py)$
+        files: ^(?:\.pre-commit-config\.yaml|Justfile|scripts/(?:check|test_check)_rust_gates_locked\.py|scripts/hooks/.*\.py)$
         pass_filenames: false
 
       - id: verify-cache-substitution-check
@@ -393,6 +395,19 @@ repos:
         entry: python3 -m unittest scripts/test_check_cache_substitution.py
         language: system
         files: ^scripts/(?:(?:check|test_check)_cache_substitution\.py|fixtures/cache-substitution/.*\.json)$
+        pass_filenames: false
+
+      - id: verify-app-icon
+        name: verify the app-icon master and its Dock-size contrast
+        # scripts/app_icon/ is the master every app-icon asset is generated
+        # from, and measures the icon's contrast at Dock size (operator
+        # request R29, milestones/App-Icon-Dock-Legibility.milestones.org).
+        # A change to the renderer, the master, a generated asset or the
+        # palette in the spec (BSG-AREQ1/2) runs its tests, so a hand-edited
+        # icon or a legibility regression is caught when it is made.
+        entry: python3 -m unittest scripts/app_icon/test_app_icon.py
+        language: system
+        files: ^(?:scripts/app_icon/.*|scripts/generate-electron-icons\.sh|specs/Brand-Style-Guide\.md|electron-app/assets/(?:icon\.(?:svg|png|icns|ico)|icons/.*\.png)|assets/(?:icon\.(?:png|icns|ico)|favicon\.ico)|webui/app/public/favicon\.ico|webui/app/src/assets/agent-harbor-icon\.png|apps/(?:agent-harbor\.com|docs\.agent-harbor\.com)/app/favicon\.ico)$
         pass_filenames: false
 
       - id: verify-macos-app-assembly
@@ -508,9 +523,16 @@ repos:
       # ========================================================================
       # Rust linting
       # ========================================================================
+      # Two hooks share this entry (YAML anchor `clippy-entry`); its first
+      # argument picks the scope. Pre-commit (`clippy`) lints the packages the
+      # staged paths belong to plus their reverse dependencies in the
+      # workspace, chosen by scripts/hooks/clippy-scope.py, which falls back
+      # to the whole workspace for paths that affect every crate. Pre-push
+      # (`clippy-workspace`) and CI lint the whole workspace.
+      # docs/contributors/how-to-fix-pre-commit-issues.md states the rule.
       - id: clippy
-        name: clippy
-        entry: |
+        name: clippy (touched packages and their dependents)
+        entry: &clippy-entry |
           bash -c '
           # Skip inside a Nix package build. NIX_BUILD_TOP alone is not that
           # marker: `nix develop` (so scripts/nix-env.sh) and direnv export it
@@ -519,15 +541,19 @@ repos:
             echo "Skipping clippy in nix build." >&2
             exit 0
           fi
+          MODE="$1"
+          shift
           # Exclude FUSE-dependent packages on macOS when macFUSE is not installed
           # macFUSE is an external dependency that requires manual installation
-          EXCLUDES="--exclude agent-client-protocol"
+          EXCLUDED="agent-client-protocol"
           FEATURES="--all-features"
           if [ "$(uname)" = "Darwin" ] && [ ! -d "/Library/Filesystems/macfuse.fs" ]; then
-            EXCLUDES="$EXCLUDES --exclude agentharborfs-fuse --exclude agentharborfs-fuse-stress --exclude loop-driver-poc --exclude ah-fs-snapshots"
+            EXCLUDED="$EXCLUDED agentharborfs-fuse agentharborfs-fuse-stress loop-driver-poc ah-fs-snapshots"
             # Skip --all-features on macOS without macFUSE to avoid building FUSE dependencies
             FEATURES=""
           fi
+          EXCLUDES=""
+          for package in $EXCLUDED; do EXCLUDES="$EXCLUDES --exclude $package"; done
           # A lint pass is one-shot: it reads the crate graph, reports, and
           # exits. Incremental compilation caches the intermediate state of
           # that read for a next time this hook never has, and on this
@@ -541,15 +567,60 @@ repos:
           # and a rustup install there once made this hook run clippy 0.1.98
           # against a 1.94 toolchain, reporting lints 1.94 does not have.
           scripts/check-cargo-subcommand-toolchain.sh clippy || exit 1
+          case "$MODE" in
+            workspace) SCOPE="--workspace $EXCLUDES" ;;
+            scoped)
+              # `--exclude` is valid only with `--workspace`, so the selector
+              # drops excluded packages from a `-p` list itself. Empty output
+              # means no staged path is a Rust input.
+              SCOPE="$(python3 scripts/hooks/clippy-scope.py --staged-deletions $EXCLUDES -- "$@")" || exit 1
+              if [ -z "$SCOPE" ]; then
+                echo "clippy: no workspace package touched; nothing to lint." >&2
+                exit 0
+              fi
+              ;;
+            *) echo "clippy hook: unknown scope ${MODE:-<none>}" >&2; exit 2 ;;
+          esac
           # The committed lock is cross-platform. Never let a host-specific
           # Clippy run normalize target-only dependency edges in place.
-          exec cargo clippy --locked --workspace $EXCLUDES --tests --all-targets $FEATURES --no-deps -- -D warnings
+          # CARGO_TARGET_DIR is inherited from the dev shell (one per checkout,
+          # nix/devshell.nix), so these runs share artefacts with each other and
+          # with the clippy runs a developer starts by hand.
+          exec cargo clippy --locked $SCOPE --tests --all-targets $FEATURES --no-deps -- -D warnings
           ' --
+        args: [scoped]
         language: system
-        files: \.rs$
+        # Rust sources, per-crate manifests, the root Cargo.lock (which the
+        # selector narrows by its diff against HEAD), plus the files
+        # clippy-scope.py treats as affecting every crate (its GLOBAL_PATHS).
+        files: (\.rs|(^|/)Cargo\.toml|^Cargo\.lock|^\.cargo/config(\.toml)?|^\.?clippy\.toml|^rust-toolchain(\.toml)?|^scripts/rustc-workspace-wrapper\.sh|^scripts/hooks/clippy-scope\.py)$
+        exclude: (^vendor/|^third_party/)
+        # The selector needs every staged path in one invocation.
+        require_serial: true
+        types: [file]
+
+      - id: clippy-workspace
+        name: clippy (whole workspace)
+        entry: *clippy-entry
+        args: [workspace]
+        language: system
+        files: (\.rs|(^|/)Cargo\.toml|^Cargo\.lock|^\.cargo/config(\.toml)?|^\.?clippy\.toml|^rust-toolchain(\.toml)?|^scripts/rustc-workspace-wrapper\.sh|^scripts/hooks/clippy-scope\.py)$
         exclude: (^vendor/|^third_party/)
         pass_filenames: false
+        stages: [pre-push, manual]
         types: [file]
+
+      - id: verify-clippy-scope
+        name: verify the pre-commit clippy package selection
+        # The selection decides which crates a commit is linted in; selecting
+        # too little lets a lint through to the pre-push gate. The tests cover
+        # the selection rules on fixture metadata and run the clippy hook
+        # through prek in a throwaway repository: a lint in a touched crate
+        # blocks the commit, one in an untouched crate does not.
+        entry: python3 -m unittest scripts/test_clippy_scope.py
+        language: system
+        files: ^(?:\.pre-commit-config\.yaml|scripts/(?:hooks/clippy-scope|test_clippy_scope|hook_test_env)\.py)$
+        pass_filenames: false
 
       # ========================================================================
       # Commit message linting (commit-msg stage)
@@ -832,7 +903,19 @@ repos:
         # decision, not a lint fix; it is filed, and `ah-lib/`'s non-test files
         # were measured clean, so the exclusion is as narrow as the debt.
         # Removing this line is the fix; widening it is not.
-        exclude: (\.yarn|next-env\.d\.ts|/dist/|/node_modules/|/\.next/|^ah-lib/tests/)
+        # The `^ah-lib/tests/` entry this replaces excluded the whole
+        # DIRECTORY, so the twelve files of recorded licensing debt and any
+        # future file arriving with a reciprocal header were unguarded alike.
+        # The debt is enumerated instead, which is what makes it debt rather
+        # than permission: these twelve are the AGPL-3.0-only files measured
+        # under `ah-lib/tests/` on 2026-10-29 and re-measured unchanged on
+        # 2026-11-05 (12 of the 32 files this hook's `files:` pattern selects
+        # there; the other 20 are already Apache-2.0 and none is headerless).
+        # Relicensing them is a decision, not a lint fix -- see agent-harbor-pm
+        # `issues/2026-10-29-addlicense-never-corrects-a-wrong-header-so-the-apache-surface-drifted-to-agpl.md`.
+        # A thirteenth misliced file under `ah-lib/tests/` now FAILS here
+        # instead of joining a silent hole.
+        exclude: (\.yarn|next-env\.d\.ts|/dist/|/node_modules/|/\.next/|^ah-lib/tests/(design-first-campaign|desktop-automation-skill|fan-out-parentage|refinement-apply-guard|refinement-isolation|refinement-off-topic|refinement-roster|refinement-unreadable-verdict|role-prompt-capabilities|session-completion|speculative-research)\.test\.ts$|^ah-lib/tests/session-double\.ts$)
         types: [file]
 
       # ========================================================================

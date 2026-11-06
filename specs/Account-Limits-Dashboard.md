@@ -332,6 +332,33 @@ unattended probes per device. A repository's configuration cannot raise any
 of these. Every other collector keeps AL-AREQ11 as stated, and every test
 that names it still counts zero inference calls for them.
 
+<a id="al-areq12"></a>
+
+### AL-AREQ12: What each plan is worth, from the operator's own traffic
+
+(Operator, 2026-11-04.) For every subscription plan among the operator's
+accounts, the dashboard states what a month of the plan is worth in
+API-equivalent dollars, per model class, beside its price: the estimate, its
+basis (`prior`, `blended` or `measured`), its interval and the number of
+window observations behind it
+([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
+Rationale: with all the operator's usage through Agent Harbor, the proxy
+measures what each plan delivers. Observed: `ah account-limits plan-worth`
+and the WebUI list each plan with its estimate, and the estimate of a plan
+with fresh traffic moves from its prior toward the measurement.
+
+<a id="al-areq13"></a>
+
+### AL-AREQ13: Runway to rotation from the fleet's burn rate
+
+(Operator, 2026-11-04.) For each account and window the dashboard and the
+session viewer
+([Session-Viewer-Status-Bar.md § SVSB-AREQ7](Session-Viewer-Status-Bar.md#svsb-areq7))
+state how long until the account needs rotating, at the rate the whole fleet
+is using it now. Rationale: the operator anticipates rotations and rotates
+early when it suits them. Observed: the runway shortens when another device's
+session starts on the same account.
+
 ## Current state
 
 What exists today, verified on `agents` @ `c7326da697`:
@@ -1218,6 +1245,39 @@ the 5-hour admission stage of `MAS-INV1` / `MAS-INV2` and the reserve planner's 
 CRED-SEL / MAS should read `ah_account_limits::pacing` rather than define a second one. This
 milestone changes no selection behavior ([AL-AREQ8](#al-areq8-non-goal-changing-the-selection-policy-or-spending-resets)):
 the score orders the dashboard only.
+
+**Runway (AL-AREQ13)**. The ETA above extends the burn since the window
+opened; the runway uses the burn of the last 30 minutes, so it follows a change of pace at once.
+Per account and window, from `account_limit_observations` merged across every device (the hub's
+fleet view, [Hub as the source of truth](#hub-as-the-source-of-truth)):
+
+```text
+rate     = EWMA of delta(used_percent) / delta(t) over the observations of the last 30 minutes
+           (half-life 10 minutes; a window that reset restarts it)
+point    = 100 %   (the proxy switches accounts on the limit's 429,
+                    Remote-LLM-Proxy-Account-Selection.md § Runtime switching and wait-out)
+runway   = (point - u) / rate
+```
+
+Its states mirror the ETA's: `exhausts_at` (`now + runway` before the reset), `not_before_reset`,
+`limited`, `idle` (no movement in 30 minutes) and `unknown` (fewer than two observations in 30
+minutes). The binding window is the one with the earliest `exhausts_at`. REST serves it as
+`runway: {rolling_5h?, weekly?: {state, at_ms, rate_pct_per_hour}, binding}` beside `limit_eta`;
+the CLI's account view and the TUI limits page show it next to the ETA. The ETA stays the
+dashboard's measure of pace over the whole window; the runway is the near-term figure the session
+viewer shows.
+
+**Plan worth (AL-AREQ12)**. Each account carries `plan_price_usd_month`, set
+in its account configuration; when unset it defaults to the price of the matching row of
+`crates/ah-llm-cost/data/plan-capacity-priors.toml`, and an account with neither has no plan cost.
+A plan's worth per month for a model class is its weekly $K$ × 4.35 (or, for a plan with no
+weekly window, its longest window's $K$ × the windows in a month), with $K$, its basis and
+interval as [Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)
+defines. The listing groups accounts by plan and shows, per plan and model class: price, monthly
+worth, worth per dollar, basis, interval and observation count. It is served as `GET
+/api/v1/account-limits/plan-worth`, printed by `ah account-limits plan-worth [--json]` and shown
+in the WebUI dashboard's plans view. Publishing it outside the operator's own Agent Harbor is a
+separate decision.
 
 #### Accounts with no 5-hour limit (AL48, operator 2026-11-03)
 

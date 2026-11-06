@@ -133,11 +133,12 @@ impl PassthroughConfig {
     fn from_env_impl(consume_marker: bool) -> Option<Self> {
         // Test-only decisiveness hatch: fully disable the passthrough rewrite so
         // the command runs locally (uninterceptable), bypassing remote routing.
-        if is_truthy(std::env::var(ENV_DISABLE_SHIM).ok().as_deref()) {
+        if is_truthy(crate::fork_window::var(ENV_DISABLE_SHIM).as_deref()) {
             passthrough_debug_log("config-disabled", None);
             return None;
         }
-        let passthrough = is_truthy(std::env::var(ENV_PASSTHROUGH).ok().as_deref().or(Some("0")));
+        let passthrough =
+            is_truthy(crate::fork_window::var(ENV_PASSTHROUGH).as_deref().or(Some("0")));
         if !passthrough {
             passthrough_debug_log("config-no-passthrough", None);
             return None;
@@ -159,10 +160,10 @@ impl PassthroughConfig {
         //
         // Allowlist mode is active when the service socket
         // (`ENV_ALLOWLIST_SOCKET`) is configured.
-        let allowlist_env = std::env::var_os(ENV_ALLOWLIST_SOCKET);
-        if is_truthy(std::env::var(ENV_SKIP).ok().as_deref()) {
+        let allowlist_env = crate::fork_window::var_os(ENV_ALLOWLIST_SOCKET);
+        if is_truthy(crate::fork_window::var(ENV_SKIP).as_deref()) {
             if allowlist_env.is_some() && current_executable_is_not_ah() {
-                std::env::remove_var(ENV_SKIP);
+                crate::fork_window::remove_var(ENV_SKIP);
                 passthrough_debug_log("cleared-stale-skip-guard", None);
             } else {
                 passthrough_debug_log(
@@ -182,14 +183,14 @@ impl PassthroughConfig {
         // children fall back to capture-only semantics. Skipped in allowlist mode
         // (see above) so the marker persists across the agent's many execs.
         if consume_marker && allowlist_env.is_none() {
-            std::env::remove_var(ENV_PASSTHROUGH);
+            crate::fork_window::remove_var(ENV_PASSTHROUGH);
         }
 
-        let Some(session) = std::env::var(ENV_SESSION_SOCKET).ok() else {
+        let Some(session) = crate::fork_window::var(ENV_SESSION_SOCKET) else {
             passthrough_debug_log("config-missing-session-socket", None);
             return None;
         };
-        let ah = std::env::var(ENV_AH_PATH).ok().unwrap_or_else(|| "ah".into());
+        let ah = crate::fork_window::var(ENV_AH_PATH).unwrap_or_else(|| "ah".into());
 
         let Some(ah_path) = CString::new(ah).ok() else {
             passthrough_debug_log("config-invalid-ah-path", None);
@@ -200,20 +201,20 @@ impl PassthroughConfig {
             return None;
         };
         let parent_socket =
-            std::env::var(ENV_PARENT_SOCKET).ok().and_then(|p| CString::new(p).ok());
+            crate::fork_window::var(ENV_PARENT_SOCKET).and_then(|p| CString::new(p).ok());
 
         // Under SSH-Remote-Sessions in-place routing the rewrite must run headless
         // so it reaches the remote command-exec selection hook (see
         // `ENV_REMOTE_COMMAND_EXEC_SOCKET`).
-        let headless =
-            std::env::var_os(ENV_REMOTE_COMMAND_EXEC_SOCKET).is_some_and(|v| !v.is_empty());
+        let headless = crate::fork_window::var_os(ENV_REMOTE_COMMAND_EXEC_SOCKET)
+            .is_some_and(|v| !v.is_empty());
 
         // Allowlist mode transport: the server-owned allowlist SERVICE. We capture
         // the socket path (cheap) and defer the actual routing decision to a
         // per-exec `AllowlistMatchConsume` RPC (see `command_is_allowed`), which the
         // server answers atomically with consume-on-match.
         let allowlist_socket =
-            std::env::var(ENV_ALLOWLIST_SOCKET).ok().and_then(|p| CString::new(p).ok());
+            crate::fork_window::var(ENV_ALLOWLIST_SOCKET).and_then(|p| CString::new(p).ok());
 
         passthrough_debug_log(
             "config-ready",
@@ -455,18 +456,16 @@ impl PassthroughConfig {
 }
 
 fn passthrough_debug_log(event: &str, fields: Option<&str>) {
-    let path = std::env::var(ENV_CONNECT_REDIRECT_LOG)
-        .ok()
+    let path = crate::fork_window::var(ENV_CONNECT_REDIRECT_LOG)
         .filter(|path| !path.trim().is_empty())
         .or_else(|| {
-            let enabled = std::env::var(ENV_CONNECT_REDIRECT_DEBUG)
+            let enabled = crate::fork_window::var(ENV_CONNECT_REDIRECT_DEBUG)
                 .map(|value| value != "0" && !value.eq_ignore_ascii_case("false"))
                 .unwrap_or(false);
             if !enabled {
                 return None;
             }
-            std::env::var("AH_RAW_TLS_MITM_OUT_DIR")
-                .ok()
+            crate::fork_window::var("AH_RAW_TLS_MITM_OUT_DIR")
                 .filter(|outdir| !outdir.trim().is_empty())
                 .map(|outdir| format!("{outdir}/native-connect-redirect.log"))
         });
@@ -620,18 +619,18 @@ impl SudoInterceptConfig {
     /// client itself — and the real `sudo` it ultimately execs — is never
     /// re-intercepted.
     pub fn from_env() -> Option<Self> {
-        if is_truthy(std::env::var(ENV_SUDO_INTERCEPT_SKIP).ok().as_deref()) {
+        if is_truthy(crate::fork_window::var(ENV_SUDO_INTERCEPT_SKIP).as_deref()) {
             return None;
         }
-        if !is_truthy(std::env::var(ENV_SUDO_INTERCEPT).ok().as_deref()) {
+        if !is_truthy(crate::fork_window::var(ENV_SUDO_INTERCEPT).as_deref()) {
             return None;
         }
         // The broker must be armed (socket exported into the agent env).
-        let socket = std::env::var(ENV_SUDO_SOCKET).ok()?;
+        let socket = crate::fork_window::var(ENV_SUDO_SOCKET)?;
         if socket.is_empty() {
             return None;
         }
-        let client = std::env::var(ENV_SUDO_BROKER_CLIENT).ok()?;
+        let client = crate::fork_window::var(ENV_SUDO_BROKER_CLIENT)?;
         let broker_client = CString::new(client).ok()?;
         Some(Self { broker_client })
     }

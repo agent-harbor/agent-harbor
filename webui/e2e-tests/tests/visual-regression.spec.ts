@@ -381,6 +381,11 @@ test.describe('M14: Visual Regression Tests', () => {
     );
     await waitForPageReady(page);
 
+    // A coding session opens on its Terminal (WebUI-PRD, "View switch"), where the
+    // files panel is collapsed. This baseline is the Activity view, so the viewer
+    // chooses Activity: "a click on either tab is the viewer's choice".
+    await page.locator('[data-testid="center-view-tab-activity"]:visible').click();
+
     // Wait for the asynchronous file inspection and activity panels to reach
     // the exact state represented by the baseline. A fixed delay can capture
     // the route-wide inspection fallback under parallel suite pressure.

@@ -2,9 +2,10 @@
  * Copyright 2026 Schelling Point Labs Inc
  * SPDX-License-Identifier: AGPL-3.0-only
  *
- * PortalMenu: the home screen's way to every portal page
- * (specs/WebUI-PRD.md § "Portal navigation from the home screen",
- * Account-Limits-Dashboard AL47).
+ * HamburgerMenu: the top bar's way to every navigation destination
+ * (specs/WebUI-Task-Details-Page.md, TDP-AREQ6 and TDP-AREQ8). It replaces the
+ * "Agent Harbor" label; Portal, Account limits, Analytics and Settings live here
+ * instead of taking room in the bar.
  *
  * A disclosure navigation menu, the WAI-ARIA Authoring Practices pattern for
  * a site's navigation links (https://www.w3.org/WAI/ARIA/apg/patterns/disclosure/examples/disclosure-navigation/):
@@ -25,7 +26,7 @@
  *   `/settings`, so the menu would otherwise stay open over the next page.
  *
  * The entries are the caller's: `Navbar` passes the nav registry's
- * `getHomePortalNavSections`, already gated by the deployment's capabilities.
+ * `getAppMenuSections`, already gated by the deployment's capabilities.
  */
 
 import { A, useLocation } from '@solidjs/router';
@@ -33,21 +34,21 @@ import { createEffect, createSignal, createUniqueId, For, on, onCleanup, Show } 
 
 import type { NavSection } from '../../lib/nav-registry';
 
-export interface PortalMenuProps {
+export interface HamburgerMenuProps {
   /** The sections to list, already filtered for the current capabilities. */
   sections: NavSection[];
   /** Whether `href` is the current page (marks it `aria-current="page"`). */
   isActive: (href: string) => boolean;
 }
 
-/** The test id of a portal page's entry in the menu, from its `href`. */
-function portalMenuEntryTestId(href: string): string {
-  return `nav-portal-menu-${href.replace(/^\/portal\/?/, '') || 'home'}`;
+/** The test id of a destination's entry in the menu, from its `href`. */
+function menuEntryTestId(href: string): string {
+  return `nav-menu-${href.replace(/^\//, '') || 'dashboard'}`;
 }
 
-export const PortalMenu = (props: PortalMenuProps) => {
+export const HamburgerMenu = (props: HamburgerMenuProps) => {
   const [isOpen, setIsOpen] = createSignal(false);
-  const panelId = `portal-menu-${createUniqueId()}`;
+  const panelId = `hamburger-menu-${createUniqueId()}`;
   let root: HTMLDivElement | undefined;
   let button: HTMLButtonElement | undefined;
   let panel: HTMLDivElement | undefined;
@@ -160,9 +161,9 @@ export const PortalMenu = (props: PortalMenuProps) => {
         }}
         aria-expanded={isOpen()}
         aria-controls={panelId}
-        aria-label="Portal pages"
-        title="Portal pages"
-        data-testid="nav-portal-menu"
+        aria-label="Menu"
+        title="Menu"
+        data-testid="nav-hamburger-menu"
         onClick={() => (isOpen() ? close() : open())}
         onKeyDown={onButtonKeyDown}
       >
@@ -180,25 +181,14 @@ export const PortalMenu = (props: PortalMenuProps) => {
             d="M4 6h16M4 12h16M4 18h16"
           />
         </svg>
-        <span class="hidden md:inline">Portal</span>
-        <svg
-          class={`h-3 w-3 transition-transform duration-200 ${isOpen() ? 'rotate-180' : ''}`}
-          fill="none"
-          viewBox="0 0 24 24"
-          stroke="currentColor"
-          stroke-width="2"
-          aria-hidden="true"
-        >
-          <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
-        </svg>
       </button>
 
       <Show when={isOpen()}>
         <div
           ref={panel}
           id={panelId}
-          class="absolute right-0 top-full z-50 mt-1 max-h-[70vh] w-64 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-lg border border-bdr-subtle bg-surface-page py-1 shadow-lg"
-          data-testid="nav-portal-menu-panel"
+          class="absolute left-0 top-full z-50 mt-1 max-h-[70vh] w-64 max-w-[calc(100vw-1.5rem)] overflow-y-auto rounded-lg border border-bdr-subtle bg-surface-page py-1 shadow-lg"
+          data-testid="nav-hamburger-menu-panel"
           onKeyDown={onPanelKeyDown}
         >
           <For each={props.sections}>
@@ -218,7 +208,7 @@ export const PortalMenu = (props: PortalMenuProps) => {
                     class="py-0.5"
                     {...(section.title
                       ? { 'aria-labelledby': headingId }
-                      : { 'aria-label': 'Portal' })}
+                      : { 'aria-label': 'Navigation' })}
                   >
                     <For each={section.items}>
                       {item => (
@@ -232,7 +222,7 @@ export const PortalMenu = (props: PortalMenuProps) => {
                                 !props.isActive(item.href),
                             }}
                             aria-current={props.isActive(item.href) ? 'page' : undefined}
-                            data-testid={portalMenuEntryTestId(item.href)}
+                            data-testid={menuEntryTestId(item.href)}
                             onClick={() => close()}
                           >
                             <svg

@@ -19,9 +19,16 @@ use std::path::{Path, PathBuf};
 
 use ah_domain_types::BuildChannel;
 use ah_server::current_build::{CurrentBuild, payload_identity_executable};
-use ah_server::pidfile::{
-    DaemonPidFile, daemon_instance_running, instance_lock_path, read_pid_file_opt,
-};
+use ah_server::pidfile::{DaemonPidFile, daemon_instance_running, read_pid_file_opt};
+// Separate and gated: `instance_lock_path` is used only by the
+// `#[cfg(target_os = "linux")]` inode comparison below and by the
+// `#[cfg(all(test, target_os = "linux"))]` tests, so on any other platform it
+// is an unused import -- which `-D warnings` makes
+// `error: could not compile ah-cli`, failing the workspace clippy hook and so
+// blocking every commit from a non-Linux worktree. A `cfg` cannot be attached
+// to one name inside a braced `use` list, hence the second statement.
+#[cfg(target_os = "linux")]
+use ah_server::pidfile::instance_lock_path;
 use tracing::{info, warn};
 
 /// Session statuses that hold nothing any more. `finished` is not among

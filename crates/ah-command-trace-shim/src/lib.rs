@@ -49,6 +49,11 @@ pub mod exec_veto;
 /// `close_range`/`closefrom` for the hooks when the C library has neither.
 #[cfg(target_os = "linux")]
 mod fd_range_close;
+/// The window between `fork` and `exec`: knowing a hook runs there, and
+/// reading the environment without the standard library's lock.
+/// @spec specs/Command-Execution-Tracing.md § "1. Self-Reporting Shim Initialization"
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod fork_window;
 /// Process-scoped TCP connect redirection.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod net_redirect;

@@ -6,7 +6,8 @@
 import { createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 
 import type { Session, SessionEvent } from '../../../lib/api.js';
-import { subscribeToSession } from '../../../lib/sse-manager.js';
+import { useSessionCardServices } from '../../../contexts/SessionCardServicesContext';
+import { dashboardLiveSlots } from '~/lib/live-slots';
 import {
   type LiveActivityState,
   applyEventToActivity,
@@ -16,6 +17,8 @@ import {
 } from '../../../state/types/index.js';
 
 export const useSessionLiveActivity = (session: () => Session) => {
+  // The page's event subscription (its services), or the app's.
+  const { subscribe: subscribeToSession } = useSessionCardServices();
   const [liveActivityState, setLiveActivityState] = createSignal<LiveActivityState>(
     initialActivityFromRecentEvents(session().recent_events as any),
   );
@@ -51,43 +54,48 @@ export const useSessionLiveActivity = (session: () => Session) => {
       return;
     }
 
-    if (!import.meta.env.PROD) {
-      console.log(`[SessionCard] Subscribing to SSE for session ${session().id}`);
-    }
-
-    const unsubscribe = subscribeToSession(session().id, (event: SessionEvent) => {
+    // A card follows its session's events only while it holds one of the
+    // dashboard's few live slots (see `~/lib/live-slots`): the streams must
+    // leave the browser's connections to the page's own requests.
+    let unsubscribe: (() => void) | undefined;
+    const releaseSlot = dashboardLiveSlots.request(() => {
       if (!import.meta.env.PROD) {
-        console.log(`[SessionCard ${session().id}] SSE event received:`, event);
+        console.log(`[SessionCard] Subscribing to SSE for session ${session().id}`);
       }
-
-      if (event.type === 'session_awaiting_input') {
-        setAwaitingInput(true);
-        setAwaitingInputSource('request' in event ? String(event.request) : undefined);
-      } else if (
-        ['session_resumed', 'user_input', 'tool_use', 'tool_execution'].includes(event.type)
-      ) {
-        setAwaitingInput(false);
-        setAwaitingInputSource(undefined);
-      }
-
-      if (event.type === 'status') {
-        if (!isActiveStatus(event.status as Session['status'])) setAwaitingInput(false);
+      unsubscribe = subscribeToSession(session().id, (event: SessionEvent) => {
         if (!import.meta.env.PROD) {
-          console.log(`[SessionCard ${session().id}] Updating status to:`, event.status);
-        }
-        setSessionStatus(event.status as Session['status']);
-        return;
-      }
-
-      // Use the canonical applyEventToActivity function from LiveStore
-      setLiveActivityState(current => {
-        const nextState = applyEventToActivity(current, event);
-
-        if (!import.meta.env.PROD) {
-          console.log(`[SessionCard ${session().id}] Live activity rows:`, nextState.rows.length);
+          console.log(`[SessionCard ${session().id}] SSE event received:`, event);
         }
 
-        return nextState;
+        if (event.type === 'session_awaiting_input') {
+          setAwaitingInput(true);
+          setAwaitingInputSource('request' in event ? String(event.request) : undefined);
+        } else if (
+          ['session_resumed', 'user_input', 'tool_use', 'tool_execution'].includes(event.type)
+        ) {
+          setAwaitingInput(false);
+          setAwaitingInputSource(undefined);
+        }
+
+        if (event.type === 'status') {
+          if (!isActiveStatus(event.status as Session['status'])) setAwaitingInput(false);
+          if (!import.meta.env.PROD) {
+            console.log(`[SessionCard ${session().id}] Updating status to:`, event.status);
+          }
+          setSessionStatus(event.status as Session['status']);
+          return;
+        }
+
+        // Use the canonical applyEventToActivity function from LiveStore
+        setLiveActivityState(current => {
+          const nextState = applyEventToActivity(current, event);
+
+          if (!import.meta.env.PROD) {
+            console.log(`[SessionCard ${session().id}] Live activity rows:`, nextState.rows.length);
+          }
+
+          return nextState;
+        });
       });
     });
 
@@ -95,7 +103,9 @@ export const useSessionLiveActivity = (session: () => Session) => {
       if (!import.meta.env.PROD) {
         console.log(`[SessionCard] Unsubscribing from SSE for session ${session().id}`);
       }
-      unsubscribe();
+      unsubscribe?.();
+      unsubscribe = undefined;
+      releaseSlot();
     });
   });
 

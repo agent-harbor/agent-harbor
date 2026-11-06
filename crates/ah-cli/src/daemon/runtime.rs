@@ -495,10 +495,14 @@ fn spawn_executor_presence_tick_loop(
 /// Unix behaviour is byte-identical to the pre-Windows implementation:
 /// SIGTERM and SIGINT, installed with the same contexts, reported with the
 /// same two strings.
+///
+/// A daemon bound to a test run ([`super::test_run_binding`]) also takes the
+/// release of that binding as a shutdown request, on every platform.
 #[cfg(unix)]
 struct ShutdownSignals {
     sigterm: tokio::signal::unix::Signal,
     sigint: tokio::signal::unix::Signal,
+    test_run: Option<super::test_run_binding::TestRunRelease>,
 }
 
 #[cfg(unix)]
@@ -508,6 +512,7 @@ impl ShutdownSignals {
         Ok(Self {
             sigterm: signal(SignalKind::terminate()).context("install SIGTERM handler")?,
             sigint: signal(SignalKind::interrupt()).context("install SIGINT handler")?,
+            test_run: None,
         })
     }
 
@@ -515,7 +520,18 @@ impl ShutdownSignals {
         tokio::select! {
             _ = self.sigterm.recv() => "SIGTERM",
             _ = self.sigint.recv() => "SIGINT",
+            reason = test_run_released(self.test_run.as_ref()) => reason,
         }
+    }
+}
+
+/// The release of a test-run binding, or never without one.
+async fn test_run_released(
+    release: Option<&super::test_run_binding::TestRunRelease>,
+) -> &'static str {
+    match release {
+        Some(release) => release.released().await,
+        None => std::future::pending().await,
     }
 }
 
@@ -547,6 +563,7 @@ struct ShutdownSignals {
     ctrl_close: tokio::signal::windows::CtrlClose,
     ctrl_logoff: tokio::signal::windows::CtrlLogoff,
     ctrl_shutdown: tokio::signal::windows::CtrlShutdown,
+    test_run: Option<super::test_run_binding::TestRunRelease>,
 }
 
 #[cfg(windows)]
@@ -559,6 +576,7 @@ impl ShutdownSignals {
             ctrl_close: ctrl_close().context("install CTRL_CLOSE_EVENT handler")?,
             ctrl_logoff: ctrl_logoff().context("install CTRL_LOGOFF_EVENT handler")?,
             ctrl_shutdown: ctrl_shutdown().context("install CTRL_SHUTDOWN_EVENT handler")?,
+            test_run: None,
         })
     }
 
@@ -569,6 +587,7 @@ impl ShutdownSignals {
             _ = self.ctrl_close.recv() => "CTRL_CLOSE_EVENT",
             _ = self.ctrl_logoff.recv() => "CTRL_LOGOFF_EVENT",
             _ = self.ctrl_shutdown.recv() => "CTRL_SHUTDOWN_EVENT",
+            reason = test_run_released(self.test_run.as_ref()) => reason,
         }
     }
 }
@@ -684,7 +703,7 @@ fn reconcile_startup_image_artifacts(
 /// Whether the local resource reconciler runs (`AH_FS_RECONCILE_ENABLED`,
 /// default on).
 fn fs_reconcile_enabled() -> bool {
-    std::env::var("AH_FS_RECONCILE_ENABLED")
+    std::env::var(ah_fs_snapshots::reestablish::FS_RECONCILE_ENABLED_ENV)
         .ok()
         .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
         .unwrap_or(true)
@@ -894,6 +913,16 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
 
     ah_server::paths::ensure_parent_dir(&pid_file_path)
         .with_context(|| format!("creating parent dir for {}", pid_file_path.display()))?;
+    // A daemon started under the test harness ends with its test-suite run
+    // and its test's home (`daemon::test_run_binding`). Armed before anything
+    // slow, so a daemon whose test is gone during its startup still goes;
+    // held until this function returns. Nothing is watched in production.
+    let _test_run_watch = super::test_run_binding::TestRunBinding::from_process_env(&pid_file_path)
+        .map(|binding| {
+            let watch = binding.watch();
+            shutdown_signals.test_run = Some(watch.release());
+            watch
+        });
     ah_server::paths::ensure_parent_dir(&control_sock_path)
         .with_context(|| format!("creating parent dir for {}", control_sock_path.display()))?;
     if let Some(acp) = acp_sock_path.as_ref() {
@@ -2902,6 +2931,20 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             )
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
             .with_direct_upstream(direct_upstream);
+        // The sessions this start awaits, shown `reconnecting` over REST until
+        // their recorder registers (`specs/Live-Upgrades.md` OD-5).
+        let aggregator = match direct_upstream_state.as_ref() {
+            Some(state) => aggregator.with_reconnect_window(state.reconnect_window.clone()),
+            None => aggregator,
+        };
+        // The running sessions whose runner is on an older build than the
+        // installed one, shown `runner behind` over REST
+        // (`specs/Live-Upgrades.md` § Display).
+        if let Some(state) = direct_upstream_state.as_ref() {
+            state.runner_builds.install(crate::upgrade_cmd::runner_behind_source(
+                pid_file_path.clone(),
+            ));
+        }
         shutdown_aggregator = Some(AggregatorShutdownOnDrop(aggregator.clone()));
         if reconcile_stale_sessions_on_startup {
             // Once the grace period has told live sessions from the ones a
@@ -3000,6 +3043,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // compare with theirs in the handshake (Local-State-Channels.md
         // § Runtime endpoints and the handshake).
         build: Some(ah_domain_types::BuildIdentity::current()),
+        // What `ah daemon status` names besides the version (Fleet-Observability.md
+        // § 4.2): the build's commit when it embeds one, and the log file.
+        commit: crate::daemon::own_build_commit(),
+        log_file: crate::daemon::own_log_file(),
     };
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
@@ -4181,6 +4228,8 @@ mod tests {
             acp_sock: None,
             task_manager_sock: None,
             build: None,
+            commit: None,
+            log_file: None,
         }
     }
 

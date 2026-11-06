@@ -204,8 +204,12 @@ fn spawn_daemon(env: &Env, path: &Path) -> Daemon {
         // daemon's log must be its own.
         .env("AH_LOG_FILE", &env.daemon_log)
         .env("RUST_LOG", "info")
-        // Both reconcilers on, each on a one-second period.
-        .env_remove("AH_FS_RECONCILE_ENABLED")
+        // Both reconcilers on, each on a one-second period. Explicitly: under
+        // the test harness the local reconciler's ZFS full inventory runs
+        // only when the test turns it on
+        // (`ah_fs_snapshots::reestablish::full_inventory_includes`), and its
+        // ZFS provider is what this test is about.
+        .env("AH_FS_RECONCILE_ENABLED", "1")
         .env("AH_FS_RECONCILE_INTERVAL_SECS", "1")
         .env("AH_RECONCILE_INTERVAL_SECS", "1")
         // Keep the daemon away from host-wide resources it does not need here.

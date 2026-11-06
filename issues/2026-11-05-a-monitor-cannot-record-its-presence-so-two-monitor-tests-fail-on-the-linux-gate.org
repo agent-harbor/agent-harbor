@@ -1,0 +1,204 @@
+#+TITLE: A monitor cannot record its presence, so two =agent::monitor= tests fail on the Linux gate
+
+* Issue
+  :PROPERTIES:
+  :status: open -- intermittent: failed runs 41947949632 and 41980483455, PASSED run 42014450537
+  :recorded: 2026-11-05
+  :observed_in: CI =Rust tests | x86_64-linux=, runs 41947949632 and 41980483455 (=gpu-server-001-agent-harbor-002= and =gpu-server-002-agent-harbor-001=)
+  :area: crates/ah-cli/src/agent/monitor.rs, crates/ah-cli/src/notification_drain.rs
+  :END:
+
+* Observed
+
+  =Run library-unit tests (shard 1/1)= failed in both runs. The shard's own
+  numbers show how small the failure is against the whole:
+
+  | run         | tests  | passed | failed | timed out | slow |
+  |-------------+--------+--------+--------+-----------+------|
+  | 41947949632 | 21409  | 21402  |      3 |         4 |   14 |
+  | 41980483455 | 21506  | 21503  |      3 |         0 |   19 |
+
+** What separates this from the contention around it
+
+   Most of those failures were the loaded host, and the second run says so: the
+   four timeouts did not recur, =hostile_markup_converts_in_linear_time=
+   (which had overshot a 2 s wall-clock budget by 18%) passed, and
+   =an_orphan_that_exits_before_a_pass_sees_it_is_reaped= passed -- while the
+   second run was *more* loaded by the usual measure, 19 slow tests against 14.
+   See the fleet-capacity entries in
+   [[file:2026-11-04-gpu-server-001-took-two-required-gates-down-mid-run.org]].
+
+   =a_live_monitor_keeps_warning_while_its_records_stay_unconfirmed= failed in
+   *both*. And its numbers are not the shape load makes:
+
+   #+begin_example
+   a persistent failure is warned about more than once
+   (0 warnings, 0 quiet retries)
+   #+end_example
+
+   *Zero of both.* A starved monitor emits one warning instead of two; it does
+   not emit none, and it certainly does not also stop retrying. The assertion
+   at =monitor.rs:2695= wants =warnings >= 2=, and nothing at all arrived.
+
+   (The companion panic at =monitor.rs:2626= is not a second defect. The test
+   re-executes itself in a child with =--test-threads=1= under
+   =AH_CLI_MONITOR_WARNING_TEST_ALONE= and asserts the child passed, so 2626 is
+   the parent relaying the child's failure. Worth noting that the author
+   already knew this test was concurrency-sensitive -- and that the isolation
+   only covers its own test binary's threads, not the other 21,000 tests or the
+   host.)
+
+* The cause, from the captured log
+
+  The log the assertion prints is not empty. It holds two warnings:
+
+  #+begin_example
+  WARN ah_cli::notification_drain: refused a notification drain request:
+       the session this endpoint is bound to is not recording
+  WARN ah_cli::agent::monitor: could not record this monitor's presence;
+       the stream continues, but the session's proxy cannot ...
+  #+end_example
+
+  So the monitor could not record its presence, and the drain was refused
+  because the session is *not recording*. The delivery-record path the test is
+  about never engages, which is why both counters are zero. The test is
+  reporting a real precondition failure, not a slow one.
+
+* The companion failure points the same way
+
+  =an_own_monitor_whose_delivery_record_meets_a_held_write_lock_writes_nothing=
+  failed in run 41980483455 with
+
+  #+begin_example
+  assertion `left == right` failed
+    left: MonitorAttached
+   right: Claimed
+  #+end_example
+
+  A session-state mismatch, in the same module, in the same run, on adjacent
+  pids. Two tests disagreeing with the code about what state a session is in
+  is a better lead than either alone: the first says presence could not be
+  recorded, the second says the state that came back was =MonitorAttached=
+  where =Claimed= was expected.
+
+* Neighbours worth reading together
+
+  This campaign has already recorded three session-state findings, and they may
+  be one thing:
+
+  - [[file:2026-11-04-a-returning-recorder-no-longer-gets-its-session-adopted-back-to-running.org]]
+    -- fixed, but its subject is exactly this: who may move a session's status,
+    and when.
+  - [[file:2026-11-03-after-restart-adoption-a-user-stop-can-be-revived-and-a-revived-session-can-outlive-its-recorder.org]]
+  - [[file:2026-11-03-a-direct-session-registered-without-a-host-stays-unidentifiable-for-presence.org]]
+
+  Whoever picks this up should check whether the presence/recording predicate
+  these tests rely on changed in the same window as the adoption work.
+
+* The deciding question
+
+  Is "the session this endpoint is bound to is not recording" correct at this
+  point in the test's sequence, or has the recording state stopped being set
+  where it used to be?
+
+  If the former, the two tests encode an older contract and want amending
+  together with the comment in each. If the latter, it is a product regression
+  that two tests caught and a third of the corpus around them is too loaded to
+  have noticed. The log lines above are the place to start: both come from
+  identifiable call sites (=ah_cli::notification_drain= and
+  =ah_cli::agent::monitor=), so the predicate that refused is directly
+  reachable.
+
+  Not fixed here because it is not localised to a line yet, and the honest
+  version of "fixed" for a state machine two tests disagree with is not a
+  patch that makes the assertions pass.
+
+* Local reproduction: it does NOT reproduce, and that settles less than it looks
+
+  =just test-rust-package-focused ah-cli agent::monitor::tests= on
+  aarch64-darwin: =17 tests run: 17 passed=, exit 0, under load average 45 --
+  so not a quiet-machine pass. Both tests did run: =an_own_monitor_...= carries
+  no =cfg= gate, and =a_live_monitor_...= is =#[cfg(unix)]=, which macOS
+  satisfies.
+
+  *Two variables changed at once*, so this narrows very little:
+
+  | variable | CI (fails)        | local (passes)        |
+  |----------+-------------------+-----------------------|
+  | platform | x86_64-linux      | aarch64-darwin        |
+  | corpus   | 21,506 tests      | 17, name-filtered     |
+
+  Either could carry it. The corpus difference is the more interesting one,
+  because the failure mode fits interference better than it fits platform: the
+  monitor could not record its *presence*, and the drain was refused because
+  the session was *not recording* -- both are shared-state conditions, and this
+  campaign has already found two tests colliding over exactly that kind of
+  resource (=test daemons share the default REST port range with every daemon
+  on the host=, fixed in 52d682d072, and =a daemon with its own pid file binds
+  the primary daemon's socket path=).
+
+  It also explains why the test's own defence did not help. Re-executing
+  itself with =--test-threads=1= isolates it from the other threads of *its
+  own* binary; it does nothing about the other test binaries nextest is
+  running beside it, or about anything else on the host holding the state it
+  needs.
+
+** The clean experiment, on Linux, changing one thing
+
+   1. On an x86_64-linux host, run the two tests *alone*:
+      =just test-rust-single a_live_monitor_keeps_warning_while_its_records_stay_unconfirmed=
+      and the same for =an_own_monitor_whose_delivery_record_meets_a_held_write_lock_writes_nothing=.
+   2. Then run them inside the full shard: =just test-rust-shard 1 1=.
+
+   Alone-pass plus corpus-fail means interference, and the next question is
+   which neighbour; fail-both means a Linux-path defect in presence recording
+   and the two log lines name where to look. Either answer is cheap to get and
+   neither needs a guess.
+
+   I could not run it: this workspace is aarch64-darwin, and the campaign's
+   Linux capacity is the contended fleet described in the capacity entries.
+
+* Corrected (same run, 41980483455): darwin ran the full corpus and both passed
+
+  The lean recorded above -- that the corpus difference fitted the failure mode
+  better than the platform difference -- is *wrong*, and darwin in this very run
+  settles it.
+
+  =Rust tests | aarch64-darwin= ran =20586 tests run: 20585 passed (10 slow), 1
+  failed=, and the one failure was =ah-vm backends::lima::tests::lima_own_missing_instance_is_not_retried=,
+  not either monitor test. Both of them run on macOS -- =an_own_monitor_...= is
+  ungated and =a_live_monitor_...= is =#[cfg(unix)]= -- so they passed inside a
+  20,586-test corpus on one platform while failing inside a 21,506-test corpus
+  on the other.
+
+  | corpus         | platform       | the two monitor tests |
+  |----------------+----------------+-----------------------|
+  | 17 (filtered)  | aarch64-darwin | pass                  |
+  | 20,586 (full)  | aarch64-darwin | *pass*                |
+  | 21,506 (full)  | x86_64-linux   | fail                  |
+
+  Corpus size is therefore not the discriminator; the platform is. The
+  interference hypothesis is not dead -- a Linux-only neighbour could still be
+  the interferer -- but "big corpus" on its own no longer explains anything,
+  and the two log lines (presence not recorded, session not recording) should
+  be read as Linux-path behaviour first.
+
+  The clean experiment stands unchanged and is now cheaper to interpret: run
+  the two alone on an x86_64-linux host, then inside the full shard.
+
+* Softened (run 42014450537): it did not recur, so it is intermittent
+
+  Both tests *passed* in run 42014450537 on =gpu-server-001-agent-harbor-001=:
+  =21525 tests run: 21524 passed, 1 failed=, and the single failure was the
+  anti-halting progress test, not either of these.
+
+  So "reproducible" was too strong: two failures in three Linux runs is
+  intermittent. The =0 warnings, 0 quiet retries= evidence still rules out a
+  starved-monitor reading -- that number is not what load produces -- and the
+  two log lines still name a real precondition failure when it happens. But
+  whatever makes the session not-recording is itself intermittent, which fits
+  a race or a neighbour's interference better than a plain Linux-path defect.
+
+  The clean experiment is unchanged and now wants repeating: alone on Linux,
+  then inside the full shard, several times each, since one pass no longer
+  distinguishes anything.

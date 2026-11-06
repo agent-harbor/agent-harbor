@@ -273,6 +273,16 @@ where
             tc.client = None;
         }
 
+        // A child forked from a multithreaded process, before it execs, does
+        // not connect: connecting builds a configuration and a self-report
+        // from the environment, which is no place for a process that may have
+        // inherited locks nothing will release. It uses the connection its
+        // parent opened for it in `my_fork`, or sends nothing.
+        // @spec specs/Command-Execution-Tracing.md § "1. Self-Reporting Shim Initialization"
+        if tc.client.is_none() && crate::fork_window::in_child_of_threaded_parent() {
+            return;
+        }
+
         if tc.client.is_none() {
             let socket_path = match shim_socket_path() {
                 Some(p) => p,
@@ -483,11 +493,24 @@ pub fn send_command_end(pid: libc::pid_t, status: libc::c_int, _start_time_ns: O
     });
 }
 
+/// The shim state for a change to the stdout/stderr map: a blocking lock
+/// normally, a `try_lock` when the call came from inside the shim itself (a
+/// hooked `close` made by the client, or by another library's fork handler
+/// while `my_fork` holds the state across `fork`), so a hook never waits on a
+/// lock its own thread holds, and in a forked child before it execs, in case
+/// `my_fork` could not take the lock before forking ([`lock_for_fork`]).
+fn lock_shim_state_for_update() -> Option<std::sync::MutexGuard<'static, ShimState>> {
+    let state = crate::core::get_or_initialize_shim_state()?;
+    if IN_TRACE.try_with(|c| c.get()).unwrap_or(true) || crate::fork_window::in_fork_window() {
+        state.try_lock().ok()
+    } else {
+        state.lock().ok()
+    }
+}
+
 /// Update FD mapping when a new FD is created from an old one
 fn update_fd_mapping(oldfd: i32, newfd: i32) {
-    if let Some(ref mut state_guard) =
-        crate::core::get_or_initialize_shim_state().and_then(|s| s.lock().ok())
-    {
+    if let Some(ref mut state_guard) = lock_shim_state_for_update() {
         if let ShimState::Ready { fd_table, .. } = &mut **state_guard {
             if let Some(&stream_type) = fd_table.get(&oldfd) {
                 fd_table.insert(newfd, stream_type);
@@ -498,9 +521,7 @@ fn update_fd_mapping(oldfd: i32, newfd: i32) {
 
 /// Remove FD mapping when FD is closed
 fn remove_fd_mapping(fd: i32) {
-    if let Some(ref mut state_guard) =
-        crate::core::get_or_initialize_shim_state().and_then(|s| s.lock().ok())
-    {
+    if let Some(ref mut state_guard) = lock_shim_state_for_update() {
         if let ShimState::Ready { fd_table, .. } = &mut **state_guard {
             fd_table.remove(&fd);
         }
@@ -664,15 +685,131 @@ pub unsafe fn extract_command_info(
 
 // Common POSIX hooks using stackable-hooks
 
+/// How long [`lock_for_fork`] keeps trying for a lock another thread holds.
+/// The shim holds its locks for microseconds; waiting longer means this
+/// thread holds the lock itself.
+const FORK_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// `mutex`, for [`my_fork`] to hold across the real `fork`.
+///
+/// Not a blocking `lock`: it would wait forever when this thread already
+/// holds the lock, which happens when `fork` is called from a signal handler
+/// that interrupted a hook, or from inside the shim (`patient` is then
+/// `false` and the lock is tried once). Otherwise it is tried, yielding,
+/// for [`FORK_LOCK_PATIENCE`]. `None` (also for a poisoned lock) means the
+/// fork goes ahead without it, and the child's hooks only try it
+/// (`crate::fork_window::in_fork_window`).
+fn lock_for_fork<T>(mutex: &Mutex<T>, patient: bool) -> Option<std::sync::MutexGuard<'_, T>> {
+    let deadline = std::time::Instant::now() + FORK_LOCK_PATIENCE;
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(_)) => return None,
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+        if !patient || std::time::Instant::now() >= deadline {
+            return None;
+        }
+        // SAFETY: no preconditions.
+        unsafe {
+            libc::sched_yield();
+        }
+    }
+}
+
+/// Open a recorder connection for a child about to be forked from a
+/// multithreaded process, so that the child reports its exec without
+/// connecting (see [`my_fork`]). `None` when the shim is not Ready or the
+/// recorder cannot be reached; the child then reports nothing itself.
+fn connection_for_forked_child() -> Option<CommandTraceClient<ShimIO>> {
+    let _guard = TraceGuard::try_enter()?;
+    // A patient lock, unlike `shim_socket_path`'s single `try_lock`: this
+    // runs in the parent, where the lock is only ever held briefly, and a
+    // `try_lock` that loses to another thread's write hook would leave the
+    // child without a way to report its exec.
+    let state = crate::core::get_or_initialize_shim_state()?;
+    let socket_path = match &*lock_for_fork(state, true)? {
+        ShimState::Ready { socket_path, .. } => socket_path.clone(),
+        _ => return None,
+    };
+    // Bounded, unlike the per-thread connection: the parent waits for this
+    // handshake before every fork, and the child keeps the timeouts for the
+    // one start it sends.
+    let config = ClientConfig::builder("ah-command-trace-shim", env!("CARGO_PKG_VERSION"))
+        .descriptor_floor(RECORDER_FD_FLOOR)
+        .read_timeout(FORKED_CHILD_CONNECTION_TIMEOUT)
+        .write_timeout(FORKED_CHILD_CONNECTION_TIMEOUT)
+        .build()
+        .ok()?;
+    CommandTraceClient::connect(Path::new(&socket_path), &config, make_shim_io()).ok()
+}
+
+/// How long the connection [`connection_for_forked_child`] opens may wait on
+/// the recorder for its handshake, or for a write.
+const FORKED_CHILD_CONNECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// In the child of [`my_fork`]: make `client` (opened by the parent for this
+/// child, or `None`) this thread's connection, and mark the process as
+/// already reported, so nothing between here and the exec connects or reads
+/// the environment for a self-report. The connection the parent's thread had
+/// is the parent's; dropping the child's copy closes only the child's
+/// descriptor.
+fn adopt_connection_in_forked_child(client: Option<CommandTraceClient<ShimIO>>) {
+    let me = unsafe { libc::getpid() } as u32;
+    SELF_REPORTED_PID.store(me, Ordering::Relaxed);
+    let _ = CLIENT.try_with(|cell| {
+        if let Ok(mut tc) = cell.try_borrow_mut() {
+            tc.client = client;
+            tc.owner_pid = me;
+        }
+    });
+}
+
 stackable_hooks::hook! {
     unsafe fn fork() -> libc::pid_t => my_fork {
-        // Post-fork mutex hygiene is handled by the `pthread_atfork` child
-        // handler registered in `ensure_atfork_installed`: it resets the
-        // inherited static mutexes to a fresh, unlocked state and stamps
-        // the new owner PID. We deliberately do no extra work in the child
-        // — any blocking lock there could deadlock on a mutex held by a
-        // non-forking thread in the parent at the moment of fork().
+        // A child forked from a multithreaded process has only the forking
+        // thread: a lock another thread held at the fork is never released
+        // there, and the child keeps every descriptor it inherited (a build
+        // lock among them) until it execs. cargo forks every rustc this way
+        // (the jobserver's `pre_exec` closure rules out `posix_spawn`), and
+        // the child then runs the `close`, `dup2` and exec hooks. So, as a
+        // `pthread_atfork` prepare/parent/child triple would:
+        //
+        // - the shim's own mutexes (the stdout/stderr map, the spawned-child
+        //   table) are held across the real `fork` and released on both
+        //   sides, so the child inherits them unlocked. They are taken
+        //   without a blocking wait (`lock_for_fork`), since this thread may
+        //   hold one itself (a `fork` from a signal handler); if one cannot
+        //   be had, the child's hooks only try it;
+        // - for a multithreaded parent, the recorder connection the child
+        //   will report its exec on is opened here, before the fork, so the
+        //   child never connects, builds a configuration or reads the
+        //   environment through the standard library (`fork_window`).
+        //
+        // Issue: issues/2026-11-04-a-cargo-child-deadlocks-under-the-command-trace-shim-while-holding-the-target-cargo-lock.org
+        // @spec specs/Command-Execution-Tracing.md § "1. Self-Reporting Shim Initialization"
+        let threaded = crate::fork_window::process_is_multithreaded();
+        let mut for_child = if threaded { connection_for_forked_child() } else { None };
+        // Re-entry through another library's fork handlers must not wait on
+        // the locks held here (`lock_shim_state_for_update`).
+        let trace_guard = TraceGuard::try_enter();
+        let patient = trace_guard.is_some();
+        let state_guard =
+            crate::core::get_or_initialize_shim_state().and_then(|s| lock_for_fork(s, patient));
+        let children_guard = lock_for_fork(&SPAWNED_CHILDREN, patient);
         let pid = stackable_hooks::call_next!();
+        drop(children_guard);
+        drop(state_guard);
+        drop(trace_guard);
+        if pid == 0 {
+            crate::fork_window::note_forked_child(threaded);
+            if threaded {
+                adopt_connection_in_forked_child(for_child.take());
+            }
+            return pid;
+        }
+        // The parent's copy of the child's connection.
+        drop(for_child);
         // In the parent: the child is a process this one will reap, so its
         // end (and exit code) is reported from the wait hooks, as for a
         // `posix_spawn`ed child. That is the only report of it when the image
@@ -724,7 +861,7 @@ unsafe fn emit_exec_command_start(
 /// Without remote routing the historical consuming behaviour is preserved
 /// byte-for-byte. @spec specs/SSH-Remote-Sessions.md §4.5
 fn passthrough_config_for_spawn() -> Option<PassthroughConfig> {
-    if std::env::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET").is_some() {
+    if crate::fork_window::var_os("AH_REMOTE_COMMAND_EXEC_SOCKET").is_some() {
         PassthroughConfig::from_env_keep_marker()
     } else {
         PassthroughConfig::from_env()

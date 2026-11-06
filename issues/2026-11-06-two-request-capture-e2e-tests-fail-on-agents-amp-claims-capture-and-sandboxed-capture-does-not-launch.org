@@ -1,0 +1,86 @@
+#+TITLE: Two request-capture e2e tests fail on agents: amp claims capture with no requests, and a sandboxed-capture launch does not start
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor @ origin/agents 6b0c64351b (and its parent 6b0c64351b^, so not caused by the command-trace shim fork-window fix)
+  :area: request capture (ah-cli launch path, llm-api-proxy wrapper, AHR monitoring capabilities, sandboxed capture notification sink)
+  :owner: llm-traffic-viz (request capture rework), routed by agent-upgrades
+  :END:
+
+* Observed
+
+  =just test-rust-package ah-command-trace-e2e-tests= ran 105 tests: 103
+  passed, 2 failed, both in =tests/transparent_capture_ahr.rs=. Both fail the
+  same way with the shim sources of 6b0c64351b^ (the fork-window fix
+  reverted in the same worktree), and with =XDG_RUNTIME_DIR= and
+  =DBUS_SESSION_BUS_ADDRESS= set, so neither is the shim change nor a
+  missing user bus in the test run.
+
+** =amp_launch_reports_capture_capability_truthfully= (HL3 / G4)
+
+   #+begin_example
+   assertion `left == right` failed: amp's recording claims request capture
+   exactly when it holds captured requests (claim=true, requests=0)
+     left: true
+    right: false
+   #+end_example
+
+   The recording's monitoring capability event says
+   ={"enabled":true,"transport":"transparent-mitm-or-proxy","llm_request_capture":true,"token_usage_source":"provider-response","tool_boundary_source":"llm-proxy+session-file","notification_socket":true,"event_fusion":"full",...}=,
+   while the amp stand-in sent no request and the AHR holds no =LlmRequest=.
+   The test's own doc comment records that this was fixed before ("Before the
+   fix the recording claimed =llm_request_capture: true= with no event behind
+   it"): amp has no production capture route (=ampcode.com= is
+   =HermeticTestOnly=), so the launch runs without a wrapper and must report
+   the degraded capability. This is a regression of that fix.
+
+** =sandboxed_capture_reaches_the_recorder_through_the_notification_sink=
+
+   #+begin_example
+   ah claude (sandboxed-capture) must still launch when request capture is
+   unavailable
+   --- stdout ---
+   Error: Os { code: 2, kind: NotFound, message: "No such file or directory" }
+   Error: Failed to execute agent in sandbox
+   Caused by:
+       Process execution failed: Child process exited with code 1
+   --- status ---
+   exit status: 1
+   #+end_example
+
+   The stand-in agent was never started inside the sandbox (its env log is
+   empty); something the sandboxed launch executes is not found (ENOENT).
+   Without a user bus in the environment the same test failed earlier, at
+   "failed to inspect delegated scope ah-sandbox-...scope", before reaching
+   this point. The capability added in d28f7fc6af ("a sandboxed capture
+   reaches the recorder through a notification sink") is the one under test.
+
+* Expected
+
+  - An amp launch with capture on and no capture route records the degraded
+    capability (=llm_request_capture: false=) unless it holds a captured
+    request (the HL3/G4 rule the test pins).
+  - =ah claude= with sandboxed capture still launches the agent when request
+    capture is unavailable, and the capture reaches the recorder through the
+    notification sink.
+
+* Reproduction
+
+  #+begin_src sh
+  cargo nextest run -p ah-command-trace-e2e-tests --test transparent_capture_ahr \
+    -E 'test(amp_launch_reports_capture_capability_truthfully) | test(sandboxed_capture_reaches_the_recorder_through_the_notification_sink)'
+  #+end_src
+
+  Run inside the dev environment (=fake_agent_cli= must be built; =just
+  test-rust-package ah-command-trace-e2e-tests= pre-builds it). The fixture
+  logs land in
+  =crates/ah-command-trace-e2e-tests/target/test-logs/transparent-capture-ahr/=
+  (=amp-capture-requested-amp-*.log=, =sandboxed-capture-claude-*.log=).
+
+* Not yet established
+
+  The commit that broke each one was not bisected. The test file last
+  changed in f44c5a034c (2026-10-30); the product code under test has
+  changed since.

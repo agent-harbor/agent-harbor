@@ -48,6 +48,9 @@ pub struct RestHarness {
     /// The server's inbox tracker, wired to the session store as production
     /// wires it, with the configuration's `[inbox]` settings.
     pub inbox: crate::inbox::InboxTracker,
+    /// The server's reconnect window (`specs/Live-Upgrades.md` OD-5), so a test
+    /// can hand it to a recording aggregator as the daemon does.
+    pub reconnect_window: crate::reconnect_window::ReconnectWindow,
     server_handle: JoinHandle<()>,
 }
 
@@ -242,6 +245,7 @@ impl RestHarness {
         let observed_store: Arc<dyn crate::models::SessionStore> = session_store.clone();
         cache_warmth.watch_store(&observed_store);
         let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
+        let reconnect_window = crate::reconnect_window::ReconnectWindow::default();
         inbox.watch_store(&observed_store);
         let app_state = AppState {
             onboarding,
@@ -285,6 +289,8 @@ impl RestHarness {
             side_effects: Default::default(),
             cache_warmth: cache_warmth.clone(),
             inbox: inbox.clone(),
+            reconnect_window: reconnect_window.clone(),
+            runner_builds: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -446,6 +452,7 @@ impl RestHarness {
             ui_auth,
             cache_warmth,
             inbox,
+            reconnect_window,
             server_handle,
         }
     }

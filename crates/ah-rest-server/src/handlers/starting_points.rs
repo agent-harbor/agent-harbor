@@ -1073,12 +1073,19 @@ pub async fn image_gc_status(
 /// List in-flight and last-result status for tracked-ref branch maintenance.
 ///
 /// `GET /api/v1/starting-points/branch-maintenance/status`
+///
+/// A server that tracks no refs, or runs no maintenance service, is in the
+/// ordinary unconfigured state, not in error: it answers an empty status
+/// (`specs/REST-Service/API.md` "Starting Points"). Only the refresh triggers,
+/// which ask for work, refuse an empty configuration.
 pub async fn branch_maintenance_status(
     State(state): State<AppState>,
 ) -> ServerResult<Json<BranchMaintenanceStatusResponse>> {
-    let service = get_branch_maintenance_service(&state)?;
-    let configured_tracked_refs = configured_branch_maintenance_refs(&state)?;
-    let statuses = service.all_statuses().await;
+    let configured_tracked_refs = state.branch_maintenance_tracked_refs.as_ref().clone();
+    let statuses = match state.branch_maintenance_service.as_ref() {
+        Some(service) => service.all_statuses().await,
+        None => Vec::new(),
+    };
     Ok(Json(BranchMaintenanceStatusResponse {
         configured_tracked_refs,
         count: statuses.len(),
@@ -1288,6 +1295,42 @@ mod tests {
             .expect("status should succeed with configured refs");
 
         assert_eq!(response.configured_tracked_refs, vec![configured]);
+        assert_eq!(response.count, 0);
+        assert!(response.statuses.is_empty());
+    }
+
+    /// A server with no `starting-point.tracked-refs` is the ordinary,
+    /// unconfigured state: the status read answers it as an empty status, not
+    /// as a client error the dashboard logs on every load.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn branch_maintenance_status_reports_unconfigured_server_as_empty() {
+        let state =
+            branch_maintenance_state(Vec::new(), default_branch_maintenance_service()).await;
+
+        let Json(response) = branch_maintenance_status(State(state))
+            .await
+            .expect("an unconfigured server's status is an empty status, not an error");
+
+        assert!(response.configured_tracked_refs.is_empty());
+        assert_eq!(response.count, 0);
+        assert!(response.statuses.is_empty());
+    }
+
+    /// Without a branch-maintenance service nothing is maintained, so the
+    /// status read answers the same empty status rather than 501.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn branch_maintenance_status_reports_missing_service_as_empty() {
+        let mut state =
+            branch_maintenance_state(Vec::new(), default_branch_maintenance_service()).await;
+        state.branch_maintenance_service = None;
+
+        let Json(response) = branch_maintenance_status(State(state))
+            .await
+            .expect("a server without branch maintenance reports an empty status");
+
+        assert!(response.configured_tracked_refs.is_empty());
         assert_eq!(response.count, 0);
         assert!(response.statuses.is_empty());
     }

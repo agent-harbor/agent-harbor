@@ -43,6 +43,28 @@ pub fn enabled() -> bool {
         .unwrap_or(true)
 }
 
+/// Whether this process may run the leak GC's **ZFS** half: [`enabled`], and,
+/// under the test harness, only when the test turned it on explicitly
+/// (`AH_LEAK_GC_ENABLED=1`).
+///
+/// The ZFS half inventories every dataset and snapshot on the host
+/// ([`zfs_pass`]). A test daemon that ran it every interval for as long as it
+/// outlived its test was one of the two host-wide ZFS pollers behind the
+/// 2026-11-05 meltdown
+/// ([`ah_domain_types::test_harness::host_wide_zfs_pass_allowed_with`]).
+pub fn zfs_pass_allowed() -> bool {
+    zfs_pass_allowed_with(|name| std::env::var_os(name))
+}
+
+/// [`zfs_pass_allowed`] with an injected environment lookup.
+pub fn zfs_pass_allowed_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+    let enabled = env(LEAK_GC_ENABLED_ENV)
+        .map(|value| !matches!(value.to_string_lossy().trim(), "0" | "false" | "no" | "off"))
+        .unwrap_or(true);
+    enabled
+        && ah_domain_types::test_harness::host_wide_zfs_pass_allowed_with(LEAK_GC_ENABLED_ENV, env)
+}
+
 /// The interval between passes (default 10 minutes).
 pub fn interval() -> Duration {
     Duration::from_secs(
@@ -261,7 +283,7 @@ fn stamp_path(registry_dir: &Path) -> PathBuf {
 /// attributed retained snapshots ([`opportunistic_policy`]); the caller's own
 /// snapshot is safe because its owner — the caller — is alive.
 pub async fn opportunistic_retention_pass(db: &ah_local_db::Database) {
-    if !enabled() {
+    if !zfs_pass_allowed() {
         return;
     }
     let registry = leak_gc::OwnerRegistry::default_location();
@@ -297,6 +319,33 @@ pub async fn opportunistic_retention_pass(db: &ah_local_db::Database) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn env(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<std::ffi::OsString> {
+        let map: std::collections::HashMap<String, std::ffi::OsString> =
+            pairs.iter().map(|(k, v)| (k.to_string(), (*v).into())).collect();
+        move |name| map.get(name).cloned()
+    }
+
+    /// The daemon of a test runs no host-wide ZFS inventory unless the test
+    /// asks for one; the user's daemon runs it unless it is turned off.
+    #[test]
+    fn the_zfs_half_is_off_in_test_daemons_unless_the_test_turns_it_on() {
+        assert!(zfs_pass_allowed_with(env(&[])), "production default: on");
+        assert!(!zfs_pass_allowed_with(env(&[(LEAK_GC_ENABLED_ENV, "0")])));
+        assert!(
+            !zfs_pass_allowed_with(env(&[("NEXTEST", "1")])),
+            "a test daemon's default: off"
+        );
+        assert!(!zfs_pass_allowed_with(env(&[("AH_TEST_HARNESS", "1")])));
+        assert!(
+            zfs_pass_allowed_with(env(&[("NEXTEST", "1"), (LEAK_GC_ENABLED_ENV, "1")])),
+            "a test that asks for the pass gets it"
+        );
+        assert!(!zfs_pass_allowed_with(env(&[
+            ("NEXTEST", "1"),
+            (LEAK_GC_ENABLED_ENV, "0")
+        ])));
+    }
 
     /// The rate limit: the first claim runs a pass, a second one within the
     /// interval does not, and one after the interval does again.

@@ -86,6 +86,7 @@ mod personal_assistant;
 mod prompt;
 mod recommendation;
 mod situation;
+pub mod timing;
 
 pub use action::{ManagerAction, ManagerActionKind, ParseActionError};
 pub use authoritative::{AuthoritativeRequirements, AuthoritativeRequirementsError};
@@ -110,3 +111,8 @@ pub use recommendation::{
     ResearchQuery, ScriptedWebResearch, WebResearch, WebResearchError,
 };
 pub use situation::ManagerSituation;
+pub use timing::{
+    AutoAnswerTiming, CacheDeadline, DeadlineConfidence, DeadlineEvaluation, DeadlineStep,
+    DecisionTimes, Evaluation, EvaluationReason, UnknownAutoAnswerTiming, deadline_step,
+    evaluation_at, fire_margin,
+};

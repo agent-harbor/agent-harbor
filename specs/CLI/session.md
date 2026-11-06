@@ -180,6 +180,8 @@ OPTIONS
   --page <N>                  Select a 1-based result page (default: 1)
   --per-page <N>              Sessions per page (default: 50)
   --all                       Request the full unbounded session list
+  --runner-behind             Only running sessions whose runner is on an older
+                              Agent Harbor build (Live-Upgrades.md § Display)
   --workspace <...>           Filter by workspace
   --repo <...>                Filter by repository
   --server <NAME|URL>         Target server (catalog name or URL); wins over --remote-server
@@ -207,8 +209,9 @@ SESSION IDENTIFIERS:
   complete REST response.
 - In single-user local daemon mode, `ah session list` also includes
   foreground launcher sessions that have durable daemon event recordings.
-- Each row is the session's short id and status, then, when known, the
-  agent's reported outcome, whether it awaits input, `host: <name>` when the
+- Each row is the session's short id and status, then, when known,
+  `reconnecting`, the agent's reported outcome, whether it awaits input,
+  `runner behind` (Live-Upgrades.md § Display), `host: <name>` when the
   session names the machine it runs on, and the session's `--description`;
   `--json` carries them as `workspace.host` and `description`.
 - **Sub-sessions fold under their parent.** A session whose parent
@@ -2182,7 +2185,7 @@ agent-written sections of `ah session report`.
 
 ```text
   --waiting              Only sessions with an open inbox item, oldest first
-  --launched-by <ALIAS|ID>  Only sessions that session launched, directly or transitively (a manager's campaign)
+  --launched-by <ALIAS|ID>  Only sessions that session launched, directly or transitively, including what its continuations launched (a manager's campaign)
   --executor <NAME|ID>   Only sessions placed on that executor (globs on names; repeatable, OR). Extends
                          `ah session attach --executor <ID>`, which takes one id
   --managers             Only manager sessions (fleet and campaign managers)
@@ -2246,23 +2249,24 @@ same meaning in each. `--launched-by` and `--executor` are defined once, in the
 `awaiting_input` stays and equals `attention.state == input`.
 
 ```text
-ah session complete <SESSION_ID>...
+ah session complete [--undo] <SESSION_ID>...
 ah session prompt <SESSION_ID> --answer <OPTION_ID> [--text <TEXT>]
 ah session prompt <SESSION_ID> --keys <KEY>... --question <QUESTION_ID>
 ```
 
 `complete` marks an `ended` session complete (the `session.complete` grant for a human; for
-an agent, the consent-boundary flag `allow_session_complete`, default launcher chain only):
-its attention ends, it leaves the standard views at once, and the reaper is told the owner
-has finished. It destroys nothing: an in-place `ah session resume` of a dormant session reverses it,
-while `ah session resume --agent` registers a continuation (a new session, `continuesFrom`;
-its launcher and incognito flag are copied from the original and the caller is recorded as
-`resumed_by`) and leaves the original completed. A session whose ending is only `lost` is
+an agent, the consent-boundary flag `allow_session_complete`, default launcher chain only): on a running session it first stops it with the semantics of `ah agent kill` and marks it once it has ended (a refused or failed stop marks nothing);
+its attention ends, it leaves the standard views at once, and the reaper is told the session's
+work is finished. It destroys nothing. `ah session complete --undo` clears the mark (same permission; it restores the ending's attention and, within `view_clear_after`, the standard views, and is refused with exit 3 once the reaper has cleaned up the session's resources, or when the session is not marked). `ah session resume --agent` registers a
+continuation (a new session, `continuesFrom`; its launcher and incognito flag are copied from
+the original and the caller is recorded as `resumed_by`, but only when the caller is the
+principal the original ran as; for anyone else the continuation is registered with no
+launcher) and leaves the original marked complete. A session whose ending is only `lost` is
 refused until the reconciler confirms it. An ended session otherwise leaves the standard views after `view_clear_after`
 ([Fleet-Monitoring.md](../Fleet-Monitoring.md) § After a session ends). A refused call changes nothing and exits 3 (a session the caller may not see is "no such session", exit 1); the exit-status tables are in Fleet-Monitoring.md § The command.
 `prompt --answer` answers a question or modal menu a text prompt cannot dismiss. The
 monitor line (or `ah session show`) lists the options as software-issued ids
-(`opt=a1:Yes a2:No`); the agent gives one id, and no question id, position or keys.
+(`opt=a1.1:"Yes" a1.2:"No"`, the ids carrying the session's epoch); the agent gives one id, and no question id, position or keys.
 The daemon on the session's executor remembers the question it detected, translates the
 option into keystrokes through the agent's TUI adapter (navigating from the live
 highlight), and takes the session's input lock (which an attached person's input also

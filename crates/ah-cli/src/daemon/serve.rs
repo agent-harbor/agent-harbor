@@ -23,7 +23,6 @@ use tokio::net::TcpListener;
 use tracing::warn;
 
 use super::default_webui_pid_shim_path;
-use super::is_pid_alive;
 
 /// Default REST port. Mirrors the convention webui used historically.
 const DEFAULT_REST_PORT: u16 = 3001;
@@ -259,11 +258,13 @@ pub(super) fn should_reconcile_stale_recordings_on_startup(upgrade_from: Option<
         }
     };
 
+    // A leftover reference of a runner that was killed outright does not
+    // count (`specs/Live-Upgrades.md` § Defects, "Stale runner references").
     !references.iter().any(|reference| {
         matches!(
             &reference.kind,
             ah_activation_store::LiveReferenceKind::Runner
-        ) && reference.pid.is_none_or(is_pid_alive)
+        ) && !super::upgrade::runner_reference_process_gone(reference)
     })
 }
 

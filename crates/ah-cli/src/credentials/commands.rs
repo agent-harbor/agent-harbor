@@ -162,6 +162,9 @@ pub enum CredentialCommands {
         /// Vault passphrase for the service-credential seal (flag → AH_VAULT_PASSPHRASE → prompt).
         #[arg(long)]
         vault_passphrase: Option<String>,
+        /// OAuth sign-in options for the OAuth connector services (with `--service`).
+        #[command(flatten)]
+        oauth: crate::credentials::service_oauth::OAuthAcquireArgs,
         #[command(flatten)]
         same_account: SameAccountArg,
     },
@@ -722,6 +725,9 @@ pub struct ImportArgs {
     /// Vault passphrase for the service-credential seal (flag → AH_VAULT_PASSPHRASE → prompt).
     #[arg(long)]
     pub vault_passphrase: Option<String>,
+    /// OAuth sign-in options for the OAuth connector services (with `--service`).
+    #[command(flatten)]
+    pub oauth: crate::credentials::service_oauth::OAuthAcquireArgs,
 
     /// Bulk-import authenticated personal browser profiles into distinct
     /// Agent Harbor accounts and managed Agent Browser Profiles (M20).
@@ -1179,14 +1185,28 @@ impl CredentialsArgs {
                 kind,
                 secret,
                 vault_passphrase,
+                oauth,
                 same_account,
             } => {
                 if let Some(service) = service {
+                    if crate::credentials::service_credentials::is_oauth_sign_in(
+                        &service, kind, &secret, &None,
+                    ) {
+                        return crate::credentials::service_credentials::acquire_oauth_service_credential(
+                            &credentials_config,
+                            oauth_request(service, credential, oauth)?,
+                            vault_passphrase,
+                            self.json,
+                            "added",
+                        )
+                        .await;
+                    }
                     let input = resolve_service_input(
                         service,
                         credential,
                         kind,
                         resolve_service_secret(secret, None)?,
+                        oauth.egress_hosts,
                     )?;
                     crate::credentials::service_credentials::add_service_credential(
                         &credentials_config,
@@ -1229,6 +1249,7 @@ impl CredentialsArgs {
                         secret_file,
                         secret,
                         vault_passphrase,
+                        oauth,
                         from_browser,
                         all_profiles,
                         provider,
@@ -1268,11 +1289,27 @@ impl CredentialsArgs {
                     .await;
                 }
                 if let Some(service) = service {
+                    if crate::credentials::service_credentials::is_oauth_sign_in(
+                        &service,
+                        kind,
+                        &secret,
+                        &secret_file,
+                    ) {
+                        return crate::credentials::service_credentials::acquire_oauth_service_credential(
+                            &credentials_config,
+                            oauth_request(service, credential, oauth)?,
+                            vault_passphrase,
+                            self.json,
+                            "imported",
+                        )
+                        .await;
+                    }
                     let input = resolve_service_input(
                         service,
                         credential,
                         kind,
                         resolve_service_secret(secret, secret_file)?,
+                        oauth.egress_hosts,
                     )?;
                     crate::credentials::service_credentials::add_service_credential(
                         &credentials_config,
@@ -2772,6 +2809,7 @@ fn resolve_service_input(
     credential: Option<String>,
     kind: Option<crate::credentials::service_credentials::ServiceKindArg>,
     secret: String,
+    allowed_egress_hosts: Vec<String>,
 ) -> Result<crate::credentials::service_credentials::ServiceCredentialInput> {
     let name = credential.ok_or_else(|| {
         anyhow::anyhow!("--service requires --credential <name> (e.g. --credential figma-pat)")
@@ -2779,14 +2817,30 @@ fn resolve_service_input(
     let kind = kind.ok_or_else(|| {
         anyhow::anyhow!("--service requires --kind <bearer_token|oauth_subscription|api_key>")
     })?;
-    Ok(
-        crate::credentials::service_credentials::ServiceCredentialInput {
-            name,
-            service,
-            kind: kind.into(),
-            secret,
-        },
-    )
+    let mut input = crate::credentials::service_credentials::ServiceCredentialInput::new(
+        name,
+        service,
+        kind.into(),
+        secret,
+    );
+    input.allowed_egress_hosts = allowed_egress_hosts;
+    Ok(input)
+}
+
+/// The request for an OAuth sign-in from the `--service` path's flags.
+fn oauth_request(
+    service: String,
+    credential: Option<String>,
+    args: crate::credentials::service_oauth::OAuthAcquireArgs,
+) -> Result<crate::credentials::service_credentials::OAuthRequest> {
+    let credential = credential.ok_or_else(|| {
+        anyhow::anyhow!("--service requires --credential <name> (e.g. --credential qbo-oauth)")
+    })?;
+    Ok(crate::credentials::service_credentials::OAuthRequest {
+        service,
+        credential,
+        args,
+    })
 }
 
 /// Resolve the service secret material: `--secret` → `--secret-file` →

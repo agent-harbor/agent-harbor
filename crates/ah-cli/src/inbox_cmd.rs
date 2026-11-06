@@ -93,11 +93,10 @@ fn filter(mut inbox: InboxResponse, args: &InboxListArgs) -> Result<InboxRespons
 pub fn list_lines(items: &[InboxItem]) -> Vec<String> {
     let mut lines = Vec::new();
     for item in items {
-        let label = match (&item.session.title, &item.session.host) {
-            (Some(title), Some(host)) => format!("{title} ({host})"),
-            (Some(title), None) => title.clone(),
-            (None, Some(host)) => format!("{} on {host}", short_id(&item.session.id)),
-            (None, None) => short_id(&item.session.id).to_string(),
+        // An item a daemon relays from a connected server names it.
+        let label = match &item.server {
+            Some(server) => format!("{} [{server}]", item.session.label()),
+            None => item.session.label(),
         };
         lines.push(format!(
             "{:>2}. {:<16} {}  {}  {}",
@@ -123,10 +122,4 @@ fn kind_label(kind: InboxItemKind) -> &'static str {
         InboxItemKind::LoginRequest => "login",
         InboxItemKind::AsyncFeedback => "feedback",
     }
-}
-
-/// The first segment of a UUID-shaped id, enough to tell sessions apart in a
-/// row that also prints the full id.
-fn short_id(id: &str) -> &str {
-    id.split('-').next().filter(|first| first.len() >= 6).unwrap_or(id)
 }

@@ -55,6 +55,12 @@ export interface UseModifiedFilesResult {
  * Options for the useModifiedFiles hook.
  */
 export interface UseModifiedFilesOptions {
+  /**
+   * The session event subscription. Defaults to the app's SSE manager; the task
+   * details page passes its services' subscription (WTA-AREQ4) so a story or a
+   * test can supply a fake.
+   */
+  subscribe?: typeof subscribeToSession;
   /** Whether to auto-subscribe on mount (default: true) */
   autoSubscribe?: boolean;
 }
@@ -148,6 +154,7 @@ export function useModifiedFiles(
   sessionId: Accessor<string | undefined>,
   options: UseModifiedFilesOptions = {},
 ): UseModifiedFilesResult {
+  const subscribeToEvents = options.subscribe ?? subscribeToSession;
   const { autoSubscribe = true } = options;
 
   // Internal accumulator for merging file edits
@@ -231,7 +238,7 @@ export function useModifiedFiles(
     triggerUpdate();
 
     // Subscribe to SSE events using the centralized SSE manager
-    unsubscribe = subscribeToSession(sid, handleSSEEvent);
+    unsubscribe = subscribeToEvents(sid, handleSSEEvent);
   }
 
   /**
