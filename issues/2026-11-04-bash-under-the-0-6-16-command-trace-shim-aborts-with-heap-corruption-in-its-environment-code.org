@@ -111,3 +111,33 @@
   waits on a lock before it reaches =exec=, which fits the shim's =fork=
   wrapper. No output, no exit: the run hangs rather than aborts, so a caller
   sees only silence. Killed and rerun with =env -u LD_PRELOAD=.
+
+* Same cause as the SIGCHLD issue (2026-11-05)
+
+  These heap-corruption aborts in bash's environment code are, with high
+  confidence, the late form of
+  [[file:2026-11-04-the-command-trace-shim-allocates-in-sigchld-context-and-aborts-bash.org]].
+  The shim's =waitpid= hook allocates inside bash's =SIGCHLD= handler. When
+  the signal lands while bash is inside =malloc=/=free=, the heap is
+  corrupted, and glibc's checks fire either at once (the shim on the stack
+  under =sigchld_handler=) or at the next allocation that walks the damaged
+  bins. =command_substitute= forks and reaps children, and the next thing
+  it does is rebuild or free the exported environment
+  (=maybe_make_export_env=, =dispose_temporary_env=), so that code is where
+  the late aborts show up. The shim's =execve= environment rewriting is not
+  needed to explain them.
+
+  Evidence from nixos-ci-bare-002 on 2026-11-05: in a sample of 25 of the
+  259 bash cores of the last 24 hours, all have the shim mapped. 6 show the
+  shim on the stack under =sigchld_handler=; 19 abort later in bash's own
+  =xmalloc=/=xrealloc= (=unlink_chunk=, =malloc_consolidate=), 9 of them in
+  =maybe_make_export_env=/=dispose_temporary_env=, the stack quoted above.
+  Both forms come from the same scripts (=cleanup-test-processes.sh=,
+  =check-test-tmux-servers.sh=). The new test
+  =crates/ah-command-trace-shim/tests/signal_context_wait.rs= reproduces both
+  forms deterministically against the unfixed shim and passes with the fix.
+  The cores from this issue's host (xps-nixos) were not re-examined, so it is
+  not proven that every one of them is this mechanism. The rr and
+  cargo-deadlock observations above are separate problems that the fix does
+  not address.
+

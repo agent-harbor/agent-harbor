@@ -57,6 +57,13 @@ describe('test_open_ide_deep_link_synthesis', () => {
     expect(parsed.searchParams.get('devcontainerWorkspace')).toBe('/workspaces/agent harbor');
   });
 
+  it('asks the app for the user editor when none is chosen', () => {
+    for (const idePreference of [undefined, null, '', 'ask']) {
+      const parsed = new URL(buildOpenIdeTaskUrl({ taskId: 'task-rest-m13', idePreference }));
+      expect(parsed.searchParams.get('ide')).toBe('ask');
+    }
+  });
+
   it('rejects unsafe task ids and normalizes invalid optional inputs', () => {
     expect(() =>
       buildOpenIdeTaskUrl({
@@ -77,7 +84,8 @@ describe('test_open_ide_deep_link_synthesis', () => {
 
     const parsed = new URL(url);
     expect(normalizeOpenIdePreference('unknown-editor')).toBe('vscode');
-    expect(parsed.searchParams.get('ide')).toBe('vscode');
+    // No valid editor: the app picks the stored one or asks (AUL-AREQ3).
+    expect(parsed.searchParams.get('ide')).toBe('ask');
     expect(parsed.searchParams.get('session')).toBeNull();
     expect(parsed.searchParams.get('workspace')).toBe('/safe/workspace');
     expect(parsed.searchParams.get('host')).toBeNull();

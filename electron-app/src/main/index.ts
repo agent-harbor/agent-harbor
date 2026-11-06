@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { app, BrowserWindow, ipcMain, shell } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron';
 import { join, dirname, resolve } from 'path';
 import { appendFileSync, lstatSync, mkdirSync, rmSync } from 'fs';
 import { fileURLToPath } from 'url';
@@ -60,6 +60,13 @@ import { openHealthWindow, setupHealthIpcHandlers } from './health/health-window
 import { routeWindowOpensToBrowser } from './external-links';
 import { showWhenFirstReady } from './window-show';
 import { InboxNotifier, inboxItemRoute, inboxNotification } from './inbox-notifications';
+import {
+  EDITORS,
+  EditorLinkDispatcher,
+  openSessionInEditor,
+  type EditorId,
+  type EditorLaunchDeps,
+} from './open-in-editor';
 import {
   escapeHtml,
   htmlDataUrl,
@@ -609,6 +616,7 @@ function createMainWindow(): void {
       setLoadingStatus('Loading…');
       launcherFeedbackFeed?.start(webuiUrl);
       inboxNotifier?.start(webuiUrl);
+      editorLinks.webuiReady(webuiUrl);
       mainWindow
         ?.loadURL(webuiUrl)
         .then(() => {
@@ -792,6 +800,14 @@ function handleDeepLink(url: string): void {
     return;
   }
 
+  // "Open IDE": the session's workspace in an editor, not the task page
+  // (AUL-AREQ3). The window keeps its view.
+  if (result.action.type === 'task' && result.action.editor) {
+    const outcome = editorLinks.open(result.action.editor);
+    console.log(`[main] Editor link for ${result.action.editor.sessionId}: ${outcome}`);
+    return;
+  }
+
   // Log TUI flag for future implementation
   if (result.action.type === 'task' && (result.action as TaskUrlAction).launchTui) {
     console.log('[main] TUI launch requested (not yet implemented)');
@@ -808,6 +824,69 @@ function handleDeepLink(url: string): void {
   console.log(`[main] Parsed deep link -> route: ${route}`);
   navigateToRoute(route);
 }
+
+/** The OS, the user and the app's daemon, for "Open IDE" links on `webuiBase`. */
+function editorLaunchDeps(webuiBase: string): EditorLaunchDeps {
+  const request = async (path: string, init?: RequestInit): Promise<Response> => {
+    const response = await fetch(`${webuiBase}${path}`, {
+      ...init,
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status} from ${path}`);
+    return response;
+  };
+  const messageBox = (options: Electron.MessageBoxOptions) =>
+    mainWindow ? dialog.showMessageBox(mainWindow, options) : dialog.showMessageBox(options);
+  return {
+    getJson: async path => (await request(path)).json(),
+    putJson: async (path, body) => {
+      await request(path, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+    },
+    openExternal: url => shell.openExternal(url),
+    installedEditors: () =>
+      EDITORS.filter(editor => app.getApplicationNameForProtocol(`${editor.scheme}://`) !== '').map(
+        editor => editor.id,
+      ),
+    askEditor: async (installed: EditorId[]) => {
+      const choices = EDITORS.filter(editor => installed.includes(editor.id));
+      const { response } = await messageBox({
+        type: 'question',
+        message: 'Which editor should Agent Harbor open sessions in?',
+        detail:
+          'Agent Harbor remembers your choice. You can change it in the Open IDE menu of a task page.',
+        buttons: [...choices.map(editor => editor.label), 'Cancel'],
+        defaultId: 0,
+        cancelId: choices.length,
+      });
+      return choices[response]?.id ?? null;
+    },
+    showMessage: async (message, buttons) => {
+      const { response } = await messageBox({
+        type: 'info',
+        message,
+        buttons,
+        defaultId: 0,
+        cancelId: buttons.length - 1,
+      });
+      return response;
+    },
+    copyText: text => clipboard.writeText(text),
+    openTaskPage: sessionId => navigateToRoute(`/tasks/${encodeURIComponent(sessionId)}`),
+  };
+}
+
+/** "Open IDE" links, run once the app knows its WebUI (AUL-AREQ3). */
+const editorLinks = new EditorLinkDispatcher(
+  (request, webuiBase) => openSessionInEditor(request, editorLaunchDeps(webuiBase)),
+  () =>
+    showLinkNotice(
+      'Agent Harbor could not open the editor: its WebUI did not start. Open the app and try again.',
+    ),
+);
 
 /** Tell the user about a link event (a fallback or a refusal). */
 function showLinkNotice(body: string): void {
@@ -1025,6 +1104,7 @@ if (!isAutomationMode) {
       if (webuiUrl) {
         launcherFeedbackFeed?.start(webuiUrl);
         inboxNotifier?.start(webuiUrl);
+        editorLinks.webuiReady(webuiUrl);
       }
     } else {
       launcherFeedbackFeed?.stop();

@@ -508,6 +508,11 @@ export function createTaskDetailsPageVM(
     () => !taskSessionsSettled() || taskSessionsData.loading,
   );
 
+  // The session list is read only to draw the session's descendants (the session selector, the
+  // leaf to focus). The page never waits on it: the session itself is fetched on its own and
+  // shows first, and a slow list (200 sessions took 9 s on macOS) fills the graph in afterwards.
+  // It is a plain signal, not a resource: reading a pending resource's value would suspend the
+  // page, which is the very wait this avoids.
   const standaloneSessionGraphSource = createMemo(() => {
     const id = browserTaskId();
     if (!id || taskSessionsResolving()) return undefined;
@@ -515,43 +520,88 @@ export function createTaskDetailsPageVM(
     if ((taskSessions?.sessions?.length ?? 0) > 0) return undefined;
     return id;
   });
-
-  const [standaloneSessionGraphData] = createResource(
-    standaloneSessionGraphSource,
-    async (id): Promise<TaskSessionsResponse | null> => {
+  const [standaloneSessionGraph, setStandaloneSessionGraph] =
+    createSignal<TaskSessionsResponse | null>(null);
+  // The graph is dropped only when the route moves to another session. A refetch of the task's
+  // sessions (after a branch is made) flips the source off and on again for the same id, and the
+  // graph already drawn stays while the list is read again.
+  let graphFor: string | undefined;
+  // Once the operator has acted on the page before the list returns (a click, a key, a scroll, a
+  // branch point, a timeline seek), focus stays on the session they are looking at: the late list
+  // may still fill the selector in but never moves the page under their hands. Per route id.
+  const [focusLocked, setFocusLocked] = createSignal(false);
+  const noteUserActivity = () => {
+    if (standaloneSessionGraph() === null && standaloneSessionGraphSource() !== undefined) {
+      setFocusLocked(true);
+    }
+  };
+  createEffect(() => {
+    const root = pageRoot();
+    if (!root) return;
+    const events = ['pointerdown', 'keydown', 'wheel', 'touchstart'] as const;
+    for (const name of events) root.addEventListener(name, noteUserActivity, true);
+    // Scroll does not bubble, so it is caught in the capture phase.
+    root.addEventListener('scroll', noteUserActivity, true);
+    onCleanup(() => {
+      for (const name of events) root.removeEventListener(name, noteUserActivity, true);
+      root.removeEventListener('scroll', noteUserActivity, true);
+    });
+  });
+  // The page's own state counts as acting too: a pending branch point, a timeline seek, a chosen
+  // session. They are set only by the operator (the focus change below clears them).
+  createEffect(() => {
+    if (pendingBranchPoint() !== null || timelineSeek() !== null || selectedSessionId() !== null) {
+      noteUserActivity();
+    }
+  });
+  createEffect(() => {
+    const id = standaloneSessionGraphSource();
+    if (!id || !clientMounted()) {
+      if (browserTaskId() !== graphFor) {
+        graphFor = undefined;
+        setStandaloneSessionGraph(null);
+      }
+      return;
+    }
+    if (id !== graphFor) {
+      graphFor = id;
+      setStandaloneSessionGraph(null);
+      setFocusLocked(false);
+    }
+    let cancelled = false;
+    onCleanup(() => {
+      cancelled = true;
+    });
+    void (async () => {
+      let graph: TaskSessionsResponse | null = null;
       try {
         const response = await services.api.listSessions({ perPage: 200 });
         const sessions = buildStandaloneSessionDagFromSessionList({
           routeSessionId: id,
           sessions: response.items,
         });
-        if (sessions.length === 0) return null;
-        return {
-          task_id: id,
-          sessions,
-          total: sessions.length,
-        };
+        if (sessions.length > 0) graph = { task_id: id, sessions, total: sessions.length };
       } catch {
-        return null;
+        graph = null;
       }
-    },
-    clientOnlyResourceOptions,
-  );
+      if (!cancelled) setStandaloneSessionGraph(prev => graph ?? (graphFor === id ? prev : null));
+    })();
+  });
 
   const taskSessionGraph = createMemo(() => {
     const taskSessions = taskSessionsData.latest;
     if ((taskSessions?.sessions?.length ?? 0) > 0) return taskSessions;
-    return standaloneSessionGraphData.latest;
+    return standaloneSessionGraph() ?? undefined;
   });
 
+  // The route id is the standalone session while the task has no sessions of its own; the list's
+  // graph, whenever it arrives, does not change that.
   const standaloneSessionId = createMemo(() => {
     const id = browserTaskId();
     if (!id) return undefined;
     if (taskSessionsResolving()) return undefined;
     const taskSessions = taskSessionsData.latest;
     if ((taskSessions?.sessions?.length ?? 0) > 0) return undefined;
-    const fallbackSessions = standaloneSessionGraphData.latest;
-    if ((fallbackSessions?.sessions?.length ?? 0) > 0) return undefined;
     return id;
   });
 
@@ -576,8 +626,16 @@ export function createTaskDetailsPageVM(
     clientOnlyResourceOptions,
   );
 
+  // The graph that decides which session is focused. The list's graph is left out once the
+  // operator has acted before it arrived.
+  const focusGraph = createMemo(() => {
+    const own = taskSessionsData.latest;
+    if ((own?.sessions?.length ?? 0) > 0) return own;
+    return focusLocked() ? undefined : (standaloneSessionGraph() ?? undefined);
+  });
+
   const focusedSessionId = createMemo(() => {
-    const taskSessions = taskSessionGraph();
+    const taskSessions = focusGraph();
     if (taskSessionsResolving()) {
       return undefined;
     }
