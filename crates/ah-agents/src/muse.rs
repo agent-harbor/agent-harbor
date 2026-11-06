@@ -176,8 +176,7 @@ impl MuseAgent {
     /// The binary named by `AH_MUSE_BINARY`, else the preferred `muse` on the
     /// user's bin directories and `PATH` ([`binary_resolver`]).
     pub fn new() -> Self {
-        let resolved =
-            binary_resolver::resolve_preferred_binary(MUSE_BINARY, MUSE_BINARY_OVERRIDE_ENV);
+        let resolved = binary_resolver::resolve_agent_binary(ah_domain_types::AgentSoftware::Muse);
         info!(
             binary = %resolved.path,
             source = ?resolved.source,

@@ -181,7 +181,7 @@ impl GooseAgent {
         // matrix pins a specific installed build this way, exactly like
         // claude/codex/opencode/grok). Only when nothing is resolved do we fall
         // back to a plain `goose` PATH lookup.
-        let resolved = binary_resolver::resolve_preferred_binary("goose", "AH_GOOSE_BINARY");
+        let resolved = binary_resolver::resolve_agent_binary(ah_domain_types::AgentSoftware::Goose);
         let binary_path = match resolved.source {
             ResolvedBinarySource::Fallback => which::which("goose")
                 .ok()

@@ -849,6 +849,11 @@ impl ExecutorHub {
             .env("AH_BYO_EXECUTOR_ENABLED", "1")
             .env("AH_EXECUTOR_GATEWAY_URL", &fleet_url)
             .env("AH_PREWARM_ENABLED", "false")
+            // The test runner sets `AH_REST_PORT=0` for every test process
+            // (`.config/nextest.toml`, `isolate-rest-port`), and the variable
+            // outranks `--rest-port`: without removing it the hub binds a
+            // random port instead of the reserved one this cell waits on.
+            .env_remove("AH_REST_PORT")
             .env_remove("AH_JWT_SECRET")
             .env_remove("AH_API_KEY_FILE")
             .env_remove("AH_API_KEYS_DIR")

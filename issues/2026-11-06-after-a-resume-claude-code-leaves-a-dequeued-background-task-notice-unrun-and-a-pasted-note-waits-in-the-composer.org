@@ -1,46 +1,91 @@
-#+TITLE: After a --resume, Claude Code leaves its "background tasks didn't finish" turn unrun, and a note sent then waits in the composer
+#+TITLE: Right after --resume, Claude Code can ignore the Enter that follows a paste, so the pasted note waits in the composer
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: open (third-party: Claude Code; not an Agent Harbor defect)
   :recorded: 2026-11-06
-  :observed_in: fleet ah 0.6.16-dev pin 12 (de4b88fa8, yhlm2c95) and n6g2v3l3 (2026-11-05), Claude Code 2.1.312, =ai --ah-lite claude --resume=
-  :area: Claude Code under =ah claude= (request capture via =llm-api-proxy raw-tls-mitm-launch=, OAuth); not yet attributed
+  :observed_in: Claude Code 2.1.312; fleet ah 0.6.16-dev pin 12 (de4b88fa8) and n6g2v3l3; reproduced without Agent Harbor
+  :area: Claude Code startup input handling on =--resume=; affects =ai --ah-lite claude --resume= and =fleet-campaign send=
   :END:
 
-* Observed
+* Observed in the fleet
 
-  - nixos-ci-bare-003 =ah-live-upgrades@agent-upgrades=, 2026-11-06. The
-    recorder started at 10:26:15 local. Claude Code's own screen (the
-    session's =recording.ahr=, =ah agent replay --fast --at=) stayed blank
-    until 10:26:44. The manager's bracketed paste and first Enter were read
-    at startup, and the note showed in the composer at 10:26:50. At
-    08:26:53.2Z (10:26:53 local) the transcript enqueues and dequeues a
-    =<task-notification>= ("5 background shell command tasks didn't finish
-    before the previous session ended") and writes it as a user record. It
-    writes no =api-request= until 08:27:47.6Z, when a third Enter submitted
-    the note and both went out in one request. In between, the screen
-    showed the note in the composer and no spinner.
-  - nixos-ci-bare-003 =hub-launch@agent-upgrades=, 2026-11-05: the same
-    sequence. The notification was recorded at 12:08:24Z, then nothing was
-    recorded until an Enter at 13:53:01Z, 1 h 45 min later.
+  - nixos-ci-bare-003 =ah-live-upgrades@agent-upgrades=, 2026-11-06. A
+    bracketed paste and an Enter reached Claude Code while it was still
+    starting: the session's =recording.ahr= shows its screen blank until
+    10:26:44 local, and the note in the composer at 10:26:50. A second
+    Enter at 10:26:53 coincides with Claude Code dequeuing its startup
+    notice ("5 background shell command tasks didn't finish before the
+    previous session ended"). Neither Enter submitted the note. An Enter at
+    10:27:47 did.
+  - nixos-ci-bare-003 =hub-launch@agent-upgrades=, 2026-11-05: the same.
+    The note was typed 12 s after the =--resume= launch, and submitted by a
+    later Enter, 1 h 45 min later.
 
-* Not reproduced
+  The startup notice recorded as a user turn with no =api-request= after
+  it is normal. Claude Code waits for the user's next message and sends
+  both together; every run below shows it. It is not the stall.
 
-  The same transcript was cut back to its state before the restart and
-  resumed in an isolated HOME, against the LLM API Proxy test server. That
-  was tried with plain =claude --resume= and with =ah claude= at pin 12,
-  pasting 12 s after the composer appeared, and 3 s and 10 s after launch.
-  Every run ran the notification's turn at once and submitted the note on
-  the first Enter. The fleet run differs in two ways:
-  - its requests go through request capture
-    (=llm-api-proxy raw-tls-mitm-launch=, =HTTPS_PROXY= and a custom CA);
-  - it authenticates with an OAuth token, not an API key.
+* Reproduction without Agent Harbor
+
+  Claude Code 2.1.312, its model pinned to a local LLM API Proxy test
+  server, in an isolated HOME and a private tmux socket.
+
+  The session copy has one unfinished background task: =sleep 900=,
+  started with =run_in_background=, and then the session was killed.
+  The steps:
+  1. Run =claude --dangerously-skip-permissions --resume <id>=.
+  2. =tmux paste-buffer -p= a three-line note.
+  3. Press Enter 1 s later, and Enter again 10 s after that.
+
+  Times are UTC, 2026-11-06. "Dequeue" is when Claude Code took its
+  startup notice out of its queue.
+
+  | run                     | paste        | startup dequeue | first Enter  | note recorded                          |
+  |-------------------------+--------------+-----------------+--------------+----------------------------------------|
+  | plain, paste at +1 s    | 12:40:16.128 | 12:40:16.311    | 12:40:17.157 | 12:40:27.213 (the second Enter)        |
+  | under ah, paste at +1 s | 12:40:16.446 | 12:40:22.255    | 12:40:17.484 | 12:40:27.707 (the second Enter)        |
+  | plain, paste at +1..10 s | after the dequeue | 12:41:22.7-.9 | +1 s       | at the first Enter (4 runs)            |
+  | plain, paste at +0.2 s  | 0.7-0.9 s before | 12:43:04.5-.7 | +1 s        | at the dequeue, before any Enter (2 runs), or at the first Enter (1 run) |
+  | plain, no unfinished task, paste at +0.2 s | -- | none | +1 s        | at the first Enter (2 runs)            |
+
+  The note is held only when the paste reaches Claude Code before its
+  startup notice is processed. Holding then depends on timing: in other
+  runs with the same ordering, the note went out at the dequeue with no
+  Enter at all. Agent Harbor's relay is not involved: the plain run holds
+  the note the same way, and under =ah= every byte reached the agent (the
+  note is in its composer). The fleet case is the same ordering, with a
+  much longer window. Claude Code took about 30 s to draw a resumed
+  session with a large history, so both Enters fell inside it.
+
+  The fleet configuration was reproduced too: =ah claude= at pin 12, with
+  its user config and credential store in an isolated =AH_HOME=, and the
+  real remote LLM proxy on macbook-2012 with Claude Code's placeholder
+  login. That run showed the same startup sequence. A note pasted after
+  startup was submitted by the first Enter.
+
+  Scripts (scratch, not in the repository): the steps above, driven by
+  tmux with timestamps from the session transcript.
+
+* Not established
+
+  Whether a resume without an unfinished background task can hold a note
+  the same way. Both fleet sessions had one, and the two runs without one
+  did not hold it.
+
+* Mitigation (sender side)
+
+  - Paste only once Claude Code has finished starting. Its startup records
+    are in the transcript, or its own prompt is drawn below the replayed
+    history.
+  - Confirm through the transcript.
+  - When the note is not there, one more Enter, at least 10 s later and
+    with no spinner showing, has submitted it every time.
 
 * Next
 
-  Reproduce with request capture enabled and an OAuth-style credential. If
-  the turn also stays unrun with Claude Code alone, the defect is Claude
-  Code's and belongs upstream. Until then, a sender confirms delivery
-  through the transcript; one more Enter, sent when the screen shows no
-  spinner, has submitted the note every time it was tried.
+  - Report upstream to Claude Code with the reproduction. That is outward
+    facing, and waits for the operator.
+  - Agent Harbor could hold operator input until the agent's first prompt
+    after a resume. That would be a spec change, and it is not proposed
+    here.

@@ -533,7 +533,8 @@ async fn refresh_oauth_token_if_expired_at(
 
 impl ClaudeAgent {
     pub fn new() -> Self {
-        let resolved = binary_resolver::resolve_preferred_binary("claude", "AH_CLAUDE_BINARY");
+        let resolved =
+            binary_resolver::resolve_agent_binary(ah_domain_types::AgentSoftware::Claude);
         match resolved.source {
             ResolvedBinarySource::EnvOverride | ResolvedBinarySource::UserPreferred => {
                 info!(

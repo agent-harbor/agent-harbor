@@ -1722,6 +1722,12 @@ impl SandboxRunArgs {
             crate::leak_sweeper::sweep_orphaned_sandboxes();
         }
 
+        // The workload may be another `ah` launch (`ah sandbox --mode static
+        // -- ah agent start`) whose `$AH_HOME` this sandbox makes read-only:
+        // write the built-in Extensions' on-disk copies from this side first
+        // (`specs/Extensions.md` § "Built-in Extensions").
+        crate::extras_resolve::prewarm_builtin_extensions();
+
         let SandboxRunArgs {
             sandbox_type,
             agentharborfs_socket,

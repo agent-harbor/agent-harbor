@@ -2401,6 +2401,19 @@ capture-agent-request-fixtures:
         --corpus "{{root-dir}}/crates/llm-api-proxy/tests/fixtures/recorded-agent-requests" \
         --out "{{root-dir}}/agent-requests"
 
+# Enabled-Practices EP3: refresh the pinned snapshot of the Metacraft branching
+# policy (fixtures/metacraft-branching-policy/) from a metacraft-dev-guidelines
+# checkout on `latest`, rewriting SOURCE.toml (repository URL, branch, commit,
+# SHA-256 per file). Refuses a dirty or non-`latest` checkout. The
+# agents-branch-workflow practice's agreement test reads only the snapshot, so a
+# refresh is a reviewed change: a policy change fails that test until the
+# practice's fragment follows it (specs/Enabled-Practices.md, "Branching
+# practices").
+[doc('Refresh fixtures/metacraft-branching-policy from a metacraft-dev-guidelines checkout on latest')]
+[positional-arguments]
+refresh-branching-policy-snapshot checkout="../metacraft-dev-guidelines":
+    "{{root-dir}}/scripts/refresh-branching-policy-snapshot.sh" "$1"
+
 # Multi-Version-Agent-Compatibility M5: canonicalise the recorded tool
 # definitions of one specific agent version into
 # agent-requests/<tool>/<version>/tools.json.
