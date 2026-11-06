@@ -57,9 +57,8 @@
   followed by a prompt redraw, a status line, or a burst of output. The
   second frame then arrives one to two round trips late, and the screen
   shows the echo and the redraw as separate steps. On a Wi-Fi LAN that is
-  about 4 ms, over NetBird about 30 to 70 ms, for every such pair, in both
-  directions of nothing else. Predictive echo would hide the first and not
-  this one.
+  about 4 ms, over NetBird about 30 to 70 ms, for every such pair.
+  Predictive echo would hide the first and not this one.
 
 * Expected
 
