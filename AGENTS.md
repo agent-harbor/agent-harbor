@@ -121,9 +121,14 @@ have been failing, run just that test on `origin/agents` with
   compiles them through `#[path]`/`include!`, plus every workspace package
   that depends on those (`scripts/hooks/clippy-scope.py`). It lints the whole
   workspace instead when a staged path affects every crate (the root
-  `Cargo.toml`, `Cargo.lock`, `.cargo/config*`, `clippy.toml`,
-  `rust-toolchain*`, `scripts/rustc-workspace-wrapper.sh`, the selector
-  itself) or is a Rust source no package owns. The pre-push `clippy-workspace`
+  `Cargo.toml`, `.cargo/config*`, `clippy.toml`, `rust-toolchain*`,
+  `scripts/rustc-workspace-wrapper.sh`, the selector itself) or is a Rust
+  source no package owns. A staged `Cargo.lock` selects only the members whose
+  locked dependency graph reaches an entry the commit adds, removes or changes
+  (plus their dependents), and the whole workspace when that diff cannot be
+  computed (no `HEAD` lock, a lock the index does not change or the working
+  tree holds differently, a parse error, a lock `version` change, a changed
+  entry no member reaches). The pre-push `clippy-workspace`
   hook and CI lint the whole workspace, so a green commit can still be refused
   at push; fix the lint, do not skip the hook. Details:
   `docs/contributors/how-to-fix-pre-commit-issues.md`.
