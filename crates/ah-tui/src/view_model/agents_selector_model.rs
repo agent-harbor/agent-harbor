@@ -57,6 +57,7 @@
 use crate::Settings;
 use crate::settings::{KeyboardOperation, KeyboardShortcut};
 use crate::view_model::autocomplete::{AutocompleteAcceptance, InlineAutocomplete};
+use crate::view_model::dashboard_inbox::{CardInboxView, DashboardInbox, InboxSource};
 use crate::view_model::input::{InputMinorMode, minor_modes};
 use crate::view_model::task_entry::{
     CardFocusElement, DRAFT_TEXT_EDITING_MODE, KeyboardOperationResult, SubmissionState,
@@ -4129,6 +4130,237 @@ impl ViewModel {
     }
 }
 
+/// How long the dashboard waits before reading an inbox it could not read,
+/// when nothing on the dashboard changes in the meantime.
+const INBOX_RETRY_AFTER_ERROR: Duration = Duration::from_secs(30);
+
+/// The shortest wait before reading the inbox again at its `nextChangeAt`.
+const INBOX_MIN_REFETCH_DELAY: Duration = Duration::from_secs(1);
+
+/// The server's inbox on the dashboard (`specs/Inbox-Prioritization.md`
+/// § "TUI dashboard", milestone M7). The chips, the live explanation and the
+/// order are in [`crate::view_model::dashboard_inbox`]; this is where the
+/// dashboard reads the inbox, reorders its cards and handles the keys.
+impl ViewModel {
+    /// Read the inbox from `source` for the dashboard's order and chips,
+    /// starting on the next tick.
+    pub fn set_inbox_source(&mut self, source: InboxSource) {
+        self.inbox_source = Some(source);
+        self.inbox_refetch_at = Some(self.inbox_clock.now());
+    }
+
+    /// The clock the inbox's countdowns run on: tests install a manual one
+    /// so a countdown renders the same on every run.
+    pub fn set_inbox_clock(&mut self, clock: Arc<dyn crate::clock::Clock>) {
+        self.inbox_clock = clock;
+    }
+
+    /// Take a fresh inbox from the server: the waiting sessions' cards lead
+    /// in its order, and it is read again at its `nextChangeAt`.
+    pub fn apply_inbox(&mut self, response: ah_rest_api_contract::InboxResponse) {
+        let now = self.inbox_clock.now();
+        let inbox = DashboardInbox::new(response, now);
+        // A `nextChangeAt` already past (a connected server whose clock runs
+        // behind, merged by the daemon) waits a moment rather than reading
+        // back to back.
+        self.inbox_refetch_at =
+            inbox.next_change_in(now).map(|wait| now + wait.max(INBOX_MIN_REFETCH_DELAY));
+        if std::mem::take(&mut self.inbox_stale_in_flight) {
+            self.inbox_refetch_at = Some(now);
+        }
+        self.inbox = Some(inbox);
+        // The card states stay those recorded when the read started: a card
+        // that changed while it was under way is read for again.
+        self.task_list_follow_focus = true;
+        self.rebuild_task_search_filter();
+    }
+
+    /// What `card` shows of its inbox item, when it has one.
+    pub fn card_inbox_view(&self, card: &TaskExecutionViewModel) -> Option<CardInboxView> {
+        let inbox = self.inbox.as_ref()?;
+        let sessions = self.card_session_ids(card);
+        let sessions: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        inbox.card_view(&sessions, self.inbox_clock.now())
+    }
+
+    /// The sessions a card shows: those its launch reported, else the card's
+    /// own id (a card loaded from the server is its session).
+    fn card_session_ids(&self, card: &TaskExecutionViewModel) -> Vec<String> {
+        match self.task_session_ids.get(&card.id) {
+            Some(sessions) if !sessions.is_empty() => sessions.clone(),
+            _ => vec![card.id.clone()],
+        }
+    }
+
+    /// The position of the inbox item of the card at `idx`, if it has one.
+    fn card_inbox_position(&self, idx: usize) -> Option<u32> {
+        let inbox = self.inbox.as_ref()?;
+        let card = self.task_cards.get(idx)?.lock().ok()?;
+        let sessions = self.card_session_ids(&card);
+        let sessions: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        inbox.item_for(&sessions).map(|item| item.position)
+    }
+
+    /// The index of the card showing `session_id`.
+    fn card_index_for_session(&self, session_id: &str) -> Option<usize> {
+        self.task_cards.iter().position(|card| {
+            card.lock()
+                .ok()
+                .is_some_and(|card| self.card_session_ids(&card).iter().any(|id| id == session_id))
+        })
+    }
+
+    /// Every card's id and state, to notice a session entering or leaving
+    /// the inbox.
+    fn card_states(&self) -> Vec<(String, TaskState)> {
+        self.task_cards
+            .iter()
+            .filter_map(|card| card.lock().ok().map(|card| (card.id.clone(), card.task.state)))
+            .collect()
+    }
+
+    /// Read the inbox when it is due (at once, after a priority change, at
+    /// `nextChangeAt`) or when a card's state changed. One read at a time.
+    fn pump_inbox(&mut self) {
+        let Some(source) = self.inbox_source.clone() else {
+            return;
+        };
+        if self.inbox_fetch_in_flight {
+            return;
+        }
+        let now = self.inbox_clock.now();
+        let due = self.inbox_refetch_at.is_some_and(|at| at <= now);
+        let states = self.card_states();
+        if !due && states == self.inbox_card_states {
+            return;
+        }
+        // Without a runtime (synchronous test harnesses) nothing is read.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        self.inbox_fetch_in_flight = true;
+        // Read again after a failure even if nothing changes; a success
+        // replaces this with the response's `nextChangeAt`.
+        self.inbox_refetch_at = Some(now + INBOX_RETRY_AFTER_ERROR);
+        self.inbox_card_states = states;
+        let tx = self.ui_tx.clone();
+        handle.spawn(async move {
+            let _ = tx.send(Msg::InboxLoaded(source.inbox().await));
+        });
+    }
+
+    /// Whether the countdowns on the cards moved to another second since
+    /// they were last drawn, while any is shown: an idle dashboard is
+    /// otherwise not redrawn, and "warm 12m" or "4:40 left" would stand still.
+    fn inbox_countdown_ticked(&mut self) -> bool {
+        let Some(inbox) = self.inbox.as_ref() else {
+            return false;
+        };
+        if !inbox.has_countdown() {
+            return false;
+        }
+        let second = inbox.server_now(self.inbox_clock.now()).timestamp();
+        self.inbox_drawn_second.replace(second) != Some(second)
+    }
+
+    /// The focused card's index and id, when a task card is focused.
+    fn focused_task_card(&self) -> Option<(usize, String)> {
+        let DashboardFocusState::ExistingTask(idx) = self.focus_element else {
+            return None;
+        };
+        let card = self.task_cards.get(idx)?.lock().ok()?;
+        Some((idx, card.id.clone()))
+    }
+
+    /// Next: focus the card of the top item of the server's order, excluding
+    /// the focused card's (`specs/Inbox-Prioritization.md` § "Stability"), so
+    /// an item visited before is offered again when it is on top. `false`
+    /// without an inbox.
+    fn inbox_next(&mut self) -> bool {
+        let Some(inbox) = self.inbox.as_ref() else {
+            return false;
+        };
+        let focused = self.focused_task_card();
+        // Only a card the dashboard shows: a search can hide waiting ones.
+        let target = inbox
+            .items()
+            .iter()
+            .filter(|item| item.server.is_none())
+            .filter_map(|item| self.card_index_for_session(&item.session.id))
+            .filter(|idx| self.task_search_filtered_indices.contains(idx))
+            .find(|idx| focused.as_ref().is_none_or(|(focused, _)| focused != idx));
+        match target {
+            Some(idx) => {
+                if let Some((_, id)) = focused {
+                    self.inbox_visited.push(id);
+                }
+                self.change_focus(DashboardFocusState::ExistingTask(idx));
+            }
+            None => self.set_status_message("Nothing else waits for you.".to_string()),
+        }
+        true
+    }
+
+    /// Prev: focus the card Next last moved away from, skipping cards that
+    /// are gone. `false` without an inbox.
+    fn inbox_prev(&mut self) -> bool {
+        if self.inbox.is_none() {
+            return false;
+        }
+        while let Some(id) = self.inbox_visited.pop() {
+            let idx = self
+                .task_cards
+                .iter()
+                .position(|card| card.lock().ok().is_some_and(|card| card.id == id));
+            if let Some(idx) = idx {
+                self.change_focus(DashboardFocusState::ExistingTask(idx));
+                return true;
+            }
+        }
+        self.set_status_message("No earlier item.".to_string());
+        true
+    }
+
+    /// Set the focused card's priority (`PATCH /api/v1/sessions/{id}`): the
+    /// session of its inbox item, else its first session. The order changes
+    /// when the server's does, read once the change is made.
+    fn set_focused_priority(&mut self, level: ah_domain_types::SessionPriority) -> bool {
+        let Some(source) = self.inbox_source.clone() else {
+            return false;
+        };
+        let Some(session_id) = self.focused_priority_target() else {
+            return false;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        self.set_status_message(format!("Setting the priority to {}...", level.as_str()));
+        let tx = self.ui_tx.clone();
+        handle.spawn(async move {
+            let result = source.set_priority(&session_id, level).await;
+            let _ = tx.send(Msg::SessionPriorityChanged {
+                session_id,
+                priority: level,
+                result,
+            });
+        });
+        true
+    }
+
+    /// The session a priority key changes on the focused card.
+    fn focused_priority_target(&self) -> Option<String> {
+        let (idx, _) = self.focused_task_card()?;
+        let card = self.task_cards.get(idx)?.lock().ok()?;
+        let sessions = self.card_session_ids(&card);
+        let borrowed: Vec<&str> = sessions.iter().map(String::as_str).collect();
+        self.inbox
+            .as_ref()
+            .and_then(|inbox| inbox.item_for(&borrowed))
+            .map(|item| item.session.id.clone())
+            .or_else(|| sessions.into_iter().next())
+    }
+}
+
 /// Mouse action types for interactive areas
 #[derive(Debug, Clone, PartialEq)]
 pub enum MouseAction {
@@ -4318,6 +4550,15 @@ pub enum Msg {
     /// of individual key events. This allows efficient bulk text insertion and
     /// avoids paste-induced command execution in the textarea.
     Paste(String),
+    /// The server's inbox, read for the dashboard's order and chips
+    /// (`specs/Inbox-Prioritization.md` § "TUI dashboard").
+    InboxLoaded(Result<ah_rest_api_contract::InboxResponse, String>),
+    /// A priority key's `PATCH /api/v1/sessions/{id}` completed.
+    SessionPriorityChanged {
+        session_id: String,
+        priority: ah_domain_types::SessionPriority,
+        result: Result<(), String>,
+    },
     /// Periodic timer tick for animations/updates
     Tick,
     /// Application lifecycle events
@@ -4793,6 +5034,32 @@ pub struct ViewModel {
     /// `None` shows no "Limits" button and leaves `keys:open-account-limits`
     /// unbound.
     pub account_limits_source: Option<crate::account_limits::page::AccountLimitsSource>,
+
+    /// Where the dashboard reads the server's inbox and changes a session's
+    /// priority (Inbox-Prioritization M7). `None` keeps the dashboard's own
+    /// order and shows no inbox chips.
+    pub inbox_source: Option<crate::view_model::dashboard_inbox::InboxSource>,
+    /// The last inbox the server sent.
+    pub inbox: Option<crate::view_model::dashboard_inbox::DashboardInbox>,
+    /// The clock the inbox's countdowns run on (a manual one in tests).
+    inbox_clock: Arc<dyn crate::clock::Clock>,
+    /// A read of the inbox is under way.
+    inbox_fetch_in_flight: bool,
+    /// When to read the inbox again: at once, after a priority change, or at
+    /// the response's `nextChangeAt`.
+    inbox_refetch_at: Option<Instant>,
+    /// The cards' states at the last read. A card whose state changed may
+    /// have entered or left the inbox, so the dashboard reads it again then
+    /// instead of polling.
+    inbox_card_states: Vec<(String, TaskState)>,
+    /// The sessions Next moved away from, most recent last, for Prev.
+    inbox_visited: Vec<String>,
+    /// The order may have changed after the read under way was answered (a
+    /// priority change landed meanwhile): read again as soon as it returns.
+    inbox_stale_in_flight: bool,
+    /// The server second the countdowns were last drawn at, to redraw them
+    /// once a second while one is shown.
+    inbox_drawn_second: Option<i64>,
 
     /// The account limits page, when open: rendered full-screen over the
     /// dashboard by `crate::view::render`, closed with
@@ -5466,6 +5733,15 @@ impl ViewModel {
             analytics_screen: None,
             account_limits_source: None,
             account_limits_page: None,
+            inbox_source: None,
+            inbox: None,
+            inbox_clock: Arc::new(crate::clock::SystemClock),
+            inbox_fetch_in_flight: false,
+            inbox_refetch_at: None,
+            inbox_card_states: Vec::new(),
+            inbox_visited: Vec::new(),
+            inbox_stale_in_flight: false,
+            inbox_drawn_second: None,
         };
 
         for card in &mut viewmodel.draft_cards {
@@ -5712,11 +5988,45 @@ impl ViewModel {
                 let autocomplete_changed = self.autocomplete.tick();
                 // AL43: the limits page's feed and its one-second clock.
                 let account_limits_changed = self.pump_account_limits();
+                self.pump_inbox();
+                let inbox_countdown_changed = self.inbox_countdown_ticked();
 
-                if had_activity_changes || autocomplete_changed || account_limits_changed {
+                if had_activity_changes
+                    || autocomplete_changed
+                    || account_limits_changed
+                    || inbox_countdown_changed
+                {
                     self.needs_redraw = true;
                 }
             }
+            Msg::InboxLoaded(result) => {
+                self.inbox_fetch_in_flight = false;
+                match result {
+                    Ok(response) => self.apply_inbox(response),
+                    // The dashboard keeps the last order it had, and reads
+                    // again on the next change or after
+                    // `INBOX_RETRY_AFTER_ERROR`.
+                    Err(error) => tracing::debug!(%error, "the inbox could not be read"),
+                }
+            }
+            Msg::SessionPriorityChanged {
+                session_id,
+                priority,
+                result,
+            } => match result {
+                Ok(()) => {
+                    self.set_status_message(format!("Priority set to {}", priority.as_str()));
+                    // A read already under way may predate the change.
+                    if self.inbox_fetch_in_flight {
+                        self.inbox_stale_in_flight = true;
+                    }
+                    self.inbox_refetch_at = Some(self.inbox_clock.now());
+                }
+                Err(error) => self.set_error_message(format!(
+                    "The priority of session {session_id} could not be set to {}: {error}",
+                    priority.as_str()
+                )),
+            },
             Msg::Quit => {
                 // Application is quitting, no state changes needed
             }
@@ -7020,6 +7330,26 @@ impl ViewModel {
         {
             if let DashboardFocusState::ExistingTask(task_index) = self.focus_element {
                 if self.open_task_info_for_index(task_index) {
+                    return true;
+                }
+            }
+        }
+
+        // The inbox keys (`specs/Inbox-Prioritization.md` § "TUI dashboard"):
+        // `]` Next and `[` Prev when no text field has focus, and `1`–`4` set
+        // the focused card's priority, `urgent` to `low`.
+        if self.modal_state == ModalState::None
+            && key.modifiers.is_empty()
+            && !self.is_draft_textarea_focused()
+        {
+            if let KeyCode::Char(ch) = key.code {
+                let handled = match ch {
+                    ']' => self.inbox_next(),
+                    '[' => self.inbox_prev(),
+                    _ => crate::view_model::dashboard_inbox::priority_for_key(ch)
+                        .is_some_and(|level| self.set_focused_priority(level)),
+                };
+                if handled {
                     return true;
                 }
             }
@@ -10936,6 +11266,17 @@ impl ViewModel {
                     }
                 })
                 .collect();
+        }
+        // The waiting sessions lead, in the server's order. Only the shown
+        // order changes: the cards and the focus keep their indices, so the
+        // card being read stays focused wherever it moves.
+        if self.inbox.is_some() {
+            let positions: Vec<Option<u32>> =
+                (0..self.task_cards.len()).map(|idx| self.card_inbox_position(idx)).collect();
+            crate::view_model::dashboard_inbox::inbox_order(
+                &mut self.task_search_filtered_indices,
+                |idx| positions.get(idx).copied().flatten(),
+            );
         }
 
         let focus_index = match self.focus_element {
