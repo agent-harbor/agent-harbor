@@ -61,14 +61,19 @@
 #     dispatcher it finds, in the slot or at `.legacy` behind a generated
 #     pre-commit/prek shim;
 #   * `ah_hooks_reprobuild_handoff`, AFTER, puts a dispatcher left at
-#     `.legacy` back in its slot, restores from the copy any dispatcher the
-#     installer destroyed, and chains the shim prek wrote as
-#     `<hook>.repro-local`, the layout `repro hooks ensure --vcs` produces. It
+#     `.legacy` (or `.legacy.<n>`, see below) back in its slot, restores from
+#     the copy any dispatcher that was destroyed (a racing install outside this
+#     script's lock), and chains the shim prek wrote as `<hook>.repro-local`,
+#     the layout `repro hooks ensure --vcs` produces. A copy whose dispatcher
+#     cannot be put back (a hook of the user's holds the slot or
+#     `.repro-local`) is never deleted: it is kept as
+#     `<hook>.repro-dispatcher.saved`, and the handoff says where and to run
+#     `repro hooks ensure --vcs`. It
 #     then removes a generated shim stranded at `.legacy` behind a dispatcher
 #     (chained, it re-enters migration mode) and a generated `.repro-local`
 #     for a stage the config no longer installs. "Generated" is the strict
-#     match (`ah_hooks_is_generated_shim`): the wrapper, or prek's or python
-#     pre-commit's template line for line. A hook that is not one -- a
+#     match (`ah_hooks_is_generated_shim`): the wrapper as this script renders
+#     it, byte for byte, or prek's or python pre-commit's template line for line. A hook that is not one -- a
 #     hand-written hook that merely kept a manager's header line included --
 #     is never overwritten or removed; the handoff says in one line that it
 #     kept it and points at `repro hooks ensure --vcs`.
@@ -101,9 +106,10 @@
 #     prek does to a hook already in the slot (move one that is not prek's to
 #     `.legacy`; with `-f`, replace it and remove `.legacy`) is done by the
 #     rename step (`ah_hooks_place_hook`) instead, so the Reprobuild handoff
-#     below sees the layout it always did. The scratch directory is a
-#     dot-directory inside the hooks directory, the one place a rename into
-#     the slot is sure to be atomic.
+#     below sees the layout it always did -- except where prek would delete or
+#     overwrite something (see "What the installer deletes"). The scratch
+#     directory is a dot-directory inside the hooks directory, the one place a
+#     rename into the slot is sure to be atomic.
 #   * `ah_hooks_lock` serialises installs of one repository on locks in its
 #     git common directory: flock(1) where it exists (the dev shell ships it on
 #     every platform) AND the mkdir lock older installers take, flock first;
@@ -128,14 +134,45 @@
 #     hour old and its writer is gone (the pid its name records is not running,
 #     or names a process that started after the temporary was written; or, for
 #     an older installer's temporary that records none, this install holds the
-#     lock). A start time that cannot be read counts as the writer's. Nothing
-#     else in the directory is removed.
+#     lock). A start time is read in UTC, so a start in the hour that repeats
+#     when daylight saving time ends is not misread; one that cannot be read
+#     counts as the writer's. Nothing else in the directory is removed.
 #
 # The wrapper is always renamed over the slot, so neither prek nor git ever
 # reads a half-written wrapper. python pre-commit's generated shim found in a
 # slot is replaced by it rather than moved to `<hook>.legacy`, where it would
 # overwrite what is there; only the exact template counts as that shim, and a
 # hand-written hook is moved aside as prek moves it (`ah_hooks_place_hook`).
+#
+# What the installer deletes (manager, 2026-11-06). Nothing that it has not
+# matched line by line against a template it knows: prek 0.3.11's shim
+# (`ah_hooks_is_prek_shim`), python pre-commit's (`ah_hooks_is_python_pre_commit_shim`),
+# its own wrapper (`ah_hooks_is_wrapper`: byte for byte what it renders, in the
+# current template or an earlier one; the marker line alone is not enough), its
+# own `*.ah-wrap.*` temporaries and `.ah-install.<pid>.XXXXXX` scratch
+# directories, and its own lock and snapshot. The one other removal is a
+# dispatcher at `.legacy` whose bytes are already kept in a
+# `<hook>.repro-dispatcher.saved`. Anything else is kept where it is, or moved
+# aside to a name that overwrites nothing (`ah_hooks_unused_name`), with a
+# one-line message:
+#
+#   * a hook of the user's in the slot goes to `<hook>.legacy`, as prek moves
+#     it, unless `.legacy` holds a hook of the user's already; then to
+#     `<hook>.legacy.<n>`, which prek does not run. So does one carrying prek's
+#     ID that is not prek's unchanged shim (prek would overwrite it), a copy of
+#     the wrapper edited by hand among them, which at `.legacy` would fail
+#     every commit in migration mode. An edited wrapper in a slot this run does
+#     not install is kept where it is, not re-rendered;
+#   * with `-f`, where prek deletes `.legacy` and overwrites the slot, a
+#     `.legacy` that is not a generated shim and a hook of the user's in the slot
+#     both go to `<hook>.legacy.<n>`; a dispatcher at `.legacy` stays there for
+#     the handoff;
+#   * a dispatcher that cannot be restored is kept as
+#     `<hook>.repro-dispatcher.saved`, and a second dispatcher at `.legacy`
+#     beside the one in the slot, a byte-for-byte copy of it included, is moved
+#     there too (reusing a saved copy that holds the same bytes).
+#
+# A symlink is never taken for a generated shim, whatever it points to.
 #
 # A core.hooksPath set outside the repository (global, system or `git -c`)
 # makes git run that directory's hooks instead of this repository's. The
@@ -171,9 +208,10 @@
 
 set -euo pipefail
 
-# The marker the wrappers carry. Bump the version when the wrapper body
-# changes; the installer rewrites every hook regardless, so the number is for
-# humans and tests reading an installed hook.
+# The marker the wrappers carry. The number is for humans and tests reading an
+# installed hook: what tells a wrapper of this script's from a hand-edited copy
+# is the whole rendering (`ah_hooks_is_wrapper`), and a change to the body keeps
+# the old one in `ah_hooks_wrapper_entry` whether or not the number is bumped.
 readonly AH_WRAPPER_MARKER="# Agent Harbor dev-shell hook wrapper v1 (scripts/install-git-hooks.sh)"
 
 # This script's own absolute path, resolved before anything changes directory:
@@ -191,12 +229,14 @@ die() {
 # directory $1, one per line; with $2 non-empty, only those the strict match
 # recognises (see below).
 prek_hook_files() {
-  local hooks_dir="$1" strict="${2:-}" file
+  local hooks_dir="$1" strict="${2:-}" file name
   for file in "$hooks_dir"/*; do
     [ -f "$file" ] || continue
     # `*.ah-wrap.*` is a wrap temporary (see `main`): one left by a killed run
     # looks like a shim but is not a hook, and wrapping it would breed more.
-    case "$file" in *.legacy | *.sample | *.ah-wrap.*) continue ;; esac
+    # `.legacy.<n>` and `.repro-dispatcher.saved` are files moved or copied aside
+    # (`ah_hooks_unused_name`): kept as they are, not hooks.
+    case "$file" in *.legacy | *.legacy.* | *.repro-dispatcher.saved* | *.sample | *.ah-wrap.*) continue ;; esac
     # The single quotes keep `$PREK` literal: it is matched, not expanded.
     # shellcheck disable=SC2016
     grep -q '^# File generated by prek' "$file" 2>/dev/null &&
@@ -206,16 +246,26 @@ prek_hook_files() {
     # unchanged shim or the wrapper. A hook of the user's that kept prek's
     # header and exec line is left as it is. What prek just wrote into the
     # scratch directory is prek's own whatever its template.
-    if [ -n "$strict" ] && ! ah_hooks_is_wrapper "$file" && ! ah_hooks_is_prek_shim "$file"; then
+    # A symlink is the user's (`ah_hooks_is_generated_shim`): re-rendered, the
+    # link would be replaced by a file.
+    if [ -n "$strict" ] && { [ -L "$file" ] || { ! ah_hooks_is_wrapper "$file" && ! ah_hooks_is_prek_shim "$file"; }; }; then
+      # A copy of the wrapper edited by hand: kept as it is, and said to be.
+      # (In a slot this run installs, `ah_hooks_place_hook` has moved it aside.)
+      if ah_hooks_has_wrapper_marker "$file"; then
+        name="${file##*/}"
+        echo 1>&2 "install-git-hooks: kept .git/hooks/$name as it is (it carries the dev-shell wrapper's marker but is not a wrapper this installer renders, so it may be your own hook); move it aside and run 'scripts/install-git-hooks.sh --hook-type ${name%%.*}' to install the wrapper."
+      fi
       continue
     fi
     printf '%s\n' "$file"
   done
 }
 
-# Print the wrapper for the prek shim (or an earlier wrapper) in $1.
+# Print the wrapper for the prek shim (or a wrapper) in $1, in template $2:
+# `current` (the default) or one of AH_HOOKS_EARLIER_WRAPPER_TEMPLATES, which
+# only `ah_hooks_is_wrapper` asks for, to recognise an earlier wrapper.
 render_wrapper() {
-  local shim="$1" prek_line exec_line
+  local shim="$1" template="${2:-current}" prek_line exec_line
   # prek's two load-bearing lines, verbatim: where prek is, and how it is
   # invoked (hook type, script version and any global arguments prek chose).
   prek_line="$(grep -m1 '^[[:space:]]*PREK=' "$shim" | sed 's/^[[:space:]]*//')"
@@ -229,8 +279,45 @@ render_wrapper() {
 # File generated by prek: https://github.com/j178/prek
 # ID: 182c10f181da4464a3eec51b83331688
 EOF
-  printf '%s\n' "$AH_WRAPPER_MARKER"
+  ah_hooks_wrapper_entry "$template" || die "no wrapper template '$template'"
+  printf '%s\n' "$prek_line"
   cat <<'EOF'
+
+# Check if the full path to prek is executable, otherwise fallback to PATH
+if [ ! -x "$PREK" ]; then
+    PREK="prek"
+    if ! command -v prek >/dev/null 2>&1; then
+        echo "git hook $(basename "$0"): prek is not on PATH in this environment; enter the Agent Harbor dev shell or run \`just reinstall-pre-commit-hooks\`." >&2
+        exit 1
+    fi
+fi
+
+EOF
+  printf '%s\n' "$exec_line"
+  printf '}\n'
+}
+
+# The wrapper's marker line and dev-shell entry, up to prek's `PREK=` line, in
+# template $1. Everything else the wrapper holds is the same in every template
+# so far: prek's header and ID before it, prek's two lines and the PATH
+# fallback between them after it. Both templates carry marker v1.
+#
+#   * current: since e8b388d709 (2026-11-06), which walks upward for
+#     scripts/nix-env.sh so that a nested checkout enters its parent's shell;
+#   * 5024f17908: the first wrapper (2026-10-27, unchanged through
+#     7ae1bf8e35), which entered the shell at the work tree's own root.
+#
+# An earlier template is kept verbatim, never edited: `ah_hooks_is_wrapper`
+# recognises a wrapper only as a byte-for-byte rendering of one of these, and
+# that is what lets an unmodified old wrapper be upgraded while a hand-edited
+# one is moved aside. A change to the current template adds the old one here.
+readonly AH_HOOKS_EARLIER_WRAPPER_TEMPLATES="5024f17908"
+
+ah_hooks_wrapper_entry() {
+  case "$1" in
+  current)
+    printf '%s\n' "$AH_WRAPPER_MARKER"
+    cat <<'EOF'
 #
 # prek's shim, preceded by an entry into the Agent Harbor dev shell: every
 # hook is `language: system`, so its tools exist only on the dev shell's PATH.
@@ -323,21 +410,86 @@ if [ -n "${AH_GIT_HOOK_STARTED_FILE:-}" ]; then
 fi
 
 EOF
-  printf '%s\n' "$prek_line"
-  cat <<'EOF'
+    ;;
+  5024f17908)
+    printf '%s\n' '# Agent Harbor dev-shell hook wrapper v1 (scripts/install-git-hooks.sh)'
+    cat <<'EOF'
+#
+# prek's shim, preceded by an entry into the Agent Harbor dev shell: every
+# hook is `language: system`, so its tools exist only on the dev shell's PATH.
+# Outside the shell this re-executes itself through scripts/nix-env.sh, once:
+# AH_GIT_HOOK_IN_DEV_SHELL marks the re-entered run, and IN_NIX_SHELL (set by
+# `nix develop` and by direnv's use_flake) marks a shell that is already the
+# dev shell. Native Windows has no Nix; there prek runs directly, as before,
+# on the PATH Reprobuild's environment provides.
+#
+# Do not edit: scripts/install-git-hooks.sh regenerates this file, and the dev
+# shell runs that on every entry.
 
-# Check if the full path to prek is executable, otherwise fallback to PATH
-if [ ! -x "$PREK" ]; then
-    PREK="prek"
-    if ! command -v prek >/dev/null 2>&1; then
-        echo "git hook $(basename "$0"): prek is not on PATH in this environment; enter the Agent Harbor dev shell or run \`just reinstall-pre-commit-hooks\`." >&2
-        exit 1
-    fi
+# The whole body is one compound command, so sh has parsed all of it before
+# running any of it: a reinstall that replaces this file while the hook runs
+# cannot change what the running hook executes.
+{
+HERE="$(cd "$(dirname "$0")" && pwd)"
+
+ah_hook_in_env=
+case "$(uname -s 2>/dev/null || echo unknown)" in
+MINGW* | MSYS* | CYGWIN* | Windows_NT) ah_hook_in_env=1 ;;
+esac
+if [ -n "${IN_NIX_SHELL:-}" ] || [ -n "${AH_GIT_HOOK_IN_DEV_SHELL:-}" ]; then
+  ah_hook_in_env=1
+fi
+
+if [ -z "$ah_hook_in_env" ]; then
+  # Git runs hooks from the top of the work tree; ask git anyway, so a hook
+  # run by hand from a subdirectory finds the same entry point.
+  ah_hook_top="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+  ah_hook_entry="$ah_hook_top/scripts/nix-env.sh"
+  if [ ! -x "$ah_hook_entry" ]; then
+    echo "git hook $(basename "$0"): not running in the Agent Harbor dev shell, and cannot enter it: $ah_hook_entry is missing or not executable." >&2
+    echo "Run the commit or push from inside the dev shell (\`nix develop\`, direnv), or run \`just reinstall-pre-commit-hooks\` on a checkout that has scripts/nix-env.sh." >&2
+    exit 1
+  fi
+  # The re-entered hook deletes this file as its first act, which is how a
+  # failure to enter the shell is told apart from a hook that ran and failed.
+  ah_hook_started="$(mktemp "${TMPDIR:-/tmp}/ah-git-hook.XXXXXX")" || {
+    echo "git hook $(basename "$0"): cannot create a temporary file to enter the Agent Harbor dev shell." >&2
+    exit 1
+  }
+  # Remove it on every way out, an interrupted commit or push included
+  # (Ctrl-C reaches the whole process group). `exit` from a signal trap runs
+  # the EXIT trap, in dash and in bash alike.
+  trap 'rm -f "$ah_hook_started"' EXIT
+  trap 'exit 129' HUP
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  AH_GIT_HOOK_IN_DEV_SHELL=1
+  AH_GIT_HOOK_STARTED_FILE="$ah_hook_started"
+  export AH_GIT_HOOK_IN_DEV_SHELL AH_GIT_HOOK_STARTED_FILE
+  # nix-env.sh runs `bash -euo pipefail "$@"` inside the dev shell; stdin (the
+  # pre-push ref list) is inherited. The single quotes are deliberate: the
+  # inner bash expands $0 and $@.
+  # shellcheck disable=SC2016
+  (cd "$ah_hook_top" && "$ah_hook_entry" -c 'exec "$0" "$@"' "$HERE/$(basename "$0")" "$@")
+  ah_hook_status=$?
+  if [ -e "$ah_hook_started" ]; then
+    rm -f "$ah_hook_started"
+    echo "git hook $(basename "$0"): could not enter the Agent Harbor dev shell (scripts/nix-env.sh exited with status $ah_hook_status before the hook started)." >&2
+    echo "The hooks need the dev shell's tools. Check that \`nix develop\` works in $ah_hook_top, or commit/push from inside the dev shell." >&2
+    [ "$ah_hook_status" -ne 0 ] || ah_hook_status=1
+  fi
+  exit "$ah_hook_status"
+fi
+
+if [ -n "${AH_GIT_HOOK_STARTED_FILE:-}" ]; then
+  rm -f "$AH_GIT_HOOK_STARTED_FILE"
+  unset AH_GIT_HOOK_STARTED_FILE
 fi
 
 EOF
-  printf '%s\n' "$exec_line"
-  printf '}\n'
+    ;;
+  *) return 1 ;;
+  esac
 }
 
 # --- Reprobuild dispatcher snapshot and handoff -------------------------------
@@ -359,6 +511,81 @@ EOF
 ah_hooks_snapshot_dir=""
 
 ah_hooks_is_dispatcher() { grep -q 'reprobuild hook dispatcher' "$1" 2>/dev/null; }
+
+# Whether $1 names anything at all, a dangling symlink included.
+ah_hooks_exists() { [ -e "$1" ] || [ -L "$1" ]; }
+
+# A name for a file moved or copied aside that overwrites nothing: $1 when it is
+# free, else the first free one of `$1.1`, `$1.2`, ...; with $2 = numbered, always
+# one of those. `<hook>.legacy.<n>` and `<hook>.repro-dispatcher.saved` are
+# names neither git, prek nor Reprobuild's dispatcher runs, and that
+# `prek_hook_files` and the snapshot never take for a hook.
+ah_hooks_unused_name() {
+  local base="$1" n=1
+  if [ "${2:-}" != numbered ] && ! ah_hooks_exists "$base"; then
+    printf '%s\n' "$base"
+    return 0
+  fi
+  while ah_hooks_exists "$base.$n"; do n=$((n + 1)); done
+  printf '%s\n' "$base.$n"
+}
+
+# The slot a hook moved aside belongs to: `<hook>` for `<hook>.legacy` and for
+# `<hook>.legacy.<n>`. Fails for any other name.
+ah_hooks_aside_slot() {
+  local n
+  case "$1" in
+  *.legacy) printf '%s\n' "${1%.legacy}" ;;
+  *.legacy.*)
+    n="${1##*.legacy.}"
+    case "$n" in '' | *[!0-9]*) return 1 ;; esac
+    printf '%s\n' "${1%.legacy.*}"
+    ;;
+  *) return 1 ;;
+  esac
+}
+
+# Whether a Reprobuild dispatcher sits beside slot $1, moved aside: at
+# `<hook>.legacy` or `<hook>.legacy.<n>`.
+ah_hooks_dispatcher_aside() {
+  local file
+  for file in "$1.legacy" "$1".legacy.*; do
+    [ -f "$file" ] || continue
+    ah_hooks_aside_slot "$file" >/dev/null || continue
+    ! ah_hooks_is_dispatcher "$file" || return 0
+  done
+  return 1
+}
+
+# Print the name of a `<hook>.repro-dispatcher.saved` or `.saved.<n>` in the
+# hooks directory $3 for hook $2 that holds exactly the bytes of file $1; fail
+# when there is none.
+ah_hooks_saved_copy_of() {
+  local file="$1" base="$3/$2.repro-dispatcher.saved" target
+  for target in "$base" "$base".*; do
+    [ -f "$target" ] && [ ! -L "$target" ] || continue
+    case "${target#"$base"}" in '' | .[0-9] | .[0-9]*[0-9]) ;; *) continue ;; esac
+    cmp -s "$file" "$target" || continue
+    basename "$target"
+    return 0
+  done
+  return 1
+}
+
+# Keep snapshot copy $1 of the dispatcher of hook $2 in the hooks directory $3,
+# as `<hook>.repro-dispatcher.saved` (`.saved.<n>` when that name holds something
+# else), and print the name it is kept under. A copy already there byte for byte
+# is reused, so a repeated install does not pile up copies.
+ah_hooks_save_dispatcher() {
+  local saved="$1" target
+  if target="$(ah_hooks_saved_copy_of "$saved" "$2" "$3")"; then
+    printf '%s\n' "$target"
+    return 0
+  fi
+  target="$(ah_hooks_unused_name "$3/$2.repro-dispatcher.saved")"
+  cp -p "$saved" "$target" 2>/dev/null || return 1
+  basename "$target"
+}
 
 # Whether file $1 carries a hook manager's header line. LOOSE: a hook of the
 # user's edited from a generated shim carries it too. So it only ever decides
@@ -441,9 +668,14 @@ ah_hooks_reprobuild_snapshot() {
 # hook types, which is what makes pruning stale chained shims safe.
 ah_hooks_reprobuild_handoff() {
   local may_prune="${1:-}" hooks hp top resolved legacy slot local_hook name rechained stale saved
+  local aside copy kept why keep_snapshot="" put_back_first=() put_back_rest=()
   rechained=" "
   hooks="$(ah_hooks_common_dir)" || {
-    [ -z "$ah_hooks_snapshot_dir" ] || rm -rf -- "${ah_hooks_snapshot_dir:?}"
+    # The hooks directory went away during the run. A snapshot holds the only
+    # copy of a dispatcher, so only an empty one is removed.
+    if [ -n "$ah_hooks_snapshot_dir" ] && ! rmdir -- "$ah_hooks_snapshot_dir" 2>/dev/null; then
+      echo 1>&2 "install-git-hooks: the hooks directory is gone; the Reprobuild dispatchers it held are kept in $ah_hooks_snapshot_dir"
+    fi
     ah_hooks_snapshot_dir=""
     return 0
   }
@@ -459,24 +691,58 @@ ah_hooks_reprobuild_handoff() {
     fi
   fi
 
-  # Dispatchers the installer moved to `.legacy`: put them back.
-  for legacy in "$hooks"/*.legacy; do
+  # Dispatchers the installer moved aside, to `.legacy` or, when that held a
+  # hook of the user's, to `.legacy.<n>` (`ah_hooks_place_hook`): put them back.
+  # The one the snapshot copied out of the slot goes first, so that when two
+  # dispatchers are aside for one slot, the one that was in it returns to it.
+  for legacy in "$hooks"/*.legacy "$hooks"/*.legacy.*; do
     [ -f "$legacy" ] || continue
+    slot="$(ah_hooks_aside_slot "$legacy")" || continue
     ah_hooks_is_dispatcher "$legacy" || continue
-    slot="${legacy%.legacy}"
+    if [ -n "$ah_hooks_snapshot_dir" ] && cmp -s "$legacy" "$ah_hooks_snapshot_dir/$(basename "$slot")"; then
+      put_back_first+=("$legacy")
+    else
+      put_back_rest+=("$legacy")
+    fi
+  done
+  # `${a[@]+...}`: an empty array is unset to `set -u` in bash before 4.4 (macOS).
+  for legacy in ${put_back_first[@]+"${put_back_first[@]}"} ${put_back_rest[@]+"${put_back_rest[@]}"}; do
+    [ -f "$legacy" ] || continue
+    slot="$(ah_hooks_aside_slot "$legacy")" || continue
     name="$(basename "$slot")"
+    aside="$(basename "$legacy")"
     local_hook="$slot.repro-local"
     if [ -f "$slot" ] && ah_hooks_is_dispatcher "$slot"; then
-      rm -f "$legacy"
+      # A dispatcher is in the slot already. The one aside cannot stay where it
+      # is: prek, chained as `.repro-local`, would run it as its legacy hook,
+      # and it would run the chain again. It is kept, even a byte-for-byte copy
+      # of the slot's (it is not a template this script knows), as
+      # `<hook>.repro-dispatcher.saved`, a name nothing runs. Only when a saved
+      # copy holding exactly these bytes is there already does it go: its bytes
+      # are then kept twice over, and a repeated install piles up no copies.
+      if copy="$(ah_hooks_saved_copy_of "$legacy" "$name" "$hooks")"; then
+        rm -f -- "$legacy" &&
+          echo 1>&2 "install-git-hooks: removed .git/hooks/$aside, a Reprobuild dispatcher already saved byte for byte as .git/hooks/$copy."
+      else
+        copy="$(ah_hooks_unused_name "$slot.repro-dispatcher.saved")"
+        if cmp -s "$legacy" "$slot"; then
+          why="a copy of the Reprobuild dispatcher in .git/hooks/$name; delete it if you do not need it."
+        else
+          why="a Reprobuild dispatcher that differs from the one in .git/hooks/$name; compare the two and delete the copy you do not need."
+        fi
+        ah_hooks_move_aside "$legacy" "$copy" "moved .git/hooks/$aside to $(basename "$copy"): $why" || true
+      fi
       continue
     fi
-    if [ -f "$slot" ]; then
+    # `ah_hooks_exists`, not `-f`: a symlink in the slot, dangling or not, is
+    # the user's and is not renamed over.
+    if ah_hooks_exists "$slot"; then
       if ! ah_hooks_is_generated_shim "$slot"; then
-        echo 1>&2 "install-git-hooks: kept .git/hooks/$name ($(ah_hooks_not_generated_reason "$slot")) and left the Reprobuild dispatcher at $name.legacy; run 'repro hooks ensure --vcs' to reconcile."
+        echo 1>&2 "install-git-hooks: kept .git/hooks/$name ($(ah_hooks_not_generated_reason "$slot")) and left the Reprobuild dispatcher at $aside; run 'repro hooks ensure --vcs' to reconcile."
         continue
       fi
-      if [ -f "$local_hook" ] && ! ah_hooks_is_generated_shim "$local_hook"; then
-        echo 1>&2 "install-git-hooks: kept .git/hooks/$name.repro-local ($(ah_hooks_not_generated_reason "$local_hook")) and left the Reprobuild dispatcher at $name.legacy; run 'repro hooks ensure --vcs' to reconcile."
+      if ah_hooks_exists "$local_hook" && ! ah_hooks_is_generated_shim "$local_hook"; then
+        echo 1>&2 "install-git-hooks: kept .git/hooks/$name.repro-local ($(ah_hooks_not_generated_reason "$local_hook")) and left the Reprobuild dispatcher at $aside; run 'repro hooks ensure --vcs' to reconcile."
         continue
       fi
       mv -f "$slot" "$local_hook" || continue
@@ -487,7 +753,12 @@ ah_hooks_reprobuild_handoff() {
     echo 1>&2 "install-git-hooks: kept the Reprobuild dispatcher at .git/hooks/$name (hook manager chained as $name.repro-local)"
   done
 
-  # Dispatchers the installer destroyed: restore them from the snapshot.
+  # Dispatchers the installer destroyed: restore them from the snapshot. A
+  # snapshot copy is the only one left, so it is deleted only when its
+  # dispatcher is back in the slot or still beside it (kept aside above, which
+  # said so). One that cannot be restored is kept as
+  # `<hook>.repro-dispatcher.saved` (`ah_hooks_save_dispatcher`), and if even
+  # that fails, the snapshot directory is kept.
   if [ -n "$ah_hooks_snapshot_dir" ] && [ -d "$ah_hooks_snapshot_dir" ]; then
     for saved in "$ah_hooks_snapshot_dir"/*; do
       [ -f "$saved" ] || continue
@@ -495,25 +766,37 @@ ah_hooks_reprobuild_handoff() {
       slot="$hooks/$name"
       local_hook="$slot.repro-local"
       ah_hooks_is_dispatcher "$slot" && continue
-      ah_hooks_is_dispatcher "$slot.legacy" && continue
-      if [ -f "$slot" ]; then
-        if ! ah_hooks_is_generated_shim "$slot"; then
-          echo 1>&2 "install-git-hooks: kept .git/hooks/$name ($(ah_hooks_not_generated_reason "$slot")), which replaced the Reprobuild dispatcher; run 'repro hooks ensure --vcs' to recreate the dispatcher."
-          continue
+      ah_hooks_dispatcher_aside "$slot" && continue
+      kept=""
+      # `ah_hooks_exists`, not `-f`: `cp` onto a symlink, dangling or not,
+      # writes through it, and `mv` onto one replaces the user's link.
+      if ah_hooks_exists "$slot" && ! ah_hooks_is_generated_shim "$slot"; then
+        kept="kept .git/hooks/$name ($(ah_hooks_not_generated_reason "$slot")), which replaced the Reprobuild dispatcher"
+      elif [ -f "$slot" ] && ah_hooks_exists "$local_hook" && ! ah_hooks_is_generated_shim "$local_hook"; then
+        kept="kept .git/hooks/$name.repro-local ($(ah_hooks_not_generated_reason "$local_hook")), so the Reprobuild dispatcher the install overwrote is not restored"
+      elif [ -f "$slot" ] && ! mv -f "$slot" "$local_hook"; then
+        kept="could not chain .git/hooks/$name as $name.repro-local, so the Reprobuild dispatcher the install overwrote is not restored"
+      else
+        # The generated shim that was in the slot, if any, is `.repro-local` now.
+        if [ -f "$local_hook" ] && ah_hooks_is_generated_shim "$local_hook"; then
+          chmod +x "$local_hook" 2>/dev/null || true
         fi
-        if [ -f "$local_hook" ] && ! ah_hooks_is_generated_shim "$local_hook"; then
-          echo 1>&2 "install-git-hooks: kept .git/hooks/$name.repro-local ($(ah_hooks_not_generated_reason "$local_hook")), so the Reprobuild dispatcher the install overwrote is not restored; run 'repro hooks ensure --vcs' to recreate it."
-          continue
-        fi
-        mv -f "$slot" "$local_hook" || continue
-        chmod +x "$local_hook" 2>/dev/null || true
+        cp -p "$saved" "$slot" || kept="could not restore the Reprobuild dispatcher at .git/hooks/$name"
       fi
-      cp -p "$saved" "$slot" || continue
+      if [ -n "$kept" ]; then
+        if copy="$(ah_hooks_save_dispatcher "$saved" "$name" "$hooks")"; then
+          echo 1>&2 "install-git-hooks: $kept; it is saved as .git/hooks/$copy: run 'repro hooks ensure --vcs' to recreate the dispatcher (or move the copy back to .git/hooks/$name), then delete the copy."
+        else
+          keep_snapshot=1
+          echo 1>&2 "install-git-hooks: $kept; its only copy is kept at $saved: run 'repro hooks ensure --vcs' to recreate the dispatcher."
+        fi
+        continue
+      fi
       chmod +x "$slot" 2>/dev/null || true
       rechained="$rechained$name "
       echo 1>&2 "install-git-hooks: restored the Reprobuild dispatcher at .git/hooks/$name, which the hook installer had overwritten (hook manager chained as $name.repro-local)"
     done
-    rm -rf -- "${ah_hooks_snapshot_dir:?}"
+    [ -n "$keep_snapshot" ] || rm -rf -- "${ah_hooks_snapshot_dir:?}"
   fi
   ah_hooks_snapshot_dir=""
 
@@ -557,10 +840,36 @@ ah_hooks_reprobuild_handoff() {
 #
 # See "Concurrent installs" in the header.
 
-# The wrapper's marker line without its version: a wrapper of any version is
-# ours. Anchored, so a hook of the user's that merely quotes the marker (to look
-# for the wrapper, say) is not taken for the wrapper.
-ah_hooks_is_wrapper() { grep -q '^# Agent Harbor dev-shell hook wrapper v[0-9]' "$1" 2>/dev/null; }
+# Whether file $1 carries the wrapper's marker line, of any version. LOOSE, like
+# `ah_hooks_has_generated_header`: a copy of the wrapper edited by hand carries
+# it too, so it decides only what to look at and what to say. Anchored, so a
+# hook of the user's that merely quotes the marker is not taken for one.
+ah_hooks_has_wrapper_marker() { grep -q '^# Agent Harbor dev-shell hook wrapper v[0-9]' "$1" 2>/dev/null; }
+
+# Whether file $1 is a wrapper this installer renders, unchanged: a regular file
+# (not a symlink) byte for byte equal to what `render_wrapper` makes of it, in
+# the current template or an earlier one (`ah_hooks_wrapper_entry`). Rendering
+# keeps only the file's own `PREK=` and `exec "$PREK" ... hook-impl` lines, so
+# those two are also held to the shape `ah_hooks_is_prek_shim` accepts: an edit
+# to either (a command appended to it) does not render itself back into a
+# wrapper. Anything else that carries the marker is the user's hook: it is not
+# overwritten, and a slot holding one is moved aside (`ah_hooks_place_hook`).
+ah_hooks_is_wrapper() {
+  local file="$1" template
+  [ -f "$file" ] && [ ! -L "$file" ] || return 1
+  ah_hooks_has_wrapper_marker "$file" || return 1
+  # shellcheck disable=SC2016 # The template's `$` is matched literally.
+  awk '
+    !p && /^[[:space:]]*PREK=/ { p = 1; if ($0 !~ /^PREK="([^"\\$`]|\\.)*"$/) bad = 1 }
+    !e && /^[[:space:]]*exec "\$PREK" .*hook-impl/ { e = 1; if ($0 !~ /^exec "\$PREK" hook-impl [^;&|`]* -- "\$@"$/) bad = 1 }
+    END { exit !(p && e && !bad) }
+  ' "$file" 2>/dev/null || return 1
+  for template in current $AH_HOOKS_EARLIER_WRAPPER_TEMPLATES; do
+    # A subshell: `render_wrapper` dies on a file it cannot render.
+    (render_wrapper "$file" "$template") 2>/dev/null | cmp -s - "$file" && return 0
+  done
+  return 1
+}
 
 # Remove every pre-commit/prek shim at `<hook>.legacy` in the hooks directory
 # $1 whose slot holds this script's wrapper. prek runs `<hook>.legacy` after its
@@ -580,8 +889,11 @@ ah_hooks_is_wrapper() { grep -q '^# Agent Harbor dev-shell hook wrapper v[0-9]' 
 # that lets this script delete or overwrite a hook: here, and everywhere in the
 # Reprobuild handoff (the cleanup of `.legacy` behind a dispatcher, replacing a
 # `.repro-local` with the shim being chained, and pruning a stale
-# `.repro-local`). The loose `ah_hooks_has_generated_header` never does.
+# `.repro-local`), and in `ah_hooks_place_hook`. The loose
+# `ah_hooks_has_generated_header` never does. A symlink is never a generated
+# shim, whatever it points to: no hook manager writes one, so it is the user's.
 ah_hooks_is_generated_shim() {
+  [ ! -L "$1" ] || return 1
   ah_hooks_is_wrapper "$1" || ah_hooks_is_prek_shim "$1" || ah_hooks_is_python_pre_commit_shim "$1"
 }
 
@@ -619,7 +931,10 @@ ah_hooks_remove_stranded_shims() {
   for legacy in "$hooks_dir"/*.legacy; do
     [ -f "$legacy" ] || continue
     slot="${legacy%.legacy}"
-    [ -f "$slot" ] && ah_hooks_is_wrapper "$slot" || continue
+    # Any copy of the wrapper, edited ones included: what is removed is the
+    # generated shim at `.legacy`, never the slot, and an edited wrapper still
+    # runs prek, which fails on that shim in migration mode.
+    [ -f "$slot" ] && ah_hooks_has_wrapper_marker "$slot" || continue
     ah_hooks_is_generated_shim "$legacy" || continue
     ah_hooks_is_dispatcher "$legacy" && continue
     rm -f "$legacy" || continue
@@ -776,7 +1091,10 @@ ah_hooks_describe_holder() {
   if [ -n "$since" ]; then
     printf ', holding it since %s' "$since"
   else
-    started="$(ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//')" || started=""
+    # UTC, as in `ah_hooks_process_start_epoch`: unambiguous in the hour that
+    # repeats when daylight saving time ends.
+    started="$(TZ=UTC0 LC_ALL=C ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//')" || started=""
+    [ -z "$started" ] || started="$started UTC"
     printf ', running since %s' "${started:-an unknown time}"
   fi
 }
@@ -793,8 +1111,9 @@ ah_hooks_describe_holder() {
 #   * Elsewhere (macOS, BSD; or AH_GIT_HOOKS_START_TIME_TOOL=ps, which the tests
 #     use to cover this branch on Linux): `ps -o lstart= -p <pid>`, which BSD ps
 #     (macOS's ps(1): "lstart  time started") and procps alike print as
-#     `Thu Nov  6 10:00:00 2026` in the C locale, local time. BSD date(1) parses
-#     it with `-j -f`, GNU date with `-d`. `etimes` is procps-only, so it is not
+#     `Thu Nov  6 10:00:00 2026` in the C locale, in the time zone TZ names,
+#     which is UTC here for both ps and date (see below). BSD date(1) parses it
+#     with `-j -f`, GNU date with `-d`. `etimes` is procps-only, so it is not
 #     used.
 ah_hooks_process_start_epoch() {
   local pid="$1" boot ticks started
@@ -810,11 +1129,15 @@ ah_hooks_process_start_epoch() {
     printf '%s\n' $((boot + started / ticks))
     return 0
   fi
-  started="$(LC_ALL=C ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//')" || return 0
+  # In UTC, both ps and date: local time repeats an hour when daylight saving
+  # time ends, and a start inside it would read as either of two times an hour
+  # apart (GNU date takes the first). TZ=UTC0 is POSIX's spelling, which needs
+  # no zoneinfo.
+  started="$(TZ=UTC0 LC_ALL=C ps -o lstart= -p "$pid" 2>/dev/null | sed 's/^ *//; s/ *$//')" || return 0
   [ -n "$started" ] || return 0
   # BSD first: GNU date rejects `-j`, while BSD date would take `-d` as another option.
-  started="$(LC_ALL=C date -j -f '%a %b %e %T %Y' "$started" +%s 2>/dev/null ||
-    LC_ALL=C date -d "$started" +%s 2>/dev/null)" || return 0
+  started="$(TZ=UTC0 LC_ALL=C date -j -f '%a %b %e %T %Y' "$started" +%s 2>/dev/null ||
+    TZ=UTC0 LC_ALL=C date -d "$started" +%s 2>/dev/null)" || return 0
   case "$started" in '' | *[!0-9]*) return 0 ;; esac
   printf '%s\n' "$started"
 }
@@ -1029,16 +1352,21 @@ ah_hooks_remove_scratch() {
 }
 
 # Remove every scratch directory in the hooks directory $1 that a killed install
-# left: its name carries the pid of the install that made it, and that process
-# is gone. A live pid's directory is kept, which an install racing this one
-# outside the lock (a shell using the other kind of lock) may still be using.
+# left: a real directory (not a symlink) named as `ah_hooks_install_atomically`
+# names one, `.ah-install.<pid>.XXXXXX` with mktemp's six-character suffix
+# (`ah_hooks_is_mktemp_suffix`), whose pid is gone. Any other name is not the
+# installer's and is left alone. A live pid's directory is kept, which an
+# install racing this one outside the lock (a shell using the other kind of
+# lock) may still be using.
 ah_hooks_remove_stale_scratch() {
-  local dir pid
+  local dir rest pid
   for dir in "$1"/.ah-install.*; do
-    [ -d "$dir" ] || continue
+    [ -d "$dir" ] && [ ! -L "$dir" ] || continue
     [ "$dir" != "$ah_hooks_scratch_dir" ] || continue
-    pid="${dir##*/.ah-install.}"
-    pid="${pid%%.*}"
+    rest="${dir##*/.ah-install.}"
+    pid="${rest%%.*}"
+    [ "$pid" != "$rest" ] || continue
+    ah_hooks_is_mktemp_suffix "${rest#*.}" || continue
     case "$pid" in '' | *[!0-9]*) continue ;; esac
     ah_hooks_process_exists "$pid" && continue
     rm -rf -- "${dir:?}"
@@ -1297,45 +1625,99 @@ ah_hooks_hooks_path_is_empty() {
 
 # Put the finished hook $1 into slot $2, treating what is already there as
 # `prek install` would ($3 non-empty for `-f`/`--overwrite`), except that the
-# write is a rename:
+# write is a rename, and that nothing is deleted or overwritten unless it is a
+# generated shim by the strict match (`ah_hooks_is_generated_shim`):
 #
-#   * with `-f`, the slot is replaced and `<slot>.legacy` removed;
-#   * without, a hook that is not prek's (no prek ID: a hand-written hook, a
-#     python pre-commit shim, a Reprobuild dispatcher) is first moved to
-#     `<slot>.legacy`, which is what the Reprobuild handoff and the stranded-shim
-#     cleanup expect to find afterwards.
+#   * without `-f`, a hook that is not prek's (a hand-written hook, a Reprobuild
+#     dispatcher) is first moved to `<slot>.legacy`, where prek runs it after
+#     its own hooks ("migration mode"), which is what the Reprobuild handoff and
+#     the stranded-shim cleanup expect to find afterwards;
+#   * with `-f`, prek replaces the slot and removes `<slot>.legacy`. Here a
+#     generated shim at `.legacy` is removed, a dispatcher there is left for the
+#     handoff, and anything else is moved to `<slot>.legacy.<n>`, a name prek
+#     does not run; a hook of the user's in the slot is moved there too.
 #
-# Two deliberate differences. An EMPTY slot is replaced, not moved. It carries no
-# hook, and an empty slot is what a concurrent bare `prek install` leaves between
-# its truncate and its write; moving it to `.legacy` is precisely how that write
-# would be stranded there. Replaced, the other install's write lands in the
-# unlinked file instead. And python pre-commit's generated shim, recognised by
-# its whole template (`ah_hooks_is_python_pre_commit_shim`), is replaced too:
-# moved, it would overwrite whatever `.legacy` holds. A hook that only resembles
-# it is moved, as any foreign hook is.
+# Where the move would overwrite a `.legacy` that is not a generated shim (a hook
+# of the user's moved aside earlier), the slot's hook goes to `<slot>.legacy.<n>`
+# instead (`ah_hooks_unused_name`), and the installer says so: prek runs only
+# `.legacy`. The exception is a dispatcher, which the handoff puts back from
+# either name.
+#
+# Deliberate differences from prek beyond that:
+#
+#   * an EMPTY slot is replaced, not moved. It carries no hook, and an empty slot
+#     is what a concurrent bare `prek install` leaves between its truncate and
+#     its write; moving it to `.legacy` is precisely how that write would be
+#     stranded there. Replaced, the other install's write lands in the unlinked
+#     file instead;
+#   * python pre-commit's generated shim, recognised by its whole template
+#     (`ah_hooks_is_python_pre_commit_shim`), is replaced too: moved, it would
+#     overwrite whatever `.legacy` holds. A hook that only resembles it is moved,
+#     as any foreign hook is;
+#   * prek replaces any file holding its ID. Only prek's unchanged shim and an
+#     unchanged wrapper (`ah_hooks_is_wrapper`: byte for byte a rendering of the
+#     current template or an earlier one) are replaced here; another file with
+#     prek's ID (a hook of the user's edited from prek's shim, or from the
+#     wrapper) is moved to `<slot>.legacy.<n>`, never to `.legacy`, where prek
+#     would refuse a file carrying its own ID and fail every commit.
 ah_hooks_place_hook() {
-  local finished="$1" slot="$2" overwrite="$3" legacy="$2.legacy" replaced_python=""
-  if [ -n "$overwrite" ]; then
-    rm -f -- "$legacy" || {
-      echo 1>&2 "install-git-hooks: cannot remove $legacy"
-      return 1
-    }
-  elif ah_hooks_is_python_pre_commit_shim "$slot"; then
-    # A second difference from prek: python pre-commit's generated shim is
-    # replaced, not moved. At `.legacy` it would overwrite what is already
-    # there (a hook of the user's moved aside earlier, or the Reprobuild
-    # dispatcher that python `pre-commit install` displaced), and behind the
-    # wrapper prek would run the configuration a second time through it.
-    replaced_python=1
-  elif [ -s "$slot" ] && ! grep -qF "$AH_PREK_SHIM_ID" "$slot" 2>/dev/null; then
-    if mv -f -- "$slot" "$legacy" 2>/dev/null; then
-      # prek's own message (`install_hook_script`), on prek's stream.
-      echo "Hook already exists at \`$slot\`, moved it to \`$legacy\`"
-    elif [ -e "$slot" ]; then
-      echo 1>&2 "install-git-hooks: cannot move $slot aside to $legacy"
-      return 1
+  local finished="$1" slot="$2" overwrite="$3" legacy="$2.legacy" name aside to why kind replaced_python=""
+  name="$(basename "$slot")"
+  if [ -n "$overwrite" ] && ah_hooks_exists "$legacy"; then
+    if ah_hooks_is_generated_shim "$legacy"; then
+      rm -f -- "$legacy" || {
+        echo 1>&2 "install-git-hooks: cannot remove $legacy"
+        return 1
+      }
+    elif ! ah_hooks_is_dispatcher "$legacy"; then
+      aside="$(ah_hooks_unused_name "$legacy" numbered)"
+      ah_hooks_move_aside "$legacy" "$aside" \
+        "-f: moved .git/hooks/$name.legacy to $(basename "$aside") rather than delete it ($(ah_hooks_not_generated_reason "$legacy")); prek no longer runs it." || return 1
     fi
-    # Gone already: another install moved it. The slot is free either way.
+  fi
+
+  if ! ah_hooks_exists "$slot" || { [ -f "$slot" ] && [ ! -L "$slot" ] && [ ! -s "$slot" ]; }; then
+    : # Nothing there, or empty: replaced (see above).
+  elif [ ! -L "$slot" ] && ah_hooks_is_python_pre_commit_shim "$slot"; then
+    replaced_python=1
+  elif ah_hooks_is_generated_shim "$slot"; then
+    : # prek's unchanged shim or the wrapper: replaced, as prek replaces its own.
+  else
+    # What the slot holds decides where it may go: `.legacy`, the name prek
+    # runs, or only a numbered name prek does not run.
+    if ah_hooks_is_dispatcher "$slot"; then
+      kind=dispatcher
+    elif [ -n "$overwrite" ]; then
+      kind=overwrite
+    elif ah_hooks_has_wrapper_marker "$slot"; then
+      kind=wrapper
+    elif grep -qF "$AH_PREK_SHIM_ID" "$slot" 2>/dev/null; then
+      kind=prek-id
+    else
+      kind=foreign
+    fi
+    if { [ "$kind" = dispatcher ] || [ "$kind" = foreign ]; } &&
+      { ! ah_hooks_exists "$legacy" || ah_hooks_is_generated_shim "$legacy"; }; then
+      # prek's own move, and prek's own message on prek's stream (`install_hook_script`).
+      if mv -f -- "$slot" "$legacy" 2>/dev/null; then
+        echo "Hook already exists at \`$slot\`, moved it to \`$legacy\`"
+      elif [ -e "$slot" ]; then
+        echo 1>&2 "install-git-hooks: cannot move $slot aside to $legacy"
+        return 1
+      fi
+      # Gone already: another install moved it. The slot is free either way.
+    else
+      aside="$(ah_hooks_unused_name "$legacy" numbered)"
+      to="$(basename "$aside")"
+      case "$kind" in
+      dispatcher) why="" ;; # The handoff puts it back and says so.
+      overwrite) why="-f: moved .git/hooks/$name to $to rather than overwrite it ($(ah_hooks_not_generated_reason "$slot")); prek does not run $to." ;;
+      wrapper) why="moved .git/hooks/$name to $to rather than overwrite it (it carries the dev-shell wrapper's marker but is not a wrapper this installer renders, so it may be your own hook); prek does not run $to." ;;
+      prek-id) why="moved .git/hooks/$name to $to rather than overwrite it (it carries prek's ID but is not prek's unchanged shim, so it may be your own hook; at $name.legacy prek would refuse it); prek does not run $to." ;;
+      *) why="moved .git/hooks/$name to $to, not $name.legacy, which holds a hook that is not a generated shim and is kept; prek does not run $to." ;;
+      esac
+      ah_hooks_move_aside "$slot" "$aside" "$why" || return 1
+    fi
   fi
   # An unchanged hook is left alone, but only an executable one: prek sets the
   # mode of every shim it writes, so an install has always repaired a slot that
@@ -1351,7 +1733,19 @@ ah_hooks_place_hook() {
     return 1
   }
   [ -z "$replaced_python" ] ||
-    echo 1>&2 "install-git-hooks: removed python pre-commit's generated shim from .git/hooks/$(basename "$slot") (the dev-shell wrapper replaces it; moved to $(basename "$legacy") it would run the hooks a second time)"
+    echo 1>&2 "install-git-hooks: removed python pre-commit's generated shim from .git/hooks/$name (the dev-shell wrapper replaces it; moved to $name.legacy it would run the hooks a second time)"
+}
+
+# Move hook file $1 to the unused name $2 (`ah_hooks_unused_name`) and, when $3
+# is non-empty, say so in one line. A file another install moved first is no
+# failure: the slot is free either way.
+ah_hooks_move_aside() {
+  if ! mv -- "$1" "$2" 2>/dev/null; then
+    ah_hooks_exists "$1" || return 0
+    echo 1>&2 "install-git-hooks: cannot move $1 aside to $2"
+    return 1
+  fi
+  [ -z "${3:-}" ] || echo 1>&2 "install-git-hooks: $3"
 }
 
 # Run `prek install` with the arguments after $2 against a scratch git directory
