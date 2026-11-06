@@ -4459,6 +4459,7 @@ dependencies = [
  "sandbox-fs",
  "serde",
  "serde_json",
+ "serde_yaml",
  "serial_test",
  "shell-words",
  "shellexpand",
