@@ -59,11 +59,14 @@ pub struct SetPasswordArgs {
 pub enum LocalTarget {
     /// `--db-path`.
     Named(PathBuf),
-    /// The database of the server running here.
+    /// The database of the server running here: the one its pid file names,
+    /// or, from a server that predates that field (`reported: false`), the
+    /// one this environment resolves.
     RunningServer {
         database: PathBuf,
         pid: u32,
         rest_url: Option<String>,
+        reported: bool,
     },
     /// `AH_DAEMON_DB_PATH` or `AH_HOME` (`variable`).
     Environment {
@@ -88,10 +91,16 @@ impl LocalTarget {
                 database,
                 pid,
                 rest_url,
+                reported,
             } => format!(
-                "the Agent Harbor server running on this computer (pid {pid}{}, database {})",
+                "the Agent Harbor server running on this computer (pid {pid}{}, database {}{})",
                 rest_url.as_deref().map(|url| format!(", {url}")).unwrap_or_default(),
-                database.display()
+                database.display(),
+                if *reported {
+                    ""
+                } else {
+                    "; its pid file names no database, so this is the one this shell resolves"
+                }
             ),
             Self::Environment { database, variable } => {
                 format!("the database {} (named by {variable})", database.display())
@@ -104,12 +113,22 @@ impl LocalTarget {
 #[derive(Debug, Clone, Default)]
 pub struct LocalFacts {
     pub db_path_flag: Option<PathBuf>,
-    /// The live server of this environment: its pid and REST URL.
-    pub running_server: Option<(u32, Option<String>)>,
+    /// The live server of this environment, as its pid file describes it.
+    pub running_server: Option<RunningServer>,
     /// The first of `AH_DAEMON_DB_PATH`, `AH_HOME` that is set.
     pub named_by_environment: Option<&'static str>,
     /// The database this environment resolves to.
     pub default_database: PathBuf,
+}
+
+/// A live server of this environment, from its pid file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningServer {
+    pub pid: u32,
+    pub rest_url: Option<String>,
+    /// The daemon database it opened (`DaemonPidFile::database`); `None` from a
+    /// server that predates the field.
+    pub database: Option<PathBuf>,
 }
 
 /// Choose the local target from `facts`, or refuse with how to reach the hub.
@@ -117,11 +136,12 @@ pub fn local_target(facts: &LocalFacts) -> Result<LocalTarget> {
     if let Some(database) = &facts.db_path_flag {
         return Ok(LocalTarget::Named(database.clone()));
     }
-    if let Some((pid, rest_url)) = &facts.running_server {
+    if let Some(server) = &facts.running_server {
         return Ok(LocalTarget::RunningServer {
-            database: facts.default_database.clone(),
-            pid: *pid,
-            rest_url: rest_url.clone(),
+            database: server.database.clone().unwrap_or_else(|| facts.default_database.clone()),
+            pid: server.pid,
+            rest_url: server.rest_url.clone(),
+            reported: server.database.is_some(),
         });
     }
     if let Some(variable) = facts.named_by_environment {
@@ -149,6 +169,25 @@ impl SetPasswordArgs {
         }
         let facts = gather_local_facts(self.db_path.clone());
         let target = local_target(&facts)?;
+        // A database named by a pid file is trusted only in a directory this
+        // user owns and no one else can write: any process that can write the
+        // pid file could otherwise send the hash wherever it likes.
+        if let LocalTarget::RunningServer {
+            database,
+            reported: true,
+            ..
+        } = &target
+        {
+            if let Err(why) = private_directory_of(database) {
+                bail!(
+                    "the running server's pid file names the database {}, but {why}; the WebUI \
+                     password was not changed. If that is the hub's database, name it: \
+                     ah server set-password --db-path {}",
+                    database.display(),
+                    database.display()
+                );
+            }
+        }
         println!("Setting the WebUI password of {}.", target.describe());
         if let LocalTarget::RunningServer {
             rest_url: Some(url),
@@ -241,7 +280,11 @@ fn gather_local_facts(db_path_flag: Option<PathBuf>) -> LocalFacts {
             let rest_url = record.rest.as_ref().and_then(|rest| {
                 crate::daemon::local_rest_base_url_from_pid_endpoint(&pid_file, rest).ok()
             });
-            Some((record.pid, rest_url))
+            Some(RunningServer {
+                pid: record.pid,
+                rest_url,
+                database: record.database,
+            })
         }
         _ => None,
     };
@@ -251,6 +294,44 @@ fn gather_local_facts(db_path_flag: Option<PathBuf>) -> LocalFacts {
         named_by_environment,
         default_database: ah_server::recorder::default_daemon_db_path(),
     }
+}
+
+/// `Ok` when `database`'s directory is owned by this user and writable by no
+/// one else; otherwise why not.
+#[cfg(unix)]
+pub fn private_directory_of(database: &Path) -> std::result::Result<(), String> {
+    use std::os::unix::fs::MetadataExt as _;
+    let directory = database
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .ok_or_else(|| "it names no directory".to_string())?;
+    let metadata = std::fs::metadata(directory).map_err(|error| {
+        format!(
+            "its directory {} cannot be read ({error})",
+            directory.display()
+        )
+    })?;
+    let own = nix::unistd::geteuid().as_raw();
+    if metadata.uid() != own {
+        return Err(format!(
+            "its directory {} belongs to uid {}, not to this user (uid {own})",
+            directory.display(),
+            metadata.uid()
+        ));
+    }
+    if metadata.mode() & 0o022 != 0 {
+        return Err(format!(
+            "its directory {} is writable by other users",
+            directory.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Off Unix the pid file lives in the user's own profile; no further check.
+#[cfg(not(unix))]
+pub fn private_directory_of(_database: &Path) -> std::result::Result<(), String> {
+    Ok(())
 }
 
 /// Whether the server at `base_url` asks for a WebUI sign-in, or `None` when it
@@ -297,7 +378,11 @@ mod tests {
     fn the_flag_wins_then_the_running_server_then_the_environment() {
         let mut all = facts();
         all.db_path_flag = Some(PathBuf::from("/srv/ah/daemon.sqlite"));
-        all.running_server = Some((42, Some("http://127.0.0.1:39030".to_string())));
+        all.running_server = Some(RunningServer {
+            pid: 42,
+            rest_url: Some("http://127.0.0.1:39030".to_string()),
+            database: Some(PathBuf::from("/var/lib/agent-harbor/hub.sqlite")),
+        });
         all.named_by_environment = Some("AH_HOME");
         assert_eq!(
             local_target(&all).unwrap(),
@@ -311,6 +396,24 @@ mod tests {
             "{running:?}"
         );
         assert!(running.describe().contains("pid 42, http://127.0.0.1:39030"));
+        assert_eq!(
+            running.database(),
+            Path::new("/var/lib/agent-harbor/hub.sqlite"),
+            "the database the server reports, not the one this shell resolves"
+        );
+
+        // A pid file from a server that predates the field: this shell's
+        // database, and the command says so.
+        if let Some(server) = all.running_server.as_mut() {
+            server.database = None;
+        }
+        let older = local_target(&all).unwrap();
+        assert_eq!(older.database(), facts().default_database.as_path());
+        assert!(
+            older.describe().contains("names no database"),
+            "{}",
+            older.describe()
+        );
 
         all.running_server = None;
         assert!(matches!(
@@ -320,6 +423,33 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reported_database_must_sit_in_a_private_directory() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let temp = tempfile::tempdir().expect("tempdir");
+        let own = temp.path().join("own");
+        std::fs::create_dir(&own).expect("create");
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o700)).expect("chmod");
+        assert_eq!(private_directory_of(&own.join("daemon.sqlite")), Ok(()));
+
+        std::fs::set_permissions(&own, std::fs::Permissions::from_mode(0o777)).expect("chmod");
+        let shared = private_directory_of(&own.join("daemon.sqlite")).unwrap_err();
+        assert!(shared.contains("writable by other users"), "{shared}");
+
+        let missing = private_directory_of(&temp.path().join("absent/daemon.sqlite")).unwrap_err();
+        assert!(missing.contains("cannot be read"), "{missing}");
+        assert!(
+            private_directory_of(Path::new("daemon.sqlite")).is_err(),
+            "no directory"
+        );
+        // `/` belongs to root: another user's directory, unless the test runs as root.
+        if nix::unistd::geteuid().as_raw() != 0 {
+            let foreign = private_directory_of(Path::new("/daemon.sqlite")).unwrap_err();
+            assert!(foreign.contains("belongs to uid 0"), "{foreign}");
+        }
     }
 
     #[test]

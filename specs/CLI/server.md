@@ -612,17 +612,24 @@ Operator request R4, 2026-11-05: the operator ran `set-password` on their Mac
 and the hash went to the Mac's own state, which no hub reads; the hub then
 refused every sign-in. The command says which server the password is for
 before and after it writes, in this order (amended 2026-11-06 by
-webui-signin: an explicit `--db-path` is taken before a running server, and
-the running server's database is the one this environment resolves, since
-its pid file names none): the hub it reached with `--server`; the database
-named by `--db-path`; the server running on this machine for this
-environment (the pid file this environment resolves names a live process),
-and then it warns when that server has no REST authentication, since its
+webui-signin: an explicit `--db-path` is taken before a running server): the
+hub it reached with `--server`; the database named by `--db-path`; the
+server running on this machine for this environment (the pid file this
+environment resolves names a live process), whose database is the one its
+pid file names (`database`, the daemon database the server opened; a pid
+file from a server that predates the field falls back to the database this
+environment resolves, and the command says so; the server writes it as an
+absolute path, from the same function that chooses the database it opens;
+on Unix it is used only when its directory belongs to this user and no
+other user can write it, since any process that can write the pid file
+could otherwise choose where the hash goes), and then it warns when that server has no REST authentication, since its
 WebUI never asks for the password; the database named by
 `AH_DAEMON_DB_PATH` or `AH_HOME`. When none applies — no server runs here
 and nothing names a database — it refuses and says how to target the hub
 (run it on the hub's machine as the hub's user, `--server <name>`, or
-`--db-path`), instead of writing a hash nothing reads. Check: `set_password_targets_the_running_hub` and
+`--db-path`), instead of writing a hash nothing reads. Check:
+`set_password_targets_the_running_hub`,
+`set_password_follows_the_database_the_running_server_reports` and
 `set_password_without_a_hub_refuses` (`crates/ah-cli/tests`).
 
 #### SETPW-AREQ2: `--server` sets the password over the hub's admin API `[status:proposed]`
