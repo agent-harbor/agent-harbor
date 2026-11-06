@@ -1314,13 +1314,21 @@ Serves: LU-AREQ6. Until LU-M7 lands, the procedure is the interim one below.
 fleet build bumps the build number ([Versioning-Strategy.md § Fleet Builds](Versioning-Strategy.md#fleet-builds)).
 
 **Cutting a pin.** The candidate passes `just test-pin-compatibility`
-(LU-AREQ7) before the pin is cut. A candidate that adds a migration needs a
-predecessor pin that classifies `ahead`, or its daemon hand-over cannot roll
-back. Pin 11 (efe2c0ec9c0) predates `ahead`.
-_Operator decision requested (2026-11-06):_ for pin 12, which adds the
-telemetry-badge migration over pin 11, either (a) roll out a bridge pin first
-(pin 11 plus the `ahead` runner change), or (b) accept that a failed pin-12
-hand-over leaves the daemon down until it is retried. Recommended: (a).
+(LU-AREQ7) before the pin is cut, and the golden bytes are extended from the
+pin's own commit. A candidate whose migrations the current pin cannot open is
+preceded by a **bridge pin**: the current pin's commit plus only the change
+that lets it open them, rolled out first, so that a failed hand-over to the
+candidate can always fall back. This applies whenever a pin carries a
+migration that the build it replaces would refuse; since `ahead`, that is
+only a migration the previous pin cannot read (a flatten, or a
+backward-incompatible change).
+_Manager decision (agent-upgrades, 2026-11-06), under LU-AREQ7 and the
+operator's rule that upgrades never disrupt work:_ bridge pins are used
+because a hand-over must always be able to fall back, and a bridge that hands
+over cleanly costs nothing visible. Pin 12 adds the telemetry-badge migration
+over pin 11 (efe2c0ec9c0), which predates `ahead`. Its bridge, pin 11b, is
+6222559f486 on branch `pin11b-bridge`: efe2c0ec9c0 plus only the `ahead`
+runner change of f278fb110 (`crates/ah-db-migrations` and its tests).
 
 **Target (after LU-M7).** `home-switch` runs `ah upgrade apply` as the user
 ([OD-8](#od-8-who-runs-ah-upgrade-apply-on-the-fleet))
