@@ -1,0 +1,30 @@
+#+TITLE: Two LU-M3 viewer tests are red on agents after the merge
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: nixos-ci-bare-001, workspace ~/ah/lu-m3, branch lu-m3 (agents at bce0babfc)
+  :area: crates/ah-cli/tests/live_upgrades_m3.rs (late_attach_after_eviction_shows_the_current_screen, resizing_the_viewer_resizes_the_agents_terminal)
+  :END:
+
+* Observed
+
+  Both tests passed before the merge of origin/agents (a62f0a2a2 and earlier) and
+  fail after it. They are left as they are, not marked ignored.
+
+  - late_attach_after_eviction_shows_the_current_screen: "the agent never finished
+    its filler" after 120 s. The filler is a 5 MiB write through the command-trace
+    shim. Suspected: the shim is slower after the merge.
+  - resizing_the_viewer_resizes_the_agents_terminal: the agent's =stty size= wrote an
+    empty file. Suspected: the agent's stdin is no longer a terminal after the merge.
+
+* Expected
+
+  Both pass, as they did before the merge.
+
+* Evidence
+
+  - The shim library was stale until rebuilt; after an explicit rebuild, the
+    launch-based viewer test passes. The viewer-suite build does not rebuild the shim.
+  - Owner for the investigation: nixos-ci-bare-002:lu-suite-red.
