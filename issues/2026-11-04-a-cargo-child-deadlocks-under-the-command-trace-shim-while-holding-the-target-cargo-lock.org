@@ -96,6 +96,96 @@
      the shim's own mutexes as a hazard. They do not cover std's or libc's
      locks taken between =fork= and =exec=.
 
+* Cause (confirmed)
+
+  Reproduced and fixed on =agents= @ =faefc0f6c9=. The deadlocked process is
+  not a nested cargo: it is a child cargo forked, still running cargo's image
+  (same =/proc/<pid>/exe=, same argv and environment, CPU time 0), stopped
+  before its =exec= in the shim's =close= hook.
+
+  - Repro: =crates/ah-command-trace-shim/tests/fork_exec_window.rs=. A
+    multithreaded Rust program under the shim built from the tree, with a
+    live recorder and an exclusive =flock= on a close-on-exec file, starts
+    3600 children through =Command= with a =pre_exec= closure and piped
+    output (as cargo starts rustc under the jobserver), while other threads
+    change the environment, write, =dup= and close descriptors and
+    =posix_spawn=. Before the fix it hung in 6 of 6 runs (the first version,
+    with 600 children, in 2 of 15). Each time: one to five children in
+    =futex_do_wait= on a futex word inside =libah_command_trace_shim.so=,
+    which its symbol table names =ah_command_trace_shim::core::SHIM_STATE=
+    (the stdout/stderr map's mutex); the program blocked waiting on them;
+    several of its other children defunct; and after the program itself was
+    killed, the lock file was still locked by the stuck child.
+  - Stack of a stuck child (gdb, attached from the child's ancestor shell):
+    =syscall= ← =futex::Mutex::lock_contended= ← =Mutex::lock= ←
+    =posix::remove_fd_mapping= ← =posix::my_close= ← =close= ←
+    =std::sys::process::unix::...::Command::spawn= (the child side, closing
+    a descriptor before =exec=) ← =Command::output=.
+  - Mechanism: =update_fd_mapping= and =remove_fd_mapping= (the =dup*=,
+    =fcntl= and =close= hooks) took =SHIM_STATE= with a blocking =lock()=,
+    and every =write= hook in every thread takes it too. A thread that held it
+    at the moment another thread forked left it locked in the child forever.
+    The comment in =my_fork= that claimed a =pthread_atfork= handler
+    (=ensure_atfork_installed=) reset it described code that did not exist.
+  - Why the parent never reaps the defunct rustc and clippy-driver: cargo
+    reads each child's output to end-of-file before it waits for that child.
+    The stuck child inherited the write end of every pipe cargo had open at
+    the fork (they are =O_CLOEXEC=, which acts only at the =exec= that never
+    comes), so the pipes of children that have already exited never reach
+    end-of-file, and cargo never calls =wait= for them. It keeps holding
+    =target/debug/.cargo-lock= meanwhile, and so does the stuck child, which
+    shares the open file description.
+
+  Other candidate spawners of a real nested cargo, ruled out: no =build.rs=
+  in the workspace runs cargo (the two that spawn run =cc= and =git=); the one
+  workspace proc-macro crate (=tests/ide-e2e/harness-macros=) spawns nothing;
+  the 36 =Command::new("cargo")= / =$CARGO= call sites are test code, run at
+  test time with other argv, not during a build; =scripts/rustc-workspace-wrapper.sh=
+  and =dev-bin/cargo= both =exec= (same pid, no child); the shim never starts
+  cargo. =cargo clippy= itself runs one =cargo check= by design, with other
+  argv; only that inner cargo takes the build lock.
+
+  Fix (=crates/ah-command-trace-shim/src/posix.rs=, =fork_window.rs=,
+  =passthrough.rs=, =command_relay.rs=, =exec_veto.rs=, the platform
+  constructors, =crates/stackable-hooks/src/auto_propagation.rs=): =my_fork=
+  holds the shim's mutexes across the real =fork= and releases them on both
+  sides; for a multithreaded parent it opens the child's recorder connection
+  before the fork, so the child reports its exec on it without connecting or
+  self-reporting; forked children read the environment with =getenv= /
+  =unsetenv= instead of =std::env=; the exec-time veto's configuration is
+  latched at load; the propagation registry is read without its lock. Rule
+  added to =specs/Command-Execution-Tracing.md= § "1. Self-Reporting Shim
+  Initialization". Only the first item was needed to turn the repro green
+  (restoring =posix.rs= alone brought the hang back in 3 of 3 runs); the
+  others close the same hazard on paths the repro does not reach.
+
+  Review changes: =my_fork= no longer waits on those mutexes without bound
+  (it tries each for at most 100 ms, once when re-entered), because a =fork=
+  from a signal handler that interrupted a hook holding one would otherwise
+  wait on itself; the forking thread of a child only tries them, which keeps
+  the child safe when the parent could not take one. A thread a forked child
+  starts later connects to the recorder as in any other process, so a
+  long-lived child of a multithreaded parent (a pre-forked worker) still has
+  its new threads traced. Measured cost per =fork= + =exec= of the parent-side
+  connection, on a loaded 32-core host, 1000 children per run, the parent
+  with one idle extra thread: no shim about 0.7 ms; shim before the fix about
+  1.4 ms; fix about 1.3-1.4 ms; fix without the parent-side connection (the
+  child neither connects nor reports) about 1.0-1.2 ms; the child connecting
+  itself instead about 1.3 ms. The connection costs what the child's own
+  connection cost before the fix, about 0.25 ms per child.
+
+  The other two issues share this cause:
+  - [[file:2026-11-05-pre-commit-clippy-deadlocks-on-nested-cargo-in-shared-target.org]]:
+    the "nested =cargo check=" with its parent's argv and =CARGO_TARGET_DIR=,
+    CPU time 0, a direct child of the lock holder, is exactly this pre-exec
+    child. Its workaround (a private target directory) only removed other
+    sessions' contention, as that issue already suspected.
+  - [[file:2026-11-04-a-commit-hook-hangs-on-a-cargo-chain-orphaned-by-a-killed-hook.org]]:
+    the same shape (lock-holding =cargo check= in =futex_do_wait=, its
+    clippy-driver children defunct). Whether the shim was loaded there was
+    not recorded, so this is inferred, not shown; the shape has no other
+    explanation found here.
+
 * Suggested direction
 
   Capture the full stack of the next hung child first
