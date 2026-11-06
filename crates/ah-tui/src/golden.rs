@@ -172,6 +172,23 @@ impl GoldenManager {
         step_label: &str,
         actual_content: &str,
     ) -> Result<(), String> {
+        // AFID-AREQ5 (specs/Activity-View-Fidelity.md): a missing golden must
+        // fail under CI. Creating it there would "accept" whatever the view
+        // rendered, which is how lossy output got accepted before.
+        if missing_golden_is_error(
+            self.update_mode,
+            path.exists(),
+            std::env::var_os("CI").is_some(),
+        ) {
+            return Err(format!(
+                "Golden missing for {} -> {} at {} (CI is set, so goldens are not created; \
+                 run locally, review the output against the native screen, then commit it)",
+                scenario_name,
+                step_label,
+                path.display()
+            ));
+        }
+
         if self.update_mode || !path.exists() {
             // In update mode (or on first creation), write the golden so the
             // generated artifact is materialized for review + comparison.
@@ -247,10 +264,34 @@ fn normalize_golden(content: &str) -> String {
     result
 }
 
+/// Whether a golden that does not exist yet is an error instead of being
+/// created: only when not updating, the file is absent and the run is CI.
+fn missing_golden_is_error(update_mode: bool, exists: bool, ci: bool) -> bool {
+    !update_mode && !exists && ci
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// AFID-AREQ5: CI never creates a golden, but an explicit update may.
+    #[test]
+    fn missing_golden_fails_in_ci_but_not_when_updating() {
+        assert!(missing_golden_is_error(false, false, true));
+        assert!(
+            !missing_golden_is_error(true, false, true),
+            "UPDATE_GOLDENS may create"
+        );
+        assert!(
+            !missing_golden_is_error(false, true, true),
+            "existing goldens are compared"
+        );
+        assert!(
+            !missing_golden_is_error(false, false, false),
+            "local runs may create"
+        );
+    }
 
     /// Verifies golden files can be saved and loaded correctly.
     #[test]
