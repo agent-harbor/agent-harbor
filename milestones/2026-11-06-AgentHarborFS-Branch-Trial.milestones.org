@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M1: reproduce the macOS AgentHarborFS daemon-not-running failure as a scenario, then make the daemon an installed launchd service and give an actionable error; implementer + adversarial reviewer.
+  :next_steps: M1: land the actionable daemon-not-running error (done, dev-mode-correct); on m4, install/apply the launchd service, confirm FSKit selection, and run the full macOS branch-create scenario.
   :last_updated: 2026-11-06
   :current_milestone: M1
-  :executive_summary: Trial to harden the AgentHarborFS core so AgentHarborFS branches can become a cross-platform default (ZFS/Btrfs are the proven Linux default). Three manager sessions dogfood the shared core on Linux (FUSE), macOS (FSKit/interpose) and Windows (WinFSP). M0 (plan + issues filed) is complete. M1 (macOS daemon lifecycle — the blocking defect) is active. M2 (Linux mount-precondition parity) and M3 (Windows reachability + WinFSP) are pending.
+  :executive_summary: Trial to harden the AgentHarborFS core so AgentHarborFS branches can become a cross-platform default (ZFS/Btrfs are the proven Linux default). Three manager sessions dogfood the shared core on Linux (FUSE), macOS (FSKit/interpose) and Windows (WinFSP). M0 (plan + issues filed) is complete. M1 (macOS daemon lifecycle — the blocking defect) is partially completed: the actionable error landed and is dev-mode-correct; the launchd apply, FSKit selection and full macOS scenario remain for an m4 session. M2 (Linux mount-precondition parity) is planned (scope with operator) and M3 (Windows reachability + WinFSP) is blocked on connectivity.
   :status: active
   :END:
 
@@ -28,18 +28,29 @@
    :depends_on:
    :complexity: small
    :END:
-   - Guide promotes AH zfs/btrfs branches to the Linux default; macOS/Windows
-     opened as an explicit trial (dotfiles =0aa3b8a=).
-   - Shared dogfood-notes channel created (dotfiles =0aa3b8a=).
-   - Issues filed:
-     [[file:../issues/2026-11-06-ah-branch-create-agentharborfs-fails-on-macos-because-the-fs-snapshots-daemon-is-not-running-and-cannot-be-spawned-on-demand.org][macOS daemon]]
-     and
-     [[file:../issues/2026-11-06-ah-branch-create-agentharborfs-on-linux-requires-the-workspace-inside-an-agentharborfs-mount.org][Linux mount precondition]]
-     (agent-harbor =e8ff1d4a748=).
+   Open the trial: promote AH zfs/btrfs branches to the proven Linux default in
+   the fleet guide, open macOS/Windows as an explicit trial, and file the two
+   blocking setup defects so M1–M3 have grounded issues to resolve.
+
+*** Deliverables
+    - [X] Guide promotes AH zfs/btrfs branches to the Linux default; macOS/Windows
+      opened as an explicit trial (dotfiles =0aa3b8a=).
+    - [X] Shared dogfood-notes channel created (dotfiles =0aa3b8a=).
+    - [X] Issues filed:
+      [[file:../issues/2026-11-06-ah-branch-create-agentharborfs-fails-on-macos-because-the-fs-snapshots-daemon-is-not-running-and-cannot-be-spawned-on-demand.org][macOS daemon]]
+      and
+      [[file:../issues/2026-11-06-ah-branch-create-agentharborfs-on-linux-requires-the-workspace-inside-an-agentharborfs-mount.org][Linux mount precondition]]
+      (agent-harbor =e8ff1d4a748=).
+
+*** Verification
+    - [X] Both issue files exist under =issues/= and are grounded in the spec and
+      infra (socket paths, =infra/flake.nix= launchd check).
+    - [X] The dotfiles guide and dogfood-notes channel are pushed and linked from
+      this tracker's Introduction.
 
 ** M1: macOS — run the fs-snapshots daemon as an installed launchd service; actionable error when absent (BLOCKING)
    :PROPERTIES:
-   :status: active
+   :status: partially_completed
    :depends_on: M0
    :complexity: medium
    :END:
@@ -59,59 +70,84 @@
    =launchd.daemons.ah-fs-snapshots-daemon= on darwin hosts; =nix/macos-app.nix=
    bundles the binary.
 
-   Deliverables (standard process — implementer sub-agent + adversarial review,
-   evidence below):
-   1. **Scenario first.** A reproducing scenario/test: on macOS, with no
+   Standard process: implementer sub-agent + adversarial reviewer, scenario
+   first. Partially completed — the actionable-error contract landed and is
+   dev-mode-correct; the launchd apply on m4, FSKit selection, and the full
+   on-host macOS scenario remain and are flagged for the macOS dogfood session.
+
+*** Deliverables
+    - [-] **Scenario first.** A reproducing scenario/test: on macOS, with no
       daemon running, =ah branch create --fs-snapshots agentharborfs= fails with
-      the opaque supervisor error; it must pass once the service is present.
-   2. The launchd =ah-fs-snapshots-daemon= is defined and loaded on macOS hosts
-      (fix =m4='s darwin config / the agent-harbor darwin packaging so the
+      the opaque supervisor error and passes once the service is present.
+      PARTIAL: the Linux-runnable unit test pins the error contract; the full
+      macOS branch-create scenario needs m4 (flagged).
+    - [-] The launchd =ah-fs-snapshots-daemon= is defined and loaded on macOS
+      hosts (fix =m4='s darwin config / the agent-harbor darwin packaging so the
       =infra/flake.nix:2378= "missing" check passes and the service serves
-      =/var/run/agent-harbor/=).
-   3. =ah='s daemon client gives an actionable "AgentHarborFS daemon not running
-      — enable the launchd service" error on macOS instead of attempting (and
-      failing) an on-demand privileged spawn.
-   4. Investigate why FSKit was not selected (interpose fallback) — sub-point or
-      sibling.
-   - :evidence: (implementer 2026-11-06, isolated worktree ~/ah-ahfs-impl on fix/ahfs-macos-daemon)
-     - **Deliverable 3 (actionable error) — DONE, Linux-verified.**
-       =crates/ah-fs-snapshots/src/agentharborfs.rs=: new =macos_daemon_not_running_error()=
-       plus a =#[cfg(target_os="macos")]= guard in the provider's no-harness branch that
-       returns it (instead of the on-demand spawn) when
-       =/var/run/agent-harbor/ah-fs-snapshots-daemon= is absent — replacing the opaque
-       "failed to launch AgentHarborFS interpose daemon via supervisor" error. The message
-       names the absent socket, says the daemon is an installed launchd service not spawned
-       on demand, and points to =ah-fs-snapshots-daemon install= (that subcommand exists:
-       =crates/ah-fs-snapshots-daemon/src/main.rs:135-193=, macOS-only) or the nix-darwin
-       =launchd.daemons.ah-fs-snapshots-daemon=, with the spec cite. =cargo check -p
-       ah-fs-snapshots= PASSES (warm cache, 2m27s). Unit test
-       =macos_daemon_not_running_error_is_actionable= (=cfg(test)=, Linux-runnable) asserts
-       the message contains "not running"/"launchd"/"install"/the socket path/the spec file
-       and NOT "via supervisor": result recorded in the commit.
-     - **Deliverable 1 (scenario) — partial (Linux part done).** The unit test is the
-       Linux-runnable reproduction of the error contract. A full macOS branch-create scenario
-       (no daemon -> actionable error; passes once the service is installed) needs m4 and is
-       FLAGGED for the macOS dogfood session.
-     - **Deliverable 2 (launchd service) — mechanisms exist; the m4 gap is infra/macOS.**
-       The CLI installer already exists (=install.rs=: copies =com.agentharbor.daemon.plist=
-       to =/Library/LaunchDaemons=, root:wheel, launchctl bootstrap, waits for the socket).
-       The nix-darwin declarative daemon is referenced (=infra= =agent-harbor.nix:15=; its
-       :106 branch is the Linux systemd socket), and =infra/flake.nix:2369,2378= ASSERTS each
-       darwin host defines =launchd.daemons.ah-fs-snapshots-daemon=. Root cause on m4 (daemon
-       not running) = it is neither installed nor applied via nix-darwin there. The remaining
-       fix (define/apply the nix-darwin daemon so :2378 passes and it serves
-       =/var/run/agent-harbor/=, or run =ah-fs-snapshots-daemon install=) is infra + on-m4
-       and is FLAGGED — not verifiable from this Linux worktree.
-     - **Deliverable 4 (FSKit not selected) — likely environmental.** The run chose Interpose,
-       not FSKit; most likely the FSKit system extension is not enabled/approved on m4 (needs
-       on-m4 =systemextensionsctl list=). FLAGGED for an m4 check + a sibling issue; no Linux fix.
-     - **macOS on-host verification NOT done** (worktree is Linux; m4 raw ssh drops on
-       multi-line output). The actionable-error code is the landable, Linux-verified part;
-       launchd-apply + FSKit + the full scenario are for an m4 session.
+      =/var/run/agent-harbor/=). PARTIAL: the mechanisms exist (CLI installer +
+      nix-darwin daemon reference); the m4 apply is infra + on-host (flagged).
+    - [X] =ah='s daemon client gives an actionable "AgentHarborFS daemon not
+      running — enable the launchd service" error on macOS instead of attempting
+      (and failing) an on-demand privileged spawn. Landed in
+      =crates/ah-fs-snapshots/src/agentharborfs.rs=
+      (=macos_daemon_not_running_error()= + the production-gated guard).
+    - [ ] Investigate why FSKit was not selected (interpose fallback) — sub-point
+      or sibling issue. FLAGGED for an m4 =systemextensionsctl list= check.
+
+*** Verification
+    - [X] **Deliverable 3 (actionable error) — DONE, Linux-verified.**
+      =crates/ah-fs-snapshots/src/agentharborfs.rs=: new
+      =macos_daemon_not_running_error()= plus a =#[cfg(target_os="macos")]= guard
+      in the provider's no-harness branch that returns it (instead of the
+      on-demand spawn) when the resolved daemon socket is absent — replacing the
+      opaque "failed to launch AgentHarborFS interpose daemon via supervisor"
+      error. The message names the absent socket, says the daemon is an installed
+      launchd service not spawned on demand, and points to
+      =ah-fs-snapshots-daemon install= (that subcommand exists:
+      =crates/ah-fs-snapshots-daemon/src/main.rs:135-193=, macOS-only) or the
+      nix-darwin =launchd.daemons.ah-fs-snapshots-daemon=, with the spec cite.
+      Unit test =macos_daemon_not_running_error_is_actionable= (=cfg(test)=,
+      Linux-runnable) asserts the message contains
+      "not running"/"launchd"/"install"/the socket path/the spec file and NOT
+      "via supervisor": =cargo nextest run -p ah-fs-snapshots -E
+      'test(macos_daemon_not_running_error)'= → 1 passed.
+    - [X] **Adversarial review (2026-11-06) — LAND-WITH-NITS, one required fix
+      applied.** The reviewer confirmed a dev-mode regression: the guard checked
+      the hardcoded production socket =MACOS_SYSTEM_SOCKET_DIR=
+      (=/var/run/agent-harbor=) unconditionally, so under =AH_DEV_MODE= (nix dev
+      shell / macOS devs), where the daemon serves the per-user
+      =~/Library/Caches/agent-harbor/run/<id>/= socket, it would falsely fire the
+      "install the launchd service" error and never reach the legitimate dev-mode
+      spawn. Fixed: the guard now runs only when
+      =!ah_domain_types::workspace::dev_mode_applies()= and checks the *resolved*
+      socket =DaemonPaths::default().socket_path()= (which honours dev/prod
+      resolution and the =AH_FS_SNAPSHOTS_DAEMON_SOCKET= override) instead of the
+      hardcoded constant. The unit test is unchanged (it exercises the message
+      helper directly) and still passes.
+    - [-] **Deliverable 2 (launchd service) — mechanisms exist; the m4 gap is
+      infra/macOS.** The CLI installer already exists (=install.rs=: copies
+      =com.agentharbor.daemon.plist= to =/Library/LaunchDaemons=, root:wheel,
+      launchctl bootstrap, waits for the socket). The nix-darwin declarative
+      daemon is referenced (=infra= =agent-harbor.nix:15=; its :106 branch is the
+      Linux systemd socket), and =infra/flake.nix:2369,2378= ASSERTS each darwin
+      host defines =launchd.daemons.ah-fs-snapshots-daemon=. Root cause on m4
+      (daemon not running) = it is neither installed nor applied via nix-darwin
+      there. The remaining fix (define/apply the nix-darwin daemon so :2378
+      passes and it serves =/var/run/agent-harbor/=, or run
+      =ah-fs-snapshots-daemon install=) is infra + on-m4 and is FLAGGED — not
+      verifiable from this Linux worktree.
+    - [-] **Deliverable 4 (FSKit not selected) — likely environmental.** The run
+      chose Interpose, not FSKit; most likely the FSKit system extension is not
+      enabled/approved on m4 (needs on-m4 =systemextensionsctl list=). FLAGGED
+      for an m4 check + a sibling issue; no Linux fix.
+    - [-] **macOS on-host verification NOT done** (worktree is Linux; m4 raw ssh
+      drops on multi-line output). The actionable-error code is the landable,
+      Linux-verified part; launchd-apply + FSKit + the full scenario are for an m4
+      session.
 
 ** M2: Linux — AgentHarborFS branch-create parity for an arbitrary path (mount-on-demand or documented staging)
    :PROPERTIES:
-   :status: pending
+   :status: planned
    :depends_on: M0
    :complexity: medium
    :END:
@@ -120,6 +156,20 @@
    operator — scope) whether to mount on demand for an arbitrary path (ZFS/Btrfs
    parity) or formalise the staging step with an actionable error. ZFS stays the
    proven Linux default meanwhile.
+
+*** Deliverables
+    - [ ] Scope decision (operator): mount-on-demand for an arbitrary path vs a
+      documented staging step with an actionable error.
+    - [ ] Implement the chosen path in the AgentHarborFS Linux provider
+      (=crates/ah-fs-snapshots/src/agentharborfs.rs= control-file probe).
+    - [ ] Actionable error / docs when the path is not inside an AgentHarborFS
+      mount (parity with the ZFS/Btrfs clone-in-place semantics or the staging
+      instruction).
+
+*** Verification
+    - [ ] A Linux branch-create of an arbitrary home path either succeeds
+      (mount-on-demand) or fails with the actionable staging guidance.
+    - [ ] ZFS remains the default and is unaffected.
 
 ** M3: Windows — reachability from the campaign host, then WinFSP branch-create
    :PROPERTIES:
@@ -130,6 +180,19 @@
    =eli-gpu-laptop= is up (answers from =m1-mini=) but every name resets from
    =gpu-server-002= (=eli-gpu-laptop=, =.local= → =192.168.100.31=, =.home.arpa=
    → =10.100.0.5=): a gpu-server-002 → eli path/ssh-config connectivity issue
-   (record against =stow/ssh/.ssh/config=). Drive the Windows WinFSP dogfood
+   (recorded against =stow/ssh/.ssh/config=). Drive the Windows WinFSP dogfood
    from the =m4=/=m1-mini= bastion per main-manager.md §5b, then exercise
    =ah branch create --fs-snapshots agentharborfs= (WinFSP) there.
+
+*** Deliverables
+    - [ ] Reach =eli-gpu-laptop= for the dogfood (from the =m4=/=m1-mini= bastion,
+      per §5b) or resolve the =gpu-server-002 → eli= ssh-config connectivity issue
+      (dotfiles =issues/2026-11-06-eli-gpu-laptop-unreachable-from-gpu-server-002-every-name-and-address-resets.md=).
+    - [ ] Exercise =ah branch create --fs-snapshots agentharborfs= (WinFSP) on the
+      Windows host and record the result in the dogfood-notes channel.
+
+*** Verification
+    - [ ] A WinFSP branch-create either succeeds (provider =agentharborfs=, path
+      preserved) or produces a recorded finding/issue.
+    - [ ] Blocked until reachability is established; the connectivity issue is
+      filed and linked.

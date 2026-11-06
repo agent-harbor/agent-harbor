@@ -1537,20 +1537,25 @@ impl FsSnapshotProvider for AgentHarborFsProvider {
             let harness = match harness {
                 Some(h) => h,
                 None => {
-                    // On macOS the privileged daemon is an installed launchd
-                    // service (see `macos_daemon_not_running_error` and the
-                    // spec it cites); Agent Harbor must not try to spawn it on
-                    // demand — a non-root user cannot bind the root-owned
+                    // On macOS in PRODUCTION the privileged daemon is an
+                    // installed launchd service (see `macos_daemon_not_running_error`
+                    // and the spec it cites); Agent Harbor must not try to spawn it
+                    // on demand — a non-root user cannot bind the root-owned
                     // `/var/run/agent-harbor/` socket, which is the opaque
-                    // supervisor-spawn failure this replaces.
+                    // supervisor-spawn failure this replaces. In dev mode the
+                    // daemon serves a per-user socket (`~/Library/Caches/agent-harbor/run/…`)
+                    // that `AgentHarborFsHarness::start` can bring up, so guard only
+                    // in production: `DaemonPaths` resolves the socket by
+                    // `dev_mode_applies()` and honours the socket override, so use the
+                    // resolved path and do not fire in dev mode.
                     #[cfg(target_os = "macos")]
                     {
-                        let system_socket = std::path::Path::new(
-                            ah_domain_types::workspace::MACOS_SYSTEM_SOCKET_DIR,
-                        )
-                        .join("ah-fs-snapshots-daemon");
-                        if !system_socket.exists() {
-                            return Err(macos_daemon_not_running_error(&system_socket));
+                        if !ah_domain_types::workspace::dev_mode_applies() {
+                            let system_socket =
+                                ah_domain_types::workspace::DaemonPaths::default().socket_path();
+                            if !system_socket.exists() {
+                                return Err(macos_daemon_not_running_error(&system_socket));
+                            }
                         }
                     }
                     tracing::info!("No existing AgentHarborFS daemon found, spawning new daemon");
