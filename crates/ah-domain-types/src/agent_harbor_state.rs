@@ -13,6 +13,7 @@
 //! - the key files (`chat-history.master.key`, `sandbox-capability.key`) and
 //!   the step-up factors (`step-up-factors.json`);
 //! - the session recordings (`recordings/`);
+//! - the connector proposal ledger (`connector-proposals/`);
 //! - the credential vault (`credentials/vault/`).
 //!
 //! The set names **entries** inside Agent Harbor's directories rather than the
@@ -71,7 +72,11 @@ pub const SENSITIVE_STATE_FILE_NAMES: &[&str] = &[
 ];
 
 /// Directory names inside a state root whose whole content is sensitive.
-pub const SENSITIVE_STATE_DIR_NAMES: &[&str] = &["recordings", "vault"];
+/// `connector-proposals` is the Department SaaS connector proposal ledger
+/// (`ah_extensions::proposal::ProposalLedger`): the authoritative record of
+/// the write-gated tool calls held for approval. A sandboxed agent that could
+/// edit it could change what an approver's approval executes.
+pub const SENSITIVE_STATE_DIR_NAMES: &[&str] = &["recordings", "vault", "connector-proposals"];
 
 /// Directory names inside a credentials directory whose whole content is
 /// sensitive.
@@ -225,6 +230,11 @@ pub fn agent_harbor_state_roots(
         push_unique(
             &mut roots.explicit_paths,
             db.with_file_name("sandbox-capability.key"),
+        );
+        // And its connector proposal ledger (`ah_cli::daemon::runtime`).
+        push_unique(
+            &mut roots.explicit_paths,
+            db.with_file_name("connector-proposals"),
         );
         // And its step-up factors (`ah_cli::daemon::runtime`).
         push_unique(

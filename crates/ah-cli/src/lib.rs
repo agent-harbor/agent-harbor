@@ -101,6 +101,7 @@ pub mod policy;
 pub mod predictive_echo;
 #[cfg(windows)]
 pub mod private_workload;
+pub mod proposals_cmd;
 pub(crate) mod provider_discovery;
 pub mod record_snapshot_cmd;
 pub mod remote;
@@ -578,6 +579,16 @@ pub enum Commands {
         #[command(subcommand)]
         subcommand: inbox_cmd::InboxCommands,
     },
+    /// Inspect and act on write-gated SaaS tool calls held for approval
+    ///
+    /// A department connector's write tools (refunds, journal entries, posts,
+    /// contracts) are never run by the agent: the Connector Tool Gateway holds
+    /// each call as a proposal. `specs/CLI/proposals.md` is the reference;
+    /// `ah proposals approve` runs the held call once.
+    Proposals {
+        #[command(subcommand)]
+        subcommand: proposals_cmd::ProposalsCommands,
+    },
     /// Inspect and convert native third-party agent session files
     #[command(name = "session-file")]
     SessionFile(session_file_cmd::SessionFileArgs),
@@ -1010,6 +1021,7 @@ impl Cli {
             Some(Commands::StartingPoints(_)) => {}
             Some(Commands::Session { .. }) => {}
             Some(Commands::Inbox { .. }) => {}
+            Some(Commands::Proposals { .. }) => {}
             Some(Commands::SessionFile(_)) => {}
             Some(Commands::System { .. }) => {}
             Some(Commands::Team(_)) => {}

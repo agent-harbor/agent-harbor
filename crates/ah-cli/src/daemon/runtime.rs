@@ -1305,6 +1305,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // in the set every sandbox hides
         // (`ah_domain_types::agent_harbor_state`).
         let step_up_factors_path = daemon_db_path.with_file_name("step-up-factors.json");
+        // The connector proposal ledger (Department SaaS Connectors M3) is the
+        // same kind of state: the record of what an approval executes, so it
+        // sits beside the database in the set every sandbox hides.
+        let connector_proposals_dir = daemon_db_path.with_file_name("connector-proposals");
         let webui_password_path =
             ah_rest_server::webui_password::password_file_beside(&daemon_db_path);
         let webui_passkey_path =
@@ -1457,6 +1461,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             data_access_policy: crate::data_access_cmd::configured_data_access_policy(),
             inbox: configured_inbox_settings(),
             step_up_factors_path: Some(step_up_factors_path),
+            connector_proposals_dir: Some(connector_proposals_dir),
             // Self-Hosted-Fleet §3.9: the WebUI password hash, beside the same
             // database (`ah server set-password` writes the same file).
             webui_password_path: Some(webui_password_path),

@@ -1532,6 +1532,22 @@ impl Server {
             // GET /inbox - the waiting items in the next-item selector's order
             // (specs/Inbox-Prioritization.md § "Next-Item Selector")
             .route("/inbox", get(handlers::inbox::get_inbox))
+            // Department SaaS Connectors M3: write-gated tool proposals — the
+            // Connector Tool Gateway's hold endpoint, the ledger reads, and the
+            // approve/reject decisions that run the held call once.
+            .route(
+                "/proposals",
+                post(handlers::proposals::create_proposal).get(handlers::proposals::list_proposals),
+            )
+            .route("/proposals/:id", get(handlers::proposals::get_proposal))
+            .route(
+                "/proposals/:id/approve",
+                post(handlers::proposals::approve_proposal),
+            )
+            .route(
+                "/proposals/:id/reject",
+                post(handlers::proposals::reject_proposal),
+            )
             // Federated-Remote-Daemon M2: the coarse lifecycle feed a local
             // daemon follows for its index of this server's sessions.
             .route(

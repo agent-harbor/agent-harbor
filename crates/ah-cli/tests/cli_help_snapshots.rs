@@ -221,3 +221,44 @@ fn test_session_help_describes_the_whole_command_group() {
         }
     }
 }
+
+/// `ah proposals` names its four subcommands and the flags the CLI spec
+/// (`specs/CLI/proposals.md`) documents: the department and status filters, the
+/// decision note, and the connector gateway's three flags.
+#[test]
+fn test_proposals_help_names_the_subcommands_and_documented_flags() {
+    let bin = option_env!("CARGO_BIN_EXE_ah").unwrap_or("target/debug/ah");
+    let help_of = |args: &[&str]| {
+        let mut cmd = std::process::Command::new(bin);
+        cmd.args(args).arg("--help");
+        let output = cmd.assert().success().get_output().stdout.clone();
+        String::from_utf8_lossy(&output).into_owned()
+    };
+    let group = help_of(&["proposals"]);
+    for needle in ["list", "show", "approve", "reject"] {
+        assert!(
+            group.contains(needle),
+            "`ah proposals --help` should name {needle}:\n{group}"
+        );
+    }
+    let list = help_of(&["proposals", "list"]);
+    for needle in ["--department", "--status", "--json"] {
+        assert!(
+            list.contains(needle),
+            "`ah proposals list --help` should include {needle}:\n{list}"
+        );
+    }
+    assert!(help_of(&["proposals", "approve"]).contains("--note"));
+    let reject = help_of(&["proposals", "reject"]);
+    assert!(
+        reject.contains("--note") && reject.contains("REASON"),
+        "{reject}"
+    );
+    let gateway = help_of(&["extensions", "connector-gateway"]);
+    for needle in ["--extension", "--workspace", "--session", "COMMAND"] {
+        assert!(
+            gateway.contains(needle),
+            "the gateway help should include {needle}:\n{gateway}"
+        );
+    }
+}

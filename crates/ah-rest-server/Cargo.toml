@@ -427,6 +427,9 @@ ah-endpoint-broker = { workspace = true, features = ["test-support"] }
 ah-enroll-config = { workspace = true }
 # M15 integration tests construct mock pull-RPC responses.
 ah-executor-control-proto = { workspace = true }
+# Connector Tool Gateway M3: the local stub MCP server and connector manifests the
+# proposal tests drive the handlers against (`ah_extensions::test_support`).
+ah-extensions = { workspace = true, features = ["test-support"] }
 ah-followerd = { workspace = true }
 # Manager-Decision-Making M1 delivery tests drive the real M0 decision
 # framework, whose prompt assembler loads templates through ah-lib-loader.

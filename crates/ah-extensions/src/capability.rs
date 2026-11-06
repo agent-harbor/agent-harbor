@@ -650,3 +650,470 @@ fn normalize_scope(
         )),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Connector Tool Gateway: the three-tier tool policy (Department SaaS
+// Connectors M3)
+// ---------------------------------------------------------------------------
+//
+// `specs/Department-SaaS-Connectors.md` §"Read-Only Default vs. Write-Gated
+// Tool Policies" classifies every tool a Department SaaS connector exposes
+// into exactly one of three tiers (`[connector_policy]`, validated by
+// `ConnectorPolicy::validate`):
+//
+// - `read_only_tools`: run immediately;
+// - `write_gated_tools`: never run directly, held as an Approval Proposal;
+// - `forbidden_tools`: refused regardless of any grant.
+//
+// What follows is the PURE half of the gateway: the decision for one tool name
+// ([`evaluate_connector_tool`]) and the dispatcher that applies it
+// ([`dispatch_connector_tool`]). It performs no I/O of its own: the real MCP
+// server and the proposal queue are reached through two small traits, so the
+// same rules guard the CLI's stdio interceptor, the REST server's gateway
+// endpoint and the tests, and a refused or held call provably never reaches
+// the backend (the dispatcher holds no other path to it).
+//
+// The decision FAILS CLOSED. A name that no tier lists is refused: the three
+// tiers are the consent boundary, so a tool the manifest does not mention has
+// no consent rule and must not run (a connector that is updated to expose a
+// new write tool is therefore blocked, not silently open, until its policy
+// classifies it).
+
+use serde_json::Value;
+
+use crate::schema::{ConnectorPolicy, FORBID_ALL_TOOLS, WriteGatedToolRule};
+
+/// Why the gateway refuses a tool outright.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForbiddenReason {
+    /// The tool is named in `forbidden_tools`.
+    Listed,
+    /// The connector forbids every tool it does not list in `read_only_tools`
+    /// (`forbidden_tools = ["*"]`) and this tool is not read-only.
+    CatchAll,
+    /// No tier lists the tool. Fail closed: an unclassified tool has no
+    /// consent rule.
+    Unlisted,
+}
+
+impl ForbiddenReason {
+    /// A stable machine token, for error bodies and audit lines.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Listed => "forbidden",
+            Self::CatchAll => "forbidden_catch_all",
+            Self::Unlisted => "unclassified",
+        }
+    }
+
+    /// The sentence an agent or operator reads.
+    pub fn describe(self, tool: &str) -> String {
+        match self {
+            Self::Listed => format!(
+                "tool '{tool}' is forbidden by the connector policy: it is refused regardless \
+                 of any role grant"
+            ),
+            Self::CatchAll => format!(
+                "tool '{tool}' is refused: the connector forbids every tool that is not \
+                 read-only"
+            ),
+            Self::Unlisted => format!(
+                "tool '{tool}' is refused: the connector policy does not classify it as \
+                 read-only, write-gated or forbidden, and an unclassified tool fails closed"
+            ),
+        }
+    }
+}
+
+/// The gateway's decision for one tool name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectorToolDecision<'p> {
+    /// Run immediately.
+    ReadOnly,
+    /// Hold as an Approval Proposal under this rule; never run directly.
+    WriteGated(&'p WriteGatedToolRule),
+    /// Refuse.
+    Forbidden(ForbiddenReason),
+}
+
+/// Classify `tool` under `policy`.
+///
+/// The tool name is compared whole (the manifest rule: "nothing is matched by
+/// prefix or glob"), so `stripe.refunds.create ` or `Stripe.refunds.create`
+/// match nothing and fail closed. An explicit `forbidden_tools` entry wins
+/// over every other tier (validation already makes the tiers disjoint; the
+/// order only matters for a policy that was not validated, and then it errs
+/// toward refusal), then the read-only and write-gated tiers, then the
+/// `"*"` catch-all, and finally the unclassified default.
+pub fn evaluate_connector_tool<'p>(
+    policy: &'p ConnectorPolicy,
+    tool: &str,
+) -> ConnectorToolDecision<'p> {
+    if policy
+        .forbidden_tools
+        .iter()
+        .any(|forbidden| forbidden != FORBID_ALL_TOOLS && forbidden == tool)
+    {
+        return ConnectorToolDecision::Forbidden(ForbiddenReason::Listed);
+    }
+    if policy.read_only_tools.iter().any(|allowed| allowed == tool) {
+        return ConnectorToolDecision::ReadOnly;
+    }
+    if let Some(rule) = policy.write_gated_tools.iter().find(|rule| rule.tool == tool) {
+        return ConnectorToolDecision::WriteGated(rule);
+    }
+    if policy.forbidden_tools.iter().any(|forbidden| forbidden == FORBID_ALL_TOOLS) {
+        return ConnectorToolDecision::Forbidden(ForbiddenReason::CatchAll);
+    }
+    ConnectorToolDecision::Forbidden(ForbiddenReason::Unlisted)
+}
+
+/// One tool invocation as the gateway sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct ConnectorToolCall<'a> {
+    /// The tool name (`stripe.refunds.create`).
+    pub tool: &'a str,
+    /// The tool arguments, a JSON value (an object for MCP `tools/call`).
+    pub arguments: &'a Value,
+}
+
+/// The connector's real tool executor (an MCP server). Only
+/// [`dispatch_connector_tool`] calls it, and only for a read-only tool.
+pub trait ConnectorToolBackend {
+    /// Run the tool and return its result.
+    fn call_tool(&self, tool: &str, arguments: &Value) -> Result<Value, String>;
+}
+
+/// The write-gated tier's sink: turns an intercepted call into an Approval
+/// Proposal and returns the structured `proposal_queued` answer the agent
+/// receives. It must not execute the tool.
+pub trait WriteGateHandler {
+    /// Hold `call` under `rule`.
+    fn hold(
+        &self,
+        rule: &WriteGatedToolRule,
+        call: &ConnectorToolCall<'_>,
+    ) -> Result<Value, String>;
+}
+
+/// What [`dispatch_connector_tool`] did with a call.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ConnectorToolDispatch {
+    /// A read-only tool ran; this is its result.
+    Executed(Value),
+    /// A write-gated tool was intercepted; this is the `proposal_queued`
+    /// answer. The external API was not called.
+    Held(Value),
+    /// The tool was refused before any backend was reached.
+    Refused(ForbiddenReason),
+    /// The tier's own machinery failed (the backend errored on a read, or the
+    /// proposal could not be recorded). Nothing was executed for a gated
+    /// call: a proposal that cannot be recorded fails the call rather than
+    /// letting it through.
+    Failed {
+        /// The tier the call belonged to.
+        tier: &'static str,
+        /// What went wrong.
+        message: String,
+    },
+}
+
+/// Apply [`evaluate_connector_tool`] and act on it: run a read-only tool on
+/// `backend`, hand a write-gated one to `gate`, and refuse everything else
+/// without touching either.
+pub fn dispatch_connector_tool(
+    policy: &ConnectorPolicy,
+    call: &ConnectorToolCall<'_>,
+    backend: &dyn ConnectorToolBackend,
+    gate: &dyn WriteGateHandler,
+) -> ConnectorToolDispatch {
+    match evaluate_connector_tool(policy, call.tool) {
+        ConnectorToolDecision::ReadOnly => match backend.call_tool(call.tool, call.arguments) {
+            Ok(result) => ConnectorToolDispatch::Executed(result),
+            Err(message) => ConnectorToolDispatch::Failed {
+                tier: "read_only",
+                message,
+            },
+        },
+        ConnectorToolDecision::WriteGated(rule) => match gate.hold(rule, call) {
+            Ok(answer) => ConnectorToolDispatch::Held(answer),
+            Err(message) => ConnectorToolDispatch::Failed {
+                tier: "write_gated",
+                message,
+            },
+        },
+        ConnectorToolDecision::Forbidden(reason) => ConnectorToolDispatch::Refused(reason),
+    }
+}
+
+#[cfg(test)]
+mod connector_gateway_tests {
+    //! Tests for the Connector Tool Gateway's pure policy half.
+    //!
+    //! The "external MCP connector" here is [`StubMcpServer`], a local HTTP
+    //! listener that records every `tools/call` it receives (justification in
+    //! `crate::test_support`): the claims under test are that a read-only tool
+    //! reaches the connector and that a forbidden, unclassified or write-gated
+    //! tool never does, and only the connector's side of the boundary can show
+    //! that. The write-gate sink is a recorder of what the dispatcher handed
+    //! it; the real proposal queue is exercised by the proposal tests.
+
+    use std::cell::RefCell;
+
+    use serde_json::json;
+
+    use super::*;
+    use crate::test_support::{
+        CMS_PUBLISHER_TOML, MERCURY_TREASURY_TOML, STRIPE_FINANCE_TOML, StubMcpBackend,
+        StubMcpServer, connector_policy,
+    };
+
+    /// Records the write-gated calls it was handed, and answers as the real
+    /// gate does (a `proposal_queued` answer) without running anything.
+    #[derive(Default)]
+    struct RecordingGate {
+        held: RefCell<Vec<(String, serde_json::Value)>>,
+    }
+
+    impl WriteGateHandler for RecordingGate {
+        fn hold(
+            &self,
+            rule: &WriteGatedToolRule,
+            call: &ConnectorToolCall<'_>,
+        ) -> Result<Value, String> {
+            self.held.borrow_mut().push((rule.tool.clone(), call.arguments.clone()));
+            Ok(json!({ "status": "proposal_queued", "proposal_id": "prop_test" }))
+        }
+    }
+
+    fn dispatch(
+        policy: &ConnectorPolicy,
+        server: &StubMcpServer,
+        gate: &RecordingGate,
+        tool: &str,
+        arguments: &Value,
+    ) -> ConnectorToolDispatch {
+        dispatch_connector_tool(
+            policy,
+            &ConnectorToolCall { tool, arguments },
+            &StubMcpBackend::new(server.addr()),
+            gate,
+        )
+    }
+
+    /// Read-only tools execute directly and reach the connector; forbidden
+    /// tools (a Stripe payout, transfer or account deletion, anything under a
+    /// treasury connector's catch-all, and anything the policy does not
+    /// classify) are refused before the connector is reached, as is a
+    /// write-gated tool, which goes to the gate instead.
+    #[test]
+    fn test_connector_gateway_allows_read_only_and_rejects_forbidden_tools() {
+        let stripe = connector_policy(STRIPE_FINANCE_TOML);
+        let server = StubMcpServer::start();
+        let gate = RecordingGate::default();
+
+        // Read-only: runs on the connector and returns its result.
+        for tool in [
+            "stripe.balance.get",
+            "stripe.invoices.list",
+            "stripe.customers.get",
+        ] {
+            let outcome = dispatch(&stripe, &server, &gate, tool, &json!({ "limit": 3 }));
+            match outcome {
+                ConnectorToolDispatch::Executed(result) => {
+                    assert_eq!(result["content"][0]["text"], format!("performed {tool}"));
+                }
+                other => panic!("{tool} should have run, got {other:?}"),
+            }
+        }
+        assert_eq!(
+            server.calls().len(),
+            3,
+            "each read reached the connector once"
+        );
+        assert_eq!(server.calls()[0].arguments, json!({ "limit": 3 }));
+
+        // Forbidden: refused, the connector sees nothing.
+        let before = server.calls().len();
+        for tool in [
+            "stripe.payouts.create",
+            "stripe.transfers.create",
+            "stripe.accounts.delete",
+        ] {
+            let outcome = dispatch(&stripe, &server, &gate, tool, &json!({ "amount": 1 }));
+            assert_eq!(
+                outcome,
+                ConnectorToolDispatch::Refused(ForbiddenReason::Listed),
+                "{tool}"
+            );
+        }
+        // Fail closed: a tool no tier lists, and spellings that are not the
+        // listed name (nothing matches by prefix, glob or case).
+        for tool in [
+            "stripe.customers.delete",
+            "stripe.balance.get.extra",
+            "stripe.balance",
+            "Stripe.balance.get",
+            "stripe.balance.get ",
+            "stripe.*",
+            "*",
+            "",
+        ] {
+            let outcome = dispatch(&stripe, &server, &gate, tool, &json!({}));
+            assert_eq!(
+                outcome,
+                ConnectorToolDispatch::Refused(ForbiddenReason::Unlisted),
+                "{tool:?}"
+            );
+        }
+        assert_eq!(
+            server.calls().len(),
+            before,
+            "no refused tool reached the connector"
+        );
+        assert!(
+            gate.held.borrow().is_empty(),
+            "a refused tool is not held either"
+        );
+
+        // Write-gated: intercepted. The connector is not called and the gate
+        // receives the exact arguments.
+        let refund = json!({ "amount_usd": 150, "charge": "ch_123" });
+        let outcome = dispatch(&stripe, &server, &gate, "stripe.refunds.create", &refund);
+        assert!(
+            matches!(outcome, ConnectorToolDispatch::Held(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            server.calls().len(),
+            before,
+            "the external API was not called"
+        );
+        assert_eq!(
+            gate.held.borrow().as_slice(),
+            [("stripe.refunds.create".to_string(), refund)]
+        );
+        assert_eq!(
+            server.effect_count(),
+            3,
+            "only the three reads had an effect"
+        );
+
+        // A treasury connector forbids everything it does not list as
+        // read-only: a wire transfer it never mentions is refused by the
+        // catch-all, while its read tools still run.
+        let mercury = connector_policy(MERCURY_TREASURY_TOML);
+        let outcome = dispatch(&mercury, &server, &gate, "mercury.wires.create", &json!({}));
+        assert_eq!(
+            outcome,
+            ConnectorToolDispatch::Refused(ForbiddenReason::CatchAll)
+        );
+        let outcome = dispatch(
+            &mercury,
+            &server,
+            &gate,
+            "mercury.accounts.list",
+            &json!({}),
+        );
+        assert!(
+            matches!(outcome, ConnectorToolDispatch::Executed(_)),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            server.calls().len(),
+            before + 1,
+            "only the treasury read arrived"
+        );
+        assert_eq!(server.calls_of("mercury.wires.create").len(), 0);
+
+        // The decision itself, per tier, including the rule a gated tool
+        // carries.
+        let cms = connector_policy(CMS_PUBLISHER_TOML);
+        match evaluate_connector_tool(&cms, "cms.publish_post") {
+            ConnectorToolDecision::WriteGated(rule) => {
+                assert_eq!(rule.approval_category, "publication.approve");
+                assert_eq!(rule.amount_field, None);
+            }
+            other => panic!("cms.publish_post is write-gated, got {other:?}"),
+        }
+        assert_eq!(
+            evaluate_connector_tool(&cms, "cms.site.delete"),
+            ConnectorToolDecision::Forbidden(ForbiddenReason::Listed)
+        );
+
+        // A refused read: the connector erroring is reported, never retried
+        // elsewhere, and nothing is held.
+        server.answer_with_status(500);
+        let outcome = dispatch(&stripe, &server, &gate, "stripe.balance.get", &json!({}));
+        assert!(
+            matches!(
+                &outcome,
+                ConnectorToolDispatch::Failed {
+                    tier: "read_only",
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        server.shutdown();
+    }
+
+    /// A gate that cannot record the proposal fails the call: it does not
+    /// fall through to the connector.
+    #[test]
+    fn a_write_gate_failure_fails_the_call_and_never_executes() {
+        struct BrokenGate;
+        impl WriteGateHandler for BrokenGate {
+            fn hold(
+                &self,
+                _: &WriteGatedToolRule,
+                _: &ConnectorToolCall<'_>,
+            ) -> Result<Value, String> {
+                Err("ledger unavailable".to_string())
+            }
+        }
+        let stripe = connector_policy(STRIPE_FINANCE_TOML);
+        let server = StubMcpServer::start();
+        let outcome = dispatch_connector_tool(
+            &stripe,
+            &ConnectorToolCall {
+                tool: "stripe.refunds.create",
+                arguments: &json!({}),
+            },
+            &StubMcpBackend::new(server.addr()),
+            &BrokenGate,
+        );
+        assert_eq!(
+            outcome,
+            ConnectorToolDispatch::Failed {
+                tier: "write_gated",
+                message: "ledger unavailable".to_string()
+            }
+        );
+        assert!(server.calls().is_empty());
+        server.shutdown();
+    }
+
+    /// The decision is the same for an unvalidated policy that lists a tool in
+    /// two tiers: it errs toward refusal (forbidden wins), and a `"*"` entry
+    /// never makes the literal tool name `*` forbidden-listed.
+    #[test]
+    fn an_overlapping_policy_errs_toward_refusal() {
+        let mut policy = connector_policy(STRIPE_FINANCE_TOML);
+        policy.forbidden_tools.push("stripe.balance.get".to_string());
+        assert_eq!(
+            evaluate_connector_tool(&policy, "stripe.balance.get"),
+            ConnectorToolDecision::Forbidden(ForbiddenReason::Listed)
+        );
+        policy.forbidden_tools.push(FORBID_ALL_TOOLS.to_string());
+        assert_eq!(
+            evaluate_connector_tool(&policy, "stripe.invoices.list"),
+            ConnectorToolDecision::ReadOnly,
+            "the catch-all does not forbid a listed read-only tool"
+        );
+        assert_eq!(
+            evaluate_connector_tool(&policy, "stripe.customers.delete"),
+            ConnectorToolDecision::Forbidden(ForbiddenReason::CatchAll)
+        );
+    }
+}

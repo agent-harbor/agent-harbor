@@ -62,6 +62,9 @@ ah-vault-crypto = { workspace = true }
 # Hex encoding for publisher public keys + signatures in on-disk artifacts.
 hex = { workspace = true }
 
+# Proposal ids are ULIDs: 80 random bits from a v4 UUID.
+uuid = { workspace = true }
+
 # Timestamps on audit records.
 chrono = { workspace = true }
 
@@ -83,6 +86,11 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[features]
+# Fixtures for the Connector Tool Gateway tests (a local stub MCP server and the
+# connector manifests): enabled by the crates whose tests exercise the gateway.
+test-support = []
 
 [target.'cfg(unix)'.dependencies]
 # Nonblocking open allows rejecting FIFOs without hanging before fstat.

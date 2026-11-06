@@ -588,7 +588,7 @@ pub fn materialize_and_apply_with_options(
     // below); for an agent whose launcher writes them into a session-owned file
     // (Claude Code's `--mcp-config`), no MCP file is written into `root`, the
     // workspace (`extras_translate::launch_mcp_delivery`).
-    let outcome =
+    let mut outcome =
         extras_translate::translate_with_options(&sources, agent, version, option_overrides)
             .with_context(|| format!("translating {} Extra(s) for {agent:?}", resolved.len()))?
             .for_launch();
@@ -598,6 +598,25 @@ pub fn materialize_and_apply_with_options(
     // BEFORE `materialize` writes anything, so a confinement violation leaves a
     // clean tree (fail-closed, no undeclared capability reaches the sandbox).
     confine_to_declared_capabilities(resolved, &outcome)?;
+
+    // CONNECTOR TOOL GATEWAY (Department SaaS Connectors M3): a connector's MCP
+    // server is launched behind `ah extensions connector-gateway`, so its
+    // `[connector_policy]` tiers are enforced on every tool call and the agent
+    // has no route to a write tool that bypasses them. Fail closed: a connector
+    // server the proxy cannot sit in front of refuses the launch. This runs
+    // before `materialize`, so a refusal leaves a clean tree.
+    let connectors = ah_extensions::gateway_launch::connector_servers(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+    );
+    if !connectors.is_empty() {
+        let ah = ah_extensions::gateway_launch::gateway_executable()?;
+        ah_extensions::gateway_launch::wrap_connector_servers(
+            &mut outcome.mcp_servers,
+            &connectors,
+            &ah,
+            root,
+        )?;
+    }
 
     let artifacts = extras_translate::materialize(&outcome, root)
         .with_context(|| format!("materializing Extras under {}", root.display()))?;

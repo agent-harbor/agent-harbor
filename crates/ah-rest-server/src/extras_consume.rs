@@ -326,6 +326,23 @@ fn translate_and_materialize(
     if for_launch {
         outcome = outcome.for_launch();
     }
+    // Department SaaS Connectors M3: a connector's MCP server runs behind the
+    // Connector Tool Gateway on this path too, so its `[connector_policy]` tiers
+    // are enforced whoever launched the task. Fail closed (before anything is
+    // written) when a connector server cannot be proxied or no `ah` can run the
+    // gateway.
+    let connectors = ah_extras::gateway_launch::connector_servers(
+        resolved.iter().map(|item| (item.extra.name(), &item.extra.manifest)),
+    );
+    if !connectors.is_empty() {
+        let ah = ah_extras::gateway_launch::gateway_executable()?;
+        ah_extras::gateway_launch::wrap_connector_servers(
+            &mut outcome.mcp_servers,
+            &connectors,
+            &ah,
+            root,
+        )?;
+    }
     let artifacts = extras_translate::materialize(&outcome, root)
         .with_context(|| format!("materializing Extras under {}", root.display()))?;
     let launch_servers = if outcome.mcp_delivery == McpDelivery::SessionLaunchConfig {
