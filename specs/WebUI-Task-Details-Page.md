@@ -83,6 +83,18 @@ only changes which item is visible.
   after warm-up and asserts the new item is visible within one animation frame
   and no request is issued on the click path.
 
+- _Failure isolation_ (added 2026-11-06 after the operator's "Something went wrong /
+  Stale read from <Show>." on the live hub): an error in one page never reaches
+  the app's boundary. Each kept page sits in its own error boundary; the first
+  failure builds the page again by itself (the viewer sees the loading shell),
+  a second shows that page's "This page could not be shown" with **Try again**.
+  The accessor of a non-keyed `<Show>` throws once its condition is false,
+  and under a router transition a computation can read it in that window; the
+  task page's accessor-style `<Show>` children therefore use `Present`
+  (`components/common/Present`), whose accessor answers the last present value
+  instead of throwing. The crash was not reproduced in jsdom or by webui-qa on
+  the hub, so the guard is by construction, with tests of both parts.
+
 ### TDP-AREQ2: One top bar, one breadcrumb
 
 ☐ Planned.

@@ -18,6 +18,7 @@
  * - Status colors: green (active), amber (paused), gray (completed)
  */
 
+import { Present } from '../common/Present';
 import { createSignal, For, Show, type JSX } from 'solid-js';
 import {
   getNodeRoleIcon,
@@ -227,7 +228,7 @@ export function DesktopSessionViewer(props: DesktopSessionViewerProps): JSX.Elem
                 data-testid="session-screenshot"
               />
               {/* Bounding box overlays for interactive elements */}
-              <Show when={props.accessibilityTree}>
+              <Present when={props.accessibilityTree}>
                 {tree => {
                   const interactiveNodes = () =>
                     flattenTree(tree())
@@ -256,7 +257,7 @@ export function DesktopSessionViewer(props: DesktopSessionViewerProps): JSX.Elem
                     </For>
                   );
                 }}
-              </Show>
+              </Present>
             </div>
           </Show>
         </div>
@@ -266,7 +267,7 @@ export function DesktopSessionViewer(props: DesktopSessionViewerProps): JSX.Elem
           <div class="p-2 border-b border-bdr/50">
             <span class="text-xs font-medium text-secondary">Accessibility Tree</span>
           </div>
-          <Show
+          <Present
             when={props.accessibilityTree}
             fallback={
               <div class="p-4 text-center text-muted text-xs">
@@ -279,7 +280,7 @@ export function DesktopSessionViewer(props: DesktopSessionViewerProps): JSX.Elem
                 <TreeNode node={tree()} depth={0} />
               </div>
             )}
-          </Show>
+          </Present>
         </div>
       </div>
     </div>

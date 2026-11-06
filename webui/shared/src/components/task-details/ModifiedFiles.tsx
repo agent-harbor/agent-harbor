@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+import { Present } from '../common/Present';
 import { For, Show } from 'solid-js';
 
 import { getStatusBadge, type ModifiedFile } from './file-types.js';
@@ -32,13 +33,13 @@ export const ModifiedFiles = (props: ModifiedFilesProps) => (
     data-testid="modified-files-panel"
   >
     <h3 class="mb-3 flex-shrink-0 text-sm font-semibold text-heading">Modified Files</h3>
-    <Show when={props.comparisonNote}>
+    <Present when={props.comparisonNote}>
       {note => (
         <p class="mb-3 rounded border border-bdr bg-surface-hover/40 px-2 py-1.5 text-xs leading-5 text-muted">
           {note()}
         </p>
       )}
-    </Show>
+    </Present>
     <div class="mb-3 flex-shrink-0 space-y-2">
       <input
         type="text"
