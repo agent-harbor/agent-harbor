@@ -415,13 +415,9 @@ pub enum UiCredentialKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SecretKind {
     LoginCode,
-    /// A `ui-login` session, or the Electron GUI's token.
+    /// The Electron GUI's token. A browser's cookie session is a web session,
+    /// kept apart in [`crate::webui_session::WebSessions`].
     UiSession,
-    /// A WebUI session that a correct password sign-in set
-    /// ([`crate::webui_password`]). A kind of its own, not a `UiSession`, so
-    /// that it can reach more routes than a `ui-login` session without widening
-    /// the `ui-login` session.
-    PasswordSession,
 }
 
 struct Outstanding {
@@ -429,13 +425,17 @@ struct Outstanding {
     expires_at: Instant,
 }
 
-/// The daemon's UI credentials: login codes, WebUI sessions and GUI tokens.
+/// The daemon's UI credentials: login codes, GUI tokens and the browsers' web
+/// sessions.
 ///
 /// Secrets are 256 random bits, handed out once, and kept only as SHA-256
-/// digests in memory, so nothing on disk or in a heap dump of the map can be
-/// replayed, and a daemon restart signs every UI out. Minting is reachable
-/// only from the control socket (`ah_server::rpc::server`), which first
-/// attests the peer; no HTTP route mints.
+/// digests, so nothing on disk or in a heap dump can be replayed. Login codes
+/// and GUI tokens live in memory only and end with the daemon. Web sessions
+/// ([`crate::webui_session`]) are also kept in the server's database, so they
+/// outlive a restart (WebUI-PRD WSIGN-AREQ3). Login codes and GUI tokens are
+/// minted only from the control socket (`ah_server::rpc::server`), which first
+/// attests the peer; a web session only by a sign-in that proved the password,
+/// a passkey or a login code.
 pub struct UiAuth {
     secrets: Mutex<HashMap<[u8; 32], Outstanding>>,
     /// The WebUI password sign-in (`crate::webui_password`): the password's
@@ -446,6 +446,10 @@ pub struct UiAuth {
     /// relying party, the enrolled passkeys and the single-use challenges. It
     /// mints its sessions into `secrets` above.
     passkey_sign_in: crate::webui_passkey::WebuiPasskeySignIn,
+    /// The browsers' cookie sessions, whatever signed them in.
+    web_sessions: crate::webui_session::WebSessions,
+    /// The sign-in log and its counters (WebUI-PRD WSIGN-AREQ6).
+    sign_in_events: crate::webui_session::SignInEvents,
 }
 
 impl std::fmt::Debug for UiAuth {
@@ -487,7 +491,38 @@ impl UiAuth {
             secrets: Mutex::new(HashMap::new()),
             password_sign_in: crate::webui_password::WebuiPasswordSignIn::new(password_file),
             passkey_sign_in: crate::webui_passkey::WebuiPasskeySignIn::new(sign_in),
+            web_sessions: crate::webui_session::WebSessions::default(),
+            sign_in_events: crate::webui_session::SignInEvents::default(),
         }
+    }
+
+    /// This store with `config` as its web session lifetimes and trusted
+    /// proxies, timed by the system clock.
+    pub fn with_web_sessions(self, config: crate::webui_session::WebuiSessionConfig) -> Self {
+        self.with_web_sessions_and_clock(
+            config,
+            std::sync::Arc::new(crate::webui_session::SystemClock),
+        )
+    }
+
+    /// [`Self::with_web_sessions`] timed by `clock` (tests move time with it).
+    pub fn with_web_sessions_and_clock(
+        mut self,
+        config: crate::webui_session::WebuiSessionConfig,
+        clock: std::sync::Arc<dyn crate::webui_session::Clock>,
+    ) -> Self {
+        self.web_sessions = crate::webui_session::WebSessions::new(config, clock);
+        self
+    }
+
+    /// The browsers' web sessions.
+    pub fn web_sessions(&self) -> &crate::webui_session::WebSessions {
+        &self.web_sessions
+    }
+
+    /// The sign-in log and its counters.
+    pub fn sign_in_events(&self) -> &crate::webui_session::SignInEvents {
+        &self.sign_in_events
     }
 
     /// The WebUI passkey sign-in: its mode, relying party, passkeys and challenges.
@@ -510,15 +545,22 @@ impl UiAuth {
         self.insert(kind, ttl)
     }
 
-    /// Mint a password session for a correct password sign-in
-    /// ([`crate::webui_password`]). It lives as long as a `ui-login` session.
-    pub fn open_password_session(&self) -> Result<String, ServerError> {
-        self.insert(SecretKind::PasswordSession, UI_SESSION_TTL)
+    /// Mint a browser-length web session signed in by the password. Tests use
+    /// it to hold an owner session without a sign-in request.
+    pub async fn open_password_session(&self) -> Result<String, ServerError> {
+        self.web_sessions
+            .open(crate::webui_session::WebSessionMethod::Password, false)
+            .await
+            .map(|(secret, _)| secret)
     }
 
     /// Redeem a login code: it is consumed whether or not it is still valid,
-    /// and a valid one yields a new WebUI session secret.
-    pub fn exchange_login_code(&self, code: &str) -> Result<Option<String>, ServerError> {
+    /// and a valid one yields a new browser-length web session of method
+    /// `login-link` (SETPW-AREQ4), with the reach of a password session.
+    pub async fn exchange_login_code(
+        &self,
+        code: &str,
+    ) -> Result<Option<(String, crate::webui_session::WebSessionInfo)>, ServerError> {
         let digest = digest(code);
         let redeemed = {
             let mut secrets = self.lock()?;
@@ -538,7 +580,10 @@ impl UiAuth {
         if !redeemed {
             return Ok(None);
         }
-        self.insert(SecretKind::UiSession, UI_SESSION_TTL).map(Some)
+        self.web_sessions
+            .open(crate::webui_session::WebSessionMethod::LoginLink, false)
+            .await
+            .map(Some)
     }
 
     /// Forget the secret `id` names (of any kind) at once, so that it
@@ -566,31 +611,30 @@ impl UiAuth {
 
     /// Whether `secret` is a live WebUI session or GUI token.
     pub fn authenticate(&self, secret: &str) -> bool {
-        self.authenticate_credential(secret).is_some()
+        self.authenticate_web_session(secret).is_some()
     }
 
-    /// The identity of `secret` when it is a live `ui-login` session or GUI
-    /// token. A password session is not a GUI token, so the `AhUiToken` scheme
-    /// refuses it.
+    /// The identity of `secret` when it is a live GUI token. A web session is
+    /// not a GUI token, so the `AhUiToken` scheme refuses it.
     pub fn authenticate_credential(&self, secret: &str) -> Option<UiCredentialId> {
         self.live_secret_of(secret, &[SecretKind::UiSession])
     }
 
-    /// The identity of `secret` when it is a live WebUI cookie of either kind:
-    /// a `ui-login` session or a password session. Both authenticate the data
-    /// endpoints, which is what the WebUI cookie has always been for.
+    /// The identity of `secret` when it authenticates the data endpoints as a
+    /// WebUI cookie: a live web session (sliding it), or a GUI token, which
+    /// the cookie has always accepted too.
     pub fn authenticate_web_session(&self, secret: &str) -> Option<UiCredentialId> {
-        self.live_secret_of(
-            secret,
-            &[SecretKind::UiSession, SecretKind::PasswordSession],
-        )
+        if let Some((digest, _)) = self.web_sessions.authenticate(secret) {
+            return Some(UiCredentialId(digest));
+        }
+        self.live_secret_of(secret, &[SecretKind::UiSession])
     }
 
-    /// Whether `secret` is a live password session. The tenant middleware
-    /// admits only these to the routes beyond the data endpoints
-    /// ([`password_session_admits`]).
-    pub fn authenticate_password_session(&self, secret: &str) -> bool {
-        self.live_secret_of(secret, &[SecretKind::PasswordSession]).is_some()
+    /// Whether `secret` is a live web session, however it was signed in. The
+    /// tenant middleware admits only these to the routes beyond the data
+    /// endpoints ([`password_session_admits`]).
+    pub fn authenticate_browser_session(&self, secret: &str) -> bool {
+        self.web_sessions.authenticate(secret).is_some()
     }
 
     /// The identity of `secret` when it is a live secret of one of `kinds`.
@@ -703,7 +747,7 @@ fn presented_credential(headers: &HeaderMap) -> Presented<'_> {
     }
 }
 
-fn ui_session_cookie(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn ui_session_cookie(headers: &HeaderMap) -> Option<&str> {
     headers.get_all(header::COOKIE).iter().find_map(|value| {
         value.to_str().ok()?.split(';').find_map(|part| {
             let (name, value) = part.trim().split_once('=')?;
@@ -712,21 +756,9 @@ fn ui_session_cookie(headers: &HeaderMap) -> Option<&str> {
     })
 }
 
-/// The `Set-Cookie` value that hands a WebUI session secret to the browser:
-/// `HttpOnly` (no script reads it), `SameSite=Strict` (no cross-site request
-/// carries it), and the session's lifetime.
-pub(crate) fn web_session_set_cookie(secret: &str) -> Result<HeaderValue, ServerError> {
-    let cookie = format!(
-        "{UI_SESSION_COOKIE}={secret}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
-        UI_SESSION_TTL.as_secs()
-    );
-    HeaderValue::from_str(&cookie)
-        .map_err(|_| ServerError::Internal("the session cookie is not a header value".into()))
-}
-
 /// Whether a request that carries **no** `Authorization` header may reach a
 /// route beyond the data endpoints, on the strength of its WebUI cookie. Only
-/// a password session qualifies ([`UiAuth::authenticate_password_session`]),
+/// a web session qualifies ([`UiAuth::authenticate_browser_session`]),
 /// and only for a request the WebUI made itself: the same Fetch Metadata check
 /// the data endpoints apply ([`cookie_request_is_same_origin`]), and a request
 /// that changes state must prove `Sec-Fetch-Site: same-origin`, as
@@ -746,7 +778,7 @@ pub(crate) fn password_session_admits(
     let safe_method = matches!(*method, Method::GET | Method::HEAD);
     let proven_same_origin =
         headers.get("sec-fetch-site").and_then(|value| value.to_str().ok()) == Some("same-origin");
-    (safe_method || proven_same_origin) && ui_auth.authenticate_password_session(secret)
+    (safe_method || proven_same_origin) && ui_auth.authenticate_browser_session(secret)
 }
 
 /// Whether a cookie-carrying request came from the daemon's own origin.
@@ -1489,42 +1521,55 @@ pub struct UiLoginQuery {
 }
 
 /// `GET /api/v1/auth/ui-login?code=…`: redeem a login code minted by
-/// `ah webui --open`, set the WebUI session cookie and go to the WebUI.
+/// `ah webui --open` or `--login-url`, set the WebUI session cookie and go to
+/// the WebUI. The session is a browser-length web session of method
+/// `login-link` (SETPW-AREQ4).
 pub async fn ui_login(
     State(state): State<AppState>,
+    peer: Option<axum::extract::ConnectInfo<std::net::SocketAddr>>,
+    headers: HeaderMap,
     Query(query): Query<UiLoginQuery>,
 ) -> Response {
+    use crate::webui_session::{SignInMethod, SignInOutcome, request_origin, session_cookie};
+    let origin = request_origin(
+        peer.map(|axum::extract::ConnectInfo(addr)| addr.ip()),
+        &headers,
+        &state.ui_auth.web_sessions().config().trusted_proxies,
+    );
+    let events = state.ui_auth.sign_in_events();
     let code = query.code.unwrap_or_default();
     let session = if code.is_empty() {
         Ok(None)
     } else {
-        state.ui_auth.exchange_login_code(&code)
+        state.ui_auth.exchange_login_code(&code).await
     };
     let mut response = match session {
-        Ok(Some(secret)) => {
+        Ok(Some((secret, _))) => {
             let mut response = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
-            match web_session_set_cookie(&secret) {
+            match session_cookie(&secret, None, origin.https) {
                 Ok(value) => {
                     response.headers_mut().insert(header::SET_COOKIE, value);
                 }
-                Err(error) => return error.into_response(),
+                Err(error) => {
+                    events.record(SignInMethod::LoginLink, SignInOutcome::Error, &origin);
+                    return error.into_response();
+                }
             }
-            tracing::info!(target: "ah_audit", event = "ui_login", "a WebUI signed in");
+            events.record(SignInMethod::LoginLink, SignInOutcome::SignedIn, &origin);
             response
         }
         Ok(None) => {
-            tracing::warn!(
-                target: "ah_audit",
-                event = "ui_login_failure",
-                "refused an invalid, expired or reused WebUI login code"
-            );
+            events.record(SignInMethod::LoginLink, SignInOutcome::InvalidLink, &origin);
             ServerError::DataAuthRequired(
                 "the login link is invalid, expired or already used; run `ah webui --open` again"
                     .to_string(),
             )
             .into_response()
         }
-        Err(error) => error.into_response(),
+        Err(error) => {
+            events.record(SignInMethod::LoginLink, SignInOutcome::Error, &origin);
+            error.into_response()
+        }
     };
     let headers = response.headers_mut();
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
@@ -1955,25 +2000,31 @@ mod tests {
         }
     }
 
-    #[test]
+    #[tokio::test]
     #[serial_test::parallel(env)]
-    fn a_login_code_is_single_use_and_is_not_a_session() {
+    async fn a_login_code_is_single_use_and_is_not_a_session() {
         let auth = UiAuth::new();
         let code = auth.mint(UiCredentialKind::LoginCode).expect("mint");
         assert!(
             !auth.authenticate(&code),
             "a login code is not a UI session"
         );
-        let session = auth.exchange_login_code(&code).expect("exchange").expect("redeemed");
+        let (session, info) =
+            auth.exchange_login_code(&code).await.expect("exchange").expect("redeemed");
+        assert_eq!(
+            info.method,
+            crate::webui_session::WebSessionMethod::LoginLink
+        );
+        assert!(!info.keep_signed_in, "a link session is browser-length");
         assert!(auth.authenticate(&session));
         assert_ne!(session, code);
         assert_eq!(
-            auth.exchange_login_code(&code).expect("exchange"),
+            auth.exchange_login_code(&code).await.expect("exchange"),
             None,
             "a login code is single use"
         );
         assert_eq!(
-            auth.exchange_login_code(&session).expect("exchange"),
+            auth.exchange_login_code(&session).await.expect("exchange"),
             None,
             "a session secret is not a login code"
         );
@@ -2024,14 +2075,17 @@ mod tests {
         assert!(auth.authenticate(&kept));
     }
 
-    #[test]
+    #[tokio::test]
     #[serial_test::parallel(env)]
-    fn expired_secrets_are_refused() {
+    async fn expired_secrets_are_refused() {
         let auth = UiAuth::new();
         let token = auth.insert(SecretKind::UiSession, Duration::ZERO).expect("insert");
         assert!(!auth.authenticate(&token));
         let code = auth.insert(SecretKind::LoginCode, Duration::ZERO).expect("insert");
-        assert_eq!(auth.exchange_login_code(&code).expect("exchange"), None);
+        assert_eq!(
+            auth.exchange_login_code(&code).await.expect("exchange"),
+            None
+        );
     }
 
     #[test]

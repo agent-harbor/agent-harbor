@@ -238,6 +238,29 @@ pub struct TunnelLog {
     file: OnceLock<(PathBuf, Mutex<LogFile>)>,
     /// Refusals by `(host or target, code, cause)`.
     refusals: Mutex<BTreeMap<RefusalKey, usize>>,
+    /// The records not yet handed to the session's recorder
+    /// ([`TunnelLog::drain_reported`]).
+    reported: Mutex<ReportedTunnels>,
+}
+
+/// The most opened tunnels reported to the recorder; past it only refusals
+/// are, as the file keeps only refusals past its soft limit. A long session
+/// opens a tunnel per connection.
+pub const MAX_REPORTED_OPENED_TUNNELS: u64 = 2_000;
+
+/// The most records reported to the recorder over a session; past it none
+/// are (the file and the end-of-session tally still see every request).
+pub const MAX_REPORTED_TUNNELS: u64 = 10_000;
+
+/// The tunnel records awaiting the recorder, and the bounds' counters.
+#[derive(Default)]
+struct ReportedTunnels {
+    /// The last record's number (1-based, in the order recorded).
+    seq: u64,
+    /// Opened tunnels reported so far.
+    opened: u64,
+    /// Records awaiting [`TunnelLog::drain_reported`].
+    pending: Vec<ah_rest_api_contract::llm_traffic_sources::RelayTunnelRecord>,
 }
 
 /// What the tally counts refusals by: the host (or target), the code and the
@@ -293,9 +316,56 @@ impl TunnelLog {
         self.file.get().map(|(path, _)| path.as_path())
     }
 
+    /// The records logged since the last call, for the session's recorder
+    /// (`specs/LLM-Traffic-Sources.md` § "Relay tunnel records"), numbered
+    /// in the order they were recorded.
+    pub fn drain_reported(
+        &self,
+    ) -> Vec<ah_rest_api_contract::llm_traffic_sources::RelayTunnelRecord> {
+        let mut reported = self.reported.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        std::mem::take(&mut reported.pending)
+    }
+
+    /// Keep `event` for the recorder, within the bounds
+    /// ([`MAX_REPORTED_OPENED_TUNNELS`], [`MAX_REPORTED_TUNNELS`]).
+    fn keep_for_report(&self, event: &TunnelEvent) {
+        let mut reported = self.reported.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if reported.seq >= MAX_REPORTED_TUNNELS
+            || (!event.refused() && reported.opened >= MAX_REPORTED_OPENED_TUNNELS)
+        {
+            return;
+        }
+        reported.seq += 1;
+        if !event.refused() {
+            reported.opened += 1;
+        }
+        let seq = reported.seq;
+        reported.pending.push(
+            ah_rest_api_contract::llm_traffic_sources::RelayTunnelRecord {
+                seq,
+                time: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                method: event.method.clone(),
+                target: event.target.clone(),
+                host: event.host.clone(),
+                route: event.route.as_str().to_string(),
+                outcome: if event.refused() {
+                    "refused"
+                } else {
+                    "tunnelled"
+                }
+                .to_string(),
+                status: event.status,
+                code: event.code.clone(),
+                cause: event.cause.clone(),
+                detail: event.detail.clone(),
+            },
+        );
+    }
+
     /// Record `event` (module documentation). A failed file write is logged
     /// and does not fail the request.
     pub fn record(&self, event: &TunnelEvent) {
+        self.keep_for_report(event);
         let host = event.host.as_deref().unwrap_or("");
         let code = event.code.as_deref().unwrap_or("");
         let detail = event.detail.as_deref().unwrap_or("");
@@ -499,6 +569,64 @@ fn open_private_append(path: &Path) -> std::io::Result<std::fs::File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `specs/LLM-Traffic-Sources.md` § "Relay tunnel records": every record
+    /// is kept for the recorder, numbered in order, and drained once; past
+    /// [`MAX_REPORTED_OPENED_TUNNELS`] only refusals are, and past
+    /// [`MAX_REPORTED_TUNNELS`] nothing is, while the tally still counts.
+    #[test]
+    fn tunnel_records_are_kept_for_the_recorder_within_bounds() {
+        let log = TunnelLog::default();
+        let opened =
+            TunnelEvent::new("CONNECT", "a.test:443", TunnelRoute::RemoteProxy, 200).host("a.test");
+        let refused = TunnelEvent::new("CONNECT", "b.test:443", TunnelRoute::Device, 502)
+            .host("b.test")
+            .code("remote_relay_tunnel_failed")
+            .cause("No route to host (EHOSTUNREACH)");
+        log.record(&opened);
+        log.record(&refused);
+        let drained = log.drain_reported();
+        assert_eq!(
+            drained.iter().map(|record| record.seq).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(drained[0].outcome, "tunnelled");
+        assert_eq!(drained[0].route, "remote_proxy");
+        assert_eq!(drained[1].outcome, "refused");
+        assert_eq!(
+            drained[1].code.as_deref(),
+            Some("remote_relay_tunnel_failed")
+        );
+        assert_eq!(
+            drained[1].cause.as_deref(),
+            Some("No route to host (EHOSTUNREACH)")
+        );
+        assert!(log.drain_reported().is_empty(), "drained once");
+
+        // Past the opened bound only refusals are kept, still numbered on.
+        for _ in 0..MAX_REPORTED_OPENED_TUNNELS {
+            log.record(&opened);
+        }
+        let _ = log.drain_reported();
+        log.record(&opened);
+        log.record(&refused);
+        let past = log.drain_reported();
+        assert_eq!(past.len(), 1, "an opened tunnel past the bound is not kept");
+        assert_eq!(past[0].outcome, "refused");
+        // Numbers count kept records only: the first opened tunnel plus
+        // the 1,999 the loop could still add make 2,000 opened, then the
+        // first refusal, so this refusal is the 2,002nd.
+        assert_eq!(past[0].seq, MAX_REPORTED_OPENED_TUNNELS + 2);
+
+        // Past the total bound nothing is; the tally still counts.
+        for _ in 0..MAX_REPORTED_TUNNELS {
+            log.record(&refused);
+        }
+        let _ = log.drain_reported();
+        log.record(&refused);
+        assert!(log.drain_reported().is_empty());
+        assert!(log.summary_line().is_some_and(|line| line.contains("b.test")));
+    }
 
     /// Nothing of a target but its host and port is recorded: no user
     /// information, path, query or fragment, and no control character

@@ -355,6 +355,18 @@ describe('M8 center-panel Activity ⇄ Terminal switch', () => {
     await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
   });
 
+  // PLB-AREQ7: a machine that never answers the relayed panels does not hold the page.
+  // The files and the snapshots never resolve; the header and the terminal still show.
+  it('plb_areq7_a_machine_that_never_answers_does_not_hold_the_page', async () => {
+    apiClientMock.listSessionFiles.mockReturnValue(new Promise(() => {}));
+    apiClientMock.listSessionFsSnapshots.mockReturnValue(new Promise(() => {}));
+
+    render(() => <TaskDetailsPage />);
+
+    await waitFor(() => expect(screen.queryByTestId('center-view-terminal')).not.toBeNull());
+    expect(screen.queryByTestId('task-details-header')).not.toBeNull();
+  });
+
   // TDP-AREQ11: switching Activity and Terminal shows one and hides the other;
   // nothing is recreated. The operator: "Switching between activity and
   // terminal should also be instant (hide and show DOM elements instead of

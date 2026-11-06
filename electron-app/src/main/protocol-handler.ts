@@ -15,6 +15,11 @@
  *   which the WebUI task page also serves. The id may be percent-encoded.
  * - `agent-harbor://task/<id>?tui=1` -> Navigate to task page and start the TUI
  *   follow view (TUI launch is future work; the app opens the task).
+ * - `agent-harbor://task/<id>?ide=vscode|cursor|windsurf|ask[&session=<id>]` ->
+ *   Open the session's workspace in an editor instead of the task page
+ *   (AUL-AREQ3, `open-in-editor.ts`). The link names no host or folder: the
+ *   `workspace`, `host`, `container` and `devcontainerWorkspace` that WebUIs
+ *   send are ignored.
  * - `agent-harbor://task/<id>?feedback=<feedback_id>` -> Navigate to the task
  *   page with that feedback request open (`/tasks/<id>?feedback=<feedback_id>`),
  *   the route a feedback delivery link names. The Tier-1 tray opens its
@@ -42,6 +47,8 @@
  *
  * @see https://www.electronjs.org/docs/latest/tutorial/launch-app-from-url-in-another-app
  */
+
+import { isEditorRequest, type EditorRequest } from './open-in-editor';
 
 // ============================================================================
 // Constants
@@ -159,6 +166,11 @@ export interface TaskUrlAction {
   launchTui: boolean;
   /** The feedback request to open on the task page, when given. */
   feedbackId?: string;
+  /**
+   * Set when the link asks for the session's workspace in an editor
+   * (`ide=`), which replaces the task page (AUL-AREQ3).
+   */
+  editor?: { ide: EditorRequest; sessionId: string };
 }
 
 /**
@@ -242,7 +254,9 @@ export type LinkRefusalCode =
   /** A `surface` value other than `app` or `tui`, or a repeated `surface`. */
   | 'invalid-surface'
   /** `surface=tui` together with `tui=1`. */
-  | 'surface-contradiction';
+  | 'surface-contradiction'
+  /** An `ide` value other than `vscode`, `cursor`, `windsurf` or `ask`. */
+  | 'invalid-editor';
 
 /**
  * A fail-soft notice: the link opens, but not where it asked. Never dropped:
@@ -742,6 +756,23 @@ function parseTaskUrl(parsedUrl: URL, defaultSurface: LinkSurface): ParseResult 
     );
   }
 
+  let editor: TaskUrlAction['editor'];
+  const ideParam = parsedUrl.searchParams.get('ide');
+  if (ideParam !== null) {
+    if (!isEditorRequest(ideParam)) {
+      return refuse(
+        'invalid-editor',
+        `Unknown editor "${ideParam}": expected vscode, cursor, windsurf or ask`,
+      );
+    }
+    // `session` names the session when the route id is its task; it is
+    // validated like the id and otherwise ignored.
+    const sessionParam = parsedUrl.searchParams.get('session');
+    const sessionId =
+      sessionParam !== null && isValidTaskRouteId(sessionParam) ? sessionParam : taskId;
+    editor = { ide: ideParam, sessionId };
+  }
+
   const surface = readSurfaceParam(parsedUrl.searchParams);
   if (!surface.success) {
     return surface;
@@ -760,6 +791,7 @@ function parseTaskUrl(parsedUrl: URL, defaultSurface: LinkSurface): ParseResult 
     taskId,
     launchTui,
     ...(feedbackId !== null ? { feedbackId } : {}),
+    ...(editor ? { editor } : {}),
   };
   return accept(
     action,

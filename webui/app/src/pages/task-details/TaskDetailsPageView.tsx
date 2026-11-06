@@ -43,7 +43,6 @@ import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHe
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { OpenInIdeButton } from '../../components/task-details/OpenInIdeButton';
 import { LlmTrafficButton } from '../../components/llm-traffic/LlmTrafficButton';
-import { apiClient } from '~/lib/api';
 import { SnapshotBrowser } from '../../components/task-details/SnapshotBrowser';
 import { TaskHealthChips } from '../../components/task-details/TaskHealthChips';
 import { StartingPointSummary } from '../../components/task-details/StartingPointSummary';
@@ -429,6 +428,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     sudoApprovals,
     suggestions,
     switchCenterView,
+    loadLlmTrafficAvailability,
     task,
     taskDetailsLayout,
     taskDetailsResolving,
@@ -744,7 +744,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               {sessionId => (
                 <LlmTrafficButton
                   sessionId={sessionId()}
-                  loadAvailability={id => apiClient.getLlmTrafficAvailability(id)}
+                  loadAvailability={loadLlmTrafficAvailability}
                 />
               )}
             </Present>

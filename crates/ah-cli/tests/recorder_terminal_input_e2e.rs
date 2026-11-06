@@ -58,6 +58,11 @@
 //!   (position, visibility, shape), the command palette owns it while open,
 //!   and text after a wide character stays in the agent's columns
 //!   (`specs/ah-agent-record.md` §6.0.6).
+//! * `ssh_from_a_recorded_session_is_intact`: a stand-in agent's `ssh`
+//!   (the command-trace shim preloaded, its recorder live) downloads 2 MB
+//!   intact from a private `sshd`, and an interactive `ssh -tt` answers typed
+//!   input and exits 0 (`specs/Command-Execution-Tracing.md` § "2. Fail-Open
+//!   Connection Strategy").
 //! * `real_claude_tui_accepts_keys_through_the_recorder` and
 //!   `real_codex_tui_accepts_keys_through_the_recorder`: the real Claude Code
 //!   and Codex TUIs. Each key's effect must show on the agent's screen: the
@@ -104,6 +109,10 @@ use std::{
 
 #[path = "common/private_tmux.rs"]
 mod private_tmux;
+
+// The private OpenSSH server the command-trace shim tests use.
+#[path = "../../ah-command-trace-e2e-tests/tests/support/private_sshd.rs"]
+mod private_sshd;
 
 use private_tmux::{PrivateTmux, server_command, tmux_available};
 
@@ -329,7 +338,7 @@ impl World {
         if let Some(proxy) = ah_test_paths::find_executable("llm-api-proxy") {
             vars.push(("AH_LLM_API_PROXY_BIN".into(), proxy.display().to_string()));
         }
-        if let Some(shim) = ah_test_paths::find_shared_library("ah_command_trace_shim") {
+        if let Some(shim) = command_trace_shim() {
             vars.push(("AH_CMDTRACE_SHIM_PATH".into(), shim.display().to_string()));
         }
         vars.extend(env.iter().map(|(key, value)| ((*key).to_string(), value.clone())));
@@ -361,7 +370,16 @@ impl World {
         for (key, value) in &vars {
             script.push_str(&format!("export {key}={}\n", quote(value)));
         }
+        // Nor is that session's command-trace shim, which `ah` would keep in
+        // the agent's `LD_PRELOAD` beside its own. `unset` cannot remove it:
+        // the shim is loaded into this shell (tmux inherited it from the
+        // test), and its exec hook names it again in the `LD_PRELOAD` of
+        // every program the shell starts. `env -u` can: it starts `ah` with
+        // `execvp`, whose environment no shim hook rewrites.
         let mut command = vec![
+            "env".to_string(),
+            "-u".into(),
+            "LD_PRELOAD".into(),
             quote(env!("CARGO_BIN_EXE_ah")),
             launcher.to_string(),
             "--no-sandbox".into(),
@@ -385,6 +403,15 @@ impl World {
         std::fs::write(&path, script).expect("write launch script");
         format!("bash {}", quote(&path.display().to_string()))
     }
+}
+
+/// The command-trace shim the sessions preload: the one the nextest setup
+/// script built (`AH_CMDTRACE_SHIM`, also a way to test another build), else
+/// the one in the target directory.
+fn command_trace_shim() -> Option<PathBuf> {
+    std::env::var_os("AH_CMDTRACE_SHIM")
+        .map(PathBuf::from)
+        .or_else(|| ah_test_paths::find_shared_library("ah_command_trace_shim"))
 }
 
 /// The `--ah-lite` composition's isolation flag, for the caller's HOME.
@@ -2048,4 +2075,159 @@ fn recorder_mirrors_the_agents_cursor() {
     tmux.wait_for(&mut log, "leader F10 closes the recorder", |screen| {
         screen.contains("AH-EXITED")
     });
+}
+
+/// A stand-in agent that uses `ssh` from inside the session: it downloads
+/// `$SSH_PAYLOAD` from the private server and compares it, then opens an
+/// interactive `ssh -tt` the test types into. `ah` first runs it as
+/// `--version`, which it answers at once (no version, as a probe that timed
+/// out). It records in `$SSH_LOG.shim` whether its recorder socket is live
+/// and its `LD_PRELOAD`, in a file because the screen is cleared when a
+/// session ends: without the shim under test and a live recorder the test
+/// would prove nothing.
+const SSH_AGENT: &str = r#"#!/usr/bin/env bash
+[ "$1" = --version ] && exit 0
+if [[ -S "$AH_CMDTRACE_SOCKET" ]]; then
+  printf 'RECORDER-LIVE\n%s\n' "$LD_PRELOAD" > "$SSH_LOG.shim"
+else
+  printf 'RECORDER-ABSENT %s\n%s\n' "$AH_CMDTRACE_SOCKET" "$LD_PRELOAD" > "$SSH_LOG.shim"
+fi
+if ssh -F "$SSH_CONFIG" t "cat '$SSH_PAYLOAD'" 2>"$SSH_LOG" | cmp -s - "$SSH_PAYLOAD"; then
+  echo "SSH-DOWNLOAD intact"
+else
+  echo "SSH-DOWNLOAD corrupted"
+fi
+echo "SSH-AGENT READY"
+ssh -tt -F "$SSH_CONFIG" t "exec bash --norc --noprofile -i" 2>>"$SSH_LOG"
+printf 'SSH-TT-EXITED %s\n' "$?"
+sleep 600
+"#;
+
+/// `ssh` run by an agent under the live recorder (the `--ah-lite`
+/// composition, with the command-trace shim preloaded and its recorder
+/// socket live) moves bytes intact, and an interactive `ssh -tt` takes typed
+/// input and exits cleanly. The 0.6.16 shim wrote its trace frames into
+/// ssh's TCP connection, which ssh had reclaimed descriptor 3 for: the
+/// download came back corrupted and the interactive session was dropped at
+/// its first output (`specs/Command-Execution-Tracing.md` § "2. Fail-Open
+/// Connection Strategy"; fixed by 788872cd6a). The only command-trace shim
+/// in the agent's preload must be the one under test: a shim inherited from
+/// an `ah` session the test runs in would be loaded into `ssh` as well.
+///
+/// Stand-in, and why: the agent is a script so it can run `ssh` itself; the
+/// recorder, the shim, `ssh`, `sshd` and the terminal are real. The server
+/// is private (its own keys, a free loopback port) and killed with the test.
+#[test]
+fn ssh_from_a_recorded_session_is_intact() {
+    let name = "ssh_from_a_recorded_session_is_intact";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    if let Some(missing) = private_sshd::OPENSSH_BINARIES
+        .iter()
+        .find(|binary| private_sshd::find_on_path(binary).is_none())
+    {
+        eprintln!("SKIP {name}: {missing} is not installed");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let sshd_dir = world.root.path().join("sshd");
+    std::fs::create_dir_all(&sshd_dir).expect("sshd dir");
+    let sshd = private_sshd::PrivateSshd::start(&sshd_dir);
+    // 2 MB that no transport would produce by accident.
+    let payload: Vec<u8> =
+        (0u32..2_000_000).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let payload_path = world.root.path().join("payload");
+    std::fs::write(&payload_path, &payload).expect("write payload");
+    let ssh_log = world.root.path().join("ssh.log");
+
+    let agent = world.root.path().join("ssh-agent");
+    std::fs::write(&agent, SSH_AGENT).expect("write stand-in");
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod stand-in");
+    let script = world.launch_script(
+        "claude",
+        HOST_HOME,
+        &[],
+        &[
+            ("AH_CLAUDE_BINARY", agent.display().to_string()),
+            ("SSH_CONFIG", sshd.client_config.display().to_string()),
+            ("SSH_PAYLOAD", payload_path.display().to_string()),
+            ("SSH_LOG", ssh_log.display().to_string()),
+        ],
+    );
+    let tmux = TmuxServer::start(world.root.path(), "ssh", &script);
+    let screen = tmux.wait_for(&mut log, "the stand-in's download", |screen| {
+        screen.contains("SSH-AGENT READY") || screen.contains("AH-EXITED")
+    });
+    let ssh_stderr = || std::fs::read_to_string(&ssh_log).unwrap_or_default();
+    let shim_report =
+        std::fs::read_to_string(ssh_log.with_extension("log.shim")).unwrap_or_default();
+    let mut report = shim_report.lines();
+    let recorder = report.next().unwrap_or_default();
+    let preloaded_shims: Vec<&str> = report
+        .next()
+        .unwrap_or_default()
+        .split([':', ' '])
+        .filter(|entry| entry.contains("ah_command_trace_shim"))
+        .collect();
+    let shim_under_test = command_trace_shim()
+        .expect("the command-trace shim, built")
+        .display()
+        .to_string();
+    assert!(
+        recorder == "RECORDER-LIVE"
+            && !preloaded_shims.is_empty()
+            && preloaded_shims.iter().all(|shim| *shim == shim_under_test),
+        "the stand-in agent must run under the command-trace shim under test and no other \
+         ({shim_under_test}) with a live recorder socket: {shim_report:?}; \
+         screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+    assert!(
+        screen.contains("SSH-DOWNLOAD intact"),
+        "ssh's download from inside the recorded session was not intact; screen:\n{screen}\n\
+         ssh stderr: {}\nlog: {}",
+        ssh_stderr(),
+        log.path.display()
+    );
+
+    // The remote shell is up once its prompt (`bash --norc`'s default,
+    // `bash-<version>$ `) has been drawn; type into it.
+    let screen = tmux.wait_for(&mut log, "the remote shell's prompt", |screen| {
+        screen.contains("bash-") || screen.contains("SSH-TT-EXITED")
+    });
+    assert!(
+        !screen.contains("SSH-TT-EXITED"),
+        "the interactive ssh session ended before its prompt; screen:\n{screen}\n\
+         ssh stderr: {}\nlog: {}",
+        ssh_stderr(),
+        log.path.display()
+    );
+    tmux.type_text("echo typed-$((6*7))");
+    tmux.keys(&["Enter"]);
+    let screen = tmux.wait_for(&mut log, "the remote shell's answer", |screen| {
+        screen.contains("typed-42") || screen.contains("SSH-TT-EXITED")
+    });
+    assert!(
+        screen.contains("typed-42") && !screen.contains("SSH-TT-EXITED"),
+        "the interactive ssh session did not answer typed input; screen:\n{screen}\n\
+         ssh stderr: {}\nlog: {}",
+        ssh_stderr(),
+        log.path.display()
+    );
+    tmux.type_text("exit");
+    tmux.keys(&["Enter"]);
+    let screen = tmux.wait_for(&mut log, "the interactive ssh's exit", |screen| {
+        screen.contains("SSH-TT-EXITED")
+    });
+    assert!(
+        screen.contains("SSH-TT-EXITED 0"),
+        "the interactive ssh session did not exit cleanly; screen:\n{screen}\n\
+         ssh stderr: {}\nlog: {}",
+        ssh_stderr(),
+        log.path.display()
+    );
 }
