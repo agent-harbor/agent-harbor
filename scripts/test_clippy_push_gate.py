@@ -30,6 +30,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import yaml
 
@@ -152,10 +153,42 @@ class CacheTests(unittest.TestCase):
         self.assertIsNone(cache.lookup(self.key, self.tree))
         self.assertEqual(cache.candidates(self.key), [])
 
-    def test_the_cache_keeps_a_bounded_number_of_entries(self) -> None:
+    def test_the_cache_keeps_about_200_entries_dropping_the_oldest_first(self) -> None:
+        self.assertEqual(self.gate.MAX_ENTRIES, 200)
+        names = []
         for index in range(self.gate.MAX_ENTRIES + 5):
-            self.cache.store(self.key, f"{index:040x}", self.commit)
-        self.assertLessEqual(len(self.entries()), self.gate.MAX_ENTRIES)
+            tree = f"{index:040x}"
+            self.cache.store(self.key, tree, self.commit)
+            name = self.dir / self.gate.Cache.name(self.key, tree)
+            # One second apart, oldest first, so the order does not rest on
+            # the file system's timestamp resolution.
+            os.utime(name, (1_000_000 + index, 1_000_000 + index))
+            names.append(name.name)
+        kept = {p.name for p in self.entries()}
+        self.assertEqual(len(kept), self.gate.MAX_ENTRIES)
+        self.assertEqual(kept, set(names[-self.gate.MAX_ENTRIES:]))
+
+    def test_an_entry_older_than_14_days_is_a_miss_and_is_pruned(self) -> None:
+        self.assertEqual(self.gate.MAX_AGE_SECONDS, 14 * 24 * 3600)
+        now = 2_000_000_000
+        with mock.patch.object(self.gate.time, "time", return_value=now - self.gate.MAX_AGE_SECONDS - 60):
+            self.cache.store(self.key, self.tree, self.commit)
+        with mock.patch.object(self.gate.time, "time", return_value=now - 3600):
+            self.cache.store(self.key, "8" * 40, "9" * 40)
+        with mock.patch.object(self.gate.time, "time", return_value=now):
+            self.assertIsNone(self.cache.lookup(self.key, self.tree))
+            self.assertEqual([e.commit for e in self.cache.candidates(self.key)], ["9" * 40])
+            self.assertIsNotNone(self.cache.lookup(self.key, "8" * 40))
+            self.cache.store(self.key, "a" * 40, self.commit)
+        self.assertNotIn(self.gate.Cache.name(self.key, self.tree), {p.name for p in self.entries()})
+
+    def test_an_entry_without_a_storage_time_is_a_miss(self) -> None:
+        self.cache.store(self.key, self.tree, self.commit)
+        for path in self.entries():
+            data = json.loads(path.read_text())
+            del data["stored"], data["digest"]
+            path.write_text(json.dumps({**data, "digest": self.gate._digest(self.gate._canonical(data))}))
+        self.assertIsNone(self.cache.lookup(self.key, self.tree))
 
 
 class PushGateTests(unittest.TestCase):
@@ -459,13 +492,8 @@ class PushGateTests(unittest.TestCase):
     def test_content_hidden_from_git_status_is_not_recorded(self) -> None:
         # An assume-unchanged file clippy reads differs from the tree: the
         # pass is of the file, not of the tree, and must not be reused. The
-        # `.rs` edit is there because the hook's `files` pattern skips a push
-        # that changes no Rust path at all.
-        self.commit(
-            self.us,
-            {"crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    2\n}\n", "crates/beta/src/body.in": NEEDLESS_RETURN},
-            "a lint",
-        )
+        # push changes only that non-Rust file, which a crate compiles.
+        self.commit(self.us, {"crates/beta/src/body.in": NEEDLESS_RETURN}, "a lint")
         self.git(self.us, "update-index", "--assume-unchanged", "crates/beta/src/body.in")
         self.write(self.us, "crates/beta/src/body.in", CLEAN)
         status, output, linted = self.push(lose_race=True)
@@ -478,6 +506,143 @@ class PushGateTests(unittest.TestCase):
         self.assertNotEqual(status, 0, output)
         self.assertRegex(output, LINT)
         self.assertNotIn("already passed", output)
+
+    # -- a push of a new tree, by what it changes ---------------------------
+
+    BODY = "pub fn value() -> i32 {\n    5\n}\n"
+
+    def test_a_push_changing_only_a_file_a_crate_includes_lints_only_that_crate(self) -> None:
+        # Not a `.rs` path: prek's `files` pattern once skipped the hook here.
+        self.commit(self.us, {"crates/beta/src/body.in": self.BODY}, "body")
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, {"beta"}, output)
+
+    def test_a_lint_in_a_pushed_file_a_crate_includes_blocks(self) -> None:
+        self.commit(self.us, {"crates/beta/src/body.in": NEEDLESS_RETURN}, "a lint")
+        status, output, linted = self.push()
+        self.assertNotEqual(status, 0, output)
+        self.assertRegex(output, LINT)
+        self.assertEqual(linted, {"beta"}, output)
+
+    def test_a_lint_in_a_pushed_file_outside_every_crate_blocks(self) -> None:
+        self.commit(self.us, {"shared/extra.in": EXTRA_LINT}, "a lint")
+        status, output, linted = self.push()
+        self.assertNotEqual(status, 0, output)
+        self.assertRegex(output, LINT)
+        self.assertIn("shared/extra.in", output)
+        self.assertEqual(linted, {"beta"}, output)
+
+    def test_a_narrowed_push_does_not_lint_an_unrelated_crate(self) -> None:
+        # A lint already on the remote, in a crate the push does not reach.
+        self.other_pushes({"crates/gamma/src/lib.rs": GAMMA_LINT})
+        self.git(self.us, "pull", "-q", "--rebase")
+        self.commit(self.us, {"crates/beta/src/body.in": self.BODY}, "body")
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, {"beta"}, output)
+        self.assertNotRegex(output, LINT)
+
+    def test_a_push_touching_a_rust_path_too_lints_the_whole_workspace(self) -> None:
+        self.commit(
+            self.us,
+            {"crates/beta/src/body.in": self.BODY, "crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    2\n}\n"},
+            "both",
+        )
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, ALL, output)
+
+    def test_a_narrowed_push_from_an_unrecorded_tip_is_not_recorded(self) -> None:
+        self.commit(self.us, {"crates/beta/src/body.in": self.BODY}, "body")
+        status, output, linted = self.push(lose_race=True)
+        self.assertNotEqual(status, 0, output)
+        self.assertEqual(linted, {"beta"}, output)
+        self.assertIn("not recorded", output)
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertNotIn("already passed", output)
+        self.assertEqual(linted, {"beta"}, output)
+
+    def test_a_narrowed_push_from_a_recorded_tip_is_recorded(self) -> None:
+        # Our first push passes the whole lint and lands: the remote tip's
+        # tree is then a recorded pass.
+        self.commit(self.us, {"crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    2\n}\n"}, "our change")
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, ALL, output)
+        self.git(self.us, "fetch", "-q", "origin")
+        self.commit(self.us, {"crates/beta/src/body.in": self.BODY}, "body")
+        status, output, linted = self.push(lose_race=True)
+        self.assertNotEqual(status, 0, output)
+        self.assertEqual(linted, {"beta"}, output)
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, set(), output)
+        self.assertIn("already passed", output)
+
+    def test_a_push_removing_only_a_source_another_crate_includes_blocks(self) -> None:
+        # prek passes no deleted path to a hook, so a pattern on file names
+        # alone never sees this push.
+        self.git(self.us, "rm", "-q", "crates/alpha/src/notes.rs")
+        self.git(self.us, "commit", "-q", "-m", "drop the notes")
+        status, output, linted = self.push()
+        self.assertNotEqual(status, 0, output)
+        self.assertIn("notes.rs", output)
+        self.assertIn("beta", linted, output)
+
+    def test_a_push_changing_no_file_a_crate_compiles_lints_nothing(self) -> None:
+        self.commit(self.us, {"docs/notes.md": "notes\n"}, "docs")
+        # The working tree is not what is pushed; that does not matter when
+        # the push itself changes nothing clippy reads.
+        self.write(self.us, "crates/gamma/src/lib.rs", GAMMA_LINT)
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, set(), output)
+        self.assertIn("nothing to lint", output)
+        # Nothing was checked, so nothing is recorded as passed.
+        cache = self.cache_dir()
+        self.assertEqual(sorted(cache.iterdir()) if cache.exists() else [], [], output)
+
+    def test_a_push_of_a_ref_other_than_head_is_not_read_as_reaching_nothing(self) -> None:
+        # The pushed `beta` includes shared/extra.in; the checked-out one does
+        # not, so the working tree's crates cannot say what the push reaches,
+        # and the push must not be read as reaching nothing. (The hook lints
+        # the working tree, so the lint itself shows only from a checkout of
+        # the pushed commit.)
+        self.git(self.us, "branch", "elsewhere", "origin/agents")
+        self.commit(self.us, {"shared/extra.in": EXTRA_LINT}, "a lint")
+        self.git(self.us, "checkout", "-q", "elsewhere")
+        self.commit(self.us, {"crates/beta/src/lib.rs": 'include!("body.in");\n'}, "no extra")
+        self.pushes += 1
+        env = {**self.env, "CARGO_TARGET_DIR": str(self.tmp / f"target-{self.pushes}")}
+        result = self.sh(self.us, "git", "push", "origin", "agents:refs/heads/agents", check=False, env=env)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertNotIn("nothing to lint", output)
+        self.assertIn("are not the pushed commit's", output)
+        self.assertEqual(set(CHECKING.findall(output)), ALL, output)
+
+    def test_a_clippy_toml_above_the_crates_lints_the_crates_below_it(self) -> None:
+        # Clippy reads the nearest clippy.toml at or above a crate's manifest.
+        self.commit(self.us, {"crates/clippy.toml": "not-a-clippy-option = 1\n"}, "a broken configuration")
+        status, output, linted = self.push()
+        self.assertNotEqual(status, 0, output)
+        self.assertIn("crates/clippy.toml", output)
+        self.assertNotIn("nothing to lint", output)
+
+    def test_a_change_to_a_file_a_crate_includes_through_a_symlink_lints_it(self) -> None:
+        os.remove(self.us / "shared/extra.in")
+        self.write(self.us, "shared/data/real.in", EXTRA)
+        os.symlink("data/real.in", self.us / "shared/extra.in")
+        self.git(self.us, "add", "-A")
+        self.git(self.us, "commit", "-q", "-m", "a link")
+        self.git(self.us, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/agents")
+        self.commit(self.us, {"shared/data/real.in": EXTRA_LINT}, "a lint behind the link")
+        status, output, linted = self.push()
+        self.assertNotEqual(status, 0, output)
+        self.assertRegex(output, LINT)
+        self.assertIn("beta", linted, output)
 
     def test_an_incoming_clippy_toml_lints_the_whole_workspace(self) -> None:
         self.change_ours_and_lose_the_race()
