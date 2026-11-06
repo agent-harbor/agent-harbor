@@ -225,7 +225,7 @@ of each direct session for this.
   `executor.recovered` transitions are derived by the fleet monitor
   ([Fleet-Monitoring.md](Fleet-Monitoring.md) § Events, D16): the transition is the
   moment the "last heard" of that device crosses the threshold below, in either
-  direction. The threshold is the presence threshold defined under FOBS-AREQ11: a
+  direction. The threshold is the `degraded` threshold defined under FOBS-AREQ11: a
   count of missed heartbeats, applied to the device's "last heard" age. The fleet
   monitor adds none of its own where this one exists.
 - _Rationale:_ a healthy quiet session re-registers rarely, so its last
@@ -238,34 +238,31 @@ of each direct session for this.
 ☐ Planned. Operator decision, 2026-11-04 (D12).
 
 `GET /api/v1/executors` reports, as `health`, the presence state the hub
-holds for each executor (`available`, `degraded`, `offline`, …), and
+holds for each executor (`available`, `stale`, `degraded`, `lost`, …), and
 `healthy=true` matches `available` only. Each executor also carries
-`lastHeartbeatAt` and `connectedAt`.
+`lastHeartbeatAt` and `connectedAt`. The states, and the missed-heartbeat counts
+that separate them, are those of
+[Executor-Enrollment.md](Executor-Enrollment.md) § 6.7.1, which is the one
+presence state machine; this requirement adds no states of its own.
 
-- The transition into and out of `offline` is the source of the fleet monitor's
-  `executor.unreachable` and `executor.recovered` for an enrolled executor
+- Entering `degraded` (3 missed heartbeats by default) is the source of the fleet
+  monitor's `executor.unreachable` for an enrolled executor, and leaving it is the
+  source of `executor.recovered`
   ([Fleet-Monitoring.md](Fleet-Monitoring.md) § Events, D16), so the two notions of an
-  executor being gone cannot disagree.
-- **The presence threshold is counted in missed heartbeats, not seconds.** An
-  executor reads `stale` after 1 missed heartbeat and `offline` after 3 consecutive
-  missed heartbeats, each at the executor's configured heartbeat interval. Both counts
-  are fleet-wide hub settings kept next to the interval: `stale_after_missed` (default
-  1. and `offline_after_missed` (default 3). `stale` is a display state for `ah hubs`
-     and `GET /api/v1/executors` and raises no monitor event; only `offline` does. The same
-     counts apply to FOBS-AREQ10 for a direct daemon, as the age of its "last heard"
-     divided by the heartbeat interval of its reverse stream. _Example:_ at the 5 s default
-     interval of [Executor-Enrollment.md](Executor-Enrollment.md) § 6.7 the derived
-     defaults are `stale` after 5 s and `offline` after 15 s; at a 30 s interval they are
-     30 s and 90 s. _This is a manager decision (relayed 2026-11-06), not an operator
-     one, and the operator can override both counts._
-- _Open conflict:_ the presence state machine of Executor-Enrollment.md § 6.7.1 names
-  `Degraded` at 3 missed heartbeats and `Lost` at 6, with no `stale` or `offline`
-  state. Until that section is reconciled, `offline` here is read as `Degraded`
-  entry (3 missed), so `executor.unreachable` is raised before the executor is
-  `Lost` and its `reattach_window` has run.
+  executor being gone cannot disagree. `stale` (1 missed heartbeat) is a display state
+  for `ah hubs` and `GET /api/v1/executors` and raises nothing; `lost` (6 missed
+  heartbeats) starts the `reattach_window` and raises no further event.
+- **The thresholds are counted in missed heartbeats, not seconds**, at the executor's
+  configured heartbeat interval: `stale_after_missed` 1, `degraded_after_missed` 3 and
+  `lost_after_missed` 6, fleet-wide hub settings kept next to the interval. At the 5 s
+  default interval that is 5 s, 15 s and 30 s; at a 30 s interval, 30 s, 90 s and 180 s.
+  _This is a manager decision (relayed 2026-11-06), not an operator one, and the
+  operator can override the counts._ The same `degraded_after_missed` count applies to
+  FOBS-AREQ10 for a direct daemon, as the age of its "last heard" divided by the
+  heartbeat interval of its reverse stream.
 - _Rationale:_ every executor reads `healthy` today, so the filter filters
   nothing.
-- _Observed:_ an executor whose heartbeats stopped reads `offline`.
+- _Observed:_ an executor whose heartbeats stopped reads `degraded`, then `lost`.
 
 ### FOBS-AREQ12: A connection attempt that gets no answer ends
 
