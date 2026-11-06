@@ -2468,19 +2468,11 @@ async fn advertised_features(
     // Batch K2c-1: a guest-mode host still reports `bare` (it reports `guest`
     // only from K2c-2, once its runtime is ready), and withdraws what it does
     // not serve yet.
+    //
+    // This executor also understands `EndSession` (D8), so the gateway
+    // delivers it the end of every session placed here (`sessions.end`).
     let (session_runtime, _) = crate::server::guest_sessions::config::configured();
-    if session_runtime.is_guest() {
-        crate::server::guest_sessions::withdraw_guest_unsupported_features(&mut features);
-    }
-    let session_shape = crate::server::guest_sessions::advertised_session_shape(None).to_feature();
-    features.retain(|f| f.name != session_shape.name);
-    features.push(session_shape);
-    // This executor understands `EndSession` (D8), so the gateway delivers it
-    // the end of every session placed here. A protocol capability, appended
-    // after the manifest merge like the shape.
-    let session_end = session_end_feature();
-    features.retain(|f| f.name != session_end.name);
-    features.push(session_end);
+    crate::server::guest_sessions::apply_session_runtime_to_hello(&mut features, &session_runtime);
     features
 }
 

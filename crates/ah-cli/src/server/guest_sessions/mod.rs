@@ -79,6 +79,10 @@ use self::transport::{GUEST_CALL_TIMEOUT, GuestTransport};
 use crate::server::pull_rpc_dispatcher::{ExecuteAgentRequest, LocalServices};
 use crate::server::recording_credentials::GuestRecordingTokenIssuer;
 
+/// How soon a recording-token push that failed (the hub unreachable, the
+/// guest busy) is tried again.
+const REFRESH_RETRY: Duration = Duration::from_secs(60);
+
 /// Where a guest-mode host serves a request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GuestRoute {
@@ -151,6 +155,31 @@ pub fn withdraw_guest_unsupported_features(
         feature.name.as_str() != ah_executor_control_proto::OPERATION_PROGRAM_FEATURE
             && feature.name.as_str() != ah_executor_control_proto::SESSION_RESUME_FEATURE
     });
+}
+
+/// Apply this host's session runtime to the features its `Hello` advertises
+/// (Executor-Enrollment §6.8), after the manifest merge so a manifest cannot
+/// override any of it:
+///
+/// - a guest-mode host (configured or misconfigured) withdraws what it does
+///   not serve yet ([`withdraw_guest_unsupported_features`]);
+/// - `session.shape` is [`advertised_session_shape`] (`bare` until K2c-2),
+///   whatever a manifest said;
+/// - `sessions.end`: every daemon understands `EndSession` (D8), so a
+///   guest-mode host is always told when its sessions end.
+pub fn apply_session_runtime_to_hello(
+    features: &mut Vec<ah_domain_types::executor_features::FeatureDescriptor>,
+    runtime: &config::SessionRuntime,
+) {
+    if runtime.is_guest() {
+        withdraw_guest_unsupported_features(features);
+    }
+    let session_shape = advertised_session_shape(None).to_feature();
+    features.retain(|f| f.name != session_shape.name);
+    features.push(session_shape);
+    let session_end = crate::server::enrollment_pool::session_end_feature();
+    features.retain(|f| f.name != session_end.name);
+    features.push(session_end);
 }
 
 /// Where a session's guest starts from.
@@ -296,6 +325,8 @@ pub struct GuestSessionServices {
     options: GuestSessionOptions,
     readiness: GuestReadiness,
     guests: tokio::sync::Mutex<HashMap<String, Arc<GuestEntry>>>,
+    /// Per-session launch locks ([`Self::launch_lock`]).
+    launches: std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl GuestSessionServices {
@@ -327,6 +358,7 @@ impl GuestSessionServices {
             options,
             readiness,
             guests: tokio::sync::Mutex::new(HashMap::new()),
+            launches: std::sync::Mutex::new(HashMap::new()),
         });
         router.adopt_or_reap().await;
         let weak = Arc::downgrade(&router);
@@ -385,7 +417,9 @@ impl GuestSessionServices {
                     transport,
                     refresher: std::sync::Mutex::new(None),
                 });
-                self.start_refresher(&entry);
+                // How old the guest's token is, the previous daemon knew: a
+                // fresh one goes in now rather than an interval from now.
+                self.start_refresher(&entry, true);
                 self.guests.lock().await.insert(entry.handle.session_id.clone(), entry);
             } else {
                 info!(component = "guest-sessions", session_id = %handle.session_id, "destroying a guest left by a previous daemon");
@@ -404,6 +438,10 @@ impl GuestSessionServices {
         session_id: &str,
         reason: &str,
     ) -> Result<(), PullRpcError> {
+        // A launch of this session's guest still in progress finishes first,
+        // so its guest is not left behind the teardown.
+        let launch = self.launch_lock(session_id);
+        let _launching = launch.lock().await;
         let Some(entry) = self.guests.lock().await.remove(session_id) else {
             return Ok(());
         };
@@ -417,11 +455,32 @@ impl GuestSessionServices {
         let _ = entry.transport.call(&GuestRequest::Shutdown, Duration::from_secs(10)).await;
         entry.transport.close().await;
         if let Some(provisioner) = self.options.provisioner.as_ref() {
-            provisioner.teardown(&entry.handle).await.map_err(|error| {
-                PullRpcError::internal(format!("destroying the guest: {error}"))
-            })?;
+            if let Err(error) = provisioner.teardown(&entry.handle).await {
+                // Keep the guest on the books: a redelivered `EndSession` or
+                // the deadline sweep tries again. Dropping it here would leave
+                // a VM nothing ever destroys before the daemon restarts.
+                self.guests.lock().await.entry(session_id.to_string()).or_insert(entry);
+                return Err(PullRpcError::internal(format!(
+                    "destroying the guest: {error}"
+                )));
+            }
         }
         Ok(())
+    }
+
+    /// The lock that serializes the launch and the teardown of
+    /// `session_id`'s guest. Two launches of one session must never both
+    /// provision: they would share one VM directory, and the loser's cleanup
+    /// would destroy the winner's guest. A lock is kept for the life of the
+    /// router (a few bytes per session): dropping one while a caller still
+    /// waits on it would let the next caller take a fresh one beside it.
+    fn launch_lock(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.launches
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session_id.to_string())
+            .or_default()
+            .clone()
     }
 
     /// Destroy every guest past its deadline (D5, the backstop of D8).
@@ -443,22 +502,31 @@ impl GuestSessionServices {
         expired.len()
     }
 
-    fn start_refresher(&self, entry: &Arc<GuestEntry>) {
+    /// Push a fresh recording-upload token into `entry`'s guest every
+    /// interval (D7): the guest holds no identity to ask with, and a token
+    /// lives an hour. The first push is an interval after a launch (the
+    /// bundle carried a fresh token), and immediately (`push_now`) for a guest
+    /// re-adopted after a restart, whose token's age is unknown.
+    fn start_refresher(&self, entry: &Arc<GuestEntry>, push_now: bool) {
         let Some(issuer) = self.options.recording_tokens.clone() else {
             return;
         };
         let interval = self.options.config.recording_refresh_interval;
         let weak_entry = Arc::downgrade(entry);
         let task = tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(interval);
-            ticker.tick().await;
+            let first = if push_now {
+                tokio::time::Instant::now()
+            } else {
+                tokio::time::Instant::now() + interval
+            };
+            let mut ticker = tokio::time::interval_at(first, interval);
             loop {
                 ticker.tick().await;
                 let Some(entry) = weak_entry.upgrade() else {
                     return;
                 };
                 let session_id = entry.handle.session_id.clone();
-                match issuer.issue(&session_id).await {
+                let pushed = match issuer.issue(&session_id).await {
                     Ok(token) => match entry
                         .transport
                         .call(
@@ -467,14 +535,21 @@ impl GuestSessionServices {
                         )
                         .await
                     {
-                        Ok(GuestReply::Ack) => {}
+                        Ok(GuestReply::Ack) => true,
                         other => {
-                            warn!(component = "guest-sessions", session_id = %session_id, outcome = ?other, "the guest did not take a refreshed recording token")
+                            warn!(component = "guest-sessions", session_id = %session_id, outcome = ?other, "the guest did not take a refreshed recording token");
+                            false
                         }
                     },
                     Err(error) => {
-                        warn!(component = "guest-sessions", session_id = %session_id, %error, "the hub issued no refreshed recording token for the guest")
+                        warn!(component = "guest-sessions", session_id = %session_id, %error, "the hub issued no refreshed recording token for the guest");
+                        false
                     }
+                };
+                // A failed push is retried soon, not an interval later: by
+                // then the guest's token (an hour's) would have expired.
+                if !pushed {
+                    ticker.reset_after(REFRESH_RETRY.min(interval));
                 }
             }
         });
@@ -508,6 +583,8 @@ impl GuestSessionServices {
         request: &ExecuteAgentRequest<'_>,
     ) -> Result<Arc<GuestEntry>, PullRpcError> {
         let provisioner = self.provisioner()?.clone();
+        let launch = self.launch_lock(session_id);
+        let _launching = launch.lock().await;
         if let Some(existing) = self.guests.lock().await.get(session_id).cloned() {
             return Ok(existing);
         }
@@ -543,14 +620,8 @@ impl GuestSessionServices {
                 return Err(refused);
             }
         }
-        self.start_refresher(&entry);
-        let mut guests = self.guests.lock().await;
-        if let Some(raced) = guests.get(session_id).cloned() {
-            drop(guests);
-            let _ = provisioner.teardown(&entry.handle).await;
-            return Ok(raced);
-        }
-        guests.insert(session_id.to_string(), entry.clone());
+        self.start_refresher(&entry, false);
+        self.guests.lock().await.insert(session_id.to_string(), entry.clone());
         Ok(entry)
     }
 
@@ -975,5 +1046,95 @@ impl LocalServices for GuestSessionServices {
     /// The session ended on the server (D8): destroy its guest.
     async fn end_session(&self, session_id: &str) -> Result<(), PullRpcError> {
         self.teardown_session(session_id, "the server ended the session").await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ah_domain_types::executor_features::{
+        FeatureDescriptor, FeatureHealth, FeatureName, FeatureScope,
+    };
+    use config::SessionRuntime;
+
+    fn feature(name: &str, attributes: &[(&str, &str)]) -> FeatureDescriptor {
+        FeatureDescriptor {
+            name: FeatureName::new(name).expect("a feature name"),
+            version: "1.0.0".to_string(),
+            attributes: attributes
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), serde_json::json!(value)))
+                .collect(),
+            scope: FeatureScope::SystemWide,
+            health: FeatureHealth::Available,
+        }
+    }
+
+    fn names(features: &[FeatureDescriptor]) -> Vec<&str> {
+        let mut names: Vec<&str> = features.iter().map(|f| f.name.as_str()).collect();
+        names.sort_unstable();
+        names
+    }
+
+    /// What a manifest-merged inventory looks like before the runtime is
+    /// applied, including a manifest that claims a guest shape.
+    fn merged() -> Vec<FeatureDescriptor> {
+        vec![
+            feature(ah_executor_control_proto::OPERATION_PROGRAM_FEATURE, &[]),
+            feature(ah_executor_control_proto::SESSION_RESUME_FEATURE, &[]),
+            feature(ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE, &[]),
+            feature("session.shape", &[("shape", "guest")]),
+        ]
+    }
+
+    fn shape(features: &[FeatureDescriptor]) -> FeatureDescriptor {
+        let shapes: Vec<&FeatureDescriptor> =
+            features.iter().filter(|f| f.name.as_str() == "session.shape").collect();
+        assert_eq!(shapes.len(), 1, "exactly one session.shape");
+        shapes[0].clone()
+    }
+
+    /// Batch K2c-1: a host-mode `Hello` keeps everything it advertised and
+    /// gains only `sessions.end`; a guest-mode one (configured or
+    /// misconfigured) withdraws what it cannot serve yet. Both report `bare`
+    /// whatever a manifest claims, and both advertise `sessions.end`, so a
+    /// guest-mode host is always told when its sessions end.
+    #[test]
+    fn the_session_runtime_shapes_the_hello() {
+        let bare = advertised_session_shape(None).to_feature();
+
+        let mut host = merged();
+        apply_session_runtime_to_hello(&mut host, &SessionRuntime::Host);
+        assert_eq!(
+            names(&host),
+            vec![
+                ah_executor_control_proto::OPERATION_PROGRAM_FEATURE,
+                ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE,
+                "session.shape",
+                ah_executor_control_proto::SESSION_RESUME_FEATURE,
+                ah_executor_control_proto::SESSION_END_FEATURE,
+            ]
+            .into_iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>()
+        );
+        assert_eq!(shape(&host), bare);
+
+        for runtime in [
+            SessionRuntime::Guest,
+            SessionRuntime::Misconfigured("enrollment.session-runtime is \"gues\"".to_string()),
+        ] {
+            let mut guest = merged();
+            apply_session_runtime_to_hello(&mut guest, &runtime);
+            let mut expected = vec![
+                ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE,
+                "session.shape",
+                ah_executor_control_proto::SESSION_END_FEATURE,
+            ];
+            expected.sort_unstable();
+            assert_eq!(names(&guest), expected, "{runtime:?}");
+            assert_eq!(shape(&guest), bare, "{runtime:?}: reports bare");
+        }
     }
 }

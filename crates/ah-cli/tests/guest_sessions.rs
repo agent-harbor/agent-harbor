@@ -31,8 +31,9 @@ use ah_cli::server::guest_sessions::{
 };
 use ah_cli::server::pull_rpc_dispatcher::{ExecuteAgentRequest, LocalServices, dispatch};
 use ah_executor_control_proto::guest::{
-    GUEST_PROTOCOL_VERSION, GUEST_RUNTIME_UNAVAILABLE_CODE, GUEST_SESSION_NOT_FOUND_CODE,
-    GUEST_SESSION_UNSUPPORTED_CODE, GuestReply, GuestRequest, GuestStatus, SessionBundle,
+    GUEST_PROTOCOL_MISMATCH_CODE, GUEST_PROTOCOL_VERSION, GUEST_RUNTIME_UNAVAILABLE_CODE,
+    GUEST_SESSION_NOT_FOUND_CODE, GUEST_SESSION_UNSUPPORTED_CODE, GuestRecordingToken, GuestReply,
+    GuestRequest, GuestStatus, SessionBundle,
 };
 use ah_executor_control_proto::*;
 use async_trait::async_trait;
@@ -749,4 +750,664 @@ fn feature(name: &str) -> ah_domain_types::executor_features::FeatureDescriptor 
         scope: FeatureScope::SystemWide,
         health: FeatureHealth::Available,
     }
+}
+
+/// A guest whose runner speaks another protocol version.
+struct OtherVersionGuest {
+    seen: Arc<Mutex<Seen>>,
+}
+
+#[async_trait]
+impl GuestTransport for OtherVersionGuest {
+    async fn call(
+        &self,
+        request: &GuestRequest,
+        _: Duration,
+    ) -> Result<GuestReply, GuestTransportError> {
+        self.seen.lock().unwrap().requests.push(request.clone());
+        Ok(match request {
+            GuestRequest::Hello { .. } => GuestReply::Hello {
+                protocol: GUEST_PROTOCOL_VERSION + 1,
+                ah_version: "from-the-future".to_string(),
+            },
+            _ => GuestReply::Ack,
+        })
+    }
+
+    async fn install_bundle(
+        &self,
+        bundle: &SessionBundle,
+    ) -> Result<GuestReply, GuestTransportError> {
+        self.seen.lock().unwrap().bundles.push(bundle.clone());
+        Ok(GuestReply::Ack)
+    }
+
+    async fn start_runner(&self) -> Result<GuestReply, GuestTransportError> {
+        Ok(GuestReply::Ack)
+    }
+}
+
+struct OtherVersionFactory(Arc<Mutex<Seen>>);
+
+impl GuestTransportFactory for OtherVersionFactory {
+    fn transport_for(
+        &self,
+        _: &ah_cli::server::guest_sessions::provisioner::GuestHandle,
+    ) -> Arc<dyn GuestTransport> {
+        Arc::new(OtherVersionGuest {
+            seen: self.0.clone(),
+        })
+    }
+}
+
+/// Review of K2c-1: the version handshake, end to end through the dispatcher
+/// and the router (the unit test only covers `check_protocol`). A guest that
+/// answers the `Hello` with another protocol version is refused before it is
+/// sent anything else: no bundle (so no credential), no runner, no forwarded
+/// run; the guest is destroyed and the session has no guest afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_on_another_protocol_version_is_refused_at_the_router() {
+    let mut log = FailureLog::new("guest-sessions", "protocol-version-at-router");
+    let guests = tempfile::tempdir().expect("guests");
+    let provisioner = FakeGuestProvisioner::local(guests.path(), env!("CARGO_BIN_EXE_ah"));
+    let guest_dir = provisioner.guest_dir(SESSION);
+    let workspace = provisioner.layout(SESSION).workspaces().join("repo");
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let mut options = GuestSessionOptions::without_runtime(GuestRuntimeConfig::default());
+    options.provisioner = Some(Arc::new(provisioner));
+    options.transports = Arc::new(OtherVersionFactory(seen.clone()));
+    options.host = Arc::new(Tripwire::default());
+    let guest_router = GuestSessionServices::start(options).await;
+    let services = RetainingLocalServices::new(
+        guest_router.clone(),
+        Arc::new(AgentResultRetention::new(RetentionPolicy::default())),
+    );
+    let response = dispatch(
+        &services,
+        PullRpcRequest::ExecuteAgent {
+            session_id: Some(SESSION.to_string()),
+            agent: "sh".to_string(),
+            prompt: Some("true".to_string()),
+            cwd: Some(workspace.display().to_string()),
+            model: None,
+            acp_agent_cmd: None,
+            non_interactive: true,
+            fs_snapshots: None,
+            credential_files: Vec::new(),
+            credential_env: vec![AgentCredentialEnv {
+                name: "AH_SDK_TOKEN".to_string(),
+                value: "must-not-reach-the-guest".to_string(),
+            }],
+            credential_reference: None,
+            credential_projection: None,
+            output_files: Vec::new(),
+            prompt_snapshot: None,
+        },
+    )
+    .await;
+    let requests = seen.lock().unwrap().requests.clone();
+    log.note(&format!("response: {response:?}\nguest saw: {requests:?}"));
+    assert!(
+        matches!(&response, PullRpcResponse::Error(e) if e.code == GUEST_PROTOCOL_MISMATCH_CODE),
+        "{response:?}; log: {}",
+        log.path().display()
+    );
+    assert!(
+        matches!(requests.as_slice(), [GuestRequest::Hello { .. }]),
+        "the handshake is the only exchange: {requests:?}"
+    );
+    assert!(
+        seen.lock().unwrap().bundles.is_empty(),
+        "no bundle (no credential) went to a guest on another protocol"
+    );
+    assert!(!guest_dir.exists(), "the guest was destroyed");
+    assert!(guest_router.live_sessions().await.is_empty());
+    let after = dispatch(
+        &services,
+        PullRpcRequest::GetSessionDiff {
+            session_id: SESSION.to_string(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&after, PullRpcResponse::Error(e) if e.code == GUEST_SESSION_NOT_FOUND_CODE),
+        "{after:?}"
+    );
+}
+
+/// A guest whose `Status` answer the test chooses per session: what a daemon
+/// that restarted finds when it asks the guests a previous run left.
+struct StatusGuest {
+    session_id: String,
+    serving: bool,
+    seen: Arc<Mutex<Seen>>,
+}
+
+#[async_trait]
+impl GuestTransport for StatusGuest {
+    async fn call(
+        &self,
+        request: &GuestRequest,
+        _: Duration,
+    ) -> Result<GuestReply, GuestTransportError> {
+        self.seen.lock().unwrap().requests.push(request.clone());
+        Ok(match request {
+            GuestRequest::Status => GuestReply::Status(GuestStatus {
+                session_id: Some(self.session_id.clone()),
+                serving: self.serving,
+                recording_token_expires_at: None,
+            }),
+            GuestRequest::Rpc(rpc) => GuestReply::Rpc(PullRpcResponse::Error(PullRpcError {
+                code: "served_by_the_guest".to_string(),
+                message: format!("{} in {}", rpc.method_name(), self.session_id),
+            })),
+            _ => GuestReply::Ack,
+        })
+    }
+
+    async fn install_bundle(&self, _: &SessionBundle) -> Result<GuestReply, GuestTransportError> {
+        Ok(GuestReply::Ack)
+    }
+
+    async fn start_runner(&self) -> Result<GuestReply, GuestTransportError> {
+        Ok(GuestReply::Ack)
+    }
+}
+
+/// `serving` per session; a session absent from it answers as another one.
+struct StatusFactory {
+    serving: std::collections::HashMap<String, bool>,
+    seen: Arc<Mutex<Seen>>,
+}
+
+impl GuestTransportFactory for StatusFactory {
+    fn transport_for(
+        &self,
+        handle: &ah_cli::server::guest_sessions::provisioner::GuestHandle,
+    ) -> Arc<dyn GuestTransport> {
+        let (session_id, serving) = match self.serving.get(&handle.session_id) {
+            Some(serving) => (handle.session_id.clone(), *serving),
+            None => ("another-session".to_string(), true),
+        };
+        Arc::new(StatusGuest {
+            session_id,
+            serving,
+            seen: self.seen.clone(),
+        })
+    }
+}
+
+fn guest_spec(
+    provisioner: &FakeGuestProvisioner,
+    session_id: &str,
+    deadline_unix: i64,
+) -> ah_cli::server::guest_sessions::provisioner::GuestSpec {
+    use ah_cli::server::guest_sessions::provisioner::{
+        GuestSpec, StartingPoint, StartingPointImage, StartingPointLayer,
+    };
+    GuestSpec {
+        session_id: session_id.to_string(),
+        starting_point: StartingPoint {
+            image: StartingPointImage {
+                layer: StartingPointLayer::AhBase,
+                reference: String::new(),
+            },
+            workspace_path: provisioner.layout(session_id).workspaces().join("repo"),
+            delta: None,
+        },
+        deadline_unix,
+    }
+}
+
+/// Review of K2c-1: a daemon that restarts re-adopts every guest its previous
+/// run left that is within its deadline and still serves its own session,
+/// and destroys every other one: one past its deadline, one whose runner is
+/// not serving, and one that answers for another session. Only the adopted
+/// guest is served afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_restarted_daemon_adopts_live_guests_and_destroys_the_rest() {
+    use ah_cli::server::guest_sessions::provisioner::GuestProvisioner as _;
+    let mut log = FailureLog::new("guest-sessions", "adopt-or-reap");
+    let guests = tempfile::tempdir().expect("guests");
+    let provisioner = FakeGuestProvisioner::local(guests.path(), env!("CARGO_BIN_EXE_ah"));
+    let now = chrono::Utc::now().timestamp();
+    let later = now + 3600;
+    // What the previous daemon left.
+    for (session_id, deadline) in [
+        ("adopted", later),
+        ("expired", now - 1),
+        ("not-serving", later),
+        ("impostor", later),
+    ] {
+        provisioner
+            .provision(&guest_spec(&provisioner, session_id, deadline))
+            .await
+            .expect("a guest the previous daemon left");
+    }
+    let dirs: Vec<(&str, std::path::PathBuf)> = ["adopted", "expired", "not-serving", "impostor"]
+        .into_iter()
+        .map(|session_id| (session_id, provisioner.guest_dir(session_id)))
+        .collect();
+    let provisioner = Arc::new(provisioner);
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let mut options = GuestSessionOptions::without_runtime(GuestRuntimeConfig::default());
+    options.provisioner = Some(provisioner.clone());
+    options.transports = Arc::new(StatusFactory {
+        serving: [
+            ("adopted".to_string(), true),
+            ("expired".to_string(), true),
+            ("not-serving".to_string(), false),
+        ]
+        .into_iter()
+        .collect(),
+        seen: seen.clone(),
+    });
+    options.host = Arc::new(Tripwire::default());
+    let issuer = Arc::new(CountingIssuer::default());
+    options.recording_tokens = Some(issuer.clone());
+    let guest_router = GuestSessionServices::start(options).await;
+    // The adopted guest's token is of unknown age: a fresh one goes in at
+    // once, not an interval later.
+    let pushed = || {
+        seen.lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|request| matches!(request, GuestRequest::RefreshRecordingToken(_)))
+            .count()
+    };
+    for _ in 0..100 {
+        if pushed() > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(pushed(), 1, "a fresh token for the adopted guest only");
+    assert_eq!(
+        issuer
+            .issued
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(session_id, _)| session_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["adopted"]
+    );
+    log.note(&format!(
+        "live: {:?}; guest saw: {:?}",
+        guest_router.live_sessions().await,
+        seen.lock().unwrap().requests
+    ));
+    assert_eq!(
+        guest_router.live_sessions().await,
+        vec!["adopted".to_string()],
+        "log: {}",
+        log.path().display()
+    );
+    for (session_id, dir) in &dirs {
+        assert_eq!(
+            dir.exists(),
+            *session_id == "adopted",
+            "{session_id}: only the live guest is kept; log: {}",
+            log.path().display()
+        );
+    }
+    assert_eq!(provisioner.list().await.len(), 1);
+
+    let services = RetainingLocalServices::new(
+        guest_router.clone(),
+        Arc::new(AgentResultRetention::new(RetentionPolicy::default())),
+    );
+    let served = dispatch(
+        &services,
+        PullRpcRequest::GetSessionDiff {
+            session_id: "adopted".to_string(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(&served, PullRpcResponse::Error(e) if e.code == "served_by_the_guest" && e.message.ends_with("in adopted")),
+        "{served:?}"
+    );
+    for gone in ["expired", "not-serving", "impostor"] {
+        let refused = dispatch(
+            &services,
+            PullRpcRequest::GetSessionDiff {
+                session_id: gone.to_string(),
+            },
+        )
+        .await;
+        assert!(
+            matches!(&refused, PullRpcResponse::Error(e) if e.code == GUEST_SESSION_NOT_FOUND_CODE),
+            "{gone}: {refused:?}"
+        );
+    }
+}
+
+/// Issues numbered tokens and records when (on Tokio's clock) it was asked.
+/// The calls numbered in `refuse` (1-based) are refused, as a hub that cannot
+/// be reached would.
+#[derive(Default)]
+struct CountingIssuer {
+    issued: Mutex<Vec<(String, tokio::time::Instant)>>,
+    refuse: Vec<usize>,
+}
+
+#[async_trait]
+impl ah_cli::server::recording_credentials::GuestRecordingTokenIssuer for CountingIssuer {
+    async fn issue(&self, session_id: &str) -> Result<GuestRecordingToken, String> {
+        let mut issued = self.issued.lock().unwrap();
+        issued.push((session_id.to_string(), tokio::time::Instant::now()));
+        if self.refuse.contains(&issued.len()) {
+            return Err("the hub is unreachable".to_string());
+        }
+        Ok(GuestRecordingToken {
+            token: format!("token-{}", issued.len()),
+            expires_at: None,
+        })
+    }
+}
+
+/// Review of K2c-1 (D7): the host pushes a fresh recording-upload token into
+/// each guest on the configured interval (40 minutes by default; a token
+/// lives an hour), and stops when the guest is torn down. Driven on Tokio's
+/// paused clock, so two hours pass in no time.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn the_host_pushes_a_fresh_recording_token_every_interval() {
+    let mut log = FailureLog::new("guest-sessions", "recording-token-refresh");
+    let guests = tempfile::tempdir().expect("guests");
+    let provisioner = FakeGuestProvisioner::local(guests.path(), env!("CARGO_BIN_EXE_ah"));
+    let workspace = provisioner.layout(SESSION).workspaces().join("repo");
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let issuer = Arc::new(CountingIssuer::default());
+    let config = GuestRuntimeConfig::default();
+    assert_eq!(
+        config.recording_refresh_interval,
+        Duration::from_secs(40 * 60),
+        "the default interval"
+    );
+    let mut options = GuestSessionOptions::without_runtime(config);
+    options.provisioner = Some(Arc::new(provisioner));
+    options.transports = Arc::new(RecordingFactory(seen.clone()));
+    options.host = Arc::new(Tripwire::default());
+    options.recording_tokens = Some(issuer.clone());
+    options.deadline_sweep_interval = Duration::from_secs(24 * 60 * 60);
+    let guest_router = GuestSessionServices::start(options).await;
+    let services = RetainingLocalServices::new(
+        guest_router.clone(),
+        Arc::new(AgentResultRetention::new(RetentionPolicy::default())),
+    );
+    let launched = tokio::time::Instant::now();
+    launch(&services, SESSION, &workspace).await;
+    assert_eq!(issuer.issued.lock().unwrap().len(), 1, "the bundle's token");
+    assert_eq!(
+        seen.lock().unwrap().bundles[0]
+            .recording_token
+            .as_ref()
+            .map(|t| t.token.clone())
+            .as_deref(),
+        Some("token-1")
+    );
+
+    // Let a little over three intervals pass.
+    tokio::time::sleep(Duration::from_secs(3 * 40 * 60 + 60)).await;
+    let issued: Vec<Duration> = issuer
+        .issued
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, at)| at.duration_since(launched))
+        .collect();
+    let pushed: Vec<String> = seen
+        .lock()
+        .unwrap()
+        .requests
+        .iter()
+        .filter_map(|request| match request {
+            GuestRequest::RefreshRecordingToken(token) => Some(token.token.clone()),
+            _ => None,
+        })
+        .collect();
+    log.note(&format!("issued at {issued:?}; pushed {pushed:?}"));
+    assert_eq!(
+        pushed,
+        vec!["token-2", "token-3", "token-4"],
+        "one push per interval, each a fresh token; log: {}",
+        log.path().display()
+    );
+    for (n, at) in issued.iter().enumerate().skip(1) {
+        let due = Duration::from_secs(40 * 60) * u32::try_from(n).unwrap();
+        assert!(
+            *at >= due && *at < due + Duration::from_secs(60),
+            "refresh {n} at {at:?}, due at {due:?}; log: {}",
+            log.path().display()
+        );
+    }
+
+    // Once the guest is torn down, nothing is pushed any more.
+    guest_router.teardown_session(SESSION, "test end").await.expect("teardown");
+    tokio::time::sleep(Duration::from_secs(2 * 40 * 60)).await;
+    assert_eq!(
+        issuer.issued.lock().unwrap().len(),
+        4,
+        "no refresh after teardown"
+    );
+}
+
+/// Review of K2c-1 (D7): a token push that fails (the hub unreachable) is
+/// tried again within a minute, not an interval later, when the guest's
+/// hour-long token would already have expired; the interval resumes after.
+#[tokio::test(flavor = "current_thread", start_paused = true)]
+async fn a_failed_recording_token_push_is_retried_soon() {
+    let mut log = FailureLog::new("guest-sessions", "recording-token-retry");
+    let guests = tempfile::tempdir().expect("guests");
+    let provisioner = FakeGuestProvisioner::local(guests.path(), env!("CARGO_BIN_EXE_ah"));
+    let workspace = provisioner.layout(SESSION).workspaces().join("repo");
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    // Call 1 is the bundle's token; call 2, the first refresh, is refused.
+    let issuer = Arc::new(CountingIssuer {
+        refuse: vec![2],
+        ..CountingIssuer::default()
+    });
+    let mut options = GuestSessionOptions::without_runtime(GuestRuntimeConfig::default());
+    options.provisioner = Some(Arc::new(provisioner));
+    options.transports = Arc::new(RecordingFactory(seen.clone()));
+    options.host = Arc::new(Tripwire::default());
+    options.recording_tokens = Some(issuer.clone());
+    options.deadline_sweep_interval = Duration::from_secs(24 * 60 * 60);
+    let guest_router = GuestSessionServices::start(options).await;
+    let services = RetainingLocalServices::new(
+        guest_router.clone(),
+        Arc::new(AgentResultRetention::new(RetentionPolicy::default())),
+    );
+    let launched = tokio::time::Instant::now();
+    launch(&services, SESSION, &workspace).await;
+    tokio::time::sleep(Duration::from_secs(2 * 40 * 60 + 2 * 60)).await;
+    let issued: Vec<Duration> = issuer
+        .issued
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, at)| at.duration_since(launched))
+        .collect();
+    log.note(&format!("issued at {issued:?}"));
+    let minutes = |d: &Duration| d.as_secs() / 60;
+    assert_eq!(
+        issued.iter().map(minutes).collect::<Vec<_>>(),
+        vec![0, 40, 41, 81],
+        "the refused refresh at 40 min is retried at 41, then every 40; log: {}",
+        log.path().display()
+    );
+    guest_router.teardown_session(SESSION, "test end").await.expect("teardown");
+}
+
+/// The fake provisioner, slowed down and with a teardown that can fail: what
+/// a real hypervisor does under load.
+struct UnreliableProvisioner {
+    inner: FakeGuestProvisioner,
+    provisions: std::sync::atomic::AtomicUsize,
+    provision_delay: Duration,
+    fail_next_teardown: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl ah_cli::server::guest_sessions::provisioner::GuestProvisioner for UnreliableProvisioner {
+    async fn probe(&self) -> Result<(), String> {
+        self.inner.probe().await
+    }
+
+    async fn provision(
+        &self,
+        spec: &ah_cli::server::guest_sessions::provisioner::GuestSpec,
+    ) -> Result<ah_cli::server::guest_sessions::provisioner::GuestHandle, PullRpcError> {
+        self.provisions.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::sleep(self.provision_delay).await;
+        self.inner.provision(spec).await
+    }
+
+    async fn teardown(
+        &self,
+        handle: &ah_cli::server::guest_sessions::provisioner::GuestHandle,
+    ) -> Result<(), String> {
+        if self.fail_next_teardown.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err("the hypervisor is busy".to_string());
+        }
+        self.inner.teardown(handle).await
+    }
+
+    async fn list(&self) -> Vec<ah_cli::server::guest_sessions::provisioner::GuestHandle> {
+        self.inner.list().await
+    }
+}
+
+fn unreliable(
+    guests: &std::path::Path,
+    provision_delay: Duration,
+    fail_next_teardown: bool,
+) -> Arc<UnreliableProvisioner> {
+    Arc::new(UnreliableProvisioner {
+        inner: FakeGuestProvisioner::local(guests, env!("CARGO_BIN_EXE_ah")),
+        provisions: std::sync::atomic::AtomicUsize::new(0),
+        provision_delay,
+        fail_next_teardown: std::sync::atomic::AtomicBool::new(fail_next_teardown),
+    })
+}
+
+/// Review of K2c-1: a guest whose destruction fails stays on the router's
+/// books, so the redelivered `EndSession` (or the deadline sweep) destroys
+/// it. Dropping it from the books first would leave a VM nothing destroys
+/// before the daemon restarts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_whose_teardown_fails_is_torn_down_on_the_retry() {
+    let mut log = FailureLog::new("guest-sessions", "teardown-retry");
+    let guests = tempfile::tempdir().expect("guests");
+    let provisioner = unreliable(guests.path(), Duration::ZERO, true);
+    let guest_dir = provisioner.inner.guest_dir(SESSION);
+    let workspace = provisioner.inner.layout(SESSION).workspaces().join("repo");
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let mut options = GuestSessionOptions::without_runtime(GuestRuntimeConfig::default());
+    options.provisioner = Some(provisioner.clone());
+    options.transports = Arc::new(RecordingFactory(seen.clone()));
+    options.host = Arc::new(Tripwire::default());
+    let guest_router = GuestSessionServices::start(options).await;
+    let services = RetainingLocalServices::new(
+        guest_router.clone(),
+        Arc::new(AgentResultRetention::new(RetentionPolicy::default())),
+    );
+    launch(&services, SESSION, &workspace).await;
+    let end = || {
+        dispatch(
+            &services,
+            PullRpcRequest::EndSession {
+                session_id: SESSION.to_string(),
+            },
+        )
+    };
+    let first = end().await;
+    log.note(&format!("first EndSession: {first:?}"));
+    assert!(
+        matches!(&first, PullRpcResponse::Error(_)),
+        "a failed teardown is reported, so the command is retried: {first:?}"
+    );
+    assert!(guest_dir.exists(), "the guest is still there");
+    assert_eq!(
+        guest_router.live_sessions().await,
+        vec![SESSION.to_string()],
+        "and still on the books; log: {}",
+        log.path().display()
+    );
+    let retried = end().await;
+    log.note(&format!("retried EndSession: {retried:?}"));
+    assert_eq!(
+        retried,
+        PullRpcResponse::Ack,
+        "log: {}",
+        log.path().display()
+    );
+    assert!(!guest_dir.exists(), "the retry destroyed the guest");
+    assert!(guest_router.live_sessions().await.is_empty());
+}
+
+/// Review of K2c-1: two launches of one session never both provision. They
+/// would share one VM directory, and the loser's cleanup destroyed the
+/// winner's guest. The router serializes them per session: the second finds
+/// the first's guest. (The retention wrapper deduplicates a redelivered
+/// `ExecuteAgent` before it reaches the router; this drives the router
+/// directly, as a run the wrapper does not retain does.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_launches_of_one_session_provision_one_guest() {
+    let mut log = FailureLog::new("guest-sessions", "concurrent-launch");
+    let guests = tempfile::tempdir().expect("guests");
+    let provisioner = unreliable(guests.path(), Duration::from_millis(300), false);
+    let guest_dir = provisioner.inner.guest_dir(SESSION);
+    let workspace = provisioner.inner.layout(SESSION).workspaces().join("repo");
+    let seen = Arc::new(Mutex::new(Seen::default()));
+    let mut options = GuestSessionOptions::without_runtime(GuestRuntimeConfig::default());
+    options.provisioner = Some(provisioner.clone());
+    options.transports = Arc::new(RecordingFactory(seen.clone()));
+    options.host = Arc::new(Tripwire::default());
+    let guest_router = GuestSessionServices::start(options).await;
+    let request = PullRpcRequest::ExecuteAgent {
+        session_id: Some(SESSION.to_string()),
+        agent: "sh".to_string(),
+        prompt: Some("true".to_string()),
+        cwd: Some(workspace.display().to_string()),
+        model: None,
+        acp_agent_cmd: None,
+        non_interactive: true,
+        fs_snapshots: None,
+        credential_files: Vec::new(),
+        credential_env: Vec::new(),
+        credential_reference: None,
+        credential_projection: None,
+        output_files: Vec::new(),
+        prompt_snapshot: None,
+    };
+    let (one, two) = tokio::join!(
+        dispatch(guest_router.as_ref(), request.clone()),
+        dispatch(guest_router.as_ref(), request.clone())
+    );
+    log.note(&format!(
+        "{one:?}\n{two:?}\nprovisions: {}",
+        provisioner.provisions.load(std::sync::atomic::Ordering::SeqCst)
+    ));
+    for response in [&one, &two] {
+        assert!(
+            matches!(response, PullRpcResponse::Error(e) if e.code == "served_by_the_guest"),
+            "both runs reach the guest: {response:?}; log: {}",
+            log.path().display()
+        );
+    }
+    assert_eq!(
+        provisioner.provisions.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "one guest per session; log: {}",
+        log.path().display()
+    );
+    assert!(guest_dir.exists(), "the session's guest survived");
+    assert_eq!(
+        guest_router.live_sessions().await,
+        vec![SESSION.to_string()]
+    );
+    assert_eq!(seen.lock().unwrap().bundles.len(), 1, "primed once");
 }

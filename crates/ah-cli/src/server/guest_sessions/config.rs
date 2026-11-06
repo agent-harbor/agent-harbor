@@ -159,15 +159,48 @@ pub fn guest_runtime_config_from(config: &serde_json::Value) -> GuestRuntimeConf
 
 /// This host's session runtime and guest settings, from the override
 /// variable and the host's own configuration layers.
+///
+/// Decided once per daemon process, the first time a connection needs it, and
+/// the same for every connection after: a reconnect never re-reads it. A
+/// guest-mode daemon's guests outlive its connections, so a later read that
+/// came out differently (an edited file, a file that failed to parse) must not
+/// switch a connection to serving its sessions on the host while their guests
+/// still run. Changing the runtime takes a daemon restart.
 pub fn configured() -> (SessionRuntime, GuestRuntimeConfig) {
-    let config = crate::config::load_config(None, None, None)
-        .map(|config| config.resolved_json)
-        .unwrap_or(serde_json::Value::Null);
+    static DECIDED: std::sync::OnceLock<(SessionRuntime, GuestRuntimeConfig)> =
+        std::sync::OnceLock::new();
+    DECIDED.get_or_init(read_configured).clone()
+}
+
+/// [`configured`]'s one read.
+///
+/// A configuration that cannot be loaded reads as unset, exactly as the
+/// daemon's other host keys do (`enrollment.workspace-roots`,
+/// `[enrollment] state-dir`), so a personal, BYO or operator host with a
+/// broken file keeps today's behaviour. A guest-mode host therefore names its
+/// runtime with [`SESSION_RUNTIME_ENV`] as well (the NixOS module does), which
+/// no configuration file can break, and the failure is logged as an error.
+fn read_configured() -> (SessionRuntime, GuestRuntimeConfig) {
+    let config = match crate::config::load_config(None, None, None) {
+        Ok(config) => config.resolved_json,
+        Err(error) => {
+            tracing::error!(
+                component = "guest-sessions",
+                error = %format!("{error:#}"),
+                "could not load the host configuration; enrollment.session-runtime reads as \
+                 unset (host) unless AH_EXECUTOR_SESSION_RUNTIME names it"
+            );
+            serde_json::Value::Null
+        }
+    };
     let environment = std::env::var_os(SESSION_RUNTIME_ENV);
-    (
-        session_runtime_from(environment.as_deref(), &config),
-        guest_runtime_config_from(&config),
-    )
+    let runtime = session_runtime_from(environment.as_deref(), &config);
+    tracing::info!(
+        component = "guest-sessions",
+        runtime = ?runtime,
+        "this daemon's session runtime"
+    );
+    (runtime, guest_runtime_config_from(&config))
 }
 
 #[cfg(test)]
@@ -222,6 +255,29 @@ mod tests {
             assert!(runtime.is_guest());
         }
         assert!(session_runtime_from(Some(std::ffi::OsStr::new("vm")), &json!({})).is_guest());
+    }
+
+    /// Review of K2c-1: the runtime is decided once per daemon process. A
+    /// guest-mode daemon's guests outlive its connections, so a later read
+    /// that came out differently (an edited or unreadable file, a changed
+    /// variable) must not switch a reconnect to serving sessions on the host.
+    /// The only test in this binary that calls [`configured`].
+    #[test]
+    #[serial_test::serial(env)]
+    fn the_runtime_is_decided_once_per_process() {
+        // Restores the environment when the test ends (`serial(env)` keeps
+        // every other environment-touching test out meanwhile).
+        let _env = crate::test_env::EnvSnapshot::take();
+        std::env::set_var(SESSION_RUNTIME_ENV, "guest");
+        let first = configured().0;
+        std::env::set_var(SESSION_RUNTIME_ENV, "host");
+        let second = configured().0;
+        assert_eq!(first, SessionRuntime::Guest);
+        assert_eq!(
+            second,
+            SessionRuntime::Guest,
+            "a reconnect keeps the runtime the daemon started with"
+        );
     }
 
     #[test]

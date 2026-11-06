@@ -1975,7 +1975,8 @@ is no error).
   the session's retained `ExecuteAgent` result and nothing on disk: the
   workspace, its snapshots and its recording are kept as before. A guest-mode
   host also destroys a guest past its deadline when no `EndSession` arrives
-  (D5, the backstop).
+  (D5, the backstop); a guest whose destruction fails stays on its books, so a
+  redelivered `EndSession` or the next deadline sweep tries again.
 
 #### AttachSessionTerminal
 
