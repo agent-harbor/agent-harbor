@@ -162,6 +162,27 @@ relay in the other direction, and nothing either side was given is dropped:
   (never split) and counted, and the footer says so (below); this takes
   minutes of typing, or a paste of that size, into an agent that reads
   nothing.
+- **Input keeps the pieces the terminal sent.** The recorder reads its
+  terminal in bursts: one event, then every event already waiting, at
+  most 4096 in all. Input the terminal holds is read before the burst is
+  handed out, so no part of a burst waits for the next key. The keys a burst forwards
+  (a note typed with `tmux send-keys -l` arrives as one) reach the agent's
+  PTY in a single write, in order. A key that arrives after the burst, such
+  as the Enter pressed 0.3 s after the typing, is a later write. How the
+  agent's reads split those writes depends on when it reads, as with any
+  terminal. The recorder's own keys (the leader and its follower, the
+  palette, an open overlay) stay out of the write. A paste, a mouse event
+  or a resize first writes the keys collected before it, so input keeps its
+  order. Why this matters: agents tell typing from a paste by how their
+  input arrives. Claude Code treats a read of several characters that holds
+  a carriage return as a paste, and inserts the return as a line break.
+  Forwarding one write per key stretched a typed note into hundreds of
+  small writes, and the tail of a burst over 1 KiB waited in the terminal
+  for the next key. The Enter pressed after the note therefore reached the
+  agent in the same read as the note's tail, and the note stayed in the
+  composer with a line break added. An agent that reads nothing for a
+  while (still starting, or stopped) receives whatever the PTY queued in
+  one read, as it would from any terminal.
 - **Output and recording never wait for the terminal.** The agent's output is
   read, written to the AHR and fed to the TerminalState whether or not the
   outer terminal drains what the viewer draws, and keys keep being forwarded
