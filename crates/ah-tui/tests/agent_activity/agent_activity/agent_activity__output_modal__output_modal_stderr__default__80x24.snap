@@ -11,7 +11,7 @@ expression: snapshot
 ║             Compilation Errors                                   │             ║
 ║             error[E0382]: use of moved value: `x`                │             ║
 ║     ╭───────   --> src/main.rs:10:5                              │───────╮     ║
-║   ╭─┤ THOUGH    |                                                │ 14:22 ├─╮   ║
+║   ╭─┤ THOUGH    |                                                │ --:-- ├─╮   ║
 ║   │ ╰───────10  |     println!("{}", x);                         │───────╯ │   ║
 ║   │ test row    |                    ^ value used here after move│         │   ║
 ║   ╰─────────│                                                    │─────────╯   ║

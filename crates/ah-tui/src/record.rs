@@ -1151,6 +1151,31 @@ fn expected_native_session_workspace(repo: Option<&str>) -> Result<PathBuf> {
         .context("resolve expected native-session workspace")
 }
 
+/// The environment the native session-file watcher derives its watch roots
+/// from: the recorded child's own environment, plus the home the launcher
+/// resolved for the agent (`RecordArgs::agent_home`) when the child's
+/// environment does not name one.
+///
+/// A host-home launch (`ah claude --home-isolation host`, the
+/// `ai --ah-lite` composition) leaves `HOME` out of the child's environment
+/// because the agent inherits the caller's own. The watcher cannot see that
+/// inheritance, so without the launcher's resolved home it fell back to the
+/// AH-managed home, where such an agent writes nothing, and the session's
+/// transcript content never reached the event store.
+fn watcher_env_with_agent_home(
+    env: &[(String, String)],
+    agent_home: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut env = env.to_vec();
+    let names_home = env
+        .iter()
+        .any(|(key, value)| (key == "HOME" || key == "USERPROFILE") && !value.trim().is_empty());
+    if let Some(home) = agent_home.filter(|home| !home.trim().is_empty()).filter(|_| !names_home) {
+        env.push(("HOME".to_owned(), home.to_owned()));
+    }
+    env
+}
+
 /// Take the native-session ownership lease, or run the session WITHOUT native
 /// ingestion when another recorder already holds it.
 ///
@@ -9780,7 +9805,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // agent's environment (CODEX_HOME/HOME/…), so hand it the same env the
     // recorder will apply to the PTY child.
     let watcher_env: Vec<(String, String)> = if session_watcher_active {
-        env_vars.clone()
+        watcher_env_with_agent_home(&env_vars, args.agent_home.as_deref())
     } else {
         Vec::new()
     };
@@ -12113,7 +12138,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             .as_ref()
             .map(ah_agents::agent_has_recorder_session_watcher)
             .unwrap_or(false);
-    let session_watcher_env = pty_config.env_vars.clone();
+    let session_watcher_env =
+        watcher_env_with_agent_home(&pty_config.env_vars, args.agent_home.as_deref());
     let session_watcher_plan =
         match recorder_watcher_agent_type.as_ref().filter(|_| session_watcher_active) {
             Some(agent_type) => prepare_native_session_lease(
