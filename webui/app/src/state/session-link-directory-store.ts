@@ -44,8 +44,14 @@ export function directoryEntryOf(session: Session): SessionDirectoryEntry {
   if (label) entry.label = label;
   const host = session.workspace?.host?.trim();
   if (host) entry.host = host;
-  const handle = session.handle?.display.trim();
-  if (handle) entry.handle = handle;
+  // A handle that moved to another session (Session-Handles.md SH-AREQ5) is
+  // kept, flagged: it reaches the holder, and the description of a session
+  // that had a handle is never its `<host>:<label>` spelling.
+  const handle = session.handle?.display?.trim();
+  if (handle) {
+    entry.handle = handle;
+    if (session.handle?.superseded) entry.handleSuperseded = true;
+  }
   return entry;
 }
 

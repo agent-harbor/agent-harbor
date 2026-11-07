@@ -512,13 +512,37 @@ describe('TLINK-AREQ9: session handles', () => {
         },
       ],
     ]);
-    // On a host the list does not name, the bare label still links on its own.
-    expect(await linksOf(resolver, 'ping elsewhere:webui-term@agent-upgrades')).toEqual([
+    // On a host the list does not name, the text is a handle the hub does not
+    // know (Session-Handles.md SH-AREQ7): the name inside it is not a link to
+    // a session on another host.
+    expect(await linksOf(resolver, 'ping elsewhere:webui-term@agent-upgrades')).toEqual([]);
+    // Written on its own, the name is the holder's.
+    expect(await linksOf(resolver, 'ping webui-term@agent-upgrades')).toEqual([
       [
         'webui-term@agent-upgrades',
-        { kind: 'session', sessionId: OTHER, label: 'webui-term@agent-upgrades' },
+        { kind: 'session', sessionId: IDENTITY, label: 'webui-term@agent-upgrades' },
       ],
     ]);
+  });
+
+  it('tlink_areq9_the_viewed_sessions_own_handle_links_nowhere', async () => {
+    const handle = 'nixos-ci-bare-003:hub-launch@agent-upgrades';
+    const { resolver, calls } = harness({
+      directory: () =>
+        new SessionLinkDirectory([
+          // The window's previous session, described by the window's name.
+          {
+            id: OTHER,
+            label: 'hub-launch@agent-upgrades',
+            host: 'nixos-ci-bare-003',
+            handle,
+            handleSuperseded: true,
+          },
+          { id: VIEWED, handle },
+        ]),
+    });
+    expect(await linksOf(resolver, `I am ${handle}`)).toEqual([]);
+    expect(calls.lookupSession).toEqual([]);
   });
 
   it('tlink_areq9_a_handle_shape_the_hub_does_not_know_takes_nothing_away', async () => {
