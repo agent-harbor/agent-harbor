@@ -2,8 +2,8 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: BPP-M0 and BPP-M3 are completed. Validate BPP-M1 with a real release cut from agents: a release.yml workflow_dispatch dry run on agents, then the version bump to 0.6.17 and tag v0.6.17; the macOS DMG check steps must pass in that run (BPP-M1 Outstanding Tasks). BPP-M2a/b/c/d/e/f are landed (the BPP-M2f lock edge itself came from upstream eb8fb6e785); BPP-M2g is completed: the operator approved its specs/Agent-Harbor-GUI.md entry on 2026-11-05, as he did BPP-M2's and BPP-M2h's entries (specs/Packaging.md, specs/Agent-Harbor-GUI.md). BPP-M2 is implemented, reviewed and on agents (home-pc); it stays partially_completed until the first arm64 packages are built, BPP-M2i is done and BPP-M2h is confirmed in CI. BPP-M2h (the two v0.6.17 dry-run regressions from BPP-M2c, run 41732659870: the Docker amd64 platform 404 and the Linux packages dirty-tree refusal) is implemented, reviewed and verified locally on home-pc (after merging origin/agents) and on agents; it stays partially_completed until a release dry run on agents confirms it in CI. The first arm64 Linux packages will be the release workflow's (home-pc has no aarch64 builder; BPP-M2 Outstanding Tasks), whose Linux arm64 jobs fail in Yarn's fetch step before reaching the helper (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org: a silent exit 1 is what the outer Yarn returns when the inner Yarn dies of a signal, reproduced on x86_64 as an OOM kill of the cold fetch under a 3 GiB limit; BPP-M2j, completed and on agents (commit 6a830d671e), makes the next release dry run print the arm64 guests' memory and the kernel's OOM-kill and fatal-signal evidence only when that Yarn step fails; read it as the issue's "How to read the next dry run" says, and if it shows an OOM kill the operator decides on the taskPoolMode: async fix as BPP-M2k). BPP-M2i (an AppImage's login registration survives the app quitting) is blocked on the operator: approve or amend specs/Agent-Harbor-GUI.md § "Background Process Login Start From an AppImage (proposed)", revised on 2026-11-05 at the operator's request with a new Option 1 (the program AppRun runs dispatches $APPIMAGE --background-process to the bundled ah-background without Electron, so nothing is copied), and choose Option 1 (recommended), 2 (through Electron), 3 (a stable copy) or 4 (no login start), plus the chosen option's sub-choices; BPP-M2 now depends on it. Filed during BPP-M2: issues/2026-11-03-the-daemon-startup-probe-waits-10-s-per-zfs-call-when-dev-zfs-is-absent.org and issues/2026-11-03-linux-electron-packages-map-both-architectures-cli-binaries-to-one-destination.org. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
-  :last_updated: 2026-11-05
+  :next_steps: BPP-M0 and BPP-M3 are completed. Validate BPP-M1 with a real release cut from agents: a release.yml workflow_dispatch dry run on agents, then the version bump to 0.6.17 and tag v0.6.17; the macOS DMG check steps must pass in that run (BPP-M1 Outstanding Tasks); dry run 42074316354 skipped them, its macOS job having failed earlier building codex for build-ai-agents-darwin. BPP-M2a/b/c/d/e/f are landed (the BPP-M2f lock edge itself came from upstream eb8fb6e785); BPP-M2g is completed: the operator approved its specs/Agent-Harbor-GUI.md entry on 2026-11-05, as he did BPP-M2's and BPP-M2h's entries (specs/Packaging.md, specs/Agent-Harbor-GUI.md). BPP-M2 is implemented, reviewed and on agents (home-pc); it stays partially_completed until the first arm64 packages are built, BPP-M2i is done and BPP-M2h is confirmed in CI. BPP-M2h (the two v0.6.17 dry-run regressions from BPP-M2c, run 41732659870: the Docker amd64 platform 404 and the Linux packages dirty-tree refusal) is implemented, reviewed, verified locally and on agents; release dry run 42074316354 (head 7ee08caec2) confirmed the Linux packages fix in CI ("Build Linux packages" succeeded), and its Docker amd64 job got past the 404's evaluation but was cancelled when its runner shut down mid-build, so BPP-M2h stays partially_completed until a release dry run in which "Build Docker image (amd64)" completes. That run's three Linux arm64 jobs never got a runner, so BPP-M2j's diagnostic has not run yet. The first arm64 Linux packages will be the release workflow's (home-pc has no aarch64 builder; BPP-M2 Outstanding Tasks), whose Linux arm64 jobs fail in Yarn's fetch step before reaching the helper (issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org: a silent exit 1 is what the outer Yarn returns when the inner Yarn dies of a signal, reproduced on x86_64 as an OOM kill of the cold fetch under a 3 GiB limit; BPP-M2j, completed and on agents (commit 6a830d671e), makes the next release dry run print the arm64 guests' memory and the kernel's OOM-kill and fatal-signal evidence only when that Yarn step fails; read it as the issue's "How to read the next dry run" says, and if it shows an OOM kill the operator decides on the taskPoolMode: async fix as BPP-M2k). BPP-M2i (an AppImage's login registration survives the app quitting) is blocked on the operator: approve or amend specs/Agent-Harbor-GUI.md § "Background Process Login Start From an AppImage (proposed)", revised on 2026-11-05 at the operator's request with a new Option 1 (the program AppRun runs dispatches $APPIMAGE --background-process to the bundled ah-background without Electron, so nothing is copied), and choose Option 1 (recommended), 2 (through Electron), 3 (a stable copy) or 4 (no login start), plus the chosen option's sub-choices; BPP-M2 now depends on it. Filed during BPP-M2: issues/2026-11-03-the-daemon-startup-probe-waits-10-s-per-zfs-call-when-dev-zfs-is-absent.org and issues/2026-11-03-linux-electron-packages-map-both-architectures-cli-binaries-to-one-destination.org. For BPP-M2 on Windows, issues/2026-11-02-the-windows-cli-recipes-unify-ah-clis-voice-and-semantic-index-features-into-ah-background-exe.org records that the build-cli-windows-* recipes' single cargo invocation unifies ort and whisper-rs into ah-background.exe.
+  :last_updated: 2026-11-07
   :current_milestone: BPP-M1
   :executive_summary: The Background Process (crates/ah-background: tray, global shortcuts, launcher, voice entry, notifications) is built and on agents/dev. The GUI starts it from Contents/Library/LoginItems/Agent Harbor Background Process.app. BPP-M0 is completed: the Nix-built macOS app carries that bundle, its Packaging.md amendment is approved, and m4's home-manager installs it (dotfiles pins agent-harbor 7611e7b66; GUI relaunch left to the operator, since m4's always-on voice would open the microphone). BPP-M1 (on agents, amendment approved) ships the bundle in the DMG with its entitlements, without ONNX Runtime from /nix/store, and release.yml fails a build that lacks it; it stays partially_completed until the v0.6.17 release run, cut after BPP-M3, passes those checks. BPP-M3 (a visible missing Background Process: one-time notification, record, Option A Help-menu dialog) is implemented and its tests pass; its implementation amendments are approved and it is completed. BPP-M2 (amendments approved 2026-11-05; partially_completed until the first arm64 packages, BPP-M2i and BPP-M2h's CI confirmation): the AppImage, deb and rpm ship a portable ah-background (own loader and ELF closure under resources/lib/ah-background/), the Nix Linux agent-harbor package installs it beside ah, and the x64 AppImage starts it with a real tray on a private headless desktop; BPP-M2g (completed) fixed two GUI startup defects that qualification found (webui.pid under AH_HOME, and a window that never showed under Wayland).
   :status: active
@@ -208,7 +208,7 @@
     - Review (2026-11-02, m4 and m3): the m3 build tree's ten changed and new files are byte-identical to m4's. They were last copied to m3 at 21:50, after the 21:36 rebuild, so the reviewer re-ran =just build-cli-darwin-arm64= there with the same =CARGO_TARGET_DIR=: both cargo invocations were already fresh (nothing recompiled), and staging with the current scripts left =ah-background=, =ah-fs-snapshots-daemon= and =llm-api-proxy= with no =LC_RPATH= and only system libraries, =ah= with its one onnxruntime rpath, and =ah-background='s load commands identical to the shipped bundle's. =just build-ai-agents-darwin= (the other =fix-macos-nix-refs.sh= caller in the build) also passed; =codex= and =codex-acp= came out with no =/nix/store= load command or =LC_RPATH= and verify (=claude-code-acp= is a shell script, which the fix skips). Two falsifying mutations were repeated in a scratch copy with the claimed results: dropping the =drop_unused_nix_store_rpaths= call fails =test_staging_drops_unused_store_rpath_only=, and an empty =REQUIRED_ENTITLEMENTS= fails 5 tests. =drop_unused_nix_store_rpaths= extends the existing cleanup rather than working around a defect: the dev shell bakes the onnxruntime rpath on purpose, so that raw dev builds of =ah= load on Nix hosts (=nix/devshell.nix=), and =bundle_onnxruntime_closure= and afterPack.cjs already delete it from the binaries that do use =@rpath=. Before this change =ah-fs-snapshots-daemon= and =llm-api-proxy= also shipped with it.
 
 *** Outstanding Tasks
-    - [ ] Validate with a real release cut from =agents=, after BPP-M3 is implemented (operator decision, 2026-11-03). First a =release.yml= =workflow_dispatch= dry run on =agents=; then the version bump to 0.6.17 and the tag =v0.6.17=. The macOS job's DMG check steps ("Check Background Process bundle (app)" and "Check Background Process bundle (DMG)") must pass in that run, with the real Developer ID certificate and =--for-notarization=. BPP-M1 stays =partially_completed= until then.
+    - [ ] Validate with a real release cut from =agents=, after BPP-M3 is implemented (operator decision, 2026-11-03). First a =release.yml= =workflow_dispatch= dry run on =agents=; then the version bump to 0.6.17 and the tag =v0.6.17=. The macOS job's DMG check steps ("Check Background Process bundle (app)" and "Check Background Process bundle (DMG)") must pass in that run, with the real Developer ID certificate and =--for-notarization=. BPP-M1 stays =partially_completed= until then. Dry run 42074316354 on agents did not reach them: "Build macOS app" failed earlier, in "Build Electron App", when the Nix build of =codex-0.128.0= failed with "found invalid metadata files for crate =serde=" (BPP-M2h Implementation Details), so both check steps were skipped.
 
 *** Key Source Files
     - scripts/check-macos-background-process.py - The release check, for an app or a DMG: bundle, bundle id and executable, linkage, audio-input entitlement, codesign --deep --strict.
@@ -835,9 +835,13 @@
    Interim prerequisite found by the v0.6.17 release dry run 41732659870 on
    agents, which failed two jobs on changes 332af7f287 (BPP-M2c) made. The
    code and tests are done, and the operator approved its Spec Changes entry
-   on 2026-11-05. It stays =partially_completed= until a release dry run on
-   agents confirms it in CI (the fixes were verified locally only, as the CI
-   capacity rule asks).
+   on 2026-11-05. The fixes were verified locally first, as the CI capacity
+   rule asks. Release dry run 42074316354 (agents @ 7ee08caec2, which
+   contains c5f0a06d97) confirmed the Linux packages fix in CI and took the
+   Docker amd64 job past the evaluation that had failed, but that job's
+   runner shut down before it finished. It stays =partially_completed= until
+   a release dry run on agents in which "Build Docker image (amd64)"
+   completes.
 
 *** Deliverables
     - [x] Release-channel Nix invocations take =platform= from the authenticated local checkout, with no GitHub fetch, no credential and no dependence on a store path surviving: the release branch of =nix()= in =scripts/nix-override-shim.sh= evaluates an unchanged reference lock whose platform entry names that checkout, so =self.rev= / =self.dirtyRev= still reach the release guard.
@@ -880,6 +884,12 @@
     - test_name: just test-nix-package-channel
       description: Existing channel test; it locks its own snapshot with the dev platform override and never sets AH_BUILD_CHANNEL, so it does not run the changed release branch.
       status: passing (home-pc, 2026-11-05; the review's run on the merged tree, i.e. the c5f0a06d97 code, ran 2026-11-04 23:25 to 2026-11-05 02:58 under host load 45-120 and exited 0: "ah and agent-harbor are channel dev (checkout 2f287e6a3e9c); ah-release, agent-harbor-release and (by evaluation) agent-harbor-macos-app-release are channel release; release outputs refuse a dirty tree and a source without a revision"; log .result/test-logs/nix-package-channel.jjLkYP.log. Two earlier attempts on 2026-11-04 ended before a result: one terminated by SIGTERM at 10:07, one died with its agent at 13:16)
+    - test_name: release.yml workflow_dispatch dry run 42074316354, job "Build Linux packages" (127411988089)
+      description: CI confirmation of the dirty-tree fix, on agents @ 7ee08caec2, which contains c5f0a06d97. In run 41732659870 this job failed in "Build Electron Linux app (x64) for the unified agent-harbor package" with "packages.x86_64-linux.ah-portable-release refuses a dirty tree (99132e71…-dirty)".
+      status: passing (gpu-server-002-agent-harbor-002, 2026-11-05 17:59 to 2026-11-06 06:17 UTC; that step, now step 8, ahead of the WebUI embed, succeeded and built ah-portable-release.drv; all 52 of its steps, post steps included, succeeded and the job concluded success)
+    - test_name: release.yml workflow_dispatch dry run 42074316354, job "Build Docker image (amd64)" (127411988064)
+      description: CI confirmation of the platform-source fix. In run 41732659870 (job 126254595815) the step "Build WebUI CSR assets + Docker image" failed at 22:48:24Z with "unable to download 'https://api.github.com/repos/agent-harbor/platform/tarball/009e54c92…': HTTP error 404".
+      status: pending (garm-zcxeufv60zhe, 2026-11-05; the same step got past that evaluation: Nix listed 12 derivations to build at 17:36:19Z and was building agent-harbor-cli-0.6.16.drv from 17:50:51Z when the runner received a shutdown signal at 18:12:58Z; the step was cancelled and the image was not loaded, pushed or verified, so the fix is evidenced past its failure point but not confirmed)
     - test_name: prek run --files <changed files>
       description: Every applicable changed-file hook, milestone lint included.
       status: passing (home-pc, 2026-11-04; every hook passed except milestone-lint, which flagged only this entry's then-unfilled status placeholders; milestone-lint re-run after filling them: Passed; re-run by the review on the merged tree with .cspell.json and the new issue file: cspell failed on words a merge on agents had dropped, passed after restoring them, and every hook passed)
@@ -956,6 +966,50 @@
       cases failed again with the same errors (logs
       =m2h-r3-failbefore/=), and the full suite passes on the merged tree. Logs:
       =/tmp/claude-1000/-home-zahary-ah-bg-packaging/285cbdec-62ec-41c4-bf7c-8dd432b67d82/scratchpad/logs/m2h-*=.
+    - Release dry run 42074316354 (=workflow_dispatch= on agents, head
+      7ee08caec2, 2026-11-05; read from the jobs API and job logs on
+      2026-11-07, when the run was still =queued= on its aarch64 portable
+      job):
+      - "Build Linux packages" concluded success (Verification). "Verify
+        Linux packages in containers" (job 127746367263) then ran every
+        step successfully: the .deb check (Ubuntu 24.04) and the .rpm check
+        (Fedora 40), both on agent-harbor-fs, which that step picks because
+        it installs standalone, and the AppImage check (Ubuntu 24.04:
+        =ah --version= and the embedded WebUI served at =/=). The job
+        nevertheless concluded cancelled: "The job has exceeded the maximum
+        execution time of 1h0m0s" (=timeout-minutes: 60=). Downloading the
+        11.6 GB =linux-packages= artifact took 57 minutes (06:18:40 to
+        07:16:24Z) and the three checks 71 s; every step, "Complete job"
+        included, is reported success, and the timeout appears only in the
+        job's conclusion and annotation. No job needs this one (neither
+        =build-and-upload-repos= nor =publish= lists it), so the cancellation
+        blocked nothing; =build-and-upload-repos= was skipped because the run
+        is a dry run. This is not a BPP-M2h defect: it is the open
+        [[file:../issues/2026-10-23-verify-linux-packages-downloads-the-whole-11-gb-artifact-to-check-three-files.org][whole-artifact download]]
+        issue, which now records this run.
+      - "Build Docker image (amd64)": past the 404, then the runner shut
+        down (Verification). Its one build step is reported cancelled and the
+        job concluded failure.
+      - "Build Electron Linux (x64)" (job 127411988028, runner
+        gpu-server-001-agent-harbor-002) concluded failure: its step 8
+        "Build Electron Linux x64 packages" started at 17:31:16Z and never
+        concluded, and the job ended at 20:45:23Z with "The self-hosted
+        runner lost communication with the server". Its log is not
+        available (HTTP 404), so nothing is known of what the step was doing;
+        nothing attributes it to BPP code. "Verify Electron Linux packages"
+        was skipped.
+      - "Build macOS app" (job 127411988254, m3-agent-harbor-001) concluded
+        failure in "Build Electron App": =just build-ai-agents-darwin= failed
+        building =codex-0.128.0= ("error[E0786]: found invalid metadata files
+        for crate =serde=", "failed to open rmeta metadata"), so the two
+        Background Process check steps were skipped (BPP-M1 Outstanding
+        Tasks).
+      - The three Linux arm64 jobs never got a runner: "Build Electron
+        Linux (arm64)" and "Build Docker image (arm64)" were cancelled on
+        2026-11-06 at 16:42Z with "The job was not acquired by Runner of
+        type scale-set even after multiple attempts", and "Build portable
+        Linux binaries (aarch64)" is still queued. BPP-M2j's diagnostic has
+        therefore not run.
     - Both issue files from the dry run are marked resolved:
       [[file:../issues/2026-11-04-release-docker-amd64-fetches-the-private-platform-input-from-github-and-fails-with-404.org][the Docker 404]]
       and
@@ -968,7 +1022,8 @@
       [[file:../issues/2026-11-04-a-merge-into-monitor-spec-dropped-spell-dictionary-words-that-agents-had-added.org][the lost dictionary words]].
 
 *** Outstanding Tasks
-    - [ ] A =release.yml= =workflow_dispatch= dry run on =agents= confirms both fixes in CI: the Docker amd64 job and "Build Linux packages" pass the steps that failed in run 41732659870.
+    - [x] CI confirmation of the Linux packages fix: in dry run 42074316354 "Build Linux packages" passed the step that failed in run 41732659870 and concluded success.
+    - [ ] A =release.yml= =workflow_dispatch= dry run on =agents= in which "Build Docker image (amd64)" completes. In dry run 42074316354 it got past the platform 404 of run 41732659870 but was cancelled when its runner shut down during the Nix build.
     - [x] Operator approval of the specs/Packaging.md Spec Changes entry. Approved 2026-11-05 by Zahary Karadjov.
 
 *** Key Source Files
@@ -1078,7 +1133,9 @@
    answer. It is a diagnostic, not a fix or a mitigation: no Yarn setting,
    retry or memory change. Commits: 6a830d671e (implemented and reviewed on
    home-pc, 2026-11-05). Reading the dry run's output is BPP-M2's
-   Outstanding Task, not this milestone's.
+   Outstanding Task, not this milestone's. Dry run 42074316354, the first
+   to contain it, did not run it: none of the three arm64 jobs got a runner
+   (BPP-M2h Implementation Details).
 
 *** Deliverables
     - [x] A temporary step in exactly the three Linux arm64 jobs of =release.yml= (build-portable-linux-aarch64, build-electron-linux-arm64, build-docker-arm64), directly after the step that runs their Yarn install (now =id: arm64-yarn=), that runs only if that step failed and cannot change the job's result: =continue-on-error: true=, a timeout, =set +e=, =|| true= on each command, =exit 0=. It prints =nproc=, =free -m=, =swapon --show=, =/proc/vmstat= =oom_kill=, the cgroup =memory.max= / =memory.peak= / =memory.swap.max= / =memory.events= of the step's cgroup and its ancestors, the kernel log's OOM-kill and fatal-signal lines (=sudo -n dmesg=, =dmesg=, =sudo -n journalctl -k=, =journalctl -k=, each tolerated), =exception-trace=, =core_pattern= and =ulimit -a=. No environment, no expression, no secret.
@@ -1136,7 +1193,7 @@
    approved the two Spec Changes entries below on 2026-11-05. It stays
    =partially_completed= until the first real arm64 packages are built and
    checked, until BPP-M2i makes an AppImage's login registration survive the
-   app quitting, and until a release dry run on agents confirms BPP-M2h in CI
+   app quitting, and until BPP-M2h's Docker amd64 fix is confirmed in CI
    (Outstanding Tasks).
 
 *** Deliverables
@@ -1439,9 +1496,9 @@
     - tests/electron_linux_release_channels.py - Release and dev helper selection for x64 and arm64.
 
 *** Outstanding Tasks
-    - [ ] Build the arm64 packages for real (=just build-electron-linux-arm64=) on an aarch64 Linux builder, which home-pc lacks; the first will be the release workflow's. That is blocked today: in dry run 41732659870 all four arm64 release jobs failed before reaching the helper, the three Linux ones in Yarn's fetch step ([[file:../issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org][open since 2026-10-08]]). Its 2026-11-05 section shows from Yarn's code that a silent exit 1 is what the outer Yarn returns when the inner Yarn dies of a signal, and reproduces that on x86_64 as a kernel OOM kill of a cold fetch under a 3 GiB limit; the guests' memory and kernel log were not available, so the cause on arm64 is not confirmed. BPP-M2j (completed) adds a failure-only diagnostic to the three Linux arm64 jobs, so the next release dry run, which runs anyway to confirm BPP-M2h, prints the guests' memory, the cgroup and kernel OOM-kill counters and the kernel log's OOM and fatal-signal lines. Next: read that step's output in each failed arm64 job, as the issue's section "How to read the next dry run" says, and record the result there. If it shows an OOM kill, the operator decides on the candidate fix (=taskPoolMode: async=, which halved the fetch's peak memory on x86_64) as interim milestone BPP-M2k, and BPP-M2j's diagnostic, contract and ci.yml step are removed. Then run =just test-linux-background-artifacts= on the packages, and the AppImage smoke on an aarch64 desktop if one is available.
+    - [ ] Build the arm64 packages for real (=just build-electron-linux-arm64=) on an aarch64 Linux builder, which home-pc lacks; the first will be the release workflow's. That is blocked today: in dry run 41732659870 all four arm64 release jobs failed before reaching the helper, the three Linux ones in Yarn's fetch step ([[file:../issues/2026-10-08-linux-arm64-release-builds-fail-in-yarns-fetch-step.org][open since 2026-10-08]]). Its 2026-11-05 section shows from Yarn's code that a silent exit 1 is what the outer Yarn returns when the inner Yarn dies of a signal, and reproduces that on x86_64 as a kernel OOM kill of a cold fetch under a 3 GiB limit; the guests' memory and kernel log were not available, so the cause on arm64 is not confirmed. BPP-M2j (completed) adds a failure-only diagnostic to the three Linux arm64 jobs, so the next release dry run, which runs anyway to confirm BPP-M2h, prints the guests' memory, the cgroup and kernel OOM-kill counters and the kernel log's OOM and fatal-signal lines. Dry run 42074316354 did not reach Yarn on arm64: none of the three Linux arm64 jobs got a runner (two were cancelled unacquired, the aarch64 portable job is still queued), so the diagnostic has not run yet. Next: read that step's output in each failed arm64 job, as the issue's section "How to read the next dry run" says, and record the result there. If it shows an OOM kill, the operator decides on the candidate fix (=taskPoolMode: async=, which halved the fetch's peak memory on x86_64) as interim milestone BPP-M2k, and BPP-M2j's diagnostic, contract and ci.yml step are removed. Then run =just test-linux-background-artifacts= on the packages, and the AppImage smoke on an aarch64 desktop if one is available.
     - [ ] BPP-M2i (blocked on the operator's decision): an AppImage's login registration survives the app quitting.
-    - [ ] BPP-M2h: a release dry run on agents confirms its fixes in CI.
+    - [ ] BPP-M2h: a release dry run on agents in which "Build Docker image (amd64)" completes. Its Linux packages fix is confirmed in CI (dry run 42074316354).
     - [x] Operator approval of the Spec Changes entries for specs/Packaging.md and specs/Agent-Harbor-GUI.md (and BPP-M2g's and BPP-M2h's). Approved 2026-11-05 by Zahary Karadjov.
 
 ** BPP-M3: A missing Background Process is visible

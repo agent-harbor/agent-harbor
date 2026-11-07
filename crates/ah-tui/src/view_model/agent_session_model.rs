@@ -238,14 +238,23 @@ pub struct AgentSessionViewModel {
     /// leave it off so the footer is unchanged.
     show_switch_affordance: bool,
 
-    /// The footer runtime UI-switch affordance label (e.g. ` F4 Switch to Codex TUI `).
+    /// The footer runtime UI-switch affordance label (e.g. `F4 Switch to Codex TUI`).
     /// Computed with the dynamically-resolved key hint and recorded agent name by
     /// the switchable session loop; empty until that loop sets it. Only rendered
     /// when `show_switch_affordance` is enabled.
     switch_affordance_label: String,
 
+    /// The switch affordance's short form (`Claude TUI`), drawn when the
+    /// status row is too narrow for the full label
+    /// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
+    switch_affordance_short: String,
+
+    /// Whether the session takes filesystem snapshots: the footer shows the
+    /// changes segment only when it does (SVSB-AREQ1).
+    fs_snapshot_mode: crate::view_model::session_indicators::FsSnapshotMode,
+
     /// Passive, non-interactive footer label naming the bridged ACP agent in
-    /// structured-only sessions (no native view), formatted ` <Agent> (ACP) `.
+    /// structured-only sessions (no native view), formatted `<Agent> (ACP)`.
     /// Computed by the switchable session loop; empty when this is not an ACP
     /// session. Rendered in the footer's right slot **only** when
     /// `show_switch_affordance` is off (the two are mutually exclusive), and it
@@ -364,6 +373,8 @@ impl AgentSessionViewModel {
             activity_retain_max: AGENT_ACTIVITY_RETAIN_MAX,
             show_switch_affordance: false,
             switch_affordance_label: String::new(),
+            switch_affordance_short: String::new(),
+            fs_snapshot_mode: Default::default(),
             acp_info_label: String::new(),
             relay_notice: None,
             show_shortcut_help: false,
@@ -393,7 +404,25 @@ impl AgentSessionViewModel {
         &self.switch_affordance_label
     }
 
-    /// Set the passive ACP-agent footer label (` <Agent> (ACP) `) for
+    /// Set the switch affordance's short form (`<agent> TUI`).
+    pub fn set_switch_affordance_short(&mut self, label: impl Into<String>) {
+        self.switch_affordance_short = label.into();
+    }
+
+    /// The switch affordance's short form.
+    pub fn switch_affordance_short(&self) -> &str {
+        &self.switch_affordance_short
+    }
+
+    /// Set whether the session takes filesystem snapshots (SVSB-AREQ1).
+    pub fn set_fs_snapshot_mode(
+        &mut self,
+        mode: crate::view_model::session_indicators::FsSnapshotMode,
+    ) {
+        self.fs_snapshot_mode = mode;
+    }
+
+    /// Set the passive ACP-agent footer label (`<Agent> (ACP)`) for
     /// structured-only sessions. Set by the switchable session loop; empty for
     /// non-ACP sessions.
     pub fn set_acp_info_label(&mut self, label: impl Into<String>) {
@@ -443,21 +472,17 @@ impl AgentSessionViewModel {
     }
 
     /// Derive the render-ready footer session-health indicators from model
-    /// state, mirroring the SessionViewer status bar. The scroll indicator is
-    /// present only when the activity list is scrollable and is docked to the
-    /// edge opposite the health group.
+    /// state, mirroring the native views' status row: the changes segment
+    /// follows the snapshot mode (SVSB-AREQ1) and the row shows no scroll
+    /// position (SVSB-AREQ2).
     pub fn footer_indicators(
         &self,
     ) -> crate::view_model::session_indicators::SessionIndicatorsViewModel {
-        let total = self.activity.len();
-        let last_visible = (self.scroll + self.viewport_rows).min(total).max(1);
         crate::view_model::session_indicators::SessionIndicatorsViewModel::derive(
             self.halts_prevented,
             self.snapshot_footprint.snapshot_count as usize,
             self.snapshot_footprint.total_nominal_bytes,
-            last_visible,
-            total,
-            self.viewport_rows,
+            self.fs_snapshot_mode,
         )
     }
 

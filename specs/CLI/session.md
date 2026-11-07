@@ -1807,7 +1807,7 @@ capture that fails is reported, as before, to the requests that were waiting
 for it; the next request starts a new one. Through a server the
 origin's `503 inspection_in_progress` is relayed as it is, `Retry-After`
 included, so the answer is the same through the server as on the host and is
-never `origin_no_answer` while the machine is still capturing.
+never `origin_no_answer` while the machine is still capturing. A relayed read of the panels the hub shows (the diff, participants, snapshot list, file list, file metadata and per-file diff) waits for no capture at all: a running capture refuses it at once with the same `503 inspection_in_progress`, so the hub never gives up on a machine that is busy capturing (PLB-AREQ7).
 
 `ah session files`, `file` and `diff` do not retry on their own: the answer
 deadline already bounds how long one invocation waits, and a caller that wants

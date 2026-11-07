@@ -311,7 +311,103 @@ pub fn commands_are_same(cmd1: &str, cmd2: &str) -> bool {
 /// `true` if similarity >= threshold, `false` otherwise.
 #[must_use]
 pub fn commands_are_same_with_threshold(cmd1: &str, cmd2: &str, threshold: f64) -> bool {
-    command_similarity(cmd1, cmd2) >= threshold
+    let normalized1: Vec<char> = normalize_command(cmd1).chars().collect();
+    let normalized2: Vec<char> = normalize_command(cmd2).chars().collect();
+    chars_are_similar(&normalized1, &normalized2, threshold)
+}
+
+/// The most characters of two commands that may differ from each other, after
+/// their common prefix and suffix are set aside, for the pair to be compared
+/// at all.
+///
+/// The full Levenshtein distance costs `O(m*n)` cells, which an agent that
+/// pastes a 100 KB script into a command turns into ten billion. A loop is the
+/// same command typed again, so the part that differs is small; a pair that
+/// differs over more than this many characters on each side is no loop and is
+/// reported dissimilar without being compared.
+pub const MAX_COMPARED_DIFFERENCE: usize = 8192;
+
+/// Whether two already-normalized commands are at least `threshold` similar,
+/// by the same measure as [`command_similarity`] (`1 - distance / longer`),
+/// decided without computing the full distance:
+///
+/// 1. identical commands are similar, and a pair whose lengths alone put the
+///    distance over the budget is not, both in `O(1)`;
+/// 2. the common prefix and suffix cost nothing to the distance and are
+///    stripped, which is nearly all of a near-identical long command;
+/// 3. what remains is compared with a band `budget` wide (Ukkonen's cut-off),
+///    `O(budget * length)` instead of `O(length^2)`, stopping as soon as the
+///    budget is spent.
+fn chars_are_similar(a: &[char], b: &[char], threshold: f64) -> bool {
+    let longer = a.len().max(b.len());
+    if longer == 0 {
+        return true;
+    }
+    let budget = distance_budget(longer, threshold);
+    if a.len().abs_diff(b.len()) > budget {
+        return false;
+    }
+    let prefix = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[prefix..], &b[prefix..]);
+    let suffix = a.iter().rev().zip(b.iter().rev()).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
+    if a.len().max(b.len()) > MAX_COMPARED_DIFFERENCE {
+        return false;
+    }
+    banded_distance(a, b, budget).is_some()
+}
+
+/// The largest distance `d` with `1 - d / longer >= threshold`, evaluated with
+/// the very float expression [`normalized_levenshtein`] uses so the two never
+/// disagree at the boundary.
+fn distance_budget(longer: usize, threshold: f64) -> usize {
+    let mut budget = ((1.0 - threshold) * longer as f64).max(0.0).floor() as usize;
+    budget = budget.min(longer);
+    while budget < longer && 1.0 - ((budget + 1) as f64 / longer as f64) >= threshold {
+        budget += 1;
+    }
+    while budget > 0 && 1.0 - (budget as f64 / longer as f64) < threshold {
+        budget -= 1;
+    }
+    budget
+}
+
+/// The Levenshtein distance of `a` and `b` if it is at most `budget`, else
+/// `None`. Only the diagonals within `budget` of the main one are computed
+/// (<https://en.wikipedia.org/wiki/Levenshtein_distance#Possible_improvements>).
+fn banded_distance(a: &[char], b: &[char], budget: usize) -> Option<usize> {
+    let (short, long) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    if long.len() - short.len() > budget {
+        return None;
+    }
+    if short.is_empty() {
+        return Some(long.len());
+    }
+    let over = budget + 1;
+    let width = short.len() + 1;
+    let mut prev: Vec<usize> = (0..width).map(|j| if j <= budget { j } else { over }).collect();
+    let mut curr = vec![over; width];
+    for (i, long_char) in long.iter().enumerate() {
+        let row = i + 1;
+        let low = row.saturating_sub(budget).max(1);
+        let high = (row + budget).min(short.len());
+        curr.fill(over);
+        if row <= budget {
+            curr[0] = row;
+        }
+        let mut best = curr[0];
+        for j in low..=high {
+            let cost = usize::from(*long_char != short[j - 1]);
+            let value = (prev[j] + 1).min(curr[j - 1] + 1).min(prev[j - 1] + cost).min(over);
+            curr[j] = value;
+            best = best.min(value);
+        }
+        if best > budget {
+            return None;
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    (prev[short.len()] <= budget).then_some(prev[short.len()])
 }
 
 #[cfg(test)]
@@ -477,5 +573,77 @@ mod tests {
             sim < 0.95,
             "Different commands should be distinguishable: sim = {sim}"
         );
+    }
+
+    /// A deterministic pseudo-random string over a small alphabet, so edits
+    /// and matches both occur.
+    fn pseudo_random(seed: &mut u64, len: usize) -> String {
+        (0..len)
+            .map(|_| {
+                *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                char::from(b'a' + ((*seed >> 33) % 3) as u8)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_bounded_similarity_agrees_with_the_full_distance() {
+        let mut seed = 7;
+        for len in 0..40 {
+            for _ in 0..30 {
+                let a = pseudo_random(&mut seed, len);
+                let mut b = a.clone();
+                // Perturb a few positions so near and far pairs both occur.
+                for _ in 0..(seed % 6) {
+                    let at = (seed >> 8) as usize % (b.len().max(1));
+                    if at < b.len() {
+                        b.replace_range(at..=at, "z");
+                    }
+                    seed = seed.wrapping_mul(31).wrapping_add(17);
+                }
+                if seed % 4 == 0 {
+                    let extra = (seed % 5) as usize;
+                    b.push_str(&pseudo_random(&mut seed, extra));
+                }
+                for threshold in [0.0, 0.5, 0.8, DEFAULT_SIMILARITY_THRESHOLD, 1.0] {
+                    assert_eq!(
+                        commands_are_same_with_threshold(&a, &b, threshold),
+                        command_similarity(&a, &b) >= threshold,
+                        "{a:?} vs {b:?} at {threshold}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_long_near_identical_commands_are_compared_in_linear_time() {
+        // The old comparison filled a 100 000 x 100 000 table, ten billion
+        // cells, every time it was asked; the prefix and suffix strip leaves
+        // one character.
+        let long = "echo ".to_string() + &"x".repeat(100_000);
+        let edited = long.replacen('x', "y", 1);
+        let started = std::time::Instant::now();
+        assert!(commands_are_same_with_threshold(&long, &edited, 0.95));
+        assert!(!commands_are_same_with_threshold(
+            &long,
+            &"q".repeat(100_000),
+            0.95
+        ));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "comparing two 100 KB commands took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn test_long_commands_differing_throughout_are_dissimilar_without_a_table() {
+        let mut seed = 99;
+        let a = pseudo_random(&mut seed, 50_000);
+        let b = pseudo_random(&mut seed, 50_000);
+        let started = std::time::Instant::now();
+        assert!(!commands_are_same_with_threshold(&a, &b, 0.95));
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }

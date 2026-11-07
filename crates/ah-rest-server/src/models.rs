@@ -3679,35 +3679,36 @@ impl DatabaseSessionStore {
                 parents.insert(parent_id);
             }
         }
-        self.without_imported_parents(session_id, Some(org_id), parents).await
+        self.without_origin_uploaded_parents(session_id, Some(org_id), parents).await
     }
 
     /// The parents among `candidates` that `child_session_id`'s events are
-    /// projected into: all but the imported sessions
-    /// (Fleet-Session-Archive.md §3, "Sub-agents and forks").
+    /// projected into: all but the sessions whose recording only their
+    /// origin node uploads, under recording generations
+    /// (Fleet-Session-Archive.md §3, "Session properties" and "Sub-agents and
+    /// forks"; today the imported sessions).
     ///
-    /// An imported session's recording is the conversion of its native file
-    /// alone; its frames, their sequence numbers and its high-water mark come
-    /// only from its uploads, under its recording generation. A wrapped
-    /// `SubAgent` event appended by the server would take a sequence number
-    /// the next upload needs, move the high-water mark past frames never
-    /// uploaded, and bypass the generation check, so an imported parent
-    /// receives none (neither in its recording nor on its broadcast channel).
+    /// Such a recording's frames, their sequence numbers and its high-water
+    /// mark come only from its origin's uploads, under its recording
+    /// generation. A wrapped `SubAgent` event appended by the server would
+    /// take a sequence number the next upload needs, move the high-water mark
+    /// past frames never uploaded, and bypass the generation check, so such a
+    /// parent receives none (neither in its recording nor on its broadcast
+    /// channel).
     ///
-    /// A parent is imported when its `sessions.imported` marker is set
-    /// ([`ah_local_db::SessionStore::is_imported`]), read through this
-    /// store's own database principal. The marker, not `imported_sessions`,
-    /// is the one source: on the hosted platform the background store
-    /// connects as the worker login, which reads `sessions` but holds no
-    /// grant on the request-signed `imported_sessions`, and both stores must
-    /// decide alike.
+    /// The property is the parent's `sessions.recording_generation`
+    /// ([`ah_local_db::SessionStore::recording_generation`]), read through
+    /// this store's own database principal: on the hosted platform the
+    /// background store connects as the worker login, which reads `sessions`
+    /// but holds no grant on the request-signed `imported_sessions`, and both
+    /// stores must decide alike.
     ///
     /// The parent is looked up in the child's tenant (`org_id`, else the
     /// child's own): every route that names a parent requires it in the
     /// request's tenant. An error is returned, and nothing is projected, when
-    /// the lookup fails, because a parent that cannot be shown to be live
-    /// must not be written to.
-    async fn without_imported_parents(
+    /// the lookup fails, because a parent that cannot be shown to accept
+    /// server-written events must not be written to.
+    async fn without_origin_uploaded_parents(
         &self,
         child_session_id: &str,
         org_id: Option<&str>,
@@ -3727,14 +3728,14 @@ impl DatabaseSessionStore {
         let sessions = self.db_session_store(&tenant);
         let mut parents = BTreeSet::new();
         for parent_id in candidates {
-            let imported = sessions.is_imported(&parent_id).await.map_err(|error| {
-                anyhow::anyhow!("checking whether parent {parent_id} is imported: {error}")
+            let generation = sessions.recording_generation(&parent_id).await.map_err(|error| {
+                anyhow::anyhow!("reading the recording generation of parent {parent_id}: {error}")
             })?;
-            if imported {
+            if generation.is_some() {
                 debug!(
                     child_session_id,
                     parent_session_id = %parent_id,
-                    "not projecting a sub-session's event into an imported session"
+                    "not projecting a sub-session's event into a recording its origin uploads"
                 );
             } else {
                 parents.insert(parent_id);
@@ -3744,14 +3745,14 @@ impl DatabaseSessionStore {
     }
 
     /// The registered fan-out parents of `session_id` (`parent_registry`)
-    /// that its events are projected into ([`Self::without_imported_parents`]).
+    /// that its events are projected into ([`Self::without_origin_uploaded_parents`]).
     async fn registered_projection_parents(
         &self,
         session_id: &str,
     ) -> anyhow::Result<BTreeSet<String>> {
         let registered =
             self.parent_registry.read().await.get(session_id).cloned().unwrap_or_default();
-        self.without_imported_parents(session_id, None, registered).await
+        self.without_origin_uploaded_parents(session_id, None, registered).await
     }
 
     async fn push_event(&self, session_id: &str, event: SessionEvent) -> anyhow::Result<()> {
@@ -3767,8 +3768,8 @@ impl DatabaseSessionStore {
     }
 
     /// Append `event`, wrapped as a `SubAgent` event, to each registered
-    /// fan-out parent of `session_id` but an imported one
-    /// ([`Self::registered_projection_parents`]).
+    /// fan-out parent of `session_id` but one whose recording its origin
+    /// uploads ([`Self::registered_projection_parents`]).
     async fn project_into_registered_parents(
         &self,
         session_id: &str,

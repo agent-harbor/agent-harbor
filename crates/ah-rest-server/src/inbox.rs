@@ -152,6 +152,20 @@ impl Waiting {
     }
 }
 
+/// Whether an activity observation is a published `session.activity.state`
+/// that does not wait on the operator
+/// (`specs/Session-Activity-States.md` § Where the state is computed and how
+/// it travels). A payload that does not parse releases nothing.
+fn releases_wait(name: &[u8], payload: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Published {
+        state: ah_agent_activity::SessionState,
+    }
+    name == ah_agent_activity::STATE_EVENT.as_bytes()
+        && serde_json::from_slice::<Published>(payload)
+            .is_ok_and(|published| !published.state.needs_input())
+}
+
 /// The fold over a session's timeline (module docs).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WaitFold {
@@ -184,6 +198,9 @@ impl WaitFold {
             | SessionEvent::UserInput(_)
             | SessionEvent::ToolUse(_) => true,
             SessionEvent::Status(status) => ends_waits(&status.status),
+            SessionEvent::SessionActivityObservation(observation) => {
+                observation.name.as_slice() == ah_agent_activity::STATE_EVENT.as_bytes()
+            }
             _ => false,
         }
     }
@@ -221,6 +238,13 @@ impl WaitFold {
             | SessionEvent::UserInput(_)
             | SessionEvent::ToolUse(_) => self.waiting = None,
             SessionEvent::Status(status) if ends_waits(&status.status) => self.waiting = None,
+            // The recorder publishes the session's state (NI-M3): a state that
+            // does not wait on the operator ends the wait its park opened.
+            SessionEvent::SessionActivityObservation(observation)
+                if releases_wait(&observation.name, &observation.payload) =>
+            {
+                self.waiting = None;
+            }
             _ => {}
         }
     }

@@ -55,10 +55,7 @@ pub fn session_state(tracker: &ActivityTracker) -> SessionState {
     }
     // A question, a permission prompt, a menu or a dialog waits on the
     // operator even while sub-agents run (NI-AREQ1, NI-OD4).
-    if matches!(
-        record.ui,
-        Ui::Question | Ui::Permission | Ui::Menu(_) | Ui::Dialog(_)
-    ) {
+    if question_open(record) {
         return SessionState::WaitingOnOperator;
     }
     match record.turn {
@@ -86,4 +83,163 @@ pub fn has_self_resuming_work(record: &ActivityRecord) -> bool {
     ]
     .iter()
     .any(|class| !class.items().is_empty())
+}
+
+/// What decided a published state (`activity.state_source`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StateSource {
+    /// Claude Code's hooks and its transcript task ledger.
+    ClaudeTaskLedger,
+    /// The turn-end hook of an agent with no sub-agent report.
+    TurnEndHook,
+}
+
+impl StateSource {
+    /// The source's name on the wire.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            StateSource::ClaudeTaskLedger => "claude-task-ledger",
+            StateSource::TurnEndHook => "turn-end-hook",
+        }
+    }
+}
+
+/// The source named when an open question decides the state.
+pub const NATIVE_QUESTION_SOURCE: &str = "native-question";
+
+/// The observation name of a published state.
+pub const STATE_EVENT: &str = "session.activity.state";
+
+/// What the recorder emits after an observation ([`StatePublisher::observe`]).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct StateUpdate {
+    /// The `session.activity.state` payload, when the state, its counts or
+    /// its unobservable classes changed.
+    pub payload: Option<serde_json::Value>,
+    /// Emit the turn-end park (`SessionAwaitingInput`) now: the state has
+    /// been `waiting_on_operator`, on a turn end, for the quiet period.
+    pub park: bool,
+    /// Emit `SessionResumed`: a park was emitted and the state has left
+    /// `waiting_on_operator`, so the park no longer holds.
+    pub resume: bool,
+}
+
+/// The six classes of the record, by their names on the wire.
+fn classes(record: &ActivityRecord) -> [(&'static str, &crate::record::Observed); 6] {
+    [
+        ("sub_agents", &record.sub_agents),
+        ("tool_executions", &record.tool_executions),
+        ("background", &record.background),
+        ("watchers", &record.watchers),
+        ("schedules", &record.schedules),
+        ("queued_input", &record.queued_input),
+    ]
+}
+
+/// Turns a session's tracker into what the recorder publishes
+/// (`specs/Session-Activity-States.md` § Where the state is computed and how
+/// it travels): a `session.activity.state` payload on every change, the
+/// turn-end park only once `waiting_on_operator` has held for the quiet
+/// period ([`crate::QUIET_PERIOD_MS`]), and a resume when a parked session
+/// leaves that state.
+#[derive(Clone, Debug)]
+pub struct StatePublisher {
+    source: StateSource,
+    /// The last published state, with its start, counts and unobservable
+    /// classes; `None` before the first observation.
+    last: Option<(SessionState, u64, serde_json::Value, serde_json::Value)>,
+    /// Since when the session waits on the operator at a turn end.
+    turn_end_wait_since: Option<u64>,
+    /// Whether the turn-end park was emitted and still holds.
+    parked: bool,
+}
+
+impl StatePublisher {
+    pub fn new(source: StateSource) -> Self {
+        Self {
+            source,
+            last: None,
+            turn_end_wait_since: None,
+            parked: false,
+        }
+    }
+
+    /// Observe the tracker at `now_ms` (the runner's clock).
+    pub fn observe(&mut self, tracker: &ActivityTracker, now_ms: u64) -> StateUpdate {
+        let record = tracker.record();
+        let state = session_state(tracker);
+        let question = state == SessionState::WaitingOnOperator && question_open(record);
+        let mut counts = serde_json::Map::new();
+        let mut unobservable = Vec::new();
+        for (name, class) in classes(record) {
+            match class {
+                crate::record::Observed::Known(items) => {
+                    counts.insert(name.to_owned(), items.len().into());
+                }
+                crate::record::Observed::Unobservable => unobservable.push(name),
+            }
+        }
+        let counts = serde_json::Value::Object(counts);
+        let unobservable = serde_json::Value::from(unobservable);
+
+        let mut update = StateUpdate::default();
+        let changed = self.last.as_ref().is_none_or(|(last, _, last_counts, last_unobservable)| {
+            *last != state || *last_counts != counts || *last_unobservable != unobservable
+        });
+        if changed {
+            let since = match &self.last {
+                Some((last, since, _, _)) if *last == state => *since,
+                _ => now_ms,
+            };
+            let source = if question {
+                NATIVE_QUESTION_SOURCE
+            } else {
+                self.source.as_str()
+            };
+            update.payload = Some(serde_json::json!({
+                "state": state.as_str(),
+                "source": source,
+                "since": since,
+                "counts": counts,
+                "unobservable": unobservable,
+                "next_deadline": tracker.next_deadline(),
+            }));
+            self.last = Some((state, since, counts, unobservable));
+        }
+
+        // The turn-end wait: a question parks itself through the question
+        // pipe, at once, so only a turn end waits for the quiet period here.
+        if state == SessionState::WaitingOnOperator && !question && record.turn == Turn::Ended {
+            let since = *self.turn_end_wait_since.get_or_insert(now_ms);
+            if !self.parked && now_ms.saturating_sub(since) >= crate::QUIET_PERIOD_MS {
+                self.parked = true;
+                update.park = true;
+            }
+        } else {
+            self.turn_end_wait_since = None;
+            if self.parked && state != SessionState::WaitingOnOperator {
+                self.parked = false;
+                update.resume = true;
+            }
+        }
+        update
+    }
+
+    /// When the published state can next change without a new signal: the
+    /// end of a turn end's quiet period, or the tracker's next deadline.
+    pub fn next_wakeup(&self, tracker: &ActivityTracker) -> Option<u64> {
+        let park = self
+            .turn_end_wait_since
+            .filter(|_| !self.parked)
+            .map(|since| since + crate::QUIET_PERIOD_MS);
+        [park, tracker.next_deadline()].into_iter().flatten().min()
+    }
+}
+
+/// Whether the screen shows something only the operator can answer.
+fn question_open(record: &ActivityRecord) -> bool {
+    matches!(
+        record.ui,
+        Ui::Question | Ui::Permission | Ui::Menu(_) | Ui::Dialog(_)
+    )
 }

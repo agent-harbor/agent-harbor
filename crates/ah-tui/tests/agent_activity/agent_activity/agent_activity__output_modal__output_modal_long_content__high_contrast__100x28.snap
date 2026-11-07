@@ -11,7 +11,7 @@ expression: snapshot
 ║                Long Output                                                       │                 ║
 ║                Line 1: This is a test line with some content                     │                 ║
 ║     ╭─────────╮Line 2: This is a test line with some content                     │───┬───────╮     ║
-║   ╭─┤ THOUGHT ├Line 3: This is a test line with some content                     │ ▼ │ 14:22 ├─╮   ║
+║   ╭─┤ THOUGHT ├Line 3: This is a test line with some content                     │ ▼ │ --:-- ├─╮   ║
 ║   │ ╰─────────╯Line 4: This is a test line with some content                     │───┴───────╯ │   ║
 ║   │ test row   Line 5: This is a test line with some content                     │             │   ║
 ║   ╰────────────Line 6: This is a test line with some content                     │─────────────╯   ║
@@ -30,5 +30,5 @@ expression: snapshot
 ║  │ ╭─────────┬───────────╮                                                 ╭──────┬───────────╮ │  ║
 ║  ╰─┤ ⚔ ARENA │ 🤖  AGENTS ├─────────────────────────────────────────────────┤ ⏎ GO │ ≡ OPTIONS ├─╯  ║
 ║    ╰─────────┴───────────╯                                                 ╰──────┴───────────╯    ║
-║  ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                                    Context: 0%  ║
+║ ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                                      Context: 0% ║
 ╚════════════════════════════════════════════════════════════════════════════════════════════════════╝

@@ -860,7 +860,7 @@ fn test_hero_thinking_state() {
 // --------------------------------------------------------------------------
 // These tests verify the hero card time indicator format:
 // - While active (ToolStatus::Started): shows elapsed duration as MM:SS (e.g., "00:45")
-// - Upon completion (ToolStatus::Completed): shows static end time as HH:MM (e.g., "14:22")
+// - Upon completion (ToolStatus::Completed): shows static end time as HH:MM (or "--:--" when the event time is unknown)
 //
 // See M4 in `specs/Agent-Activity-TUI-Tests.status.org`.
 
@@ -906,7 +906,7 @@ fn test_hero_time_indicator_elapsed_format() {
 
 /// Test that a completed hero card (ToolStatus::Completed) displays static time in HH:MM format.
 ///
-/// The static time format shows the completion time of day, typically as "14:22"
+/// The static time format shows the completion time of day, typically as "--:--"
 /// representing hour:minute when the tool finished.
 #[test]
 fn test_hero_time_indicator_static_format() {
@@ -935,8 +935,8 @@ fn test_hero_time_indicator_static_format() {
     let vm = vm_with_events("hero-static-time", events, 4);
     let buffer = render_buffer(&vm, 80, 24, &Theme::default());
 
-    // The hero card for a completed tool should contain the static time format HH:MM (e.g., "14:22")
-    // Currently the implementation uses a hardcoded "14:22" for completed tools in some card types
+    // The hero card for a completed tool should contain the static time format HH:MM (or "--:--" when the event time is unknown)
+    // A row without an event time renders "--:--" rather than a made-up clock.
     // For ToolUse cards, check for the elapsed format that transitions to static on completion
 
     // First, verify the tool is indeed completed by checking the card doesn't show running indicator
@@ -947,9 +947,9 @@ fn test_hero_time_indicator_static_format() {
     );
 
     // Look for a time format in the control box - could be either elapsed "00:45" (if still showing elapsed)
-    // or static "14:22" format
+    // or unknown "--:--" marker (AFID-AREQ7: no fabricated clock)
     let elapsed_time = find_text(&buffer, "00:45");
-    let static_time = find_text(&buffer, "14:22");
+    let static_time = find_text(&buffer, "--:--");
 
     // At least one time format should be present
     assert!(
@@ -962,7 +962,7 @@ fn test_hero_time_indicator_static_format() {
 ///
 /// This test verifies:
 /// 1. A started tool shows elapsed duration format (MM:SS like "00:45")
-/// 2. After completion, the tool can show static end time format (HH:MM like "14:22")
+/// 2. After completion, the tool can show static end time format (HH:MM like "--:--")
 ///
 /// The key distinction is:
 /// - Elapsed format (MM:SS): Used for running tools to show how long they've been running
@@ -1043,7 +1043,7 @@ fn test_hero_time_transition() {
     // - Started: elapsed duration since start
     // - Completed: could show final elapsed time or completion timestamp
     let any_time_format_completed = find_text(&buffer_completed, "00:45").is_some()
-        || find_text(&buffer_completed, "14:22").is_some();
+        || find_text(&buffer_completed, "--:--").is_some();
 
     assert!(
         any_time_format_completed,

@@ -31,6 +31,20 @@ pub enum AgentSessionUiMode {
     AgentActivity,
 }
 
+/// What the status row needs to know about a session that its event streams
+/// do not tell the viewer (`specs/Session-Viewer-Status-Bar.md`). Unknown
+/// facts keep their defaults: the default gutter, and a session that takes
+/// snapshots.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionStatusRowFacts {
+    /// The session's third-party agent, whose row inset the native views'
+    /// status row matches at both ends (SVSB-AREQ5).
+    pub agent_software: Option<ah_domain_types::AgentSoftware>,
+    /// Whether the session takes filesystem snapshots: the changes segment
+    /// and the recorded-changes command follow it (SVSB-AREQ1).
+    pub fs_snapshot_mode: crate::view_model::session_indicators::FsSnapshotMode,
+}
+
 /// Bundles all dependencies required to run an agent session loop.
 pub struct AgentSessionDependencies {
     pub recording_terminal_state: Rc<RefCell<TerminalState>>,
@@ -72,6 +86,9 @@ pub struct AgentSessionDependencies {
     /// view's footer switch affordance. `None` when the agent identity is
     /// unknown/generic — the affordance then falls back to "Switch to Native TUI".
     pub agent_display_name: Option<String>,
+    /// The session's agent and snapshot mode, for the status row's gutter and
+    /// its changes segment. Defaults when unknown.
+    pub status_row_facts: SessionStatusRowFacts,
     /// Live PTY-byte stream from an in-process follower (Session-Sharing M12 /
     /// `ah session view`). When present, the agent-session loop feeds each chunk
     /// into the native SessionViewer's vt100 grid (`SwitchableSession::feed_pty_bytes`)
@@ -155,6 +172,7 @@ impl Clone for AgentSessionDependencies {
             session_share_api: self.session_share_api.clone(),
             session_id: self.session_id.clone(),
             agent_display_name: self.agent_display_name.clone(),
+            status_row_facts: self.status_row_facts,
             live_pty_rx: None, // Receivers cannot be cloned, so we set to None
             keystroke_tx: self.keystroke_tx.clone(),
             recording_moment_index: self.recording_moment_index.clone(),
@@ -195,6 +213,7 @@ impl AgentSessionDependencies {
             session_share_api: None,
             session_id: None,
             agent_display_name: None,
+            status_row_facts: SessionStatusRowFacts::default(),
             live_pty_rx: None,
             keystroke_tx: None,
             recording_moment_index: None,
@@ -236,6 +255,7 @@ impl AgentSessionDependencies {
             session_share_api: None,
             session_id: None,
             agent_display_name: None,
+            status_row_facts: SessionStatusRowFacts::default(),
             live_pty_rx: None,
             keystroke_tx: None,
             recording_moment_index: None,

@@ -2,8 +2,8 @@
 
 * Document
 :PROPERTIES:
-:next_steps: FSA6 completed 2026-10-28 on gpu-server-002 (ah session import --upload: discovery as the audit, per-file state and resumable uploads, the §3 exclusions with the recorder's ledger and the FSA7b in-place exception, [import] limits, the import-token control request tested over a real hub and enrolled executor), reviewed 2026-10-28 (the review raised the append route's body bound to 64 MiB and bounded import frames at 32 MiB with a marked cut, so a multi-MiB tool output imports and is searchable; isolated the recorder tests from the real ledger and added a nextest guard; lowered every Linux thread's priority, not only the calling one; retried a conversion marker once; Windows priority type-checked for msvc and gnu; added the test of the 403 fallback to the enrollment's token; session_import_upload 10/10); next on gpu-server-002: FSA8; FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 completed 2026-10-27 on gpu-server-002, reviewed; two spec amendments approved by the manager agent await operator confirmation (full-content session index of every recorded session under its tenant, migration 20261028000100 in both dialects, GET /api/v1/search/sessions with the FSS §5 hits and creator-first ranking, the excerpt route, ah search --sessions and ah session show --around; the review added the multi-tenant 501 proof of the personal chat-history routes; session_search_server 7/7); FSA7b completed 2026-10-26 on nixos-ci-bare-002, reviewed (ah session resume --native <agent>:<id> --executor <e>: POST /api/v1/native-sessions/resume, ResumeSource::Native, the executor's ownership check and resume in place under ah agent record; the review added the Codex in-place E2E and the hard-link, out-of-store and hidden-pid fixes; native_resume_on_executor 4/4 with the real claude and codex)
-:last_updated: 2026-10-28
+:next_steps: FSA10 completed 2026-11-07, reviewed (sessions.recording_generation replaces the imported marker as the property that gates uploads, the QUIC refusal and the projection; has_filesystem_snapshots derived from snapshot state; provenance descriptive; before promotion to dev a human decides the PostgreSQL backfill DO block, Fleet-Session-Archive.md §8); FSA8 in progress, then FSA11, FSA12, FSA9; FSA6 completed 2026-10-28 on gpu-server-002 (ah session import --upload: discovery as the audit, per-file state and resumable uploads, the §3 exclusions with the recorder's ledger and the FSA7b in-place exception, [import] limits, the import-token control request tested over a real hub and enrolled executor), reviewed 2026-10-28 (the review raised the append route's body bound to 64 MiB and bounded import frames at 32 MiB with a marked cut, so a multi-MiB tool output imports and is searchable; isolated the recorder tests from the real ledger and added a nextest guard; lowered every Linux thread's priority, not only the calling one; retried a conversion marker once; Windows priority type-checked for msvc and gnu; added the test of the 403 fallback to the enrollment's token; session_import_upload 10/10); next on gpu-server-002: FSA8; FSA7 completed 2026-10-26, Round 2 reviewed (the review added the sessions.resume capability, an atomic journal claim for concurrent deliveries, the ended-run download refusal and the hard-link refusal; Round 1: resume-ahr and ah session resume --agent on this executor; Round 2: --executor <enrolled executor> over the enrollment control channel (PullRpcRequest::ResumeAgent), the continuation's turns recorded as conversation events (ah agent record --follow-native-session), the continuation in its source's team; real claude and codex against the scenario mock LLM, a real hub and real enrolled executors); FSA2 completed 2026-10-22 (Linux fleet re-run clean on all eight hosts; round F review); FSA2m completed 2026-10-23 (m4, m1 and m3 after audits clean, M12 fixed in 06669fa41, m1-mini excluded by operator decision; the ah-agents Verification entry passes at 996aed25d after the 2 pre-existing test bugs were fixed in e11401e1a and 996aed25d); FSA2w completed 2026-10-23 (eli-pc closing audit clean at 0ac805a7c); FSA3 completed 2026-10-23 (every agent imported record by record as SessionEvent AHR, nothing dropped; the audit's AHR phase runs its pipeline, session_import::convert_native_read); FSA4 completed 2026-10-24, reviewed 2026-10-25 (POST /api/v1/sessions/import with the native-file check, link resolution in either order and the session_import token in both deployment modes; the review made the re-import truncation conditional on its claim and added the hosted request-role proof; session_import_api 11/11); FSA5 completed 2026-10-27 on gpu-server-002, reviewed; two spec amendments approved by the manager agent await operator confirmation (full-content session index of every recorded session under its tenant, migration 20261028000100 in both dialects, GET /api/v1/search/sessions with the FSS §5 hits and creator-first ranking, the excerpt route, ah search --sessions and ah session show --around; the review added the multi-tenant 501 proof of the personal chat-history routes; session_search_server 7/7); FSA7b completed 2026-10-26 on nixos-ci-bare-002, reviewed (ah session resume --native <agent>:<id> --executor <e>: POST /api/v1/native-sessions/resume, ResumeSource::Native, the executor's ownership check and resume in place under ah agent record; the review added the Codex in-place E2E and the hard-link, out-of-store and hidden-pid fixes; native_resume_on_executor 4/4 with the real claude and codex)
+:last_updated: 2026-11-07
 :current_milestone: FSA8
 :executive_summary: Revised 2026-10-21 (operator): import native agent sessions as AHR into the central server's standard recording store and index, making them searchable (PR URLs, PR bodies) and resumable fleet-wide; converters hardened by importing the real fleet stores
 :END:
@@ -13,7 +13,7 @@ manager =fsa-mgr= = =m1-mini:claude:37dcc191=):
 
 | Host              | Queue                                   | Notes                                                                                     |
 |-------------------+-----------------------------------------+-------------------------------------------------------------------------------------------|
-| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA8 FSA10 FSA11 FSA12 FSA9 | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
+| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA8 FSA10 FSA11 FSA13 FSA12 FSA9 | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
 | nixos-ci-bare-002 | FSA1 FSA2 FSA7 FSA7b                    | import audit and converter fixes against the Linux stores; then resume                    |
 | m4                | FSA2m                                   | macOS-only stores: AntiGravity =.db= conversations, Cursor; launched when FSA1 is completed |
 | eli-pc            | FSA2w                                   | Windows paths and stores; launched by hand (psmux) when FSA1 is completed                  |
@@ -5642,7 +5642,7 @@ the archived resume).
 ** FSA8: Fleet backfill and periodic import
 :PROPERTIES:
 :status: in_progress
-:depends_on: FSA2 FSA2m FSA2w FSA5 FSA6
+:depends_on: FSA2 FSA2m FSA2w FSA5 FSA6 FSA13
 :complexity: medium
 :END:
 
@@ -5800,7 +5800,7 @@ FSA10–FSA12, before FSA9.
 
 ** FSA10: Session properties instead of the imported marker
 :PROPERTIES:
-:status: planned
+:status: completed
 :depends_on: FSA5 FSA6
 :complexity: medium
 :END:
@@ -5812,7 +5812,7 @@ that gate functionality, for every session alike, and provenance is
 descriptive metadata.
 
 *** Deliverables
-- [ ] Spec first (Fleet-Session-Archive.md §3 "Registration marker" and §4,
+- [x] Spec first (Fleet-Session-Archive.md §3 "Registration marker" and §4,
   Hosted-Tenant-Isolation.md, Proposed-Database-Schema.md): the
   =sessions.imported= marker is replaced by general properties:
   - the recording's ingest rule: the recording is uploaded only by its
@@ -5827,21 +5827,249 @@ descriptive metadata.
     and continuation sessions, which claim snapshots today);
   - provenance (origin node and host, agent, native id and path) stays in
     =imported_sessions= as descriptive metadata only.
-- [ ] A migration in both dialects replaces =sessions.imported=, converting
+- [x] A migration in both dialects replaces =sessions.imported=, converting
   existing rows; the hosted background worker reads the new property with
   its existing grants. Pinned in the migration manifest.
-- [ ] No server, CLI or webui code branches on "imported"; search hits and
+- [x] No server, CLI or webui code branches on "imported"; search hits and
   =ah search --sessions= show provenance where it exists instead of an
   imported/recorded kind.
-- [ ] Tests: the existing =session_import_api=, =session_search_server= and
+- [x] Tests: the existing =session_import_api=, =session_search_server= and
   hosted worker projection tests pass against the new property; a direct
   and a continuation session's hits report no snapshots; the migration
   converts a marked row in both dialects.
 
 *** Verification
-- test_name: cargo nextest run -p ah-rest-server --test session_import_api --test session_search_server
-  description: Imported, direct and continuation sessions gated by the general properties; no hit claims snapshots its session lacks
-  status: pending
+- test_name: just test-rust-package-focused ah-rest-server -E "binary(session_import_api) | binary(draft_store_request_role_pg)"
+  description: Imported sessions and a session carrying only the property gated by recording_generation (append and finalize header and 409, QUIC refusal, session_import token); the hosted worker projection skips a parent under recording generations on the worker login; the hosted search hit has no imported field and no snapshots
+  status: passing 2026-11-07 (review, gpu-server-002, after merging origin/agents 165c560e8e3): within the ah-rest-server selection below, 1835 run, 1835 passed, 0 skipped (the 13-binary selection in the Review note)
+- test_name: just test-rust-package ah-cli -E "binary(session_search_server)"
+  description: No hit claims snapshots its session lacks (direct and continuation sessions report false, positive controls true), provenance instead of an imported kind in the hits and ah search --sessions
+  status: passing 2026-11-07 (review): 10/10 (in a 49-test ah-cli run with session_import_upload, session_import_fidelity, history_cli_e2e and cli_doc_flag_parity, 49 passed)
+- test_name: just test-rust-package-focused ah-local-db -E "binary(sessions_recording_generation_migration)"
+  description: The migration converts a marked row with its generation on SQLite and the recipe's ephemeral PostgreSQL, leaves a live row NULL, restores FORCE where set, keeps marker and property in step for an older build, and goes down and up again
+  status: passing 2026-11-07 (review): within the full ah-local-db package run, 755 run, 755 passed
+
+*** Implementation Details
+Implemented 2026-11-07 on the session-archive branch (uncommitted, for
+review).
+
+The properties (Fleet-Session-Archive.md §3 "Session properties"):
+- *How the recording is received*: =sessions.recording_generation=, =NULL=
+  or an integer from 1. =NULL=: the server ingests the recording from the
+  running session (live append path, QUIC ingest, server-written
+  sub-session projections). Set: only the origin node uploads it, under
+  recording generations, and the value is the current generation. The
+  property and the generation counter are one column, so they cannot
+  disagree; the counter moved off =imported_sessions= onto the session row.
+  =ah_local_db::RecordingGenerations= (=get=, =start=, =advance=, new
+  module =recording_generations.rs=) writes and reads it in the caller's
+  tenant transaction; =SessionStore::recording_generation= replaces
+  =SessionStore::is_imported=. =ImportedSessions::insert= starts it (in
+  place of =mark_session_imported=); =ImportedSessionRecord.recording_generation=
+  is now joined in from =sessions=.
+- Gates, all on the property: append/finalize generation check
+  (=handlers/recording.rs=: =session_recording_generation=,
+  =append_under_generation=, =recording_generation_on=); the QUIC refusal
+  (=quic_recording_ingest.rs=); the projection skip
+  (=DatabaseSessionStore::without_origin_uploaded_parents=, both stores);
+  the =session_import= token (=authorize_imported_session_upload=: property
+  set, and the import key's =origin_node= is the token's executor); the
+  session index takes the row's times only when the property is unset
+  (=session_index::side_facts=, =row_metadata=).
+- *Direct sessions do not carry it* (decided from the code): their daemon
+  streams through the live append path, resuming from =acknowledged_seq=;
+  nothing truncates or supersedes their recording, so they have no
+  generation, and their uploads are already restricted to the origin by
+  =require_direct_upload_origin=. Continuations do not carry it either.
+  Possible gap found while deciding: a live sub-session projected into a
+  direct parent moves the parent's high-water mark, as it did for imported
+  parents; not reproduced, recorded in
+  =issues/2026-11-07-a-live-sub-session-projected-into-a-direct-parent-may-move-its-uploads-high-water-mark.org=
+  and §8 of the spec.
+- *Filesystem snapshots*: =SessionStore::ids_with_filesystem_snapshots=, true
+  when the row names a =head_snapshot_id=, =base_snapshot_id= or
+  =agentharborfs_branch_id=, or the session has a row of its own in
+  =fs_snapshots= (the timeline's snapshots and moments, which set none of
+  the columns). The search hit's =has_filesystem_snapshots= is that.
+- *Provenance* stays in =imported_sessions=, descriptive: search hits now
+  carry =native_session_id=, =native_file_path=, =node_hostname= whenever
+  the index entry states them; the hit's =imported= field is gone
+  (=AgentHarborSessionHit=; serde ignores it from older servers); the index
+  metadata no longer has =imported= (its turn-0 "Imported: yes" line and
+  extra key are dropped, the stale key removed on rewrite). =ah search
+  --sessions= prints kind =harbor=/=native= and a =native: host:path (native
+  id …)= line instead of =recorded=/=imported=.
+
+Migration =20261107000100_sessions_recording_generation= (SQLite and
+PostgreSQL, above the newest =20261106000100= on origin/agents; pinned in
+=migration_checksums.sha384=, manifest SHA-384 updated in
+=migration_policy.rs=):
+- adds the column (CHECK =NULL= or >= 1) and backfills every =imported = 1=
+  row with its =imported_sessions.recording_generation= (1 if missing);
+- =sessions.imported= and =imported_sessions.recording_generation= are kept
+  and unused: dropping a column is not lineage-compatible
+  (docs/Database-Migrations.md rule 8; LU-AREQ7 rollback to the previous
+  pin), so the drop waits for a flatten. Two compatibility triggers (one
+  BEFORE trigger function on PostgreSQL) keep the marker and the property in
+  step for a database the pre-FSA10 build writes again; the generation value
+  itself is not mirrored (a mismatch is a 409 and a re-registration);
+- PostgreSQL backfill lifts FORCE RLS in a =DO= block as 20261027000200 did.
+  The =dev= range check refuses =DO= blocks (and the backfill until
+  DBISO-M10): recorded as an open question in §8, needs a human decision
+  before promotion to =dev=.
+
+Spec amendments (agent-made, need human approval per the rules):
+- Fleet-Session-Archive.md §3 Registration: the "sessions.imported marker"
+  item replaced by "Session properties" (the three properties, the
+  direct-session decision and why, the migration and its compatibility
+  rules). Why: operator direction 2026-11-06.
+- §3 "Sub-agents and forks", "Recording generation", Authentication: the
+  rules name the property instead of imported sessions; the generation is
+  =sessions.recording_generation=. Why: the gates moved to the property.
+- §4: turn 0 and metadata sources (row times vs recording times by the
+  property), the hit description (provenance where present,
+  =has_filesystem_snapshots= from snapshot state, no =imported=), the CLI
+  table. Why: the hit bug for direct/continuation sessions and the
+  operator's "provenance instead of kind".
+- §7 anchors; §8 two new open questions (the =DO= block's promotion; the
+  direct-parent projection).
+- Hosted-Tenant-Isolation.md: the =sessions= row names
+  =recording_generation= as what the worker reads; the =imported_sessions=
+  row no longer holds the generation. Why: the worker reads the new column
+  with its existing grants.
+- Proposed-Database-Schema.md §6 sessions: =recording_generation= with its
+  meaning. Federated-Session-Search.md §5 (and the §3.3/Goal 6 mentions),
+  REST-Service/API.md (the generation header's scope, the search hit
+  example), CLI/search.md: =imported= removed from the hit, provenance and
+  the derived snapshot flag described.
+
+Tests:
+- New: =ah-local-db= =tests/sessions_recording_generation_migration.rs=
+  (SQLite and the recipe's ephemeral PostgreSQL: a marked row converts with
+  its generation 3, an unmarked one stays =NULL=, FORCE restored only where
+  set, both triggers, CHECK, down and up again);
+  =imported_sessions::tests::insert_puts_the_session_under_recording_generations=;
+  =session_import_api::the_recording_generation_property_alone_gates_uploads=
+  (a session with no =imported_sessions= row but the property: 400 without
+  the header, 409 for another generation, 200 for its own, QUIC refused);
+  =session_search_server::direct_and_continuation_sessions_report_no_filesystem_snapshots=
+  (both =false=, neither under generations; positive controls: a head
+  snapshot id and an =fs_snapshots= row turn them =true=).
+- Updated: =session_import_api= (lifecycle reads the property, QUIC refusal
+  text), =session_search_server= (no =imported=, provenance line, a live row
+  without snapshots reports =false=), =draft_store_request_role_pg=
+  (=hosted_worker_projection_skips_an_imported_parent= reads
+  =recording_generation= on the worker login; the hosted search hit has no
+  =imported= and no snapshots), =imported_sessions= SQLite marker test
+  applies only the marker's migration before its down.
+
+Results (2026-11-07, gpu-server-002, the recipes' ephemeral PostgreSQL):
+- =just test-rust-package-focused ah-local-db=: 755 run, 754 passed; the
+  failure (=sqlite_upgrade_backfills_the_imported_marker= ran the marker's
+  down migration over the FSA10 triggers) fixed in the test, then the
+  focused re-run (the new migration test, =insert_puts_the_session_under_recording_generations=,
+  the marker test, =migration_policy=) 7/7.
+- =just test-rust-package-focused ah-rest-server -E "binary(session_import_api)
+  | binary(draft_store_request_role_pg) | binary(session_continuation_api) |
+  binary(direct_session_files_m20) | binary(direct_session_registration_logs)
+  | binary(recording_m3_contract) | binary(recording_append_m4) |
+  binary(tenant_isolation) | kind(lib)"=: 1770 run, 1768 passed; the two
+  QUIC refusal tests asserted the old refusal text, updated; the
+  =session_import_api= re-run 22/22.
+- =just test-rust-package ah-cli -E "binary(session_search_server)"=: 10/10.
+- =cargo clippy -p ah-local-db -p ah-rest-api-contract -p ah-rest-server -p
+  ah-cli --tests -- -D warnings=: clean; rustfmt applied to the touched
+  files; prettier on the touched specs.
+- Not run: falsifying mutations; the =prek= hook pass over the changed files.
+
+*** Review (2026-11-07)
+Reviewed on gpu-server-002 after merging origin/agents (165c560e8e3) into
+session-archive.
+
+Checked: the whole diff against the deliverables and the operator direction
+(no server, CLI or webui code branches on "imported": the remaining
+=imported_sessions= reads are the provenance, the registration's own state
+and the =session_import= scope's key; the webui has no consumer of the
+hit's =imported= field); the changed existing tests (the two QUIC tests
+still assert the refusal and an unchanged recording, only the message text
+moved; the marker migration test still proves its backfill and its down
+migration, applied alone); the new tests; the migration's version (above
+the newest =20261106000100= on origin/agents and origin/dev), both dialects,
+the down migrations and the manifest pin; the spec amendments against the
+code.
+
+The =dev= range check, run locally on a temporary commit of the tree
+(=python3 scripts/hooks/check-migrations-append-only.py --range
+origin/dev..<tree> --target origin/dev=), refused three statements of
+=20261107000100=: the SQLite backfill =UPDATE= (the approved rule 3
+carve-out, which the check implements only from DBISO-M10), the PostgreSQL
+=DO= block, and the PostgreSQL =ADD CONSTRAINT= (only =ADD COLUMN= is
+allowed on an existing table). The precedent the implementation cited does
+not help: =20261027000200= is on =dev= and frozen, so the check no longer
+examines it. The same run refuses several earlier migrations already on
+=agents= (for example =20261102000200_managed_executor_class=), so the
+promotion gate is not specific to FSA10; =agents= has no gate that runs
+the check.
+
+Fixes made by the review:
+- the PostgreSQL migration declares the =CHECK= inline on =ADD COLUMN=
+  (same constraint name, =sessions_recording_generation_check=), which
+  removes the =ADD CONSTRAINT= finding; checksum line and manifest SHA-384
+  recomputed. The =DO= block is the one finding left that needs a human
+  decision before =dev=: drop the hosted backfill, move it out of the
+  migration chain into a step that may lift FORCE, or admit such a =DO=
+  block in the range check's allow-list (Fleet-Session-Archive.md §8, now
+  stating the options and the check's exact findings);
+- =the_recording_generation_property_alone_gates_uploads= asserts the QUIC
+  refusal's reason, not just an error from an empty stream;
+- two doc comments rewrapped (=ah-rest-api-contract= session_search module
+  doc, =ImportedSessions::insert=);
+- the Verification entries name the right recipes (=session_search_server=
+  is an =ah-cli= binary) and add the migration test.
+
+Falsifying mutations (each applied alone, the focused binary run, the file
+restored and checked byte-identical with sha256sum):
+- =ids_with_filesystem_snapshots= treats every session as having snapshots:
+  session_search_server 3 of 10 failed (the direct/continuation test, the
+  live-session test, the imported hit test);
+- the QUIC refusal never reads the property: session_import_api 3 of 22
+  failed (both QUIC refusal tests and the property-only test);
+- the append route ignores the property (always the live path):
+  session_import_api 7 of 22 failed (lifecycle, stale generation, the
+  re-import races, the property-only test);
+- the projection never skips a parent with the property:
+  draft_store_request_role_pg =hosted_worker_projection_skips_an_imported_parent=
+  and session_import_api =sub_agent_events_are_never_projected_into_an_imported_recording=
+  failed;
+- the backfill converts no row, SQLite and PostgreSQL separately: the
+  migration test failed at "the marked row converts with its generation"
+  for each dialect.
+
+Results with the final, formatted code (gpu-server-002, the recipes'
+ephemeral PostgreSQL):
+- =just test-rust-package-focused ah-local-db=: 755 run, 755 passed;
+- =just test-rust-package-focused ah-rest-server -E "binary(session_import_api)
+  | binary(draft_store_request_role_pg) | binary(session_continuation_api) |
+  binary(direct_session_files_m20) | binary(direct_session_registration_logs)
+  | binary(direct_session_cache_warmth) | binary(recording_m3_contract) |
+  binary(recording_append_m4) | binary(tenant_isolation) |
+  binary(event_fan_out_tests) | binary(sse_fanout_tests) |
+  binary(hosted_boot_pg) | kind(lib)"=: 1835 run, 1835 passed;
+- =just test-rust-package ah-cli -E "binary(session_search_server) |
+  binary(session_import_upload) | binary(session_import_fidelity) |
+  binary(history_cli_e2e) | binary(cli_doc_flag_parity)"=: 49 run, 49 passed;
+- =just test-rust-package-focused ah-rest-api-contract=: 387 run, 387 passed,
+  5 skipped;
+- =cargo fmt --check= on the four crates clean; =prek run --files= over
+  every changed and untracked file passed (clippy of the touched packages
+  and their dependents included) after prettier rewrapped one §8 line.
+
+Spec amendments by the review: Fleet-Session-Archive.md §8, the first open
+question now names the check's command and exact findings, why the
+=20261027000200= precedent does not apply, and the three options for the
+human decision. Why: the implementation's wording ("as the earlier marker
+migration did") suggested the pattern had passed the gate.
+
 
 ** FSA11: SDS defenses for hosted session search
 :PROPERTIES:
@@ -5877,6 +6105,62 @@ risk is the same on the hosted platform, so hosted gets the same defenses.
 *** Verification
 - test_name: cargo nextest run -p ah-rest-server --test session_search_server
   description: Hosted search and excerpt masked, audited per tenant and budgeted per (org, user)
+  status: pending
+
+** FSA13: Hub: import writes never block request handling
+:PROPERTIES:
+:status: planned
+:depends_on: FSA5 FSA6
+:complexity: medium
+:END:
+
+A hub defect found by FSA8's first import, filed on the operator's
+instruction (2026-11-07). The issue is
+=issues/2026-11-07-a-session-import-backfill-starves-the-hubs-device-token-introspection.org=.
+FSA8's backfill and the fleet-wide import stay stopped until this is done
+and the hub on macbook-2012 runs the fix (a =NEEDS-OPERATOR= hub upgrade).
+
+*Measured (2026-11-07, the investigation of the fleet LLM proxy outage):*
+- At the importer's defaults (2 uploads at 4 MiB/s), the hub stalled on
+  device-token introspection. From 00:35 the remote LLM proxy logged 614
+  "device token verifier unavailable" refusals; each stall closed capture
+  sessions fail-closed, leaving agent sessions across the fleet stuck on
+  =ERR_PROXY_TUNNEL=.
+- Throttled to 1 upload at 1 MiB/s, low priority:
+  - 4 introspection probes took 1.1-6.9 s (normally about 2 ms);
+  - the hub stalled at 07:58, 08:05, 08:12 and 08:19-08:20;
+  - 24 capture sessions were closed at 07:58.
+- After the backfill stopped at 08:20:29, 0 of about 800 probes were slow,
+  and the proxy logged 0 verifier errors.
+- During the backfill the hub's RSS rose from about 400 MiB to 1.5 GiB. Its
+  database reached 19.7 GB, with =chat_blind_index= at about 56.5 million
+  rows, after about 1,900 sessions of one host.
+- Conclusion: hub requests queue behind the import's write transactions, so
+  throttling bytes on the client does not help.
+
+*** Deliverables
+- [ ] Find the contended resource with evidence: the SQLite writer lock,
+  pool wait or a transaction that spans an append and its indexing, and
+  whether introspection itself writes (a last-used update, for example).
+- [ ] The hub serves authentication and token introspection independently of
+  import writes. Import transactions are bounded: indexing runs in bounded
+  batches or off the request path. Auth reads never wait behind them. If a
+  server-side admission limit on imports is needed, Fleet-Session-Archive.md
+  §3 "Bulk import" states it. Spec amended first.
+- [ ] Memory: the hub's RSS under a backfill stays bounded, with the bound
+  stated, or the growth is explained.
+- [ ] Blind-index growth: rows and bytes per indexed session are measured
+  and compared with the spec (Encrypted-Chat-History-Database.md). A
+  capacity estimate for the fleet's history (about 65 GB of native stores)
+  is recorded here before FSA8 enables more hosts.
+- [ ] Test: a load test against a real server runs an import at the
+  importer's default limits while it probes token introspection. Every
+  probe answers within a stated bound (p99 under 100 ms, for example); it
+  fails before the fix.
+
+*** Verification
+- test_name: an import under load leaves token introspection responsive (ah-rest-server)
+  description: Import at default limits with concurrent introspection probes; p99 within the stated bound
   status: pending
 
 ** FSA12: Tenant-scoped personal chat history

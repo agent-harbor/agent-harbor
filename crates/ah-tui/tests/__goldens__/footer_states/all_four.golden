@@ -1,13 +1,13 @@
 # Runtime UI-switch footer — four states (width=120)
 #
 # State 1: native view (seeded session) -> Switch to AH TUI
- ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                                    Context: 0%  F4 Switch to AH TUI
+ ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                                     Context: 0%  F4 Switch to AH TUI
 #
 # State 2: activity view, known agent (Codex) -> Switch to Codex TUI
-  ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                               Context: 0%  F4 Switch to Codex TUI
+ ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                                  Context: 0%  F4 Switch to Codex TUI
 #
 # State 3: activity view, unrecognized agent -> Switch to Native TUI
-  ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                              Context: 0%  F4 Switch to Native TUI
+ ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                                 Context: 0%  F4 Switch to Native TUI
 #
 # State 4: ACP session (no native view) -> passive Codex (ACP) label
-  ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                                          Context: 0%  Codex (ACP)
+ ⛨ 0 halts prevented • ◳ 0 changes recorded · 0 MB                                             Context: 0%  Codex (ACP)

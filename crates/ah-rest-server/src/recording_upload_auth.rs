@@ -469,10 +469,12 @@ async fn live_placement_on(
 ///
 /// * `recording_upload`: the session is the token's and is still placed on
 ///   the executor the token was issued to.
-/// * `session_import`: the session is an imported session of `tenant` whose
-///   origin node is the token's executor (Fleet-Session-Archive.md §3,
-///   "Authentication"). A live session, or one another executor imported, is
-///   refused.
+/// * `session_import`: the session's recording is uploaded only by its
+///   origin node, under recording generations, and the import registration
+///   that put it there names the token's executor as that origin
+///   (Fleet-Session-Archive.md §3, "Authentication" and "Session
+///   properties"). A session whose recording the server ingests from the
+///   running session, or one another executor imported, is refused.
 pub async fn authorize_recording_upload(
     db: &Database,
     tenant: &TenantContext,
@@ -522,9 +524,18 @@ async fn authorize_imported_session_upload(
 ) -> Result<(), ServerError> {
     let org_id = tenant.org_id().as_str();
     let mut tx = db.begin_tenant_tx(org_id).await?;
-    let imported = ah_local_db::ImportedSessions::get(tx.as_mut(), org_id, session_id).await?;
+    // The property admits the scope at all: only a recording its origin node
+    // uploads under recording generations is uploaded by an executor's
+    // import. The registration's key names which executor that origin is;
+    // the scope is the import's own, so it reads the import's key.
+    let generation =
+        ah_local_db::RecordingGenerations::get(tx.as_mut(), org_id, session_id).await?;
+    let registration = match generation {
+        Some(_) => ah_local_db::ImportedSessions::get(tx.as_mut(), org_id, session_id).await?,
+        None => None,
+    };
     tx.commit().await.map_err(ah_local_db::Error::from)?;
-    if imported.is_some_and(|row| row.origin_node == claims.executor_id) {
+    if registration.is_some_and(|row| row.origin_node == claims.executor_id) {
         return Ok(());
     }
     tracing::warn!(
