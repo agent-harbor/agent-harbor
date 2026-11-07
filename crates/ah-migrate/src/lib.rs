@@ -711,8 +711,11 @@ const WORKSPACE_FEED_SWEEP_PRIVILEGES: [(&str, &str); 2] = [
 /// The [`UNSERVED_TENANT_TABLES`] whose `id` is drawn from an owned serial
 /// sequence. Nothing hosted inserts into them, so convergence strips every
 /// non-owner grantee from the sequence, including the request USAGE/SELECT
-/// the platform's schema-wide pass grants.
-const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 2] = ["agents", "runtimes"];
+/// the platform's schema-wide pass grants. `session_handles` (a `bigserial`
+/// id, migration `20261107000300_session_handles`) is one of them: without it
+/// the request role kept USAGE on `session_handles_id_seq` and the hosted
+/// boot check refused every hosted server.
+const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 3] = ["agents", "runtimes", "session_handles"];
 
 /// Request-role privileges on `share_grants` (Session-Sharing permalink
 /// capability grants). `ShareGrantStore` mints (INSERT), lists and checks
