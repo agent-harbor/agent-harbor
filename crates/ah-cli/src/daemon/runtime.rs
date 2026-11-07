@@ -391,11 +391,8 @@ fn resolve_local_session_socket(
     session_id: &str,
     execution_id: &str,
 ) -> std::result::Result<PathBuf, String> {
-    let short = crate::session_id_resolve::short_session_id(session_id);
-    let runtime_base = std::env::var("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"));
-    let candidate = runtime_base.join("ah-sess").join(short).join(format!("{execution_id}.sock"));
+    let candidate = crate::session_cmd::local_session_socket_dir(session_id)
+        .join(format!("{execution_id}.sock"));
     if candidate.exists() {
         Ok(candidate)
     } else {
@@ -835,6 +832,39 @@ fn registered_daemon(primary: bool) -> ah_rest_api_contract::DirectSessionDaemon
         )),
     }
     .sanitized()
+}
+
+/// Log `daemon_started` once the daemon serves (specs/Fleet-Observability.md
+/// § 3.2): what an operator needs to tell this daemon from another one of the
+/// machine, or from the one it replaced. `isolated` is a daemon other than the
+/// machine's primary one ([`holds_reverse_stream`]). A value the build or the
+/// platform does not know is logged as `not reported`.
+fn log_daemon_started(pid_file: &DaemonPidFile, isolated: bool) {
+    const NOT_REPORTED: &str = "not reported";
+    let exe = std::env::current_exe().map_or_else(
+        |_| NOT_REPORTED.to_string(),
+        |path| path.display().to_string(),
+    );
+    // Only Unix exposes the parent in the standard library; the field is part
+    // of the event on every platform, so elsewhere it is not reported.
+    #[cfg(unix)]
+    let parent_pid = std::os::unix::process::parent_id().to_string();
+    #[cfg(not(unix))]
+    let parent_pid = NOT_REPORTED.to_string();
+    info!(
+        event = "daemon_started",
+        version = %pid_file.version,
+        commit = %pid_file.commit.as_deref().unwrap_or(NOT_REPORTED),
+        exe = %exe,
+        pid = pid_file.pid,
+        parent_pid = %parent_pid,
+        log_file = %pid_file
+            .log_file
+            .as_ref()
+            .map_or_else(|| NOT_REPORTED.to_string(), |path| path.display().to_string()),
+        isolated,
+        "daemon started"
+    );
 }
 
 /// Run the unified per-user server until it shuts down.
@@ -2963,10 +2993,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             None => aggregator,
         };
         // The running sessions whose runner is on an older build than the
-        // installed one, shown `runner behind` over REST
+        // installed one, or with an agent upgrade pending, shown over REST
         // (`specs/Live-Upgrades.md` § Display).
         if let Some(state) = direct_upstream_state.as_ref() {
-            state.runner_builds.install(crate::upgrade_cmd::runner_behind_source(
+            state.upgrade_marks.install(crate::upgrade_cmd::upgrade_marks_source(
                 pid_file_path.clone(),
             ));
         }
@@ -3079,6 +3109,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
     info!(path = %pid_file_path.display(), pid = contents.pid, "daemon PID file written");
+    log_daemon_started(
+        &contents,
+        !holds_reverse_stream(
+            acp_sock_path.as_deref(),
+            &ah_acp_bridge::default_uds_path(),
+            daemon_is_isolated(),
+        ),
+    );
     // Stop reporting steps before `serving` is recorded, so nothing overwrites it.
     startup.finish();
     // A hot-upgrade successor has now taken over: record it for the

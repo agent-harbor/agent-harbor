@@ -51,25 +51,42 @@ fn log() -> (PathBuf, std::fs::File) {
 fn the_machine_wide_socket_is_refused_and_a_pinned_one_is_not() {
     let (log_path, mut log_file) = log();
 
-    let machine_wide = Path::new("/run/agentharborfsd/ah-fs-snapshots-daemon");
-    // SAFETY-adjacent note: this only mutates this test process's own
-    // environment. cargo-nextest runs each test in its own process, and this
-    // binary holds a single test, so no other test observes the change.
-    std::env::set_var(SOCKET_ENV, machine_wide);
-    let refusal = isolated_snapshots_socket();
-    let _ = writeln!(log_file, "{} => {refusal:?}", machine_wide.display());
-    let error = refusal
-        .expect_err("the machine-wide snapshots daemon socket must be refused on every platform");
-    assert!(
-        error.contains("machine-wide"),
-        "the refusal must say what it refused and why: {error}\nlog: {}",
-        log_path.display()
-    );
-    assert!(
-        error.contains(SOCKET_ENV),
-        "the refusal must name the remedy ({SOCKET_ENV}): {error}\nlog: {}",
-        log_path.display()
-    );
+    // Linux's machine-wide socket, and the macOS LaunchDaemon's under both of
+    // its spellings (`/var` is a symlink to `/private/var` on macOS).
+    for machine_wide in [
+        "/run/agentharborfsd/ah-fs-snapshots-daemon",
+        "/var/run/agent-harbor/ah-fs-snapshots-daemon",
+        "/private/var/run/agent-harbor/ah-fs-snapshots-daemon",
+    ] {
+        let machine_wide = Path::new(machine_wide);
+        // SAFETY-adjacent note: this only mutates this test process's own
+        // environment. cargo-nextest runs each test in its own process, and
+        // this binary holds a single test, so no other test observes the
+        // change.
+        std::env::set_var(SOCKET_ENV, machine_wide);
+        let refusal = isolated_snapshots_socket();
+        let _ = writeln!(log_file, "{} => {refusal:?}", machine_wide.display());
+        let error = match refusal {
+            Err(error) => error,
+            Ok(socket) => panic!(
+                "the machine-wide snapshots daemon socket {} must be refused on every platform, \
+                 got it back as {}\nlog: {}",
+                machine_wide.display(),
+                socket.display(),
+                log_path.display()
+            ),
+        };
+        assert!(
+            error.contains("machine-wide"),
+            "the refusal must say what it refused and why: {error}\nlog: {}",
+            log_path.display()
+        );
+        assert!(
+            error.contains(SOCKET_ENV),
+            "the refusal must name the remedy ({SOCKET_ENV}): {error}\nlog: {}",
+            log_path.display()
+        );
+    }
 
     // A socket a test pinned itself (a per-user runtime dir, or this
     // checkout's own) is returned as-is: the guard refuses one socket, it does

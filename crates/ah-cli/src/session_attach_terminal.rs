@@ -284,21 +284,70 @@ impl ViewerState {
     }
 }
 
+/// Watches the agent's output for a full terminal reset (RIS, `ESC c`), which
+/// clears the whole terminal, the viewer's status row and its scroll region
+/// included. The screen snapshot a late viewer is painted from starts with
+/// one, and an agent may send one itself. A reset split across two writes is
+/// still seen.
+#[derive(Default)]
+struct FullResetWatch {
+    after_escape: bool,
+}
+
+impl FullResetWatch {
+    /// Whether `bytes`, following everything seen before, contain a full reset.
+    fn saw_reset(&mut self, bytes: &[u8]) -> bool {
+        let mut seen = false;
+        for &byte in bytes {
+            if self.after_escape && byte == b'c' {
+                seen = true;
+            }
+            self.after_escape = byte == 0x1b;
+        }
+        seen
+    }
+}
+
 /// The follower's stdout: the agent's output goes to the terminal and to the
 /// screen model, so the model always matches what the viewer has drawn. While
 /// the AH TUI has the terminal the output goes to the model only.
-struct ScreenWriter {
-    inner: tokio::io::Stdout,
+///
+/// After output that reset the terminal, the viewer's chrome (the scroll region
+/// and the status row) is drawn again at the next flush, which the follower
+/// issues after each frame, so it lands after the whole frame. The chrome is not
+/// the agent's: it never reaches the screen model.
+struct ScreenWriter<W> {
+    inner: W,
     state: ViewerState,
+    /// The viewer's window, `(cols, rows)`, read when the chrome is redrawn.
+    window: fn() -> (u16, u16),
+    resets: FullResetWatch,
+    /// Chrome bytes still to write before the next flush completes.
+    chrome: Vec<u8>,
+    chrome_lost: bool,
 }
 
-impl AsyncWrite for ScreenWriter {
+impl<W> ScreenWriter<W> {
+    fn new(inner: W, state: ViewerState, window: fn() -> (u16, u16)) -> Self {
+        Self {
+            inner,
+            state,
+            window,
+            resets: FullResetWatch::default(),
+            chrome: Vec::new(),
+            chrome_lost: false,
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for ScreenWriter<W> {
     fn poll_write(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
         if self.state.suspended.load(std::sync::atomic::Ordering::SeqCst) {
+            // The TUI has the terminal; the chrome is repainted when it exits.
             self.state.feed(buf);
             return std::task::Poll::Ready(Ok(buf.len()));
         }
@@ -306,7 +355,11 @@ impl AsyncWrite for ScreenWriter {
             // Feed only what the terminal took: a partial write is retried by the
             // caller with the rest, which must not reach the model twice.
             std::task::Poll::Ready(Ok(written)) => {
-                self.state.feed(&buf[..written]);
+                let this = &mut *self;
+                this.state.feed(&buf[..written]);
+                if this.resets.saw_reset(&buf[..written]) {
+                    this.chrome_lost = true;
+                }
                 std::task::Poll::Ready(Ok(written))
             }
             other => other,
@@ -317,7 +370,30 @@ impl AsyncWrite for ScreenWriter {
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<std::io::Result<()>> {
-        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        let this = &mut *self;
+        if this.state.suspended.load(std::sync::atomic::Ordering::SeqCst) {
+            // The AH TUI took the terminal after the reset; the chrome is
+            // repainted when it exits, and must not be drawn over it.
+            this.chrome_lost = false;
+        }
+        if this.chrome_lost && this.chrome.is_empty() {
+            this.chrome_lost = false;
+            let (cols, rows) = (this.window)();
+            this.chrome = attach_chrome::status_row(rows, cols);
+        }
+        while !this.chrome.is_empty() {
+            match std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.chrome) {
+                std::task::Poll::Ready(Ok(0)) => {
+                    return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                }
+                std::task::Poll::Ready(Ok(written)) => {
+                    this.chrome.drain(..written);
+                }
+                std::task::Poll::Ready(Err(error)) => return std::task::Poll::Ready(Err(error)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+        std::pin::Pin::new(&mut this.inner).poll_flush(cx)
     }
 
     fn poll_shutdown(
@@ -383,10 +459,21 @@ fn palette_step(chunk: &[u8], filter: &str) -> PaletteStep {
     PaletteStep::Filter(format!("{filter}{typed}"))
 }
 
+/// The session's snapshot mode as the attached viewer learns it: empty until
+/// the server answers (or for good, when it cannot), which reads as a session
+/// that takes snapshots (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
+pub type SnapshotModeCell = std::sync::Arc<std::sync::OnceLock<ah_tui::view_model::FsSnapshotMode>>;
+
 /// Show the palette and read keys until one of them closes it or names a
-/// command. `rest` holds keys that came in the same read as the leader.
-async fn palette_session(mut rest: Vec<u8>, stdin: &mut tokio::io::Stdin) -> Option<Command> {
-    let rows_all = attach_chrome::palette_rows();
+/// command. `rest` holds keys that came in the same read as the leader;
+/// `snapshots` is the session's snapshot mode as known when the palette
+/// opens, which decides whether the recorded-changes command is listed.
+async fn palette_session(
+    mut rest: Vec<u8>,
+    stdin: &mut tokio::io::Stdin,
+    snapshots: ah_tui::view_model::FsSnapshotMode,
+) -> Option<Command> {
+    let rows_all = attach_chrome::palette_rows(snapshots);
     let mut filter = String::new();
     let (cols, rows) = current_viewport();
     paint(&attach_chrome::palette(
@@ -471,6 +558,12 @@ async fn run_tui(state: &ViewerState) {
 /// Run an attached terminal over `stream` until the user detaches or the
 /// session ends.
 ///
+/// `snapshots` receives whether the session takes filesystem snapshots, asked
+/// in the background so the attach never waits for it: without them the
+/// palette does not offer the recorded-changes command
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1). The status row shows
+/// only the leader caption, so it has no changes segment either way.
+///
 /// `read_only` suppresses the input path entirely rather than filtering it:
 /// a viewer has nothing to send, and not opening the path at all is one fewer
 /// place for a bypass to hide. The executor enforces this again regardless.
@@ -481,6 +574,7 @@ pub async fn run_attached_terminal<S>(
     prediction_threshold: Duration,
     prediction_transport: PredictionTransport,
     on_close: Option<OnClose>,
+    snapshots: SnapshotModeCell,
 ) -> Result<AttachExit>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -552,7 +646,12 @@ where
                             // screen model only, so it cannot draw over the palette's rows;
                             // the screen is repainted from the model when it closes.
                             input_state.suspended.store(true, std::sync::atomic::Ordering::SeqCst);
-                            next = palette_session(std::mem::take(&mut rest), &mut stdin).await;
+                            next = palette_session(
+                                std::mem::take(&mut rest),
+                                &mut stdin,
+                                snapshots.get().copied().unwrap_or_default(),
+                            )
+                            .await;
                             input_state.suspended.store(false, std::sync::atomic::Ordering::SeqCst);
                             repaint_agent(&input_state).await;
                         }
@@ -567,10 +666,7 @@ where
         stream,
         FollowerStdio {
             stdin: follower_stdin,
-            stdout: ScreenWriter {
-                inner: tokio::io::stdout(),
-                state: state.clone(),
-            },
+            stdout: ScreenWriter::new(tokio::io::stdout(), state.clone(), current_viewport),
         },
         FollowerOptions {
             prediction_mode,
@@ -578,6 +674,9 @@ where
             prediction_threshold,
             control_rx: Some(control_rx),
             exit_status_tx: Some(exit_tx),
+            // The viewer paints from the recorder's screen, so a late attach shows
+            // the agent's current screen, not the frames still retained.
+            request_screen_backlog: true,
             ..FollowerOptions::default()
         },
     ));
@@ -678,6 +777,53 @@ mod tests {
         }
     }
     use super::*;
+
+    /// A full reset is seen whole, split across two writes, and not in output
+    /// that only has an escape before some other byte.
+    #[test]
+    fn full_reset_watch_sees_a_reset_split_across_writes() {
+        let mut watch = FullResetWatch::default();
+        assert!(!watch.saw_reset(b"plain \x1b[0m output"));
+        assert!(watch.saw_reset(b"before\x1bcafter"));
+        assert!(!watch.saw_reset(b"ends with an escape \x1b"));
+        assert!(watch.saw_reset(b"c continues it"));
+        assert!(!watch.saw_reset(b"\x1b"));
+        assert!(!watch.saw_reset(b"[?25l"));
+    }
+
+    fn fixed_window() -> (u16, u16) {
+        (100, 30)
+    }
+
+    /// Output that resets the terminal wipes the viewer's status row and
+    /// scroll region; the next flush draws them again, after the output, and
+    /// the chrome never reaches the screen model (a late viewer's snapshot
+    /// starts with such a reset).
+    #[tokio::test]
+    async fn screen_writer_redraws_the_chrome_after_a_reset() {
+        let state = ViewerState::new(29, 100);
+        let mut writer = ScreenWriter::new(Vec::<u8>::new(), state.clone(), fixed_window);
+        writer.write_all(b"\x1bcSNAPSHOT").await.expect("write");
+        writer.flush().await.expect("flush");
+        let chrome = attach_chrome::status_row(30, 100);
+        let mut expected = b"\x1bcSNAPSHOT".to_vec();
+        expected.extend_from_slice(&chrome);
+        assert_eq!(
+            writer.inner, expected,
+            "the chrome follows the reset's output"
+        );
+        let model = state.snapshot();
+        assert!(
+            !String::from_utf8_lossy(&model).contains(attach_chrome::STATUS_CAPTION),
+            "the chrome must stay out of the agent's screen model"
+        );
+
+        // Output without a reset leaves the chrome alone.
+        writer.inner.clear();
+        writer.write_all(b"more output").await.expect("write");
+        writer.flush().await.expect("flush");
+        assert_eq!(writer.inner, b"more output".to_vec());
+    }
 
     #[test]
     #[serial_test::parallel(env)]

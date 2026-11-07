@@ -12,8 +12,19 @@
 //! exceed it. Budgets count content, not requests; the request-rate limiter is
 //! separate.
 //!
-//! The ledger is in daemon memory: a restart starts every principal afresh,
-//! like the UI credentials it is keyed beside, which a restart also signs out.
+//! The ledger is in the server process's memory: a restart starts every
+//! principal afresh, like the UI credentials it is keyed beside, which a
+//! restart also signs out. On a multi-tenant server the ledger holds one
+//! entry per (organization, user) ([`BudgetKey::TenantUser`]) and is likewise
+//! per process: replicas behind one endpoint would each keep their own
+//! (`specs/Sensitive-Data-Sources.md` § "Read budgets on a multi-tenant
+//! server").
+//!
+//! The ledger is bounded ([`MAX_PRINCIPALS`] principals, [`MAX_ENTRIES_PER_PRINCIPAL`]
+//! reads each). A new principal that finds it full first drops the ledgers
+//! whose window is empty, then evicts the least recently used one, so a
+//! server with more active principals than the cap keeps serving: the
+//! evicted principal starts afresh, the one way the bound weakens a budget.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
@@ -36,21 +47,36 @@ pub const BURST_ALERT_PERCENT: u64 = 80;
 /// stays bounded whatever the limits are.
 const MAX_ENTRIES_PER_PRINCIPAL: usize = 50_000;
 
-/// Principals tracked at once. Each live agent session is one; humans share
-/// one. Ledgers whose window is empty are dropped first.
-const MAX_PRINCIPALS: usize = 10_000;
+/// Principals tracked at once: each live agent session is one, humans share
+/// one, and on a multi-tenant server each (organization, user) that read in
+/// the last hour is one. When a new principal finds the ledger full, ledgers
+/// whose window is empty are dropped first, then the least recently used one
+/// is evicted ([`ReadBudgets::ledger_for`]).
+pub const MAX_PRINCIPALS: usize = 10_000;
 
 /// Who a budget belongs to.
 ///
 /// Every human UI credential shares [`Self::Human`]: a same-user process can
 /// mint fresh UI credentials (`ah webui --login-url`), and a budget per
 /// credential would let each new one start afresh. Agent sessions have one
-/// ledger each, keyed by session id.
+/// ledger each, keyed by session id. On a single-user server every REST
+/// credential shares [`Self::RestClient`]; on a multi-tenant server a REST
+/// credential is charged to its organization and user
+/// ([`Self::TenantUser`]), so one user's reads never spend another's budget.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BudgetKey {
     Human,
     AgentSession(String),
     RestClient,
+    /// A REST caller of a multi-tenant server: its organization and the user
+    /// the tenant middleware authenticated (the JWT's `sub`, or the hosted
+    /// browser session's user). `None` for a credential that names no user
+    /// (an `AhSdkToken`): every such caller of one organization shares one
+    /// ledger, so minting another token does not start afresh.
+    TenantUser {
+        org_id: String,
+        user_id: Option<String>,
+    },
 }
 
 impl BudgetKey {
@@ -60,6 +86,10 @@ impl BudgetKey {
             Self::Human => "human-ui".to_string(),
             Self::AgentSession(session) => format!("agent-session:{session}"),
             Self::RestClient => "rest-credential".to_string(),
+            Self::TenantUser { org_id, user_id } => match user_id {
+                Some(user) => format!("rest-credential:{org_id}:{user}"),
+                None => format!("rest-credential:{org_id}:unattributed"),
+            },
         }
     }
 }
@@ -140,6 +170,9 @@ struct Ledger {
     /// (one per window). Separate from the burst alert, so a burst at 80%
     /// does not silence the exhaustion that follows it.
     refusal_alerted_until: Option<Instant>,
+    /// When the principal last charged, or was refused or alerted: the
+    /// least recently used ledger is the one evicted when the ledger is full.
+    last_used: Option<Instant>,
 }
 
 impl Ledger {
@@ -176,15 +209,88 @@ impl Ledger {
 /// documents), the limit, and how to read the dimension off a [`Charge`].
 type DimensionCheck = (Dimension, u64, u64, u64, fn(&Charge) -> u64);
 
-/// The daemon's read ledgers, one per [`BudgetKey`].
-#[derive(Debug, Default)]
+/// The server process's read ledgers, one per [`BudgetKey`], at most
+/// `max_principals` of them.
+#[derive(Debug)]
 pub struct ReadBudgets {
     ledgers: Mutex<HashMap<BudgetKey, Ledger>>,
+    max_principals: usize,
+}
+
+impl Default for ReadBudgets {
+    fn default() -> Self {
+        Self::with_max_principals(MAX_PRINCIPALS)
+    }
 }
 
 impl ReadBudgets {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A ledger that tracks at most `max_principals` principals (at least
+    /// one); [`MAX_PRINCIPALS`] is the server's.
+    pub fn with_max_principals(max_principals: usize) -> Self {
+        Self {
+            ledgers: Mutex::new(HashMap::new()),
+            max_principals: max_principals.max(1),
+        }
+    }
+
+    /// The number of principals the ledger holds now.
+    pub fn tracked_principals(&self) -> usize {
+        self.ledgers.lock().map(|ledgers| ledgers.len()).unwrap_or(0)
+    }
+
+    /// The ledger of `key`, created when absent. A new key that finds the
+    /// map full first drops every ledger whose window is empty (and has no
+    /// alert suppression running), then, if it is still full, evicts the
+    /// least recently used ledger. The map therefore never holds more than
+    /// `max_principals` ledgers, and a new principal is never refused for
+    /// lack of room: refusing it would let a burst of principals deny every
+    /// later one, which on a multi-tenant server is one tenant denying
+    /// another. The evicted principal, the idlest one, starts afresh: a
+    /// caller can force that on itself only by having [`MAX_PRINCIPALS`]
+    /// other principals read after it within the hour, the residual risk
+    /// `specs/Sensitive-Data-Sources.md` § "Read budgets on a multi-tenant
+    /// server" accepts.
+    fn ledger_for<'m>(
+        ledgers: &'m mut HashMap<BudgetKey, Ledger>,
+        max_principals: usize,
+        key: &BudgetKey,
+        now: Instant,
+    ) -> &'m mut Ledger {
+        if !ledgers.contains_key(key) && ledgers.len() >= max_principals {
+            ledgers.retain(|_, ledger| {
+                ledger.expire(now);
+                let alert_pending = [ledger.burst_alerted_until, ledger.refusal_alerted_until]
+                    .into_iter()
+                    .flatten()
+                    .any(|until| now < until);
+                !ledger.entries.is_empty() || alert_pending
+            });
+            while ledgers.len() >= max_principals {
+                let idlest = ledgers
+                    .iter()
+                    .min_by_key(|(_, ledger)| ledger.last_used)
+                    .map(|(key, _)| key.clone());
+                match idlest {
+                    Some(idlest) => {
+                        tracing::warn!(
+                            principal = %idlest.label(),
+                            max_principals,
+                            "the read-budget ledger is full; evicting its least recently used \
+                             principal"
+                        );
+                        ledgers.remove(&idlest);
+                    }
+                    None => break,
+                }
+            }
+        }
+        let ledger = ledgers.entry(key.clone()).or_default();
+        ledger.last_used = Some(now);
+        ledger
     }
 
     /// The window's totals for `key` (zero for an unknown principal).
@@ -287,21 +393,7 @@ impl ReadBudgets {
             limit: 0,
             retry_after: None,
         })?;
-        if !ledgers.contains_key(key) && ledgers.len() >= MAX_PRINCIPALS {
-            ledgers.retain(|_, ledger| {
-                ledger.expire(now);
-                !ledger.entries.is_empty()
-            });
-            if ledgers.len() >= MAX_PRINCIPALS {
-                return Err(BudgetRefusal {
-                    dimension: Dimension::Reads,
-                    used: 0,
-                    limit: 0,
-                    retry_after: Some(BUDGET_WINDOW),
-                });
-            }
-        }
-        let ledger = ledgers.entry(key.clone()).or_default();
+        let ledger = Self::ledger_for(&mut ledgers, self.max_principals, key, now);
         ledger.expire(now);
 
         let dimensions: [DimensionCheck; 3] = [
@@ -387,7 +479,7 @@ impl ReadBudgets {
         let Ok(mut ledgers) = self.ledgers.lock() else {
             return false;
         };
-        let ledger = ledgers.entry(key.clone()).or_default();
+        let ledger = Self::ledger_for(&mut ledgers, self.max_principals, key, now);
         if ledger.refusal_alerted_until.is_some_and(|until| now < until) {
             return false;
         }
@@ -531,6 +623,112 @@ mod tests {
         );
         assert!(budgets.take_refusal_alert(&key, now + BUDGET_WINDOW));
         assert!(budgets.take_refusal_alert(&BudgetKey::RestClient, now));
+    }
+
+    fn tenant_user(org: &str, user: Option<&str>) -> BudgetKey {
+        BudgetKey::TenantUser {
+            org_id: org.to_string(),
+            user_id: user.map(str::to_string),
+        }
+    }
+
+    /// FSA11: on a multi-tenant server each (organization, user) has its own
+    /// ledger, so one user's exhausted budget limits neither another user of
+    /// the organization, nor the same user id in another organization, nor
+    /// the organization's unattributed (SDK-token) callers.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn tenant_users_have_separate_ledgers() {
+        let budgets = ReadBudgets::new();
+        let limit = budget(1, 100, 1_000_000);
+        let now = Instant::now();
+        let alice_a = tenant_user("org-a", Some("alice"));
+        budgets
+            .try_charge(&alice_a, limit, limit, transcript(1), now)
+            .expect("alice in A");
+        assert!(
+            budgets.try_charge(&alice_a, limit, limit, transcript(1), now).is_err(),
+            "alice's budget in A is spent"
+        );
+        for other in [
+            tenant_user("org-a", Some("bob")),
+            tenant_user("org-b", Some("alice")),
+            tenant_user("org-a", None),
+            BudgetKey::RestClient,
+        ] {
+            assert!(
+                budgets.exhausted(&other, limit, transcript(1), now).is_none(),
+                "{} is not limited by alice in A",
+                other.label()
+            );
+            budgets
+                .try_charge(&other, limit, limit, transcript(1), now)
+                .unwrap_or_else(|_| panic!("{} has its own ledger", other.label()));
+        }
+        assert_eq!(
+            tenant_user("org-a", Some("alice")).label(),
+            "rest-credential:org-a:alice"
+        );
+        assert_eq!(
+            tenant_user("org-a", None).label(),
+            "rest-credential:org-a:unattributed"
+        );
+    }
+
+    /// FSA11: the ledger never holds more than its cap. A new principal that
+    /// finds it full drops the ledgers whose window is empty first, then
+    /// evicts the least recently used one; it is never refused for lack of
+    /// room, and a principal still reading keeps its spent budget.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_ledger_is_bounded_and_evicts_the_least_recently_used_principal() {
+        let budgets = ReadBudgets::with_max_principals(3);
+        let limit = budget(1, 100, 1_000_000);
+        let start = Instant::now();
+        let user = |n: u32| tenant_user("org-a", Some(&format!("user-{n}")));
+
+        // Three principals fill it; user-0 read first, so it is the idlest.
+        for n in 0..3 {
+            let at = start + Duration::from_secs(u64::from(n));
+            budgets.try_charge(&user(n), limit, limit, transcript(1), at).expect("fits");
+        }
+        assert_eq!(budgets.tracked_principals(), 3);
+        // user-1 reads again (refused, but it is in use), so user-0 stays the
+        // least recently used.
+        let later = start + Duration::from_secs(10);
+        assert!(budgets.try_charge(&user(1), limit, limit, transcript(1), later).is_err());
+
+        // A fourth principal is admitted, and user-0 is evicted.
+        budgets
+            .try_charge(&user(3), limit, limit, transcript(1), later)
+            .expect("a new principal is never refused for lack of room");
+        assert_eq!(budgets.tracked_principals(), 3, "the cap holds");
+        assert_eq!(budgets.usage(&user(0), later), Charge::default(), "evicted");
+        for n in [1, 2] {
+            assert!(
+                budgets.exhausted(&user(n), limit, transcript(1), later).is_some(),
+                "user-{n} still has its spent budget"
+            );
+        }
+
+        // Once the window of every ledger is empty, a newcomer drops them all
+        // rather than evicting one by one.
+        let next_hour = later + BUDGET_WINDOW;
+        budgets
+            .try_charge(&user(4), limit, limit, transcript(1), next_hour)
+            .expect("admitted");
+        assert_eq!(
+            budgets.tracked_principals(),
+            1,
+            "the idle ledgers were dropped"
+        );
+
+        // An alert for an unknown principal also goes through the bound.
+        let crowded = ReadBudgets::with_max_principals(1);
+        crowded.try_charge(&user(0), limit, limit, transcript(1), start).expect("fits");
+        assert!(crowded.take_refusal_alert(&user(1), start));
+        assert_eq!(crowded.tracked_principals(), 1);
+        assert_eq!(ReadBudgets::new().max_principals, MAX_PRINCIPALS);
     }
 
     #[test]

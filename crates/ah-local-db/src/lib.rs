@@ -59,6 +59,7 @@ pub mod policy_decision_log;
 pub mod prompt_snapshots;
 pub mod quarantine;
 pub mod rate_limit_parking;
+pub mod recording_generations;
 pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
@@ -68,6 +69,7 @@ pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
 pub mod session_git_state;
+pub mod session_handles;
 pub mod session_obligations;
 pub mod session_parentage;
 pub mod session_suggestions;
@@ -125,6 +127,19 @@ pub enum Error {
     /// set; `disjoint-data-source-policy`). Nothing was written.
     #[error("{0}")]
     DataSourcePolicy(ah_domain_types::DisjointDataSourcePolicy),
+
+    /// Session-Handles.md SH-AREQ5: the name is held by another live session
+    /// of the same scope, and the claim did not ask to take it over. Nothing
+    /// was written.
+    #[error(
+        "session name {name} is held by live session {holder_session_id}; pass --replace to take it over"
+    )]
+    SessionNameHeld {
+        /// The name asked for.
+        name: String,
+        /// The live session holding it.
+        holder_session_id: String,
+    },
 }
 
 impl Error {
@@ -315,6 +330,7 @@ pub use imported_sessions::{
     IMPORT_PARENT_RELATIONS, ImportKey, ImportProvenanceFields, ImportedSessionRecord,
     ImportedSessions, NativeFileState, NewImportedSession,
 };
+pub use recording_generations::RecordingGenerations;
 pub use session_delivery_operations::{
     NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
     SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,
@@ -412,8 +428,11 @@ pub use session_workspace_cleanups::{
 /// settings, the per-user deduplicated commit / request ledger, and the
 /// materialized per-user rollup.
 pub use telemetry_badges::{
-    BadgeLedgerStore, BadgeUserRollupStore, CommitLedgerOutcome, MaterializedBadgeRollup,
-    PullRequestLedgerOutcome, StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore,
+    BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeOwnedSession,
+    BadgeUserRollupStore, CommitLedgerOutcome, HOSTED_BADGE_RELATIONS, HOSTED_BADGE_SERVICE_POLICY,
+    HostedBadgeRelation, HostedBadgeScope, MaterializedBadgeRollup, PullRequestLedgerOutcome,
+    StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore, connect_badge_service_pool,
+    hosted_badge_service_role,
 };
 
 /// Admission control + per-workload connection budgets (Durable-Execution-

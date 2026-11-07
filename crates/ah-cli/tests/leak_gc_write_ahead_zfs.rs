@@ -83,7 +83,7 @@ fn a_crash_between_allocation_and_the_owner_worker_is_still_collected() {
     let dataset = ah_cli::test_config::zfs::dataset_path();
     let ready = which::which("zfs").is_ok()
         && !socket.is_empty()
-        && !ah_domain_types::test_harness::is_machine_wide_snapshots_socket(std::path::Path::new(
+        && !ah_domain_types::workspace::is_system_wide_snapshots_socket(std::path::Path::new(
             &socket,
         ))
         && mount.is_ok()

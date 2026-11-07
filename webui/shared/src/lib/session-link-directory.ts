@@ -34,9 +34,14 @@ export interface SessionDirectoryEntry {
   host?: string;
   /**
    * The session's handle, `<host>:<name>` (the tmux `host:window` slug,
-   * TLINK-AREQ9), when it was launched with a name.
+   * TLINK-AREQ9; the hub's `handle.display`).
    */
   handle?: string;
+  /**
+   * The handle moved to another session (Session-Handles.md SH-AREQ5): it
+   * names that session now, and this one is no longer reached by it.
+   */
+  handleSuperseded?: boolean;
 }
 
 /** What an id-shaped token names. */
@@ -87,6 +92,7 @@ const FLEET_LABEL_RE = /^[^\s/]*[@:][^\s/]*$/;
 const NAME_CONTINUES_BEFORE = /[A-Za-z0-9_@./~-]/;
 const NAME_CONTINUES_AFTER = /[A-Za-z0-9_@/-]/;
 const WORD_CHAR = /[A-Za-z0-9_]/;
+const LETTERS_ONLY_RE = /^[a-z]+$/;
 
 /** `<parent>.<suffix>` split at the first dot (a child id: `<uuid>.corner-cases`). */
 function splitId(id: string): { parent: string; suffix: string | undefined } {
@@ -146,6 +152,10 @@ export class SessionLinkDirectory {
   private readonly entries: SessionDirectoryEntry[];
   /** Label → the ids that carry it. */
   private readonly byLabel = new Map<string, Set<string>>();
+  /** The name of a held handle (after `<host>:`) → the ids that hold it. */
+  private readonly byHandleName = new Map<string, Set<string>>();
+  /** Every held handle, its host lower-cased: spellings no description takes. */
+  private readonly heldHandles = new Set<string>();
   /** Every host the list names, lower-cased: the hosts a handle may be asked about. */
   private readonly hosts = new Set<string>();
 
@@ -158,14 +168,16 @@ export class SessionLinkDirectory {
       this.entries.push(entry);
       const host = entry.host?.trim();
       if (host) this.hosts.add(host.toLowerCase());
-      const handleHost = entry.handle ? splitHandle(entry.handle.trim())?.host : undefined;
-      if (handleHost) this.hosts.add(handleHost.toLowerCase());
-      const label = entry.label?.trim();
-      if (label && label.length >= MIN_LABEL_LENGTH) {
-        const ids = this.byLabel.get(label) ?? new Set<string>();
-        ids.add(entry.id);
-        this.byLabel.set(label, ids);
+      const handle = entry.handle ? splitHandle(entry.handle.trim()) : undefined;
+      if (handle) {
+        this.hosts.add(handle.host.toLowerCase());
+        if (!entry.handleSuperseded) {
+          addTo(this.byHandleName, handle.name, entry.id);
+          this.heldHandles.add(handleKey(handle));
+        }
       }
+      const label = entry.label?.trim();
+      if (label && label.length >= MIN_LABEL_LENGTH) addTo(this.byLabel, label, entry.id);
     }
   }
 
@@ -232,7 +244,10 @@ export class SessionLinkDirectory {
     const parts = splitHandle(token);
     if (!parts) return { kind: 'none' };
     let candidates = this.entries.filter(
-      entry => entry.handle !== undefined && sameSessionHandle(entry.handle.trim(), token),
+      entry =>
+        entry.handle !== undefined &&
+        !entry.handleSuperseded &&
+        sameSessionHandle(entry.handle.trim(), token),
     );
     if (candidates.length === 0) {
       // A label two sessions share names neither (TLINK-AREQ2).
@@ -261,23 +276,56 @@ export class SessionLinkDirectory {
    * `host:label` is one name, not a host and a name.
    */
   findNames(text: string, options: SessionLinkOptions = {}): SessionNameMatch[] {
-    const found: SessionNameMatch[] = [];
+    // Each spelling, with the sessions it would name and the label it spells.
+    // A handle's name claims its spellings first: the description of an older
+    // session in the same tmux window often reads the same.
+    const spellings = new Map<string, { ids: Set<string>; label: string }>();
+    const spell = (spelling: string, id: string, label: string): void => {
+      const entry = spellings.get(spelling) ?? { ids: new Set<string>(), label };
+      entry.ids.add(id);
+      spellings.set(spelling, entry);
+    };
+    // A handle's name written short (Session-Handles.md SH-AREQ7): `@<name>`,
+    // or the bare name when it holds `@` (`<base>@<manager>`). A name held
+    // on two hosts names neither, as the hub answers it ambiguous.
+    for (const [name, ids] of this.byHandleName) {
+      // A letters-only window name (`main`, `test`) written `@main` is a
+      // decorator, a JSDoc tag or a git ref far more often than a session.
+      if (name.length < MIN_LABEL_LENGTH || LETTERS_ONLY_RE.test(name)) continue;
+      for (const id of ids) {
+        spell(`@${name}`, id, name);
+        if (name.includes('@')) spell(name, id, name);
+      }
+    }
+    const claimed = new Set(spellings.keys());
+    const spellLabel = (spelling: string, id: string, label: string): void => {
+      if (!claimed.has(spelling)) spell(spelling, id, label);
+    };
     for (const [label, ids] of this.byLabel) {
       // A label two sessions share names neither.
       if (ids.size !== 1) continue;
       const id = ids.values().next().value as string;
-      if (id === options.excludeId) continue;
       const host = this.entry(id)?.host?.trim();
-      const spellings = [`@${label}`];
+      spellLabel(`@${label}`, id, label);
       // A session with a handle is spelled `<host>:<name>` by its handle
       // (resolveHandle), never by its description.
-      if (host && !this.entry(id)?.handle) spellings.push(`${host}:${label}`);
-      if (FLEET_LABEL_RE.test(label)) spellings.push(label);
-      for (const spelling of spellings) {
-        for (let at = text.indexOf(spelling); at >= 0; at = text.indexOf(spelling, at + 1)) {
-          const end = at + spelling.length;
-          if (isBounded(text, at, end)) found.push({ start: at, end, id, label });
-        }
+      if (
+        host &&
+        !this.entry(id)?.handle &&
+        !this.heldHandles.has(handleKey({ host, name: label }))
+      )
+        spellLabel(`${host}:${label}`, id, label);
+      if (FLEET_LABEL_RE.test(label)) spellLabel(label, id, label);
+    }
+    const found: SessionNameMatch[] = [];
+    for (const [spelling, { ids, label }] of spellings) {
+      // A spelling two sessions share names neither.
+      if (ids.size !== 1) continue;
+      const id = ids.values().next().value as string;
+      if (id === options.excludeId) continue;
+      for (let at = text.indexOf(spelling); at >= 0; at = text.indexOf(spelling, at + 1)) {
+        const end = at + spelling.length;
+        if (isBounded(text, at, end)) found.push({ start: at, end, id, label });
       }
     }
     found.sort((a, b) => b.end - b.start - (a.end - a.start) || a.start - b.start);
@@ -288,6 +336,18 @@ export class SessionLinkDirectory {
     }
     return chosen.sort((a, b) => a.start - b.start);
   }
+}
+
+/** A handle as a set key: the host compares case-insensitively, the name exactly. */
+function handleKey(handle: { host: string; name: string }): string {
+  return `${handle.host.toLowerCase()}:${handle.name}`;
+}
+
+/** Record that `id` carries `key`. */
+function addTo(map: Map<string, Set<string>>, key: string, id: string): void {
+  const ids = map.get(key) ?? new Set<string>();
+  ids.add(id);
+  map.set(key, ids);
 }
 
 /**

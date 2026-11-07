@@ -1,0 +1,89 @@
+#+TITLE: An organization that disabled Claude Code subscription access strands sessions on its accounts: the remote proxy passes the refusal on and keeps handing the accounts out
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-07
+  :observed_in: fleet remote proxy on macbook-2012 (agent-harbor-cli 0.6.16, pin 13), sessions on nixos-ci-bare-003 and other devices
+  :area: crates/llm-api-proxy/src/remote/injection.rs (decide_replay), crates/ah-credentials/src/limit_reset.rs (ACCOUNT_403_BODY_MARKERS), crates/ah-credentials/src/account_health.rs
+  :END:
+
+  Claude Code sessions relaunched with =ai --ah-lite claude --resume= got,
+  as their first reply, "Your organization has disabled Claude subscription
+  access for Claude Code · Use an Anthropic API key instead, or ask your
+  admin to enable access", and sat at it. A second launch usually got a
+  working account. =ah accounts list= kept showing every Claude account as
+  active, and the proxy kept selecting the two accounts concerned
+  (=load_fallback=) for new sessions: at least four launches on 2026-11-07
+  between 06:42Z and the fix, on several devices.
+
+* Observed
+
+  - The remote proxy's journal on macbook-2012 names the account each
+    capture session was issued with; nothing in it records an upstream
+    status per account, and nothing on the device names the account
+    (=launcher.json=, =relay-tunnels.jsonl=).
+  - The failing launches were matched to their accounts by the device's
+    recordings (=~/.local/share/agent-harbor/recordings/<id>=, created
+    within seconds of the proxy's =issued capture session= line for the
+    device id) and by replaying them (=ah agent replay --fast=), keeping
+    only refusals answered after the launch started: a =--resume= redraws
+    the earlier conversation with its old refusal, so a count of the
+    message alone misleads.
+  - Two accounts gave the answer; accounts of other organizations, including
+    every metacraft-labs.com one launched in the window, worked. The
+    labels went to the operator, not into this record.
+
+* Cause
+
+  Claude Code 2.1 shows that message when the API answers a =401= or a =403=
+  whose message contains "OAuth authentication is currently not allowed for
+  this organization" (its =oauth_org_not_allowed= error), for a login that is
+  not a personal Pro or Max plan: the accounts' organization admin turned off
+  Claude Code's subscription access.
+
+  - The =403= form named none of =ACCOUNT_403_BODY_MARKERS= (=quota=,
+    =suspended=, =disabled=, =billing=, =subscription=), so
+    =classify_upstream_fault= returned =Other= and =decide_replay= passed it
+    on: no mark, no switch, nothing held back.
+  - The =401= form was only health evidence (Q95: suspect until 401s persist
+    three minutes), and for a login the proxy refreshes (held logins, the
+    fleet's) Q21 passed it on for the agent to retry, before any detour.
+
+  The governing spec (=specs/Remote-LLM-Proxy-Account-Selection.md= §
+  Account health) had no rule for an answer that no retry, refresh or wait
+  can change.
+
+* Fix
+
+  =specs/Remote-LLM-Proxy-Account-Selection.md= § The organization refusal
+  (new): the first such =401= or =403= marks the account unhealthy at once
+  (cause =organization_refused=, class =oauth_org_not_allowed=); a success
+  does not clear it, only a verification after the latest refusal; the
+  session is switched to a permitted alternate and the request replayed; a
+  detour's own refusal is detoured once more; Q21 does not pass it on.
+
+* Verification
+
+  - =llm-api-proxy::remote_account_selection=
+    =an_organization_refusal_marks_the_account_unhealthy_at_once_and_moves_the_session=
+    failed before the change (the =403= refusal reached the agent) and
+    passes after it, for =403= and =401=, with a named session still served
+    and given the refusal;
+    =a_detour_onto_an_account_its_organization_refuses_is_detoured_again=
+    (both forms) passes;
+    =the_load_fallback_never_binds_a_session_to_a_refused_account= failed with
+    the selection exclusion reverted (the fallback gave the refused default to
+    a new session) and passes with it.
+  - =llm-api-proxy::remote_claude=
+    =a_held_login_its_organization_refuses_is_marked_and_the_session_moves=
+    (held, refreshed Claude logins, =401= and =403=) passes.
+  - =ah-credentials= unit tests of the state machine and the classifier.
+
+* Not covered
+
+  - Local mode (=proxy.rs=, no remote proxy) still passes the =403= form on
+    and counts the =401= form as any =401= (spec § Local mode says so).
+  - A held login is still refreshed once by the =401= form before the
+    account is marked (the status observer has no body).
+  - A refusal answered to a WebSocket upgrade is not recognised.

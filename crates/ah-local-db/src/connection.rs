@@ -87,7 +87,7 @@ pub const SQLITE_RUNTIME_CONNECTION_PRAGMAS: [(&str, &str); 4] = [
 ///
 /// This is required for sqlx::any to work properly. It installs all compiled-in
 /// database drivers (SQLite and PostgreSQL in our case).
-fn ensure_drivers_installed() {
+pub(crate) fn ensure_drivers_installed() {
     INSTALL_DRIVERS.call_once(|| {
         install_default_drivers();
     });

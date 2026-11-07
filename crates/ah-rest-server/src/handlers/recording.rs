@@ -25,11 +25,13 @@
 //! to the max `event_idx` actually written.  Re-posting an overlapping
 //! batch is therefore a no-op (200 OK + unchanged `acknowledged_seq`).
 //!
-//! Imported sessions (Fleet-Session-Archive.md §3, "Native-file check")
-//! add one rule: a re-import truncates the recording, so every append and
-//! finalize of an imported session names the recording generation its
-//! registration returned (`X-AH-Recording-Generation`), and one that names
-//! another generation is refused with `409` without touching the recording.
+//! A session whose recording only its origin node uploads, under recording
+//! generations (`sessions.recording_generation` is set; Fleet-Session-Archive.md
+//! §3 "Session properties"; today an imported session), adds one rule: a
+//! re-registration may truncate the recording, so every append and finalize
+//! of such a session names the recording generation its registration
+//! returned (`X-AH-Recording-Generation`), and one that names another
+//! generation is refused with `409` without touching the recording.
 //! The generation check, the writes and the high-water-mark update run under
 //! the session's events lock ([`AhrEventWriterRegistry::lock_session`]),
 //! which the re-import holds across its truncation, so a superseded upload
@@ -39,8 +41,9 @@
 //! Both routes feed the session index (Fleet-Session-Archive.md §4) when the
 //! server indexes uploads (`ServerConfig::index_recordings_on_upload`): a live
 //! session's append adds the frames it wrote to the session's entry, and
-//! every finalize rebuilds the entry from the whole recording, an imported
-//! session's under the events lock its finalize already holds
+//! every finalize rebuilds the entry from the whole recording, a session
+//! under recording generations under the events lock its finalize already
+//! holds
 //! ([`crate::session_index`]). Indexing never fails an upload: an entry left
 //! stale is rebuilt by the next search.
 
@@ -52,7 +55,7 @@ use crate::recording_upload_auth::{RecordingUploadAuthorization, authorize_recor
 use crate::session_index;
 use crate::state::AppState;
 use ah_local_db::{
-    Database, DatabaseBackend, ImportedSessions, RecordingsIndexStore, TenantContext,
+    Database, DatabaseBackend, RecordingGenerations, RecordingsIndexStore, TenantContext,
 };
 use ah_recorder::format::Record;
 use ah_rest_api_contract::{
@@ -151,9 +154,10 @@ pub async fn append_recording(
     .map_err(IntoResponse::into_response)?;
     require_recording_session(&state, &tenant_ctx, &session_id)
         .await
-        .map_err(IntoResponse::into_response)?;
+        .map_err(|e| refused_by_status(&session_id, e.into_response()))?;
     // A direct session's recording is uploaded by its origin only (M20,
-    // `PUT /api/v1/sessions/{id}/direct`).
+    // `PUT /api/v1/sessions/{id}/direct`). Its refusal is logged under its own
+    // name (`direct_session_upload_refused`).
     crate::handlers::direct_sessions::require_direct_upload_origin(
         &state,
         &tenant_ctx,
@@ -163,31 +167,44 @@ pub async fn append_recording(
     .await?;
 
     let registry = state.ahr_event_writers.as_ref().ok_or_else(|| {
-        ServerError::NotImplemented("AHR event writer not configured on this server".into())
-            .into_response()
+        append_refused(
+            &session_id,
+            "not_configured",
+            ServerError::NotImplemented("AHR event writer not configured on this server".into())
+                .into_response(),
+        )
     })?;
 
     // Parse + validate the wire body first.  We want 400-class errors
     // (bad framing, header mismatches) to take precedence over
     // index-row state — and we don't want to materialize a
     // recordings_index row on garbage input.
-    let request = parse_append_request(&headers, &body).map_err(IntoResponse::into_response)?;
+    let request = parse_append_request(&headers, &body)
+        .map_err(|e| append_refused(&session_id, "framing", e.into_response()))?;
     let batch = validate_length_prefixed_frames(
         &request.frames,
         request.expected_frame_count,
         request.expected_last_event_seq,
     )
-    .map_err(|e| ServerError::BadRequest(format!("invalid frame buffer: {e}")).into_response())?;
+    .map_err(|e| {
+        append_refused(
+            &session_id,
+            "framing",
+            ServerError::BadRequest(format!("invalid frame buffer: {e}")).into_response(),
+        )
+    })?;
 
-    match imported_recording_generation(&state, &tenant_ctx, &session_id)
+    match session_recording_generation(&state, &tenant_ctx, &session_id)
         .await
         .map_err(IntoResponse::into_response)?
     {
-        None => append_live(&state, &tenant_ctx, registry, &session_id, &request, batch).await,
+        None => append_live(&state, &tenant_ctx, registry, &session_id, &request, batch)
+            .await
+            .map_err(|response| refused_by_status(&session_id, response)),
         Some(_) => {
-            let presented =
-                required_recording_generation(&headers).map_err(IntoResponse::into_response)?;
-            append_imported(
+            let presented = required_recording_generation(&headers)
+                .map_err(|e| append_refused(&session_id, "framing", e.into_response()))?;
+            append_under_generation(
                 &state,
                 &tenant_ctx,
                 registry,
@@ -197,12 +214,15 @@ pub async fn append_recording(
                 batch,
             )
             .await
+            .map_err(|response| refused_by_status(&session_id, response))
         }
     }
 }
 
-/// The append of a live session: unchanged by imported sessions, except
-/// that the frames it wrote are added to the session index.
+/// The append of a session whose recording the server ingests from the
+/// running session (no recording generation): unchanged by recording
+/// generations, except that the frames it wrote are added to the session
+/// index.
 async fn append_live(
     state: &AppState,
     tenant_ctx: &TenantContext,
@@ -216,7 +236,7 @@ async fn append_live(
     let (_events_path, row) = ensure_recordings_index_row(state, session_id)
         .await
         .map_err(IntoResponse::into_response)?;
-    let hwm = refuse_finalized(&row)?;
+    let hwm = refuse_finalized(&row).map_err(|r| append_refused(session_id, "finalized", r))?;
     let persisted = persist_frames(
         state,
         session_id,
@@ -241,10 +261,10 @@ async fn append_live(
     Ok(response)
 }
 
-/// The append of an imported session: the generation check, the writes and
-/// the high-water-mark update under the session's events lock (see the
-/// module docs).
-async fn append_imported(
+/// The append of a session under recording generations: the generation
+/// check, the writes and the high-water-mark update under the session's
+/// events lock (see the module docs).
+async fn append_under_generation(
     state: &AppState,
     tenant_ctx: &TenantContext,
     registry: &Arc<AhrEventWriterRegistry>,
@@ -259,7 +279,17 @@ async fn append_imported(
     let guard = registry.lock_session(session_id).await.map_err(|e| {
         ServerError::Internal(format!("locking the recording failed: {e}")).into_response()
     })?;
-    require_current_generation(state, tenant_ctx, session_id, presented_generation).await?;
+    require_current_generation(state, tenant_ctx, session_id, presented_generation)
+        .await
+        .map_err(|response| {
+            // A 409 is a superseded generation; anything else is classified
+            // by the caller from its status.
+            if response.status() == StatusCode::CONFLICT {
+                append_refused(session_id, "stale_generation", response)
+            } else {
+                response
+            }
+        })?;
     // Read under the lock: a re-import that committed before it reset the
     // row.
     let row = RecordingsIndexStore::new(state.db.pool())
@@ -269,7 +299,7 @@ async fn append_imported(
         .ok_or_else(|| {
             ServerError::Internal("recordings_index row vanished".to_string()).into_response()
         })?;
-    let hwm = refuse_finalized(&row)?;
+    let hwm = refuse_finalized(&row).map_err(|r| append_refused(session_id, "finalized", r))?;
     let persisted = persist_frames(
         state,
         session_id,
@@ -287,6 +317,40 @@ async fn append_imported(
     // lock is ever held while another is taken.
     publish_events(state, session_id, persisted.deferred).await;
     response
+}
+
+/// Log a refused append as `recording_append_refused` (Fleet-Observability.md
+/// § 3.3), with the status it is answered and `reason`, and hand the answer
+/// back. A server failure (`5xx` other than `501`) is not a refusal and is not
+/// logged here. The refusal's text is not logged: the reason names the case,
+/// and a framing error quotes what the client sent.
+fn append_refused(session_id: &str, reason: &'static str, response: Response) -> Response {
+    let status = response.status();
+    if status.is_client_error() || status == StatusCode::NOT_IMPLEMENTED {
+        warn!(
+            target: "ah_audit",
+            event = "recording_append_refused",
+            session_id = %crate::handlers::direct_sessions::loggable_id(session_id),
+            status = status.as_u16(),
+            reason,
+            "a recording append was refused"
+        );
+    }
+    response
+}
+
+/// [`append_refused`] for a refusal whose status alone names its reason: a
+/// `400` is the request's framing, a `404` an unknown session, a `501` a
+/// server without a recordings store. Any other answer (a `409` is logged
+/// where it is made, with its reason) is handed back unlogged.
+fn refused_by_status(session_id: &str, response: Response) -> Response {
+    let reason = match response.status() {
+        StatusCode::BAD_REQUEST => "framing",
+        StatusCode::NOT_FOUND => "unknown_session",
+        StatusCode::NOT_IMPLEMENTED => "not_configured",
+        _ => return response,
+    };
+    append_refused(session_id, reason, response)
 }
 
 /// Gap 4 — reject post-finalize appends with a structured 409 body carrying
@@ -311,8 +375,8 @@ fn refuse_finalized(row: &ah_local_db::RecordingsIndexRecord) -> Result<u64, Res
 enum Publish {
     /// Right after its frame is written (a live session).
     Inline,
-    /// After the batch, once the caller released the events lock (an
-    /// imported session).
+    /// After the batch, once the caller released the events lock (a session
+    /// under recording generations).
     Deferred,
 }
 
@@ -446,26 +510,28 @@ async fn commit_acknowledged_seq(
     }))
 }
 
-/// The recording generation of `session_id` when it is an imported session
-/// of the request's tenant (Fleet-Session-Archive.md §3), else `None`.
+/// The recording generation of `session_id` in the request's tenant
+/// (`sessions.recording_generation`): `Some` when only its origin node
+/// uploads its recording, under recording generations
+/// (Fleet-Session-Archive.md §3 "Session properties"), else `None`.
 ///
-/// Read in the tenant's signed transaction, as every read of
-/// `imported_sessions` is. A PostgreSQL database without a tenant
-/// transaction context cannot open one, and registration, which writes the
-/// row in such a transaction, never succeeded there: it holds no imported
-/// session, so every session is live without a query.
-async fn imported_recording_generation(
+/// Read in the tenant's signed transaction. A PostgreSQL database without a
+/// tenant transaction context cannot open one, and the registration that
+/// sets the generation, which writes it in such a transaction, never
+/// succeeded there: no session is under recording generations, so every
+/// session is ingested from the running session without a query.
+async fn session_recording_generation(
     state: &AppState,
     tenant_ctx: &TenantContext,
     session_id: &str,
 ) -> ServerResult<Option<u64>> {
-    imported_session_recording_generation(&state.db, tenant_ctx, session_id).await
+    recording_generation_on(&state.db, tenant_ctx, session_id).await
 }
 
-/// [`imported_recording_generation`] on a bare [`Database`], for an ingest
-/// path without an [`AppState`]: `crate::quic_recording_ingest` refuses an
-/// imported session with it.
-pub(crate) async fn imported_session_recording_generation(
+/// [`session_recording_generation`] on a bare [`Database`], for an ingest
+/// path without an [`AppState`]: `crate::quic_recording_ingest` refuses a
+/// session under recording generations with it.
+pub(crate) async fn recording_generation_on(
     db: &Database,
     tenant_ctx: &TenantContext,
     session_id: &str,
@@ -475,25 +541,28 @@ pub(crate) async fn imported_session_recording_generation(
     }
     let org_id = tenant_ctx.org_id().as_str();
     let mut tx = db.begin_tenant_tx(org_id).await?;
-    let imported = ImportedSessions::get(tx.as_mut(), org_id, session_id).await?;
+    let generation = RecordingGenerations::get(tx.as_mut(), org_id, session_id).await?;
     tx.commit().await.map_err(ah_local_db::Error::from)?;
-    Ok(imported.map(|row| u64::try_from(row.recording_generation).unwrap_or_default()))
+    Ok(generation.map(|generation| u64::try_from(generation).unwrap_or_default()))
 }
 
-/// The recording generation an imported session's append or finalize names.
+/// The recording generation an append or finalize of a session under
+/// recording generations names.
 /// Required: the registration response gave the client one.
 fn required_recording_generation(headers: &HeaderMap) -> ServerResult<u64> {
     parse_optional_u64_header(headers, RECORDING_GENERATION_HEADER)?.ok_or_else(|| {
         ServerError::BadRequest(format!(
-            "an imported session's recording upload carries {RECORDING_GENERATION_HEADER}, the \
-             recording_generation its registration returned"
+            "this session's recording is uploaded under recording generations: its upload \
+             carries {RECORDING_GENERATION_HEADER}, the recording_generation its registration \
+             returned"
         ))
     })
 }
 
-/// Refuse, with `409` and the current generation, an upload of an imported
-/// session that names another generation than the stored one: a re-import
-/// superseded it, and its client registers again. Called under the
+/// Refuse, with `409` and the current generation, an upload of a session
+/// under recording generations that names another generation than the
+/// stored one: a re-registration superseded it, and its client registers
+/// again. Called under the
 /// session's events lock, so the generation cannot change before the
 /// caller's writes are done.
 async fn require_current_generation(
@@ -502,7 +571,7 @@ async fn require_current_generation(
     session_id: &str,
     presented: u64,
 ) -> Result<(), Response> {
-    let current = imported_recording_generation(state, tenant_ctx, session_id)
+    let current = session_recording_generation(state, tenant_ctx, session_id)
         .await
         .map_err(IntoResponse::into_response)?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.to_string()).into_response())?;
@@ -603,11 +672,11 @@ pub async fn finalize_recording(
     )
     .await?;
 
-    let imported = imported_recording_generation(&state, &tenant_ctx, &session_id)
+    let generation = session_recording_generation(&state, &tenant_ctx, &session_id)
         .await
         .map_err(IntoResponse::into_response)?;
     let registry = state.ahr_event_writers.as_ref();
-    match (imported, registry) {
+    match (generation, registry) {
         (Some(_), Some(registry)) => {
             let presented =
                 required_recording_generation(&headers).map_err(IntoResponse::into_response)?;

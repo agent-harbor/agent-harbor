@@ -1,0 +1,68 @@
+#+TITLE: The fleet-hub NixOS module runs the hub as a per-user daemon, so it idles out after 24 h and stays down
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: agents (code reading at a7caf6fb, the fleet pin infra moved to on 2026-11-07); found in review of metacraft-labs/infra#2235
+  :area: nix/nixos-modules/ah-fleet-hub.nix (the =--no-access-point-loop= it passes), crates/ah-cli/src/agent/access_point.rs (=idle_shutdown_policy=)
+  :spec: specs/Auto-Daemonization.md § Activity and idle shutdown; specs/Self-Hosted-Fleet.md § 3.3
+  :regressed_by: the "Enrolled stays up" idle-shutdown change (agents bb605c407), which reached the hub with the fleet pin a7caf6fb
+  :END:
+
+* Observed
+
+  The fleet-hub module starts the hub with =ah server start
+  --no-access-point-loop … --fleet-listen …= (=ah-fleet-hub.nix= line 93).
+  =idle_shutdown_policy= treats every process started with
+  =--no-access-point-loop= as the per-user daemon:
+
+  #+begin_src rust
+  if self.no_access_point_loop {
+      return IdleShutdownPolicy::PerUserDaemon { timeout_override_secs: self.idle_timeout };
+  }
+  #+end_src
+
+  So the hub idles out after =daemon.idle-timeout-secs= (24 h by default)
+  with no connected executor, no REST request and no IPC connection. The
+  idle exit is status 0 (=("idle-timeout", 0)= in =daemon/runtime.rs=), and
+  the module's unit has =Restart=on-failure=, so systemd does not start it
+  again. After a fleet-wide outage of a day, the hub stays down when the
+  network returns.
+
+  At 63ca11e4, the previous fleet pin, an enabled REST listener kept the
+  process up indefinitely, so the hub could not idle out.
+
+* Expected
+
+  Auto-Daemonization.md § Activity and idle shutdown: idle shutdown is for
+  the per-user daemon; "only the full =ah server start= never idles out". A
+  fleet hub is a server: it holds the fleet's executor CA
+  (=--server-ca-cert=), its database (=--db-path=) and the fleet listener,
+  and other machines depend on it. It must never idle out, however it is
+  started. The module chose =--no-access-point-loop= to run without the ACP
+  loop, not to make the hub a per-user daemon.
+
+* Evidence
+
+  - =ah-fleet-hub.nix= at a7caf6fb, line 93: ="--no-access-point-loop"= in
+    the hub's argv.
+  - =access_point.rs= =idle_shutdown_policy= (quoted above), and
+    =specs/CLI/server.md= § =--idle-timeout=: "Idle-shutdown timer of the
+    per-user daemon (=--no-access-point-loop=) … =0= disables it."
+  - infra works around it on macbook-2012 by passing =--idle-timeout 0= in
+    the module's =extraArgs= (metacraft-labs/infra#2235).
+
+* Suggested direction
+
+  Either the module passes =--idle-timeout 0= itself, or, better, the idle
+  policy treats a process that hosts a server identity (=--server-ca-cert=
+  or =--db-path= given, or the fleet listener with a server CA) as a server
+  that never idles out, whatever =--no-access-point-loop= says, with the
+  spec saying so. Add a test that a process started with the module's argv
+  does not idle out.
+
+* Related
+
+  - Auto-Daemonization.md § Activity and idle shutdown, the governing text.
+  - metacraft-labs/infra#2235, which moves macbook-2012's hub to a7caf6fb.

@@ -70,6 +70,18 @@ impl BinaryLookup {
 }
 
 fn resolve_preferred_binary_in(binary_name: &str, lookup: &BinaryLookup) -> ResolvedBinary {
+    resolve_preferred_binary_ranked(binary_name, lookup, true)
+}
+
+/// [`resolve_preferred_binary_in`], ranking Codex candidates by running each
+/// with `--version` only when `run_candidates` is set. A caller that must not
+/// execute what `lookup` names (a daemon rechecking a record an agent could
+/// write) takes the first `codex` on `PATH` instead.
+fn resolve_preferred_binary_ranked(
+    binary_name: &str,
+    lookup: &BinaryLookup,
+    run_candidates: bool,
+) -> ResolvedBinary {
     // 1. Explicit environment variable override takes highest priority.
     if let Some(value) = &lookup.override_value {
         let value = value.to_string_lossy();
@@ -112,7 +124,7 @@ fn resolve_preferred_binary_in(binary_name: &str, lookup: &BinaryLookup) -> Reso
 
     // 3. For Codex specifically, do version-aware PATH resolution to pick the
     //    highest version available (preferring non-Nix binaries when available).
-    if binary_name.eq_ignore_ascii_case("codex") {
+    if run_candidates && binary_name.eq_ignore_ascii_case("codex") {
         if let Some(path) = resolve_latest_codex_on_path(binary_name, lookup) {
             return ResolvedBinary {
                 path,
@@ -646,7 +658,11 @@ pub fn launch_resolution(agent: ah_domain_types::AgentSoftware) -> Option<Launch
 }
 
 /// What `resolution` resolves from `lookup`.
-fn resolve_with(resolution: &LaunchResolution, lookup: BinaryLookup) -> ResolvedBinary {
+fn resolve_with(
+    resolution: &LaunchResolution,
+    lookup: BinaryLookup,
+    run_candidates: bool,
+) -> ResolvedBinary {
     if resolution.override_verbatim {
         if let Some(value) = &lookup.override_value {
             return ResolvedBinary {
@@ -660,7 +676,7 @@ fn resolve_with(resolution: &LaunchResolution, lookup: BinaryLookup) -> Resolved
         home: lookup.home.filter(|_| resolution.user_preferred_dirs),
         path: lookup.path,
     };
-    let resolved = resolve_preferred_binary_in(resolution.binary, &lookup);
+    let resolved = resolve_preferred_binary_ranked(resolution.binary, &lookup, run_candidates);
     if resolved.source != ResolvedBinarySource::Fallback {
         return resolved;
     }
@@ -684,6 +700,7 @@ pub(crate) fn resolve_agent_binary(agent: ah_domain_types::AgentSoftware) -> Res
         Some(resolution) => resolve_with(
             &resolution,
             BinaryLookup::of_process(resolution.override_env_var),
+            true,
         ),
         None => ResolvedBinary {
             path: agent.cli_arg().to_string(),
@@ -704,14 +721,63 @@ pub fn resolve_launch_executable(
     home: Option<PathBuf>,
     path: Option<std::ffi::OsString>,
 ) -> Option<PathBuf> {
-    let resolved = resolve_with(
+    resolved_executable(resolve_with(
         resolution,
         BinaryLookup {
             override_value,
             home,
             path,
         },
-    );
+        true,
+    ))
+}
+
+/// [`resolve_launch_executable`] without executing anything it finds: Codex's
+/// newest-of-several choice, which runs each candidate, becomes the first
+/// `codex` on `PATH` (`specs/Live-Upgrades.md` § Detecting a pending upgrade,
+/// the security requirement: a daemon's recheck runs nothing a record names).
+pub fn resolve_launch_executable_without_running(
+    resolution: &LaunchResolution,
+    override_value: Option<std::ffi::OsString>,
+    home: Option<PathBuf>,
+    path: Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    resolved_executable(resolve_with(
+        resolution,
+        BinaryLookup {
+            override_value,
+            home,
+            path,
+        },
+        false,
+    ))
+}
+
+/// Every executable named `resolution`'s binary on `path`, in `PATH` order,
+/// found without running any: the candidates a launch that ranks them
+/// (Codex) chooses among.
+pub fn path_candidates_without_running(
+    resolution: &LaunchResolution,
+    path: Option<std::ffi::OsString>,
+) -> Vec<PathBuf> {
+    BinaryLookup {
+        override_value: None,
+        home: None,
+        path,
+    }
+    .which_all(resolution.binary)
+}
+
+/// Whether a launch with `resolution` chooses among several `PATH` candidates
+/// by running them (Codex's newest-of-several), so that a check that runs
+/// nothing cannot tell which one it would choose.
+pub fn ranks_path_candidates_by_running(resolution: &LaunchResolution) -> bool {
+    resolution.binary.eq_ignore_ascii_case("codex")
+}
+
+/// The executable a resolution found, or `None` when it fell back to a bare
+/// name or names the empty path.
+fn resolved_executable(resolved: ResolvedBinary) -> Option<PathBuf> {
     match resolved.source {
         ResolvedBinarySource::Fallback => None,
         _ if resolved.path.is_empty() => None,

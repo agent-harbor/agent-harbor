@@ -3201,6 +3201,13 @@ pub struct Session {
     /// (`specs/Auto-Daemonization.md` AD-AREQ6).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
+    /// The session's handle, the name it is quoted by
+    /// (`specs/Session-Handles.md` SH-AREQ1, SH-AREQ6): `<qualifier>:<name>`
+    /// in `display`. A child session shows its parent's handle followed by
+    /// `.<suffix>`. Absent for a session written before handles existed, and
+    /// from a server that predates them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<crate::SessionHandleView>,
     /// The fields this server does not know because the machine running the
     /// session withholds them ([`SESSION_WITHHELD_WORKSPACE`],
     /// [`SESSION_WITHHELD_PROMPT`], [`SESSION_WITHHELD_VCS`]). A withheld
@@ -3295,6 +3302,30 @@ pub struct SessionActivity {
     // specs/Live-Upgrades.md § Display, OD-5.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconnecting: bool,
+    /// The session's activity state (`specs/Session-Activity-States.md`
+    /// § States): `idle`, `working`, `waiting_on_background`,
+    /// `waiting_on_operator` or `ended`. Absent when nothing the session
+    /// recorded decides it; a consumer then falls back to `awaiting_input`,
+    /// which stays the needs-input predicate (`state = waiting_on_operator`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// What decided `state`: `claude-task-ledger`, `turn-end-hook`,
+    /// `native-question`, `session-status` (the session's terminal status) or
+    /// `legacy-park` (a recorder that predates the state, read from its park).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_source: Option<String>,
+    /// When the session entered `state`, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_since: Option<u64>,
+    /// How many items each observable class holds: `sub_agents`,
+    /// `tool_executions`, `background`, `watchers`, `schedules` and
+    /// `queued_input`. A class the agent cannot observe is absent here and
+    /// named in `state_unobservable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_counts: Option<std::collections::BTreeMap<String, u64>>,
+    /// The classes the agent's signals cannot observe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_unobservable: Option<Vec<String>>,
     /// The session is `running`, and its runner (the process that owns the
     /// agent's terminal) is on an older Agent Harbor build than the one
     /// installed on its host. This is information, not a pending upgrade:
@@ -3306,6 +3337,16 @@ pub struct SessionActivity {
     // specs/Live-Upgrades.md § Display, § Detecting a pending upgrade (OD-14).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub runner_behind: bool,
+    /// The session is `running`, and a new launch of its agent would run
+    /// another executable than the one it runs (usually a newer build): an
+    /// agent upgrade is pending.
+    /// The new version is not carried (the daemon judges this without
+    /// running anything the session recorded); clients show it as `pending
+    /// agent <reported version>→?`. Absent (false) otherwise, when nothing
+    /// tells what the session's agent runs, and from servers that predate it.
+    // specs/Live-Upgrades.md § Detecting a pending upgrade, § Display.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_upgrade_pending: bool,
 }
 
 /// The state of a session's prompt-cache warmth estimate.
@@ -3474,6 +3515,9 @@ pub struct InboxSessionSummary {
     /// The agent software (`agent.agent.software`).
     pub agent: ah_domain_types::AgentSoftware,
     pub status: SessionStatus,
+    /// The session's handle ([`Session::handle`], SH-AREQ6), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<crate::SessionHandleView>,
     /// How clients name the session, filled by the server from the fields
     /// above ([`InboxSessionSummary::label`]), so every client shows the same
     /// words. Absent from a server that predates it.
@@ -3482,12 +3526,22 @@ pub struct InboxSessionSummary {
 }
 
 impl InboxSessionSummary {
-    /// How every client names the item's session: its title (with the host,
-    /// when known), else the agent, the host and the short id, so a session
-    /// the server knows no title for still says whose and where it is
+    /// How every client names the item's session. A session with a handle is
+    /// named by it, in full, with its title (else its agent) beside it
+    /// (`nixos-ci-bare-002:fix-parser · Fix the parser`): the handle is what
+    /// people quote (`specs/Session-Handles.md` SH-AREQ6), and its qualifier
+    /// already says where the session runs. Otherwise the title (with the
+    /// host, when known), else the agent, the host and the short id, so a
+    /// session the server knows no title for still says whose and where it is
     /// (`Claude Code on gpu-server-001 · 420a67fa`). How long it has waited is
     /// the item's `explanation`, shown beside the label.
     pub fn label(&self) -> String {
+        if let Some(handle) = &self.handle {
+            return match &self.title {
+                Some(title) => format!("{} · {title}", handle.display),
+                None => format!("{} · {}", handle.display, self.agent.display_name()),
+            };
+        }
         let short = self.short_id();
         match (&self.title, &self.host) {
             (Some(title), Some(host)) => format!("{title} ({host})"),
@@ -10364,6 +10418,19 @@ pub struct CreateSessionRequest {
         default
     )]
     pub continues_from: Option<String>,
+
+    /// The session's name (`--name`, `specs/Session-Handles.md` SH-AREQ2):
+    /// a slug unique among the live sessions of its scope. Without one the
+    /// session is given a generated name (SH-AREQ3). A name a live session
+    /// holds is refused with `409` naming that session, unless `replace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
+    /// Take the name over from the live session holding it (`--replace`,
+    /// SH-AREQ5). That session keeps running and keeps the name in its
+    /// record, marked superseded.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub replace: bool,
 }
 
 /// Response body for session creation.
@@ -16945,6 +17012,7 @@ mod tests {
             host: host.map(str::to_string),
             agent: ah_domain_types::AgentSoftware::Claude,
             status: SessionStatus::Running,
+            handle: None,
             label: String::new(),
         };
         assert_eq!(
@@ -16968,6 +17036,44 @@ mod tests {
             odd.short_id(),
             "abc",
             "an id that is not UUID-shaped is kept whole"
+        );
+    }
+
+    /// SH-AREQ6: a session with a handle is named by it in full, with its
+    /// title, else its agent, beside it.
+    #[test]
+    fn sh_areq6_inbox_label_names_the_session_by_its_handle() {
+        let handle =
+            crate::SessionHandleView::of(&ah_domain_types::session_handle::SessionHandle {
+                scope: ah_domain_types::session_handle::HandleScopeKind::Host,
+                qualifier: "gpu-server-001".to_string(),
+                name: ah_domain_types::session_handle::SessionName::parse("fix-parser").unwrap(),
+            });
+        let summary = |title: Option<&str>| InboxSessionSummary {
+            id: "420a67fa-1c2d-4e5f-8a9b-0c1d2e3f4a5b".to_string(),
+            title: title.map(str::to_string),
+            host: Some("gpu-server-001".to_string()),
+            agent: ah_domain_types::AgentSoftware::Claude,
+            status: SessionStatus::Running,
+            handle: Some(handle.clone()),
+            label: String::new(),
+        };
+        let labels = [
+            summary(Some("Fix the parser")).label(),
+            summary(None).label(),
+        ];
+        let dir = std::path::PathBuf::from("target/test-logs/ah-rest-api-contract");
+        std::fs::create_dir_all(&dir).expect("create test log directory");
+        let log = dir.join(format!("sh-areq6-inbox-label-{}.log", std::process::id()));
+        std::fs::write(&log, format!("{labels:?}\n")).expect("write test log");
+        assert_eq!(
+            labels,
+            [
+                "gpu-server-001:fix-parser · Fix the parser".to_string(),
+                "gpu-server-001:fix-parser · Claude Code".to_string(),
+            ],
+            "test log: {}",
+            log.display()
         );
     }
 }

@@ -150,6 +150,12 @@ pub(crate) fn spawn_activation_successor(
     // coordinator may run where a parent daemon's stamp is in the
     // environment.
     cmd.env_remove("AH_DAEMON_PAYLOAD_VERSION");
+    // A daemon starts outside any session the activation runs in: without
+    // its command-trace shim, session markers or agent file. For the rollback
+    // below, which starts the older build, this is what keeps it from
+    // inheriting both builds' shims (specs/Live-Upgrades.md § Running an
+    // older build).
+    ah_core::session_shim_environment::remove_session_shim_environment(&mut cmd);
     // `AH_BIN` names the executable the successor identifies itself by and
     // launches sessions with (`identity_executable`). Inherited, it would be
     // the coordinator's, which may be another generation (an activation run

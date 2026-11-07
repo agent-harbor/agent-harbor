@@ -60,11 +60,83 @@ CHECKING = re.compile(r"Checking (\w+) v0\.1\.0")
 ALL = {"alpha", "beta", "gamma"}
 
 #: The scripts the hook entry runs, copied into the fixture from this checkout.
+#: `dev-bin/cargo` is not on the fixture's PATH; it is there so that a push
+#: changing it can be seen to lint the whole workspace.
 HOOK_SCRIPTS = (
     "scripts/hooks/clippy-scope.py",
     "scripts/hooks/clippy-push-gate.py",
     "scripts/check-cargo-subcommand-toolchain.sh",
+    "dev-bin/cargo",
 )
+
+
+def clippy_workspace_hook(config_text: str) -> dict:
+    config = yaml.safe_load(config_text)
+    hooks = [
+        hook
+        for repo in config["repos"]
+        for hook in repo.get("hooks", [])
+        if hook.get("id") == "clippy-workspace"
+    ]
+    if len(hooks) != 1:
+        raise AssertionError("exactly one `clippy-workspace` hook is expected")
+    return hooks[0]
+
+
+#: A repository-relative path written in the entry's code (a command or an argument).
+_PATH_TOKEN = re.compile(r"[\w.-]+(?:/[\w.-]+)+")
+#: A path a Python script builds from the checkout root (`ROOT / "a" / "b.py"`).
+_ROOT_JOIN = re.compile(r'ROOT((?:\s*/\s*"[^"]+")+)')
+
+
+def _code_lines(text: str) -> str:
+    """``text`` without its comment lines, which name files the code does not run."""
+
+    return "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+
+
+def _wrapped_commands(code: str) -> set[str]:
+    """The `dev-bin/` wrappers of the commands ``code`` names (the dev shell puts `dev-bin/` first on PATH)."""
+
+    wrappers = {p.name for p in (ROOT / "dev-bin").iterdir() if p.is_file() and not p.suffix}
+    return {
+        f"dev-bin/{name}" for name in wrappers if re.search(rf"(?<![\w/.$-]){re.escape(name)}(?![\w/.-])", code)
+    }
+
+
+def files_the_entry_runs(entry: str) -> set[str]:
+    """The checkout's files the hook entry runs, followed through what those run.
+
+    The entry runs every checkout file its code lines name by path, and the
+    `dev-bin/` wrapper of every command it names. A shell script it runs runs
+    the wrappers of the commands its own code names, but not a path it only
+    names (`dev-bin/cargo` advises scripts/run-test-suite.sh) nor a command
+    in a message it prints. A Python script runs the files it builds from its
+    checkout root. (cargo also runs scripts/rustc-workspace-wrapper.sh, named
+    by the dev shell's environment rather than by the entry; the selection
+    already counts it as global.)
+    """
+
+    code = _code_lines(entry)
+    found = {t for t in _PATH_TOKEN.findall(code) if (ROOT / t).is_file()} | _wrapped_commands(code)
+    pending = sorted(found)
+    while pending:
+        path = pending.pop()
+        text = _code_lines((ROOT / path).read_text(encoding="utf-8", errors="replace"))
+        if path.endswith(".py"):
+            named = {
+                "/".join(re.findall(r'"([^"]+)"', join.group(1))) for join in _ROOT_JOIN.finditer(text)
+            }
+            named = {n for n in named if (ROOT / n).is_file()}
+        else:
+            # A message it prints names commands it does not run.
+            named = _wrapped_commands(
+                "\n".join(line for line in text.splitlines() if not re.match(r"\s*(?:echo|printf)\b", line))
+            )
+        for name in sorted(named - found):
+            found.add(name)
+            pending.append(name)
+    return found
 
 
 def load_gate():
@@ -191,6 +263,128 @@ class CacheTests(unittest.TestCase):
         self.assertIsNone(self.cache.lookup(self.key, self.tree))
 
 
+class HookInputTests(unittest.TestCase):
+    """A change to the hook's own configuration or scripts lints the whole workspace."""
+
+    def test_every_file_the_entry_runs_is_a_hook_input(self) -> None:
+        gate = load_gate()
+        scope = gate._load_scope()
+        entry = clippy_workspace_hook((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))["entry"]
+        runs = files_the_entry_runs(entry)
+        # The derivation must at least find what the entry visibly runs.
+        self.assertLessEqual(
+            {"scripts/hooks/clippy-push-gate.py", "scripts/check-cargo-subcommand-toolchain.sh", "dev-bin/cargo"},
+            runs,
+        )
+        covered = set(gate.HOOK_INPUTS) | set(scope.GLOBAL_PATHS)
+        self.assertEqual(runs - covered, set(), f"the entry runs these, and a change to one would lint nothing: {sorted(runs)}")
+        self.assertIn(".pre-commit-config.yaml", gate.HOOK_INPUTS)
+
+
+class MetadataFailureTests(unittest.TestCase):
+    """What the gate tells the user when `cargo metadata` fails."""
+
+    def setUp(self) -> None:
+        self.scope = load_gate()._load_scope()
+        self.repo = Path(tempfile.mkdtemp(prefix="clippy-push-gate-metadata-"))
+        self.addCleanup(shutil.rmtree, self.repo, ignore_errors=True)
+        env = scrubbed_git_env()
+        # The hint reads the fixture's index with git: run as a hook, an
+        # inherited GIT_DIR would point it at this repository's instead.
+        patcher = mock.patch.dict(os.environ, env, clear=True)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.env = env
+        subprocess.run(["git", "init", "-q", str(self.repo)], check=True, env=env)
+        blob = "1" * 40
+        for path in ("platform", "vendor/other"):
+            subprocess.run(
+                ["git", "update-index", "--add", "--cacheinfo", f"160000,{blob},{path}"],
+                cwd=self.repo, check=True, env=env,
+            )
+        (self.repo / "platform").mkdir()
+        (self.repo / "vendor" / "other").mkdir(parents=True)
+        (self.repo / "vendor" / "other" / "README").write_text("checked out\n")
+
+    def hint(self, stderr: str) -> str:
+        return self.scope.metadata_failure_hint(self.repo, stderr)
+
+    def test_an_uninitialised_submodule_cargo_needs_is_named_with_the_command(self) -> None:
+        stderr = (
+            f"error: failed to load manifest for workspace member `{self.repo}/platform/crates/ah-auth`\n"
+            f"referenced via `platform/crates/*` by workspace at `{self.repo}/Cargo.toml`\n\n"
+            f"Caused by:\n  failed to read `{self.repo}/platform/crates/ah-auth/Cargo.toml`\n"
+        )
+        self.assertEqual(self.hint(stderr), "initialise the platform submodule: git submodule update --init platform")
+
+    def test_a_submodule_directory_with_files_but_no_checkout_is_named_too(self) -> None:
+        stderr = f"error: failed to read `{self.repo}/vendor/other/Cargo.toml`\n"
+        self.assertEqual(
+            self.hint(stderr), "initialise the vendor/other submodule: git submodule update --init vendor/other"
+        )
+
+    def checked_out_submodule(self, path: str, *, at_recorded_commit: bool) -> None:
+        """A real checkout at ``path`` whose gitlink records its HEAD, or another commit."""
+
+        directory = self.repo / path
+        git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(directory)]
+        subprocess.run(["git", "init", "-q", str(directory)], check=True, env=self.env)
+        (directory / "README").write_text("checked out\n")
+        subprocess.run([*git, "add", "README"], check=True, env=self.env)
+        subprocess.run([*git, "commit", "-q", "-m", "one"], check=True, env=self.env)
+        recorded = subprocess.run(
+            [*git, "rev-parse", "HEAD"], check=True, env=self.env, capture_output=True, text=True
+        ).stdout.strip()
+        if not at_recorded_commit:
+            subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "two"], check=True, env=self.env)
+        subprocess.run(
+            ["git", "update-index", "--add", "--cacheinfo", f"160000,{recorded},{path}"],
+            cwd=self.repo, check=True, env=self.env,
+        )
+
+    def test_a_submodule_checked_out_at_another_commit_is_named(self) -> None:
+        self.checked_out_submodule("vendor/stale", at_recorded_commit=False)
+        stderr = f"error: failed to read `{self.repo}/vendor/stale/Cargo.toml`\n"
+        self.assertEqual(
+            self.hint(stderr), "initialise the vendor/stale submodule: git submodule update --init vendor/stale"
+        )
+
+    def test_a_path_missing_from_a_submodule_checked_out_as_recorded_is_not_blamed_on_it(self) -> None:
+        # Checking it out again would change nothing: the manifest names a
+        # path the submodule's commit does not have.
+        self.checked_out_submodule("vendor/synced", at_recorded_commit=True)
+        stderr = f"error: failed to read `{self.repo}/vendor/synced/crates/gone/Cargo.toml`\n"
+        self.assertEqual(
+            self.hint(stderr), f"cargo metadata failed: error: failed to read `{self.repo}/vendor/synced/crates/gone/Cargo.toml`"
+        )
+
+    def test_a_checkout_reached_through_a_symlink_is_matched_canonically(self) -> None:
+        # cargo prints the canonical path of its working directory.
+        link = Path(tempfile.mkdtemp(prefix="clippy-push-gate-metadata-link-")) / "checkout"
+        self.addCleanup(shutil.rmtree, link.parent, ignore_errors=True)
+        link.symlink_to(self.repo)
+        stderr = f"error: failed to read `{os.path.realpath(self.repo)}/platform/crates/ah-auth/Cargo.toml`\n"
+        self.assertEqual(
+            self.scope.metadata_failure_hint(link, stderr),
+            "initialise the platform submodule: git submodule update --init platform",
+        )
+
+    def test_an_empty_submodule_cargo_does_not_mention_is_not_blamed(self) -> None:
+        stderr = "warning: something\nerror: the lock file needs to be updated but --locked was passed\n"
+        self.assertEqual(
+            self.hint(stderr), "cargo metadata failed: error: the lock file needs to be updated but --locked was passed"
+        )
+
+    def test_another_failure_shows_cargos_first_error_line(self) -> None:
+        stderr = (
+            f"error: failed to parse manifest at `{self.repo}/Cargo.toml`\n\nCaused by:\n  TOML parse error\n"
+        )
+        self.assertEqual(self.hint(stderr), f"cargo metadata failed: error: failed to parse manifest at `{self.repo}/Cargo.toml`")
+
+    def test_a_failure_without_output_says_so(self) -> None:
+        self.assertEqual(self.hint(""), "cargo metadata failed with no error output")
+
+
 class PushGateTests(unittest.TestCase):
     """The real pre-push hook, through `git push`, in a three-crate workspace."""
 
@@ -275,16 +469,9 @@ class PushGateTests(unittest.TestCase):
     def hook_config(self) -> str:
         """The repository's `clippy-workspace` hook, alone, verbose so a pass shows its output."""
 
-        config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
-        hooks = [
-            hook
-            for repo in config["repos"]
-            for hook in repo.get("hooks", [])
-            if hook.get("id") == "clippy-workspace"
-        ]
-        self.assertEqual(len(hooks), 1, "exactly one `clippy-workspace` hook is expected")
-        hooks[0]["verbose"] = True
-        return yaml.safe_dump({"repos": [{"repo": "local", "hooks": hooks}]}, sort_keys=False)
+        hook = clippy_workspace_hook((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
+        hook["verbose"] = True
+        return yaml.safe_dump({"repos": [{"repo": "local", "hooks": [hook]}]}, sort_keys=False)
 
     def clone(self, name: str) -> Path:
         path = self.tmp / name
@@ -670,6 +857,57 @@ class PushGateTests(unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertEqual(linted, ALL, output)
 
+    def test_a_push_changing_only_a_hook_input_lints_the_whole_workspace(self) -> None:
+        # The hook configuration and the scripts the entry runs are lint
+        # inputs no crate compiles. Each push lands, so the next one starts
+        # from a recorded pass and still lints everything.
+        for relative in (
+            ".pre-commit-config.yaml",
+            "scripts/hooks/clippy-push-gate.py",
+            "scripts/hooks/clippy-scope.py",
+            "scripts/check-cargo-subcommand-toolchain.sh",
+            "dev-bin/cargo",
+        ):
+            with self.subTest(relative):
+                text = (self.us / relative).read_text()
+                self.commit(self.us, {relative: text + "\n# an edit\n"}, f"edit {relative}")
+                status, output, linted = self.push()
+                self.assertEqual(status, 0, output)
+                self.assertNotIn("nothing to lint", output)
+                self.assertIn(f"{relative}: the clippy hook's configuration or a script it runs -> whole workspace", output)
+                self.assertEqual(linted, ALL, output)
+
+    def commit_an_uninitialised_submodule_the_workspace_needs(self) -> None:
+        """A `sub` gitlink the root manifest lists as a member, with no checkout behind it."""
+
+        head = self.git(self.us, "rev-parse", "HEAD").stdout.strip()
+        self.git(self.us, "update-index", "--add", "--cacheinfo", f"160000,{head},sub")
+        (self.us / "sub").mkdir()
+        self.commit(
+            self.us, {"Cargo.toml": '[workspace]\nmembers = ["crates/*", "sub"]\nresolver = "2"\n'}, "add sub"
+        )
+        self.git(self.us, "push", "-q", "--no-verify", "origin", "HEAD:refs/heads/agents")
+
+    def test_a_push_from_a_checkout_without_a_needed_submodule_names_the_fix(self) -> None:
+        self.commit_an_uninitialised_submodule_the_workspace_needs()
+        self.commit(self.us, {"docs/notes.md": "notes\n"}, "docs")
+        status, output, _ = self.push()
+        # Still the whole workspace, which cannot build without the submodule.
+        self.assertNotEqual(status, 0, output)
+        self.assertNotIn("nothing to lint", output)
+        self.assertIn("-> whole workspace, not recorded", output)
+        self.assertIn("clippy-push-gate: initialise the sub submodule: git submodule update --init sub", output)
+
+    def test_another_metadata_failure_shows_cargos_first_error_line(self) -> None:
+        self.commit(self.us, {"crates/beta/Cargo.toml": '[package]\nname = "beta"\nversion = \n'}, "broken")
+        direct = self.sh(self.us, "cargo", "metadata", "--locked", "--no-deps", "--format-version", "1", check=False)
+        self.assertNotEqual(direct.returncode, 0, direct.stdout)
+        first = next(line for line in direct.stderr.splitlines() if line.startswith("error"))
+        status, output, _ = self.push()
+        self.assertNotEqual(status, 0, output)
+        self.assertIn(f"clippy-push-gate: cargo metadata failed: {first}", output)
+        self.assertIn("-> whole workspace, not recorded", output)
+
     def test_an_incoming_submodule_bump_lints_the_whole_workspace(self) -> None:
         # The `platform/` crates are members whose sources sit behind a
         # gitlink: the diff shows the gitlink, never their `.rs` paths.
@@ -685,6 +923,20 @@ class PushGateTests(unittest.TestCase):
         status, output, linted = self.push()
         self.assertEqual(status, 0, output)
         self.assertIn("submodule changed", output)
+        self.assertEqual(linted, ALL, output)
+
+    def test_an_incoming_change_to_the_hook_config_lints_the_whole_workspace(self) -> None:
+        # The merge path reads the incoming change too: one that touches only
+        # the hook configuration reaches no crate, yet must not reuse the pass.
+        self.change_ours_and_lose_the_race()
+        config = (self.other / ".pre-commit-config.yaml").read_text()
+        self.other_pushes({".pre-commit-config.yaml": config + "\n# an edit\n"})
+        self.rebase_onto_remote()
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertIn("clean merge", output)
+        self.assertNotIn("nothing to lint", output)
+        self.assertIn(".pre-commit-config.yaml: the clippy hook's configuration or a script it runs -> whole workspace", output)
         self.assertEqual(linted, ALL, output)
 
     def test_a_changed_rustflags_lints_the_whole_workspace(self) -> None:

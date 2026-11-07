@@ -190,6 +190,7 @@ pub fn session_from_fleet(entry: &FleetSession) -> Session {
         // the `withheld` sense either: the index lacks the prompt and the
         // working directory, and the server's own view supplies them.
         description: None,
+        handle: None,
         withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{id}"),
@@ -468,6 +469,7 @@ pub(crate) async fn fleet_terminal_response(
     let binary = query.is_binary_framing();
     let hello = (!binary).then(|| terminal_hello(!can_inject, reason));
     let relay_session = entry.session_id.clone();
+    let keepalive = RelayKeepalive::default();
     Ok(ws
         .on_upgrade(move |mut socket| async move {
             // Activity for as long as the relay runs (`crate::request_activity`).
@@ -477,9 +479,84 @@ pub(crate) async fn fleet_terminal_response(
                     return;
                 }
             }
-            relay_fleet_terminal(socket, terminal, &relay_session, can_inject, binary).await;
+            relay_fleet_terminal(
+                socket,
+                terminal,
+                &relay_session,
+                can_inject,
+                binary,
+                keepalive,
+            )
+            .await;
         })
         .into_response())
+}
+
+/// How the fleet terminal relay tells a live panel from a vanished one.
+///
+/// A browser that goes away without a close frame or a TCP reset (a laptop
+/// that sleeps, a network that drops) leaves a half-open connection: its
+/// socket never reads end-of-stream, and an idle session never writes, so
+/// without a keepalive the relay — and the session's elevation with it —
+/// would be held forever. The daemon therefore pings the panel every
+/// [`ping_interval`](Self::ping_interval) (a WebSocket Ping, RFC 6455
+/// §5.5.2, <https://www.rfc-editor.org/rfc/rfc6455#section-5.5.2>, which
+/// every browser answers with a Pong on its own) and ends the relay once
+/// nothing at all, Pong or otherwise, has arrived for
+/// [`idle_timeout`](Self::idle_timeout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RelayKeepalive {
+    /// How often the daemon pings the panel.
+    pub ping_interval: Duration,
+    /// How long the panel may stay silent before the relay ends.
+    pub idle_timeout: Duration,
+}
+
+impl Default for RelayKeepalive {
+    /// A ping every 20 s — well under the idle timeouts of common proxies
+    /// and NATs (often 60 s), so it also keeps a quiet path open — and an end
+    /// after 45 s of silence: two pings in a row unanswered, with slack for a
+    /// slow round trip.
+    fn default() -> Self {
+        Self {
+            ping_interval: Duration::from_secs(20),
+            idle_timeout: Duration::from_secs(45),
+        }
+    }
+}
+
+/// When the panel was last heard from. Shared by reference between the
+/// relay's halves, which all run in the relay's own task.
+struct Liveness(std::sync::Mutex<tokio::time::Instant>);
+
+impl Liveness {
+    fn new() -> Self {
+        Self(std::sync::Mutex::new(tokio::time::Instant::now()))
+    }
+
+    /// The panel said something (anything, a Pong included).
+    fn touch(&self) {
+        // A poisoned lock still holds a valid instant; keep using it.
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            tokio::time::Instant::now();
+    }
+
+    fn last(&self) -> tokio::time::Instant {
+        *self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Resolve once the panel has been silent for `timeout`. The deadline
+    /// moves with every message, so this sleeps again until it has truly
+    /// passed.
+    async fn silent_for(&self, timeout: Duration) {
+        loop {
+            let deadline = self.last() + timeout;
+            if tokio::time::Instant::now() >= deadline {
+                return;
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
 }
 
 /// Pump a terminal WebSocket to a fleet session's session-socket stream.
@@ -491,13 +568,21 @@ pub(crate) async fn fleet_terminal_response(
 /// `input` and `resize` frames (or, with `framing=binary`, whole frames) are
 /// written to the stream — never for a read-only viewer, whose input is
 /// dropped here as well as by the server. The terminal (and with it the
-/// session's elevation) is released when either side ends.
+/// session's elevation) is released when either side ends, or when the panel
+/// has been silent past the [`RelayKeepalive`] timeout.
+///
+/// The downstream loop is the only writer of the WebSocket: it sends the
+/// keepalive pings between PTY frames, so the two never race on the sink.
+/// The silence watchdog is a third branch of the relay's `select!` rather
+/// than a check in that loop, so it ends the relay even while a send to a
+/// vanished peer is blocked on a full TCP window.
 async fn relay_fleet_terminal(
     socket: WebSocket,
     terminal: FleetTerminal,
     session_id: &str,
     can_inject: bool,
     binary: bool,
+    keepalive: RelayKeepalive,
 ) {
     let FleetTerminal {
         server,
@@ -511,10 +596,19 @@ async fn relay_fleet_terminal(
     let (viewer, mut resize_orders) =
         crate::terminal_viewers::shared().join(session_id, can_inject);
     let down_viewer = Arc::clone(&viewer);
+    let liveness = Liveness::new();
+    let liveness = &liveness;
+    let session_writer = &mut writer;
 
     let downstream = async move {
         let mut carried = Vec::new();
         let mut chunk = vec![0u8; 8192];
+        let mut pings = tokio::time::interval_at(
+            tokio::time::Instant::now() + keepalive.ping_interval,
+            keepalive.ping_interval,
+        );
+        // A tick missed while a send was blocked is not worth a burst.
+        pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             while let Some(frame) = take_leading_frame(&mut carried) {
                 if let Some(grid) = frame_grid(&frame) {
@@ -526,12 +620,21 @@ async fn relay_fleet_terminal(
                     }
                 }
             }
-            match reader.read(&mut chunk).await {
-                Ok(0) | Err(_) => {
-                    let _ = ws_tx.send(WsMessage::Close(None)).await;
-                    return;
+            // Both branches are cancel-safe: a read that loses the race has
+            // consumed nothing, and a tick that loses it fires next time.
+            tokio::select! {
+                read = reader.read(&mut chunk) => match read {
+                    Ok(0) | Err(_) => {
+                        let _ = ws_tx.send(WsMessage::Close(None)).await;
+                        return;
+                    }
+                    Ok(n) => carried.extend_from_slice(&chunk[..n]),
+                },
+                _ = pings.tick() => {
+                    if ws_tx.send(WsMessage::Ping(Vec::new())).await.is_err() {
+                        return;
+                    }
                 }
-                Ok(n) => carried.extend_from_slice(&chunk[..n]),
             }
         }
     };
@@ -541,6 +644,10 @@ async fn relay_fleet_terminal(
             let frame = tokio::select! {
                 message = ws_rx.next() => {
                     let Some(Ok(message)) = message else { break };
+                    // Every message is a sign of life: the Pongs
+                    // `upstream_step` skips and the viewer's size reports
+                    // included.
+                    liveness.touch();
                     if let Some(report) = viewer_report(&message, can_inject) {
                         viewer.report(report);
                         continue;
@@ -555,20 +662,38 @@ async fn relay_fleet_terminal(
                     TaskManagerMessage::PtyResize(grid).to_length_prefixed_bytes()
                 }
             };
-            if writer.write_all(&frame).await.is_err() || writer.flush().await.is_err() {
+            if session_writer.write_all(&frame).await.is_err()
+                || session_writer.flush().await.is_err()
+            {
                 break;
             }
         }
-        let _ = writer.shutdown().await;
     };
 
+    let mut timed_out = false;
     tokio::select! {
         _ = downstream => {}
         _ = upstream => {}
+        _ = liveness.silent_for(keepalive.idle_timeout) => timed_out = true,
     }
+    // However the relay ended, tell the server the follower is gone, as a
+    // close from the panel always has. Bounded: a session socket that no
+    // longer drains must not hold the elevation released below.
+    let _ = tokio::time::timeout(SESSION_SHUTDOWN_TIMEOUT, writer.shutdown()).await;
     drop(elevation);
+    if timed_out {
+        tracing::info!(
+            server = %server,
+            idle_timeout_secs = keepalive.idle_timeout.as_secs_f64(),
+            "the local WebUI terminal of a fleet session went silent; closing it"
+        );
+    }
     tracing::info!(server = %server, "the local WebUI terminal of a fleet session closed");
 }
+
+/// How long the relay waits for the session socket's write side to shut down
+/// once it has ended.
+const SESSION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 mod tests {
@@ -872,5 +997,213 @@ mod tests {
             }
         );
         assert!(!terminal_options(&TerminalWsQuery::default()).read_only);
+    }
+
+    /// The keepalive the relay tests run with: short enough that a test takes
+    /// seconds, long enough that a loaded host still answers a ping in time.
+    /// Twenty pings fit in one timeout, and the test runtime (client and
+    /// relay share its one thread) may stall for most of 3 s before an
+    /// attached panel is wrongly let go.
+    const TEST_KEEPALIVE: RelayKeepalive = RelayKeepalive {
+        ping_interval: Duration::from_millis(150),
+        idle_timeout: Duration::from_secs(3),
+    };
+
+    /// A per-test log file: the relay tests record what they saw there and
+    /// name it in their failure messages, keeping the console quiet.
+    struct TestLog {
+        path: std::path::PathBuf,
+        file: std::fs::File,
+    }
+
+    impl TestLog {
+        fn new(test: &str) -> anyhow::Result<Self> {
+            let dir = std::env::temp_dir().join("ah-rest-server-fleet-relay-tests");
+            std::fs::create_dir_all(&dir)?;
+            let path = dir.join(format!("{test}-{}.log", std::process::id()));
+            let file = std::fs::File::create(&path)?;
+            Ok(Self { path, file })
+        }
+
+        fn record(&mut self, line: &str) {
+            use std::io::Write as _;
+            let _ = writeln!(self.file, "{line}");
+        }
+
+        /// Where to look, with the file's size, for a failure message.
+        fn hint(&self) -> String {
+            let size = std::fs::metadata(&self.path).map(|meta| meta.len()).unwrap_or(0);
+            format!("log: {} ({size} bytes)", self.path.display())
+        }
+    }
+
+    /// A relay served on a loopback port over a fake session stream.
+    struct ServedRelay {
+        /// The terminal WebSocket's URL.
+        url: String,
+        /// Resolves (with `Err`, the sender being dropped) once the relay
+        /// releases the stand-in for the session's elevation lease.
+        released: tokio::sync::oneshot::Receiver<()>,
+        /// The session's end of the session-socket stream; kept open and
+        /// silent, it is an idle session.
+        session: tokio::io::DuplexStream,
+    }
+
+    async fn serve_relay(keepalive: RelayKeepalive) -> anyhow::Result<ServedRelay> {
+        // A session id of its own: the relay joins the process-wide viewer
+        // registry, which tests running in parallel share.
+        let session_id = format!("keepalive-{}", uuid::Uuid::new_v4());
+        let (lease, released) = tokio::sync::oneshot::channel::<()>();
+        let (relay_end, session) = tokio::io::duplex(64 * 1024);
+        let terminal = FleetTerminal {
+            server: "test-server".to_string(),
+            stream: Box::new(relay_end),
+            elevation: Some(Box::new(lease)),
+        };
+        let slot = Arc::new(std::sync::Mutex::new(Some(terminal)));
+        let app = axum::Router::new().route(
+            "/terminal",
+            axum::routing::get(move |ws: WebSocketUpgrade| {
+                let session_id = session_id.clone();
+                let terminal = slot.lock().ok().and_then(|mut slot| slot.take());
+                async move {
+                    match terminal {
+                        Some(terminal) => ws
+                            .on_upgrade(move |socket| async move {
+                                relay_fleet_terminal(
+                                    socket,
+                                    terminal,
+                                    &session_id,
+                                    true,
+                                    false,
+                                    keepalive,
+                                )
+                                .await;
+                            })
+                            .into_response(),
+                        None => axum::http::StatusCode::CONFLICT.into_response(),
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let address = listener.local_addr()?;
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        Ok(ServedRelay {
+            url: format!("ws://{address}/terminal"),
+            released,
+            session,
+        })
+    }
+
+    /// A panel that went away without closing (a half-open connection: it
+    /// neither reads, so never answers a ping, nor writes) is let go once the
+    /// keepalive timeout passes: the relay ends, the session socket's write
+    /// side is shut down, and the elevation lease is released.
+    #[tokio::test]
+    async fn a_silent_half_open_panel_releases_the_elevation_after_the_timeout()
+    -> anyhow::Result<()> {
+        let mut log = TestLog::new("silent_half_open_panel")?;
+        let ServedRelay {
+            url,
+            released,
+            mut session,
+        } = serve_relay(TEST_KEEPALIVE).await?;
+        let opened = tokio::time::Instant::now();
+        // Held, never polled: tungstenite answers a ping only when read.
+        let (_panel, _) = tokio_tungstenite::connect_async(url.as_str()).await?;
+        log.record("panel connected; it will neither read nor write");
+
+        let deadline = TEST_KEEPALIVE.idle_timeout * 10;
+        let outcome = tokio::time::timeout(deadline, released).await;
+        let elapsed = opened.elapsed();
+        log.record(&format!("lease outcome after {elapsed:?}: {outcome:?}"));
+        assert!(
+            matches!(outcome, Ok(Err(_))),
+            "the relay never released the elevation within {deadline:?}; {}",
+            log.hint()
+        );
+        assert!(
+            elapsed >= TEST_KEEPALIVE.idle_timeout,
+            "the lease went after {elapsed:?}, before the {:?} timeout; {}",
+            TEST_KEEPALIVE.idle_timeout,
+            log.hint()
+        );
+
+        // The server is told the follower is gone: end of stream.
+        let mut rest = Vec::new();
+        let read = tokio::time::timeout(deadline, session.read_to_end(&mut rest)).await;
+        log.record(&format!("session socket read: {read:?}"));
+        assert!(
+            matches!(read, Ok(Ok(0))),
+            "the session socket's write side was not shut down: {read:?}; {}",
+            log.hint()
+        );
+        Ok(())
+    }
+
+    /// A panel that keeps answering the daemon's pings (tungstenite answers
+    /// on its own while it reads) and says nothing else stays attached well
+    /// past the timeout, and is released as soon as it closes.
+    #[tokio::test]
+    async fn a_panel_that_answers_pings_stays_attached() -> anyhow::Result<()> {
+        let mut log = TestLog::new("panel_answers_pings")?;
+        let ServedRelay {
+            url,
+            mut released,
+            session: _session,
+        } = serve_relay(TEST_KEEPALIVE).await?;
+        let (mut panel, _) = tokio_tungstenite::connect_async(url.as_str()).await?;
+
+        let attached_for = TEST_KEEPALIVE.idle_timeout * 2;
+        let mut pings = 0usize;
+        let mut ended = None;
+        let reading = async {
+            while let Some(message) = panel.next().await {
+                match message {
+                    Ok(tungstenite::Message::Ping(_)) => pings += 1,
+                    other => {
+                        ended = Some(format!("{other:?}"));
+                        return;
+                    }
+                }
+            }
+            ended = Some("end of stream".to_string());
+        };
+        let _ = tokio::time::timeout(attached_for, reading).await;
+        log.record(&format!(
+            "after {attached_for:?}: {pings} pings, ended: {ended:?}"
+        ));
+        assert_eq!(
+            ended,
+            None,
+            "the relay ended a panel that answered its pings; {}",
+            log.hint()
+        );
+        assert!(
+            matches!(
+                released.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ),
+            "the elevation went while the panel was attached; {}",
+            log.hint()
+        );
+        assert!(
+            pings >= 3,
+            "only {pings} pings in {attached_for:?}; {}",
+            log.hint()
+        );
+
+        panel.close(None).await?;
+        let outcome = tokio::time::timeout(TEST_KEEPALIVE.idle_timeout * 10, released).await;
+        log.record(&format!("after close: {outcome:?}"));
+        assert!(
+            matches!(outcome, Ok(Err(_))),
+            "closing the panel did not release the elevation; {}",
+            log.hint()
+        );
+        Ok(())
     }
 }

@@ -61,9 +61,12 @@
   Each finding has a regression test.
 
   Status of the verification: 20 passing, 1 todo (the M3 fixtures), run under vitest 3.2.4
-  outside the repo's installed dependencies, and type-checked under strict settings. The
-  regression tests were not run against the pre-fix module, so the revert-and-watch-fail
-  step is still owed.
+  outside the repo's installed dependencies, and type-checked under strict settings.
+  Revert-and-watch-fail: each fix was undone in a scratch copy of the module, and its
+  regression test failed (expiry floor, mid-line guard, timed-out-only misses, split
+  alt-screen sequence, multi-parameter DECSET, off-switch ungated by accuracy). The
+  expiry-floor test first passed under its mutation because it never fired the expiry
+  timer; it now does, and fails under the mutation.
   Not yet run through =just webui-test-unit= (the repo dev environment does not provision
   on the agent host at the time of writing).
 

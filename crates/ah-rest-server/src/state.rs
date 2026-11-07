@@ -2461,10 +2461,11 @@ pub struct AppState {
     /// closes it; elsewhere it stays empty.
     pub reconnect_window: crate::reconnect_window::ReconnectWindow,
     /// The running sessions whose runner is on an older build than the one
-    /// installed (`specs/Live-Upgrades.md` § Display): `runner_behind` on
-    /// session list and detail responses. The daemon installs its source;
-    /// elsewhere no session is behind.
-    pub runner_builds: crate::runner_builds::RunnerBuilds,
+    /// installed, and those with an agent upgrade pending
+    /// (`specs/Live-Upgrades.md` § Display): `runner_behind` and
+    /// `agent_upgrade_pending` on session list and detail responses. The
+    /// daemon installs its source; elsewhere no session is marked.
+    pub upgrade_marks: crate::upgrade_marks::UpgradeMarks,
 
     /// Bounded store for server-side always-on voice VAD sessions.
     pub voice_always_on: Arc<VoiceAlwaysOnStore>,

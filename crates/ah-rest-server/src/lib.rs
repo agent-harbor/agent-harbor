@@ -122,7 +122,6 @@ pub mod registry_credentials_provider;
 pub mod request_activity;
 pub mod resume_machinery;
 pub mod review_record;
-pub mod runner_builds;
 pub mod safety_fallback;
 pub mod sandbox_defaults;
 pub mod sandbox_jobs;
@@ -137,6 +136,7 @@ pub mod services;
 pub mod session_credentials;
 pub mod session_delivery;
 pub mod session_git;
+pub mod session_handles;
 pub mod session_index;
 pub mod session_lifecycle;
 pub mod session_presence;
@@ -186,6 +186,7 @@ mod test_env;
 #[cfg(feature = "test-support")]
 pub mod test_harness;
 pub mod tray_metrics;
+pub mod upgrade_marks;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`
 /// handler. The handler co-locates the bootstrap-JWT mint + presence
 /// poll inside the server process; the launcher trait owns the

@@ -4920,6 +4920,16 @@ pub async fn handle_executor_connection(
 
     // Add executor to registry
     registry.add(executor).await;
+    // Logged only now: the gateway holds the executor's ownership claim and has
+    // answered its Hello, so a connection refused above is never reported as
+    // accepted (specs/Fleet-Observability.md § 3.4).
+    info!(
+        event = "executor_accepted",
+        executor_id = %executor_id,
+        remote = %remote_addr,
+        org_id = %authoritative_tenant_id,
+        "the gateway accepted an executor connection"
+    );
 
     // And make it placeable. Fleet assignment resolves
     // `fleet.required_hosts` against the REST host registry, so an executor
@@ -5045,6 +5055,7 @@ pub async fn handle_executor_connection(
     // M8.e: when this connection last asked its executor to re-announce its
     // features (`None`: no request is outstanding).
     let mut reannounce_requested_at: Option<Instant> = None;
+    let mut heartbeat_rejections = HeartbeatRejections::default();
     loop {
         tokio::select! {
             biased;
@@ -5210,7 +5221,9 @@ pub async fn handle_executor_connection(
                         }
                         match message {
                             Ok(ControlMessage::Heartbeat(hb)) => {
-                                if hb.validate_tenant(&authoritative_tenant_id).is_ok() {
+                                let tenant_check = hb.validate_tenant(&authoritative_tenant_id);
+                                heartbeat_rejections.observe(&executor_id, tenant_check.as_ref().err());
+                                if tenant_check.is_ok() {
                                     if let Some(exec_lock) = registry
                                         .get_in(&executor_id, &authoritative_tenant_id)
                                         .await
@@ -6796,6 +6809,53 @@ async fn send_invalid_request(
     Ok(())
 }
 
+/// The heartbeats of one executor connection that fail validation, logged as
+/// `executor_heartbeat_rejected` once per streak (specs/Fleet-Observability.md
+/// § 3.1, § 3.4): WARN for the first rejection after an accepted heartbeat (or
+/// the connection's start), DEBUG for each repeat, so an executor that keeps
+/// sending a bad heartbeat every few seconds does not flood the log.
+#[derive(Debug, Default)]
+struct HeartbeatRejections {
+    streak: u64,
+}
+
+impl HeartbeatRejections {
+    /// Record one heartbeat's validation outcome: `None` when it was accepted.
+    fn observe(
+        &mut self,
+        executor_id: &str,
+        rejection: Option<&ah_connectivity::control_messages::TenantValidationError>,
+    ) {
+        use ah_connectivity::control_messages::TenantValidationError;
+        let Some(rejection) = rejection else {
+            self.streak = 0;
+            return;
+        };
+        self.streak = self.streak.saturating_add(1);
+        // The claimed organization is not echoed: it is the peer's text, and
+        // the reason says what was wrong with it.
+        let reason = match rejection {
+            TenantValidationError::Mismatch { .. } => "tenant_mismatch",
+            TenantValidationError::Missing => "tenant_missing",
+        };
+        if self.streak == 1 {
+            warn!(
+                event = "executor_heartbeat_rejected",
+                executor_id = %executor_id,
+                reason,
+                "an executor heartbeat failed validation and was ignored (repeats are DEBUG)"
+            );
+        } else {
+            debug!(
+                event = "executor_heartbeat_rejected",
+                executor_id = %executor_id,
+                reason,
+                rejected = self.streak,
+                "an executor heartbeat failed validation again"
+            );
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8645,5 +8705,80 @@ mod tests {
         for answer in [&no_key, &other_executor, &other_org, &replay] {
             assert!(!format!("{answer:?}").contains("gateway-test-token"));
         }
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_rejection_tests {
+    use super::HeartbeatRejections;
+    use ah_connectivity::control_messages::TenantValidationError;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("captured").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A streak of rejected heartbeats is one WARN `executor_heartbeat_rejected`
+    /// with its reason, then DEBUG repeats; an accepted heartbeat ends the
+    /// streak, so the next rejection warns again (Fleet-Observability.md § 3.1).
+    #[test]
+    fn rejected_heartbeats_warn_once_per_streak() {
+        let captured = Captured::default();
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let mismatch = TenantValidationError::Mismatch {
+            expected: "org-a".to_string(),
+            actual: "org-b".to_string(),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let mut rejections = HeartbeatRejections::default();
+            rejections.observe("exec-1", Some(&mismatch));
+            rejections.observe("exec-1", Some(&mismatch));
+            rejections.observe("exec-1", Some(&mismatch));
+            rejections.observe("exec-1", None);
+            rejections.observe("exec-1", Some(&TenantValidationError::Missing));
+        });
+
+        let text = String::from_utf8_lossy(&captured.0.lock().expect("captured")).into_owned();
+        let lines = |level: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| {
+                    line.contains(&format!(" {level} "))
+                        && line.contains("event=\"executor_heartbeat_rejected\"")
+                })
+                .map(str::to_string)
+                .collect()
+        };
+        let warned = lines("WARN");
+        assert_eq!(warned.len(), 2, "{text}");
+        assert!(warned[0].contains("executor_id=exec-1"), "{}", warned[0]);
+        assert!(
+            warned[0].contains("reason=\"tenant_mismatch\""),
+            "{}",
+            warned[0]
+        );
+        assert!(
+            warned[1].contains("reason=\"tenant_missing\""),
+            "{}",
+            warned[1]
+        );
+        assert_eq!(lines("DEBUG").len(), 2, "the repeats are DEBUG: {text}");
+        assert!(
+            !text.contains("org-b"),
+            "the claimed organization is not echoed: {text}"
+        );
     }
 }

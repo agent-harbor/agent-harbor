@@ -28,6 +28,7 @@ import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { TaskPriorityLight } from '../../components/task-details/TaskPriorityLight';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
+import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-details/SessionHandleChip';
 import { InboxNavigation } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { FileDiff } from '../../components/task-details/FileDiff';
@@ -47,6 +48,7 @@ import { SnapshotBrowser } from '../../components/task-details/SnapshotBrowser';
 import { TaskHealthChips } from '../../components/task-details/TaskHealthChips';
 import { StartingPointSummary } from '../../components/task-details/StartingPointSummary';
 import { ContextReconstructionHint } from '../../components/task-details/ContextReconstructionHint';
+import { SessionUpgradeBadges } from '../../components/common/SessionUpgradeBadges';
 import { StartingPointMaintenanceStatus } from '../../components/task-details/StartingPointMaintenanceStatus';
 import { StartingPointImageGcStatus } from '../../components/task-details/StartingPointImageGcStatus';
 import {
@@ -341,6 +343,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     filteredCodingTaskHistoryItems,
     filteredModifiedFiles,
     focusedAgentLabel,
+    focusedSessionHandle,
     focusedSessionId,
     focusedSessionIsTerminal,
     focusedSessionStatus,
@@ -446,6 +449,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     terminalWsUrl,
     timelineFocusMoment,
     timelineSeek,
+    upgradeState,
     workspacePath,
   } = props.vm;
 
@@ -608,6 +612,15 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 <span class="text-primary">{focusedAgentLabel()}</span>
               </span>
             </Show>
+
+            {/* WSID-AREQ1: the handle the server sent, beside the agent label. */}
+            <Show when={focusedSessionHandle()}>
+              {handle => <SessionHandleChip handle={handle()} />}
+            </Show>
+
+            {/* Live Upgrades: the upgrade state and `reconnecting`, as the
+                session list shows them. */}
+            <SessionUpgradeBadges state={upgradeState()} class="text-xs" />
 
             <Show when={healthChips()}>
               <TaskHealthChips chips={healthChips()!} onActivate={handleHealthChipActivate} />

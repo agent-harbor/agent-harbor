@@ -6,8 +6,9 @@
 //! A test that launches an agent through `ah`, or drives a session whose hooks
 //! take snapshots, issues ZFS mutations from a child process the test does not
 //! inspect. Without a pinned daemon socket, such a child resolves the
-//! machine-wide snapshots daemon (`/run/agentharborfsd/…`), whose allowlist
-//! contains the host's real datasets — the user's home among them. On a fleet
+//! machine-wide snapshots daemon (Linux `/run/agentharborfsd/…`, macOS
+//! `/var/run/agent-harbor/…`), whose allowlist contains the host's real
+//! datasets — the user's home among them. On a fleet
 //! host thousands of retained snapshots of `/home` accumulated that way
 //! (milestone HSL1, `milestones/2026-11-02-Host-Home-Snapshot-Leak.milestones.org`).
 //!
@@ -34,6 +35,12 @@
 //! daemon socket and dataset itself.
 
 use std::path::Path;
+
+// The machine-wide socket is recognised by the one predicate the snapshots
+// daemon's dev-mode default also asks: Linux's `/run/agentharborfsd/…` and the
+// macOS LaunchDaemon's `/var/run/agent-harbor/…`, whose daemons serve the
+// host's real datasets.
+use crate::workspace::is_system_wide_snapshots_socket;
 
 /// Set by cargo-nextest in every test process (and inherited by children).
 pub const NEXTEST_ENV: &str = "NEXTEST";
@@ -122,12 +129,6 @@ pub fn host_wide_zfs_pass_allowed(switch: &str) -> bool {
     host_wide_zfs_pass_allowed_with(switch, |name| std::env::var_os(name))
 }
 
-/// Whether `socket` is the machine-wide snapshots daemon socket (Linux
-/// `/run/agentharborfsd/…`), whose daemon serves the host's real datasets.
-pub fn is_machine_wide_snapshots_socket(socket: &Path) -> bool {
-    socket.starts_with(crate::workspace::LINUX_SYSTEM_SOCKET_DIR)
-}
-
 /// The snapshots daemon socket a test may use: `AH_FS_SNAPSHOTS_DAEMON_SOCKET`
 /// when set, otherwise the default resolution (the checkout's own socket in dev
 /// mode). The machine-wide socket is refused with an actionable message: its
@@ -140,7 +141,7 @@ pub fn isolated_snapshots_socket() -> Result<std::path::PathBuf, String> {
         .filter(|socket| !socket.is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or_else(crate::workspace::get_default_socket_path);
-    if is_machine_wide_snapshots_socket(&socket) {
+    if is_system_wide_snapshots_socket(&socket) {
         return Err(format!(
             "refusing to run: the snapshot daemon socket {} is the machine-wide one; run in the \
              development environment (AH_DEV_MODE=1) or set AH_FS_SNAPSHOTS_DAEMON_SOCKET to \
@@ -174,7 +175,7 @@ pub fn check_zfs_mutation_under_test_with(
     if !under_test_harness_with(&env) {
         return Ok(());
     }
-    if let Some(socket) = socket.filter(|socket| is_machine_wide_snapshots_socket(socket)) {
+    if let Some(socket) = socket.filter(|socket| is_system_wide_snapshots_socket(socket)) {
         return Err(format!(
             "refusing ZFS {operation} of {} under the test harness: the snapshots daemon socket \
              {} is the machine-wide one, whose daemon serves this host's real datasets. Run the \
@@ -337,9 +338,18 @@ mod tests {
             "/run/agentharborfsd",
             "/run/agentharborfsd/ah-fs-snapshots-daemon",
             "/run/agentharborfsd/wt/ah-fs-snapshots-daemon",
+            // The macOS LaunchDaemon's socket, under both spellings: `/var` is
+            // a symlink to `/private/var` there, and `starts_with` compares
+            // components, so each spelling must be named.
+            "/var/run/agent-harbor",
+            "/var/run/agent-harbor/ah-fs-snapshots-daemon",
+            "/private/var/run/agent-harbor/ah-fs-snapshots-daemon",
+            // Linux's socket through the `/var/run` -> `/run` compatibility
+            // symlink.
+            "/var/run/agentharborfsd/ah-fs-snapshots-daemon",
         ] {
             assert!(
-                is_machine_wide_snapshots_socket(Path::new(machine_wide)),
+                is_system_wide_snapshots_socket(Path::new(machine_wide)),
                 "{machine_wide} is the machine-wide daemon's socket on every platform"
             );
         }
@@ -353,27 +363,45 @@ mod tests {
             "/run/agent-harbor/ah-fs-snapshots-daemon",
             // This checkout's dev-mode socket on macOS.
             "/Users/dev/Library/Caches/agent-harbor/run/wt/ah-fs-snapshots-daemon",
+            // Name-prefix neighbours of the macOS directory, both spellings.
+            "/var/run/agent-harbor-other/ah-fs-snapshots-daemon",
+            "/private/var/run/agent-harbor-other/ah-fs-snapshots-daemon",
+            // The bare `/var/run` and `/private/var/run` are not the socket's
+            // directory.
+            "/var/run/ah-fs-snapshots-daemon",
+            "/private/var/run/ah-fs-snapshots-daemon",
         ] {
             assert!(
-                !is_machine_wide_snapshots_socket(Path::new(other)),
+                !is_system_wide_snapshots_socket(Path::new(other)),
                 "{other} is not the machine-wide daemon's socket"
             );
         }
     }
 
     /// The refusal that predicate feeds is likewise platform-independent: a
-    /// test-pool dataset through the machine-wide socket is refused here on
-    /// macOS exactly as on Linux.
+    /// test-pool dataset through a machine-wide socket — Linux's, or macOS's
+    /// under either spelling — is refused on every platform.
+    ///
+    /// Regression (issue `2026-11-02-the-machine-wide-snapshots-socket-refusal-knows-only-linuxs-socket-so-macos-production-socket-is-handed-over-unrefused`):
+    /// the predicate knew only `/run/agentharborfsd`, so the macOS
+    /// LaunchDaemon's socket was handed over unrefused.
     #[test]
     fn the_machine_wide_socket_refusal_is_platform_independent() {
-        let error = check_zfs_mutation_under_test_with(
-            "snapshot",
-            &["zfs_root/AH_test_zfs/test_dataset@ah_snapshot_x"],
-            Some(Path::new("/run/agentharborfsd/ah-fs-snapshots-daemon")),
-            env(&[("NEXTEST", "1")]),
-        )
-        .expect_err("the machine-wide socket must be refused on every platform");
-        assert!(error.contains("machine-wide"), "{error}");
+        for machine_wide in [
+            "/run/agentharborfsd/ah-fs-snapshots-daemon",
+            "/var/run/agent-harbor/ah-fs-snapshots-daemon",
+            "/private/var/run/agent-harbor/ah-fs-snapshots-daemon",
+        ] {
+            let error = check_zfs_mutation_under_test_with(
+                "snapshot",
+                &["zfs_root/AH_test_zfs/test_dataset@ah_snapshot_x"],
+                Some(Path::new(machine_wide)),
+                env(&[("NEXTEST", "1")]),
+            )
+            .expect_err("a machine-wide socket must be refused on every platform");
+            assert!(error.contains("machine-wide"), "{machine_wide}: {error}");
+            assert!(error.contains(machine_wide), "{machine_wide}: {error}");
+        }
     }
 
     #[test]

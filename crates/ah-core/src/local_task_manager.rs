@@ -61,6 +61,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
+        TaskManagerMessage::ScreenBacklogRequest(_) => "ScreenBacklogRequest",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -3035,6 +3036,14 @@ impl GenericLocalTaskManager {
                     tracing::trace!(
                         session_id = %session_id,
                         "Ignoring RecorderControlVerdict frame on local task manager socket"
+                    );
+                }
+                Ok(TaskManagerMessage::ScreenBacklogRequest(_)) => {
+                    // A follower's request, read by the session socket. The task
+                    // manager never serves followers, so it has nothing to do.
+                    tracing::trace!(
+                        session_id = %session_id,
+                        "Ignoring ScreenBacklogRequest frame on local task manager socket"
                     );
                 }
                 Ok(TaskManagerMessage::RegisterRecorderControl(_)) => {

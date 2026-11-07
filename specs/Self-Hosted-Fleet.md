@@ -108,7 +108,11 @@ prints a bootstrap token (wrapping `POST /api/v1/executors/bootstrap-token`).
 `ah enroll install --remote-server <url> --bootstrap-token <T> [--fleet-url <url>]`
 is documented in CLI/server.md and Executor-Enrollment §2.3. The NixOS
 enrollment-daemon module accepts the token from a file so that headless hosts
-enroll declaratively.
+enroll declaratively. Because a token expires within 15 minutes, a host whose
+secrets arrive with a later deployment instead holds a long-lived, revocable API
+key (`enrollments.<name>.apiKeyFile`): while it is not enrolled, each start runs
+`ah enroll install --api-key-file … --unless-enrolled`, which mints a fresh token
+and redeems it; once enrolled, no further mint is made.
 
 ### 3.3 Durable OSS hub identity
 
@@ -183,9 +187,10 @@ and listener binding, and an API key read from a file.
   `maxSessionLifetime`: the session-instance deadline of
   [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains),
   `AH_MAX_SESSION_LIFETIME_SECS`, 24 hours by default, at most 366 days) and
-  `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`,
-  which runs `ah enroll install --bootstrap-token-file … --unless-enrolled`
-  before the daemon starts (§3.2).
+  `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`
+  or `.apiKeyFile` (exactly one), which runs
+  `ah enroll install --bootstrap-token-file … --unless-enrolled` (or
+  `--api-key-file …`, minting the token first) before the daemon starts (§3.2).
 
 ### 3.3.1 HTTPS for the hub
 
@@ -820,7 +825,10 @@ As implemented (M15): fleet sessions in the local WebUI.
   credential). While the panel is open the session is raised to its full
   event and PTY stream (Federated-Remote-Daemon M2's elevation lease), held
   until the socket closes, normally or not, and closing it lets the session
-  fall back to lifecycle tracking. The panel's
+  fall back to lifecycle tracking. The daemon pings the panel every 20 s and
+  ends the relay, releasing the lease, after 45 s in which the panel sent
+  nothing, not even a Pong, so a half-open connection does not hold the
+  session raised. The panel's
   **Watch only** toggle reopens it as an observer (`mode=observer`), which the
   daemon, the hub and the executor each enforce. An ended fleet session has
   no live terminal: its panel plays the hub's `/pty` stream, which the daemon

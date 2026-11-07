@@ -13,7 +13,12 @@
 //!   unique within the tenant, gets a `sessions` row with a terminal status
 //!   and no placement (nothing launches it, no executor claims it), its
 //!   `task_launch_params` row (the `VcsInfo`), and its `imported_sessions`
-//!   row, in one signed tenant transaction ([`ah_local_db::ImportedSessions`]).
+//!   row (the provenance), in one signed tenant transaction
+//!   ([`ah_local_db::ImportedSessions`]). The same transaction gives the
+//!   session the property its recording needs: only its origin node uploads
+//!   it, under recording generations (`sessions.recording_generation`,
+//!   [`ah_local_db::RecordingGenerations`]; `specs/Fleet-Session-Archive.md`
+//!   §3 "Session properties").
 //! * **The native-file check.** Re-registering a key compares the stored
 //!   `converter_version`, `native_len` and `native_sha256` with the request
 //!   and answers an action ([`decide`]): `verify`, `unchanged`, `append`
@@ -50,8 +55,8 @@ use crate::recording_upload_auth::{RecordingUploadAuthorization, RecordingUpload
 use crate::state::AppState;
 use ah_local_db::{
     ImportKey, ImportProvenanceFields, ImportedSessionRecord, ImportedSessions, NativeFileState,
-    NewImportedSession, RecordingsIndexStore, SessionRecord, SessionStore, TaskLaunchParamsRecord,
-    TaskLaunchParamsStore, TenantContext,
+    NewImportedSession, RecordingGenerations, RecordingsIndexStore, SessionRecord, SessionStore,
+    TaskLaunchParamsRecord, TaskLaunchParamsStore, TenantContext,
 };
 use ah_rest_api_contract::{
     SessionImportAction, SessionImportRequest, SessionImportResponse, redact_remote_url,
@@ -695,7 +700,7 @@ async fn complete_reimport(
         )
         .into_response());
     }
-    ImportedSessions::advance_recording_generation(tx.as_mut(), org_id, session_id)
+    RecordingGenerations::advance(tx.as_mut(), org_id, session_id)
         .await
         .map_err(internal)?
         .ok_or_else(|| internal_message("the imported session vanished in its own transaction"))?;
@@ -785,7 +790,7 @@ async fn store_native_state(
         .into_response());
     }
     if advance == AdvanceGeneration::Yes {
-        ImportedSessions::advance_recording_generation(tx.as_mut(), org_id, session_id)
+        RecordingGenerations::advance(tx.as_mut(), org_id, session_id)
             .await
             .map_err(internal)?
             .ok_or_else(|| {
