@@ -2794,6 +2794,21 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             });
             reconciler
         });
+    // Login-First-Onboarding M6: `GetFleetEnrollments`, so `ah login status`
+    // answers this machine's automatic enrollments from the daemon that runs
+    // them (Fleet-Observability.md §4.2) — the pool knows the address each
+    // row dials, how long it has been connecting and on which attempt, which
+    // the registry on disk does not.
+    let fleet_status: ah_server::rpc::server::FleetStatusReporter = {
+        let pool = fleet_pool.clone();
+        Arc::new(move || {
+            let pool = pool.clone();
+            Box::pin(async move {
+                serde_json::to_string(&pool.snapshot_status().await)
+                    .map_err(|err| format!("encode the fleet enrollment rows: {err}"))
+            })
+        })
+    };
     // Session-Sharing M12: serve the M13e2 `OpenSessionSocketTunnel` RPC on the
     // control socket so `ah session view --remote-via-daemon` can tunnel to a
     // local recorder's session socket. The resolver maps
@@ -2817,6 +2832,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let remote_workspace = remote_workspace_for_loop.clone();
                 let resolver = session_socket_resolver.clone();
                 let fleet = fleet_reconciler.clone();
+                let fleet_status = fleet_status.clone();
                 let upstream = upstream_for_control.clone();
                 let desktop = desktop_service_for_loop.clone();
                 let (ui_credential_minter, session_capability_minter) =
@@ -2824,7 +2840,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let control_peer =
                     ah_server::rpc::server::ControlPeer::new(peer, ui_credential_minter)
                         .with_session_capability_minter(session_capability_minter)
-                        .with_desktop_service(desktop);
+                        .with_desktop_service(desktop)
+                        .with_fleet_status(Some(fleet_status));
                 async move {
                     if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
                         tm,
