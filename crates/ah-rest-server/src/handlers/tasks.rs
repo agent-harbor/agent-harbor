@@ -1223,6 +1223,10 @@ pub(crate) async fn create_task_from_body(
              and tell the caller nothing, which is the failure the ceiling exists to prevent"
         )));
     }
+    // The spend policy a task is created under must be fully readable. A misspelled
+    // `[spend]` or `[org.roles.*.budget]` key anywhere on the layers is refused here,
+    // not only at config load, so no task starts under a silently dropped cap.
+    crate::budget::refuse_misspelled_spend_policy(&state, &tenant_ctx, &team_ctx).await?;
     let request: CreateTaskRequest = serde_json::from_slice(body_bytes).map_err(|e| {
         tracing::error!(error = %e, body_len = body_bytes.len(), "Failed to deserialize CreateTaskRequest");
         ServerError::BadRequest(format!("Invalid request body: {e}"))

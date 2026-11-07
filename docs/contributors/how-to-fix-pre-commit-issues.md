@@ -123,7 +123,26 @@ shim loaded into that shell writes itself back into the environment of each
 reads at load time, so that copy does not carry itself into the command
 either (on Linux its `execvp` passes through anyway; on macOS dyld interposes
 the `execve` inside `execvp`). `verify-clippy-hook-preload`
-(`scripts/test_clippy_hook_preload.py`) covers it.
+(`scripts/test_clippy_hook_preload.py`) covers it with stand-in libraries;
+with `AH_TEST_REAL_CMDTRACE_SHIM` set to an installed shim library (used from
+its path, e.g. `$(dirname $(readlink -f $(command -v ah)))/../lib/libah_command_trace_shim.dylib`),
+it also runs the entry under the real shim, after checking that the shim
+does carry itself across an `exec` that removed it.
+
+On macOS, SIP matters in two ways. With SIP on, dyld is documented to remove
+`DYLD_*` from the environment of a SIP-protected binary (`/bin/sh`,
+`/bin/bash`, `/usr/bin/env`), so anything started through one would have no
+shim, nor any other inserted library, whatever the entry does; the tests have
+not been run on such a host. The stopgap is needed either way, because the dev
+shell's `bash` and `env` are Nix binaries that `DYLD_*` reaches. The entry
+passes the kept libraries to `env` as an assignment, which `env` sets in its
+command's environment itself, so by that rule they would survive even a
+`/usr/bin/env`; other `DYLD_*` variables would not. With SIP off (as on a host
+booted with `amfi_get_out_of_my_way=1`, where the tests did run), dyld instead
+aborts an arm64e system binary asked to insert an arm64-only library. The 0.6.16 shim leaves itself
+out of such an `execve`, but another arm64 library in `DYLD_INSERT_LIBRARIES`
+makes `scripts/check-cargo-subcommand-toolchain.sh` (`#!/usr/bin/env bash`)
+abort, with or without the stopgap.
 
 The pre-commit selection (`scripts/hooks/clippy-scope.py`):
 
@@ -227,12 +246,44 @@ read as rule 2 below reads an incoming change.
   only when the remote tip's tree is itself a recorded pass. It runs only
   after the rules below found no reusable pass, and like them only when the
   working tree is the pushed tree.
+- **The hook itself: the whole workspace.** `.pre-commit-config.yaml` (the
+  entry, its arguments, features and excluded crates) and the scripts the
+  entry runs (`scripts/hooks/clippy-push-gate.py`,
+  `scripts/hooks/clippy-scope.py`, `scripts/check-cargo-subcommand-toolchain.sh`
+  and `dev-bin/cargo`, which the dev shell puts first on `PATH`) decide what
+  clippy checks, but no crate compiles them. A push that changes any of them
+  says
+  `<path>: the clippy hook's configuration or a script it runs -> whole workspace`
+  and goes on to the rules below, which lint the whole workspace for a new
+  tree; so does an incoming change to one of them (rule 2).
+  `scripts/test_clippy_push_gate.py` derives the list from the entry and fails
+  when the entry starts running a file the gate does not know.
 - **Anything else** goes on to the rules below, and a new tree lints the
   whole workspace.
 
 The `files` pattern the hook used to have skipped every push of the second
 kind, and also a push that only deleted a source, because prek passes a hook
 no deleted path.
+
+Reading what the push changes needs `cargo metadata`. When that fails, the
+hook lints the whole workspace, unrecorded, and clippy then fails with the
+same cargo error. Before it, the hook prints what to do. In a checkout
+without the `platform` submodule, every push, even a docs-only one, fails
+this way, and the hook says:
+
+```text
+clippy-push-gate: `cargo metadata` failed, so what the push reaches is unknown -> whole workspace, not recorded
+clippy-push-gate: initialise the platform submodule: git submodule update --init platform
+```
+
+A submodule is named when cargo's error quotes a missing path inside it and
+the submodule is not checked out at the commit the superproject records (its
+directory is empty, or holds another commit). Any other failure, including a
+path missing from a submodule checked out as recorded, shows cargo's first
+error line instead, as
+`clippy-push-gate: cargo metadata failed: error: ...`. The pre-commit
+`clippy` hook prints the same line (prefixed `clippy-scope:`) under cargo's
+full error.
 
 ### Pre-push: a retry reuses the pass it lost the race with
 
@@ -302,15 +353,17 @@ only a file a crate includes, inside or outside the crate, lints only that
 crate (its lint blocks, and a lint already in an unrelated crate is not
 reached), and is recorded only when the remote tip's tree is a recorded pass;
 a push that also changes a `.rs` file, or only removes a source another crate
-includes, lints the whole workspace; a push of a document lints nothing and
-records nothing; a retry of the same
+includes, lints the whole workspace; so does a push changing only the hook
+configuration or one of the scripts its entry runs; a push of a document lints
+nothing and records nothing; a failing `cargo metadata` names the
+submodule that is not checked out, or shows cargo's first error line; a retry of the same
 tree skips; a clean rebase or merge onto an unrelated change lints only that
 crate, and a lint it brings still blocks, also in a crate depending on ours
 and in a non-Rust file a crate includes, inside or outside the crate, and
 the removal of a source another crate includes breaks that crate; an
 incoming file no crate compiles lints nothing; a pass over an assume-unchanged
 file is not recorded; a conflict resolved by hand, an incoming `clippy.toml`, an incoming edit of the
-hook entry, a changed `RUSTFLAGS` and a corrupted cache each lint the whole
+hook entry or of anything else in its configuration file, a changed `RUSTFLAGS` and a corrupted cache each lint the whole
 workspace. The cache tests cover the 14-day expiry and the 200-entry cap.
 
 ## cspell (Spell Checking) Issues

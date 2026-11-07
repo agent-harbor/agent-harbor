@@ -133,7 +133,9 @@ have been failing, run just that test on `origin/agents` with
   at push; fix the lint, do not skip the hook. A push that changes no file a
   crate compiles (`.rs`, Cargo files, or a non-Rust file a crate includes or
   its build script reads) lints nothing; one that changes only non-Rust
-  files crates compile lints those crates and their dependents. A push retried after losing the
+  files crates compile lints those crates and their dependents, and one that
+  changes `.pre-commit-config.yaml` or a script the clippy entry runs lints
+  the whole workspace. A push retried after losing the
   race reuses the earlier pass (`scripts/hooks/clippy-push-gate.py`): the same
   tree lints nothing, and a merge or rebase onto the new remote tip without
   hand edits lints only the crates the incoming change reaches. Details:

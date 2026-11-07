@@ -710,3 +710,102 @@ async fn a_record_from_before_the_hub_kept_the_daemon_is_not_a_change() {
         Some(daemon("0.6.16", None, "primary"))
     );
 }
+
+/// Append `body` to `session_id`'s recording as `headers` send it.
+async fn append(state: &AppState, session_id: &str, headers: HeaderMap, body: &[u8]) -> StatusCode {
+    let answer = ah_rest_server::handlers::recording::append_recording(
+        Extension(TenantContext::default()),
+        State(state.clone()),
+        Path(session_id.to_string()),
+        None,
+        headers,
+        axum::body::Bytes::copy_from_slice(body),
+    )
+    .await;
+    match answer {
+        Ok(_) => StatusCode::OK,
+        Err(response) => response.status(),
+    }
+}
+
+/// A refused recording append is logged at WARN as `recording_append_refused`
+/// with the session, the status it was answered and why
+/// (Fleet-Observability.md § 3.3): here an unknown session and a body that is
+/// not a frame buffer. The refusals already logged under their own names (a
+/// wrong origin, `direct_session_upload_refused`) are not logged twice.
+#[tokio::test]
+async fn a_refused_recording_append_is_logged_with_its_reason() {
+    let log = TestLog::new("append-refused");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+
+    let unknown = append(&state, "sess-unknown", from_origin("origin-a"), b"").await;
+    assert_eq!(unknown, StatusCode::NOT_FOUND);
+
+    assert_eq!(
+        register(
+            &state,
+            "sess-append",
+            from_origin("origin-a"),
+            registration(SessionStatus::Running, None)
+        )
+        .await,
+        StatusCode::CREATED
+    );
+    let mut garbage = from_origin("origin-a");
+    garbage.insert(
+        "content-type",
+        HeaderValue::from_static("application/vnd.ah.ahr-frames"),
+    );
+    let framing = append(
+        &state,
+        "sess-append",
+        garbage,
+        b"\xff\xff\xff\xff not frames",
+    )
+    .await;
+    assert_eq!(framing, StatusCode::BAD_REQUEST);
+
+    let wrong_origin = append(&state, "sess-append", from_origin("origin-b"), b"").await;
+    assert_eq!(wrong_origin, StatusCode::FORBIDDEN);
+
+    let refused = log.lines_with(&[" WARN ", "event=\"recording_append_refused\""]);
+    assert_eq!(
+        refused.len(),
+        2,
+        "{refused:#?}; log: {}",
+        log.path.display()
+    );
+    for (line, fields) in refused.iter().zip([
+        [
+            "session_id=sess-unknown",
+            "status=404",
+            "reason=\"unknown_session\"",
+        ],
+        ["session_id=sess-append", "status=400", "reason=\"framing\""],
+    ]) {
+        for field in fields {
+            assert!(line.contains(field), "{field} missing: {line}");
+        }
+    }
+}
+
+/// A refused append's session id comes from the request path: one that could
+/// forge a log line, or that looks like a token, is logged as `invalid`
+/// (Fleet-Observability.md § 3.1).
+#[tokio::test]
+async fn a_refused_append_does_not_echo_a_forging_session_id() {
+    let log = TestLog::new("append-forged-id");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+    let forged = "x\n2026-11-07T00:00:00Z  INFO event=\"forged\"";
+    let status = append(&state, forged, from_origin("origin-a"), b"").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let refused = log.lines_with(&["event=\"recording_append_refused\""]);
+    assert_eq!(refused.len(), 1, "{refused:#?}");
+    assert!(refused[0].contains("session_id=invalid"), "{}", refused[0]);
+    // Other hub logs still echo a path session id raw (issues/
+    // 2026-11-07-the-hub-logs-request-path-session-ids-raw-so-a-request-can-forge-a-log-line.org);
+    // this event does not.
+    assert!(!refused[0].contains("forged"), "{}", refused[0]);
+}

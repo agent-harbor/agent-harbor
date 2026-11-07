@@ -1104,6 +1104,13 @@ impl Server {
                 "/config/reload",
                 post(handlers::config_reload::config_reload),
             )
+            // Hierarchical spend policy: the effective ceilings and the layer
+            // that pins each one (GET), and an admin-only validation of an org or
+            // team policy (PUT, not persisted until M2). See `budget.rs`.
+            .route(
+                "/spend/policies",
+                get(crate::budget::get_spend_policies).put(crate::budget::put_spend_policies),
+            )
             // POST /tasks - create a simple task (single session) or long-horizon task (with loop_type)
             .route("/tasks", post(handlers::tasks::create_task))
             // GET /tasks - list tasks with optional filtering
