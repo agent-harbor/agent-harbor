@@ -9781,6 +9781,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     if let Some(ref session_id) = args.session_id {
         env_vars.push(("AH_SESSION_ID".to_string(), session_id.clone()));
     }
+    // OpenTelemetry export (M1): the session's W3C trace context, validated
+    // and re-exported in canonical form so the capture wrapper
+    // (`llm-api-proxy`) parents its LLM spans under this session; an invalid
+    // value is dropped here rather than propagated.
+    // `specs/OpenTelemetry-Observability-Export.md` § "W3C Trace Context
+    // Propagation Across Process Boundaries".
+    if let Some(trace) = ah_recorder::trace_context::SessionTrace::from_process_env() {
+        env_vars.extend(trace.child_env());
+    }
     // The captured LLM requests reach the session as `LlmRequest` events
     // through this socket (forwarded below, once the event feed exists).
     let RecorderNotificationEndpoint {
@@ -11793,6 +11802,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // launched the recording.
     if let Some(session_id) = args.session_id.as_ref() {
         pty_config.env_vars.push(("AH_SESSION_ID".into(), session_id.clone()));
+    }
+    // OpenTelemetry export (M1): see the passthrough path above.
+    if let Some(trace) = ah_recorder::trace_context::SessionTrace::from_process_env() {
+        pty_config.env_vars.extend(trace.child_env());
     }
 
     // M13b: SessionEvent traffic routes through a DaemonSessionClient

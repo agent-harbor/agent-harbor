@@ -55,6 +55,7 @@ pub mod sharing;
 pub mod spend;
 pub mod starting_point;
 pub mod sudo;
+pub mod telemetry;
 pub mod ui;
 pub mod upgrades;
 
