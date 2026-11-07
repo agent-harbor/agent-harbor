@@ -302,32 +302,32 @@
     - spec: specs/Public-Telemetry-Badges.md
       sections: Server-Side Verification & Deduplication (item 2, "Who the user is")
       summary: Operator decision 2. On a single-user installation a session of a task with no recorded creator belongs to the installation's local owner, the deployment owner that the CLI's ah login session and the WebUI sign-in authenticate as (Self-Hosted-Fleet.md §3.1, the deployment's fixed owner id, the principal self-enrollment anchors to); a task an [auth.api_keys] key attributed to a named user stays that user's; on a multi-tenant deployment such a session still belongs to no badge. No configurable local owner identity exists, so none was added: the existing deployment owner is the identity.
-      commits: uncommitted (working tree, 2026-11-07)
+      commits: c55feb625
       approval: approved 2026-11-06 by operator (relayed by fm-mgr)
     - spec: specs/Public-Telemetry-Badges.md
       sections: Privacy & Opt-In Controls (new "Badge Scope Across Organizations"; Configuration Schema, hidden_org_ids); HTTP Endpoints & Caching Contract §3
       summary: Operator decision 3. A badge is per user and aggregates the user's sessions in every organization by default. An organization can opt out (its sessions then never feed any badge), and a user can hide chosen organizations from their badge (TelemetryBadgeConfig.hidden_org_ids). The settings show the included-organizations list with these options; organization ids never appear publicly. The five badge relations (the four of M2 and org_telemetry_badge_settings) are user-scoped cross-tenant data, read and written only through the dedicated badge service path.
-      commits: uncommitted (working tree, 2026-11-07)
+      commits: c55feb625
       approval: approved 2026-11-06 by operator (relayed by fm-mgr)
     - spec: specs/Hosted-Tenant-Isolation.md
       sections: Classes (new class B); Principals (ah_badge_service)
       summary: Operator decision 3, its hosted half. The badge relations form a class of their own, B: user-scoped data that crosses tenants, on which the request login holds nothing and which only the dedicated badge service path reads or writes. How that path is built is the pending entry below.
-      commits: uncommitted (working tree, 2026-11-07)
+      commits: c55feb625
       approval: approved 2026-11-06 by operator (relayed by fm-mgr)
     - spec: specs/Public-Telemetry-Badges.md
       sections: Server-Side Verification & Deduplication (item 2, Commit ledger rules, first sentence)
       summary: Operator decision 4. A commit id already in the ledger gives the row the observation's patch id when the row has none, so a commit first recorded before patch ids existed is matched by change once it is seen with one.
-      commits: uncommitted (working tree, 2026-11-07)
+      commits: c55feb625
       approval: approved 2026-11-06 by operator (relayed by fm-mgr)
     - spec: specs/Public-Telemetry-Badges.md
       sections: §2 item 2 (Commit ledger rules, the merge; new "Organization of a row"); Badge Scope Across Organizations (which organizations the list holds, an opted-out one cannot be shown, every rollup dropped on an opt-out change); Privacy & Redaction Rules item 3 (organization names or ids)
       summary: The implementation details the operator's decisions left open, decided here and not yet approved. (a) A re-observed commit whose patch id another row already holds merges with that row, keeping the first observed form's lines, first session and organization, the earliest and latest times and the newest id. (b) Each ledger row records the organization of its first observer; a row whose organization is excluded or unrecorded (older builds) moves to the next feeding observer's organization, and does not count until then. (c) The included-organizations list holds the organizations of the user's sessions and ledger rows plus the hidden ones; an opted-out organization cannot be shown by the user. (d) An opt-out change drops every materialized rollup. (e) Organization names and ids are added to what a public output never carries.
-      commits: uncommitted (working tree, 2026-11-07)
+      commits: c55feb625
       approval: pending
     - spec: specs/Hosted-Tenant-Isolation.md
       sections: Principals (ah_badge_service); new "Badge service relations"; Enforcement (product boot checks; known gaps)
       summary: How the class B path the operator decided is built, not yet approved. The badge service path is a NOLOGIN, NOINHERIT role whose only member is the request login, with SET but no INHERIT, assumed with SET ROLE by the badge service's own pool; each relation keeps the forced floor of its scope plus one constant-true policy for that role; the request login holds nothing; the hosted badge path lists a user's sessions per organization in that organization's signed transaction. The boot checks verify the role and each relation exactly.
-      commits: uncommitted (working tree, 2026-11-07)
+      commits: c55feb625
       approval: pending
     - spec: specs/Public-Telemetry-Badges.md
       sections: Session-Level Git & PR Attribution in .ahr Recordings (item 4, SessionGitCommitPatchId); Analytics Store & Rollup Extensions (derivation validation)
