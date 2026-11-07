@@ -120,11 +120,12 @@ pub fn unstored_priority_warning(resolved: &ResolvedPriority, why: &str) -> Opti
 /// Print [`unstored_priority_warning`] to stderr, when there is one.
 ///
 /// Stderr on purpose: the warning is for the person or agent that typed the
-/// command, and stdout may be an agent's output a caller parses.
-#[allow(clippy::disallowed_methods)]
+/// command, and stdout may be an agent's output a caller parses. Best effort:
+/// stderr may be a terminal that is gone, and a failed write must not panic
+/// (`specs/Logging-Guidelines.md` § Panics).
 pub fn warn_if_priority_unstored(resolved: &ResolvedPriority, why: &str) {
     if let Some(warning) = unstored_priority_warning(resolved, why) {
-        eprintln!("{warning}");
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{warning}\n"));
     }
 }
 
