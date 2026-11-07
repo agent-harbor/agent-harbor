@@ -742,6 +742,11 @@ refused:
   a handshake the peer did not complete), every answer from the server or
   the proxy whatever its status (a refusal, a revoked token, `4xx`, `5xx`),
   and every failure after the request was sent.
+- **Bounded:** each call to the proxy, and since 2026-11-07 each call to the
+  server, retries included, gets 30 seconds. A server that accepts the
+  connection and never answers (a database stall behind it) fails the
+  launch as unreachable, naming the call, instead of holding it before its
+  agent starts.
 
 The delays are 250 ms, 500 ms, 1 s and 2 s, **3.75 s in all, for the whole
 launch**: every call of one launch draws from the same budget, so a launch

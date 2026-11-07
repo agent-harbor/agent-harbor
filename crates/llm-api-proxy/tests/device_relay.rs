@@ -1290,6 +1290,47 @@ async fn device_relay_passes_the_refusal_on_when_no_new_capture_session_opens() 
             "the proxy issued no session to the relay (A and the evicting one only): {sessions}"
         ),
     );
+
+    // A new launch while the proxy holds this device's closed session (the
+    // state of 2026-11-07, when fresh `ai --ah-lite` launches were reported
+    // to hang): its capture session is issued at once, and its agent is
+    // served.
+    let started = std::time::Instant::now();
+    let fresh = open_capture_session(
+        scenario.proxy.addr(),
+        &scenario.setup.ca_pem(),
+        VALID_TOKEN,
+        &launch_request(),
+    )
+    .await;
+    log.check(
+        fresh.status == 201 && started.elapsed() < Duration::from_secs(5),
+        format!(
+            "a new launch's capture session is issued in {:?}: {} {}",
+            started.elapsed(),
+            fresh.status,
+            fresh.body_text()
+        ),
+    );
+    let relaunch = work.path().join("relaunch");
+    std::fs::create_dir_all(&relaunch).expect("relaunch dir");
+    let run = run_relay(
+        &relaunch,
+        &scenario.proxy,
+        &scenario.setup.state_dir.join("ca.pem"),
+        &capture_session_id(&fresh),
+        VALID_TOKEN,
+        &[],
+        &mut log,
+    )
+    .await;
+    log.check(
+        run.report["request"]["status"] == 200,
+        format!(
+            "the new launch's agent is served: {}",
+            run.report["request"]
+        ),
+    );
 }
 
 /// One provider request through the relay at `relay`, on a `CONNECT` of its
