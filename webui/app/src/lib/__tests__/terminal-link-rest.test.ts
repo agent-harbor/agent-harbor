@@ -127,7 +127,7 @@ describe('terminal link REST lookups', () => {
             } as unknown as Session;
           }
           if (id === 'nixos-ci-bare-004%3Atwin') {
-            throw new ApiClientError('ambiguous_handle', 409);
+            throw new ApiClientError('ambiguous_session_reference', 409);
           }
           throw new ApiClientError('executor unavailable', 503);
         },
