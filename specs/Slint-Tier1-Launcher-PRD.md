@@ -158,8 +158,10 @@ Today the listener waits for `<leader>, please ...` with the built-in leader
 - When enabled, the listener waits for the Manager's name at the start of an
   utterance, `{name}, ...` (for example, a user who named the Manager Vega
   says `Vega, run the tests`). The name is the leader token the user chooses
-  in onboarding; there is no default leader, and `Harbor` is never one.
-  Until a name is chosen the listener does not run. An optional leader
+  in onboarding, from a Category and a Name dropdown or by typing one. The
+  picker opens with a default selection the user must confirm (MN-Q18); the
+  leader has no configuration default and no fallback, and `Harbor` is never
+  one. Until a name is chosen the listener does not run. An optional leader
   suffix (empty by default) makes the listener require a word after the name,
   such as `Vega, please ...`. The spoken prefix is removed
   before the remainder is sent to the Manager Agent.
@@ -459,8 +461,8 @@ the dedicated [Slint design brief](Design-System/Slint-Tier1-Launcher-Design-Bri
 
 - Direct mode shortcuts are configurable.
 - Hold-to-talk shortcut, always-on enabled/disabled state, leader token (the
-  Manager's name, with no default), leader suffix (empty by default), silence
-  timeout, max capture duration, microphone device, and
+  Manager's name, with no configuration default), leader suffix (empty by
+  default), silence timeout, max capture duration, microphone device, and
   audio-save policy are configurable. Microphone selection uses explicit
   `default`, `id:<device-id>`, or `name:<device-name>` forms.
 - Last-used coding selections and web chat selections are remembered separately.

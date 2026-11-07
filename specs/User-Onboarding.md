@@ -473,20 +473,23 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
 }
 
 // GET /api/onboard/sign-in/status?flow_id=01JB…
-// Response (once sign-in completes, immediately pulls vault + refreshes detection):
+// Response (once sign-in completes, immediately pulls vault + refreshes detection).
+// The same camelCase connection block as `platformConnection` in GET /api/onboard/status:
 {
-  "signed_in": true,
+  "signedIn": true,
   "account": "alice@example.com",
   "enrollment": {
     "state": "connected",
-    "executor_id": "byo-9f2c…-alice-mbp",
-    "fleet_size": 4
+    "executorId": "byo-9f2c…-alice-mbp",
+    "fleetSize": 4
   },
-  "vault_sync": {
+  "vaultSync": {
     "synced": true,
-    "synced_agents": ["codex", "claude-code"],
-    "synced_browser_profiles": ["default"],
-    "synced_services": ["ChatGPT", "Claude"]
+    "syncedAgents": ["codex", "claude-code"],
+    "syncedBrowserProfiles": ["default"],
+    "syncedServices": ["ChatGPT", "Claude"]
+    // "error": "…" — present when the pull was incomplete (vault locked,
+    // relay unreachable, awaiting approval on another device); never fatal
   }
 }
 
@@ -512,9 +515,10 @@ platform session and enrolls the host, and the onboarding backend immediately
 executes a vault pull (`VaultSyncClient::sync_once(..., SyncDirection::Pull)`) and
 materializes synced credentials (`vault_bridge::materialize_into_registry`) and
 synced browser profiles (`vault_bridge::materialize_browser_profiles_from_vault`).
-`sign-in/status` reports both the fleet enrollment state and the `vault_sync`
-summary so subsequent onboarding steps skip importing credentials that were
-already synced from the user's account.
+`sign-in/status` reports both the fleet enrollment state and the `vaultSync`
+summary (`VaultSyncSummary`, absent until the pull after sign-in has finished)
+so subsequent onboarding steps skip importing credentials that were already
+synced from the user's account.
 
 **Request/Response Examples:**
 
@@ -1912,10 +1916,15 @@ this section on 2026-11-03 with the answers recorded under
 [Decisions for this step](#manager-name-onboarding-decisions) (drafted for
 VMP-M9 of
 [2026-11-02-Voice-Mode-Prototypes](../milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org)).
-The scope choice in step 1 and the large set of suggestions were written on
-2026-11-04 to carry out the answers to MN-Q8, MN-Q10 and the suggestion pool;
-that wording awaits the operator's review, except that suggesting all 20
-admitted names now was decided 2026-11-04 by Zahary Karadjov (MN-Q17). The
+The scope choice in step 1 was written on 2026-11-04 to carry out the answer
+to MN-Q8 and awaits the operator's review. Suggesting all 20 admitted names
+now was decided 2026-11-04 by Zahary Karadjov (MN-Q17). How step 1 offers
+them, the Category and Name dropdowns with a default selection the user
+confirms, is MN-Q18 (decided 2026-11-03 and 2026-11-06 by Zahary Karadjov);
+it replaced the 2026-11-04 wording, which showed the pool as a grid grouped by
+style with nothing preselected. MN-Q18 supersedes no earlier decision: MN-Q10
+still holds, because the default selection is not a configuration default.
+The default name itself, Vega, awaits the operator's confirmation. The
 questions raised while writing it (MN-Q14 to MN-Q17) were decided 2026-11-04 by
 Zahary Karadjov; [Onboarding without a person to answer](#manager-name-non-interactive)
 carries out MN-Q15.
@@ -1925,9 +1934,9 @@ it applies are in
 [Voice-Channel.md → Manager Name, Wake Detection and Voice Enrollment](Voice-Channel.md#manager-name-and-voice-enrollment):
 what the name is used for, the vetting rules, the suggestion pool, the say-it
 check, voice enrollment and several Manager names. This section defines only
-the flow. The decisions referred to as `MN-Q1` to `MN-Q9` and `MN-Q12` are
-recorded there, and `MN-Q10`, `MN-Q11` and `MN-Q13`
-[below](#manager-name-onboarding-decisions).
+the flow. The decisions referred to as `MN-Q1` to `MN-Q9`, `MN-Q12`, `MN-Q14`,
+`MN-Q16` and `MN-Q17` are recorded there, and `MN-Q10`, `MN-Q11`, `MN-Q13`,
+`MN-Q15` and `MN-Q18` [below](#manager-name-onboarding-decisions).
 
 ### Place in the wizards
 
@@ -2082,7 +2091,8 @@ codes, the pinned value, the `[onboarding].voice` record, and that a scripted
 name counts as a skipped say-it check._
 
 `ah onboard --non-interactive` and `ah onboard --defaults` have nobody to
-choose a name, and the step has no default, so they never write one:
+choose a name or to confirm the step's default selection, which is not a
+configuration default (MN-Q18), so they never choose a name themselves:
 
 - **Without `--manager-name`**, the run finishes every other step and leaves
   this one undone. It writes `[onboarding].completed` as usual but not
@@ -2179,8 +2189,9 @@ process, and, by MN-Q14 (decided 2026-11-04 by Zahary Karadjov), the variant
 
 ### Decisions for this step
 
-MN-Q10, MN-Q11 and MN-Q13 were approved 2026-11-03 by Zahary Karadjov, and
-MN-Q15 was decided 2026-11-04 by Zahary Karadjov.
+MN-Q10, MN-Q11 and MN-Q13 were approved 2026-11-03 by Zahary Karadjov,
+MN-Q15 was decided 2026-11-04 by Zahary Karadjov, and MN-Q18 was decided
+2026-11-03 and 2026-11-06 by Zahary Karadjov.
 
 - **MN-Q10:** naming the Manager is not skippable. There is no skip path and no
   fallback to "Harbor"; "Harbor" is never suggested and never a default.

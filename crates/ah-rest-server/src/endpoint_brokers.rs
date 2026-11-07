@@ -357,6 +357,7 @@ impl SessionGate for DaemonSessionGate {
             kind: "agent-session",
             session_id: Some(self.session_id.clone()),
             credential: None,
+            user: None,
         };
         audit::append(
             &self.context.db,

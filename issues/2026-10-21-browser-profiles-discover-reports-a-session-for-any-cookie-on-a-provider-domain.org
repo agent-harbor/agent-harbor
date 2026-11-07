@@ -51,3 +51,16 @@
   =read_cookies=, and have =cookie_check.rs= use the same signature table, so
   there is one definition of "signed in" per service. The =AI_SERVICE_DOMAINS=
   domain list is still needed as the import filter for =import-cookies=.
+
+* Addendum 2026-11-07: onboarding's vault-sync summary is a fourth domain-only table
+
+  Login-First Onboarding M3 (agent-harbor @ ff9b07291ca) reports the AI services a
+  pulled browser profile covers (=VaultSyncSummary.synced_services=, shown by
+  the wizard as "synced from your vault") with
+  =ah_core::onboard::detection::services_for_cookie_domains=, which matches
+  cookie domains against =AI_SERVICE_DOMAINS= in
+  =crates/ah-core/src/onboard/detection.rs= and consults neither cookie names
+  nor expiry. It matches exactly rather than by suffix, so it does not count
+  an unrelated host, but any =.google.com= cookie still reports Gemini, and an
+  expired session reports like a live one. The same signature table should
+  serve it.

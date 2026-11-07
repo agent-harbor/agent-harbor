@@ -271,7 +271,11 @@ function findSessionIds(text: string): TerminalToken[] {
 // shorter name (`host:a.b/c` must not yield `host:a`).
 const HANDLE_CANDIDATE_RE = /[A-Za-z0-9_.-]+:[A-Za-z0-9_.@-]+/g;
 const HANDLE_HOST_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,252}$/;
-const HANDLE_NAME_RE = /^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,127}$/;
+// A name under specs/Session-Handles.md SH-AREQ2: lowercase, at most one inner
+// `@` (`<base>@<manager>`), and for a child session its parent's name and
+// `.<suffix>` (SH-AREQ1), so longer than SH-AREQ2's 64 characters.
+const HANDLE_NAME_RE = /^[a-z0-9][a-z0-9._-]*(?:@[a-z0-9._-]+)?$/;
+const HANDLE_NAME_MAX = 128;
 // Before a handle: these make it the tail of an address, a path or `a:b:c`.
 const HANDLE_CONTINUES_BEFORE = /[@/~:\p{L}\p{N}]/u;
 // After the candidate: a path (`host:dir/file`), a further `:` or a call.
@@ -294,7 +298,8 @@ function matchSessionHandles(text: string): TerminalToken[] {
     const name = handle.slice(colon + 1);
     if (!HANDLE_HOST_RE.test(host) || host.endsWith('.')) continue;
     // An all-digit name is a port or a line number (`localhost:3000`).
-    if (!HANDLE_NAME_RE.test(name) || ALL_DIGITS_RE.test(name)) continue;
+    if (name.length > HANDLE_NAME_MAX || !HANDLE_NAME_RE.test(name) || ALL_DIGITS_RE.test(name))
+      continue;
     tokens.push({
       kind: 'session-handle',
       start,

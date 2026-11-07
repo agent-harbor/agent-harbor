@@ -1,0 +1,39 @@
+#+TITLE: gw_operations::e2e_gw_operation_contract_and_idempotency overflows its test thread's stack
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: agent-harbor @ f9da19f2778 (`agents`)
+  :area: crates/ah-rest-server/tests/gw_operations.rs (test e2e_gw_operation_contract_and_idempotency)
+  :END:
+
+* Observed
+
+  On a clean worktree of =origin/agents= at f9da19f2778, Linux x86_64
+  (gpu-server-002), debug build (=CARGO_PROFILE_DEV_DEBUG=0=), run alone with
+  =just test-rust-package-focused ah-rest-server --test gw_operations -E 'test(=e2e_gw_operation_contract_and_idempotency)'=
+  after =just build-loop-driver=:
+
+  #+begin_example
+  thread 'e2e_gw_operation_contract_and_idempotency' has overflowed its stack
+  fatal runtime error: stack overflow, aborting
+  (test aborted with signal 6: SIGABRT)
+  #+end_example
+
+  about 13 s in, after the server reports it is listening. The FSA11 tree
+  fails the same way in the full =just test-rust-package ah-rest-server= run.
+  Without =build-loop-driver= the test instead times out waiting for its
+  TypeScript driver's =ts-progress.json=, so a baseline needs the driver built.
+
+* Expected
+
+  The test completes in a debug build. =2d0402799= fixed the same class of
+  overflow in four other tests by boxing the server start-up futures so the
+  test thread's 2 MiB stack is not spent on them; this test's body (or a helper
+  it awaits inline) still keeps those frames on the test thread.
+
+* Related
+
+  - =issues/2026-10-18-debug-build-tokio-worker-threads-run-server-tasks-near-their-2-mib-stack.org=
+    (the worker-thread side of the same stack budget)

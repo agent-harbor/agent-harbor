@@ -638,6 +638,8 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 /// served by single-user servers only:
 ///
 /// * `direct_sessions`: the device each direct session was registered from.
+/// * `session_handles`: the name bindings of sessions (Session-Handles.md);
+///   only SQLite stores claim them until milestone M7 serves them hosted.
 ///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
@@ -646,7 +648,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 21] = [
+const UNSERVED_TENANT_TABLES: [&str; 22] = [
     "agents",
     "runtimes",
     "operations",
@@ -668,6 +670,7 @@ const UNSERVED_TENANT_TABLES: [&str; 21] = [
     "account_limit_device_status",
     "cache_gap_samples",
     "direct_sessions",
+    "session_handles",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

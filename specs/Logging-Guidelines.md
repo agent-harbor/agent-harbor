@@ -133,6 +133,34 @@ info!(api_key = %redact(api_key), "API key configured");
 // Output: api_key="[REDACTED]"
 ```
 
+## Panics
+
+Release builds abort on a panic. Two things follow, and both are rules:
+
+- **A panic is recorded in the log file before the process aborts.** The
+  standard library prints the panic message only to stderr, and the file log
+  is written by a background thread from a queue that an abort discards. The
+  panic hook therefore writes one ERROR record itself, through the same writer
+  rules as every record (directory, permissions, rotation, secret scrubbing):
+  the message, where the panic happened (`file:line:column`), the thread and
+  the process id. A panic on the log-writer thread is not recorded, because
+  that thread may hold the log's lock, nor one on the helper thread that
+  writes the record, and the hook waits at most 2 s for the
+  record, so a log locked by a stopped process does not keep the panicking one
+  from aborting. `ah` installs this hook at startup
+  (`ah_logging::record_panic`). The session-file audit worker replaces it on
+  purpose, because its panic messages may quote session records. Other
+  binaries that log to a file (the snapshots daemon, the test agents) do not
+  install it yet.
+- **A failed write to stdout or stderr is not a panic.** A viewer's stderr is
+  the terminal it runs in, which may be gone (a closed tmux pane, where every
+  write fails with `EIO`), and `println!` and `eprintln!` panic on a failed
+  write. Code that writes to the terminal after the work it reports on (a
+  run settling, a summary, a complaint) writes through `std::io::Write` and
+  ignores the error, after logging what it says. The one exception is the
+  broken-pipe convention for stdout, which `ah` keeps: a closed stdout pipe
+  ends the process as `SIGPIPE` would.
+
 ## Default Log Levels
 
 ### Development Environment

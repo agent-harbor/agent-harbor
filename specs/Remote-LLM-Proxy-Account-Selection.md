@@ -347,7 +347,8 @@ provider that goes through the replay:
   provider's own, unchanged.
 
 A `401` to a login the proxy refreshes (held, Google) keeps Q21: the login is
-refreshed and the `401` passed on. Only the account-bound headers change on a
+refreshed and the `401` passed on (not the organization refusal, § The
+organization refusal). Only the account-bound headers change on a
 replay; the body is the one the agent sent. Only a `401`, `403` or `429` is
 replayed, and only after its whole body (at most 64 KiB) has been read and
 before any byte of it is passed on; a response already streaming to the agent
@@ -406,11 +407,14 @@ Not counted, because the proxy caused them or the provider did not send them:
   no health record and no `account_suspect` after it);
 - a `403`: an account-level `403` (suspension, billing) keeps its five-minute
   back-off ([§ Telemetry and health](#telemetry-and-health)), a request-level
-  one is passed on.
+  one is passed on. The one exception is the organization refusal, on a
+  `403` as on a `401` ([§ The organization refusal](#the-organization-refusal)).
 
 A `401` to a login the proxy refreshes (held, Google, an exchanged Cursor
 token) is counted too, and Q21 is unchanged: the login is refreshed and the
-`401` passed on. A refresh that works is followed by a success, which ends
+`401` passed on, except the organization refusal
+([§ The organization refusal](#the-organization-refusal)). A refresh that
+works is followed by a success, which ends
 the episode; one that does not leaves the `401`s coming.
 
 ### States
@@ -455,7 +459,9 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   registry records after the episode began (`ah credentials verify`, a
   re-authentication or new login that verifies, `HealthTelemetry::record_success`),
   which is also the operator's way to clear a mark once the credential is
-  fixed. A second-channel denial is not a recovery.
+  fixed. A second-channel denial is not a recovery. An organization refusal
+  recovers by the verification alone, never by a success
+  ([§ The organization refusal](#the-organization-refusal)).
 
 ### What each state does
 
@@ -468,7 +474,8 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   (`request_detoured`, `from_account` the suspect account, reason
   `suspect_401`). A detour's own fault is recorded (its limit marked, its
   `401` counted) and its answer goes to the agent: a request is detoured at
-  most once. With no alternate (a named session, a single permitted
+  most once (a detour its organization refuses excepted, § The organization
+  refusal). With no alternate (a named session, a single permitted
   account) the `401` goes to the agent. A suspect account's first `401` is
   logged as `account_suspect` (reason: the class) on the session that met
   it. The detoured request's line in `requests.jsonl` names the account
@@ -476,6 +483,7 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   are that account's.
 - **Unhealthy**: the account is held back like a limited one, with no reset
   to wait for: no new session is bound to it (except by the load fallback,
+  never to one its organization refused,
   when every permitted account is held back), it is never an alternate,
   and a session bound to it is switched to a permitted alternate before its
   next request is sent (`account_switched`, reason `account_unhealthy`). The
@@ -483,6 +491,64 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   way. An unhealthy account names no reset in the agent's last `429`
   (Q94): it is left out of the earliest release. A named session is never
   switched.
+
+### The organization refusal
+
+An account whose organization does not allow its subscription login is
+not a transient fault: an organization admin turned off Claude Code's
+subscription access, and every request on the account is refused until an
+operator acts. Anthropic answers it with a `401` or a `403` whose message is
+"OAuth authentication is currently not allowed for this organization";
+Claude Code shows a Team or Enterprise login "Your organization has disabled
+Claude subscription access for Claude Code" (its `oauth_org_not_allowed`
+error) and stops, and nothing it can do gets past it. Before this rule the
+`403` form matched none of the account-level markers and was passed on, so
+the fleet's sessions on such an account sat at the message, and selection
+kept handing the account out (2026-11-07, two accounts, at least four
+launches).
+
+The proxy recognises the answer by that phrase (case-insensitive, on a
+`401` or a `403`; `ah_credentials::account_health::is_organization_refusal`)
+and, on its **first** occurrence:
+
+- marks the account **unhealthy at once**, with no persistence window and
+  no second-channel check (they could only confirm what the provider
+  already said): cause `organization_refused`, class `oauth_org_not_allowed`,
+  the count and times kept as for any episode. A suspect account, or one
+  unhealthy for another cause, takes the refusal as its cause;
+- switches the session to a permitted alternate and replays the request
+  there, as for an unhealthy account's `401` (`account_switched`, reason
+  `account_unhealthy`); the agent gets the alternate's answer. A login the
+  proxy refreshes is refreshed by its `401` as before, but the refusal is
+  not passed on for the agent to retry (Q21's exception: no refresh changes
+  it). A detour's own refusal (the request was detoured off a suspect
+  account onto one its organization refuses) is detoured once more, within
+  the replay bound, with reason `organization_refused`; the session stays
+  on its own account. With no alternate (a named session, a single
+  permitted account) the refusal goes to the agent: the proxy cannot park
+  the device's session (decision Q37), and the mark is what the operator
+  acts on;
+- holds the account back from selection, more firmly than another unhealthy
+  account: it is never the load fallback and no affinity or associated-account
+  hint binds a session to it, because unlike a limited account it never
+  serves again by itself (a named session that names it is still served).
+
+The mark **needs an operator**: a successful answer does not clear it,
+because the account's other endpoints (its profile, its usage) keep
+answering it while inference is refused. It ends only with a verification
+recorded after it (`ah credentials verify`, a re-authentication or a new
+login), which the operator runs once the organization's admin has
+re-enabled the access or the account has moved to another organization;
+if the refusal recurs the account is marked again at its first answer.
+`ah credentials status` shows it as "refused by its organization". The
+`403` form adds no five-minute back-off: the mark alone holds the account
+back, so a verification makes it selectable at once.
+
+A build from before this rule cannot read a health file holding the
+`organization_refused` cause: its `ah credentials status` shows no health
+at all, and a proxy downgraded to it starts with no marks. Builds from this
+rule on read a cause they do not know as unhealthy for an unknown
+cause, and keep the rest of the file.
 
 ### Local mode
 
@@ -513,7 +579,11 @@ the same rule with the same state machine
 
 Local mode uses the default thresholds (3 minutes, two `401`s), keeps its
 records in memory only (no health file; `ah credentials status` shows the
-remote proxy host's) and has no second channel.
+remote proxy host's) and has no second channel. It does not recognise the
+organization refusal yet ([§ The organization refusal](#the-organization-refusal)
+is the remote proxy's): there its `401` form counts as any `401`, and its
+`403` form is passed on to the agent (the local switcher's own error
+classification reads it as a request-level `403`).
 
 ### The second channel
 
