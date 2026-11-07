@@ -64,3 +64,32 @@
   variable such as =AH_CMDTRACE_DISABLE=1= that =ct record= sets) and stay
   inert, and it must never busy-wait on the socket. A regression test can run
   =rr record true= under the shim with a live fake cmdtrace socket.
+
+* 2026-11-07: the same spin under reprobuild's monitor shim, and its mechanism
+
+  Not only ptrace recorders: a =repro= (reprobuild 0.2.19) build run from a
+  Claude Code session under agent-harbor-cli 0.6.16 spun one engine child,
+  =__repro-extract-interface=, at 100% CPU for over 30 minutes (state R,
+  ~1690 s CPU) until killed, in codetracer-wasm-recorder's promotion
+  stabilisation on nixos-ci-bare-003. Inside the engine, =LD_PRELOAD= was
+  reprobuild's monitor shim plus =libah_command_trace_shim.so=, with a live
+  =AH_CMDTRACE_SOCKET= (the socket was listening, owned by the running
+  session).
+
+  =perf record= on the spinning process put 91% of samples in the shim's
+  initialiser: =initialize_shim= → =CommandTraceClient::connect=, which runs
+  before =main= and retries =connect()= without limit. The retries go through
+  reprobuild's interposed connect dispatch (=__stackable_dispatch_connect=),
+  under which the connect fails, so the shim loops forever.
+
+  | environment                                            | =repro graph '.#test'= |
+  |--------------------------------------------------------+------------------------|
+  | session environment (both shims, socket set)           | killed at 300 s        |
+  | =LD_PRELOAD= without the ah shim, =AH_CMDTRACE_SOCKET= unset | 104 s (63 s cached) |
+
+  So the busy-wait the suggested direction above rules out is the
+  initialiser's unbounded connect retry. A bounded attempt that leaves the
+  shim inert on failure would avoid the hang for every interposer that makes
+  the connect fail, ptrace-based or not. Whether reprobuild's connect
+  dispatch should have let the connect succeed is a separate question for
+  reprobuild.
