@@ -2717,6 +2717,8 @@ impl RemoteAccounts {
                 // hold cannot serve reaches the agent, and this line says
                 // why. The code is a fixed selection code; no credential.
                 tracing::info!(
+                    device_id = %session.device_id(),
+                    ah_session_id = %session.ah_session_id(),
                     capture_session_id = %session.id(),
                     agent = agent.cli_arg(),
                     tried = tried.len(),

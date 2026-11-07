@@ -1,0 +1,70 @@
+#+TITLE: The logs do not tie a launch to the account the remote LLM proxy chose for it
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-07
+  :observed_in: fleet remote proxy on macbook-2012 and device logs (pins 13-14)
+  :area: crates/llm-api-proxy/src/remote/server.rs (capture-session issue), crates/llm-api-proxy/src/remote/capture.rs (record_event), crates/llm-api-proxy/src/remote/injection.rs (alternate_for), crates/ah-cli/src/agent/remote_llm_proxy.rs (open_capture_session)
+  :END:
+
+  Fresh =ai claude= launches on several devices exited on Claude Code's
+  "Your organization has disabled Claude subscription access" message (the
+  organization refusal, see
+  =2026-11-07-an-organization-that-disabled-claude-code-subscription-access-strands-sessions-on-its-accounts.org=).
+  Finding the account each failing launch got took recordings, replays and
+  timing guesses: no log joined a launch to its account.
+
+* Observed
+
+  - The proxy's journal had an =issued capture session= line with the
+    device id, the capture session id, the account and the selection reason,
+    but not the AH session id, so a launch could be matched to it only by
+    device and time. Its =capture session account event= lines (the
+    switches) carried only the capture session id.
+  - On the device, nothing named the account. The launch runs in the =ah=
+    process, which logs to =agent-harbor.log=; the resident daemon's
+    =daemon.log= never sees a launch.
+
+* Expected
+
+  =specs/Remote-LLM-Proxy-Account-Selection.md= § Affinity said only that
+  switches are reported against the capture session id in =events.jsonl=;
+  nothing required the logs to name the account per launch. The spec now
+  does (§ Affinity, "The operator's log").
+
+* Fix
+
+  - Proxy: the issue line, every account event line, the request refusal
+    for want of a credential and the =no permitted alternate account= line
+    carry the device id and the AH session id; a capture-session refusal
+    carries the device id and its code, and the AH session id once the
+    request was read.
+  - Device: the launch logs =the remote LLM proxy bound the launch to an
+    account= with the AH session id, the capture session id, the agent, the
+    account label, the selection reason and the proxy, when its capture
+    session is opened.
+  - None of the lines carries a credential, a placeholder or a token.
+
+* Verification
+
+  - =llm-api-proxy::remote_account_selection=
+    =the_proxy_log_names_each_sessions_account_and_its_switch=: failed before
+    the change (the issue line had no =ah_session_id=), passes after it. The
+    same test has the session's very first request refused by the
+    organization, as a =403= and as a =401=, and checks that it is switched
+    and replayed.
+  - =ah-cli::remote_llm_proxy_e2e= =e2e_remote_proxy_account_resolved_on_proxy_host=:
+    each of the three launches has exactly one device log line matching its
+    capture session on the proxy (as issued, from its =account_selected=
+    event), and no key appears in the device log. It failed before the
+    device change (no such line) and passes after it.
+
+* Not covered
+
+  - A capture session the relay reopens mid-launch logs no new device line;
+    it shows in the relay's tunnel log and in the proxy's journal.
+  - Where an organization refusal still reaches the agent (a named session,
+    a single permitted account, a WebSocket upgrade) is listed in the spec's
+    § The organization refusal. A session whose credential shim carries the
+    switch retries through the shim, which no test here covers.
