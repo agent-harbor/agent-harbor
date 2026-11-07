@@ -73,7 +73,7 @@ const NOT_APPLICABLE: &str = "-";
 /// length or a token. Only an id of 1-128 ASCII letters, digits, `.`, `_` or
 /// `-` that does not look like an Agent Harbor token is echoed; any other is
 /// logged as `invalid`.
-fn loggable_id(session_id: &str) -> &str {
+pub(crate) fn loggable_id(session_id: &str) -> &str {
     let plain = !session_id.is_empty()
         && session_id.len() <= MAX_DEVICE_ID_LEN
         && session_id
