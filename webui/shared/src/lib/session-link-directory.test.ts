@@ -193,6 +193,72 @@ describe('TLINK-AREQ9: session handles', () => {
     });
   });
 
+  it('tlink_areq9_a_handle_name_is_a_session_name', () => {
+    // Session-Handles.md SH-AREQ7: `@<name>`, or a bare name holding `@`,
+    // names the session that holds the handle; a bare name without `@` is a
+    // word, and a name two sessions hold names neither.
+    const line =
+      'ping @hub-launch and hub-session-identity@agent-upgrades; not hub-launch, not @twin';
+    expect(
+      handles.findNames(line).map(match => [line.slice(match.start, match.end), match.id]),
+    ).toEqual([
+      ['@hub-launch', LAUNCH],
+      ['hub-session-identity@agent-upgrades', IDENTITY],
+    ]);
+    expect(handles.findNames('@hub-launch', { excludeId: LAUNCH })).toEqual([]);
+    // An older session of the same tmux window is described by the window's
+    // name; the session holding the handle is the one the name reaches.
+    const OLDER = '6f6f6f6f-0000-4000-8000-00000000000f';
+    const window = new SessionLinkDirectory([
+      { id: OLDER, label: 'hub-launch@agent-upgrades', host: 'nixos-ci-bare-003' },
+      {
+        id: LAUNCH,
+        label: 'hub-launch@agent-upgrades',
+        handle: 'nixos-ci-bare-003:hub-launch@agent-upgrades',
+      },
+    ]);
+    expect(window.findNames('ask hub-launch@agent-upgrades').map(match => match.id)).toEqual([
+      LAUNCH,
+    ]);
+  });
+
+  it('tlink_areq9_a_superseded_handle_reaches_its_holder', () => {
+    // The window's previous session keeps the handle, superseded
+    // (Session-Handles.md SH-AREQ5); the session that holds it now is viewed.
+    const PREVIOUS = '6e6e6e6e-0000-4000-8000-000000000010';
+    const H = 'nixos-ci-bare-003:hub-launch@agent-upgrades';
+    const previous = {
+      id: PREVIOUS,
+      label: 'hub-launch@agent-upgrades',
+      host: 'nixos-ci-bare-003',
+      handle: H,
+      handleSuperseded: true,
+    };
+    const relaunched = new SessionLinkDirectory([previous, { id: LAUNCH, handle: H }]);
+    expect(relaunched.resolveHandle(H)).toEqual({ kind: 'match', id: LAUNCH });
+    expect(relaunched.resolveHandle(H, { excludeId: LAUNCH })).toEqual({ kind: 'none' });
+    expect(relaunched.findNames(`I am ${H}`, { excludeId: LAUNCH })).toEqual([]);
+    // Listed before the holder is: the hub is asked, the previous session is
+    // not taken for it by its description.
+    const stale = new SessionLinkDirectory([previous]);
+    expect(stale.resolveHandle(H)).toEqual({ kind: 'ask-hub', handle: H });
+    // A held handle's spelling is never a session's `<host>:<description>`.
+    const legacy = new SessionLinkDirectory([
+      { id: PREVIOUS, label: 'hub-launch@agent-upgrades', host: 'nixos-ci-bare-003' },
+      { id: LAUNCH, handle: H },
+    ]);
+    expect(legacy.findNames(H, { excludeId: LAUNCH })).toEqual([]);
+  });
+
+  it('tlink_areq9_a_letters_only_handle_name_is_not_written_short', () => {
+    const words = new SessionLinkDirectory([
+      { id: LAUNCH, handle: 'nixos-ci-bare-003:main' },
+      { id: IDENTITY, handle: 'nixos-ci-bare-003:test' },
+    ]);
+    expect(words.findNames('git rebase @main; @test it; (@main)')).toEqual([]);
+    expect(words.resolveHandle('nixos-ci-bare-003:main')).toEqual({ kind: 'match', id: LAUNCH });
+  });
+
   it('tlink_areq9_the_description_does_not_stand_in_for_a_handle', () => {
     // A session with a handle is not reached through host:description.
     expect(handles.resolveHandle('nixos-ci-bare-002:Hub session identity')).toEqual({
