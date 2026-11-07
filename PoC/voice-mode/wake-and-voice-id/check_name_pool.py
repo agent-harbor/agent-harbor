@@ -23,6 +23,14 @@ specs/Voice-Channel.md, "The suggestion pool"):
      holds N names") is the number of admitted names.
   5. No name is both admitted and left out by rule 1, and no name is
      admitted twice.
+  6. The spec's pool table (the one with Category, Name, Detected, Heard
+     and Real speech columns in "The suggestion pool") lists exactly the
+     admitted names, each under the category name-selection.md gives it
+     (the categories onboarding's Category dropdown shows, MN-Q18 in
+     specs/User-Onboarding.md), with one detected and one heard value per
+     run that measured it, equal to the candidate tables in run order, and
+     the same real-speech result ("none" or "not measured") as the pool
+     table here.
 
 Standard library only, no models: it checks the recorded numbers, it does
 not re-measure them (rank-names.sh does that). check() is the library
@@ -75,16 +83,71 @@ def meets_bar(row):
             and heard >= MIN_HEARD and row["false alarms"].lower() == "none")
 
 
+def real_speech(cell):
+    """The real-speech result of a pool row, reduced to what both files
+    state: "none" (no false alarm on a real person's recordings, which
+    name-selection.md qualifies with the recording count) or the cell as
+    written ("not measured", or anything unexpected, which then differs)."""
+    cell = cell.strip().lower()
+    return "none" if cell == "none" or cell.startswith("none on ") else cell
+
+
+def runs_cell(cell):
+    """The per-run values of a spec cell such as "19/24, 24/24"."""
+    return [v.strip() for v in cell.split(",") if v.strip()]
+
+
+def check_spec_pool(spec_text, pool_rows, measured):
+    """Check 6: the pool table in Voice-Channel.md against the admitted
+    pool of name-selection.md (pool_rows, by lower-cased name) and the
+    candidate tables (measured). Returns a list of failure messages."""
+    spec_rows = None
+    for _heading, header, rows in tables(spec_text):
+        if {"category", "name", "detected", "heard", "real speech"} <= set(header):
+            spec_rows = [dict(zip(header, r)) for r in rows]
+            break
+    if spec_rows is None:
+        return ["specs/Voice-Channel.md has no pool table (Category, Name, Detected, Heard, Real speech)"]
+    failures, seen = [], set()
+    for row in spec_rows:
+        name, key = row["name"], row["name"].lower()
+        if key in seen:
+            failures.append(f"{name}: listed twice in the spec's pool table")
+            continue
+        seen.add(key)
+        pool = pool_rows.get(key)
+        if pool is None:
+            failures.append(f"{name}: in the spec's pool table but not admitted in name-selection.md")
+            continue
+        if row["category"] != pool.get("category", ""):
+            failures.append(f"{name}: the spec's category is {row['category']!r}, "
+                            f"name-selection.md's is {pool.get('category', '')!r}")
+        runs = measured.get(key, [])
+        for column, measured_column in (("detected", "detected"), ("heard", "whisper")):
+            stated, recorded = runs_cell(row[column]), [r[measured_column] for r in runs]
+            if stated != recorded:
+                failures.append(f"{name}: the spec's {column} is {', '.join(stated)}, "
+                                f"the runs measured {', '.join(recorded)}")
+        if real_speech(row["real speech"]) != real_speech(pool.get("real speech", "")):
+            failures.append(f"{name}: the spec's real speech is {row['real speech']!r}, "
+                            f"name-selection.md's is {pool.get('real speech', '')!r}")
+    for key in sorted(set(pool_rows) - seen):
+        failures.append(f"{pool_rows[key]['name']}: admitted in name-selection.md but not in the spec's pool table")
+    return failures
+
+
 def check(selection_text, spec_text):
     """Check the pool in name-selection.md (selection_text) against its
-    candidate tables and the pool size stated in Voice-Channel.md
-    (spec_text). Returns (failures, summary): a list of one-line failure
-    messages, empty when every check holds, and a one-line summary."""
-    measured, admitted, failures = {}, [], []
+    candidate tables, and against the pool size and the pool table stated
+    in Voice-Channel.md (spec_text). Returns (failures, summary): a list of
+    one-line failure messages, empty when every check holds, and a
+    one-line summary."""
+    measured, admitted, pool_rows, failures = {}, [], {}, []
     for heading, header, rows in tables(selection_text):
         cells = [dict(zip(header, r)) for r in rows]
         if heading == "Admitted suggestion pool":
             admitted = [c["name"] for c in cells]
+            pool_rows = {c["name"].lower(): c for c in cells}
         elif {"name", "detected", "false alarms", "whisper"} <= set(header):
             for c in cells:
                 measured.setdefault(c["name"].lower(), []).append(c)
@@ -122,6 +185,8 @@ def check(selection_text, spec_text):
     elif int(m.group(1)) != len(admitted):
         failures.append(f"specs/Voice-Channel.md says {m.group(1)} names, the pool has {len(admitted)}")
 
+    failures.extend(check_spec_pool(spec_text, pool_rows, measured))
+
     summary = (f"{len(admitted)} admitted names, {len(measured)} measured, {len(left_out)} left out by rule 1: "
                + ("ok" if not failures else f"{len(failures)} failure(s)"))
     return failures, summary
@@ -132,7 +197,7 @@ def main(argv=None):
     falsifying mutations in the milestone are run that way)."""
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--selection", default=SELECTION, help="name-selection.md to check")
-    parser.add_argument("--spec", default=SPEC, help="Voice-Channel.md that states the pool size")
+    parser.add_argument("--spec", default=SPEC, help="Voice-Channel.md that states the pool size and lists the pool")
     args = parser.parse_args(argv)
     try:
         with open(args.selection, encoding="utf-8") as f:
