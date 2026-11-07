@@ -38,6 +38,21 @@
   each host must be configured with. A host at the defaults, or several
   hosts backfilling at once, can starve introspection again.
 
+* Causality test (2026-11-07)
+
+  The investigation reran the backfill at 1 upload, 1 MiB/s, low priority:
+  - 4 introspection probes took 1.1-6.9 s (normally about 2 ms);
+  - the hub stalled at 07:58, 08:05, 08:12 and 08:19-08:20, and 24 capture
+    sessions were closed at 07:58;
+  - after the stop at 08:20:29, 0 of about 800 probes were slow, and the
+    proxy logged 0 verifier errors;
+  - hub RSS rose from about 400 MiB to 1.5 GiB during the backfill.
+  Hub requests queue behind the import's write transactions, so the byte
+  rate is not the lever. The fix is tracked as FSA13 of the
+  Fleet-Session-Archive milestones. The backfill and the fleet-wide import
+  stay stopped until the hub serves introspection independently of import
+  writes.
+
 * Not yet known
 
   - Where introspection waits. Candidates: the SQLite pool or writer lock,
