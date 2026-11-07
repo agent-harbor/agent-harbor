@@ -906,7 +906,7 @@ fn test_hero_time_indicator_elapsed_format() {
 
 /// Test that a completed hero card (ToolStatus::Completed) displays static time in HH:MM format.
 ///
-/// The static time format shows the completion time of day, typically as "14:22"
+/// The static time format shows the completion time of day, typically as "--:--"
 /// representing hour:minute when the tool finished.
 #[test]
 fn test_hero_time_indicator_static_format() {
@@ -962,7 +962,7 @@ fn test_hero_time_indicator_static_format() {
 ///
 /// This test verifies:
 /// 1. A started tool shows elapsed duration format (MM:SS like "00:45")
-/// 2. After completion, the tool can show static end time format (HH:MM like "14:22")
+/// 2. After completion, the tool can show static end time format (HH:MM like "--:--")
 ///
 /// The key distinction is:
 /// - Elapsed format (MM:SS): Used for running tools to show how long they've been running

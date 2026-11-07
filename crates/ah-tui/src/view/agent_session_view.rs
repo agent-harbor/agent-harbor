@@ -1088,7 +1088,7 @@ fn format_activity_row(
                     label: title_label.into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:30".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -2023,6 +2023,11 @@ mod tests {
                 input_type: InputType::Text,
                 confirmed: true,
                 timestamp: std::time::Instant::now(),
+            },
+            AgentActivityRow::Plan {
+                entries: Vec::new(),
+                is_update: false,
+                timestamp: None,
             },
         ];
         for row in &rows {
