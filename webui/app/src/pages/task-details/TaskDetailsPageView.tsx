@@ -47,6 +47,7 @@ import { SnapshotBrowser } from '../../components/task-details/SnapshotBrowser';
 import { TaskHealthChips } from '../../components/task-details/TaskHealthChips';
 import { StartingPointSummary } from '../../components/task-details/StartingPointSummary';
 import { ContextReconstructionHint } from '../../components/task-details/ContextReconstructionHint';
+import { SessionUpgradeBadges } from '../../components/common/SessionUpgradeBadges';
 import { StartingPointMaintenanceStatus } from '../../components/task-details/StartingPointMaintenanceStatus';
 import { StartingPointImageGcStatus } from '../../components/task-details/StartingPointImageGcStatus';
 import {
@@ -446,6 +447,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     terminalWsUrl,
     timelineFocusMoment,
     timelineSeek,
+    upgradeState,
     workspacePath,
   } = props.vm;
 
@@ -608,6 +610,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 <span class="text-primary">{focusedAgentLabel()}</span>
               </span>
             </Show>
+
+            {/* Live Upgrades: the upgrade state and `reconnecting`, as the
+                session list shows them. */}
+            <SessionUpgradeBadges state={upgradeState()} class="text-xs" />
 
             <Show when={healthChips()}>
               <TaskHealthChips chips={healthChips()!} onActivate={handleHealthChipActivate} />

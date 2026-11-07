@@ -11,7 +11,7 @@ expression: snapshot
 ║             Build Output                                         │             ║
 ║             Compiling ah-tui v0.1.0                              │             ║
 ║     ╭───────   Finished dev [unoptimized + debuginfo] target(s) in───────╮     ║
-║   ╭─┤ THOUGH│                                                    │ 14:22 ├─╮   ║
+║   ╭─┤ THOUGH│                                                    │ --:-- ├─╮   ║
 ║   │ ╰───────│                                                    │───────╯ │   ║
 ║   │ test row│                                                    │         │   ║
 ║   ╰─────────│                                                    │─────────╯   ║
