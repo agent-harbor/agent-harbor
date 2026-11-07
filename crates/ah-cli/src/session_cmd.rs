@@ -3773,6 +3773,11 @@ pub async fn follow_session_view_stream(
             prediction_threshold,
             backlog_floor_tx: Some(backlog_floor_tx),
             resize_sink,
+            // The view draws into a terminal model of its own, so it is
+            // painted from the runner's screen snapshot on a local socket, as
+            // it is from the daemon's (`backlog=screen` above): the retained
+            // frames start mid-stream once the early ones were evicted.
+            request_screen_backlog: true,
             ..FollowerOptions::default()
         },
     )
@@ -3824,17 +3829,32 @@ impl tokio::io::AsyncWrite for ChunkChannelWriter {
     }
 }
 
+/// The directory a session's follower sockets live in on this machine:
+/// `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/` (`/tmp` without a runtime
+/// directory). Short, to keep socket paths inside the platforms' `sun_path`
+/// limits.
+pub fn local_session_socket_dir(session_id: &str) -> PathBuf {
+    let short = crate::session_id_resolve::short_session_id(session_id);
+    let runtime_base = std::env::var("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/tmp"));
+    runtime_base.join("ah-sess").join(short)
+}
+
+/// The follower socket the runner of an interactive launch (`ah claude`, …)
+/// serves its viewers on (`specs/Live-Upgrades.md` § The runner's duties,
+/// duty 3). `ah session attach` finds it with [`discover_session_socket`].
+pub fn launch_runner_session_socket(session_id: &str) -> PathBuf {
+    local_session_socket_dir(session_id).join("runner.sock")
+}
+
 /// Discover the recorder session socket for `session_id` under the runtime
 /// directory `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/` (Session-Sharing
 /// M12). The per-execution socket is `<execution-id>.sock`; when `execution_id`
 /// is `None`, pick the single socket, or the most-recently-modified one if
 /// several executions are present.
 pub fn discover_session_socket(session_id: &str, execution_id: Option<&str>) -> Result<PathBuf> {
-    let short = crate::session_id_resolve::short_session_id(session_id);
-    let runtime_base = std::env::var("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"));
-    let dir = runtime_base.join("ah-sess").join(short);
+    let dir = local_session_socket_dir(session_id);
 
     if let Some(exec) = execution_id {
         let candidate = dir.join(format!("{exec}.sock"));
@@ -3857,7 +3877,14 @@ pub fn discover_session_socket(session_id: &str, execution_id: Option<&str>) -> 
     let mut socks: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("sock") {
+        // A socket file no live recorder serves (its runner was killed before
+        // it could remove it) is passed over, so the caller falls back to the
+        // daemon instead of failing to connect to a leftover. (The probe is
+        // Unix-only; elsewhere it always answers "not served".)
+        if path.extension().and_then(|e| e.to_str()) == Some("sock")
+            && (cfg!(not(unix))
+                || ah_recorder::passthrough_recorder::session_socket_is_served(&path))
+        {
             let mtime =
                 entry.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
             socks.push((mtime, path));
