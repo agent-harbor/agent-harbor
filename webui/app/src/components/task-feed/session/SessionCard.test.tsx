@@ -857,6 +857,36 @@ describe('M7: Session Card Component Tests', () => {
     });
   });
 
+  // Live Upgrades: the card shows the upgrade state and `reconnecting` beside
+  // the status, as `ah session list` prints them.
+  describe('Upgrade state', () => {
+    it('shows a running session upgrade state and reconnecting on the card', () => {
+      const session = createSession({
+        status: 'running',
+        agent: { type: 'claude-code', version: '2.1.312' },
+        agent_upgrade_pending: true,
+        reconnecting: true,
+      } as Partial<Session>);
+      setupMocks({ sessions: [session] });
+      render(() => <SessionCard session={session} />);
+
+      const status = screen.getByTestId('session-card-status-line');
+      expect(status.querySelector('[data-testid="session-upgrade-state"]')?.textContent).toBe(
+        'pending agent 2.1.312→?',
+      );
+      expect(status.querySelector('[data-testid="session-reconnecting"]')).toBeTruthy();
+    });
+
+    it('shows nothing for an unmarked session', () => {
+      const session = createSession({ status: 'running' } as Partial<Session>);
+      setupMocks({ sessions: [session] });
+      render(() => <SessionCard session={session} />);
+
+      expect(screen.queryByTestId('session-upgrade-state')).toBeNull();
+      expect(screen.queryByTestId('session-reconnecting')).toBeNull();
+    });
+  });
+
   describe('Share action (WTA-AREQ9: no request of its own)', () => {
     it('wtaareq9_share_dialog_mints_its_link_through_the_card_services', async () => {
       const session = createSession({ agentharborfsBranchId: 'branch-7' } as Partial<Session>);
