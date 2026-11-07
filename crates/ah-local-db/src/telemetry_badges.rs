@@ -28,7 +28,7 @@
 //!
 //! A badge is one user's across every organization their sessions ran in.
 //! Each ledger row records the organization it is counted under (migration
-//! `20261107000200_telemetry_badge_orgs`), so the organizations that opted
+//! `20261107000400_telemetry_badge_orgs`), so the organizations that opted
 //! out and those the user hid can be left out of what the ledger already
 //! holds; a row whose organization no longer feeds the badge moves to the
 //! next feeding organization that observes it.

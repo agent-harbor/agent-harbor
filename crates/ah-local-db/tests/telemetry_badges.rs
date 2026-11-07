@@ -3,7 +3,7 @@
 
 //! Public telemetry badge storage (`specs/Public-Telemetry-Badges.md`;
 //! migrations `20261105000100_telemetry_badges` and
-//! `20261107000200_telemetry_badge_orgs`): the settings store, the per-user
+//! `20261107000400_telemetry_badge_orgs`): the settings store, the per-user
 //! deduplication ledger, the materialized rollup, the organization opt-out,
 //! the organization each ledger row is counted under, and the sessions a
 //! badge owner owns (the local owner of a single-user installation included).

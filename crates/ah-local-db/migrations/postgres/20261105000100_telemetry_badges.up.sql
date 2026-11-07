@@ -8,7 +8,7 @@
 -- Hosted posture (Hosted-Tenant-Isolation.md, class B): the relations are
 -- user-scoped data that crosses tenants, reachable only through the badge
 -- service role; ah-migrate converges that posture (`converge_badge_service`),
--- and migration 20261107000200 gives the ledger its `org_id`.
+-- and migration 20261107000400 gives the ledger its `org_id`.
 
 CREATE TABLE user_telemetry_badge_configs (
     user_id                        text NOT NULL,

@@ -1,7 +1,7 @@
 -- Copyright 2026 Schelling Point Labs Inc
 -- SPDX-License-Identifier: AGPL-3.0-only
 --
--- Reverts 20261107000200_telemetry_badge_orgs.
+-- Reverts 20261107000400_telemetry_badge_orgs.
 
 DROP TABLE IF EXISTS org_telemetry_badge_settings;
 ALTER TABLE user_telemetry_badge_configs DROP COLUMN hidden_org_ids;
