@@ -49,7 +49,9 @@
 //! / [`ServerToFollower::Resize`] frames before subscribing the follower to
 //! the live broadcast.
 
-use ah_core::task_manager_wire::{CommandChunkPayload, TaskManagerMessage};
+use ah_core::task_manager_wire::{
+    CommandChunkPayload, SCREEN_BACKLOG_REQUEST_CURRENT, TaskManagerMessage,
+};
 use ssz::Decode;
 use std::io;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -73,6 +75,10 @@ pub enum FollowerToServer {
     /// Latency probe used by predictive local echo. The server replies with
     /// [`ServerToFollower::Pong`] carrying the same id.
     Ping(u64),
+    /// The first frame of a viewer that wants a screen snapshot of the session
+    /// rather than the retained backlog frames (Live-Upgrades LU-M3). The
+    /// recorder reads it before it sends any backlog.
+    RequestScreenBacklog,
     /// A frame whose `TaskManagerMessage` variant is recognised but is not
     /// part of the documented follower→server set. The recorder ignores
     /// these (matching pre-refactor behavior); they're surfaced typed so
@@ -148,6 +154,9 @@ impl FollowerToServer {
                 TaskManagerMessage::PtyResize((*cols, *rows))
             }
             FollowerToServer::Ping(id) => TaskManagerMessage::PassthroughPing(*id),
+            FollowerToServer::RequestScreenBacklog => {
+                TaskManagerMessage::ScreenBacklogRequest(SCREEN_BACKLOG_REQUEST_CURRENT)
+            }
             FollowerToServer::Other(msg) => (**msg).clone(),
         }
     }
@@ -181,6 +190,23 @@ impl FollowerToServer {
     {
         let framed = self.to_length_prefixed_bytes();
         writer.write_all(&framed).await
+    }
+}
+
+/// Reads follower frames from a socket. A read that is cancelled (a timeout
+/// around the wait for a viewer's first frame, say) must not lose the bytes it
+/// already took off the socket, so the partial frame is kept here for the next
+/// read.
+#[derive(Default)]
+pub struct FollowerFrameReader;
+
+impl FollowerFrameReader {
+    /// Read the next follower frame.
+    pub async fn read_from<R>(&mut self, reader: &mut R) -> Result<FollowerToServer, ProtocolError>
+    where
+        R: AsyncRead + Unpin,
+    {
+        FollowerToServer::read_from(reader).await
     }
 }
 
@@ -568,5 +594,45 @@ mod tests {
                 ));
             }
         }
+    }
+
+    /// The viewer's screen-backlog request round-trips through the wire
+    /// encoding, so the recorder reads back the frame the viewer wrote.
+    #[tokio::test]
+    async fn screen_backlog_request_round_trips() {
+        let request = FollowerToServer::RequestScreenBacklog;
+        let bytes = request.to_length_prefixed_bytes();
+        let mut reader = &bytes[..];
+        let decoded = FollowerToServer::read_from(&mut reader).await.expect("read request");
+        assert_eq!(decoded, request);
+    }
+
+    /// A cancelled read keeps the bytes it took: a viewer that waits for its
+    /// first frame with a timeout must not lose a frame that arrives in pieces.
+    #[tokio::test]
+    async fn follower_frame_reader_survives_a_cancelled_read() {
+        let bytes = FollowerToServer::Keystrokes(b"hello".to_vec()).to_length_prefixed_bytes();
+        let (mut peer, mut server) = duplex(1024);
+        peer.write_all(&bytes[..3]).await.expect("first piece");
+        let mut frames = FollowerFrameReader;
+        let early = tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            frames.read_from(&mut server),
+        )
+        .await;
+        assert!(
+            early.is_err(),
+            "a partial frame is not a complete frame yet"
+        );
+        peer.write_all(&bytes[3..]).await.expect("rest of the frame");
+        // Bounded, so a reader that lost bytes fails here instead of waiting forever.
+        let decoded = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            frames.read_from(&mut server),
+        )
+        .await
+        .expect("the frame arrives")
+        .expect("the frame decodes");
+        assert_eq!(decoded, FollowerToServer::Keystrokes(b"hello".to_vec()));
     }
 }

@@ -249,6 +249,45 @@
       =rollback_launch_has_no_shim_environment=. (=viewer_and_agent_upgrade_at_once=
       needs LU-M6 and is verified there.)
 
+*** Hand-off to the LU-M4 session (written 2026-11-07 by lu-m3)
+    - Design: =specs/Live-Upgrades-M4-Design.md= (proposal for review by
+      ah-live-upgrades; =Live-Upgrades.md= is not edited there). Sections:
+      Placeholder, Hand-over, Respawn, Rollback constraint, Named tests, Open
+      questions.
+    - Rollback constraint: an older =ah= launched from inside a newer session
+      inherits both shims and spins at 100% CPU (nixos-ci-bare-003:viewer-enter
+      relay). A rollback must not launch an older =ah= inside the newer shim
+      environment. Design section "Rollback constraint" states the rule; the
+      named test =rollback_launch_has_no_shim_environment= pins it.
+    - Named tests: six =#[ignore]= tests in =crates/ah-cli/tests/live_upgrades_m4.rs=
+      (=viewer_upgrade_in_place_tmux=, =viewer_upgrade_in_place_native=,
+      =viewer_upgrade_falls_back_to_previous_build=,
+      =crashed_viewer_is_respawned_in_place_tmux=,
+      =crashed_viewer_is_respawned_in_place_native=,
+      =rollback_launch_has_no_shim_environment=). Each =panic!=s with an LU-M4
+      message until implemented; remove the =#[ignore]= with the implementation.
+    - OPEN QUESTION, resolve first: which server the foreground viewer's socket
+      reaches. Evidence (lu-m3, 2026-11-07): the attach viewer writes
+      =RequestScreenBacklog= (verified by trace), but neither
+      =discover_session_socket= (session_cmd.rs) nor =SessionSocket::start=
+      (passthrough_recorder.rs) ran in the failing test, so the viewer's
+      socket is not the recorder bound by this build. Leading suspect: the
+      launch's runner is spawned by a daemon with its own =ah= binary, not the
+      test build. Check the runner's executable path (=/proc/<pid>/exe=) during
+      =late_attach_after_eviction_shows_the_current_screen=. Do not design the
+      hand-over on the assumption that the viewer talks to =serve_follower=.
+    - Viewer/runner split to build on: viewer = =ah session attach --launched=
+      (session_cmd.rs =run_attached_terminal=, session_attach_terminal.rs);
+      follower = show_execution.rs =run_follower_with_options=; wire =
+      ah-passthrough-protocol FollowerToServer / ServerToFollower over the
+      recorder session socket (passthrough_recorder.rs =serve_follower_inner=).
+      Exit status: =FollowerOptions::exit_status_tx=.
+    - Uncommitted, not green: the screen-snapshot change for the cursor check
+      (=ScreenBacklogRequest=, retained frames then a swapped-in snapshot).
+      The red tests are committed at =d84964f71=. The late-attach cursor check
+      still fails on 001 (cursor_flag 1); see the lu-m3 status message.
+
+
 ** LU-M5: The activity record, safe checkpoints and the restart capture
    :PROPERTIES:
    :status: in_progress

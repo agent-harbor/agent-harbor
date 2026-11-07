@@ -13,7 +13,7 @@ manager =fsa-mgr= = =m1-mini:claude:37dcc191=):
 
 | Host              | Queue                                   | Notes                                                                                     |
 |-------------------+-----------------------------------------+-------------------------------------------------------------------------------------------|
-| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA8 FSA10 FSA11 FSA12 FSA9 | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
+| gpu-server-002    | FSA0 FSA3 FSA4 FSA5 FSA6 FSA8 FSA10 FSA11 FSA13 FSA12 FSA9 | platform-neutral Rust; the OSS hub it targets runs on macbook-2012 (on high-mem-server until 2026-11-01) |
 | nixos-ci-bare-002 | FSA1 FSA2 FSA7 FSA7b                    | import audit and converter fixes against the Linux stores; then resume                    |
 | m4                | FSA2m                                   | macOS-only stores: AntiGravity =.db= conversations, Cursor; launched when FSA1 is completed |
 | eli-pc            | FSA2w                                   | Windows paths and stores; launched by hand (psmux) when FSA1 is completed                  |
@@ -5642,7 +5642,7 @@ the archived resume).
 ** FSA8: Fleet backfill and periodic import
 :PROPERTIES:
 :status: in_progress
-:depends_on: FSA2 FSA2m FSA2w FSA5 FSA6
+:depends_on: FSA2 FSA2m FSA2w FSA5 FSA6 FSA13
 :complexity: medium
 :END:
 
@@ -6105,6 +6105,62 @@ risk is the same on the hosted platform, so hosted gets the same defenses.
 *** Verification
 - test_name: cargo nextest run -p ah-rest-server --test session_search_server
   description: Hosted search and excerpt masked, audited per tenant and budgeted per (org, user)
+  status: pending
+
+** FSA13: Hub: import writes never block request handling
+:PROPERTIES:
+:status: planned
+:depends_on: FSA5 FSA6
+:complexity: medium
+:END:
+
+A hub defect found by FSA8's first import, filed on the operator's
+instruction (2026-11-07). The issue is
+=issues/2026-11-07-a-session-import-backfill-starves-the-hubs-device-token-introspection.org=.
+FSA8's backfill and the fleet-wide import stay stopped until this is done
+and the hub on macbook-2012 runs the fix (a =NEEDS-OPERATOR= hub upgrade).
+
+*Measured (2026-11-07, the investigation of the fleet LLM proxy outage):*
+- At the importer's defaults (2 uploads at 4 MiB/s), the hub stalled on
+  device-token introspection. From 00:35 the remote LLM proxy logged 614
+  "device token verifier unavailable" refusals; each stall closed capture
+  sessions fail-closed, leaving agent sessions across the fleet stuck on
+  =ERR_PROXY_TUNNEL=.
+- Throttled to 1 upload at 1 MiB/s, low priority:
+  - 4 introspection probes took 1.1-6.9 s (normally about 2 ms);
+  - the hub stalled at 07:58, 08:05, 08:12 and 08:19-08:20;
+  - 24 capture sessions were closed at 07:58.
+- After the backfill stopped at 08:20:29, 0 of about 800 probes were slow,
+  and the proxy logged 0 verifier errors.
+- During the backfill the hub's RSS rose from about 400 MiB to 1.5 GiB. Its
+  database reached 19.7 GB, with =chat_blind_index= at about 56.5 million
+  rows, after about 1,900 sessions of one host.
+- Conclusion: hub requests queue behind the import's write transactions, so
+  throttling bytes on the client does not help.
+
+*** Deliverables
+- [ ] Find the contended resource with evidence: the SQLite writer lock,
+  pool wait or a transaction that spans an append and its indexing, and
+  whether introspection itself writes (a last-used update, for example).
+- [ ] The hub serves authentication and token introspection independently of
+  import writes. Import transactions are bounded: indexing runs in bounded
+  batches or off the request path. Auth reads never wait behind them. If a
+  server-side admission limit on imports is needed, Fleet-Session-Archive.md
+  §3 "Bulk import" states it. Spec amended first.
+- [ ] Memory: the hub's RSS under a backfill stays bounded, with the bound
+  stated, or the growth is explained.
+- [ ] Blind-index growth: rows and bytes per indexed session are measured
+  and compared with the spec (Encrypted-Chat-History-Database.md). A
+  capacity estimate for the fleet's history (about 65 GB of native stores)
+  is recorded here before FSA8 enables more hosts.
+- [ ] Test: a load test against a real server runs an import at the
+  importer's default limits while it probes token introspection. Every
+  probe answers within a stated bound (p99 under 100 ms, for example); it
+  fails before the fix.
+
+*** Verification
+- test_name: an import under load leaves token introspection responsive (ah-rest-server)
+  description: Import at default limits with concurrent introspection probes; p99 within the stated bound
   status: pending
 
 ** FSA12: Tenant-scoped personal chat history

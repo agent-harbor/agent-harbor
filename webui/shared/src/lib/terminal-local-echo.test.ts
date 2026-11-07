@@ -285,6 +285,7 @@ describe('LocalEchoPredictor', () => {
     for (let k = 0; k < 10; k += 1) {
       const t = k * 2000;
       p.input('k', t, { col: 0, cols: COLS, atLineEnd: true });
+      p.expire(t + 501); // the expiry timer fires while the 800 ms echo is still in flight
       p.output('k', t + 800, { col: 0, cols: COLS, atLineEnd: true });
     }
 
