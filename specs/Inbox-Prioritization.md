@@ -541,7 +541,7 @@ ready, so a page is never replaced while being read (the [Stability](#stability)
 rule). Keyboard: `]` for Next and `[` for Prev when no text field has focus. The TUI
 dashboard gets the same two actions.
 
-**Instant Next** (☐ [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
+**Instant Next** (✓ Implemented 2026-11-08: the warm pages and the route change in WebUI-Task-Details-Page M5 and M9, the navigator's answers in Inbox Prioritization M5 and M10; [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
 stated by the operator on 2026-11-05: "The UI should perform some pre-loading
 and off-screen rendering, so when I click the Next button, this is an immediate
 change (just something in the DOM gets hidden and another thing gets
@@ -550,17 +550,20 @@ task-details page owns the warm pages (its `WarmItemCache`);
 the inbox owns which items they are:
 
 - The navigator answers, without moving, which item **Next** and **Prev** would
-  open now (`peek()`): Next's is the selector's top item excluding the one on
+  open now (`peekNext()`, `peekPrev()`): Next's is the selector's top item excluding the one on
   screen, Prev's the previous visited item. The cache warms exactly those and
   re-warms when the answer changes; the inbox never orders the cache, and the
   cache never orders the inbox.
 - **Next** and **Prev** do not load a page. They move the navigator, and the
   page shows the entry the cache already holds for that session; the address
   bar follows with `history.pushState`, so reload and the browser's Back still
-  open the same item. When the cache holds no entry for it (the order changed
-  in the same instant, or the item is a feedback request screen), the page
-  opens it as any link would.
-- Preloading changes when an item shows, never which item: `peek()` is what
+  open the same item, with the place Prev walks back through. When the cache
+  holds no entry for it (the order changed in the same instant), the page opens
+  it as any link would. A feedback request screen would open the same way; no
+  such screen exists yet, and async feedback requests are not collected into
+  the inbox yet ([How the server serves it](#how-the-server-serves-it)), so
+  every item today is a task page.
+- Preloading changes when an item shows, never which item: `peekNext()` is what
   Next would open under [Order](#order) and [Stability](#stability) (priority,
   boosts, the top of the recomputed order excluding the item on screen, so an
   item already visited is offered again when it is on top). The operator
