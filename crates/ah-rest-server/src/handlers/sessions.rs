@@ -29,6 +29,7 @@ use crate::handlers::tasks::validate_workspace_path;
 use crate::middleware::tenant::{AuthenticatedTenantPrincipal, RequestPrincipal};
 use crate::models::{InternalSession, PersistedAgentConfigState, sort_sessions_newest_first};
 use crate::state::AppState;
+use ah_agent_activity::SessionState;
 use ah_core::AgentType as CoreAgentType;
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_domain_types::{AgentChoice, AgentSoftware, AgentSoftwareBuild, LogLevel};
@@ -1626,9 +1627,53 @@ struct LegacySessionEventSummary {
     activity: ah_rest_api_contract::types::SessionActivity,
     first_prompt_title: Option<String>,
     selected_model: Option<String>,
+    /// Whether the recorder published a `session.activity.state`: from then
+    /// on its states decide `activity.state`, not the park.
+    state_published: bool,
 }
 
 impl LegacySessionEventSummary {
+    /// Take the recorder's `session.activity.state` (NI-M3). A state other
+    /// than `waiting_on_operator` releases the park, as the inbox fold does.
+    /// A payload that does not parse changes nothing.
+    fn apply_activity_state(&mut self, payload: &[u8]) {
+        #[derive(serde::Deserialize)]
+        struct Published {
+            state: SessionState,
+            source: String,
+            since: u64,
+            #[serde(default)]
+            counts: std::collections::BTreeMap<String, u64>,
+            #[serde(default)]
+            unobservable: Vec<String>,
+        }
+        let Ok(published) = serde_json::from_slice::<Published>(payload) else {
+            tracing::warn!("ignoring a session.activity.state payload that does not parse");
+            return;
+        };
+        self.state_published = true;
+        if !published.state.needs_input() {
+            self.activity.awaiting_input = false;
+            self.activity.awaiting_input_source = None;
+        }
+        self.activity.state = Some(published.state.as_str().to_owned());
+        self.activity.state_source = Some(published.source);
+        self.activity.state_since = Some(published.since);
+        self.activity.state_counts = Some(published.counts);
+        self.activity.state_unobservable = Some(published.unobservable);
+    }
+
+    /// The state of a session whose recorder predates `session.activity.state`,
+    /// read from its park and its releases (`legacy-park`).
+    fn legacy_state(&mut self, state: SessionState, at: u64) {
+        if self.state_published || self.activity.state.as_deref() == Some(state.as_str()) {
+            return;
+        }
+        self.activity.state = Some(state.as_str().to_owned());
+        self.activity.state_source = Some("legacy-park".to_owned());
+        self.activity.state_since = Some(at);
+    }
+
     fn observe(&mut self, event: &SessionEvent) {
         self.event_count += 1;
         if self.first_prompt_title.is_none() {
@@ -1654,12 +1699,19 @@ impl LegacySessionEventSummary {
                 self.activity.awaiting_input = true;
                 self.activity.awaiting_input_source =
                     Some(String::from_utf8_lossy(&wait.request).into_owned());
+                self.legacy_state(SessionState::WaitingOnOperator, wait.timestamp);
             }
             SessionEvent::SessionResumed(_)
             | SessionEvent::UserInput(_)
             | SessionEvent::ToolUse(_) => {
                 self.activity.awaiting_input = false;
                 self.activity.awaiting_input_source = None;
+                self.legacy_state(SessionState::Working, event.timestamp());
+            }
+            SessionEvent::SessionActivityObservation(observation)
+                if observation.name.as_slice() == ah_agent_activity::STATE_EVENT.as_bytes() =>
+            {
+                self.apply_activity_state(&observation.payload);
             }
             SessionEvent::Error(error) => {
                 self.activity
@@ -2164,6 +2216,12 @@ fn session_activity_for_status(
     if status.is_terminal() {
         activity.awaiting_input = false;
         activity.awaiting_input_source = None;
+        // The session ended whatever its recorder last published.
+        if activity.state.as_deref() != Some(SessionState::Ended.as_str()) {
+            activity.state = Some(SessionState::Ended.as_str().to_owned());
+            activity.state_source = Some("session-status".to_owned());
+            activity.state_since = None;
+        }
     }
     if *status != SessionStatus::Failed {
         activity.failure_reason = None;
@@ -15759,6 +15817,128 @@ mod tests {
             !session.activity.awaiting_input,
             "a persisted terminal session cannot await input"
         );
+    }
+
+    /// NI-M3: the recorder's `session.activity.state` reaches the session
+    /// view as `activity.state` and its siblings, and a state other than
+    /// `waiting_on_operator` releases the park, as the inbox fold does
+    /// (`specs/Session-Activity-States.md` § Where the state is computed and
+    /// how it travels). A session recorded before the state is read from its
+    /// park alone (`legacy-park`).
+    #[test]
+    fn test_ni_m3_session_summary_projects_the_activity_state() {
+        let state = |state: &str, at: u64| {
+            SessionEvent::session_activity_observation(
+                ah_agent_activity::STATE_EVENT,
+                serde_json::json!({
+                    "state": state,
+                    "source": "claude-task-ledger",
+                    "since": at,
+                    "counts": {"sub_agents": 2, "tool_executions": 0, "background": 1,
+                               "watchers": 0, "schedules": 0, "queued_input": 0},
+                    "unobservable": [],
+                    "next_deadline": null,
+                })
+                .to_string(),
+                at,
+            )
+        };
+        let summary = legacy_session_summary_from_events(&[
+            state("working", 1_800_000_001_000),
+            state("waiting_on_background", 1_800_000_002_000),
+        ]);
+        let json = serde_json::to_value(&summary.activity).unwrap();
+        assert_eq!(json["state"], "waiting_on_background");
+        assert_eq!(json["state_source"], "claude-task-ledger");
+        assert_eq!(json["state_since"], 1_800_000_002_000u64);
+        assert_eq!(json["state_counts"]["sub_agents"], 2);
+        assert_eq!(json["state_unobservable"], serde_json::json!([]));
+        assert_eq!(json["awaiting_input"], false);
+
+        // The recorder parks after the quiet period; the park holds until a
+        // state other than waiting_on_operator arrives.
+        let parked = [
+            state("waiting_on_operator", 1_800_000_003_000),
+            SessionEvent::session_awaiting_input("claude-stop-hook", 1_800_000_008_000),
+        ];
+        let summary = legacy_session_summary_from_events(&parked);
+        assert!(summary.activity.awaiting_input);
+        assert_eq!(
+            summary.activity.state.as_deref(),
+            Some("waiting_on_operator")
+        );
+        assert_eq!(
+            summary.activity.state_source.as_deref(),
+            Some("claude-task-ledger")
+        );
+        let released = legacy_session_summary_from_events(
+            parked.iter().chain([&state("working", 1_800_000_009_000)]),
+        );
+        assert!(!released.activity.awaiting_input);
+        assert_eq!(released.activity.state.as_deref(), Some("working"));
+
+        // A malformed payload changes nothing.
+        let summary = legacy_session_summary_from_events(&[
+            state("working", 1_800_000_001_000),
+            SessionEvent::session_activity_observation(
+                ah_agent_activity::STATE_EVENT,
+                "not json",
+                1_800_000_002_000,
+            ),
+        ]);
+        assert_eq!(summary.activity.state.as_deref(), Some("working"));
+
+        // A recorder that predates the state: its park and its releases.
+        let legacy = [SessionEvent::session_awaiting_input(
+            "claude-stop-hook",
+            1_800_000_004_000,
+        )];
+        let summary = legacy_session_summary_from_events(&legacy);
+        assert_eq!(
+            summary.activity.state.as_deref(),
+            Some("waiting_on_operator")
+        );
+        assert_eq!(
+            summary.activity.state_source.as_deref(),
+            Some("legacy-park")
+        );
+        assert_eq!(summary.activity.state_since, Some(1_800_000_004_000));
+        assert_eq!(summary.activity.state_counts, None);
+        let summary = legacy_session_summary_from_events(legacy.iter().chain([
+            &SessionEvent::session_resumed(
+                ah_rest_api_contract::SessionDeliverer::Human,
+                1_800_000_005_000,
+            ),
+        ]));
+        assert_eq!(summary.activity.state.as_deref(), Some("working"));
+        assert_eq!(
+            summary.activity.state_source.as_deref(),
+            Some("legacy-park")
+        );
+        // A session that recorded nothing that decides a state has none.
+        let summary = legacy_session_summary_from_events(&[SessionEvent::log(
+            SessionLogLevel::Info,
+            "first".into(),
+            None,
+            1_800_000_001_000,
+        )]);
+        assert_eq!(summary.activity.state, None);
+
+        // A terminal session is ended, whatever its recorder last said.
+        let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut session = test_session("ended", SessionStatus::Completed, start);
+        session.ended_at = Some(DateTime::from_timestamp(1_800_000_010, 0).unwrap());
+        reconcile_session_with_event_summary(
+            &mut session,
+            &legacy_session_summary_from_events(&parked),
+            AgentConfigAuthority::Persisted,
+        );
+        assert_eq!(session.activity.state.as_deref(), Some("ended"));
+        assert_eq!(
+            session.activity.state_source.as_deref(),
+            Some("session-status")
+        );
+        assert!(!session.activity.awaiting_input);
     }
 
     /// The `outcome:` a settled session's stored report carries reaches the

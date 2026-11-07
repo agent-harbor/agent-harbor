@@ -89,7 +89,7 @@ section adds what each agent reports about sub-agents and background work.
 ### Claude Code
 
 Measured on Claude Code 2.1.312, the version this fleet runs, from the
-transcripts of 185 sessions on one host (§ Evidence).
+transcripts of 214 sessions on one host (§ Evidence).
 
 | Signal                                                                                                          | Feeds                                                                       |
 | --------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
@@ -247,13 +247,15 @@ gains a sub-agent report moves that agent onto the full rule.
   ```json
   {
     "state": "waiting_on_background",
+    "source": "claude-task-ledger",
     "since": 1793570580000,
     "counts": {
       "sub_agents": 2,
       "tool_executions": 0,
       "background": 1,
       "watchers": 1,
-      "schedules": 0
+      "schedules": 0,
+      "queued_input": 0
     },
     "unobservable": [],
     "next_deadline": 1793572380000
@@ -261,7 +263,24 @@ gains a sub-agent report moves that agent onto the full rule.
   ```
 
   `next_deadline` is the earliest T3, T7 or T8 deadline, so a reader can
-  say when the state can next change by itself.
+  say when the state can next change by itself. `source` is
+  `native-question` while an open question decides the state, and the
+  feed's own source otherwise. A class the agent cannot observe is absent
+  from `counts` and named in `unobservable`. When a parked session leaves
+  `waiting_on_operator` without a hook (a peer message, a notification
+  taken), the recorder also emits `SessionResumed`, so a consumer that
+  reads only the park is released too.
+
+  The recorder runs this feed for Claude Code with its session-file
+  watcher, both in the passthrough recorder and in the native (TUI)
+  recorder. It feeds the ledger every line the watcher reads, from the main
+  and the sub-agent transcripts (a sub-agent's lines carry
+  `isSidechain: true`), and the clock once a second. While it runs, the
+  ledger alone keeps `sub_agents`, by agent id (T1): the `PreToolUse` /
+  `SubagentStop` hooks of Live-Upgrades.md report the same sub-agents by
+  call id and are not applied, or each sub-agent would count twice. Every
+  other launch parks on its turn-end hook at once, as before this change,
+  and publishes no state.
 
 - **The REST server keeps it, and tools read it.** The session list and
   detail responses of the REST server and of the hub, and `ah session list
@@ -270,13 +289,13 @@ gains a sub-agent report moves that agent onto the full rule.
   them), so fleet managers and other tools read the state instead of
   scraping panes:
 
-  | Field                         | Value                                                                                                                                                                                                                         |
-  | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-  | `activity.state`              | `idle`, `working`, `waiting_on_background`, `waiting_on_operator` or `ended` (§ States)                                                                                                                                       |
-  | `activity.state_source`       | what decided it: `claude-task-ledger` (hooks and the transcript ledger), `turn-end-hook` (an agent with no sub-agent report), `native-question`, `legacy-park` (a recorder that predates the state; read from its park alone) |
-  | `activity.state_since`        | when the session entered the state (epoch ms)                                                                                                                                                                                 |
-  | `activity.state_counts`       | `{ sub_agents, tool_executions, background, watchers, schedules, queued_input }`                                                                                                                                              |
-  | `activity.state_unobservable` | the classes this agent's signals cannot observe                                                                                                                                                                               |
+  | Field                         | Value                                                                                                                                                                                                                                                                                                         |
+  | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `activity.state`              | `idle`, `working`, `waiting_on_background`, `waiting_on_operator` or `ended` (§ States)                                                                                                                                                                                                                       |
+  | `activity.state_source`       | what decided it: `claude-task-ledger` (hooks and the transcript ledger), `turn-end-hook` (an agent with no sub-agent report), `native-question`, `session-status` (the session's terminal status: `ended`), `legacy-park` (no state published: `waiting_on_operator` from a park, `working` from its release) |
+  | `activity.state_since`        | when the session entered the state (epoch ms)                                                                                                                                                                                                                                                                 |
+  | `activity.state_counts`       | `{ sub_agents, tool_executions, background, watchers, schedules, queued_input }`                                                                                                                                                                                                                              |
+  | `activity.state_unobservable` | the classes this agent's signals cannot observe                                                                                                                                                                                                                                                               |
 
   `awaiting_input` remains the `needs_input` predicate (`state =
 waiting_on_operator`); a consumer keys on `activity.state` and falls back
@@ -368,46 +387,47 @@ The required scenarios:
 
 ## Evidence
 
-Measured on 2026-11-05 by replaying every Claude Code transcript on one
+Measured on 2026-11-07 by replaying every Claude Code transcript on one
 fleet host through the shipped detector (`ClaudeTaskLedger` and the
-`ActivityTracker`, every rule of § Signals): 189 sessions and 3,351
+`ActivityTracker`, every rule of § Signals): 214 sessions and 4,366
 main-agent `Stop`s (each `stop_hook_summary` line, where Claude Code records
 that its `Stop` hooks ran), Claude Code 2.1.312, main and sub-agent
 transcripts merged by timestamp. Each `Stop` is judged at the end of the
 5 s quiet period, as the inbox sees it (§ Where the state is computed). The
 **ground truth** of a `Stop` is what started the next main turn: an
 operator prompt (`origin.kind: human`, or a plain prompt with no origin) or
-the session's end means it waited on the operator (295 `Stop`s); anything
+the session's end means it waited on the operator (385 `Stop`s); anything
 else (a task notification, a peer message, a further `Stop` with no prompt
-between) means it resumed by itself.
+between) means it resumed by itself. The host's sessions were live, so the
+two runs below differ by one `Stop` of ground truth.
 
-| Classifier                                                  | Flagged | Precision | Recall |
-| ----------------------------------------------------------- | ------: | --------: | -----: |
-| Today: every `Stop` needs input                             |   3,351 |     0.088 |  1.000 |
-| Today, after the quiet period (the shipped fold's releases) |   3,143 |     0.092 |  0.983 |
-| `waiting_on_operator`, with the NI-OD3 bound of 2 h         |     286 |     0.556 |  0.539 |
-| Same, without the bound                                     |     255 |     0.553 |  0.478 |
-| With the bound, Monitors not blocking (NI-OD1 alternative)  |     527 |     0.345 |  0.617 |
+| Classifier                                                 | Flagged | Precision | Recall |
+| ---------------------------------------------------------- | ------: | --------: | -----: |
+| Today: every `Stop` needs input                            |   4,366 |     0.088 |  1.000 |
+| The quiet period alone, without the ledger                 |   4,293 |     0.090 |  1.000 |
+| `waiting_on_operator`, with the NI-OD3 bound of 2 h        |     194 |     0.851 |  0.429 |
+| Same, without the bound                                    |     140 |     0.886 |  0.321 |
+| With the bound, Monitors not blocking (NI-OD1 alternative) |     724 |     0.278 |  0.522 |
 
-Today about nine in ten turn ends put in front of the operator were
-sessions that went on by themselves; the detector cuts the flagged turn
-ends by 91% and makes a flagged one six times more likely to be a real wait.
+Today about nine in ten turn ends put in front of the operator are
+sessions that go on by themselves. The detector flags 96% fewer turn ends,
+and a flagged one is a real wait more than eight times in ten.
 
 Both figures of the detector are lower bounds of what an operator sees,
 because the ground truth is coarse:
 
 - **Recall.** Every operator prompt counts as a wait on the operator, also
-  one typed while the agent still worked. Of the 122 operator-resumed
-  `Stop`s the detector called `waiting_on_background`, 89 held an item
+  one typed while the agent still worked. Of the 147 operator-resumed
+  `Stop`s the detector called `waiting_on_background`, 111 held an item
   that sent its status notification after the `Stop` (it was still
-  running), 6 held only queued input, and 27 held an item that never
-  notified (T8's case, mostly commands started by sub-agents).
-- **Precision.** Of the 127 `Stop`s the detector flagged that resumed by
-  themselves, 75 were followed by another `Stop` with no prompt between
-  (a continuation later than the quiet period: a `Stop` hook's delayed
-  feedback, a meta wakeup prompt), 42 by a task notification the ledger did
-  not attribute to a running task, and 10 by a peer message, which no
-  detector can predict. NI-M2's follow-up attributes the first two.
+  running, so the operator typed into a working session), 2 held only
+  queued input, and 34 held an item that never notified (T8's case, mostly
+  commands started by sub-agents).
+- **Precision.** Of the 29 `Stop`s the detector flagged that resumed by
+  themselves, 15 were followed by a task notification the ledger did not
+  attribute to a running task, 12 by a peer message, which no detector can
+  predict, and 2 by another `Stop` (a scheduled wakeup firing). NI-M2's
+  follow-up attributes the task notifications.
 
 NI-M6 measures the same on the live hub, against the sessions' screens.
 The replay is `cargo run -p ah-agent-activity --example replay_transcripts
@@ -424,8 +444,8 @@ A Monitor's events resume the agent, and a non-persistent one ends by its
 deadline. **Proposed:** a running Monitor keeps a session out of the inbox
 (`waiting_on_background`), but does not block a checkpoint (LU-AREQ8
 unchanged). Alternative: a session whose only running work is Monitors
-needs input. On the corpus, the proposal has precision 0.56 against 0.35,
-at recall 0.54 against 0.62 (§ Evidence).
+needs input. On the corpus, the proposal has precision 0.85 against 0.28,
+at recall 0.43 against 0.52 (§ Evidence).
 
 ### NI-OD2: Scheduled wakeups
 
@@ -440,7 +460,7 @@ session forever. **Proposed:** the ledger presumes such a command ended 2 hours 
 (`inbox.background-presumed-ended-after`, default `"2h"`), and the session's
 card shows "background work presumed ended". Sub-agents are not bounded:
 their end is always observed. On the corpus the bound raises recall from
-0.478 to 0.539 at the same precision (0.553, 0.556), and it is what keeps a
+0.321 to 0.429 at a small cost in precision (0.886 to 0.851), and it is what keeps a
 session whose command never notifies from staying hidden.
 Alternative: no bound, relying on T6 and the keeper link alone.
 

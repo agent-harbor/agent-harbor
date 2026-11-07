@@ -3294,6 +3294,30 @@ pub struct SessionActivity {
     /// otherwise, and from servers that predate it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconnecting: bool,
+    /// The session's activity state (`specs/Session-Activity-States.md`
+    /// § States): `idle`, `working`, `waiting_on_background`,
+    /// `waiting_on_operator` or `ended`. Absent when nothing the session
+    /// recorded decides it; a consumer then falls back to `awaiting_input`,
+    /// which stays the needs-input predicate (`state = waiting_on_operator`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// What decided `state`: `claude-task-ledger`, `turn-end-hook`,
+    /// `native-question`, `session-status` (the session's terminal status) or
+    /// `legacy-park` (a recorder that predates the state, read from its park).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_source: Option<String>,
+    /// When the session entered `state`, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_since: Option<u64>,
+    /// How many items each observable class holds: `sub_agents`,
+    /// `tool_executions`, `background`, `watchers`, `schedules` and
+    /// `queued_input`. A class the agent cannot observe is absent here and
+    /// named in `state_unobservable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_counts: Option<std::collections::BTreeMap<String, u64>>,
+    /// The classes the agent's signals cannot observe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_unobservable: Option<Vec<String>>,
 }
 
 /// The state of a session's prompt-cache warmth estimate.
