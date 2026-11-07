@@ -450,6 +450,10 @@ struct PersistedSessionRuntimeParts {
     description: Option<String>,
     /// The fields the session's machine withholds ([`Session::withheld`]).
     withheld: Vec<String>,
+    /// The upgrade marks the session's own daemon reported, for a session
+    /// another machine registered ([`PERSISTED_REPORTED_UPGRADE_KEY`]).
+    reported_runner_behind: bool,
+    reported_agent_upgrade_pending: bool,
 }
 
 /// The key the persisted record stores a session's `--description` under
@@ -460,6 +464,28 @@ pub(crate) const PERSISTED_DESCRIPTION_KEY: &str = "description";
 /// The key the persisted record lists the fields a session's machine withholds
 /// under ([`Session::withheld`]).
 pub(crate) const PERSISTED_WITHHELD_KEY: &str = "withheld";
+
+/// The key the persisted record keeps the upgrade marks under that the daemon
+/// of a session another machine registered reported with it
+/// (`runner_behind`, `agent_upgrade_pending`): the server shows them rather
+/// than judging them, since it sees neither that machine's installed version
+/// nor its runners. Absent when neither is set.
+// specs/Live-Upgrades.md § Display; specs/REST-Service/API.md
+// `PUT /api/v1/sessions/{id}/direct`.
+pub(crate) const PERSISTED_REPORTED_UPGRADE_KEY: &str = "reported_upgrade";
+
+/// The stored form of the reported upgrade marks, `None` when neither is set.
+pub(crate) fn reported_upgrade_marks_json(
+    runner_behind: bool,
+    agent_upgrade_pending: bool,
+) -> Option<serde_json::Value> {
+    (runner_behind || agent_upgrade_pending).then(|| {
+        serde_json::json!({
+            "runner_behind": runner_behind,
+            "agent_upgrade_pending": agent_upgrade_pending,
+        })
+    })
+}
 
 /// The key the persisted record stores a session's LLM provider under.
 const PERSISTED_LLM_PROVIDER_KEY: &str = "llm_provider_endpoint";
@@ -584,6 +610,14 @@ fn persisted_runtime_config_json(internal: &InternalSession) -> String {
                 PERSISTED_WITHHELD_KEY.to_string(),
                 serde_json::json!(session.withheld),
             );
+            // Only such a session's marks are stored: every other session's
+            // are judged on each read by its own daemon.
+            if let Some(marks) = reported_upgrade_marks_json(
+                session.activity.runner_behind,
+                session.activity.agent_upgrade_pending,
+            ) {
+                map.insert(PERSISTED_REPORTED_UPGRADE_KEY.to_string(), marks);
+            }
         }
         match internal.extras_request.as_ref() {
             Some(StoredExtrasRequest::Request { request }) => {
@@ -679,6 +713,13 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
                 .collect()
         })
         .unwrap_or_default();
+    let reported = value.get(PERSISTED_REPORTED_UPGRADE_KEY);
+    let reported_mark = |name: &str| {
+        reported
+            .and_then(|marks| marks.get(name))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+    };
     PersistedSessionRuntimeParts {
         output,
         runtime,
@@ -692,6 +733,8 @@ fn parse_persisted_runtime_config(raw: Option<&str>) -> PersistedSessionRuntimeP
         provisioned_workspace_cleanup,
         llm_provider,
         description,
+        reported_runner_behind: reported_mark("runner_behind"),
+        reported_agent_upgrade_pending: reported_mark("agent_upgrade_pending"),
         withheld,
     }
 }
@@ -1555,6 +1598,7 @@ impl SessionStore for InMemorySessionStore {
                     head_snapshot: None,
                     activity: Default::default(),
                     description: None,
+                    handle: None,
                     withheld: Vec::new(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
@@ -3024,8 +3068,15 @@ impl DatabaseSessionStore {
                 starting_point_selection,
                 starting_point_fallback_reason: record.starting_point_fallback_reason,
                 head_snapshot,
-                activity: Default::default(),
+                // Judged on each read (`UpgradeMarks::attach`), except the
+                // marks another machine's daemon reported for its session.
+                activity: ah_rest_api_contract::types::SessionActivity {
+                    runner_behind: persisted.reported_runner_behind,
+                    agent_upgrade_pending: persisted.reported_agent_upgrade_pending,
+                    ..Default::default()
+                },
                 description: persisted.description.clone(),
+                handle: None,
                 withheld: persisted.withheld.clone(),
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", session_id),
@@ -3088,9 +3139,18 @@ impl DatabaseSessionStore {
         if persisted.session.description.is_some() {
             cached.session.description = persisted.session.description;
         }
+        // The handle is the store's (its own table), never the cache's.
+        if persisted.session.handle.is_some() {
+            cached.session.handle = persisted.session.handle;
+        }
         if !persisted.session.withheld.is_empty() {
             cached.session.withheld = persisted.session.withheld;
             cached.session.workspace.host = persisted.session.workspace.host;
+            // Reported with each registration, so the row's are current,
+            // cleared ones included.
+            cached.session.activity.runner_behind = persisted.session.activity.runner_behind;
+            cached.session.activity.agent_upgrade_pending =
+                persisted.session.activity.agent_upgrade_pending;
         }
         cached
     }
@@ -3106,7 +3166,13 @@ impl DatabaseSessionStore {
         };
         let task_store = self.db_task_store(tenant);
         let task_record = task_store.get_by_session(session_id).await?;
-        Ok(Some(Self::record_to_internal_session(record, task_record)))
+        let mut internal = Self::record_to_internal_session(record, task_record);
+        // The handle lives in its own table (Session-Handles.md SH-AREQ6).
+        internal.session.handle =
+            crate::session_handles::handle_views(&self.db, tenant, &[session_id])
+                .await?
+                .remove(session_id);
+        Ok(Some(internal))
     }
 
     async fn refresh_cached_session_from_db(
@@ -3165,6 +3231,14 @@ impl DatabaseSessionStore {
         let cached_sessions = self.sessions.read().await.clone();
         let session_ids = records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
         let task_records = task_store.list_by_sessions(&session_ids).await?;
+        // Every row's handle in one lookup (Session-Handles.md SH-AREQ6).
+        let handle_tenant = Self::tenant_context_for_optional_tenant_id(org_id)?;
+        let mut handles = crate::session_handles::handle_views(
+            &self.db,
+            &handle_tenant,
+            &session_ids.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await?;
 
         let mut sessions_map = HashMap::new();
         let mut refreshed_cache = HashMap::new();
@@ -3172,7 +3246,8 @@ impl DatabaseSessionStore {
             let session_id = record.id.clone();
             let task_record = task_records.get(&session_id).cloned();
             let has_launch_params = task_record.is_some();
-            let persisted = Self::record_to_internal_session(record, task_record);
+            let mut persisted = Self::record_to_internal_session(record, task_record);
+            persisted.session.handle = handles.remove(&session_id);
             let cached = cached_sessions.get(&session_id).cloned();
             let was_cached = cached.is_some();
             let mut internal = if let Some(cached) = cached {
@@ -4199,6 +4274,7 @@ impl SessionStore for DatabaseSessionStore {
                         head_snapshot: None,
                         activity: Default::default(),
                         description: None,
+                        handle: None,
                         withheld: Vec::new(),
                         links: SessionLinks {
                             self_link: format!("/api/v1/sessions/{}", session_id),
@@ -7499,6 +7575,7 @@ mod tests {
                 head_snapshot: None,
                 activity: Default::default(),
                 description: None,
+                handle: None,
                 withheld: Vec::new(),
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),

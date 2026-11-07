@@ -349,7 +349,10 @@ server, the fleet URL and a `bootstrapTokenFile` (a token from
 `ah executors mint-token`, delivered as a systemd credential). Before the daemon
 starts, the unit runs
 `ah enroll install --bootstrap-token-file … --unless-enrolled`, so the first
-start redeems the token and later starts leave the enrolled identity alone.
+start redeems the token and later starts leave the enrolled identity alone. An
+entry may name an `apiKeyFile` instead: a revocable API key that the install
+(`--api-key-file`) uses to mint a fresh token only while the host is not yet
+enrolled, for hosts whose secrets arrive too late for a 15-minute token.
 
 A second AH server added six months later involves zero NixOS
 configuration churn:

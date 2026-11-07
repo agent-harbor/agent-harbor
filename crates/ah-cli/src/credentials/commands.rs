@@ -3520,6 +3520,51 @@ fn agent_kind_to_software(agent: &AgentKind) -> ah_credentials::AgentSoftware {
     }
 }
 
+/// `ah credentials import <agent> <name>` for the onboarding backend: the same
+/// import, which seals the stored credential into the vault.
+pub(crate) async fn import_for_onboarding(
+    config: &CredentialsConfig,
+    agent: AgentKind,
+    account_name: &str,
+) -> Result<()> {
+    // Onboarding reports through its own response, so the JSON form keeps the
+    // daemon's stdout free of the text rendering.
+    import_account(
+        agent,
+        Some(account_name.to_owned()),
+        false,
+        None,
+        None,
+        config,
+        true,
+    )
+    .await
+}
+
+/// `ah credentials reauth <account> --method web` for the onboarding backend.
+/// `account` is an account selector (`<agent>:<name>` or a bare name).
+pub(crate) async fn reauth_for_onboarding(
+    config: &CredentialsConfig,
+    account: &str,
+    browser_profile: &str,
+    timeout_seconds: u64,
+) -> Result<()> {
+    reauth_account(
+        config,
+        account,
+        None,
+        ReauthMethod::Web,
+        browser_profile,
+        timeout_seconds,
+        ReauthOptions {
+            allow_kind_change: false,
+            claude_bin: "claude",
+            json: true,
+        },
+    )
+    .await
+}
+
 /// Import existing credentials from the system without re-authenticating.
 ///
 /// This reads credentials from the user's home directory, keychain, or environment

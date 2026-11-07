@@ -490,12 +490,14 @@ pub async fn authorize_recording_upload(
             return authorize_imported_session_upload(db, tenant, claims, session_id).await;
         }
         None => {
+            log_token_refused(session_id, "token_scope");
             return Err(ServerError::Forbidden(
                 "the token is not a recording-upload token".to_string(),
             ));
         }
     }
     if claims.sid != session_id {
+        log_token_refused(session_id, "token_session");
         return Err(ServerError::Forbidden(
             "the recording-upload token was issued for another session".to_string(),
         ));
@@ -513,6 +515,21 @@ pub async fn authorize_recording_upload(
         ));
     }
     Ok(())
+}
+
+/// Log an upload refused for its token as `recording_append_refused`
+/// (Fleet-Observability.md § 3.3): `token_scope` for a token of another kind,
+/// `token_session` for one issued for another session. The token itself is
+/// never logged.
+fn log_token_refused(session_id: &str, reason: &'static str) {
+    tracing::warn!(
+        target: "ah_audit",
+        event = "recording_append_refused",
+        session_id = %crate::handlers::direct_sessions::loggable_id(session_id),
+        status = 403_u16,
+        reason,
+        "a recording upload was refused for its token"
+    );
 }
 
 /// The `session_import` half of [`authorize_recording_upload`].
@@ -1156,5 +1173,65 @@ mod tests {
         assert!(RecordingUploadTokens::from_optional_secret(None).is_none());
         assert!(RecordingUploadTokens::from_optional_secret(Some("")).is_none());
         assert!(RecordingUploadTokens::from_optional_secret(Some("s")).is_some());
+    }
+
+    /// A token presented for another session is refused and logged as
+    /// `recording_append_refused` with `reason=token_session`, without the
+    /// token (Fleet-Observability.md § 3.3).
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_token_for_another_session_is_logged_without_the_token() {
+        #[derive(Clone, Default)]
+        struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Captured {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("captured").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let captured = Captured::default();
+        let sink = captured.clone();
+        let _guard = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || sink.clone())
+                .with_ansi(false)
+                .finish(),
+        );
+
+        let db = placed("sess-1", "exec-a").await;
+        let org = TenantContext::default().org_id().as_str().to_string();
+        let tokens = RecordingUploadTokens::from_session_secret("hub-secret");
+        let (token, _) =
+            issue_recording_upload_token(Some(&db), Some(&tokens), "exec-a", &org, "sess-1")
+                .await
+                .expect("issued");
+        let auth = RecordingUploadAuthorization(tokens.validate(&token).expect("valid"));
+        assert!(
+            authorize_recording_upload(&db, &TenantContext::default(), Some(&auth), "sess-2")
+                .await
+                .is_err()
+        );
+
+        let text = String::from_utf8_lossy(&captured.0.lock().expect("captured")).into_owned();
+        let refused: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("event=\"recording_append_refused\""))
+            .collect();
+        assert_eq!(refused.len(), 1, "{text}");
+        for field in [
+            " WARN ",
+            "session_id=sess-2",
+            "status=403",
+            "reason=\"token_session\"",
+        ] {
+            assert!(
+                refused[0].contains(field),
+                "{field} missing: {}",
+                refused[0]
+            );
+        }
+        assert!(!text.contains(&token), "the token is never logged");
     }
 }

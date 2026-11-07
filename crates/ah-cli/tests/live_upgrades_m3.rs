@@ -1063,22 +1063,26 @@ fn raw_mode_is_back_after_the_tui_exits() {
 }
 
 /// A late viewer shows the agent's current screen after the backlog has evicted
-/// the frames that drew the earlier screen: the agent prints 5 MiB, more than the
-/// backlog keeps (4 MiB), before the viewer attaches.
+/// the frames that drew the earlier screen: before the viewer attaches, the
+/// agent prints 3000 numbered lines of about 1.5 KB each, 4.5 MB in all, more
+/// than the 4 MiB the runner's follower socket retains however the PTY reads
+/// group them into frames. The lines are numbered, so they do not compress
+/// away in a backlog that compresses. (A block of one repeated byte compresses
+/// to almost nothing and never evicts.)
 ///
-/// This is a regression guard for that case. It does NOT prove that the screen
-/// comes from the viewer's screen model rather than the replay: the hidden
-/// cursor the agent sets before the filler still reaches the late viewer, so the
-/// replay carries the state too. A test that tells the two apart is still open.
+/// The agent hides its cursor before the filler. The eviction drops that
+/// sequence from the retained frames, so a viewer painted from the frames alone
+/// shows a visible cursor. A viewer painted from the runner's screen snapshot
+/// shows it hidden. The cursor check tells the replay from the snapshot.
 #[test]
 fn late_attach_after_eviction_shows_the_current_screen() {
     let mut log = FailureLog::new(SUITE, "late-attach-after-eviction");
     if !tmux_available() {
         panic!("tmux is required: {}", log.path().display());
     }
-    // Five MiB of filler, then a clear, then the line the screen should show.
+    // Hide the cursor, print 3000 numbered lines, then the line the screen should show.
     let fixture = Fixture::new(
-        "printf '\\033[?1h\\033[?25l'\nhead -c 5242880 /dev/zero | tr '\\0' 'x'\necho\ntouch FILLER_DONE\nprintf 'CURRENT-AFTER-EVICTION\\n'\nwhile :; do sleep 0.2; done",
+        "printf '\\033[?1h\\033[?25l'\npad=$(printf '%01500d' 0)\ni=0; while [ $i -lt 3000 ]; do echo \"filler-$i $pad\"; i=$((i+1)); done\ntouch FILLER_DONE\nprintf 'CURRENT-AFTER-EVICTION\\n'\nwhile :; do sleep 0.2; done",
     );
     let _cleanup = Cleanup { fixture: &fixture };
     let temp = TempDir::new().expect("tmux dir");
@@ -1106,17 +1110,24 @@ fn late_attach_after_eviction_shows_the_current_screen() {
         log.path().display()
     );
     // The agent hid the cursor before the filler, and the filler evicted that
-    // sequence from the backlog. Only a snapshot from the model carries it, so a
-    // late viewer whose cursor is visible got a replay, not the screen state.
+    // sequence from the backlog. The text above is also in the retained frames,
+    // so it can show before the viewer has the recorder's snapshot, which then
+    // hides the cursor. Wait for the viewer to settle: a viewer painted from the
+    // retained frames alone never hides the cursor, so this still fails for it.
+    let cursor_hidden = wait_for(Duration::from_secs(10), || {
+        tmux_out(
+            &keep,
+            &["display-message", "-p", "-t", &attach, "#{cursor_flag}"],
+        ) == "0"
+    });
     let cursor_visible = tmux_out(
         &keep,
         &["display-message", "-p", "-t", &attach, "#{cursor_flag}"],
     );
     log.note(&format!("late viewer cursor_flag: {cursor_visible:?}"));
-    assert_eq!(
-        cursor_visible,
-        "0",
-        "a late viewer must carry the agent's hidden cursor (see {})",
+    assert!(
+        cursor_hidden,
+        "a late viewer must carry the agent's hidden cursor, not a replay of frames (see {})",
         log.path().display()
     );
 }

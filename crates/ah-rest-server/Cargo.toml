@@ -401,6 +401,10 @@ sqlx = { version = "0.8", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+# Login-First Onboarding M3: the onboarding vault-sync tests build the managed
+# browser profile another device seals (its metadata here, its Chromium cookies
+# through browser-credentials-migration) and push it with the real sync client.
+agent-browser-profiles = { workspace = true }
 agent-client-protocol-schema = { workspace = true }
 ah-access-pointd = { workspace = true }
 # Phase E.2 integration test for the placement-info REST endpoint
@@ -446,11 +450,13 @@ ah-test-paths = { workspace = true }
 # Stand-in executables the tests write and then run are written without the
 # ETXTBSY race (`write_executable`).
 ah-test-process-tree = { workspace = true }
+ah-vault-sync-client = { workspace = true }
 # Email-Channel M1: anyhow for the fixture's Result type.
 anyhow = { workspace = true }
 # M16: the task-graph tests install a stub AdmissionFunding, whose trait is
 # declared with #[async_trait] and must be implemented with the same macro.
 async-trait = { workspace = true }
+browser-credentials-migration = { workspace = true }
 # Email-Channel M1: DKIM signing in the integration test fixture
 # (the test builds a fresh signed `.eml` per scenario so the
 # Message-ID is deterministic per test).

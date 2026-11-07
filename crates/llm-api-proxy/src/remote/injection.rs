@@ -1700,6 +1700,17 @@ impl RegistryCredentialSource {
             })
             .map(|account| account.name.clone())
             .collect();
+        // An account its organization refused (spec § The organization
+        // refusal) is no last resort: unlike a limited one it never serves
+        // again by itself, so neither the load fallback nor an affinity or
+        // associated-account hint may bind a session to it.
+        let mut exclude = request.exclude.clone();
+        exclude.extend(
+            agent_accounts
+                .iter()
+                .filter(|account| book.health().needs_operator(account.agent, &account.name))
+                .map(|account| account.name.clone()),
+        );
         let mut live = live_load(&agent_accounts, &all, &request.live);
         add_other_devices_load(&mut live, &agent_accounts, view.as_ref(), now);
         let weights = settings.weights();
@@ -1710,7 +1721,7 @@ impl RegistryCredentialSource {
             default_account: config.default_account_for_agent(agent.cli_arg()),
             session_affinity: request.session_affinity.as_deref(),
             associated_account: request.associated_account.as_deref(),
-            exclude: &request.exclude,
+            exclude: &exclude,
             alternates_only: request.alternates_only,
             live: &live,
             limited: &limited,
@@ -2706,6 +2717,8 @@ impl RemoteAccounts {
                 // hold cannot serve reaches the agent, and this line says
                 // why. The code is a fixed selection code; no credential.
                 tracing::info!(
+                    device_id = %session.device_id(),
+                    ah_session_id = %session.ah_session_id(),
                     capture_session_id = %session.id(),
                     agent = agent.cli_arg(),
                     tried = tried.len(),
@@ -3175,7 +3188,8 @@ impl ConnectionInjection {
         // Decision Q95: an unhealthy account (401s persisted, or a second
         // channel confirmed them) has no reset to wait for; the session moves
         // to a permitted alternate before anything is sent. With none, its
-        // own answer decides (and a success heals it).
+        // own answer decides (and a success heals it, unless its organization
+        // refused it).
         if self.accounts.book.is_unhealthy(current.agent(), &account) {
             return match self
                 .accounts
@@ -3299,6 +3313,26 @@ impl ConnectionInjection {
         }
     }
 
+    /// Send this one request once more on `alternate`, leaving the session's
+    /// binding and affinity alone (decision Q95's detour): logged as
+    /// `request_detoured` from `from` with `reason`.
+    fn detour_to(
+        &self,
+        alternate: SelectedCredential,
+        from: String,
+        reason: &str,
+    ) -> ReplayDecision {
+        let to = alternate.credential.account_name().to_string();
+        self.detours
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(to.clone(), alternate.credential);
+        let mut line = self.event("request_detoured", &to, reason);
+        line.from_account = Some(from);
+        self.session.record_event(&line);
+        ReplayDecision::Detour { account: to }
+    }
+
     /// The RAR5 decision on a fault the provider answered to `account`
     /// (`specs/Remote-LLM-Proxy-Account-Selection.md` § Runtime switching
     /// and wait-out). `history` is the request's: the accounts it was sent
@@ -3341,14 +3375,29 @@ impl ConnectionInjection {
         // evidence about the account's health, recorded before anything else
         // decides (the Q21 pass-on below included). A 401 the proxy answers
         // itself (device token, guest key) never reaches here.
-        let health = (status == 401).then(|| {
-            self.accounts.book.health().record_auth_failure(
+        //
+        // The organization refusal (a 401 or a 403, spec § The organization
+        // refusal) is no transient fault: the account is unhealthy at its
+        // first one, so the decision below switches the session and replays
+        // the request on an alternate instead of detouring or passing it on.
+        let organization_refused =
+            ah_credentials::account_health::is_organization_refusal(status, body);
+        let health = if organization_refused {
+            Some(self.accounts.book.health().record_organization_refusal(
                 account_agent,
                 &account,
-                body,
                 &self.accounts.source.settings().health,
-            )
-        });
+            ))
+        } else {
+            (status == 401).then(|| {
+                self.accounts.book.health().record_auth_failure(
+                    account_agent,
+                    &account,
+                    body,
+                    &self.accounts.source.settings().health,
+                )
+            })
+        };
         if health == Some(HealthTransition::BecameSuspect) {
             self.session.record_event(&self.event(
                 "account_suspect",
@@ -3357,8 +3406,10 @@ impl ConnectionInjection {
             ));
         }
         // Q21: a login the proxy refreshes was refreshed by the status
-        // observer; its 401 is passed on for the agent to retry.
-        if status == 401 && credential.refreshed.is_some() {
+        // observer; its 401 is passed on for the agent to retry. Not the
+        // organization refusal, which no refresh changes: the agent's retry
+        // would meet it again, and the session must move.
+        if status == 401 && credential.refreshed.is_some() && !organization_refused {
             return ReplayDecision::PassOn;
         }
         let agent = self.session.agent();
@@ -3387,6 +3438,10 @@ impl ConnectionInjection {
             // Decision Q95: a 401 is not held back here; account health
             // (recorded above) decides whether it marks the account.
             UpstreamFault::AuthFailure { status: 401 } => {}
+            // The organization refusal's 403 form: the health mark (above)
+            // holds the account back until an operator verifies it; a
+            // back-off on top would outlast that verification.
+            UpstreamFault::AuthFailure { .. } if organization_refused => {}
             // An account-level 403 (suspended, out of credit) names its cause
             // in the body: held back as before.
             UpstreamFault::LimitWithoutReset | UpstreamFault::AuthFailure { .. } => {
@@ -3402,8 +3457,18 @@ impl ConnectionInjection {
             }
         }
         // One detour per request (decision Q95): the detour's own fault was
-        // recorded and marked above, and its answer goes to the agent.
-        if history.detour.is_some() {
+        // recorded and marked above, and its answer goes to the agent. Except
+        // the organization refusal, which the agent cannot get past: the
+        // detour's account is now unhealthy, the session's own only suspect,
+        // so the request is detoured once more, within the replay bound.
+        if let Some(refused) = history.detour.clone() {
+            if organization_refused && history.replays < replay_bound(history.tried.len()) {
+                if let Some(alternate) =
+                    self.accounts.alternate_for(&self.session, &history.tried).await
+                {
+                    return self.detour_to(alternate, refused, "organization_refused");
+                }
+            }
             return self.pass_on(status, headers, body, now_ms, PassOnCause::Detour).await;
         }
         // The safety bound, checked after the account is marked: the mark
@@ -3447,15 +3512,7 @@ impl ConnectionInjection {
                     )
                     .await;
             };
-            let to = alternate.credential.account_name().to_string();
-            self.detours
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(to.clone(), alternate.credential);
-            let mut line = self.event("request_detoured", &to, "suspect_401");
-            line.from_account = Some(account);
-            self.session.record_event(&line);
-            return ReplayDecision::Detour { account: to };
+            return self.detour_to(alternate, account, "suspect_401");
         }
         let settings = self.accounts.source.settings();
         let policy = RateLimitWaitPolicy::for_agent(Some(agent), settings.wait_out_up_to);
@@ -3544,8 +3601,12 @@ impl ConnectionInjection {
                     &account,
                     match reason {
                         // Decision Q95: only an unhealthy account's 401 gets
-                        // here (a suspect one's was detoured above).
-                        ah_domain_types::AccountLineageReason::AuthFailure if status == 401 => {
+                        // here (a suspect one's was detoured above); the
+                        // organization refusal marked it unhealthy too, as a
+                        // 401 or a 403.
+                        ah_domain_types::AccountLineageReason::AuthFailure
+                            if status == 401 || organization_refused =>
+                        {
                             SwitchReason::AccountUnhealthy
                         }
                         ah_domain_types::AccountLineageReason::AuthFailure => {

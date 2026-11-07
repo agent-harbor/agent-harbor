@@ -122,7 +122,20 @@ fn display_name_for_multiplexer(id: &str) -> String {
 /// system files, so an agent Agent Harbor already holds is reported as
 /// satisfied and onboarding does not offer to import it again. Full health
 /// checks remain in ah-cli.
+///
+/// The registry and the vault are the ones the configuration names
+/// ([`onboarding_credentials_config`]): a `[credentials] storage-path` moves
+/// them, and the sign-in sync and imports write there. A caller that holds
+/// its own resolution passes it to [`detect_agents_in`] instead.
 pub async fn detect_agents() -> Vec<DetectedAgent> {
+    detect_agents_in(&onboarding_credentials_config()).await
+}
+
+/// [`detect_agents`] against the credential registry and vault of
+/// `credentials`, the configuration the caller's imports and vault sync use.
+pub async fn detect_agents_in(
+    credentials: &ah_credentials::CredentialsConfig,
+) -> Vec<DetectedAgent> {
     debug!("Detecting installed agents for onboarding");
 
     // Agent definitions: (id, binary_names, display_name)
@@ -136,7 +149,7 @@ pub async fn detect_agents() -> Vec<DetectedAgent> {
     ];
 
     // Read the registry and the sync ledger once for all agents, not per agent.
-    let stored = stored_credentials().await;
+    let stored = stored_credentials(credentials).await;
 
     let mut detected = Vec::new();
 
@@ -182,18 +195,32 @@ pub async fn detect_agents() -> Vec<DetectedAgent> {
     detected
 }
 
+/// The onboarding agent ids and the software kind each one stands for.
+const ONBOARD_AGENT_SOFTWARE: &[(&str, AgentSoftware)] = &[
+    ("claude-code", AgentSoftware::Claude),
+    ("codex", AgentSoftware::Codex),
+    ("copilot", AgentSoftware::Copilot),
+    ("gemini", AgentSoftware::Gemini),
+    ("amp", AgentSoftware::Amp),
+    ("opencode", AgentSoftware::Opencode),
+];
+
 /// The software kind of an onboarding agent id, or `None` for an id Agent
 /// Harbor has no software kind for.
-fn software_for(agent_id: &str) -> Option<AgentSoftware> {
-    match agent_id {
-        "claude-code" => Some(AgentSoftware::Claude),
-        "codex" => Some(AgentSoftware::Codex),
-        "copilot" => Some(AgentSoftware::Copilot),
-        "gemini" => Some(AgentSoftware::Gemini),
-        "amp" => Some(AgentSoftware::Amp),
-        "opencode" => Some(AgentSoftware::Opencode),
-        _ => None,
-    }
+pub fn software_for(agent_id: &str) -> Option<AgentSoftware> {
+    ONBOARD_AGENT_SOFTWARE
+        .iter()
+        .find(|(id, _)| *id == agent_id)
+        .map(|(_, software)| *software)
+}
+
+/// The onboarding agent id of a software kind, or `None` when onboarding does
+/// not offer that kind. The inverse of [`software_for`].
+pub fn onboard_agent_id(software: AgentSoftware) -> Option<&'static str> {
+    ONBOARD_AGENT_SOFTWARE
+        .iter()
+        .find(|(_, kind)| *kind == software)
+        .map(|(id, _)| *id)
 }
 
 /// What Agent Harbor already holds: the credential registry's accounts and the
@@ -227,14 +254,37 @@ impl StoredCredentials {
     }
 }
 
-/// Read the credential registry and the vault sync ledger, for every agent at
-/// once. Each store that cannot be read is logged and treated as empty, so an
-/// unreadable store claims no credential; the agents then fall back to system
-/// files, which only offer an import.
-async fn stored_credentials() -> StoredCredentials {
-    let config = ah_credentials::CredentialsConfig::default();
+/// The credentials configuration of the discovered system and user files,
+/// for a caller with no configuration resolution of its own (the REST status
+/// endpoint). It is the configuration `ah credentials` and the onboarding
+/// backend resolve: `[credentials]` from the merged files, with the user
+/// file's directory as the base, so `storage-path` and a moved user
+/// configuration point detection at the registry they write. A configuration
+/// that does not load is logged and the built-in locations are used.
+pub fn onboarding_credentials_config() -> ah_credentials::CredentialsConfig {
+    let paths = config_core::paths::discover_paths(None);
+    let base_config_dir = paths.user.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+    let resolved = match config_core::load_all(&paths, None) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            warn!(error = %format!("{err:#}"), "configuration unreadable; credentials are looked for in the default location");
+            return ah_credentials::CredentialsConfig::default()
+                .with_base_config_dir(base_config_dir);
+        }
+    };
+    ah_credentials::CredentialsConfig::from_resolved_config(&resolved.json, base_config_dir.clone())
+        .unwrap_or_else(|err| {
+            warn!(error = %err, "[credentials] unreadable; credentials are looked for in the default location");
+            ah_credentials::CredentialsConfig::default().with_base_config_dir(base_config_dir)
+        })
+}
 
-    let accounts = match ah_credentials::storage::load_registry(&config).await {
+/// Read the credential registry and the vault sync ledger of `config`, for
+/// every agent at once. Each store that cannot be read is logged and treated
+/// as empty, so an unreadable store claims no credential; the agents then fall
+/// back to system files, which only offer an import.
+async fn stored_credentials(config: &ah_credentials::CredentialsConfig) -> StoredCredentials {
+    let accounts = match ah_credentials::storage::load_registry(config).await {
         Ok(registry) => registry
             .accounts
             .iter()
@@ -365,6 +415,27 @@ fn managed_chromium_profile_dir() -> anyhow::Result<PathBuf> {
         .join("browsers")
         .join("chromium")
         .join("Default"))
+}
+
+/// The AI services whose sessions a set of cookie domains covers, in the order
+/// [`AI_SERVICE_DOMAINS`] lists them. A domain must name a service's domain
+/// exactly, so a cookie for an unrelated site never reports a service synced;
+/// only the leading dot of a domain cookie (`.claude.ai` against the host-only
+/// `claude.ai`) is ignored, as browsers store both forms.
+pub fn services_for_cookie_domains<'a>(
+    domains: impl IntoIterator<Item = &'a str> + Clone,
+) -> Vec<&'static str> {
+    let bare = |domain: &str| domain.trim_start_matches('.').to_ascii_lowercase();
+    AI_SERVICE_DOMAINS
+        .iter()
+        .filter(|(_, service_domains)| {
+            domains
+                .clone()
+                .into_iter()
+                .any(|domain| service_domains.iter().any(|service| bare(service) == bare(domain)))
+        })
+        .map(|(service_name, _)| *service_name)
+        .collect()
 }
 
 /// The AI services whose session cookies the managed profile at `managed_dir`
@@ -852,5 +923,87 @@ mod tests {
         assert!(!copilot.available);
         assert_eq!(copilot.credential_source, CredentialSource::None);
         assert!(!copilot.already_synced);
+    }
+
+    // A user config.toml that moves the registry with `[credentials]
+    // storage-path`, a registry and ledger written there by their own
+    // writers, and a shim binary on PATH. Nothing is mocked.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(env)]
+    async fn test_detect_agents_reads_the_registry_a_configured_storage_path_names() {
+        use ah_credentials::CredentialsConfig;
+        use ah_credentials::storage::save_registry;
+        use ah_credentials::types::{Account, AccountRegistry};
+        use ah_vault::Vault;
+        use ah_vault::object::{ObjectState, SyncState};
+
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("home");
+        let bin = root.path().join("bin");
+        let ah_home = root.path().join("ah-home");
+        let storage = root.path().join("elsewhere").join("credentials");
+        for dir in [&home, &bin, &ah_home, &storage] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        write_agent_shim(&bin.join("claude-code"));
+        let _env = EnvGuard::set(&[
+            ("HOME", home.as_path()),
+            ("AH_HOME", ah_home.as_path()),
+            ("PATH", bin.as_path()),
+        ]);
+        std::fs::write(
+            ah_home.join("config.toml"),
+            format!(
+                "[credentials]\nstorage-path = {:?}\n",
+                storage.to_str().unwrap()
+            ),
+        )
+        .unwrap();
+
+        // The registry and the ledger the sign-in sync would write, in the
+        // configured directory. `$AH_HOME/credentials` holds nothing.
+        let config = CredentialsConfig {
+            storage_path: Some(storage.clone()),
+            ..CredentialsConfig::default()
+        };
+        let mut registry = AccountRegistry::new();
+        registry.accounts.push(Account::new("work".into(), AgentSoftware::Claude));
+        save_registry(&config, &registry).await.unwrap();
+        let mut ledger = SyncState::default();
+        ledger.objects.insert(
+            ah_vault::object_id("work", AgentSoftware::Claude.cli_arg()),
+            ObjectState {
+                version: 1,
+                epoch: 1,
+            },
+        );
+        Vault::open(&storage).write_sync_state_public(&ledger).unwrap();
+        assert!(storage.join("accounts.toml").is_file());
+        assert!(!ah_home.join("credentials").join("accounts.toml").exists());
+
+        assert_eq!(
+            onboarding_credentials_config().storage_dir().unwrap(),
+            storage,
+            "the configured storage path is the one detection reads"
+        );
+        let agents = detect_agents().await;
+        let claude = agents.iter().find(|a| a.id == "claude-code").expect("claude-code");
+        assert_eq!(claude.credential_source, CredentialSource::VaultSynced);
+        assert!(claude.authenticated && claude.already_synced);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn services_for_cookie_domains_names_only_the_services_the_domains_cover() {
+        assert_eq!(
+            services_for_cookie_domains([".claude.ai", "chatgpt.com"]),
+            vec!["ChatGPT", "Claude"],
+            "listed in service order, host-only and domain cookies alike"
+        );
+        assert!(
+            services_for_cookie_domains(["evil-claude.ai", ".example.com"]).is_empty(),
+            "a domain that only resembles a service's covers nothing"
+        );
     }
 }

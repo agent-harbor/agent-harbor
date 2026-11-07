@@ -82,6 +82,11 @@
     passed. Before the fixture change, the owner =/diff= answered
     ="has no recorded Git launch baseline; its changes cannot be reconstructed from the current HEAD"=.
   - The devcontainer evidence is from the Linux x86_64 run at 097c035f2.
+  - 2026-11-07, Linux x86_64 (gpu-server-002, Docker runtime): the
+    live launch still ends =Failed= (=left: Failed, right: Completed=) on a clean
+    worktree of =origin/agents= at f9da19f2778, twice, run alone with freshly
+    built =ah= and =mock-agent=; the per-test log still stops at the initial
+    =Queued= target session and records no =failure_reason=.
 
 * Related
 

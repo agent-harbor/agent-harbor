@@ -32,7 +32,7 @@
      and cargo kept the target lock. That is the waitpid-hook signature
      again.
 
-  The two causes, both in the shim and both fixed on =agents=:
+  The causes, all in the shim and all fixed on =agents=:
 
   - Fork window (6b0c64351b): a process forked by a multi-threaded parent
     inherits a shim mutex locked by another thread, and blocks on it
@@ -40,8 +40,19 @@
   - The waitpid hook (27b83fd013): the shim allocated, locked and
     connected on the wait path, in SIGCHLD context, so the parent
     deadlocked there and stopped reaping its children.
+  - Fork window, environment (2026-11-07, the commit that adds this item,
+    =fix(command-trace-shim): remove variables without unsetenv in a fork
+    child=): in such a child the exec hook removed the passthrough marker
+    or a stale skip guard with the C library's =unsetenv=, whose private
+    lock =fork= does not reset. A child forked while another thread of the
+    parent was inside =setenv= or =unsetenv=, the shim's own exec hook
+    consuming the marker there among them, waited on it for ever before
+    its exec (a core showed =__lll_lock_wait_private= under =unsetenv=
+    under the =execvp= hook). 6b0c64351b had moved this removal from
+    =std::env= to =unsetenv= itself, which still takes that lock, so the
+    fork-window signature of case 2 could still occur after it.
 
-  Either one leaves cargo holding the target directory's lock, so every
+  Any of them leaves cargo holding the target directory's lock, so every
   later cargo on that target waits forever. A private =CARGO_TARGET_DIR=
   avoids only a stuck holder left behind by an earlier run.
 
@@ -50,14 +61,14 @@
   For the commit and push hooks, yes. Since 6c47c1f31a the clippy hooks
   re-run themselves with the shim removed from =LD_PRELOAD= and
   =DYLD_INSERT_LIBRARIES= and with =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1=.
-  So neither cargo nor anything it spawns loads the shim, and neither
-  cause can occur inside a hook. This was verified under the real 0.6.16
+  So neither cargo nor anything it spawns loads the shim, and none of
+  the causes can occur inside a hook. This was verified under the real 0.6.16
   shim on Linux; the macOS path is being verified separately.
 
   For cargo run outside the hooks, no. When an agent runs =cargo build=,
   =cargo test= or =just ...= in its session, cargo still loads the shim,
-  which is case 3. Until every host runs a pin that carries both
-  6b0c64351b and 27b83fd013, sessions should run cargo as
+  which is case 3. Until every host runs a pin that carries
+  6b0c64351b, 27b83fd013 and the environment fix above, sessions should run cargo as
   =env -u LD_PRELOAD cargo ...= when command tracing of the build is not
   needed. If a build hangs with a defunct rustc child or a same-argv cargo
   child at 0 CPU, they should kill that cargo chain to release the lock.
@@ -69,6 +80,7 @@
 * Expected
 
   cargo never hangs because of the shim. This issue closes when the fleet
-  pin carries 6b0c64351b and 27b83fd013 and is deployed on every host.
+  pin carries 6b0c64351b, 27b83fd013 and the environment fix above and is
+  deployed on every host.
   The hooks stopgap is removed then too (see the comment in
   =.pre-commit-config.yaml=).

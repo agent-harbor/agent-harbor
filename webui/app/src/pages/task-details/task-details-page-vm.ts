@@ -34,6 +34,7 @@ import { historyQueryAdmitsLocalCodingSession } from '@agent-harbor/webui-shared
 import { isServer } from 'solid-js/web';
 import { isTerminalStatus } from '@agent-harbor/sse-client';
 import { normalizeLinkSpans } from '@agent-harbor/webui-shared/lib/linkify';
+import { sessionHandleDisplay } from '@agent-harbor/webui-shared/lib/session-handle';
 import {
   SPAN_TERMINAL,
   type LinkSpan,
@@ -91,6 +92,7 @@ import type {
   SessionDiffResponse,
   SessionFileMetadata,
   SemanticSearchStatusResponse,
+  Session,
   SessionEvent,
   SnapshotDiffFileStat,
   SnapshotDiffResponse,
@@ -108,6 +110,7 @@ import {
 } from '../../viewmodel/task-details-session-resolution-vm';
 import { buildTaskDetailsStartingPointSummary } from '../../viewmodel/task-details-starting-point-summary-vm';
 import { buildTaskDetailsContextReconstructionHint } from '../../viewmodel/task-details-context-reconstruction-vm';
+import { sessionUpgradeState } from '../../viewmodel/session-upgrade-state-vm';
 import { buildTaskDetailsStartingPointMaintenanceStatus } from '../../viewmodel/task-details-starting-point-maintenance-vm';
 import { buildTaskDetailsStartingPointImageGcStatus } from '../../viewmodel/task-details-starting-point-image-gc-vm';
 import {
@@ -350,6 +353,13 @@ export function createTaskDetailsViewerState(
 
 /** How long a read of the sidebar's session list is reused when a page is shown again. */
 const SIDEBAR_LIST_MAX_AGE_MS = 60_000;
+
+/**
+ * How often the focused session is read again while it shows `reconnecting`:
+ * the daemon restarted and the session's recorder is expected back within
+ * seconds, after which the badge must go.
+ */
+const RECONNECTING_RECHECK_MS = 3_000;
 
 /** Where the page starts; a story or a test opens it collapsed, a viewer toggles it later. */
 export interface TaskDetailsPageOptions {
@@ -696,12 +706,14 @@ export function createTaskDetailsPageVM(
 
   // Fetch metadata for the resolved leaf session. A standalone session route is
   // only accepted after `/sessions/{id}` confirms the route id is a session.
-  const [taskData] = createResource(
+  const [taskData, { refetch: refetchTask }] = createResource(
     focusedSessionId,
-    async id => {
+    async (id, { refetching }): Promise<Session | null> => {
       if (!id) return null;
+      // The standalone route's own read is reused for the first load only: a
+      // refetch (`reconnecting`, below) must read the session again.
       const standaloneSession = standaloneSessionData.latest;
-      if (standaloneSession?.id === id) return standaloneSession;
+      if (!refetching && standaloneSession?.id === id) return standaloneSession;
 
       try {
         return await services.api.getSession(id);
@@ -713,6 +725,9 @@ export function createTaskDetailsPageVM(
     clientOnlyResourceOptions,
   );
   const task = () => taskData.latest ?? standaloneSessionData.latest;
+
+  // WSID-AREQ1: the handle the server sent on the focused session's record, shown as sent.
+  const focusedSessionHandle = createMemo(() => sessionHandleDisplay(task()));
 
   // M8 — terminal panel is read-only (observer) for finished/recorded sessions
   // (replay), interactive for live sessions. Defined here so it can read the
@@ -790,6 +805,24 @@ export function createTaskDetailsPageVM(
       sessionId != null &&
       (streamTerminalSessionId() === sessionId || isTerminalStatus(focusedSessionStatus() ?? ''))
     );
+  });
+  // The upgrade state and `reconnecting` the session list shows
+  // (specs/Live-Upgrades.md § Display), read from the focused session as the
+  // page last read it (never the previous focus's, which `task()` holds while
+  // the next one loads), and dropped once its stream says it ended. The upgrade
+  // state changes only when something is installed on the session's machine,
+  // so it is shown as of that read; `reconnecting` is expected to clear within
+  // seconds, so the session is read again while it shows.
+  const upgradeState = createMemo(() => {
+    const session = task();
+    return session && session.id === focusedSessionId() && !focusedSessionIsTerminal()
+      ? sessionUpgradeState(session)
+      : null;
+  });
+  createEffect(() => {
+    if (!upgradeState()?.reconnecting) return;
+    const timer = setTimeout(() => void refetchTask(), RECONNECTING_RECHECK_MS);
+    onCleanup(() => clearTimeout(timer));
   });
   // An ended session has no live terminal: the WebSocket answers 409
   // `no_live_execution` ("use the recording replay endpoints", API.md § "Attach
@@ -1165,6 +1198,14 @@ export function createTaskDetailsPageVM(
         const agentName = formatAgentLabel(taskSessionAgent(session));
         if (agentName) {
           item.agentName = agentName;
+        }
+        // WSID-AREQ1: the row's own record when it carries one, else (for the focused
+        // row) the focused session's record.
+        const handle =
+          sessionHandleDisplay(session) ??
+          (session.id === focused ? focusedSessionHandle() : undefined);
+        if (handle) {
+          item.handle = handle;
         }
         if (session.id === focused && progress) {
           item.progressPercent = progress.percent;
@@ -2230,6 +2271,7 @@ export function createTaskDetailsPageVM(
     focusedSessionIsTerminal,
     focusedSessionStatus,
     focusedTaskSession,
+    focusedSessionHandle,
     getDiffForFile,
     getDiffStateForFile,
     handleBranchSelection,
@@ -2339,6 +2381,7 @@ export function createTaskDetailsPageVM(
     timelineBusyMoment,
     timelineFocusMoment,
     timelineSeek,
+    upgradeState,
     workspaceName,
     workspacePath,
   };

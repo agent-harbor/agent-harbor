@@ -3099,7 +3099,7 @@ impl DaemonState {
                                             | TaskManagerMessage::TerminalStatusPublished(_)
                                             | TaskManagerMessage::ProducerDrained(_)
                                             | TaskManagerMessage::RegisterRecorderControl(_)
-                                            | TaskManagerMessage::RecorderControlVerdict(_),
+                                            | TaskManagerMessage::RecorderControlVerdict(_)
                                             | TaskManagerMessage::ScreenBacklogRequest(_),
                                         ) => {
                                             // These recorder-originated or ACP-only messages are

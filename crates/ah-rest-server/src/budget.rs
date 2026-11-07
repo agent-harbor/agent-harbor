@@ -57,6 +57,13 @@
 //! construction rather than by bookkeeping discipline, and makes it survive a
 //! daemon restart for free.
 
+use crate::error::ServerResult;
+use crate::state::AppState;
+use ah_config_types::spend::SpendPolicyConfig;
+use ah_org_context::spend_policy::SpendPins;
+use ah_org_context::spend_policy::{
+    EffectiveSpendPolicy, SpendLayer, SpendLayerPolicy, resolve_spend_policy,
+};
 use ah_rest_api_contract::{SessionEvent, SessionStatus, TaskBudget};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1260,5 +1267,470 @@ mod tests {
             !snapshot.admits(0.0),
             "spend that cannot be priced cannot be bounded, so nothing more is admitted"
         );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Hierarchical spend policy: `GET` / `PUT /api/v1/spend/policies`
+// ---------------------------------------------------------------------------
+//
+// The authored `[spend]` sections are merged by `ah_org_context::spend_policy`,
+// which enforces the monotonic rule: a pinned ancestor ceiling bounds every
+// less-trusted layer. The routes project that result with the pinning layer per
+// key. `ah config --explain spend` reads the same file layers through
+// [`spend_file_layers`], so the CLI and the REST view cannot disagree.
+//
+// The org and team database layers hold a `spend` named fragment, written by
+// [`put_spend_policies`] through the existing fragment store. Each subsystem owns
+// its own fragment (`specs/Configuration.md` §"Named fragments"), so the document
+// is `{ "spend": { ... } }` and never touches `org` or `extensions`.
+
+use ah_config_types::org::OrgRole;
+use ah_local_db::{ConfigFragmentsStore, FragmentScope, NewConfigFragment, TeamContext};
+
+/// The fragment name the spend subsystem owns in a database layer.
+pub const SPEND_FRAGMENT_NAME: &str = "spend";
+
+/// Refuse a layer document whose spend sections hold an unknown or misspelled
+/// key: `[spend]` (and so `[spend.departments.*]`, whose typed children reject
+/// unknown keys too) and `[[org.roles]]` budgets.
+///
+/// The error names the offending key. A layer that fails here is refused whole,
+/// never read as "no policy", because a silently dropped cap is an uncapped task.
+pub fn refuse_misspelled_spend_sections(document: &serde_json::Value) -> Result<(), String> {
+    if let Some(spend) = document.get("spend") {
+        serde_json::from_value::<SpendPolicyConfig>(spend.clone())
+            .map_err(|error| format!("[spend]: {error}"))?;
+    }
+    if let Some(roles) = document.pointer("/org/roles").and_then(|v| v.as_array()) {
+        for role in roles {
+            // `OrgRole` is the typed `[[org.roles]]` entry, and its `budget` is a
+            // `RoleBudgetConfig`, so an unknown budget key is reported here by name.
+            serde_json::from_value::<OrgRole>(role.clone())
+                .map_err(|error| format!("[org.roles.*.budget]: {error}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Normalise one layer document into [`SpendLayerPolicy`]: its `[spend]` section
+/// and the spend keys its top-level `enforced` list pins.
+///
+/// `Ok(None)` when the layer has no `[spend]` section. A section that does not
+/// deserialize (an unknown or misspelled key) or fails value validation is an
+/// `Err`: the layer is refused, never read as "no policy".
+pub fn spend_layer_from_document(
+    layer: SpendLayer,
+    document: &serde_json::Value,
+) -> Result<Option<SpendLayerPolicy>, String> {
+    let Some(section) = document.get("spend") else {
+        return Ok(None);
+    };
+    let pins = SpendPins::from_enforced(
+        document
+            .get("enforced")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_str),
+    );
+    let policy: SpendPolicyConfig = serde_json::from_value(section.clone())
+        .map_err(|error| format!("{}: {error}", layer.label()))?;
+    let ceilings = policy.ceilings().map_err(|error| format!("{}: {error}", layer.label()))?;
+    Ok(Some(SpendLayerPolicy {
+        layer,
+        ceilings,
+        pins,
+    }))
+}
+
+/// Read the `[spend]` section of each file layer that exists.
+///
+/// Returns the normalised layers and one note per layer, naming what was read,
+/// absent, or refused. A layer that fails to load is reported, not skipped, so a
+/// broken file never looks like "no policy here". The database org and team
+/// layers and the repo-user layer are not part of this function.
+pub fn spend_file_layers(
+    paths: &config_core::paths::Paths,
+) -> (Vec<SpendLayerPolicy>, Vec<String>) {
+    use config_core::Scope;
+
+    let candidates = [
+        (
+            Scope::System,
+            Some(paths.system.as_path()),
+            SpendLayer::System,
+        ),
+        (Scope::User, Some(paths.user.as_path()), SpendLayer::User),
+        (Scope::Repo, paths.repo.as_deref(), SpendLayer::Repo),
+        (
+            Scope::CliConfig,
+            paths.cli_config.as_deref(),
+            SpendLayer::Cli,
+        ),
+    ];
+    let mut layers = Vec::new();
+    let mut notes = Vec::new();
+    for (scope, path, layer) in candidates {
+        let Some(path) = path.filter(|p| p.exists()) else {
+            continue;
+        };
+        let loaded = match config_core::loader::read_layer(path, scope) {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                notes.push(format!("{}: NOT READ ({error:?})", layer.label()));
+                continue;
+            }
+        };
+        match spend_layer_from_document(layer, &loaded.json) {
+            Ok(Some(policy)) => {
+                notes.push(format!("{}: {}", layer.label(), path.display()));
+                layers.push(policy);
+            }
+            Ok(None) => notes.push(format!(
+                "{}: {} (no [spend] section)",
+                layer.label(),
+                path.display()
+            )),
+            Err(error) => notes.push(format!("{}: NOT READ ({error})", layer.label())),
+        }
+    }
+    notes.push(
+        "org-db, team-db: not read by the file-layer walk (the REST route adds them)".to_string(),
+    );
+    notes.push("repo-user: not read by this command".to_string());
+    (layers, notes)
+}
+
+/// The body of `GET` and `PUT /api/v1/spend/policies`: the effective ceilings and
+/// the layer that set and pinned each one, plus the layers that were read.
+#[derive(Debug, Serialize)]
+pub struct SpendPolicyResponse {
+    /// The merged policy, with `set_by` and `pinned_by` for each key.
+    pub effective: EffectiveSpendPolicy,
+    /// One note per layer: read, absent, refused, or not read by this route.
+    pub layers: Vec<String>,
+}
+
+/// Query for `GET /api/v1/spend/policies`. `team` selects the team database layer
+/// to merge over the org layer; omitted, only the org layer is read.
+#[derive(Debug, Default, Deserialize)]
+pub struct SpendPolicyQuery {
+    /// The team slug whose database layer to include.
+    pub team: Option<String>,
+}
+
+/// Which database layer a `PUT` writes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SpendPolicyScope {
+    /// The organization layer (pin-trust: binds every team and file layer below it).
+    Org,
+    /// One team's layer (binds to the org layer's pins).
+    Team,
+}
+
+/// The body of `PUT /api/v1/spend/policies`. Unknown keys are rejected by the
+/// typed extractor before the handler runs, so a misspelled cap is a `422`, not
+/// an uncapped policy.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SpendPolicyWriteRequest {
+    /// Which database layer to write.
+    pub scope: SpendPolicyScope,
+    /// The team slug. Required when `scope` is `team`, refused otherwise.
+    #[serde(default)]
+    pub team_key: Option<String>,
+    /// The policy to store, as the `[spend]` section itself.
+    pub policy: SpendPolicyConfig,
+    /// The layer's pins: dotted paths such as `spend` or `spend.monthly_usd`.
+    /// Replaces the fragment's pins. A pin is a declared key, not a value.
+    #[serde(default)]
+    pub enforced: Vec<String>,
+}
+
+/// Build the effective spend policy for one organization from the file layers
+/// and the database org (and, when named, team) layers.
+async fn load_spend_policy(
+    state: &AppState,
+    org_id: &str,
+    team_key: Option<&str>,
+) -> ServerResult<SpendPolicyResponse> {
+    let paths = config_core::paths::discover_paths(None);
+    let (mut layers, mut layer_notes) = spend_file_layers(&paths);
+
+    let selectors = crate::config::DbLayerSelectors {
+        org_id,
+        team_key,
+        workspace_key: None,
+        repo_key: None,
+    };
+    let injected = crate::config::assemble_db_injected_layers(&state.db, &selectors).await?;
+    for db_layer in injected {
+        let layer = match db_layer.scope {
+            config_core::Scope::DbOrg => SpendLayer::OrgDb,
+            config_core::Scope::DbTeam => SpendLayer::TeamDb,
+            _ => continue,
+        };
+        match spend_layer_from_document(layer, &db_layer.json) {
+            Ok(Some(policy)) => {
+                layer_notes.push(format!("{}: database", layer.label()));
+                layers.push(policy);
+            }
+            Ok(None) => {}
+            Err(error) => layer_notes.push(format!("{}: NOT READ ({error})", layer.label())),
+        }
+    }
+
+    Ok(SpendPolicyResponse {
+        effective: resolve_spend_policy(&layers),
+        layers: layer_notes,
+    })
+}
+
+/// Refuse a spend-policy write from anyone who is not an administrator. Uses the
+/// same gate as the config reload route, so the two cannot disagree on who may
+/// change configuration.
+pub fn require_spend_admin(
+    principal: &crate::middleware::tenant::AuthenticatedTenantPrincipal,
+) -> crate::error::ServerResult<()> {
+    if crate::handlers::config_reload::principal_is_admin(principal) {
+        Ok(())
+    } else {
+        Err(crate::error::ServerError::Forbidden(
+            "spend policy changes require an administrator".to_string(),
+        ))
+    }
+}
+
+/// `GET /api/v1/spend/policies`: the caller's organization's effective spend policy.
+pub async fn get_spend_policies(
+    axum::Extension(tenant_ctx): axum::Extension<ah_local_db::TenantContext>,
+    axum::extract::State(state): axum::extract::State<crate::state::AppState>,
+    axum::extract::Query(query): axum::extract::Query<SpendPolicyQuery>,
+) -> crate::error::ServerResult<axum::Json<SpendPolicyResponse>> {
+    let org_id = tenant_ctx.org_id().as_str().to_string();
+    Ok(axum::Json(
+        load_spend_policy(&state, &org_id, query.team.as_deref()).await?,
+    ))
+}
+
+/// Remove `null` members recursively. `Option` fields that are unset serialize as
+/// `null`, and a stored fragment should carry only the keys the author set.
+fn strip_nulls(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.retain(|_, v| !v.is_null());
+            map.values_mut().for_each(strip_nulls);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(strip_nulls),
+        _ => {}
+    }
+}
+
+/// `PUT /api/v1/spend/policies`: store an org or team spend policy in its
+/// database layer's `spend` fragment.
+///
+/// Administrators only. The policy is validated first. A team write is then
+/// checked against the org layer's pins: a team value that the org layer pins
+/// tighter is refused with `409`, and the org pin is not widened. The request's
+/// `enforced` list replaces the fragment's pins, so a PUT without one clears them. An org write is not
+/// pin-checked, because no database layer sits above the org layer.
+pub async fn put_spend_policies(
+    axum::Extension(tenant_ctx): axum::Extension<ah_local_db::TenantContext>,
+    axum::Extension(principal): axum::Extension<
+        crate::middleware::tenant::AuthenticatedTenantPrincipal,
+    >,
+    axum::extract::State(state): axum::extract::State<crate::state::AppState>,
+    axum::Json(body): axum::Json<SpendPolicyWriteRequest>,
+) -> crate::error::ServerResult<axum::Json<SpendPolicyResponse>> {
+    require_spend_admin(&principal)?;
+    body.policy
+        .ceilings()
+        .map_err(|error| crate::error::ServerError::UnprocessableEntity(error.to_string()))?;
+
+    let org_id = tenant_ctx.org_id().as_str().to_string();
+    let (fragment_scope, scope_key) = match (body.scope, body.team_key.as_deref()) {
+        (SpendPolicyScope::Org, None) => (FragmentScope::Org, String::new()),
+        (SpendPolicyScope::Org, Some(_)) => {
+            return Err(crate::error::ServerError::UnprocessableEntity(
+                "team_key is only valid when scope is \"team\"".to_string(),
+            ));
+        }
+        (SpendPolicyScope::Team, Some(team)) if !team.trim().is_empty() => {
+            (FragmentScope::Team, team.to_string())
+        }
+        (SpendPolicyScope::Team, _) => {
+            return Err(crate::error::ServerError::UnprocessableEntity(
+                "team_key is required when scope is \"team\"".to_string(),
+            ));
+        }
+    };
+
+    if fragment_scope == FragmentScope::Team {
+        // Pin rule: the org layer bounds the team layer. Resolve the org pin and
+        // the candidate team value together; a team value the org pins tighter
+        // is a diagnostic for the team layer, and the write is refused.
+        let org_only = assemble_org_only_spend(&state, &org_id).await?;
+        let candidate = SpendLayerPolicy {
+            layer: SpendLayer::TeamDb,
+            ceilings: body.policy.ceilings().map_err(|error| {
+                crate::error::ServerError::UnprocessableEntity(error.to_string())
+            })?,
+            pins: SpendPins::from_enforced(body.enforced.iter().map(String::as_str)),
+        };
+        let mut layers = org_only;
+        layers.push(candidate);
+        let refused: Vec<String> = resolve_spend_policy(&layers)
+            .diagnostics
+            .into_iter()
+            .filter(|d| d.layer == SpendLayer::TeamDb)
+            .map(|d| {
+                format!(
+                    "{} requested {} but the {} layer pins {}",
+                    d.field,
+                    d.requested,
+                    d.pinned_by.label(),
+                    d.kept
+                )
+            })
+            .collect();
+        if !refused.is_empty() {
+            return Err(crate::error::ServerError::Conflict(format!(
+                "team spend policy is refused by the org pin: {}",
+                refused.join("; ")
+            )));
+        }
+    }
+
+    let store = ConfigFragmentsStore::for_database(&state.db);
+    // The layer's pins come from the request. They are declared keys, so they are
+    // stored as the fragment's `enforced` list and are not inferred from values.
+    let enforced = body.enforced.clone();
+
+    let mut section = serde_json::to_value(&body.policy)
+        .map_err(|error| crate::error::ServerError::Internal(error.to_string()))?;
+    strip_nulls(&mut section);
+    let document = serde_json::json!({ "spend": section });
+
+    store
+        .upsert_fragment(
+            &org_id,
+            &NewConfigFragment {
+                scope: fragment_scope,
+                scope_key: scope_key.clone(),
+                fragment_name: SPEND_FRAGMENT_NAME.to_string(),
+                document,
+                enforced,
+                updated_by: principal.user_id.clone(),
+            },
+        )
+        .await?;
+
+    let team = (fragment_scope == FragmentScope::Team).then_some(scope_key.as_str());
+    Ok(axum::Json(load_spend_policy(&state, &org_id, team).await?))
+}
+
+/// The org layer's spend ceilings as stored, so a team write can be checked
+/// against the org pin. Empty when the org has no spend fragment.
+async fn assemble_org_only_spend(
+    state: &AppState,
+    org_id: &str,
+) -> ServerResult<Vec<SpendLayerPolicy>> {
+    let selectors = crate::config::DbLayerSelectors {
+        org_id,
+        team_key: None,
+        workspace_key: None,
+        repo_key: None,
+    };
+    let injected = crate::config::assemble_db_injected_layers(&state.db, &selectors).await?;
+    let mut layers = Vec::new();
+    for db_layer in injected {
+        if db_layer.scope != config_core::Scope::DbOrg {
+            continue;
+        }
+        if let Some(policy) = spend_layer_from_document(SpendLayer::OrgDb, &db_layer.json)
+            .map_err(crate::error::ServerError::Internal)?
+        {
+            layers.push(policy);
+        }
+    }
+    Ok(layers)
+}
+
+/// The task-creation spend gate: refuse the task if any configuration layer that
+/// feeds the spend policy holds an unknown or misspelled key.
+///
+/// Config load already refuses such a layer, but a fragment can reach the
+/// database from a path that does not validate it, and a task must not be
+/// created under a policy the server cannot fully read. Checks every database
+/// layer for the caller (org, and the active team when there is one) and every
+/// file layer present on this host (system, user, `--config`). The repo layer
+/// is not checked here, because the task's repository is not known until
+/// admission.
+pub async fn refuse_misspelled_spend_policy(
+    state: &AppState,
+    tenant_ctx: &ah_local_db::TenantContext,
+    team_ctx: &TeamContext,
+) -> ServerResult<()> {
+    let org_id = tenant_ctx.org_id().as_str().to_string();
+    let team_key = team_ctx.team().map(|team| team.as_str().to_string());
+    let selectors = crate::config::DbLayerSelectors {
+        org_id: &org_id,
+        team_key: team_key.as_deref(),
+        workspace_key: None,
+        repo_key: None,
+    };
+    let refuse = |msg: String| {
+        crate::error::ServerError::BadRequest(format!(
+            "spend policy configuration refused at task creation: {msg}"
+        ))
+    };
+    let injected = crate::config::assemble_db_injected_layers(&state.db, &selectors).await?;
+    for db_layer in injected {
+        refuse_misspelled_spend_sections(&db_layer.json).map_err(refuse)?;
+    }
+    let paths = config_core::paths::discover_paths(None);
+    let file_layers = [
+        (config_core::Scope::System, Some(paths.system.as_path())),
+        (config_core::Scope::User, Some(paths.user.as_path())),
+        (config_core::Scope::CliConfig, paths.cli_config.as_deref()),
+    ];
+    for (scope, path) in file_layers {
+        let Some(path) = path.filter(|p| p.exists()) else {
+            continue;
+        };
+        match config_core::loader::read_layer(path, scope) {
+            Ok(layer) => refuse_misspelled_spend_sections(&layer.json).map_err(refuse)?,
+            Err(error) => return Err(refuse(format!("{}: {error:?}", path.display()))),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod spend_policy_gate_tests {
+    use super::*;
+    use crate::middleware::tenant::AuthenticatedTenantPrincipal;
+
+    fn principal(role: Option<&str>) -> AuthenticatedTenantPrincipal {
+        AuthenticatedTenantPrincipal {
+            user_id: Some("user-under-test".to_string()),
+            role: role.map(str::to_string),
+        }
+    }
+
+    /// The PUT gate refuses a principal with no role and admits an owner. Both
+    /// outcomes are asserted on the real function, so a gate that always
+    /// admits, or always refuses, fails here.
+    #[test]
+    fn only_an_administrator_may_write_a_spend_policy() {
+        match require_spend_admin(&principal(None)) {
+            Err(crate::error::ServerError::Forbidden(message)) => {
+                assert_eq!(message, "spend policy changes require an administrator");
+            }
+            other => panic!("a roleless principal must be forbidden, got {other:?}"),
+        }
+        require_spend_admin(&principal(Some("owner"))).expect("an owner may write a spend policy");
     }
 }
