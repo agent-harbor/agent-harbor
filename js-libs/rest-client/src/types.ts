@@ -1235,6 +1235,11 @@ export interface TaskSessionInfo {
   continuesFrom?: string;
   /** The prompt/instruction for this session */
   prompt?: string;
+  /**
+   * The session's handle (SH-AREQ6), when the answer carries it: the standalone
+   * route builds these from `GET /sessions`, which does. Show `display` as sent.
+   */
+  handle?: SessionHandle;
   /** Durable fork point metadata for snapshot-backed session branches. */
   forkedFrom?: SessionForkPoint;
   /** AgentHarborFS branch backing this session's writable fork workspace. */
