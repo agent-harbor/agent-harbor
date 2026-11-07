@@ -251,31 +251,31 @@
 
 ** M3: Immediate Post-Login Account & Vault Synchronization in Onboarding Backend
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1, M2
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Define `VaultSyncSummary` (`synced`, `synced_agents`, `synced_browser_profiles`, `synced_services`, `error`) on `PlatformConnectionStatus` in `crates/ah-core/src/onboard/connection.rs` and expose it in `GET /api/onboard/status` and `GET /api/onboard/sign-in/status` in `crates/ah-rest-server/src/handlers/onboard.rs`.
-    - [ ] Implement `sync_account_vault_after_sign_in` in `crates/ah-cli/src/onboard/backend.rs` and wire it into `crate::login::sign_in` / onboarding sign-in completion: unlock the local vault (using OS keystore / passkey / configured passphrase), run `VaultSyncClient::sync_once(&mut vault, SyncDirection::Pull)`, materialize synced agent credentials (`vault_bridge::materialize_into_registry`) and synced browser profiles (`vault_bridge::materialize_browser_profiles_from_vault`), and populate `VaultSyncSummary`.
-    - [ ] Wire `POST /api/onboard/import-credentials`, `POST /api/onboard/reauth-provider`, and `POST /api/onboard/migrate-cookies` (plus TUI equivalents) to seal newly imported credentials and browser profiles into the vault (`vault_bridge::seal_account_after_store`, `vault_bridge::seal_browser_profile`) and push them when signed in.
+    - [X] Define `VaultSyncSummary` (`synced`, `synced_agents`, `synced_browser_profiles`, `synced_services`, `error`) on `PlatformConnectionStatus` in `crates/ah-core/src/onboard/connection.rs` and expose it in `GET /api/onboard/status` and `GET /api/onboard/sign-in/status` in `crates/ah-rest-server/src/handlers/onboard.rs`.
+    - [X] Implement `sync_account_vault_after_sign_in` in `crates/ah-cli/src/onboard/backend.rs` and wire it into `crate::login::sign_in` / onboarding sign-in completion: unlock the local vault (using OS keystore / passkey / configured passphrase), run `VaultSyncClient::sync_once(&mut vault, SyncDirection::Pull)`, materialize synced agent credentials (`vault_bridge::materialize_into_registry`) and synced browser profiles (`vault_bridge::materialize_browser_profiles_from_vault`), and populate `VaultSyncSummary`.
+    - [X] Wire `POST /api/onboard/import-credentials`, `POST /api/onboard/reauth-provider`, and `POST /api/onboard/migrate-cookies` (plus TUI equivalents) to seal newly imported credentials and browser profiles into the vault (`vault_bridge::seal_account_after_store`, `vault_bridge::seal_browser_profile`) and push them when signed in.
 
 *** Verification
     - test_name: test_sign_in_during_onboarding_pulls_and_materializes_vault_objects
       file: crates/ah-cli/src/onboard/backend.rs
       description: Verifies that completing sign-in against a server holding sealed agent credentials and browser profiles pulls and materializes them into accounts.toml and agent-browser-profiles and returns an accurate VaultSyncSummary
-      status: pending
+      status: passing
 
     - test_name: test_rest_sign_in_status_reports_vault_sync_summary_and_refreshes_agents
       file: crates/ah-rest-server/tests/onboard_api_test.rs
-      description: Verifies that GET /api/onboard/sign-in/status includes vault_sync with synced_agents and synced_services and subsequent GET /api/onboard/status reports those agents as vault-synced
-      status: pending
+      description: Verifies that GET /api/onboard/sign-in/status includes vaultSync with syncedAgents and syncedServices and subsequent GET /api/onboard/status reports those agents as vault-synced
+      status: passing
 
     - test_name: test_onboarding_import_and_cookie_migration_seal_into_vault
       file: crates/ah-rest-server/tests/onboard_api_test.rs
       description: Verifies that importing a local agent credential or migrating unsynced browser cookies during onboarding seals the new objects into the unlocked vault
-      status: pending
+      status: passing
 
 *** Implementation Details
     Ensure vault sync failures (for example, an unreachable relay or a vault
@@ -283,6 +283,71 @@
     in `VaultSyncSummary.error` so sign-in and fleet enrollment still succeed and
     the remaining onboarding steps gracefully fall back to local credential
     import.
+
+    As built:
+    - The pull is `sync_account_vault_after_sign_in` in
+      `crates/ah-cli/src/onboard/backend.rs`. It runs after `login::sign_in`
+      succeeds, on the REST backend's sign-in task and on the TUI wizard's
+      connect task, and applies pulled objects with the same
+      `apply_pulled_objects` that `ah credentials pull` uses. The vault is
+      unlocked without a prompt (OS keystore, systemd credential, passphrase
+      file, `AH_VAULT_PASSPHRASE`); a locked vault, a missing vault or a relay
+      error lands in `VaultSyncSummary.error`. `login::sign_in` itself is not
+      changed, so `ah login` does not pull.
+    - Wire form: `vaultSync` with camelCase keys inside the camelCase
+      connection block of both `GET /api/onboard/status`
+      (`platformConnection.vaultSync`) and `GET /api/onboard/sign-in/status`.
+      The spec's sign-in/status example used snake_case, which contradicted
+      the status example and the rest of that body; the example and the
+      verification description above were amended.
+    - Import and re-auth go through `ah credentials import` / `reauth`, which
+      seal (or, for a single-holder login, keep local) as they do on the CLI.
+      Cookie migration seals the managed profile (writing its `metadata.json`
+      when the migration created the profile). Each then pushes with
+      `credentials::sync::sync_pass`, so single-holder logins are never
+      uploaded. The TUI browser step seals in the wizard and pushes after the
+      wizard exits. The TUI has no import or re-auth action yet (M4 adds them).
+    - Plain `ah login` does not pull. The deliverable names
+      "`crate::login::sign_in` / onboarding sign-in completion", and
+      User-Onboarding.md § Step 1 puts the pull in onboarding ("onboarding runs
+      an immediate pull sync"); the pull for `ah login` itself is step 4 of
+      Platform-Login-and-Credential-Sync.md § `ah login`, outside this
+      milestone.
+
+    Review (2026-11-07, after rebasing onto `origin/agents` 4bd55dfbc99):
+    - The three verification tests were read and run; each drives the real
+      code path (real vaults, registries, cookie databases and profile
+      directories in temporary directories; the relay and the device grant
+      are stand-ins, justified in each test module's header) and asserts the
+      materialized files, not only the summary.
+    - Fixed in review: `POST /api/onboard/reauth-provider` re-authenticated
+      the account by bare name, so with two agents holding an account of the
+      same name it could re-authenticate one and seal the other; it now
+      selects `<agent>:<name>`. The import placeholder test, whose name and
+      `is_boolean()` assertion predated the import, became
+      `test_import_credentials_without_backend_reports_the_refusal` and
+      asserts `success == false` with the reason.
+    - `just test-rust-package-focused ah-cli -E
+      'test(test_sign_in_during_onboarding_pulls_and_materializes_vault_objects)'`:
+      1 passed. `just test-rust-package-focused ah-rest-server -E
+      'binary(onboard_api_test)'`: 13 passed (both vault-sync tests among
+      them). `just test-rust-package-focused ah-cli onboard`: 63 passed.
+      `-E 'binary(onboard_wizard_e2e)'`: 5 passed. `just test-rust-package
+      ah-core`: 884 passed, 3 skipped. `just test-rust-package
+      ah-rest-server`: 3279 passed, 4 failed, 9 skipped; the four
+      (`acp_session_new_includes_model_catalog`,
+      `devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target`,
+      `a_parked_session_on_a_btrfs_subvolume_resumes_from_its_own_subvolume`,
+      and `e2e_gw_operation_contract_and_idempotency`, a debug-build stack
+      overflow) fail identically on `origin/agents` without this change.
+      `just lint-rust`: clean. After a further rebase onto `origin/agents`
+      31ed5378529, the `ah-cli onboard` filter (63) and `onboard_api_test`
+      (13) were run again and passed.
+    - Found and filed, out of scope: the status examples' nested
+      `enrollment.executorId`; `browser-profiles` dropping `already_synced`;
+      `imported_from` never set; the REST import printing JSON to the
+      server's stdout; the seal behind import and re-auth prompting on the
+      server's terminal (`issues/2026-11-07-*`).
 
 *** Key Source Files
     - crates/ah-core/src/onboard/connection.rs - `VaultSyncSummary` and `PlatformConnectionStatus`

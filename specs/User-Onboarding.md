@@ -473,20 +473,23 @@ Exposed by `ah-rest-server` at `/api/onboard/*`:
 }
 
 // GET /api/onboard/sign-in/status?flow_id=01JB…
-// Response (once sign-in completes, immediately pulls vault + refreshes detection):
+// Response (once sign-in completes, immediately pulls vault + refreshes detection).
+// The same camelCase connection block as `platformConnection` in GET /api/onboard/status:
 {
-  "signed_in": true,
+  "signedIn": true,
   "account": "alice@example.com",
   "enrollment": {
     "state": "connected",
-    "executor_id": "byo-9f2c…-alice-mbp",
-    "fleet_size": 4
+    "executorId": "byo-9f2c…-alice-mbp",
+    "fleetSize": 4
   },
-  "vault_sync": {
+  "vaultSync": {
     "synced": true,
-    "synced_agents": ["codex", "claude-code"],
-    "synced_browser_profiles": ["default"],
-    "synced_services": ["ChatGPT", "Claude"]
+    "syncedAgents": ["codex", "claude-code"],
+    "syncedBrowserProfiles": ["default"],
+    "syncedServices": ["ChatGPT", "Claude"]
+    // "error": "…" — present when the pull was incomplete (vault locked,
+    // relay unreachable, awaiting approval on another device); never fatal
   }
 }
 
@@ -512,9 +515,10 @@ platform session and enrolls the host, and the onboarding backend immediately
 executes a vault pull (`VaultSyncClient::sync_once(..., SyncDirection::Pull)`) and
 materializes synced credentials (`vault_bridge::materialize_into_registry`) and
 synced browser profiles (`vault_bridge::materialize_browser_profiles_from_vault`).
-`sign-in/status` reports both the fleet enrollment state and the `vault_sync`
-summary so subsequent onboarding steps skip importing credentials that were
-already synced from the user's account.
+`sign-in/status` reports both the fleet enrollment state and the `vaultSync`
+summary (`VaultSyncSummary`, absent until the pull after sign-in has finished)
+so subsequent onboarding steps skip importing credentials that were already
+synced from the user's account.
 
 **Request/Response Examples:**
 
