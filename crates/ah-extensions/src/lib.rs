@@ -39,6 +39,7 @@ pub mod enablement;
 pub mod entitlement;
 pub mod floor;
 pub mod fragment;
+pub mod gateway_launch;
 pub mod grants;
 pub mod install;
 pub mod manage;
@@ -47,6 +48,7 @@ pub mod options;
 pub mod org;
 pub mod part_requests;
 mod payload;
+pub mod proposal;
 pub mod provenance;
 pub mod resolver;
 mod revision;
@@ -56,10 +58,13 @@ pub mod runtime_grant_projection;
 pub mod schema;
 pub mod slots;
 pub mod store;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 pub mod update;
 pub mod update_policy;
 pub mod with_selection;
 
+pub use ah_org_context;
 pub use enablement::{
     DisabledExclusion, EntitlementRefusal, ExtensionFacts, ExtraFacts, ResolvedEnablement,
     resolve_enablement,

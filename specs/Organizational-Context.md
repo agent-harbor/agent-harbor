@@ -531,6 +531,21 @@ to a human when the amount is unspecified. The solo / no-`.ah/org/`
 default resolves to `unlimited` (the solo developer spends under their
 own authority), so single-user behavior is unchanged.
 
+**Connector proposals (Department SaaS Connectors M3).** A write-gated connector
+tool call is a second consumer of both
+([Department-SaaS-Connectors.md](Department-SaaS-Connectors.md#approval-proposals)).
+`OrgContext::escalation_levels(category)` returns the chain as ordered levels (a
+role and the people holding it; unlike `escalation_people`, a person holding two
+chain roles appears at each level). A proposal carrying an amount is routed to the
+first level with an approver whose envelope covers it, so an amount over the first
+role's envelope **escalates to the next chain level** instead of waiting on someone
+who could not approve it; an approval attempt over the caller's envelope is refused
+and escalated the same way, never approved. A person decides a proposal when they
+are in the category's chain or hold its grant (`legal.approve` and
+`publication.approve` carry no envelope gate; `spend.approve`, and any rule with an
+`amount_field`, do), checked against the org context at decision time. The envelope
+remains the per-request ceiling described above: no cumulative ledger is added.
+
 **Follow-up (out of scope for A3):** cumulative monthly spend tracking. A
 true "within the remaining monthly balance" decision — and honoring a
 fixed `amount` cap for a concrete request — needs (a) a per-person spend

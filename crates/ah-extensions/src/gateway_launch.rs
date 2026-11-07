@@ -1,0 +1,266 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Launching a connector's MCP server behind the Connector Tool Gateway
+//! (`specs/Department-SaaS-Connectors.md` §"`--with` Selection", item 4;
+//! milestone M3).
+//!
+//! The Connector Tool Gateway is the `ah extensions connector-gateway` command:
+//! a stdio MCP proxy that enforces a connector's `[connector_policy]` on every
+//! `tools/call`. For that to be a boundary, the agent must have **no** route to
+//! the connector's MCP server that does not go through it. Both launch paths
+//! (the CLI's and the server's task materialization) therefore rewrite each
+//! connector's declared MCP server with [`wrap_connector_servers`] before it is
+//! handed to the agent.
+//!
+//! The wrapper fails closed: a connector server the proxy cannot sit in front of
+//! (an `http`/`sse` endpoint, or a stdio entry with no command) refuses the
+//! launch, and so does a launch from a process that cannot name an `ah`
+//! executable to run the gateway ([`gateway_executable`]).
+
+use std::path::{Path, PathBuf};
+
+use ah_domain_types::{McpServerConfig, McpTransportType};
+
+use crate::schema::ExtraManifest;
+
+/// The environment variable that names the `ah` executable to run the gateway
+/// ([`gateway_executable`]).
+pub const GATEWAY_EXECUTABLE_ENV: &str = "AH_CONNECTOR_GATEWAY_EXE";
+
+/// The subcommand words that reach the gateway: `ah extensions
+/// connector-gateway`.
+pub const GATEWAY_SUBCOMMAND: [&str; 2] = ["extensions", "connector-gateway"];
+
+/// A launch cannot put a connector behind the gateway.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum GatewayLaunchError {
+    /// A connector's MCP server is not a stdio server, or has no command.
+    #[error(
+        "refusing to launch: connector '{extension}' declares the MCP server '{server}' over a \
+         transport the Connector Tool Gateway cannot sit in front of (only a stdio server with \
+         a command can be proxied); launching it directly would give the agent a route to the \
+         connector's write tools that bypasses its policy"
+    )]
+    UnproxiableServer {
+        /// The connector Extension.
+        extension: String,
+        /// The MCP server's name.
+        server: String,
+    },
+    /// No `ah` executable could be found to run the gateway.
+    #[error(
+        "refusing to launch connector Extensions: no `ah` executable could be found to run the \
+         Connector Tool Gateway ({0})"
+    )]
+    NoExecutable(String),
+}
+
+/// The `ah` executable that runs the gateway: the current executable when it is
+/// `ah`, else an `ah` next to it (the server binary and `ah` ship together).
+///
+/// `AH_CONNECTOR_GATEWAY_EXE` (an absolute path) overrides both, for a
+/// deployment whose server binary is not shipped beside `ah`, and for tests that
+/// launch from a process that is not `ah`.
+pub fn gateway_executable() -> Result<PathBuf, GatewayLaunchError> {
+    if let Some(overridden) = std::env::var_os(GATEWAY_EXECUTABLE_ENV).map(PathBuf::from) {
+        if overridden.is_absolute() {
+            return Ok(overridden);
+        }
+        return Err(GatewayLaunchError::NoExecutable(format!(
+            "{GATEWAY_EXECUTABLE_ENV} must be an absolute path, got {}",
+            overridden.display()
+        )));
+    }
+    let current =
+        std::env::current_exe().map_err(|err| GatewayLaunchError::NoExecutable(err.to_string()))?;
+    let is_ah = |path: &Path| path.file_stem().is_some_and(|stem| stem == "ah");
+    if is_ah(&current) {
+        return Ok(current);
+    }
+    let sibling = current.with_file_name(if cfg!(windows) { "ah.exe" } else { "ah" });
+    if sibling.is_file() {
+        return Ok(sibling);
+    }
+    // A test binary or an embedding process: still the best statement of what
+    // ran this, and the caller can see which executable it was.
+    Err(GatewayLaunchError::NoExecutable(format!(
+        "{} is not `ah` and has no `ah` beside it",
+        current.display()
+    )))
+}
+
+/// The connector Extensions among `manifests` (those declaring a
+/// `[connector_policy]`), each with the names of the MCP servers it declares.
+pub fn connector_servers<'m>(
+    manifests: impl IntoIterator<Item = (&'m str, &'m ExtraManifest)>,
+) -> Vec<(String, Vec<String>)> {
+    manifests
+        .into_iter()
+        .filter(|(_, manifest)| manifest.connector_policy.is_some())
+        .map(|(name, manifest)| {
+            (
+                name.to_string(),
+                manifest.mcp_servers.iter().map(|server| server.name.clone()).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Put every connector's stdio MCP server behind the gateway, in the MCP
+/// configuration a launch hands to the agent.
+///
+/// `connectors` maps each connector Extension to the names of its declared MCP
+/// servers ([`connector_servers`]). A listed server in `servers` is rewritten to
+/// run `<ah> extensions connector-gateway --extension <ext> --workspace <dir> --
+/// <its command> <its args>`, keeping its environment. A server that is not a
+/// connector's is left alone.
+pub fn wrap_connector_servers(
+    servers: &mut [McpServerConfig],
+    connectors: &[(String, Vec<String>)],
+    ah_executable: &Path,
+    workspace: &Path,
+) -> Result<(), GatewayLaunchError> {
+    for server in servers.iter_mut() {
+        let Some((extension, _)) = connectors
+            .iter()
+            .find(|(_, names)| names.iter().any(|name| name == &server.name))
+        else {
+            continue;
+        };
+        match (&server.transport_type, &server.command) {
+            (McpTransportType::Stdio | McpTransportType::Local, Some(command)) => {
+                let mut args: Vec<String> =
+                    GATEWAY_SUBCOMMAND.iter().map(ToString::to_string).collect();
+                args.extend([
+                    "--extension".to_string(),
+                    extension.clone(),
+                    "--workspace".to_string(),
+                    workspace.to_string_lossy().into_owned(),
+                    "--".to_string(),
+                    command.clone(),
+                ]);
+                args.extend(server.args.take().unwrap_or_default());
+                server.command = Some(ah_executable.to_string_lossy().into_owned());
+                server.args = Some(args);
+            }
+            _ => {
+                return Err(GatewayLaunchError::UnproxiableServer {
+                    extension: extension.clone(),
+                    server: server.name.clone(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::STRIPE_FINANCE_TOML;
+
+    fn server(name: &str, transport: McpTransportType, command: Option<&str>) -> McpServerConfig {
+        McpServerConfig {
+            name: name.to_string(),
+            transport_type: transport,
+            command: command.map(str::to_string),
+            args: command.map(|_| {
+                vec![
+                    "stripe".to_string(),
+                    "--mode".to_string(),
+                    "write-gated".to_string(),
+                ]
+            }),
+            url: None,
+            env: Some([("STRIPE_API_KEY".to_string(), "placeholder".to_string())].into()),
+            headers: None,
+            timeout: None,
+            tools: None,
+        }
+    }
+
+    #[test]
+    fn a_connectors_stdio_server_is_rewritten_to_run_behind_the_gateway() {
+        let manifest: ExtraManifest = toml::from_str(STRIPE_FINANCE_TOML).unwrap();
+        let connectors = connector_servers([("stripe-finance", &manifest)]);
+        assert_eq!(
+            connectors,
+            [("stripe-finance".to_string(), vec!["stripe".to_string()])]
+        );
+
+        let mut servers = vec![
+            server("stripe", McpTransportType::Stdio, Some("ah-mcp-connector")),
+            server("unrelated", McpTransportType::Http, None),
+        ];
+        wrap_connector_servers(
+            &mut servers,
+            &connectors,
+            Path::new("/opt/ah"),
+            Path::new("/ws"),
+        )
+        .unwrap();
+        assert_eq!(servers[0].command.as_deref(), Some("/opt/ah"));
+        assert_eq!(
+            servers[0].args.as_deref().unwrap(),
+            [
+                "extensions",
+                "connector-gateway",
+                "--extension",
+                "stripe-finance",
+                "--workspace",
+                "/ws",
+                "--",
+                "ah-mcp-connector",
+                "stripe",
+                "--mode",
+                "write-gated"
+            ]
+        );
+        assert_eq!(
+            servers[0].env.as_ref().unwrap().get("STRIPE_API_KEY").map(String::as_str),
+            Some("placeholder"),
+            "the server's environment is kept"
+        );
+        assert_eq!(
+            servers[1].url, None,
+            "a server that is not a connector's is untouched"
+        );
+        assert!(servers[1].command.is_none());
+    }
+
+    #[test]
+    fn a_connector_server_the_gateway_cannot_proxy_refuses_the_launch() {
+        let connectors = vec![("stripe-finance".to_string(), vec!["stripe".to_string()])];
+        for bad in [
+            server("stripe", McpTransportType::Http, None),
+            server("stripe", McpTransportType::Sse, None),
+            server("stripe", McpTransportType::Stdio, None),
+        ] {
+            let mut servers = vec![bad];
+            let err = wrap_connector_servers(
+                &mut servers,
+                &connectors,
+                Path::new("/opt/ah"),
+                Path::new("/ws"),
+            )
+            .expect_err("not proxyable");
+            assert_eq!(
+                err,
+                GatewayLaunchError::UnproxiableServer {
+                    extension: "stripe-finance".to_string(),
+                    server: "stripe".to_string()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_non_connector_manifest_contributes_nothing() {
+        let plain: ExtraManifest = toml::from_str(
+            "name = \"plain\"\nversion = \"1.0.0\"\ndescription = \"x\"\n[[mcp_servers]]\nname = \"s\"\ntype = \"stdio\"\ncommand = \"c\"\n",
+        )
+        .unwrap();
+        assert!(connector_servers([("plain", &plain)]).is_empty());
+    }
+}

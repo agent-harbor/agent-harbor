@@ -72,6 +72,7 @@ pub mod onboard;
 pub mod openapi;
 pub mod platform;
 pub mod projects;
+pub mod proposals;
 pub mod recording;
 pub mod recording_rpc;
 pub mod remote_view;

@@ -1,0 +1,508 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The Connector Tool Gateway end to end, through the `ah` binary
+//! (`specs/Department-SaaS-Connectors.md` §"Read-Only Default vs. Write-Gated
+//! Tool Policies", milestone M3).
+//!
+//! An agent's MCP client talks to `ah extensions connector-gateway`, which runs
+//! the connector's MCP server behind the policy of the installed
+//! `stripe-finance` Extension. The REST server is the crate's real
+//! `RestHarness` over a real database; `ah proposals` runs as a user would run
+//! it, with `--server` naming the server and an isolated home.
+//!
+//! What is a stand-in, and why:
+//!
+//! - **The connector's stdio MCP server is a shell script** that logs every line
+//!   it receives and answers each request. The claim under test is which calls
+//!   reach it, so what matters is that it records them; a real connector is
+//!   M4's.
+//! - **The connector's HTTP endpoint is a [`StubMcpServer`]**: the place an
+//!   approved call is executed against, recording every `tools/call` and
+//!   honouring `Idempotency-Key`, so "executed exactly once" is read off the
+//!   receiver, not off our own bookkeeping. No SaaS account or external network
+//!   is involved.
+
+#![cfg(unix)]
+
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+use std::process::Output;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ah_extensions::test_support::{STRIPE_FINANCE_TOML, StubMcpServer};
+use ah_rest_server::ServerConfig;
+use ah_rest_server::config::AcpConfig;
+use ah_rest_server::operation_registry::{
+    ActionMethod, DEFAULT_MAX_RESPONSE_BYTES, RegisteredIntegrationAction,
+};
+use ah_rest_server::test_harness::rest_harness::RestHarness;
+use ah_rest_server::test_harness::test_controller::TestTaskController;
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+/// A stdio MCP server stand-in: log each line, answer each request with an id.
+const STUB_STDIO_SERVER: &str = r#"#!/bin/sh
+while IFS= read -r line; do
+  printf '%s\n' "$line" >> "$STUB_LOG"
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  if [ -n "$id" ]; then
+    printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"the real server ran it"}],"isError":false}}\n' "$id"
+  fi
+done
+"#;
+
+struct Env {
+    _home: tempfile::TempDir,
+    home: PathBuf,
+    workspace: tempfile::TempDir,
+    scripts: tempfile::TempDir,
+    stdio_log: PathBuf,
+    connector: StubMcpServer,
+}
+
+fn install_connector(home: &Path) {
+    let dir = home.join("extensions").join("stripe-finance");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("extension.toml"), STRIPE_FINANCE_TOML).unwrap();
+}
+
+fn env() -> Env {
+    let home_dir = tempfile::tempdir().unwrap();
+    let home = home_dir.path().to_path_buf();
+    install_connector(&home);
+    let scripts = tempfile::tempdir().unwrap();
+    let script = scripts.path().join("stub-mcp.sh");
+    std::fs::write(&script, STUB_STDIO_SERVER).unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    Env {
+        _home: home_dir,
+        home,
+        workspace: tempfile::tempdir().unwrap(),
+        stdio_log: scripts.path().join("received.log"),
+        scripts,
+        connector: StubMcpServer::start(),
+    }
+}
+
+async fn start_server(env: &Env) -> RestHarness {
+    let mut config = ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        api_key: None,
+        enable_cors: true,
+        acp: AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            ..AcpConfig::default()
+        },
+        // The default ledger directory under `$AH_HOME`, where `ah proposals`
+        // looks for the approver credential.
+        connector_proposals_dir: Some(env.home.join("connector-proposals")),
+        ..ServerConfig::default()
+    };
+    config.operations.integration_actions.insert(
+        "stripe.refunds.create".to_string(),
+        RegisteredIntegrationAction {
+            url: url::Url::parse(&format!("{}/mcp", env.connector.url())).unwrap(),
+            method: ActionMethod::Post,
+            headers: Default::default(),
+            bearer_token_env: None,
+            idempotency_key_header: Some("Idempotency-Key".to_string()),
+            idempotent: false,
+            reconcile_url: None,
+            timeout: Duration::from_secs(5),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            description: None,
+            input_schema: None,
+            output_schema: None,
+        },
+    );
+    RestHarness::start_with_config(Arc::new(TestTaskController::new()), config).await
+}
+
+/// `ah <args> --server <server>` with an isolated home, as a user runs it.
+fn ah(env: &Env, server: &str, args: &[&str]) -> Output {
+    std::process::Command::new(env!("CARGO_BIN_EXE_ah"))
+        .args(args)
+        .args(["--server", server])
+        .env("HOME", &env.home)
+        .env("AH_HOME", &env.home)
+        .env("AH_DAEMON_DB_PATH", env.home.join("daemon.sqlite"))
+        .env("XDG_CONFIG_HOME", env.home.join(".config"))
+        .env("XDG_RUNTIME_DIR", &env.home)
+        .output()
+        .expect("run ah")
+}
+
+fn text(output: &Output) -> String {
+    format!(
+        "status {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// An agent's MCP session against `ah extensions connector-gateway`.
+struct Agent {
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+}
+
+impl Agent {
+    async fn start(env: &Env, server: &str) -> Self {
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"))
+            .args([
+                "extensions",
+                "connector-gateway",
+                "--extension",
+                "stripe-finance",
+                "--workspace",
+            ])
+            .arg(env.workspace.path())
+            .args(["--session", "session-e2e", "--server", server, "--"])
+            .arg(env.scripts.path().join("stub-mcp.sh"))
+            .env("HOME", &env.home)
+            .env("AH_HOME", &env.home)
+            .env("AH_DAEMON_DB_PATH", env.home.join("daemon.sqlite"))
+            .env("XDG_CONFIG_HOME", env.home.join(".config"))
+            .env("XDG_RUNTIME_DIR", &env.home)
+            .env("STUB_LOG", &env.stdio_log)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn the gateway");
+        let stdin = child.stdin.take().unwrap();
+        let lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        Self {
+            child,
+            stdin,
+            lines,
+        }
+    }
+
+    /// Send one `tools/call` and read the one reply.
+    async fn call(&mut self, id: u64, tool: &str, arguments: Value) -> Value {
+        let request = json!({
+            "jsonrpc": "2.0", "id": id, "method": "tools/call",
+            "params": { "name": tool, "arguments": arguments },
+        });
+        self.stdin.write_all(format!("{request}\n").as_bytes()).await.unwrap();
+        self.stdin.flush().await.unwrap();
+        let line = tokio::time::timeout(Duration::from_secs(30), self.lines.next_line())
+            .await
+            .expect("the gateway answered in time")
+            .expect("readable")
+            .expect("a reply line");
+        serde_json::from_str(&line).unwrap_or_else(|err| panic!("not JSON ({err}): {line}"))
+    }
+
+    async fn finish(mut self) {
+        drop(self.stdin);
+        let _ = tokio::time::timeout(Duration::from_secs(10), self.child.wait()).await;
+    }
+}
+
+fn received_by_the_server(env: &Env) -> Vec<Value> {
+    std::fs::read_to_string(&env.stdio_log)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("the stub logged JSON"))
+        .collect()
+}
+
+/// A read-only call reaches the connector's MCP server; a forbidden and an
+/// unclassified one never do; a write-gated one is held and never does. The
+/// held refund is then listed, shown, approved with `ah proposals approve`,
+/// executed against the connector's endpoint exactly once with its receipt in
+/// the artifact, and a replay is refused.
+///
+/// @tag department-saas-connectors
+/// @tag cli
+/// @spec specs/CLI/proposals.md
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial_test::serial(env)]
+async fn e2e_gateway_holds_write_calls_and_proposals_approve_runs_them_once() {
+    let env = env();
+    // The in-process server reads the Extension store from `$AH_HOME`.
+    let previous = std::env::var_os("AH_HOME");
+    unsafe { std::env::set_var("AH_HOME", &env.home) };
+    let harness = start_server(&env).await;
+    let server = harness.rest_url.clone();
+
+    let mut agent = Agent::start(&env, &server).await;
+
+    // Read-only: the real server answered.
+    let read = agent.call(1, "stripe.balance.get", json!({})).await;
+    assert_eq!(
+        read["result"]["content"][0]["text"], "the real server ran it",
+        "{read}"
+    );
+
+    // Forbidden and unclassified: refused by the gateway.
+    for (id, tool) in [
+        (2, "stripe.payouts.create"),
+        (3, "stripe.accounts.delete"),
+        (4, "stripe.mystery"),
+    ] {
+        let refused = agent.call(id, tool, json!({ "amount": 1 })).await;
+        assert_eq!(refused["id"], id);
+        assert_eq!(refused["result"]["isError"], true, "{tool}: {refused}");
+    }
+
+    // Write-gated: held, the structured answer comes back, the server never sees it.
+    let held = agent
+        .call(
+            5,
+            "stripe.refunds.create",
+            json!({ "amount_usd": 150, "charge": "ch_e2e" }),
+        )
+        .await;
+    assert_eq!(held["result"]["isError"], false, "{held}");
+    let queued = &held["result"]["structuredContent"];
+    assert_eq!(queued["status"], "proposal_queued");
+    let id = queued["proposal_id"].as_str().expect("a proposal id").to_string();
+    let artifact = env.workspace.path().join(queued["artifact_path"].as_str().unwrap());
+    assert!(
+        artifact.is_file(),
+        "the artifact exists in the workspace: {artifact:?}"
+    );
+
+    let seen = received_by_the_server(&env);
+    assert_eq!(
+        seen.len(),
+        1,
+        "only the read-only call reached the connector's MCP server: {seen:?}"
+    );
+    assert_eq!(seen[0]["params"]["name"], "stripe.balance.get");
+    assert!(
+        env.connector.calls().is_empty(),
+        "nothing reached the connector's endpoint yet"
+    );
+    agent.finish().await;
+
+    // The proposal is listed, filterable and shown.
+    let listed = ah(&env, &server, &["proposals", "list"]);
+    assert!(listed.status.success(), "{}", text(&listed));
+    let stdout = String::from_utf8_lossy(&listed.stdout).into_owned();
+    assert!(
+        stdout.contains(&id) && stdout.contains("pending") && stdout.contains("150.00"),
+        "{stdout}"
+    );
+    let json_list = ah(
+        &env,
+        &server,
+        &[
+            "proposals",
+            "list",
+            "--department",
+            "finance",
+            "--status",
+            "pending",
+            "--json",
+        ],
+    );
+    let rows: Value = serde_json::from_slice(&json_list.stdout).expect("a JSON array");
+    assert_eq!(
+        rows.as_array().map(Vec::len),
+        Some(1),
+        "{}",
+        text(&json_list)
+    );
+    assert_eq!(rows[0]["id"], id.as_str());
+    let none = ah(
+        &env,
+        &server,
+        &["proposals", "list", "--department", "legal", "--json"],
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&none.stdout).unwrap(),
+        json!([])
+    );
+    let shown = ah(&env, &server, &["proposals", "show", &id]);
+    assert!(shown.status.success(), "{}", text(&shown));
+    let shown_text = String::from_utf8_lossy(&shown.stdout).into_owned();
+    assert!(
+        shown_text.contains("stripe.refunds.create")
+            && shown_text.contains("\"charge\": \"ch_e2e\""),
+        "{shown_text}"
+    );
+    assert!(
+        env.connector.calls().is_empty(),
+        "listing and showing run nothing"
+    );
+
+    // An agent that reaches the daemon unauthenticated, but cannot read the
+    // sandbox-hidden ledger directory (modelled by a home without the owner's
+    // credential), cannot approve or reject: nothing runs.
+    let stranger = tempfile::tempdir().unwrap();
+    for verb in [
+        ["approve"].as_slice(),
+        ["reject", "--note", "no"].as_slice(),
+    ] {
+        let refused = std::process::Command::new(env!("CARGO_BIN_EXE_ah"))
+            .arg("proposals")
+            .arg(verb[0])
+            .arg(&id)
+            .args(&verb[1..])
+            .args(["--server", &server])
+            .env("HOME", stranger.path())
+            .env("AH_HOME", stranger.path())
+            .env("AH_DAEMON_DB_PATH", stranger.path().join("daemon.sqlite"))
+            .env("XDG_CONFIG_HOME", stranger.path().join(".config"))
+            .env("XDG_RUNTIME_DIR", stranger.path())
+            .output()
+            .expect("run ah");
+        assert!(!refused.status.success(), "{}", text(&refused));
+        assert!(
+            text(&refused).contains("approver credential"),
+            "{}",
+            text(&refused)
+        );
+    }
+    assert!(
+        env.connector.calls().is_empty(),
+        "a refused decision runs nothing"
+    );
+
+    // Approve: the held call runs once against the connector's endpoint.
+    let approved = ah(
+        &env,
+        &server,
+        &[
+            "proposals",
+            "approve",
+            &id,
+            "--note",
+            "checked against ch_e2e",
+        ],
+    );
+    assert!(approved.status.success(), "{}", text(&approved));
+    let approved_text = String::from_utf8_lossy(&approved.stdout).into_owned();
+    assert!(
+        approved_text.contains("effect_performed") && approved_text.contains(&id),
+        "{approved_text}"
+    );
+    let calls = env.connector.calls();
+    assert_eq!(calls.len(), 1, "{calls:?}");
+    assert_eq!(calls[0].tool, "stripe.refunds.create");
+    assert_eq!(
+        calls[0].arguments,
+        json!({ "amount_usd": 150, "charge": "ch_e2e" })
+    );
+    assert_eq!(calls[0].idempotency_key.as_deref(), Some(id.as_str()));
+    assert_eq!(env.connector.effect_count(), 1);
+    let artifact_text = std::fs::read_to_string(&artifact).unwrap();
+    assert!(
+        artifact_text.contains("## Execution receipt")
+            && artifact_text.contains(&format!("`{id}`")),
+        "{artifact_text}"
+    );
+
+    // A duplicate replay is refused and does nothing; reject after approve too.
+    let again = ah(&env, &server, &["proposals", "approve", &id]);
+    assert!(!again.status.success(), "{}", text(&again));
+    assert!(
+        String::from_utf8_lossy(&again.stderr).contains("already executed"),
+        "{}",
+        text(&again)
+    );
+    let late = ah(
+        &env,
+        &server,
+        &["proposals", "reject", &id, "--note", "too late"],
+    );
+    assert!(!late.status.success());
+    assert_eq!(env.connector.calls().len(), 1);
+    let status = ah(
+        &env,
+        &server,
+        &["proposals", "list", "--status", "approved"],
+    );
+    assert!(
+        String::from_utf8_lossy(&status.stdout).contains("approved/executed"),
+        "{}",
+        text(&status)
+    );
+
+    // Rejecting needs a reason (clap refuses before any request).
+    let no_reason = ah(&env, &server, &["proposals", "reject", &id]);
+    assert!(!no_reason.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_reason.stderr).contains("--note"),
+        "{}",
+        text(&no_reason)
+    );
+
+    // A second proposal, rejected: it never runs.
+    let mut agent = Agent::start(&env, &server).await;
+    let second = agent.call(1, "stripe.refunds.create", json!({ "amount_usd": 20 })).await;
+    let second_id = second["result"]["structuredContent"]["proposal_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    agent.finish().await;
+    let rejected = ah(
+        &env,
+        &server,
+        &[
+            "proposals",
+            "reject",
+            &second_id,
+            "--note",
+            "duplicate of ch_e2e",
+        ],
+    );
+    assert!(rejected.status.success(), "{}", text(&rejected));
+    assert_eq!(
+        env.connector.calls().len(),
+        1,
+        "a rejected proposal never runs"
+    );
+    let after = ah(&env, &server, &["proposals", "show", &second_id]);
+    assert!(
+        String::from_utf8_lossy(&after.stdout).contains("rejected"),
+        "{}",
+        text(&after)
+    );
+
+    let _ = std::io::stderr().flush();
+    harness.shutdown();
+    match previous {
+        Some(previous) => unsafe { std::env::set_var("AH_HOME", previous) },
+        None => unsafe { std::env::remove_var("AH_HOME") },
+    }
+}
+
+/// A gateway for a connector that is not installed refuses to start rather than
+/// passing every call through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_gateway_refuses_to_start_without_a_connector_policy() {
+    let env = env();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_ah"))
+        .args([
+            "extensions",
+            "connector-gateway",
+            "--extension",
+            "no-such-connector",
+            "--",
+        ])
+        .arg("true")
+        .env("HOME", &env.home)
+        .env("AH_HOME", &env.home)
+        .env("AH_DAEMON_DB_PATH", env.home.join("daemon.sqlite"))
+        .env("XDG_CONFIG_HOME", env.home.join(".config"))
+        .env("XDG_RUNTIME_DIR", &env.home)
+        .output()
+        .expect("run ah");
+    assert!(!output.status.success(), "{}", text(&output));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("no-such-connector"),
+        "{}",
+        text(&output)
+    );
+}

@@ -1986,6 +1986,100 @@ impl RestClient {
         self.get("/api/v1/inbox").await
     }
 
+    /// Hold a write-gated connector tool call as an approval proposal
+    /// (`POST /api/v1/proposals`): the Connector Tool Gateway's entry point.
+    pub async fn create_proposal(
+        &self,
+        request: &ah_rest_api_contract::CreateProposalRequest,
+    ) -> RestClientResult<ah_rest_api_contract::CreateProposalResponse> {
+        self.post("/api/v1/proposals", request).await
+    }
+
+    /// List write-gated tool proposals (`GET /api/v1/proposals`), optionally
+    /// of one department and/or one status (`pending`, `approved`, `rejected`).
+    pub async fn list_proposals(
+        &self,
+        department: Option<&str>,
+        status: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::ProposalListResponse> {
+        let mut query: Vec<String> = Vec::new();
+        if let Some(department) = department {
+            query.push(format!("department={}", path_component(department)));
+        }
+        if let Some(status) = status {
+            query.push(format!("status={}", path_component(status)));
+        }
+        let path = if query.is_empty() {
+            "/api/v1/proposals".to_string()
+        } else {
+            format!("/api/v1/proposals?{}", query.join("&"))
+        };
+        self.get(&path).await
+    }
+
+    /// One proposal (`GET /api/v1/proposals/{id}`).
+    pub async fn get_proposal(
+        &self,
+        proposal_id: &str,
+    ) -> RestClientResult<ah_rest_api_contract::Proposal> {
+        self.get(&format!(
+            "/api/v1/proposals/{}",
+            path_component(proposal_id)
+        ))
+        .await
+    }
+
+    /// Approve a proposal and execute its held call
+    /// (`POST /api/v1/proposals/{id}/approve`). `approver_token` is the local
+    /// approver credential an unauthenticated owner presents
+    /// (`X-AH-Proposal-Approver`); a signed-in caller passes `None`.
+    pub async fn approve_proposal(
+        &self,
+        proposal_id: &str,
+        note: Option<&str>,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::Proposal> {
+        self.decide_proposal(proposal_id, "approve", note, approver_token).await
+    }
+
+    /// Reject a proposal (`POST /api/v1/proposals/{id}/reject`); see
+    /// [`Self::approve_proposal`] for `approver_token`.
+    pub async fn reject_proposal(
+        &self,
+        proposal_id: &str,
+        note: Option<&str>,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::Proposal> {
+        self.decide_proposal(proposal_id, "reject", note, approver_token).await
+    }
+
+    async fn decide_proposal(
+        &self,
+        proposal_id: &str,
+        verb: &str,
+        note: Option<&str>,
+        approver_token: Option<&str>,
+    ) -> RestClientResult<ah_rest_api_contract::Proposal> {
+        let body = ah_rest_api_contract::DecideProposalRequest {
+            note: note.map(str::to_string),
+        };
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Some(token) = approver_token {
+            let mut value = reqwest::header::HeaderValue::from_str(token).map_err(|_| {
+                RestClientError::Auth("the approver credential is not a header value".to_string())
+            })?;
+            value.set_sensitive(true);
+            headers.insert("x-ah-proposal-approver", value);
+        }
+        self.request_json_with_headers(
+            Method::POST,
+            &format!("/api/v1/proposals/{}/{verb}", path_component(proposal_id)),
+            headers,
+            Some(&body),
+        )
+        .await
+    }
+
     /// Change a session's priority (`PATCH /api/v1/sessions/{id}`).
     ///
     /// The server records a `priority_changed` timeline event when the level
@@ -3405,6 +3499,21 @@ fn confined_url_on(base_url: &Url, path: &str) -> RestClientResult<Url> {
         return refuse("the request path leaves the base URL");
     }
     Ok(url)
+}
+
+/// Percent-encode one URL path segment or query value: every byte outside the
+/// RFC 3986 unreserved set becomes `%XX`, so an id or filter cannot add path
+/// segments or query parameters.
+fn path_component(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
