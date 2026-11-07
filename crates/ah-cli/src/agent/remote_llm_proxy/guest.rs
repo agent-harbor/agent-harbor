@@ -292,7 +292,10 @@ pub async fn start_guest_relay(
         prepared.capture_session_id.clone(),
         prepared.token.expose().to_string(),
     )
-    .context("the device credential")?;
+    .context("the device credential")?
+    // LRC-AREQ5: a guest relay, too, opens a new capture session when the
+    // proxy closes this one while the guest's agent runs.
+    .with_capture_session_replay(prepared.capture_session_replay()?);
     let relay = DeviceRelay::bind_for_guest(
         std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
         RelayTarget {
