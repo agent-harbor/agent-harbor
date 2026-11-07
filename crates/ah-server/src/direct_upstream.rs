@@ -712,7 +712,8 @@ enum Pass {
 #[derive(Default)]
 struct Sent {
     /// What the registration last accepted on this connection said: its
-    /// status, whether it was ended, and the session's identity.
+    /// status, whether it was ended, the session's identity, and its upgrade
+    /// marks.
     registration: Option<RegistrationKey>,
     /// The length of the local `events.ahr` and its record count when it
     /// was last read: a live session whose file has not grown is not read
@@ -888,12 +889,14 @@ fn log_registered(
 /// status, its having ended, or its identity changes — a model the agent
 /// selected after launch, or a version the recorder reported after the first
 /// registration (`specs/Auto-Daemonization.md` § AHR streaming upstream,
-/// step 0). The times are not part of it: an ended session's end time is
+/// step 0) — or when its upgrade marks do (`specs/Live-Upgrades.md`
+/// § Display). The times are not part of it: an ended session's end time is
 /// filled in on every pass until its machine records one.
 type RegistrationKey = (
     SessionStatus,
     bool,
     ah_rest_api_contract::DirectSessionIdentity,
+    (bool, bool),
 );
 
 fn registration_key(registration: &DirectSessionRegistration) -> RegistrationKey {
@@ -901,6 +904,10 @@ fn registration_key(registration: &DirectSessionRegistration) -> RegistrationKey
         registration.status.clone(),
         registration.ended_at.is_some(),
         registration.identity(),
+        (
+            registration.runner_behind,
+            registration.agent_upgrade_pending,
+        ),
     )
 }
 
@@ -1265,6 +1272,7 @@ async fn pay_session(
     if registration.status.is_terminal() && registration.ended_at.is_none() {
         registration.ended_at = Some(chrono::Utc::now());
     }
+    let registration = registration.without_marks_unless_running();
     let Some(device_id) = inner.device_id.get() else {
         return Pass::Retry;
     };
@@ -2190,6 +2198,10 @@ pub fn registration_of(
         ended_at: session.ended_at,
         // The daemon is not the session's: the upload names it.
         daemon: ah_rest_api_contract::DirectSessionDaemon::default(),
+        // As this daemon judges them on its own detail read
+        // (`specs/Live-Upgrades.md` § Display); the hub cannot.
+        runner_behind: session.activity.runner_behind,
+        agent_upgrade_pending: session.activity.agent_upgrade_pending,
     }
     .sanitized()
 }
@@ -2473,6 +2485,41 @@ mod tests {
             serde_json::to_vec(&log).unwrap(),
         ));
         assert_eq!(upstream_record(&other), other);
+    }
+
+    /// A running session's registration carries the upgrade marks this
+    /// daemon's detail read attached to it; a session that ended carries none,
+    /// whatever its activity still says (`specs/Live-Upgrades.md` § Display).
+    #[test]
+    fn a_registration_carries_a_running_sessions_upgrade_marks() {
+        let mut session: ah_rest_api_contract::Session =
+            serde_json::from_value(serde_json::json!({
+                "id": "s",
+                "task": {"prompt": "", "attachments": {}, "labels": {}},
+                "agent": {"agent": {"software": "claude", "version": "2.1.312"}},
+                "runtime": {"type": "local"},
+                "workspace": {"snapshotProvider": "git", "mountPath": "/w"},
+                "vcs": {"repoUrl": null, "branch": null, "commit": null},
+                "status": "running",
+                "createdAt": "2026-11-07T00:00:00Z",
+                "updatedAt": "2026-11-07T00:00:00Z",
+                "links": {"self": "", "events": "", "logs": ""},
+            }))
+            .expect("a minimal session");
+        session.activity.runner_behind = true;
+        session.activity.agent_upgrade_pending = true;
+        let running = registration_of(&session, Some("build-07"));
+        assert!(running.runner_behind && running.agent_upgrade_pending);
+        let wire = serde_json::to_value(&running).unwrap();
+        assert_eq!(wire["runnerBehind"], true, "{wire}");
+        assert_eq!(wire["agentUpgradePending"], true, "{wire}");
+
+        session.status = ah_rest_api_contract::SessionStatus::Completed;
+        let ended = registration_of(&session, Some("build-07"));
+        assert!(!ended.runner_behind && !ended.agent_upgrade_pending);
+        let wire = serde_json::to_value(&ended).unwrap();
+        assert!(wire.get("runnerBehind").is_none(), "{wire}");
+        assert!(wire.get("agentUpgradePending").is_none(), "{wire}");
     }
 
     /// The startup warning names why a machine's sessions will carry no

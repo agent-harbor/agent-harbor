@@ -46,6 +46,7 @@ import { sessionOrigin } from '../api.js';
 
 /** The closed vocabulary of a report's `outcome:` line (specs/Sub-Session-Reporting.md). */
 import type { SessionAccountAffinity } from './session-account-affinity-vm.js';
+import { sessionUpgradeState, type SessionUpgradeState } from './session-upgrade-state-vm.js';
 
 export type ReportedOutcome = 'done' | 'partial' | 'blocked' | 'failed';
 
@@ -247,6 +248,11 @@ export interface SessionCardViewProps {
   sessionStatus: string;
   awaitingInput?: boolean | undefined;
   awaitingInputSource?: string | undefined;
+  /**
+   * The upgrade state and `reconnecting` of a running session, shown beside
+   * its status; `null` when there is nothing to show.
+   */
+  upgradeState?: SessionUpgradeState | null | undefined;
   /** The session's priority; the card shows a chip for every level but normal. */
   priority?: SessionPriority | undefined;
   /** The prompt-cache estimate; the card shows it while the agent is stopped. */
@@ -624,6 +630,10 @@ export class SessionCardVM {
       sessionStatus: this.sessionStatus,
       awaitingInput: this.config.session.awaiting_input,
       awaitingInputSource: this.config.session.awaiting_input_source,
+      upgradeState: sessionUpgradeState({
+        ...this.config.session,
+        status: this.sessionStatus,
+      }),
       priority: this.config.session.priority,
       cacheWarmth: this.config.session.cacheWarmth,
       failureReason: this.config.session.failure_reason,

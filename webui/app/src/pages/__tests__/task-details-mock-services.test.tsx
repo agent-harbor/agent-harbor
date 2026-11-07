@@ -28,6 +28,7 @@ import {
 import { createTaskDetailsPageVM } from '../task-details/task-details-page-vm';
 import { TaskDetailsPageView } from '../task-details/TaskDetailsPageView';
 import type { TaskDetailsFixture } from '../../stories/pages/task-details-mock-services';
+import type { SessionEvent } from '~/lib/api';
 
 const networkCalls: string[] = [];
 
@@ -118,5 +119,108 @@ describe('TaskDetailsPageView over fake services', () => {
       .filter(text => text.includes('is not provided by this fixture'));
     expect(unanswered).toEqual([]);
     errors.mockRestore();
+  });
+
+  // Live Upgrades § Display: the session page shows the upgrade state the
+  // session list shows, as a badge in its header.
+  it('the_header_shows_a_running_sessions_upgrade_state', async () => {
+    const fixture = defaultTaskDetailsFixture();
+    renderPage({
+      ...fixture,
+      session: {
+        ...fixture.session,
+        status: 'running',
+        agent: { ...fixture.session.agent, version: '2.1.312' },
+        agent_upgrade_pending: true,
+        reconnecting: true,
+      },
+    });
+    await screen.findByTestId('task-details');
+
+    const header = screen.getByTestId('task-details-header');
+    await waitFor(() =>
+      expect(within(header).getByTestId('session-upgrade-state').textContent).toBe(
+        'pending agent 2.1.312→?',
+      ),
+    );
+    expect(within(header).getByTestId('session-reconnecting')).toBeTruthy();
+  });
+
+  // On a task's route, and on a session's own route (a session with no task,
+  // such as one another machine's daemon registered), whose first read the
+  // page reuses.
+  it.each(['task', 'standalone session'])(
+    'the_header_drops_reconnecting_once_the_recorder_is_back (%s route)',
+    async route => {
+      const base = defaultTaskDetailsFixture();
+      const fixture: TaskDetailsFixture =
+        route === 'task'
+          ? base
+          : {
+              ...base,
+              taskId: base.session.id,
+              sessions: { ...base.sessions, total: 0, sessions: [] },
+            };
+      await dropsReconnectingOnceTheRecorderIsBack(fixture);
+    },
+    15_000,
+  );
+
+  async function dropsReconnectingOnceTheRecorderIsBack(fixture: TaskDetailsFixture) {
+    fixture.session = { ...fixture.session, status: 'running', reconnecting: true };
+    renderPage(fixture);
+    await screen.findByTestId('task-details');
+    const header = screen.getByTestId('task-details-header');
+    await waitFor(() => expect(within(header).getByTestId('session-reconnecting')).toBeTruthy());
+
+    // The recorder reconnected: the next read of the session says so.
+    fixture.session = { ...fixture.session, reconnecting: false };
+    await waitFor(() => expect(within(header).queryByTestId('session-reconnecting')).toBeNull(), {
+      timeout: 10_000,
+    });
+  }
+
+  it('the_header_drops_the_upgrade_state_once_the_session_ends', async () => {
+    const fixture = defaultTaskDetailsFixture();
+    const marked = { ...fixture.session, status: 'running' as const, runner_behind: true };
+
+    // Still running: the badge shows.
+    renderPage({ ...fixture, session: marked });
+    await screen.findByTestId('task-details');
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId('task-details-header')).getByTestId('session-upgrade-state')
+          .textContent,
+      ).toBe('runner behind'),
+    );
+    cleanup();
+
+    // The same session, whose stream then reports its end.
+    renderPage({
+      ...fixture,
+      session: marked,
+      events: [
+        ...fixture.events,
+        {
+          type: 'status',
+          sessionId: fixture.session.id,
+          status: 'completed',
+          ts: new Date().toISOString(),
+        } as SessionEvent,
+      ],
+    });
+    await screen.findByTestId('task-details');
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId('task-details-header')).queryByTestId('session-upgrade-state'),
+      ).toBeNull(),
+    );
+  });
+
+  it('the_header_shows_no_upgrade_state_for_an_unmarked_session', async () => {
+    renderPage();
+    await screen.findByTestId('task-details');
+    expect(screen.queryByTestId('session-upgrade-state')).toBeNull();
+    expect(screen.queryByTestId('session-reconnecting')).toBeNull();
   });
 });
