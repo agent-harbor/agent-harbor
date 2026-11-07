@@ -1556,6 +1556,7 @@ async fn a_refused_configured_credential_falls_back_to_the_enrollments_token() {
                             source: EnrollmentSource::default(),
                             remint_attempts: 0,
                             remints_succeeded: 0,
+                            ..Default::default()
                         }],
                     },
                     Ok(ControlRequest::ImportToken { name }) => {

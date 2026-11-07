@@ -607,7 +607,15 @@ load-bearing in exactly three places:
 `ah enroll install --remote-server <url>` against a server that already has an
 `auto` row **promotes** that row to `operator` in place, keeping the existing
 SVID. This is the escape hatch for a user who wants their machine to stay
-enrolled on terms they control rather than the daemon's.
+enrolled on terms they control rather than the daemon's. The same holds for
+`ah login --bootstrap-token[-file]` against that server, which writes the
+same operator row ([CLI/login.md](CLI/login.md)). A bootstrap token given with a
+promotion is not used when the `auto` row already holds an SVID, and
+`--api-key-file` mints none then: the row's staged bootstrap payload names the
+executor the SVID was issued to, and replacing it with the token's would make
+the `Hello` claim another executor.
+The per-user daemon is told to drop the row's connection loop, and
+`ah server enrollment-agent` takes it over.
 
 #### 2.4.5 Authorization: self-enrolling your own machine is not an admin action
 

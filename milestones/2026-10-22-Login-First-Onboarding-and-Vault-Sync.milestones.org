@@ -521,10 +521,10 @@
    unattended.
 
 *** Deliverables
-    - [ ] ah login takes the unattended forms: --bootstrap-token[-file], the identity-provider options, --fleet-url, --unless-enrolled; a bootstrap token against a hub with an automatic enrollment promotes it, as ah enroll install does.
+    - [ ] ah login takes the unattended forms: --bootstrap-token[-file], the identity-provider options, --fleet-url, --unless-enrolled; a bootstrap token against a hub with an automatic enrollment promotes it, as ah enroll install does. In the unattended form --api-key-file mints the bootstrap token, as ah enroll install --api-key-file does; alone it stays the OSS sign-in.
     - [ ] ah login list, status, pause, resume, set-default, reload and share --team manage enrollments; ah logout --enrollment <NAME> removes an operator enrollment and wipes its identity; ah login service controls the enrollment service unit, gated by the ah-enroll-admin group.
     - [ ] ah login status reports each enrollment's dialed address, connection attempt and identity expiry, and answers automatic enrollments from the daemon that owns them.
-    - [ ] The NixOS ah-enrollment-daemon module and its fleet test use ah login.
+    - [ ] The NixOS ah-enrollment-daemon module and its fleet test use ah login (both bootstrapTokenFile and apiKeyFile enrollments).
     - [ ] Remove ah enroll; update CLI/login.md, CLI/server.md, Executor-Enrollment.md and every spec, doc and test that names it (about 111 occurrences in 16 specs).
 
 *** Spec Changes
@@ -537,6 +537,9 @@
 *** Verification
     - test_name: test_login_m6_an_unattended_bootstrap_token_enrolls_the_host
       description: ah login --bootstrap-token-file enrolls a host with no interactive sign-in, and a second run with --unless-enrolled changes nothing.
+      status: pending
+    - test_name: test_login_m6_an_api_key_file_enrolls_the_host
+      description: ah login --api-key-file in the unattended form mints a bootstrap token against a real hub, records the minted fleet URL, connects, and a second run with --unless-enrolled keeps the identity; test_login_m6_api_key_* (enroll_install_api_key) pin that an enrolled host makes no mint request and a refused mint writes nothing.
       status: pending
     - test_name: test_login_m6_an_enrollment_outlives_the_sign_in
       description: An operator enrollment (ah login --bootstrap-token-file, including one promoted from an automatic row) stays connected after ah logout of the user's session, and ah logout --enrollment removes it.

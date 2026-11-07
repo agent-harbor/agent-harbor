@@ -11,14 +11,27 @@
 //! bootstrap token at install time instead of being handed one that has
 //! expired by the time its unit starts.
 //!
+//! The unattended form of `ah login` (Login-First-Onboarding M6;
+//! CLI/login.md § Unattended enrollment and enrollment management) takes the
+//! same `--api-key-file` and runs the same install, so every scenario here
+//! runs through both commands.
+//!
 //! The server is a `wiremock` stand-in for
 //! `POST /api/v1/executors/bootstrap-token`, answering in the shape of
 //! `MintBootstrapTokenResponse`; the redemption itself is the daemon's and is
 //! covered by the bootstrap-token-file tests (`oss_hub_durable_identity_m3`).
+//! The stand-in is what makes the properties here observable: it counts the
+//! mint requests (an enrolled host must make none) and checks the
+//! `Authorization` header of each, and it can refuse a mint with a chosen
+//! reason. A real hub exposes neither. The end-to-end path through a real hub
+//! — mint, the minted fleet URL, redemption and connection — is
+//! `login_enroll_m6::test_login_m6_an_api_key_file_enrolls_the_host`.
 //!
 //! Tests:
 //! - `api_key_install_mints_once_and_later_runs_keep_the_identity`
 //! - `api_key_install_reports_a_refused_mint_and_writes_nothing`
+//! - `test_login_m6_api_key_mints_once_and_later_runs_keep_the_identity`
+//! - `test_login_m6_api_key_reports_a_refused_mint_and_writes_nothing`
 
 #![allow(clippy::disallowed_methods)] // Tests print the log path on failure.
 
@@ -102,6 +115,15 @@ fn bootstrap_token(vm_id: &str) -> String {
     format!("{header}.{payload}.test-signature")
 }
 
+/// The command an install runs through.
+#[derive(Clone, Copy, Debug)]
+enum Form {
+    /// `ah enroll install --remote-server <URL> --name hub …`.
+    EnrollInstall,
+    /// `ah login --server <URL> --enrollment hub …`, the unattended form.
+    Login,
+}
+
 /// The isolated host one test enrolls: its state directory, a control socket
 /// no daemon listens on, and the API key file.
 struct Host {
@@ -129,20 +151,37 @@ impl Host {
         }
     }
 
-    /// Run `ah enroll install --api-key-file … --unless-enrolled` against
-    /// `server`, with the process's tracing at `trace` into `ah_log`.
-    fn install(&self, server: &str, ah_log: &Path, log: &mut TestLog) -> Output {
-        let output = Command::new(ah_bin())
-            .arg("--log-file")
-            .arg(ah_log)
-            .args(["--log-level", "trace"])
-            .arg("enroll")
-            .arg("--state-dir")
-            .arg(&self.state_dir)
-            .arg("--control-socket")
-            .arg(&self.control_socket)
-            .args(["install", "--remote-server", server])
-            .args(["--name", "hub", "--identity-provider", "spiffe"])
+    /// Run `ah enroll install --api-key-file … --unless-enrolled` (or the
+    /// `ah login` equivalent, per `form`) against `server`, with the process's
+    /// tracing at `trace` into `ah_log`.
+    fn install(&self, form: Form, server: &str, ah_log: &Path, log: &mut TestLog) -> Output {
+        let mut command = Command::new(ah_bin());
+        command.arg("--log-file").arg(ah_log).args(["--log-level", "trace"]);
+        match form {
+            Form::EnrollInstall => {
+                command
+                    .arg("enroll")
+                    .arg("--state-dir")
+                    .arg(&self.state_dir)
+                    .arg("--control-socket")
+                    .arg(&self.control_socket)
+                    .args(["install", "--remote-server", server])
+                    .args(["--name", "hub"]);
+            }
+            Form::Login => {
+                command
+                    .arg("login")
+                    .arg("--state-dir")
+                    .arg(&self.state_dir)
+                    .arg("--control-socket")
+                    .arg(&self.control_socket)
+                    .args(["--server", server])
+                    .args(["--enrollment", "hub"]);
+            }
+        }
+        log.record(format!("form={form:?}"));
+        let output = command
+            .args(["--identity-provider", "spiffe"])
             .arg("--unless-enrolled")
             .arg("--api-key-file")
             .arg(&self.key_file)
@@ -152,7 +191,7 @@ impl Host {
             .env_remove("AH_API_KEY")
             .stdin(Stdio::null())
             .output()
-            .expect("run ah enroll install");
+            .expect("run ah");
         log.record(format!(
             "status={:?}\nstdout={}\nstderr={}",
             output.status,
@@ -168,6 +207,22 @@ impl Host {
 
     fn bootstrap_payload(&self) -> PathBuf {
         self.state_dir.join("hub").join("bootstrap.json")
+    }
+
+    /// Whether any sign-in session was written under this host's home. The
+    /// unattended form of `ah login` signs nobody in.
+    fn has_session_file(&self) -> bool {
+        fn walk(dir: &Path) -> bool {
+            std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
+                let path = entry.path();
+                if path.is_dir() {
+                    walk(&path)
+                } else {
+                    path.file_name().is_some_and(|name| name == "session.json")
+                }
+            })
+        }
+        walk(&self.home)
     }
 }
 
@@ -193,7 +248,26 @@ fn assert_no_secret_leaks(output: &Output, ah_log: &Path, secrets: &[&str]) {
 /// fleet URL. Enrolled: a second run makes no mint request at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_key_install_mints_once_and_later_runs_keep_the_identity() {
-    let mut log = TestLog::new("api_key_install_mints_once_and_later_runs_keep_the_identity");
+    mints_once_and_later_runs_keep_the_identity(
+        Form::EnrollInstall,
+        "api_key_install_mints_once_and_later_runs_keep_the_identity",
+    )
+    .await;
+}
+
+/// The same, through the unattended form of `ah login`, which also signs
+/// nobody in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_login_m6_api_key_mints_once_and_later_runs_keep_the_identity() {
+    mints_once_and_later_runs_keep_the_identity(
+        Form::Login,
+        "test_login_m6_api_key_mints_once_and_later_runs_keep_the_identity",
+    )
+    .await;
+}
+
+async fn mints_once_and_later_runs_keep_the_identity(form: Form, test_name: &str) {
+    let mut log = TestLog::new(test_name);
     let host = Host::new();
     let token = bootstrap_token("org-example/edge-1");
     let server = MockServer::start().await;
@@ -213,7 +287,7 @@ async fn api_key_install_mints_once_and_later_runs_keep_the_identity() {
         .await;
 
     let ah_log = log.companion("first.ah.log");
-    let output = host.install(&server.uri(), &ah_log, &mut log);
+    let output = host.install(form, &server.uri(), &ah_log, &mut log);
     assert!(output.status.success(), "the first install must enroll");
     assert_no_secret_leaks(&output, &ah_log, &[API_KEY, &token]);
 
@@ -261,7 +335,7 @@ async fn api_key_install_mints_once_and_later_runs_keep_the_identity() {
     std::fs::write(identity.join("key.pem"), "key").unwrap();
 
     let ah_log = log.companion("second.ah.log");
-    let output = host.install(&server.uri(), &ah_log, &mut log);
+    let output = host.install(form, &server.uri(), &ah_log, &mut log);
     assert!(output.status.success(), "a later install must succeed");
     assert!(
         String::from_utf8_lossy(&output.stdout).contains("already holds an identity"),
@@ -274,6 +348,10 @@ async fn api_key_install_mints_once_and_later_runs_keep_the_identity() {
         1,
         "an enrolled host makes no mint request on a later start"
     );
+    assert!(
+        !host.has_session_file(),
+        "an unattended install signs nobody in"
+    );
 }
 
 /// A mint the server refuses fails the install with a message naming the
@@ -281,7 +359,25 @@ async fn api_key_install_mints_once_and_later_runs_keep_the_identity() {
 /// half-written enrollment behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_key_install_reports_a_refused_mint_and_writes_nothing() {
-    let mut log = TestLog::new("api_key_install_reports_a_refused_mint_and_writes_nothing");
+    reports_a_refused_mint_and_writes_nothing(
+        Form::EnrollInstall,
+        "api_key_install_reports_a_refused_mint_and_writes_nothing",
+    )
+    .await;
+}
+
+/// The same, through the unattended form of `ah login`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_login_m6_api_key_reports_a_refused_mint_and_writes_nothing() {
+    reports_a_refused_mint_and_writes_nothing(
+        Form::Login,
+        "test_login_m6_api_key_reports_a_refused_mint_and_writes_nothing",
+    )
+    .await;
+}
+
+async fn reports_a_refused_mint_and_writes_nothing(form: Form, test_name: &str) {
+    let mut log = TestLog::new(test_name);
     let host = Host::new();
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -296,7 +392,7 @@ async fn api_key_install_reports_a_refused_mint_and_writes_nothing() {
         .await;
 
     let ah_log = log.companion("ah.log");
-    let output = host.install(&server.uri(), &ah_log, &mut log);
+    let output = host.install(form, &server.uri(), &ah_log, &mut log);
     assert!(
         !output.status.success(),
         "a refused mint must fail the install"
@@ -319,4 +415,5 @@ async fn api_key_install_reports_a_refused_mint_and_writes_nothing() {
         !host.bootstrap_payload().exists(),
         "a failed mint stages no token"
     );
+    assert!(!host.has_session_file(), "a failed mint signs nobody in");
 }
