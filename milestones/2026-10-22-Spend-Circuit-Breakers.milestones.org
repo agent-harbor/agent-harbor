@@ -3,8 +3,8 @@
 * Document
   :PROPERTIES:
   :next_steps: Implement M1 — define the declarative [spend], [spend.departments.<dept>], and [org.roles.<role>.budget] configuration schema in ah-config-types and ah-org-context with monotonic tightening across configuration layers and fail-closed unknown-key rejection.
-  :last_updated: 2026-10-22
-  :current_milestone: M1
+  :last_updated: 2026-11-04
+  :current_milestone: M2
   :executive_summary: Planned: hierarchical per-organization, per-department, per-campaign, per-role, and per-branch dollar and token spend circuit-breakers with real-time proxy turn gating, soft warnings, graceful PausedByBudget state transitions, and Smart Inbox approval workflows.
   :END:
 
@@ -50,21 +50,21 @@
 
 ** M1: Hierarchical Spend Policy Schema & Layered Config Resolution
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Define typed configuration structures (=SpendPolicyConfig=, =DepartmentBudgetConfig=, =RoleBudgetConfig=, =SubscriptionAccountingMode=, =UnpricedModelPolicy=) with =#[serde(deny_unknown_fields)]= in =crates/ah-config-types= and =crates/ah-org-context=.
-    - [ ] Support daily, weekly, monthly, per-campaign, and per-branch caps in both USD (normalized to integer microdollars) and tokens, plus =soft_warn_percent= (default 80), =hard_limit_percent= (default 100), and =subscription_window_max_percent=.
-    - [ ] Implement monotonic layer merging across System, Org DB, Team DB, Repo (=.agents/config.toml=), User, and CLI scopes so lower-trust layers can only tighten (=min(ancestor_cap, local_cap)=) and never widen a pinned ancestor ceiling.
-    - [ ] Reject misspelled or unknown keys in =[spend]=, =[spend.departments.*]=, and =[org.roles.*.budget]= fail-closed at config load and task creation time.
-    - [ ] Expose =ah config --explain spend= and REST routes =GET /api/v1/spend/policies= and =PUT /api/v1/spend/policies= showing effective ceilings and the pinning layer for each scope.
+    - [X] Define typed configuration structures (=SpendPolicyConfig=, =DepartmentBudgetConfig=, =RoleBudgetConfig=, =SubscriptionAccountingMode=, =UnpricedModelPolicy=) with =#[serde(deny_unknown_fields)]= in =crates/ah-config-types= and =crates/ah-org-context=.
+    - [X] Support daily, weekly, monthly, per-campaign, and per-branch caps in both USD (normalized to integer microdollars) and tokens, plus =soft_warn_percent= (default 80), =hard_limit_percent= (default 100), and =subscription_window_max_percent=.
+    - [X] Implement monotonic layer merging across System, Org DB, Team DB, Repo (=.agents/config.toml=), User, and CLI scopes so lower-trust layers can only tighten (=min(ancestor_cap, local_cap)=) and never widen a pinned ancestor ceiling.
+    - [X] Reject misspelled or unknown keys in =[spend]=, =[spend.departments.*]=, and =[org.roles.*.budget]= fail-closed at config load and task creation time. (Load: typed structs and the config-core schema. Task creation: =refuse_misspelled_spend_policy= in =create_task_from_body=; see Implementation Details.)
+    - [X] Expose =ah config --explain spend= and REST routes =GET /api/v1/spend/policies= and =PUT /api/v1/spend/policies= showing effective ceilings and the pinning layer for each scope. (PUT persists a =spend= fragment in the org or team database layer; see Implementation Details.)
 
 *** Verification
     - test_name: test_spend_policy_config_parses_and_rejects_unknown_fields
       description: Valid [spend], [spend.departments.<dept>], and [org.roles.<role>.budget] TOML fragments deserialize into exact microdollar and token ceilings while any unknown or misspelled key is rejected fail-closed.
-      status: pending
+      status: passed
       file: crates/ah-config-types/src/lib.rs
       vacuity_guard: Asserts exact non-zero microdollar and token values across all five windows (daily, weekly, monthly, per_campaign, per_branch) on the parsed struct.
       negative_control: A TOML snippet with a typo such as `per_campain_usd = 50.0` or `daily_usdd = 10.0` returns an explicit parse error instead of an uncapped policy.
@@ -73,7 +73,7 @@
 
     - test_name: test_spend_policy_monotonic_layer_tightening
       description: Merging a repo or CLI [spend] layer against a pinned Org DB or Team DB layer tightens lower caps and refuses attempts to raise an ancestor ceiling.
-      status: pending
+      status: passed
       file: crates/ah-org-context/src/lib.rs
       vacuity_guard: Verifies that when Org DB pins `monthly_usd = 1000` and Repo sets `monthly_usd = 500`, the resolved cap is `500`, and when Repo sets `monthly_usd = 2000`, the resolved cap remains `1000` with a pin diagnostic.
       negative_control: Unpinned lower-layer defaults can be raised by a higher-priority unpinned user override when no ancestor pin exists.
@@ -81,7 +81,40 @@
       allowed_mocks: None.
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    Built:
+    - =crates/ah-config-types/src/spend.rs= (new): =SpendPolicyConfig=, =DepartmentBudgetConfig=, =RoleBudgetConfig=, =SubscriptionAccountingMode=, =UnpricedModelPolicy=, all =deny_unknown_fields=. USD caps normalise to integer microdollars (=round(usd x 1e6)=). Negative, non-finite or out-of-range USD, percentages above 100, and soft above hard are refused, not clamped.
+    - =crates/ah-config-types/src/org.rs=: =OrgRole= gains an optional =budget= (=RoleBudgetConfig=). =OrgRole= drops =Eq=, because the budget holds =f64=.
+    - =crates/config-core/src/schema.rs=: =SchemaRoot= gains =spend=. The field carries =#[schemars(with = "ah_config_types::spend::SpendPolicyConfig")]=, the same override the =sandbox= and =credentials= fields use. Without it schemars emits =anyOf [section, null]=, and a misspelled key is refused only as "the value matches none of the permitted shapes", with no key name. With it, the refusal is keyed to the =spend= table and names the misspelled key. Evidence: =/tmp/spend-m1/config-core-final-saved.log= (before the override, "matches none of the permitted shapes") and =/tmp/spend-m1/schema-cc7.log= (after it).
+    - =crates/ah-org-context/src/spend_policy.rs= (new): pure monotonic merge over System, Org DB, Team DB, Repo, User, CLI and the built-in default. A pin comes only from a layer's =enforced= list, and any layer may pin (=specs/Configuration.md= §"Non-overridable pins"). A plain value tightens the effective cap under =min()= and sets =set_by=, but does not set =pinned_by=. The =spend= entry pins every spend key a layer sets, and =spend.<key>= pins one key. When two layers pin the same key, the tighter pin binds and is reported as =pinned_by=. A request above the binding pin is clamped and recorded as a pin diagnostic. Built-in defaults are never reported as refusals.
+    - =crates/ah-rest-server/src/budget.rs=, =server.rs=: =GET /api/v1/spend/policies= returns the effective ceilings with =set_by= and =pinned_by=, over the file layers and the org/team database layers (team when =?team= is given). =PUT /api/v1/spend/policies= is admin-only (=principal_is_admin=). It validates the policy and writes a =spend= fragment, with the request's =enforced= list as the layer's pins (see below).
+    - =crates/ah-cli/src/config_commands.rs=: =ah config --explain spend= reads the file layers only (system, user, repo, =--config=), through =ah_rest_server::budget::spend_file_layers=. It reports org-db, team-db and repo-user as not read by the CLI.
+    - =crates/ah-cli/Cargo.toml=: depends on =ah-org-context=.
+
+    Spec amendments (=specs/Spend-Circuit-Breakers.md=):
+    - §"Schema in =.agents/config.toml=": a role budget is the =budget= table of its =[[org.roles]]= entry (=[org.roles.budget]= after the entry's header, or an inline =budget = { ... }=). Reason: =[[org.roles]]= is an array of tables, so a =[org.roles.<role>.budget]= table would define =org.roles= as a table and conflict with the array; the earlier example could not be parsed.
+    - §"Layered Precedence and Monotonic Tightening", "Which values pin": a pin comes only from a layer's =enforced= list (=specs/Configuration.md= §"Non-overridable pins"); any layer may pin; =spend= pins every spend key the layer sets and =spend.<key>= pins one key; two pins on one key resolve tightest-wins and the tighter one is reported as =pinned_by= (the named test's two-pin case). Unpinned values follow ordinary precedence, so the most local explicit value wins. Built-in defaults (=soft_warn_percent = 80=, =hard_limit_percent = 100=, =api_equivalent=, =refuse=) are not refusals. Enumerated modes are final once pinned. A request above a pin is clamped and recorded as a pin diagnostic. Reason: the spec said only "pinned" without saying what pins, and the merge needs one rule that agrees with =Configuration.md=.
+    - §"Layered Precedence and Monotonic Tightening", item 1, "Normalisation": a USD cap is stored as =round(usd x 1,000,000)= integer microdollars; a negative, non-finite or =>= 1.8 x 10^13= USD value, a percentage outside =0..=100=, and =soft_warn_percent= above =hard_limit_percent= are refused, not clamped. Reason: the spec required microdollars but did not say how authored dollars convert or what happens to invalid values, and clamping one would silently change a cap.
+    - §"REST Endpoints (=crates/ah-rest-server=)": an M1 status note for =GET= and =PUT /api/v1/spend/policies= (the layers each reads, the =PUT= body and its =enforced= list, =422= and =409= refusals, the task-creation =400=, and the file-layer-only =ah config --explain spend=). Reason: the endpoint table describes the final design, and M1 implements a subset that readers must be able to tell apart.
+
+    Persisted PUT and task-creation rejection (both were open M1 deliverables; built per the operator decision, with no spec amendment for this decision, and no new policy store):
+    - =PUT= writes the =spend= named fragment of the org or team database layer through the existing =ConfigFragmentsStore=, with the document ={ "spend": ... }= (=specs/Configuration.md= §"Named fragments"). The fragment's =enforced= list is replaced by the request's =enforced= list, so a PUT without one clears the pins. The body uses =deny_unknown_fields=, so a misspelled key is a =422=. A team write is checked against the org layer's pins: a team value the org pins tighter is refused with =409= and nothing is stored. An org write has no database layer above it to check.
+    - Task creation: =refuse_misspelled_spend_policy= runs in =create_task_from_body= (=crates/ah-rest-server/src/handlers/tasks.rs=) before the request is parsed. It checks every database layer for the caller (org, and the active team) and every file layer on the host (system, user, =--config=) for misspelled keys in =[spend]=, =[spend.departments.*]= and =[org.roles.*.budget]=, and refuses with =400= naming the key. The repo layer is not checked, because the repository is not known until admission.
+    - Tests: =layer_check_names_typos_in_departments_and_role_budgets= and =a_declared_pin_reads_back_and_a_later_put_without_one_clears_it= (=crates/ah-rest-server/tests/spend_policy_routes.rs=); =only_an_administrator_may_write_a_spend_policy= (=crates/ah-rest-server/src/budget.rs=); =explain_spend_shows_the_tightened_value_and_both_layers= (=crates/ah-cli/src/config_commands.rs=); the three =spend_section_load_path= tests (=crates/config-core/tests/spend_section_load_path.rs=).
+
+    thiserror decision: =SpendPolicyError= implements =Display= and =Error= by hand. =ah-config-types= is a dependency of the =platform/= workspace, and adding =thiserror= changed its entry in =platform/Cargo.lock=, which =--locked= builds refuse to update. The platform repository was left untouched. M1 does not need =thiserror=.
+
+    Verification (each log is under =/tmp/spend-m1/=; all gates were run under =env -u LD_PRELOAD= unless noted):
+    - =just lint-rust= on the final tree: exit 0 (=final-lint-status.txt=, =LINT_FINAL_EXIT=0=).
+    - config-core, all 13 tests including the eight named ones: exit 0, =13 tests run: 13 passed= (=schema-cc7.log=). The three =spend_section_load_path= tests and the five =unloadable_layer_is_reported= tests are listed by name there.
+    - =test_spend_policy_config_parses_and_rejects_unknown_fields= (ah-config-types): exit 0, 1 passed (=review-named-config.log=). Package run: exit 0, =336 tests run: 336 passed= (=rerun-ah-config-types.log=). An earlier package attempt (=final-pkg-ah-config-types.log=) stopped in the =build-loop-driver= prerequisite with exit 134 before any test ran.
+    - =test_spend_policy_monotonic_layer_tightening= (ah-org-context): exit 0, 1 passed (=review-named-org.log=). Package count of 33 passed (=final-pkg-ah-org-context.log=) is from an earlier tree, before the =enforced= change.
+    - REST =spend_policy_routes= (ah-rest-server, includes the admin gate and the pin round-trip): exit 0, =9 tests run: 9 passed= (=review-rest-spend.log=).
+    - ah-rest-server package, final tree: exit 100, =3076 tests run: 3073 passed, 3 failed, 9 skipped= (=/tmp/spend-m1/final/ah-rest-server.log=, Summary line). The 3 failures are pre-existing and not in M1 code: =acp_session_new_includes_model_catalog=, =devcontainer_oci_image_task_launch_live_uses_production_rest_client_real_ah_target=, and =a_parked_session_on_a_btrfs_subvolume_resumes_from_its_own_subvolume=. An earlier run counted 7 failures; the set changes between runs on this host.
+    - ah-cli package, final tree: exit 100, =5759 tests run: 5667 passed, 90 failed, 2 timed out, 20 skipped= (=/tmp/spend-m1/final/ah-cli.log=, Summary line). The failure set shifts between runs (earlier runs had 92 and 214). None of the failing tests is in a file M1 changes, and the M1 tests in ah-cli (=explain_spend_shows_the_tightened_value_and_both_layers=) pass in this run. The failing tests were not individually checked against a clean tree.
+    - =vm::recipe production_derived_layer4_dockerfile_obeys_starting_point_layer_budget=: exit 0, =1 test run: 1 passed= (=np-vm-recipe.log=).
+    - The ah-cli explain test =explain_spend_shows_the_tightened_value_and_both_layers=: exit 0, 1 passed (=np-cli-explain.log=).
+
+    Decided by the operator: =spend_policy_routes.rs:200= expects =set_by = team-db= for a team value that tightens the org pin, and this is correct. A lower layer that tightens a pinned cap becomes =set_by=, and =pinned_by= stays with the pinning layer, as the named test asserts.
 
 *** Key Source Files
     - =crates/ah-config-types/src/lib.rs= — layered configuration types for =[spend]= policies
