@@ -52,6 +52,7 @@ pub mod secret_shielding;
 pub mod server;
 pub mod session_trust;
 pub mod sharing;
+pub mod spend;
 pub mod starting_point;
 pub mod sudo;
 pub mod ui;
@@ -288,5 +289,165 @@ allowed-accounts = ["work"]
             log.record(&error);
             assert!(error.to_string().contains("unknown variant"), "{error}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::org::OrgConfig;
+    use super::spend::{SpendPolicyConfig, SubscriptionAccountingMode, UnpricedModelPolicy};
+
+    /// The `[spend]` fragment from `specs/Spend-Circuit-Breakers.md` (all five
+    /// windows, both units, thresholds, and one department), plus the
+    /// `[org.roles]` budget shape. Pure TOML parsing: no mocks.
+    const VALID: &str = r#"
+[spend]
+daily_usd = 150.00
+weekly_usd = 600.00
+monthly_usd = 2000.00
+daily_tokens = 25_000_000
+weekly_tokens = 100_000_000
+monthly_tokens = 400_000_000
+per_campaign_usd = 50.00
+per_campaign_tokens = 8_000_000
+per_branch_usd = 15.00
+per_branch_tokens = 2_500_000
+soft_warn_percent = 80
+hard_limit_percent = 100
+subscription_accounting = "both"
+subscription_window_max_percent = 90
+unpriced_model_policy = "refuse"
+
+[spend.departments.platform-engineering]
+daily_usd = 100.00
+monthly_usd = 1200.00
+per_campaign_usd = 40.00
+soft_warn_percent = 75
+"#;
+
+    const ROLE_VALID: &str = r#"
+[[org.roles]]
+id = "implementer"
+grants = ["*"]
+
+[org.roles.budget]
+daily_usd = 80.00
+per_campaign_usd = 25.00
+per_branch_usd = 10.00
+per_branch_tokens = 2_000_000
+soft_warn_percent = 80
+"#;
+
+    fn parse_spend(toml_str: &str) -> Result<SpendPolicyConfig, toml::de::Error> {
+        #[derive(serde::Deserialize)]
+        struct Root {
+            spend: SpendPolicyConfig,
+        }
+        toml::from_str::<Root>(toml_str).map(|root| root.spend)
+    }
+
+    fn parse_org(toml_str: &str) -> Result<OrgConfig, toml::de::Error> {
+        #[derive(serde::Deserialize)]
+        struct Root {
+            org: OrgConfig,
+        }
+        toml::from_str::<Root>(toml_str).map(|root| root.org)
+    }
+
+    #[test]
+    fn test_spend_policy_config_parses_and_rejects_unknown_fields() {
+        // Vacuity guard: exact microdollar and token ceilings for all five windows.
+        let spend = parse_spend(VALID).expect("valid [spend] fragment must parse");
+        let ceilings = spend.ceilings().expect("valid caps must normalise");
+        assert_eq!(ceilings.daily.usd_microdollars, Some(150_000_000));
+        assert_eq!(ceilings.daily.tokens, Some(25_000_000));
+        assert_eq!(ceilings.weekly.usd_microdollars, Some(600_000_000));
+        assert_eq!(ceilings.weekly.tokens, Some(100_000_000));
+        assert_eq!(ceilings.monthly.usd_microdollars, Some(2_000_000_000));
+        assert_eq!(ceilings.monthly.tokens, Some(400_000_000));
+        assert_eq!(ceilings.per_campaign.usd_microdollars, Some(50_000_000));
+        assert_eq!(ceilings.per_campaign.tokens, Some(8_000_000));
+        assert_eq!(ceilings.per_branch.usd_microdollars, Some(15_000_000));
+        assert_eq!(ceilings.per_branch.tokens, Some(2_500_000));
+        assert_eq!(ceilings.soft_warn_percent, Some(80));
+        assert_eq!(ceilings.hard_limit_percent, Some(100));
+        assert_eq!(ceilings.subscription_window_max_percent, Some(90));
+        assert_eq!(
+            ceilings.subscription_accounting,
+            Some(SubscriptionAccountingMode::Both)
+        );
+        assert_eq!(
+            ceilings.unpriced_model_policy,
+            Some(UnpricedModelPolicy::Refuse)
+        );
+
+        let dept = spend.departments.get("platform-engineering").expect("department parsed");
+        let dept = dept.ceilings().expect("department caps must normalise");
+        assert_eq!(dept.daily.usd_microdollars, Some(100_000_000));
+        assert_eq!(dept.monthly.usd_microdollars, Some(1_200_000_000));
+        assert_eq!(dept.per_campaign.usd_microdollars, Some(40_000_000));
+        assert_eq!(dept.soft_warn_percent, Some(75));
+        assert_eq!(
+            dept.hard_limit_percent, None,
+            "an unset key stays unset, not defaulted"
+        );
+
+        let org = parse_org(ROLE_VALID).expect("valid [org.roles.budget] must parse");
+        let budget = org.roles[0].budget.as_ref().expect("role budget parsed");
+        let role = budget.ceilings().expect("role caps must normalise");
+        assert_eq!(role.daily.usd_microdollars, Some(80_000_000));
+        assert_eq!(role.per_campaign.usd_microdollars, Some(25_000_000));
+        assert_eq!(role.per_branch.usd_microdollars, Some(10_000_000));
+        assert_eq!(role.per_branch.tokens, Some(2_000_000));
+        assert_eq!(role.soft_warn_percent, Some(80));
+
+        // Negative controls: misspelled keys are parse errors, not uncapped policies.
+        let typo = parse_spend("[spend]\nper_campain_usd = 50.0\n")
+            .expect_err("`per_campain_usd` must be rejected");
+        assert!(
+            typo.to_string().contains("per_campain_usd"),
+            "error names the key: {typo}"
+        );
+
+        let typo =
+            parse_spend("[spend]\ndaily_usdd = 10.0\n").expect_err("`daily_usdd` must be rejected");
+        assert!(
+            typo.to_string().contains("daily_usdd"),
+            "error names the key: {typo}"
+        );
+
+        let typo = parse_spend("[spend.departments.security-research]\nper_campaign_usdd = 30.0\n")
+            .expect_err("a misspelled department key must be rejected");
+        assert!(
+            typo.to_string().contains("per_campaign_usdd"),
+            "error names the key: {typo}"
+        );
+
+        let typo = parse_org(
+            "[[org.roles]]\nid = \"implementer\"\n\n[org.roles.budget]\ndaily_usdd = 1.0\n",
+        )
+        .expect_err("a misspelled role-budget key must be rejected");
+        assert!(
+            typo.to_string().contains("daily_usdd"),
+            "error names the key: {typo}"
+        );
+
+        // Value-level refusals: negative, non-finite, out-of-range, and inverted thresholds.
+        let negative = parse_spend("[spend]\ndaily_usd = -1.0\n").unwrap();
+        assert!(
+            negative.ceilings().is_err(),
+            "a negative USD cap must not normalise"
+        );
+        let inverted =
+            parse_spend("[spend]\nsoft_warn_percent = 95\nhard_limit_percent = 90\n").unwrap();
+        assert!(
+            inverted.ceilings().is_err(),
+            "soft above hard must be refused"
+        );
+        let over = parse_spend("[spend]\nhard_limit_percent = 101\n").unwrap();
+        assert!(
+            over.ceilings().is_err(),
+            "a percentage above 100 must be refused"
+        );
     }
 }
