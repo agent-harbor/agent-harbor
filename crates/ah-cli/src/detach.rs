@@ -1076,6 +1076,10 @@ pub struct DetachableWork {
     /// The launch's `--description`, recorded on the session row the
     /// detached launcher registers. `None` for a command that takes none.
     pub description: Option<String>,
+    /// The launch's `--name` and `--replace` (`specs/Session-Handles.md`),
+    /// recorded on the session row the detached launcher registers. `None`
+    /// for a command that takes none, or a launch that gave no name.
+    pub name: Option<crate::run_sessions::RequestedName>,
 }
 
 /// How a direct agent launch's **final message** appears in its detached log,
@@ -1188,6 +1192,9 @@ pub struct LaunchSession {
     /// The launch's `--description` (`specs/CLI/session.md`), for the row's
     /// runtime configuration.
     pub description: Option<String>,
+    /// The launch's `--name` and `--replace` (`specs/Session-Handles.md`),
+    /// for the row's runtime configuration, from which its handle is claimed.
+    pub name: Option<crate::run_sessions::RequestedName>,
 }
 
 impl DetachableWork {
@@ -1202,6 +1209,7 @@ impl DetachableWork {
             branch: self.branch.clone(),
             priority: self.priority.unwrap_or_default(),
             description: self.description.clone(),
+            name: self.name.clone(),
         }
     }
 }
@@ -1214,7 +1222,12 @@ impl DetachableWork {
 /// (`crate::agent_launchers`), so the row a session's priority, prompt and
 /// workspace live on is written the same way whichever way the launch runs.
 /// Best-effort like [`crate::run_sessions::RunSessions::register_launch`]: a
-/// row that cannot be written is reported, never fatal to the launch.
+/// row that cannot be written is reported, never fatal to the launch. The one
+/// exception is the session's name: a `--name` that a live session holds,
+/// without `--replace`, fails the registration with nothing recorded
+/// ([`crate::run_sessions::RunSessions::try_register_launch`],
+/// `specs/Session-Handles.md` SH-AREQ5), and the caller must not start the
+/// launch.
 ///
 /// `start_daemon` is whether the launch will talk to the local daemon at all.
 /// When it will, the daemon is started first (see below); when it will not —
@@ -1230,7 +1243,7 @@ pub async fn register_launch_session(
     session_id: &str,
     role: &'static str,
     start_daemon: bool,
-) -> LaunchRegistration {
+) -> Result<LaunchRegistration> {
     // A `--branch` launch runs in the branch's working copy, so that — and the
     // provider that made it — is what the session records. A branch this host
     // does not know is left to the launch, which refuses it with the shared
@@ -1275,9 +1288,17 @@ pub async fn register_launch_session(
     }
 
     let sessions = crate::run_sessions::RunSessions::open(session_id).await;
+    if sessions.is_none() {
+        // The launch goes on without its row, as it does for every other fact
+        // the row records; the name is the one a caller is about to quote.
+        warn_if_name_unrecorded(
+            launch.name.as_ref(),
+            "the session database could not be opened, so this session has no row to hold it",
+        );
+    }
     if let Some(sessions) = sessions.as_ref() {
         sessions
-            .register_launch(&crate::run_sessions::LaunchRunDescriptor {
+            .try_register_launch(&crate::run_sessions::LaunchRunDescriptor {
                 unit: launch.unit,
                 role,
                 worker_noun: "workers",
@@ -1290,13 +1311,42 @@ pub async fn register_launch_session(
                 workers: &[],
                 priority: launch.priority,
                 description: launch.description.as_deref(),
+                name: launch.name.as_ref(),
             })
-            .await;
+            .await?;
     }
-    LaunchRegistration {
+    Ok(LaunchRegistration {
         sessions,
         workspace,
         daemon_unreachable_after,
+    })
+}
+
+/// The warning that a launch's `--name` (`requested`) was not recorded, and
+/// why; `None` when the launch asked for no name.
+///
+/// A name is only as good as the row that holds it
+/// (`specs/Session-Handles.md` § Implementation status, "Launches that record
+/// no session"): a caller told nothing would go on quoting a handle no session
+/// holds.
+#[must_use]
+pub fn unrecorded_name_warning(
+    requested: Option<&crate::run_sessions::RequestedName>,
+    why: &str,
+) -> Option<String> {
+    let requested = requested?;
+    Some(format!(
+        "warning: session name {} is not recorded, and `@{}` will not name this session: {why}",
+        requested.name, requested.name
+    ))
+}
+
+/// Print [`unrecorded_name_warning`] to stderr, when there is one: stderr for
+/// the reason `crate::session_priority::warn_if_priority_unstored` gives.
+#[allow(clippy::disallowed_methods)]
+pub fn warn_if_name_unrecorded(requested: Option<&crate::run_sessions::RequestedName>, why: &str) {
+    if let Some(warning) = unrecorded_name_warning(requested, why) {
+        eprintln!("{warning}");
     }
 }
 
@@ -1450,7 +1500,20 @@ async fn hand_off_with(
     // resolves from the moment they are printed rather than whenever the child
     // gets round to it.
     let registration =
-        register_launch_session(&work.launch_session(), &session_id, role, true).await;
+        match register_launch_session(&work.launch_session(), &session_id, role, true).await {
+            Ok(registration) => registration,
+            Err(refused) => {
+                // Refused before the child exists (a held `--name`): the run
+                // directory made for it above is all there is to undo.
+                if let Err(error) = std::fs::remove_dir_all(&run_dir) {
+                    tracing::warn!(
+                        "could not remove the run directory {} of a refused launch: {error}",
+                        run_dir.display()
+                    );
+                }
+                return Err(refused);
+            }
+        };
     let workspace = registration.workspace().to_path_buf();
     let sessions = registration.registered();
     start_launch_report(
@@ -3353,6 +3416,7 @@ mod tests {
                 workers: &[],
                 priority: ah_domain_types::SessionPriority::High,
                 description: None,
+                name: None,
             })
             .await;
         let database =

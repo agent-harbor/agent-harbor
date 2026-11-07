@@ -190,6 +190,7 @@ pub fn session_from_fleet(entry: &FleetSession) -> Session {
         // the `withheld` sense either: the index lacks the prompt and the
         // working directory, and the server's own view supplies them.
         description: None,
+        handle: None,
         withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{id}"),

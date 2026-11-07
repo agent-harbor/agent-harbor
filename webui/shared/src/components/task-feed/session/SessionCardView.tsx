@@ -238,6 +238,27 @@ export const SessionCardView = (props: SessionCardViewProps) => {
         class="mb-1.5 flex min-w-0 flex-wrap items-center gap-1 pl-5 text-[10px] text-muted"
         data-testid="session-card-meta"
       >
+        <Show when={props.handle}>
+          {handle => (
+            <>
+              <span
+                class={`min-w-0 max-w-full truncate font-mono text-secondary ${
+                  handle().superseded ? 'line-through opacity-70' : ''
+                }`}
+                title={
+                  handle().superseded
+                    ? `${handle().text} (this session no longer holds this handle)`
+                    : handle().text
+                }
+                data-testid="session-handle"
+                data-superseded={handle().superseded ? 'true' : 'false'}
+              >
+                {handle().text}
+              </span>
+              <span class="mx-0.5">·</span>
+            </>
+          )}
+        </Show>
         <span class="truncate text-secondary">{props.repoName}</span>
         <Show when={props.branch}>
           <span class="mx-0.5">·</span>

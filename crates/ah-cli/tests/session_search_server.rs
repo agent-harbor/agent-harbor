@@ -1259,7 +1259,10 @@ async fn a_reimport_resets_the_sessions_index_entry() {
 
 /// On a multi-tenant server a tenant finds only its own sessions: another
 /// tenant's search for the same text finds nothing, its excerpt request is
-/// refused, and the personal chat history routes answer `501`.
+/// refused, and the personal chat history routes answer `501`. Every admitted
+/// search and excerpt is audited in the caller's organization's chain under
+/// the JWT user's tenant-scoped pseudonym (FSA11), which proves the real
+/// middleware stack attributes the read to the authenticated user.
 #[tokio::test(flavor = "multi_thread")]
 async fn search_is_scoped_to_the_callers_tenant() {
     let mut log = FailureLog::new(SUITE, "tenant-isolation");
@@ -1405,6 +1408,33 @@ async fn search_is_scoped_to_the_callers_tenant() {
         .await
         .expect("anonymous search");
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // FSA11: org A's chain holds its two searches and its excerpt, org B's
+    // its two searches (the refused foreign excerpt served nothing and
+    // charged nothing), each under the JWT user's pseudonym in that org.
+    let decisions = ah_local_db::PolicyDecisionLogStore::new(&h.db);
+    for (org, reads) in [(ORG_A, 3), (ORG_B, 2)] {
+        let rows: Vec<_> = decisions
+            .list_for_tenant(org)
+            .await
+            .expect("the organization's chain")
+            .into_iter()
+            .filter(|row| row.verb == "data-source.read")
+            .collect();
+        log.note(&format!("{org}: {} read records", rows.len()));
+        assert_eq!(rows.len(), reads, "{org}'s read records");
+        let user =
+            ah_local_db::policy_decision_log::hash_actor(org, "rest-credential:user:fsa5-user");
+        for row in &rows {
+            assert_eq!(row.actor_id_hash, user, "{org}: the JWT user's pseudonym");
+            let detail = row.detail.as_deref().unwrap_or_default();
+            assert!(
+                !detail.contains("fsa5-user") && !detail.contains("CAPYBARA"),
+                "{detail}"
+            );
+        }
+        decisions.verify_chain(org).await.expect("verify").expect("the chain is intact");
+    }
 }
 
 /// `ah search --sessions --format json|table` and `ah session show --around`

@@ -38,12 +38,25 @@ fn install_broken_stdout_pipe_handler() {
         if message == Some(broken_stdout_message.as_str()) {
             terminate_for_broken_stdout();
         }
+        // A release build aborts after this hook, and the default hook writes
+        // only to stderr, which for a viewer may be a terminal that is gone:
+        // the panic is recorded in the log file first
+        // (`specs/Logging-Guidelines.md` § Panics).
+        ah_logging::record_panic(panic_info);
         default_hook(panic_info);
     }));
 }
 
+/// Windows has no broken-pipe convention to keep; the hook only records the
+/// panic in the log file (`specs/Logging-Guidelines.md` § Panics).
 #[cfg(not(unix))]
-fn install_broken_stdout_pipe_handler() {}
+fn install_broken_stdout_pipe_handler() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        ah_logging::record_panic(panic_info);
+        default_hook(panic_info);
+    }));
+}
 
 fn is_broken_pipe_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
