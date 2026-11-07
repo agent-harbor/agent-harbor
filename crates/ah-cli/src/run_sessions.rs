@@ -57,10 +57,6 @@
 //! caller has to be told at the time, not something to discover later from a
 //! 404.
 
-// A review run's registration reports to the operator on stderr, on purpose:
-// see `RunSessions::complain`.
-#![allow(clippy::disallowed_methods)]
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -1156,12 +1152,20 @@ impl RunSessions {
     /// A run whose session could not be registered hands back an id that does
     /// not resolve, and a caller must learn that while it still has the command
     /// in front of it rather than from a 404 an hour later.
+    ///
+    /// Logged first, and written to stderr as well as it can be: stderr may be
+    /// a terminal that is gone (a viewer's closed tmux pane, where every write
+    /// fails with `EIO`), and a failed write must not panic, which would abort
+    /// the run before it settles. `eprintln!` panics on a failed write.
     fn complain(message: std::fmt::Arguments<'_>) {
-        eprintln!("ah review: {message}");
         warn!(
             component = "ah-cli",
             operation = "review_session",
             "{message}"
+        );
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("ah review: {message}\n"),
         );
     }
 }
@@ -1368,6 +1372,60 @@ pub const DETACHED_CHILD_GRACE: Duration = Duration::from_millis(250);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Set in the child [`a_complaint_to_a_hung_up_terminal_does_not_panic`]
+    /// re-runs itself as, whose stderr is the hung-up terminal.
+    #[cfg(unix)]
+    const HUNG_UP_STDERR_CHILD: &str = "AH_TEST_COMPLAIN_TO_HUNG_UP_STDERR";
+
+    /// A run settled after its terminal went away (the tmux pane was closed,
+    /// so every write to it fails with `EIO`) complains without panicking:
+    /// a panic aborts a release build, and the run is left unsettled with
+    /// its message on the terminal that is gone. Seen on a pin-13 viewer
+    /// whose pane was closed mid-run (nixos-ci-bare-004, 2026-11-07).
+    ///
+    /// The test re-runs itself in a child whose stderr is a terminal whose
+    /// other end has been closed: the hang-up a closed pane leaves behind,
+    /// with no tmux needed.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_complaint_to_a_hung_up_terminal_does_not_panic() {
+        if std::env::var_os(HUNG_UP_STDERR_CHILD).is_some() {
+            RunSessions::complain(format_args!("could not update the session's status"));
+            return;
+        }
+        let pty = nix::pty::openpty(None, None).expect("a pseudo-terminal");
+        // The terminal's other end closed: what tmux leaves when it closes a
+        // pane.
+        drop(pty.master);
+        let mut probe = std::fs::File::from(pty.slave.try_clone().unwrap());
+        assert_eq!(
+            std::io::Write::write(&mut probe, b"x").unwrap_err().raw_os_error(),
+            Some(libc::EIO),
+            "a write to the hung-up terminal fails as a closed pane's does"
+        );
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "run_sessions::tests::a_complaint_to_a_hung_up_terminal_does_not_panic",
+                "--test-threads=1",
+                // Uncaptured, so the complaint is written to the child's stderr.
+                "--nocapture",
+            ])
+            .env(HUNG_UP_STDERR_CHILD, "1")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::from(pty.slave))
+            .output()
+            .expect("the child runs");
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(child.status.success(), "{}: {stdout}", child.status);
+        assert!(
+            stdout.contains("1 passed"),
+            "the child ran the complaint: {stdout}"
+        );
+    }
 
     #[tokio::test]
     #[serial_test::parallel(env)]

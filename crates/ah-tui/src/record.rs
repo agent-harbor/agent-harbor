@@ -14051,11 +14051,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         // owns the terminal.
                         // The user's notice (the "CLI user interface output"
                         // escape hatch of `specs/Logging-Guidelines.md`).
+                        // Best effort: the terminal may be gone (a closed
+                        // pane), and a failed write must not panic.
                         if viewer_setup.is_none() {
-                            #[allow(clippy::disallowed_methods)]
-                            {
-                                eprintln!("{diagnostic}");
-                            }
+                            let _ = std::io::Write::write_fmt(
+                                &mut std::io::stderr(),
+                                format_args!("{diagnostic}\n"),
+                            );
                         }
                     }
                     None => {}
