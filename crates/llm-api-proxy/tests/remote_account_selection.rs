@@ -2244,6 +2244,127 @@ async fn the_load_fallback_never_binds_a_session_to_a_refused_account() {
     );
 }
 
+/// The proxy's output with its ANSI styling removed: field names are
+/// italicised and `=` dimmed, so a styled line never contains `name=value`.
+fn plain_output(proxy: &ProxyProcess) -> String {
+    let output = proxy.output();
+    let mut plain = String::with_capacity(output.len());
+    let mut chars = output.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // A CSI sequence: `ESC [`, parameters, one final letter.
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    plain
+}
+
+/// The lines of `output` with `message` that carry every field of `fields`
+/// (`name=value`, as `tracing` formats a field). Words are split on single
+/// spaces, which holds because no value checked here contains one.
+fn log_lines_with<'a>(output: &'a str, message: &str, fields: &[String]) -> Vec<&'a str> {
+    output
+        .lines()
+        .filter(|line| line.contains(message))
+        .filter(|line| fields.iter().all(|field| line.split(' ').any(|word| word == field)))
+        .collect()
+}
+
+/// Spec § Affinity, the operator's log: the proxy's log names the account
+/// each capture session was issued with, with the device id, the AH session
+/// id and the selection reason, and every switch of it, so an operator can
+/// tell from the journal alone which account a device's launch got (the
+/// fleet could not: the issue line had no AH session id and the switch line
+/// neither id). Never the account's key.
+///
+/// The session's very first request is the one the organization refuses, in
+/// either form, as for a fresh launch (the fleet's `ai claude`): it is
+/// switched and replayed, so the agent gets the alternate's answer instead of
+/// exiting on the refusal.
+#[tokio::test]
+async fn the_proxy_log_names_each_sessions_account_and_its_switch() {
+    for status in [403_u16, 401] {
+        let name = format!("the_proxy_log_names_the_account_{status}");
+        let mut log = TestLog::new(&name);
+        let work = tempfile::tempdir().expect("tempdir");
+        let mut provider =
+            ProviderSim::start_with(work.path(), organization_refusal_responder("main", status))
+                .await;
+        let mut setup = setup_with(
+            work.path(),
+            &provider,
+            &["main", "spare"],
+            "[credentials.selection]\nmax-concurrent-per-account = 4\n",
+        )
+        .await;
+        setup.set_default_account("claude", "main");
+        let proxy = setup.start(&mut log, &name).await;
+        let ca_pem = setup.ca_pem();
+
+        let ah_session_id = format!("logged-launch-{status}");
+        let launch = open(&proxy, &ca_pem, session(&ah_session_id)).await;
+        log.check(
+            launch.account() == "main",
+            format!("{status}: bound to the default: {}", launch.json),
+        );
+        let response = call(&proxy, &ca_pem, &launch.auth()).await;
+        log.check(
+            response.status == 200 && served_accounts(&mut provider) == ["main", "spare"],
+            format!(
+                "{status}: the refused first request is replayed on the alternate: {} {}",
+                response.status,
+                response.body_text()
+            ),
+        );
+
+        let ids = |extra: &[String]| {
+            let mut fields = vec![
+                format!("device_id={DEVICE_ID}"),
+                format!("ah_session_id={ah_session_id}"),
+                format!("capture_session_id={}", launch.id()),
+            ];
+            fields.extend_from_slice(extra);
+            fields
+        };
+        let issued = ids(&[
+            "agent=claude".to_string(),
+            "account=main".to_string(),
+            format!("selection_reason={}", launch.reason()),
+        ]);
+        let switched = ids(&[
+            "event=account_switched".to_string(),
+            "account=spare".to_string(),
+            "from_account=\"main\"".to_string(),
+            "reason=account_unhealthy".to_string(),
+        ]);
+        // Both lines are written before the answers they precede (the issue
+        // line before the `201`, the account event before the replay), and
+        // the proxy's output goes straight to files.
+        let output = plain_output(&proxy);
+        log.line(format!("proxy output:\n{output}"));
+        log.check(
+            log_lines_with(&output, "issued capture session", &issued).len() == 1,
+            format!("{status}: one issue line carries {issued:?}"),
+        );
+        log.check(
+            log_lines_with(&output, "capture session account event", &switched).len() == 1,
+            format!("{status}: one switch line carries {switched:?}"),
+        );
+        for name in ["main", "spare"] {
+            log.check(
+                !output.contains(&key_of(name)),
+                format!("{status}: no account key in the proxy's output"),
+            );
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Decision Q114: a wait-out the agent's hold cannot serve, and the admin
 // surface's record of what reached the agent

@@ -2841,6 +2841,7 @@ version = "0.6.16"
 dependencies = [
  "ah-rest-api-contract",
  "anyhow",
+ "chrono",
  "clap",
  "dirs 5.0.1",
  "fs2",
@@ -3433,6 +3434,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tui-textarea",
+ "unicode-width 0.2.0",
  "vt100",
  "winapi",
 ]
@@ -3682,6 +3684,7 @@ dependencies = [
 name = "ah-rest-server"
 version = "0.6.16"
 dependencies = [
+ "agent-browser-profiles",
  "agent-client-protocol",
  "agent-client-protocol-schema",
  "agentharborfs",
@@ -3762,6 +3765,7 @@ dependencies = [
  "ah-third-party-sinks",
  "ah-user-presence",
  "ah-vault",
+ "ah-vault-sync-client",
  "ah-vm",
  "ah-voice",
  "ah-workflows",
@@ -3773,6 +3777,7 @@ dependencies = [
  "axum-extra",
  "base64 0.22.1",
  "blake3",
+ "browser-credentials-migration",
  "cfdkim",
  "chrono",
  "ci-skip-tracker",

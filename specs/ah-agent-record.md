@@ -1008,7 +1008,10 @@ TerminalState processes events in chronological order through the unified pipeli
 <https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h2-The-Alternate-Screen-Buffer>)
 are stripped from the data, as tmux does with `alternate-screen off`, so a
 full-screen agent's output stays on that screen and its frames reach the
-viewer's scrollback. A switch is not ignored, though:
+viewer's scrollback. A switch is recognised wherever the PTY reads cut it:
+when a read ends partway through one (`ESC [ ? 104` with the rest in the
+next read), those bytes are held back until the next read completes the
+switch or shows it is something else. A switch is not ignored, though:
 
 - On a switch to the alternate screen, TerminalState saves the main screen
   (its visible contents and cursor position). A second switch before a
@@ -1026,6 +1029,34 @@ signed in." and "Signing in..." (and its sign-in menu when signing in takes a
 while, as through the remote LLM proxy) on the alternate screen until its
 login is loaded. When the leave was ignored, that interstitial stayed above
 agy's signed-in session in the viewer (Host-Home Launch Composition HL19).
+
+**Where the parser follows xterm.** The agents draw for the terminal they
+run in, and the cell-diff renderers (Claude Code's fullscreen renderer
+writes only the cells that changed since its last frame) leave any cell the
+model places differently on the viewer's screen until that cell changes.
+Where the recorder's vt100 parser behaves differently from xterm and tmux,
+TerminalState corrects it:
+
+- **A vertical move ends a pending wrap.** After a character in the last
+  column, the cursor waits there for the next one. A cursor up or down
+  (`CSI Ps A`, `CSI Ps B`) ends the wait and leaves the cursor in the last
+  column of the row it moved to, so the next character is printed there and
+  not wrapped onto the row below
+  (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>, `CUU`, `CUD`).
+- **A character with VS16 is two columns wide.** VARIATION SELECTOR-16
+  (U+FE0F) asks for an emoji presentation, and a character with it takes the
+  width the viewer lays out the line with (`unicode-width`): two columns for
+  an emoji base such as `⚠️`, `✔️` or `©️`, one for a character with no emoji
+  presentation. tmux and Claude Code also count the emoji bases two columns
+  wide. TerminalState gives the character its second column by printing a
+  blank there, with the character's attributes and over whatever the cell
+  held, and the viewer draws the character with its selector over both.
+  When the program later writes over that second column, the viewer blanks
+  the character, as tmux does with any wide character whose second column
+  is written over. A character in the last column has no second column: it
+  stays one column wide, drawn without its selector, and, as in tmux, the
+  cursor stays on it instead of waiting to wrap, so the next character is
+  printed over it.
 
 **Alternate screen in the headless mirror.** With `--no-viewer` the
 recorder mirrors the agent's output to its own terminal (normally a tmux

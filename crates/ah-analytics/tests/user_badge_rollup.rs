@@ -56,8 +56,16 @@ fn fingerprint(seed: char) -> String {
     std::iter::repeat_n(seed, 64).collect()
 }
 
+/// The organization every ledger row of these tests is counted under; the
+/// rollup counts whatever rows it is given (the service leaves out rows of
+/// organizations that do not feed the badge before calling it).
+fn ledger_org() -> String {
+    "00000000-0000-0000-0000-000000000000".to_string()
+}
+
 fn ledger_commit(repo: char, id: char, lines: (u64, u64), at: u64) -> BadgeLedgerCommit {
     BadgeLedgerCommit {
+        org_id: Some(ledger_org()),
         repo_fingerprint: fingerprint(repo),
         project_fingerprint: fingerprint('p'),
         commit_sha: std::iter::repeat_n(id, 40).collect(),
@@ -113,6 +121,7 @@ fn windows_include_their_edges_and_nothing_after_now() {
         ledger_commit('a', '6', (100_000, 0), NOW + 1),
     ];
     let requests = [BadgeLedgerPullRequest {
+        org_id: Some(ledger_org()),
         repo_fingerprint: fingerprint('a'),
         forge_kind: "github".into(),
         pr_number: 1,

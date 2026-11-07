@@ -58,6 +58,7 @@ use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_recorder::format::Record;
 
 use crate::session_adoption::RecordedLifecycle;
+use ah_domain_types::session_handle::SessionName;
 use ah_rest_api_contract::{
     DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_HELLO_EVENT, DAEMON_CHANNEL_PATH,
     DAEMON_CHANNEL_REQUEST_EVENT, DAEMON_FILE_CONTENT_MAX_BYTES, DIRECT_SESSION_ORIGIN_HEADER,
@@ -194,6 +195,18 @@ pub trait LocalSessions: Send + Sync {
 
     /// Resize the session's terminal.
     async fn inject_resize(&self, session_id: &str, cols: u16, rows: u16);
+
+    /// Take `name`, the name a server gave the session when it registered,
+    /// as the session's name here (`specs/Session-Handles.md` SH-AREQ3), at
+    /// most once per session: `Ok(true)` when the session now holds it,
+    /// `Ok(false)` when it keeps its name by that rule (it has changed its
+    /// name before) or this machine keeps no names. `Err` says why the name
+    /// could not be taken (a live session here holds it, or the store
+    /// failed); the caller logs it and the session keeps its name. The
+    /// default keeps every name.
+    async fn adopt_name(&self, _session_id: &str, _name: &SessionName) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 /// The answer of a [`LocalSessions`] that does not serve a request.
@@ -1156,6 +1169,91 @@ async fn with_timeout<T>(
     }
 }
 
+/// Adopt the name `server` gave the session in its registration `answer`
+/// (`specs/Session-Handles.md` SH-AREQ3, `specs/REST-Service/API.md`
+/// `PUT /api/v1/sessions/{id}/direct`): when `registration` sent a name, the
+/// answer's handle names another one, and that handle is in the host scope
+/// the registration named (its qualifier folds to the same one as the
+/// registration's `host`; a handle in another scope, such as the server's
+/// own for a registration with no host, is never this machine's). The
+/// session keeps its name when [`LocalSessions::adopt_name`] declines or
+/// fails, which is logged and never fails the upload. Returns whether the
+/// session took the name.
+///
+/// An answer that is not a [`DirectSessionRegistered`] or has no handle (a
+/// server that claims none) changes nothing.
+///
+/// [`DirectSessionRegistered`]: ah_rest_api_contract::DirectSessionRegistered
+async fn adopt_registered_handle(
+    local: &dyn LocalSessions,
+    session_id: &str,
+    server: &str,
+    registration: &DirectSessionRegistration,
+    answer: &serde_json::Value,
+) -> bool {
+    use ah_domain_types::session_handle::qualifier_from_device_name;
+    let (Some(sent), Some(host)) = (registration.name.as_deref(), registration.host.as_deref())
+    else {
+        return false;
+    };
+    let Some(handle) =
+        serde_json::from_value::<ah_rest_api_contract::DirectSessionRegistered>(answer.clone())
+            .ok()
+            .and_then(|registered| registered.handle)
+    else {
+        return false;
+    };
+    if handle.name == sent
+        || qualifier_from_device_name(&handle.qualifier) != qualifier_from_device_name(host)
+    {
+        return false;
+    }
+    let Ok(name) = SessionName::parse(&handle.name) else {
+        warn!(
+            event = "upstream_session_name_not_adopted",
+            session_id = %session_id,
+            server = %server,
+            reason = "invalid",
+            "the server gave the session a name this machine cannot take; it keeps its own"
+        );
+        return false;
+    };
+    match local.adopt_name(session_id, &name).await {
+        Ok(true) => {
+            info!(
+                event = "upstream_session_name_adopted",
+                session_id = %session_id,
+                server = %server,
+                sent = %sent,
+                adopted = %name,
+                "the server gave the session another name, which it now holds here"
+            );
+            true
+        }
+        Ok(false) => {
+            debug!(
+                session_id = %session_id,
+                server = %server,
+                answered = %name,
+                "the session has changed its name before, so it keeps it"
+            );
+            false
+        }
+        Err(reason) => {
+            warn!(
+                event = "upstream_session_name_not_adopted",
+                session_id = %session_id,
+                server = %server,
+                answered = %name,
+                reason = %scrubbed(&reason),
+                "the server gave the session another name, which it cannot take here; it keeps \
+                 its own"
+            );
+            false
+        }
+    }
+}
+
 fn give_up(inner: &Inner, server: &str, session_id: &str, mut outbox: OutboxState, reason: String) {
     warn!(
         event = "upstream_session_abandoned",
@@ -1294,10 +1392,21 @@ async fn pay_session(
         )
         .await;
         match result {
-            Ok(_) => {
+            Ok(answer) => {
                 sent.registration = Some(wanted);
                 let recovered = std::mem::take(&mut sent.registration_failing);
                 log_registered(session_id, server, &registration, local_record, recovered);
+                // SH-AREQ3: the name the server gave the session, when it is
+                // another one, becomes its name here; the next registration
+                // (with every server) carries it.
+                adopt_registered_handle(
+                    inner.local.as_ref(),
+                    session_id,
+                    server,
+                    &registration,
+                    &answer,
+                )
+                .await;
             }
             Err(err) if is_refusal(&err) => {
                 give_up(
@@ -2179,13 +2288,23 @@ fn device_name_problem(name: Option<&str>) -> Option<&'static str> {
 /// `default`) is not a value and is left out ([`reported_agent_detail`]); so
 /// is an agent name the server could not accept.
 ///
+/// `handle` is the session's name here (`specs/Session-Handles.md`
+/// SH-AREQ1), requested or generated: the one it holds in this machine's
+/// store ([`own_handle`]), so a child session (its handle is its parent's)
+/// and a session whose handle moved on to another one send none. `replace`
+/// is whether its launch passed `--replace`: the server claims the name
+/// again in its own scope (SH-AREQ5), and is sent only with a name.
+///
 /// [`reported_agent_detail`]: ah_rest_api_contract::reported_agent_detail
 pub fn registration_of(
     session: &ah_rest_api_contract::Session,
     host: Option<&str>,
+    handle: Option<&str>,
+    replace: bool,
 ) -> DirectSessionRegistration {
     let detail =
         |value: &str| ah_rest_api_contract::reported_agent_detail(value).map(str::to_string);
+    let name = handle.map(str::to_string);
     DirectSessionRegistration {
         agent: Some(session.agent.agent.software.to_string())
             .filter(|agent| ah_rest_api_contract::valid_direct_agent_name(agent)),
@@ -2193,6 +2312,8 @@ pub fn registration_of(
         model: detail(&session.agent.model),
         host: host.map(str::to_string),
         description: session.description.clone(),
+        replace: replace && name.is_some(),
+        name,
         status: session.status.clone(),
         started_at: session.started_at.or(Some(session.created_at)),
         ended_at: session.ended_at,
@@ -2206,6 +2327,50 @@ pub fn registration_of(
     .sanitized()
 }
 
+/// The name `session_id` holds in this machine's store, and whether its
+/// launch passed `--replace` (`ah_local_db::session_handles`).
+///
+/// The name is the session's own current binding: `None` for a child
+/// session, which has none (the store gives one only to a dotted id whose
+/// parent is not a session), for a session whose handle moved on, and when
+/// the store cannot be read. The view `GET /api/v1/sessions/{id}` shows is
+/// not used, because it shows a child its parent's handle.
+async fn own_handle(
+    state: &ah_rest_server::state::AppState,
+    session_id: &str,
+) -> (Option<String>, bool) {
+    let tenant = ah_local_db::TenantContext::default();
+    let org_id = tenant.org_id().as_str();
+    let name = async {
+        let mut tx = state.db.begin_tenant_tx(org_id).await?;
+        let current = ah_local_db::session_handles::SessionHandles::current_for(
+            tx.as_mut(),
+            org_id,
+            session_id,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok::<_, ah_local_db::Error>(current.map(|binding| binding.handle.name.to_string()))
+    }
+    .await
+    .unwrap_or_else(|error| {
+        debug!(session_id = %session_id, error = %error, "the session's handle is not readable");
+        None
+    });
+    let replace = ah_local_db::SessionStore::for_database(&state.db, &tenant)
+        .get(session_id)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|record| {
+            ah_local_db::session_handles::HandleRequest::from_runtime_config(
+                record.runtime_config.as_deref(),
+            )
+            .replace
+        });
+    (name, replace)
+}
+
 #[async_trait::async_trait]
 impl LocalSessions for AppStateLocalSessions {
     async fn describe(&self, session_id: &str) -> Option<DirectSessionRegistration> {
@@ -2217,7 +2382,43 @@ impl LocalSessions for AppStateLocalSessions {
         .await
         .ok()?
         .0;
-        Some(registration_of(&view.session, self.host.as_deref()))
+        let (handle, replace) = own_handle(&self.state, session_id).await;
+        Some(registration_of(
+            &view.session,
+            self.host.as_deref(),
+            handle.as_deref(),
+            replace,
+        ))
+    }
+
+    /// SH-AREQ3: renames the session in this machine's store
+    /// ([`SessionHandles::rename_on`], never taking a name a live session
+    /// here holds), in one transaction, unless its handle history already
+    /// has a binding it gave up for another name (`renamed`): a session
+    /// adopts a server's name at most once, so servers answering different
+    /// names cannot make it flap between them.
+    ///
+    /// [`SessionHandles::rename_on`]: ah_local_db::session_handles::SessionHandles::rename_on
+    async fn adopt_name(&self, session_id: &str, name: &SessionName) -> Result<bool, String> {
+        use ah_local_db::session_handles::{ReleaseReason, SessionHandles};
+        let tenant = ah_local_db::TenantContext::default();
+        let org_id = tenant.org_id().as_str();
+        let mut tx =
+            self.state.db.begin_tenant_tx(org_id).await.map_err(|error| error.to_string())?;
+        let history = SessionHandles::history(tx.as_mut(), org_id, session_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        if history
+            .iter()
+            .any(|binding| matches!(binding.released, Some((_, ReleaseReason::Renamed))))
+        {
+            return Ok(false);
+        }
+        SessionHandles::rename_on(tx.as_mut(), org_id, session_id, name, false)
+            .await
+            .map_err(|error| error.to_string())?;
+        tx.commit().await.map_err(|error| error.to_string())?;
+        Ok(true)
     }
 
     async fn diff(&self, session_id: &str) -> DaemonDiffAnswer {
@@ -2508,14 +2709,14 @@ mod tests {
             .expect("a minimal session");
         session.activity.runner_behind = true;
         session.activity.agent_upgrade_pending = true;
-        let running = registration_of(&session, Some("build-07"));
+        let running = registration_of(&session, Some("build-07"), None, false);
         assert!(running.runner_behind && running.agent_upgrade_pending);
         let wire = serde_json::to_value(&running).unwrap();
         assert_eq!(wire["runnerBehind"], true, "{wire}");
         assert_eq!(wire["agentUpgradePending"], true, "{wire}");
 
         session.status = ah_rest_api_contract::SessionStatus::Completed;
-        let ended = registration_of(&session, Some("build-07"));
+        let ended = registration_of(&session, Some("build-07"), None, false);
         assert!(!ended.runner_behind && !ended.agent_upgrade_pending);
         let wire = serde_json::to_value(&ended).unwrap();
         assert!(wire.get("runnerBehind").is_none(), "{wire}");
@@ -2689,5 +2890,343 @@ mod tests {
             serde_json::to_vec(&answer).unwrap().len()
                 < ah_rest_api_contract::DAEMON_ANSWER_MAX_BYTES
         );
+    }
+
+    /// A single-user server state over its own database in `dir`.
+    async fn server_state(dir: &std::path::Path, name: &str) -> ah_rest_server::state::AppState {
+        let config = ah_rest_server::ServerConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            database_path: dir.join(format!("{name}.sqlite")).to_string_lossy().to_string(),
+            recordings_dir: Some(dir.join(format!("{name}-recordings"))),
+            ..ah_rest_server::ServerConfig::default()
+        };
+        let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config)
+            .await
+            .expect("server state");
+        deps.into_state_with_abort_handles().0
+    }
+
+    /// SH-AREQ1: a session launched here with `--name` (its row asks for the
+    /// name, as `ah` writes it) is registered upstream with that name and
+    /// its `--replace`, and the hub shows it as `host:name`.
+    ///
+    /// Both ends are real server states over real SQLite databases; the
+    /// handlers are called directly rather than over HTTP, the boundary the
+    /// upstream's transport adds nothing to here (the transport is covered by
+    /// `tests/direct_upstream_m20.rs`).
+    #[tokio::test]
+    async fn sh_areq1_named_launch_registers_its_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = std::env::temp_dir().join(format!(
+            "ah-server-sh-areq1-named-launch-{}-{}.log",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let mut log = std::fs::File::create(&log_path).expect("create the test log");
+        let hint = || format!("test log: {}", log_path.display());
+        let local = server_state(dir.path(), "local").await;
+        let hub = server_state(dir.path(), "hub").await;
+        let tenant = ah_local_db::TenantContext::default();
+        for (id, runtime_config) in [
+            ("s-named", r#"{"session_name":"fix-parser"}"#),
+            (
+                "s-replacing",
+                r#"{"session_name":"lint-fixes","session_name_replace":true}"#,
+            ),
+        ] {
+            let mut record = ah_local_db::SessionRecord::new(id, "running", "2026-11-06T08:00:00Z");
+            record.runtime_config = Some(runtime_config.to_string());
+            ah_local_db::SessionStore::for_database(&local.db, &tenant)
+                .insert(&record)
+                .await
+                .expect("the launch writes its row");
+        }
+        let sessions = AppStateLocalSessions {
+            state: local,
+            host: Some("build-07".to_string()),
+        };
+
+        let named = sessions.describe("s-named").await.expect("the session is described");
+        use std::io::Write as _;
+        let _ = writeln!(
+            log,
+            "registration: {}",
+            serde_json::to_string(&named).unwrap()
+        );
+        assert_eq!(named.name.as_deref(), Some("fix-parser"), "{}", hint());
+        assert!(!named.replace, "{}", hint());
+        let replacing = sessions.describe("s-replacing").await.expect("described");
+        let _ = writeln!(
+            log,
+            "registration: {}",
+            serde_json::to_string(&replacing).unwrap()
+        );
+        assert_eq!(
+            (replacing.name.as_deref(), replacing.replace),
+            (Some("lint-fixes"), true),
+            "{}",
+            hint()
+        );
+
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER,
+            axum::http::HeaderValue::from_static("origin-build-07"),
+        );
+        let answer = ah_rest_server::handlers::direct_sessions::register_direct_session(
+            axum::Extension(tenant.clone()),
+            axum::extract::State(hub.clone()),
+            axum::extract::Path("s-named".to_string()),
+            headers,
+            axum::Json(named),
+        )
+        .await
+        .unwrap_or_else(|refusal| panic!("registration refused: {}; {}", refusal.status(), hint()));
+        assert_eq!(
+            answer.status(),
+            axum::http::StatusCode::CREATED,
+            "{}",
+            hint()
+        );
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+        let _ = writeln!(log, "answer: {}", String::from_utf8_lossy(&body));
+        let answer: ah_rest_api_contract::DirectSessionRegistered =
+            serde_json::from_slice(&body).expect("the registration answer");
+        assert_eq!(
+            answer.handle.map(|handle| handle.display),
+            Some("build-07:fix-parser".to_string()),
+            "{}",
+            hint()
+        );
+
+        let shown = ah_rest_server::handlers::sessions::get_session(
+            axum::Extension(tenant),
+            axum::extract::State(hub),
+            axum::extract::Path("s-named".to_string()),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("the hub shows the session: {error}; {}", hint()))
+        .0;
+        let _ = writeln!(log, "hub session handle: {:?}", shown.session.handle);
+        assert_eq!(
+            shown.session.handle.map(|handle| handle.display),
+            Some("build-07:fix-parser".to_string()),
+            "{}",
+            hint()
+        );
+    }
+
+    /// A test log in the temp directory, and the hint naming it.
+    fn sh_log(name: &str) -> (std::fs::File, String) {
+        let path = std::env::temp_dir().join(format!(
+            "ah-server-{name}-{}-{}.log",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        let file = std::fs::File::create(&path).expect("create the test log");
+        (file, format!("test log: {}", path.display()))
+    }
+
+    /// Write the row of a session launched here, asking for what
+    /// `runtime_config` asks for, as `ah` writes it.
+    async fn launched(state: &ah_rest_server::state::AppState, id: &str, runtime_config: &str) {
+        let mut record = ah_local_db::SessionRecord::new(id, "running", "2026-11-06T08:00:00Z");
+        record.runtime_config = Some(runtime_config.to_string());
+        ah_local_db::SessionStore::for_database(&state.db, &ah_local_db::TenantContext::default())
+            .insert(&record)
+            .await
+            .unwrap_or_else(|error| panic!("the launch of {id} writes its row: {error}"));
+    }
+
+    /// The name `session_id` holds in `state`'s store, if any.
+    async fn local_name(
+        state: &ah_rest_server::state::AppState,
+        session_id: &str,
+    ) -> Option<String> {
+        let org_id = ah_local_db::TenantContext::default().org_id().as_str().to_string();
+        let mut tx = state.db.begin_tenant_tx(&org_id).await.expect("a transaction");
+        let current = ah_local_db::session_handles::SessionHandles::current_for(
+            tx.as_mut(),
+            &org_id,
+            session_id,
+        )
+        .await
+        .expect("the handle reads");
+        current.map(|binding| binding.handle.name.to_string())
+    }
+
+    /// The registration answer of a server that gave the session `name` in
+    /// the host scope `qualifier`.
+    fn answer_naming(session_id: &str, qualifier: &str, name: &str) -> serde_json::Value {
+        let handle = ah_domain_types::session_handle::SessionHandle {
+            scope: ah_domain_types::session_handle::HandleScopeKind::Host,
+            qualifier: qualifier.to_string(),
+            name: ah_domain_types::session_handle::SessionName::parse(name).unwrap(),
+        };
+        serde_json::to_value(ah_rest_api_contract::DirectSessionRegistered {
+            session_id: session_id.to_string(),
+            origin: "origin-build-07".to_string(),
+            handle: Some(ah_rest_api_contract::SessionHandleView::of(&handle)),
+        })
+        .unwrap()
+    }
+
+    /// `PUT /api/v1/sessions/{id}/direct` of `registration` on `hub` from
+    /// the machine `origin`, answered as the daemon reads it.
+    async fn register_on(
+        hub: &ah_rest_server::state::AppState,
+        session_id: &str,
+        origin: &'static str,
+        registration: DirectSessionRegistration,
+    ) -> serde_json::Value {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            ah_rest_api_contract::DIRECT_SESSION_ORIGIN_HEADER,
+            axum::http::HeaderValue::from_static(origin),
+        );
+        let answer = ah_rest_server::handlers::direct_sessions::register_direct_session(
+            axum::Extension(ah_local_db::TenantContext::default()),
+            axum::extract::State(hub.clone()),
+            axum::extract::Path(session_id.to_string()),
+            headers,
+            axum::Json(registration),
+        )
+        .await
+        .unwrap_or_else(|refusal| panic!("registration refused: {}", refusal.status()));
+        let body = axum::body::to_bytes(answer.into_body(), 1 << 20).await.unwrap();
+        serde_json::from_slice(&body).expect("the registration answer is JSON")
+    }
+
+    /// SH-AREQ3: two sessions of one host ask for the same name (an isolated
+    /// daemon beside the primary one); the second registers without
+    /// `replace`, the hub gives it a generated name, and the daemon adopts
+    /// it: its own store then holds the generated name, its next
+    /// registration carries it, and the hub keeps it. The adoption happens
+    /// once: a later answer naming yet another name is not adopted, and
+    /// neither is one in another host's scope or one held here.
+    ///
+    /// Both ends are real server states over real SQLite databases, the hub's
+    /// handler called directly as in [`sh_areq1_named_launch_registers_its_handle`].
+    #[tokio::test]
+    async fn sh_areq3_daemon_adopts_the_name_the_hub_gives() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, hint) = sh_log("sh-areq3-adopt");
+        let local = server_state(dir.path(), "local").await;
+        let hub = server_state(dir.path(), "hub").await;
+        let other_daemon = DirectSessionRegistration {
+            host: Some("build-07".to_string()),
+            name: Some("fix-parser".to_string()),
+            ..DirectSessionRegistration::bare(SessionStatus::Running)
+        };
+        let answer = register_on(&hub, "s-other", "origin-isolated", other_daemon).await;
+        let _ = writeln!(log, "other daemon's answer: {answer}");
+
+        launched(&local, "s-mine", r#"{"session_name":"fix-parser"}"#).await;
+        launched(&local, "s-lint", r#"{"session_name":"lint"}"#).await;
+        launched(&local, "s-holder", r#"{"session_name":"taken-here"}"#).await;
+        let sessions = AppStateLocalSessions {
+            state: local.clone(),
+            host: Some("Build-07".to_string()),
+        };
+
+        // Another host's scope, or a name a session here holds: kept.
+        let registration = sessions.describe("s-lint").await.expect("described");
+        for answer in [
+            answer_naming("s-lint", "build-08", "lint-elsewhere"),
+            answer_naming("s-lint", "build-07", "taken-here"),
+        ] {
+            let adopted =
+                adopt_registered_handle(&sessions, "s-lint", "hub", &registration, &answer).await;
+            let _ = writeln!(log, "answer {answer} adopted: {adopted}");
+            assert!(!adopted, "{answer}; {hint}");
+        }
+        assert_eq!(
+            local_name(&local, "s-lint").await.as_deref(),
+            Some("lint"),
+            "{hint}"
+        );
+
+        let registration = sessions.describe("s-mine").await.expect("described");
+        assert_eq!(registration.name.as_deref(), Some("fix-parser"), "{hint}");
+        let answer = register_on(&hub, "s-mine", "origin-build-07", registration.clone()).await;
+        let _ = writeln!(log, "hub answer: {answer}");
+        let given = answer["handle"]["name"].as_str().unwrap_or_default().to_string();
+        assert!(
+            !given.is_empty() && given != "fix-parser",
+            "a generated name: {answer}; {hint}"
+        );
+        assert!(
+            adopt_registered_handle(&sessions, "s-mine", "hub", &registration, &answer).await,
+            "{hint}"
+        );
+        assert_eq!(
+            local_name(&local, "s-mine").await,
+            Some(given.clone()),
+            "{hint}"
+        );
+
+        let again = sessions.describe("s-mine").await.expect("described");
+        assert_eq!(again.name.as_deref(), Some(given.as_str()), "{hint}");
+        let answer = register_on(&hub, "s-mine", "origin-build-07", again.clone()).await;
+        let _ = writeln!(log, "hub answer to the adopted name: {answer}");
+        assert_eq!(answer["handle"]["name"], serde_json::json!(given), "{hint}");
+        assert!(
+            !adopt_registered_handle(&sessions, "s-mine", "hub", &again, &answer).await,
+            "{hint}"
+        );
+
+        // A second hub answering yet another name is not followed.
+        let flapping = answer_naming("s-mine", "build-07", "second-hub-name");
+        assert!(
+            !adopt_registered_handle(&sessions, "s-mine", "hub-2", &again, &flapping).await,
+            "{hint}"
+        );
+        assert_eq!(local_name(&local, "s-mine").await, Some(given), "{hint}");
+    }
+
+    /// SH-AREQ1: the daemon sends the name a session holds here, and none
+    /// for a child session (its handle is its parent's) or one whose handle
+    /// moved to another session. A dotted id whose head names no session is
+    /// a session of its own and sends its own name.
+    #[tokio::test]
+    async fn sh_areq1_child_and_superseded_sessions_send_no_name() {
+        use std::io::Write as _;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut log, hint) = sh_log("sh-areq1-no-name");
+        let local = server_state(dir.path(), "local").await;
+        launched(&local, "s-parent", r#"{"session_name":"review-2"}"#).await;
+        launched(&local, "s-parent.corner-cases", "{}").await;
+        launched(&local, "s-old", r#"{"session_name":"fix"}"#).await;
+        launched(
+            &local,
+            "s-new",
+            r#"{"session_name":"fix","session_name_replace":true}"#,
+        )
+        .await;
+        launched(&local, "imported.bar", r#"{"session_name":"dotted"}"#).await;
+        let sessions = AppStateLocalSessions {
+            state: local,
+            host: Some("build-07".to_string()),
+        };
+        for (id, name, replace) in [
+            ("s-parent", Some("review-2"), false),
+            ("s-parent.corner-cases", None, false),
+            ("s-old", None, false),
+            ("s-new", Some("fix"), true),
+            ("imported.bar", Some("dotted"), false),
+        ] {
+            let registration = sessions.describe(id).await.expect("described");
+            let _ = writeln!(
+                log,
+                "{id}: {}",
+                serde_json::to_string(&registration).unwrap()
+            );
+            assert_eq!(
+                (registration.name.as_deref(), registration.replace),
+                (name, replace),
+                "{id}; {hint}"
+            );
+        }
     }
 }

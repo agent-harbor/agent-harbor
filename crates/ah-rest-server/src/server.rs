@@ -1634,6 +1634,12 @@ impl Server {
                 "/sessions/:id/recording",
                 get(handlers::sessions::download_session_recording),
             )
+            // Session-Handles.md SH-AREQ7: a handle, id or id prefix read
+            // into one session, or every candidate.
+            .route(
+                "/sessions/resolve",
+                get(handlers::sessions::resolve_session_reference),
+            )
             .route("/sessions/:id", get(handlers::sessions::get_session))
             .route(
                 "/sessions/:id/configuration",
@@ -2949,6 +2955,10 @@ impl Server {
                 post(handlers::onboard::import_credentials),
             )
             .route(
+                "/onboard/reauth-provider",
+                post(handlers::onboard::reauth_provider),
+            )
+            .route(
                 "/onboard/browser-profiles",
                 get(handlers::onboard::get_browser_profiles),
             )
@@ -3238,6 +3248,20 @@ impl Server {
                     handlers::hosted_platform::hosted_webui_access_middleware,
                 )));
             }
+        }
+
+        // Session-Handles.md SH-AREQ7: every `/api/v1/sessions/{id}/…` route
+        // takes a handle or an id prefix where it takes a session id. The
+        // reference is resolved before routing, so the layer wraps the whole
+        // application as its fallback service: a route's `{id}` capture is
+        // fixed once the router has matched it. Single-user servers only (see
+        // `resolve_session_path_reference`).
+        if !matches!(config.deployment_mode, crate::DeploymentMode::MultiTenant) {
+            let resolver = axum::middleware::from_fn_with_state(
+                webui_state.clone(),
+                crate::session_handles::resolve_session_path_reference,
+            );
+            app = Router::new().fallback_service(tower::Layer::layer(&resolver, app));
         }
 
         // REAL-HOSTED surface: merge the DB-backed `platform_router` (from the

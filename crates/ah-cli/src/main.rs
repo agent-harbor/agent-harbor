@@ -38,12 +38,25 @@ fn install_broken_stdout_pipe_handler() {
         if message == Some(broken_stdout_message.as_str()) {
             terminate_for_broken_stdout();
         }
+        // A release build aborts after this hook, and the default hook writes
+        // only to stderr, which for a viewer may be a terminal that is gone:
+        // the panic is recorded in the log file first
+        // (`specs/Logging-Guidelines.md` § Panics).
+        ah_logging::record_panic(panic_info);
         default_hook(panic_info);
     }));
 }
 
+/// Windows has no broken-pipe convention to keep; the hook only records the
+/// panic in the log file (`specs/Logging-Guidelines.md` § Panics).
 #[cfg(not(unix))]
-fn install_broken_stdout_pipe_handler() {}
+fn install_broken_stdout_pipe_handler() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        ah_logging::record_panic(panic_info);
+        default_hook(panic_info);
+    }));
+}
 
 fn is_broken_pipe_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -1275,7 +1288,11 @@ async fn run() -> Result<()> {
 ///
 /// Only the user-facing entrypoints qualify: bare `ah` (the configured `tui` or
 /// `webui`), `ah tui` and `ah webui`. Every other subcommand keeps its own
-/// behaviour. So does any run a script or harness drives: `--non-interactive`,
+/// behaviour, and that includes the subcommands of `ah tui`: `ah tui dashboard`
+/// and `ah tui acp-client` are what Agent Harbor itself runs inside multiplexer
+/// panes (an agent launch spawns `ah tui acp-client`), so on a machine that was
+/// never onboarded a wizard there would stand in front of the agent the user
+/// started. So does any run a script or harness drives: `--non-interactive`,
 /// `--json`, non-terminal stdio, or `AH_SKIP_ONBOARDING` set to `1` or `true`.
 fn should_auto_run_onboarding(
     cli: &Cli,
@@ -1283,10 +1300,11 @@ fn should_auto_run_onboarding(
     interactive_terminal: bool,
     skip_env: Option<&str>,
 ) -> bool {
-    let entrypoint = matches!(
-        cli.command,
-        None | Some(Commands::Tui(_)) | Some(Commands::Webui(_))
-    );
+    let entrypoint = match &cli.command {
+        None | Some(Commands::Webui(_)) => true,
+        Some(Commands::Tui(args)) => args.subcommand.is_none(),
+        Some(_) => false,
+    };
     let skipped = skip_env
         .map(str::trim)
         .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
@@ -1359,8 +1377,14 @@ mod tests {
             );
         }
 
-        // Other subcommands never trigger the wizard, interactive or not.
-        let subcommands: [&[&str]; 2] = [&["ah", "onboard"], &["ah", "health"]];
+        // Other subcommands never trigger the wizard, interactive or not. That
+        // includes the `ah tui` subcommands Agent Harbor runs in its own panes.
+        let subcommands: [&[&str]; 4] = [
+            &["ah", "onboard"],
+            &["ah", "health"],
+            &["ah", "tui", "dashboard"],
+            &["ah", "tui", "acp-client", "--acp-agent-cmd", "codex-acp"],
+        ];
         for argv in subcommands {
             assert!(
                 !trigger(argv, false, true, None),

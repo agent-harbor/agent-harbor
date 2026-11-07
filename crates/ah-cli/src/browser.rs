@@ -2678,7 +2678,17 @@ fn ensure_profile_exists_for_new_instance(profile_name: &str, profile_dir: &Path
     if profile_dir.exists() {
         return Ok(());
     }
+    write_new_profile_layout(profile_name, profile_dir)
+}
 
+/// Give `profile_dir` the layout every new managed profile starts with: the
+/// Chromium `Default` directory and a fresh `metadata.json` naming
+/// `profile_name`.
+///
+/// Existing cookie databases are left alone, so a profile whose cookies were
+/// written before it had metadata (onboarding's cookie migration does that)
+/// becomes a complete profile without losing them.
+pub(crate) fn write_new_profile_layout(profile_name: &str, profile_dir: &Path) -> Result<()> {
     let chromium_dir = profile_dir.join("browsers").join("chromium").join("Default");
     fs::create_dir_all(&chromium_dir).with_context(|| {
         format!(

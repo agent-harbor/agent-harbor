@@ -1,0 +1,35 @@
+#+TITLE: ACP session/new reports a current model that its own model catalog does not list
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: agent-harbor @ f9da19f2778 (`agents`)
+  :area: crates/ah-rest-server ACP gateway, session/new model state (test acp_models::acp_session_new_includes_model_catalog)
+  :END:
+
+* Observed
+
+  =acp_models::acp_session_new_includes_model_catalog= fails at its
+  assertion "current model should be one of the available models"
+  (=crates/ah-rest-server/tests/acp_models.rs=, line 82). The =session/new=
+  response for =agent: "sonnet"= carries a non-empty
+  =result.models.availableModels= and a =result.models.currentModelId=, but no
+  entry of the catalog has that =modelId=.
+
+  Reproduced on a clean worktree of =origin/agents= at f9da19f2778 on Linux
+  x86_64 (gpu-server-002), twice, run alone:
+  =just test-rust-package-focused ah-rest-server --test acp_models -E 'test(=acp_session_new_includes_model_catalog)'=.
+  It fails the same way on the FSA11 tree, which does not touch the ACP code.
+  The 2026-11-05 heap-corruption issue below named this test as unattributed;
+  it is now attributed: it fails on a clean checkout.
+
+* Expected
+
+  The ACP =session/new= model state lists the session's current model among
+  the available models (the ACP session-config contract the test pins), so a
+  client can show and switch the model.
+
+* Related
+
+  - =issues/2026-11-05-cargo-nextest-runs-on-the-host-abort-with-malloc-heap-corruption-blocking-baseline-attribution.org=

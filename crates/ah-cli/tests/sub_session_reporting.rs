@@ -322,6 +322,7 @@ for line in sys.stdin:
                         workers: &[],
                         priority: Default::default(),
                         description: None,
+                        name: None,
                     })
                     .await;
             });
@@ -958,6 +959,7 @@ mod settlement {
                     workers: &[],
                     priority: Default::default(),
                     description: None,
+                    name: None,
                 })
                 .await;
             ah_cli::session_report::start_report(

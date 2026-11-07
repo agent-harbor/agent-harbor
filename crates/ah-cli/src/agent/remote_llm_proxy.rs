@@ -768,6 +768,7 @@ pub async fn open_capture_session(
     match client.prepare(&params).await {
         Ok(prepared) => {
             let issued = prepared.capture_session;
+            log_capture_session_opened(launch.proxy.url.origin(), &issued);
             launch.selected =
                 issued.account.clone().map(|account| (account, issued.selection_reason.clone()));
             launch.opened = Some(RecordedLlmProxy {
@@ -799,6 +800,28 @@ pub async fn open_capture_session(
             launch.proxy.url
         )),
     }
+}
+
+/// Log the account the proxy host bound the launch's capture session to, once,
+/// when the session is opened (`specs/Remote-LLM-Proxy-Account-Selection.md`
+/// § Affinity, the operator's log). The launch runs in this `ah` process, so
+/// the line lands in its log (`agent-harbor.log`); the proxy's journal has the
+/// matching `issued capture session` line under the same ids. The account's
+/// label and the ids only: the placeholder descriptor and the device token are
+/// never logged.
+fn log_capture_session_opened(proxy: &str, issued: &llm_api_proxy::remote::CaptureSessionIssued) {
+    tracing::info!(
+        target: "ah::agent::remote_llm_proxy",
+        ah_session_id = %issued.ah_session_id,
+        capture_session_id = %issued.capture_session_id,
+        agent = %issued.agent,
+        // A proxy that predates account selection names no account: the
+        // host's default serves the session.
+        account = %issued.account.as_deref().unwrap_or("<proxy host default>"),
+        selection_reason = %issued.selection_reason.as_deref().unwrap_or("unknown"),
+        proxy = %proxy,
+        "the remote LLM proxy bound the launch to an account"
+    );
 }
 
 /// What [`resolve_with`] decided for one launch.
@@ -1320,6 +1343,7 @@ async fn prepare_relay(
         }
         None => {
             let prepared = client.prepare(params).await.map_err(failed)?;
+            log_capture_session_opened(&url, &prepared.capture_session);
             Ok(PreparedRelay {
                 url,
                 ca_path: prepared.ca.path,
