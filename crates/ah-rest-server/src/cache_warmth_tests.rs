@@ -446,3 +446,82 @@ async fn test_warmth_store_learns_gap_samples_from_history_once() {
         2
     );
 }
+
+/// Claude Code's status-line report as Agent Harbor's command forwards it.
+fn agent_cache_report(secs: i64, warm: bool, expires_in: Option<i64>) -> SessionEvent {
+    SessionEvent::AgentCacheReport(ah_rest_api_contract::SessionAgentCacheReportEvent {
+        warm,
+        ttl_secs: Some(3600),
+        expires_at: expires_in.map(|delta| u64::try_from(T0 + delta).unwrap()),
+        recache_tokens_if_cold: Some(48_000),
+        timestamp: u64::try_from((T0 + secs) * 1000).unwrap(),
+    })
+}
+
+/// The agent's report outranks the captured traffic: after a captured
+/// request (deadline an hour after it), a report made after that request
+/// moves the published deadline to the report's `expires_at`, with source
+/// `agent`; a later request supersedes it again until the agent reports; a
+/// report alone, with nothing captured, is an estimate.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#sources-in-order-of-precedence
+#[tokio::test]
+async fn test_warmth_store_takes_the_agent_report_over_captured_traffic() {
+    let clock = Arc::new(UnwakingClock(StdMutex::new(at(0))));
+    let tracker = CacheWarmthTracker::builder()
+        .clock(clock.clone())
+        .auth_modes(Arc::new(FixedAuthModes(HashMap::from([(
+            "claude:sub".to_string(),
+            AuthMode::Subscription,
+        )]))))
+        .build();
+    let mut updates = tracker.subscribe();
+
+    // The server knows the sessions (their agent, model and endpoint) before
+    // their events arrive, as it does every session it lists.
+    for id in ["s-sub", "s-report-only"] {
+        let session = claude_session(id, false);
+        assert_eq!(
+            tracker.session_warmth(&session, || async { Vec::new() }).await,
+            None
+        );
+    }
+
+    tracker.observe("s-sub", &llm_request(0, false, Some("sub")));
+    tracker.settled().await;
+    let captured = only_update(&mut updates);
+    assert_eq!(
+        captured.cache_warmth.source,
+        Some(CacheWarmthSource::Capture)
+    );
+    assert_eq!(captured.cache_warmth.deadline, Some(at(3600)));
+
+    clock.set(at(30));
+    tracker.observe("s-sub", &agent_cache_report(20, true, Some(3590)));
+    tracker.settled().await;
+    let reported = only_update(&mut updates);
+    assert_eq!(reported.cache_warmth.source, Some(CacheWarmthSource::Agent));
+    assert_eq!(reported.cache_warmth.deadline, Some(at(3590)));
+    assert_eq!(reported.cache_warmth.state, CacheWarmthState::Warm);
+    assert_eq!(reported.cache_warmth.prefix_tokens, Some(48_000));
+
+    // A newer request: the report no longer describes the cache.
+    clock.set(at(120));
+    tracker.observe("s-sub", &llm_request(100, true, Some("sub")));
+    tracker.settled().await;
+    let superseded = only_update(&mut updates);
+    assert_eq!(
+        superseded.cache_warmth.source,
+        Some(CacheWarmthSource::Capture)
+    );
+    assert_eq!(superseded.cache_warmth.deadline, Some(at(3700)));
+
+    // A report with nothing captured is an estimate of its own.
+    tracker.observe("s-report-only", &agent_cache_report(110, true, Some(400)));
+    tracker.settled().await;
+    let alone = only_update(&mut updates);
+    assert_eq!(alone.session_id, "s-report-only");
+    assert_eq!(alone.cache_warmth.source, Some(CacheWarmthSource::Agent));
+    assert_eq!(alone.cache_warmth.deadline, Some(at(400)));
+}

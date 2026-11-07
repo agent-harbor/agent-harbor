@@ -16421,6 +16421,53 @@
           }
         }
       },
+      "SessionAgentCacheReportEvent": {
+        "type": "object",
+        "description": "The agent's own report of its main conversation's prompt cache: Claude\nCode's status-line `prompt_cache` object (2.1.251 and later,\n<https://code.claude.com/docs/en/statusline#prompt-cache-fields>), as Agent\nHarbor's status-line command forwards it. The session's warmth estimate\ntakes it over every other source while no later main-conversation request\nwas made.",
+        "required": [
+          "warm",
+          "timestamp"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`prompt_cache.expires_at`, Unix seconds; absent when the agent's last\nresponse reported no cache tokens.",
+            "minimum": 0
+          },
+          "recache_tokens_if_cold": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`prompt_cache.recache_tokens_if_cold`.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the agent reported it, Unix milliseconds.",
+            "minimum": 0
+          },
+          "ttl_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`prompt_cache.ttl` in seconds (`\"5m\"` is 300, `\"1h\"` 3600).",
+            "minimum": 0
+          },
+          "warm": {
+            "type": "boolean",
+            "description": "`prompt_cache.warm`: the cached prefix is within its lifetime."
+          }
+        }
+      },
       "SessionAgentQuestionEvent": {
         "type": "object",
         "description": "Session-lifecycle event: the native/third-party agent is **blocked on a\nquestion** and the session has parked awaiting an answer.\n\nThis is the first-class contract signal for a synchronous, blocking\n`agentQuestion` — a category distinct from an async feedback request. It is\nemitted **alongside** [`SessionEvent::SessionAwaitingInput`] when the session\nparks on a question (see [`crate::SessionEvent::agent_question`]) and is\nreleased **only** by delivering an answer through `Session::deliver` (which\nemits `SessionResumed{deliverer}`). The inline human-answer card (WebUI/TUI)\nand the analytics key off this event; see\n`specs/Agent-Question-Automation.md`.\n\nThe [`options`](Self::options) are stored as a JSON-encoded byte string (an\narray of `{ id?, label, description?, preview?, recommended? }` objects,\nmirroring the scenario-format `QuestionOption`) so the SSZ union stays a flat\nlist of byte-string / scalar fields while the JSON surface round-trips the\nstructured option list.",
@@ -18807,6 +18854,29 @@
               }
             ],
             "description": "Badge attribution: the patch id of the commit the preceding\n`SessionGitCommitAttributed` named. Appended last so every earlier SSZ\nunion index is unchanged; a reader that does not know it drops it and\nkeeps the commit."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionAgentCacheReportEvent",
+                "description": "The agent reported its main conversation's prompt cache (Claude\nCode's status line). Appended last so every earlier SSZ union index\nis unchanged; a reader that does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "agent_cache_report"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The agent reported its main conversation's prompt cache (Claude\nCode's status line). Appended last so every earlier SSZ union index\nis unchanged; a reader that does not know it drops it."
           }
         ]
       },

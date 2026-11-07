@@ -959,6 +959,7 @@ mod tests {
             web_search: false,
             snapshot_cmd: None,
             activity_cmd: None,
+            status_line_cmd: None,
             model: None,
             acp_binary: None,
             acp_stdio_command: None,

@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M3 Claude Code status-line source. M7 leftovers: the activity TUI inbox controls wait on approval of Agent-Activity-TUI-PRD.md § "Inbox and Progress in the Status Line". M6 is blocked only on a Manager scheduler that fires evaluations at a computed time (issues/2026-11-05-manager-has-no-evaluation-scheduler.org, a design decision for specs/Manager-Agent.md). With hub-session-identity: an end cause on direct-session registrations so the inbox can drop sessions of crashed hosts (issues/2026-11-05-the-hub-inbox-offers-sessions-of-crashed-hosts-as-waiting-for-the-user.org), and the fleet inputs for warmth on the hub. M4/M5 leftovers in their Outstanding Tasks; M0-M2 leftovers in theirs
-  :last_updated: 2026-11-06
-  :current_milestone: M3
-  :executive_summary: M0 done: user-set session priority. M1 done: surface catalog and warmth function. M2 done: server-side warmth estimate. M4 done: the ah-inbox selector (boosts, reach margin, explanations without money), GET /api/v1/inbox from a server-side wait fold, SessionCacheExpiring, the inbox.* keys, ah inbox list. M5 done: Prev / Next and the bell's list replace the Input Required Modal; priority and warmth chips, live explanation strip with priority keys on the task page; card chips; "Inbox order" sort. M6 landed except firing: --auto-answer-timing on every surface, the deadline schedule and fire margin, the deadline evaluation that never steers a held question, {{CACHE_DEADLINE}} in the Manager prompt. M7 done: the TUI dashboard renders the server's inbox order with priority and warmth chips and live explanations; ] / [ Next and Prev; 1-4 set priority. M11 done: the daemon merges its fleet's inboxes. Next: M3.
+  :next_steps: M7 leftovers: the activity TUI inbox controls wait on approval of Agent-Activity-TUI-PRD.md § "Inbox and Progress in the Status Line". M6 is blocked only on a Manager scheduler that fires evaluations at a computed time (issues/2026-11-05-manager-has-no-evaluation-scheduler.org, a design decision for specs/Manager-Agent.md). With hub-session-identity: an end cause on direct-session registrations so the inbox can drop sessions of crashed hosts (issues/2026-11-05-the-hub-inbox-offers-sessions-of-crashed-hosts-as-waiting-for-the-user.org), and the fleet inputs for warmth on the hub. M4/M5 leftovers in their Outstanding Tasks; M0-M2 leftovers in theirs
+  :last_updated: 2026-11-07
+  :current_milestone: M6
+  :executive_summary: M0 done: user-set session priority. M1 done: surface catalog and warmth function. M2 done: server-side warmth estimate. M4 done: the ah-inbox selector (boosts, reach margin, explanations without money), GET /api/v1/inbox from a server-side wait fold, SessionCacheExpiring, the inbox.* keys, ah inbox list. M5 done: Prev / Next and the bell's list replace the Input Required Modal; priority and warmth chips, live explanation strip with priority keys on the task page; card chips; "Inbox order" sort. M6 landed except firing: --auto-answer-timing on every surface, the deadline schedule and fire margin, the deadline evaluation that never steers a held question, {{CACHE_DEADLINE}} in the Manager prompt. M7 done: the TUI dashboard renders the server's inbox order with priority and warmth chips and live explanations; ] / [ Next and Prev; 1-4 set priority. M11 done: the daemon merges its fleet's inboxes. M3 done: Claude Code 2.1.251+ reports its prompt cache through Agent Harbor's status-line command, and that report outranks every other warmth source.
   :END:
 
 * Introduction
@@ -770,28 +770,55 @@
 
 ** M3: Claude Code status-line source
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2
    :complexity: small
    :END:
 
 *** Deliverables
-    - [ ] Agent Harbor installs a status-line command in the settings it launches Claude Code (2.1.251 or later) with, chaining any status line the user already configured.
-    - [ ] The command forwards prompt_cache.warm, ttl, expires_at and recache_tokens_if_cold to the session's estimate as the agent-reported source, which outranks every other source.
-    - [ ] Older Claude Code versions are launched unchanged.
+    - [X] Agent Harbor installs a status-line command in the settings it launches Claude Code (2.1.251 or later) with, chaining any status line the user already configured.
+    - [X] The command forwards prompt_cache.warm, ttl, expires_at and recache_tokens_if_cold to the session's estimate as the agent-reported source, which outranks every other source.
+    - [X] Older Claude Code versions are launched unchanged.
 
 *** Verification
     - test_name: test_claude_launch_installs_status_line_and_chains_user_command
       description: Unit, crates/ah-agents/src/claude.rs prepare_launch inspection. The generated settings carry Agent Harbor's status-line command; a user status line is preserved and invoked by it.
-      status: pending
+      status: passing
       negative_control: For a Claude Code version below 2.1.251 the settings are unchanged
     - test_name: test_status_line_command_forwards_prompt_cache_fields
       description: Unit on the status-line command. Given the status-line JSON Claude Code documents, it forwards warm, ttl, expires_at and recache_tokens_if_cold, and prints the user's command output unchanged; malformed input forwards nothing and still prints.
-      status: pending
+      status: passing
     - test_name: e2e_claude_code_status_line_feeds_cache_warmth
-      description: Higher layer, native-tui-mode suite (the status line renders only in Claude Code's interactive TUI). A real Claude Code behind the LLM API Proxy; after a turn, cacheWarmth reports source agent with the expires_at Claude Code emitted, outranking the captured-traffic deadline.
-      status: pending
+      description: Higher layer, tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs (the native-tui-mode suite drives shimmed commands, not Claude Code, and the REST executor runs Claude Code under --print, where no status line runs). An interactive, recorded `ah claude` in a terminal (script(1)) with a private daemon: real Claude Code behind the LLM API Proxy; read through the daemon from the moment the session is listed, as the dashboard and the inbox read it; after a turn, the daemon's cacheWarmth is warm with source agent and the expires_at Claude Code emitted (read back from the session's AHR), outranking the activity fallback the session would otherwise have. Outranking captured traffic is test_warmth_store_takes_the_agent_report_over_captured_traffic.
+      status: passing
       allowed_mocks: LLM API Proxy scenario mock for the LLM only
+    - test_name: test_warmth_agent_report_outranks_every_other_source
+      description: Unit, crates/ah-llm-cost/src/warmth_tests.rs. The report's expires_at is the deadline (over capture and a provider), exact, source agent; a report older than the last main-conversation request is superseded; warm false is cold; a report alone is an estimate.
+      status: passing
+    - test_name: test_warmth_store_takes_the_agent_report_over_captured_traffic
+      description: Server, crates/ah-rest-server/src/cache_warmth_tests.rs. The tracker publishes the report's deadline over a captured request's, the capture's again after a later request, and a report with nothing captured.
+      status: passing
+    - test_name: written_events_reach_the_session_event_observers
+      description: crates/ah-server/src/recorder.rs. The REST server's session event observers see every event a recorder writes through the daemon's recording aggregator, so the warmth and inbox trackers follow a recorded launch the server already read.
+      status: passing
+
+*** Spec Changes
+    - specs/Inbox-Prioritization.md § "Sources, in order of precedence", item 1: how the source works. The launch puts `ah agent status-line` in the process settings (--settings, above user, project and local); the command forwards the fields to the recorder, which records each change as the session's agent_cache_report event, then runs the user's status line (local over project over user, padding and refreshInterval carried) and prints its output. A managed status line wins and nothing is reported; an older Claude Code, and a --print launch (Claude Code runs no status line there, as in the REST executor's turns), report nothing. Freshness: the report is the deadline, exact, until a later main-conversation request; warm false or no expires_at is cold; neutral stays neutral. Any status line hides most of Claude Code's footer hints.
+
+*** Implementation Details
+    - ah-llm-cost: AgentCacheReport in SessionObservations; warmth() applies the current report over the observed estimate (agent_reported), keeping its surface and stake.
+    - Contract: SessionEvent::AgentCacheReport(SessionAgentCacheReportEvent), appended last in the SSZ union (wire-golden sample added; the fixture is extended only at a pin cut); every exhaustive match updated.
+    - Recorder: IPC Request::CacheReport (appended last), recorded as the session's event by both recorder loops; a repeat of the last report is not recorded again (cache_report_changed).
+    - ah agent status-line (hidden): reads the status-line JSON, forwards prompt_cache within 1 s, runs AH_CLAUDE_STATUS_LINE_CHAIN with the same input; always exits 0.
+    - Launch: AgentLaunchConfig.status_line_cmd, set by ah agent start; ClaudeAgent installs it for 2.1.251 and later, resolving the user's status line with ah_recorder::claude_code_settings.
+    - Server: the warmth tracker folds the latest report into the session's observations.
+    - Daemon: the recording aggregator tells the REST server's session event observers (the cache-warmth and inbox trackers) of every event a recorder writes (RecordingAggregator::with_session_observers); before, a recorded launch's events never reached them after the server first read the session (issues/2026-11-07-a-local-daemon-session-read-before-its-recorder-reports-keeps-no-cache-warmth.org, resolved; test written_events_reach_the_session_event_observers).
+    - Review fixes: the recorder remembers a report as recorded only once it is written; the user's status line runs concurrently with the forward, within 10 s, its output shown only on exit 0, its input written while its output is read; Git Bash or PowerShell on Windows; the ah path quoted; an isolated launch ignores an inherited CLAUDE_CONFIG_DIR; a tool allow-list launch chains nothing; a chained `ah agent status-line` is not run.
+    - Fixture fix (launcher-commands): a launch no longer inherits the request capture of whoever runs the test (lowercase proxy variables, NODE_EXTRA_CA_CERTS, AH_RECORDER_IPC_SOCKET, AH_REQUEST_CAPTURE_ACTIVE); run from an agent session, the real-Claude tests sent their requests through that session's capture to the real provider.
+    - Mutations that each turn a named test red: no agent precedence, no freshness rule, no version gate, no chained user command, no forwarding, no tracker fold, no launch wiring.
+
+*** Outstanding Tasks
+    - The e2e runs on Linux only (script(1) provides the terminal).
 
 *** Modules to Study & Entry Points
     - crates/ah-agents/src/claude.rs and crates/ah-agents/src/claude_code/ - how Claude Code is launched and its settings assembled

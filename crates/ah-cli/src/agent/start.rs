@@ -13101,6 +13101,16 @@ impl AgentStartArgs {
         );
         if let Ok(ah_path) = ah_full_path() {
             config = config.activity_cmd(format!("{ah_path} agent fs snapshot 2>/dev/null"));
+            // The agent-reported cache source (`specs/Inbox-Prioritization.md`
+            // § "Sources, in order of precedence"); the launcher installs it
+            // only where the agent's status line reports its cache. The path is
+            // quoted for the shell Claude Code runs it in: Git Bash drops the
+            // backslashes of an unquoted Windows path, and any shell splits one
+            // with spaces.
+            config = config.status_line_cmd(format!(
+                "{} agent status-line",
+                crate::credentials::service_oauth::shell_quote(&ah_path)
+            ));
             if let Some(provider) = continuous {
                 config = config.snapshot_cmd(format!(
                     "{ah_path} agent fs snapshot --fs-snapshots {} 2>/dev/null",

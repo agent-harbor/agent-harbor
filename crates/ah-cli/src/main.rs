@@ -486,6 +486,8 @@ async fn run() -> Result<()> {
                 | AgentCommands::NotificationHook(_)
                 // So does the turn-boundary hook (M6).
                 | AgentCommands::TurnBoundary(_)
+                // And the status line, whose stdout Claude Code draws.
+                | AgentCommands::StatusLine(_)
         ),
         // ACP client (bridges to external agent) logs to file
         Some(Commands::Acp(ref args))
@@ -896,6 +898,7 @@ async fn run() -> Result<()> {
             AgentCommands::Monitor(ref args) => args.clone().run().await,
             AgentCommands::NotificationHook(ref args) => args.clone().run().await,
             AgentCommands::TurnBoundary(ref args) => args.clone().run().await,
+            AgentCommands::StatusLine(ref args) => args.clone().run().await,
             AgentCommands::Issue { ref subcommand } => match subcommand {
                 ah_cli::agent::issue::IssueCommands::Confirmed(args) => args.clone().run().await,
                 ah_cli::agent::issue::IssueCommands::Withdrawn(args) => args.clone().run().await,

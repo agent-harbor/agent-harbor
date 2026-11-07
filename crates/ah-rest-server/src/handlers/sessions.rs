@@ -1256,6 +1256,7 @@ fn event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
         SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
+        SessionEvent::AgentCacheReport(_) => "agent_cache_report",
     }
 }
 
@@ -1449,6 +1450,10 @@ fn event_label(event: &SessionEvent) -> String {
             "Commit patch id: {}",
             String::from_utf8_lossy(&event.commit_sha)
         ),
+        SessionEvent::AgentCacheReport(event) => match (event.warm, event.expires_at) {
+            (true, Some(expires_at)) => format!("Agent cache report: warm until {expires_at}"),
+            _ => "Agent cache report: cold".to_string(),
+        },
         SessionEvent::SessionPullRequestAttributed(event) => format!(
             "Pull request attributed: {} #{} {}",
             event.forge_kind.as_str(),

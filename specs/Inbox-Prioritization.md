@@ -198,6 +198,34 @@ Claude Code subagents and forks, which run on their own 5-minute prefixes.
    conversation's cache to its status line: `prompt_cache.warm`, `ttl`,
    `expires_at` and `recache_tokens_if_cold`. Agent Harbor sets a status-line
    command in the settings it launches Claude Code with, and reads these fields.
+   - **The command.** The launch puts `ah agent status-line` in the process
+     settings (`--settings`), which outrank the user's, the project's and the
+     local ones. It sends the fields to the session's recorder, which records
+     each change as the session's `agent_cache_report` event. It then runs the
+     status line the user configured (the local settings' over the project's
+     over the user's) with the same input, and prints that output unchanged.
+     The user's `padding` and `refreshInterval` carry over. A managed (policy)
+     status line outranks the process settings, so where one is set, Claude
+     Code runs it and nothing is reported. Claude Code also runs no status
+     line of ours under a user-level `disableAllHooks`, a managed
+     `allowManagedHooksOnly`, or in a workspace whose trust dialog was not
+     accepted
+     (<https://code.claude.com/docs/en/statusline#status-line-not-appearing>).
+     An older Claude Code is launched unchanged. A launch with a tool allow-list
+     loads no settings file (`--setting-sources ""`), so it chains no user status
+     line, though it still reports. The user's status line runs as Claude Code
+     would run it: its output is shown only when it exits 0, and one still
+     running after 10 seconds is stopped and shows nothing. Claude Code runs a status line only in its interactive
+     interface, so a `--print` launch (a non-interactive turn, such as the REST
+     executor's) reports nothing, and the next source speaks.
+   - **Freshness.** The report's `expires_at` is the deadline, with `exact`
+     confidence, while no main-conversation request started after it. A later
+     request is one the report does not describe, so the next source speaks
+     until the agent reports again. `warm: false`, or no `expires_at` (the last
+     response reported no cache tokens), is `cold`. A `neutral` surface stays
+     `neutral`.
+   - Any status line hides most of Claude Code's footer hints, so a session
+     launched this way shows fewer of them than a plain `claude`.
 2. **Provider-reported.** An explicit Gemini cache reports its `expireTime`.
 3. **Captured traffic.** When the session's traffic passes through the capture
    ([LLM Request Capture](LLM-Request-Capture.md#implementation-status-ep14)),
