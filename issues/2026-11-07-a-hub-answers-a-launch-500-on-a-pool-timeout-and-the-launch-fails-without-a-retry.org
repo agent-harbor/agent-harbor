@@ -92,12 +92,23 @@
   - authentication audit lines that carry neither a device nor an address
     (=client_ip=unknown=), so a request cannot be attributed to a device.
 
-  The likeliest window is 20:56Z, but this is inferred, not verified:
+  The window comes from the launching side. nixos-ci-bare-002's
+  =agent-harbor.log= identifies 81509cfe as the zfs-snapshot-leak session.
+  A failed launch registers no session, so 81509cfe's registration at
+  21:22:30Z is the retry that worked, and the failure came shortly before
+  it:
 
-  - 20:55:49Z: the device's session 73a07373 is reported =completed=;
-  - 20:56:08Z: four pool acquires succeed after 13.3–15.0 s, the evening's
-    longest waits;
-  - 20:57:33Z: the device registers a new session, 2b6aecc9.
+  - 21:20:50Z: =GET /api/v1/llm-proxy/registration=, followed by no session
+    registration for about 100 s;
+  - 21:21:00Z: four pool acquires succeed after 7.0–7.6 s (started at about
+    21:20:53Z);
+  - 21:22:26Z: =GET /api/v1/llm-proxy/registration=, twice;
+  - 21:22:30Z: device afc43a6b registers 81509cfe.
+
+  So the failed launch most likely ran at about 21:20:50Z, behind that pool
+  queue. This is inferred: no line names the failed request's device or
+  status. Pool acquires peaked in this ten-minute window (95 slow acquires
+  in 21:20–21:30Z, up to 9.3 s).
 
   A 5xx should be logged with its route, the status, the cause
   (=PoolTimedOut=) and the authenticated device, so that a launch failure
