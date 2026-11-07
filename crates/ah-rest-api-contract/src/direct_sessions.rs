@@ -285,6 +285,19 @@ pub struct DirectSessionRegistration {
     /// `daemonCommit`, `daemonInstance`, inline).
     #[serde(flatten)]
     pub daemon: DirectSessionDaemon,
+    /// The session's runner is on an older Agent Harbor build than the one
+    /// installed on its machine, as the session's daemon judges it
+    /// ([`crate::types::SessionActivity::runner_behind`]). Sent only when
+    /// true, and only for a running session.
+    // specs/Live-Upgrades.md § Display.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runner_behind: bool,
+    /// A new launch of the session's agent would run another executable, as
+    /// the session's daemon judges it
+    /// ([`crate::types::SessionActivity::agent_upgrade_pending`]). Sent only
+    /// when true, and only for a running session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_upgrade_pending: bool,
 }
 
 impl DirectSessionRegistration {
@@ -301,6 +314,8 @@ impl DirectSessionRegistration {
             started_at: None,
             ended_at: None,
             daemon: DirectSessionDaemon::default(),
+            runner_behind: false,
+            agent_upgrade_pending: false,
         }
     }
 
@@ -363,6 +378,18 @@ impl DirectSessionRegistration {
         self.description =
             self.description.and_then(|text| normalize_session_description(&text).ok());
         self.daemon = self.daemon.sanitized();
+        self.without_marks_unless_running()
+    }
+
+    /// This registration without the upgrade marks unless its status is
+    /// `running`: a session that is not running has no runner to be behind
+    /// and no agent to upgrade.
+    #[must_use]
+    pub fn without_marks_unless_running(mut self) -> Self {
+        if self.status != SessionStatus::Running {
+            self.runner_behind = false;
+            self.agent_upgrade_pending = false;
+        }
         self
     }
 

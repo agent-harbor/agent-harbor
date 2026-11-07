@@ -41,3 +41,40 @@
     slowest pool.
   - Consider making =publish= wait for this job, as it already waits for
     =verify-electron-linux= through =build-and-upload-repos=.
+
+* 2026-11-07: recurrence in dry run 42074316354, every check passing
+
+  Observed in agent-harbor =release.yml= =workflow_dispatch= dry run
+  42074316354 (agents @ 7ee08caec2, whose =verify-linux-packages= job is
+  unchanged: =timeout-minutes: 60=, one =actions/download-artifact@v4= of
+  =linux-packages=). Read from the jobs API, the check-run annotations and the
+  job log on 2026-11-07.
+
+  - Job 127746367263 (runner garm-g1hhkmsrw1h4) started at 06:17:06Z.
+    "Download Linux artifacts" ran from 06:18:40Z to 07:16:24Z, 57 minutes,
+    for the =linux-packages= artifact of 11,595,906,770 bytes (the AppImage
+    alone is 3,188,734,792 bytes), about 3.4 MB/s.
+  - The three checks then ran and passed in 71 s (07:16:25Z to 07:17:36Z):
+    "Verify .deb package (Ubuntu 24.04)", "Verify .rpm package (Fedora 40)"
+    and "Verify AppImage (Ubuntu 24.04)" (=ah --version= and the embedded
+    WebUI served at =/=).
+  - The job nevertheless concluded =cancelled= at 07:17:40Z with "The job has
+    exceeded the maximum execution time of 1h0m0s". Every step, "Complete
+    job" included, is reported =success=; the timeout appears only in the
+    job's conclusion and annotation.
+
+  This time the checks finished just as the limit was reached, so the
+  outcome is a false failure rather than skipped checks; a slightly slower
+  download would have cut them off, as in the v0.6.16 rerun. Three
+  observations, three outcomes (truncated download, cut-off check, false
+  failure), all from the same cause.
+
+  The expectation is grounded in specs/Packaging.md § "WebUI embedding and
+  verification (all =ah=-bearing channels)", Verification contract: the
+  distro install verifiers (=scripts/verify-{deb,rpm}-install.sh=) and the
+  AppImage check are part of the release pipeline's post-build verification,
+  so the job that runs them must be able to finish on the release runners.
+  The spec does not set a time budget; the job's own work is about 3 minutes
+  (checkout, the three checks), and the rest is artifact transfer that
+  varies by runner, the same reason =build-and-upload-repos= was raised from
+  60 to 120 minutes in 1d18b77ee25.

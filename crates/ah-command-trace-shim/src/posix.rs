@@ -1633,9 +1633,14 @@ stackable_hooks::hook! {
     }
 }
 
+// `fcntl` is variadic, and its third argument is a pointer for the record
+// lock commands (`F_SETLK`, `F_GETLK`, `F_OFD_*`) and `F_GETOWN_EX`: glibc
+// reads it as `void *` (sysdeps/unix/sysv/linux/fcntl64.c). It is taken and
+// forwarded pointer-sized, so a pointer reaches the next `fcntl` whole; an
+// `int` argument travels in the same register.
 #[cfg(target_os = "linux")]
 stackable_hooks::hook! {
-    unsafe fn fcntl(fd: libc::c_int, cmd: libc::c_int, arg: libc::c_int) -> libc::c_int => my_fcntl {
+    unsafe fn fcntl(fd: libc::c_int, cmd: libc::c_int, arg: libc::c_ulong) -> libc::c_int => my_fcntl {
         let result = stackable_hooks::call_next!(fd, cmd, arg);
         if result >= 0 && (cmd == libc::F_DUPFD || cmd == libc::F_DUPFD_CLOEXEC) {
             update_fd_mapping(fd, result);

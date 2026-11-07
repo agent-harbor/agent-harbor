@@ -1758,10 +1758,10 @@ cookies are already covered by synced vault browser profiles, **this step is ski
 #### Step 8: Manager Name & Voice
 
 The GUI form of [Manager Name and Voice Setup](#manager-name-and-voice-setup):
-the suggestion pool as a grid of name buttons grouped by style, "Let me choose
-my own name", where to save the name, then the optional say-it check, voice
-enrollment and always-on offer. "Next" stays disabled until a name is chosen;
-the step has no "Skip" button.
+the Category and Name dropdowns on one screen, with the default selection and
+"Let me choose my own name" as the Name list's last entry (MN-Q18), where to
+save the name, then the optional say-it check, voice enrollment and always-on
+offer. "Next" confirms the selected name; the step has no "Skip" button.
 
 #### Step 9: Completion Screen
 
@@ -1942,18 +1942,29 @@ reaches it through the onboarding REST API
 
 ### Flow
 
-1. **Choose a name** (required). The step shows the whole suggestion pool
-   ([Voice-Channel.md → The suggestion pool](Voice-Channel.md#the-suggestion-pool)),
-   grouped by style (pets and playful names, classical names and stars,
-   helpers and scientists, maritime names) and in a new random order within
-   each group each time it is shown, so that no name is the habitual first
-   choice. It leaves out names the user already gives another Manager. A
-   last choice, **"Let me choose my own name"**, takes a typed name and checks
-   it against the vetting rules. When the name fails a rule, the step says
-   which rule and why, and the user may keep it anyway or pick another (MN-Q4).
-   Nothing is preselected, and the step does not continue until a name is
-   chosen: the user always picks a suggested name or types one, and there is
-   no default. The step never suggests "Harbor" and never fills in a name.
+1. **Choose a name** (required). One screen holds two dropdown menus
+   (MN-Q18):
+   - **Category** lists the styles of the suggestion pool
+     ([Voice-Channel.md → The suggestion pool](Voice-Channel.md#the-suggestion-pool)):
+     Classical and stars, Pets and playful, Helpers and scientists, Maritime.
+   - **Name** lists the admitted names of the selected category in
+     alphabetical order, leaving out names the user already gives another
+     Manager. Its last entry, **"Let me choose my own name"**, opens a text
+     field. A typed name is checked against the vetting rules; when it fails
+     one, the step says which rule and why, and the user may keep it anyway or
+     pick another (MN-Q4).
+
+   When the step opens, **Classical and stars → Vega** is selected (MN-Q18;
+   the default name awaits the operator's confirmation, see the decision). If
+   the default name is not available, because it left the pool or the user
+   already gives it to another Manager, the first name of the default
+   category is selected instead. Changing the category selects that
+   category's first name. The selection is only a starting point: nothing is
+   saved until the user confirms the step, and the step cannot be skipped
+   (MN-Q10). `voice.desktop.leader` still has no configuration default, and a
+   run with nobody to confirm the step never writes the preselected name
+   ([Onboarding without a person to answer](#manager-name-non-interactive)).
+   The step never offers "Harbor".
 
    ```text
    ┌─ Onboarding — Step 6/6 — Name your Manager ──────────┐
@@ -1962,18 +1973,13 @@ reaches it through the onboarding REST API
    │  "Vega, run the tests". Pick a name that is easy to  │
    │  say and rare in conversation.                       │
    │                                                      │
-   │  Classical and stars                                 │
-   │     ◯ Vega      ◯ Onyx      ◯ Hermes    ◯ Electra    │
-   │  Pets and playful                                    │
-   │     ◯ Wiggles   ◯ Marbles   …                        │
-   │  Maritime                                            │
-   │     ◯ Morgan    ◯ Bonny     …                        │
-   │  ↓ more names                                        │
-   │     ◯ Let me choose my own name                      │
+   │  Category  [ Classical and stars           ▾ ]       │
+   │  Name      [ Vega                          ▾ ]       │
    │                                                      │
    │  Save for: ◉ every workspace  ◯ this workspace       │
    │                                                      │
-   │  ↑/↓/←/→ move · Enter choose · Backspace back        │
+   │  ↑/↓ move · Space open list · Enter confirm          │
+   │  Backspace back                                      │
    └──────────────────────────────────────────────────────┘
    ```
 
@@ -2189,6 +2195,16 @@ MN-Q15 was decided 2026-11-04 by Zahary Karadjov.
   that knows a name passes `ah onboard --manager-name <NAME>`. Always-on voice
   stays unavailable until a name is chosen
   ([Onboarding without a person to answer](#manager-name-non-interactive)).
+- **MN-Q18** (decided 2026-11-03 and 2026-11-06 by Zahary Karadjov): the user
+  chooses the name with two dropdown menus on one screen, a category and a
+  name from that category's list, with a default selection already made. The
+  operator chose Classical → Lyra on 2026-11-03. Lyra then failed its second
+  ranking run on 2026-11-04 (12/24 detected, 13/16 heard, transcribed as
+  "Lara") and left the pool, so this spec proposes **Vega**, the only
+  classical name measured twice and admitted both times. Vega as the default
+  awaits the operator's confirmation. The default selection is not a configuration
+  default: MN-Q10 holds, the step still has to be confirmed, and nothing is
+  saved without that confirmation.
 
 The other questions raised while carrying these out, MN-Q14, MN-Q16 and
 MN-Q17 (decided 2026-11-04 by Zahary Karadjov), are recorded in

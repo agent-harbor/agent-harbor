@@ -17,6 +17,10 @@
 //! [`ah_rest_api_contract::types::SessionActivity::agent_upgrade_pending`]).
 //! Without a source, as on a server that is not a host's daemon, no session
 //! is marked.
+//!
+//! A session another machine's daemon registered (one that withholds fields,
+//! [`Session::withheld`]) is not this host's to judge: it keeps the marks
+//! its daemon reported with its registration, while it is `running`.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -25,7 +29,7 @@ use std::sync::{Arc, OnceLock};
 use ah_rest_api_contract::{Session, SessionStatus};
 
 /// How long a list or detail read waits for the marks before it answers
-/// without them.
+/// with each session's last ones ([`UpgradeMarks::attach`]).
 pub const SOURCE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The sessions a source marks, by id.
@@ -44,6 +48,10 @@ pub type UpgradeMarkSource = dyn Fn(&[String]) -> UpgradeMarkSets + Send + Sync;
 #[derive(Clone, Default)]
 pub struct UpgradeMarks {
     source: Arc<OnceLock<Arc<UpgradeMarkSource>>>,
+    /// Each session's marks as the source last answered them: the sessions
+    /// it last marked, per mark. A read the source does not answer reads
+    /// these for the sessions it asked about.
+    last: Arc<std::sync::Mutex<UpgradeMarkSets>>,
 }
 
 impl fmt::Debug for UpgradeMarks {
@@ -74,30 +82,80 @@ impl UpgradeMarks {
     pub async fn attach_within(&self, sessions: &mut [Session], deadline: std::time::Duration) {
         let running: Vec<String> = sessions
             .iter()
-            .filter(|session| session.status == SessionStatus::Running)
+            .filter(|session| session.status == SessionStatus::Running && judged_here(session))
             .map(|session| session.id.clone())
             .collect();
         let marks = match self.source.get() {
             Some(source) if !running.is_empty() => {
                 let source = Arc::clone(source);
+                let asked = running.clone();
                 // A source that panics, or takes longer than
-                // [`SOURCE_DEADLINE`] (a stalled filesystem), marks nothing
-                // rather than failing or holding up the read it decorates.
+                // [`SOURCE_DEADLINE`] (a stalled filesystem), neither fails
+                // nor holds up the read it decorates: each session it asked
+                // about reads the marks the source last gave it. Not none: a
+                // read that could not judge is no judgment that nothing is
+                // marked, and the marks go on to every hub the daemon
+                // registers its sessions with, where a mark dropped for one
+                // read would be withdrawn and sent again. The answer of a
+                // read that missed its deadline is not kept when it comes.
                 let read = tokio::task::spawn_blocking(move || source(&running));
-                match tokio::time::timeout(deadline, read).await {
+                let answer = tokio::time::timeout(deadline, read).await;
+                let mut last = self.last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Ok(Ok(marks)) = &answer {
+                    remember(&mut last, &asked, marks);
+                }
+                // Sessions that ended are forgotten, so what is kept stays
+                // bounded by the running sessions.
+                for session in sessions.iter().filter(|s| s.status != SessionStatus::Running) {
+                    last.runner_behind.remove(&session.id);
+                    last.agent_upgrade_pending.remove(&session.id);
+                }
+                match answer {
                     Ok(Ok(marks)) => marks,
-                    Ok(Err(_)) | Err(_) => UpgradeMarkSets::default(),
+                    Ok(Err(_)) | Err(_) => last.clone(),
                 }
             }
             _ => UpgradeMarkSets::default(),
         };
         for session in sessions {
             let running = session.status == SessionStatus::Running;
-            session.activity.runner_behind = running && marks.runner_behind.contains(&session.id);
-            session.activity.agent_upgrade_pending =
-                running && marks.agent_upgrade_pending.contains(&session.id);
+            if judged_here(session) {
+                session.activity.runner_behind =
+                    running && marks.runner_behind.contains(&session.id);
+                session.activity.agent_upgrade_pending =
+                    running && marks.agent_upgrade_pending.contains(&session.id);
+            } else {
+                session.activity.runner_behind &= running;
+                session.activity.agent_upgrade_pending &= running;
+            }
         }
     }
+}
+
+/// Replace what `last` holds for the sessions `asked` about with `marks`.
+fn remember(last: &mut UpgradeMarkSets, asked: &[String], marks: &UpgradeMarkSets) {
+    for (kept, answered) in [
+        (&mut last.runner_behind, &marks.runner_behind),
+        (
+            &mut last.agent_upgrade_pending,
+            &marks.agent_upgrade_pending,
+        ),
+    ] {
+        for id in asked {
+            if answered.contains(id) {
+                kept.insert(id.clone());
+            } else {
+                kept.remove(id);
+            }
+        }
+    }
+}
+
+/// Whether this host judges `session`'s marks: every session but one another
+/// machine's daemon registered, which withholds fields and carries the marks
+/// that daemon reported.
+fn judged_here(session: &Session) -> bool {
+    session.withheld.is_empty()
 }
 
 #[cfg(test)]
@@ -197,6 +255,113 @@ mod tests {
         let mut sessions = vec![session("s", SessionStatus::Running)];
         marks.attach_within(&mut sessions, std::time::Duration::from_millis(50)).await;
         assert!(!sessions[0].activity.runner_behind);
+    }
+
+    /// A session another machine's daemon registered keeps the marks it
+    /// reported, is never asked about, and loses them once it is not running.
+    #[tokio::test]
+    async fn a_session_another_daemon_registered_keeps_what_it_reported() {
+        let marks = UpgradeMarks::default();
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let recorded = Arc::clone(&asked);
+        marks.install(move |ids: &[String]| {
+            recorded.lock().unwrap().extend(ids.iter().cloned());
+            UpgradeMarkSets::default()
+        });
+        let mut sessions = vec![
+            session("remote", SessionStatus::Running),
+            session("remote-ended", SessionStatus::Completed),
+            session("local", SessionStatus::Running),
+        ];
+        for session in &mut sessions {
+            session.activity.runner_behind = true;
+            session.activity.agent_upgrade_pending = true;
+        }
+        for session in &mut sessions[..2] {
+            session.withheld = vec![ah_rest_api_contract::SESSION_WITHHELD_WORKSPACE.to_string()];
+        }
+        marks.attach(&mut sessions).await;
+        let read: Vec<(bool, bool)> = sessions
+            .iter()
+            .map(|s| (s.activity.runner_behind, s.activity.agent_upgrade_pending))
+            .collect();
+        assert_eq!(read, vec![(true, true), (false, false), (false, false)]);
+        assert_eq!(*asked.lock().unwrap(), vec!["local".to_string()]);
+    }
+
+    /// A read the source does not answer in time, or answers by panicking,
+    /// reads for each session it asked about the marks the source last gave
+    /// that session, whatever other sessions were asked about since (the
+    /// daemon's upload asks about one session at a time); a session that
+    /// ended is forgotten.
+    #[tokio::test]
+    async fn a_read_the_source_misses_keeps_each_sessions_last_marks() {
+        let marks = UpgradeMarks::default();
+        // What the source does next: answer, stall until released, or panic.
+        let mode = Arc::new(Mutex::new("answer"));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Arc::new(Mutex::new(released));
+        let current = Arc::clone(&mode);
+        marks.install(move |ids: &[String]| {
+            let mode = *current.lock().unwrap();
+            match mode {
+                "stall" => {
+                    let _ = released.lock().unwrap().recv();
+                }
+                "panic" => panic!("the source failed"),
+                _ => {}
+            }
+            // X's runner is behind and its agent upgrade pending; Y has
+            // nothing.
+            let marked = |id: &String| id == "x";
+            UpgradeMarkSets {
+                runner_behind: ids.iter().filter(|id| marked(id)).cloned().collect(),
+                agent_upgrade_pending: ids.iter().filter(|id| marked(id)).cloned().collect(),
+            }
+        });
+        let read = |id: &str| vec![session(id, SessionStatus::Running)];
+        let state = |sessions: &[Session]| {
+            (
+                sessions[0].activity.runner_behind,
+                sessions[0].activity.agent_upgrade_pending,
+            )
+        };
+
+        let mut x = read("x");
+        marks.attach(&mut x).await;
+        assert_eq!(state(&x), (true, true));
+        // Another session is asked about, and answered, since.
+        let mut y = read("y");
+        marks.attach(&mut y).await;
+        assert_eq!(state(&y), (false, false));
+
+        let short = std::time::Duration::from_millis(50);
+        for failure in ["stall", "panic"] {
+            *mode.lock().unwrap() = failure;
+            let mut x = read("x");
+            marks.attach_within(&mut x, short).await;
+            assert_eq!(state(&x), (true, true), "x after a {failure}");
+            let mut y = read("y");
+            marks.attach_within(&mut y, short).await;
+            assert_eq!(state(&y), (false, false), "y after a {failure}");
+        }
+        // Each stalled read is released, so no blocking thread outlives the
+        // test.
+        for _ in 0..2 {
+            let _ = release.send(());
+        }
+
+        // X ended: forgotten, so a later read that cannot judge does not
+        // bring its marks back.
+        *mode.lock().unwrap() = "panic";
+        let mut ended = vec![
+            session("x", SessionStatus::Completed),
+            session("y", SessionStatus::Running),
+        ];
+        marks.attach_within(&mut ended, short).await;
+        let mut x = read("x");
+        marks.attach_within(&mut x, short).await;
+        assert_eq!(state(&x), (false, false), "an ended session is forgotten");
     }
 
     /// Without a source no session is marked, and the fields stay off the

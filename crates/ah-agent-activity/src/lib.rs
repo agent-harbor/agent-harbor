@@ -60,7 +60,10 @@ pub use snapshot::{
     CAPTURE_EVENT, DISCREPANCY_EVENT, SNAPSHOT_EVENT, record_from_snapshot, recovery_capture,
     snapshot_json,
 };
-pub use state::{SessionState, has_self_resuming_work, session_state};
+pub use state::{
+    NATIVE_QUESTION_SOURCE, STATE_EVENT, SessionState, StatePublisher, StateSource, StateUpdate,
+    has_self_resuming_work, session_state,
+};
 pub use subagent::{AGENT_TOOL, tool_use_id_for_agent};
 pub use tracker::{
     ActivityTracker, BACKGROUND_PRESUMED_ENDED_AFTER_MS, Observability, ParkKind,
