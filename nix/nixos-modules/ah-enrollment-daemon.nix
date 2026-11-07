@@ -56,12 +56,36 @@ let
   hiddenByProtectHome =
     path: lib.hasPrefix "/home/" path || path == "/root" || lib.hasPrefix "/root/" path;
 
-  # Self-Hosted-Fleet M3 / §3.2: declarative operator enrollments. Each token
-  # file reaches the unit as a systemd credential and is redeemed by the
-  # `ah enroll install` run below; `--unless-enrolled` makes every later start
-  # a no-op for an enrollment that already holds an SVID.
+  # Self-Hosted-Fleet M3 / §3.2: declarative operator enrollments. Each
+  # enrollment's secret file (a bootstrap token, or an API key the install
+  # mints a token with) reaches the unit as a systemd credential and is read by
+  # the `ah enroll install` run below, never placed on a command line;
+  # `--unless-enrolled` makes every later start a no-op for an enrollment that
+  # already holds an SVID (with an API key, no mint request either).
   validEnrollmentName = name: builtins.match "[A-Za-z0-9][A-Za-z0-9._-]{0,63}" name != null;
-  tokenCredential = name: "bootstrap-token-${name}";
+  usesApiKey = enrollment: enrollment.apiKeyFile != null;
+  # The credential name (under $CREDENTIALS_DIRECTORY), the source file systemd
+  # loads it from, and the `ah enroll install` flag that reads it.
+  enrollmentCredential =
+    name: enrollment:
+    if usesApiKey enrollment then
+      {
+        id = "api-key-${name}";
+        source = enrollment.apiKeyFile;
+        flag = "--api-key-file";
+      }
+    else
+      {
+        id = "bootstrap-token-${name}";
+        source = enrollment.bootstrapTokenFile;
+        flag = "--bootstrap-token-file";
+      };
+  # Enrollments that set neither or both of `bootstrapTokenFile`/`apiKeyFile`.
+  ambiguousCredentials = lib.attrNames (
+    lib.filterAttrs (
+      _: enrollment: (enrollment.bootstrapTokenFile == null) == (enrollment.apiKeyFile == null)
+    ) cfg.enrollments
+  );
   provisionEnrollments = pkgs.writeShellScript "ah-enrollment-daemon-provision" ''
     set -euo pipefail
     ${lib.concatStringsSep "\n" (
@@ -88,7 +112,12 @@ let
           ]
           ++ lib.optional enrollment.default "--default"
         )
-        + " --bootstrap-token-file \"$CREDENTIALS_DIRECTORY\"/${lib.escapeShellArg (tokenCredential name)}"
+        + (
+          let
+            credential = enrollmentCredential name enrollment;
+          in
+          " ${credential.flag} \"$CREDENTIALS_DIRECTORY\"/${lib.escapeShellArg credential.id}"
+        )
       ) cfg.enrollments
     )}
   '';
@@ -220,12 +249,14 @@ in
               example = "https://192.0.2.10:4433";
               description = ''
                 Fleet QUIC URL the executor dials (the `fleet_url` printed by
-                `ah executors mint-token`).
+                `ah executors mint-token`). With `apiKeyFile` and no value
+                here, the `fleet_url` of the mint response is used.
               '';
             };
 
             bootstrapTokenFile = lib.mkOption {
-              type = lib.types.path;
+              type = lib.types.nullOr lib.types.path;
+              default = null;
               example = "/run/secrets/ah-bootstrap-token";
               description = ''
                 File holding a bootstrap token from
@@ -238,6 +269,35 @@ in
                 must still exist (systemd refuses to start a unit whose
                 credential source is missing), but its spent content is
                 harmless.
+
+                Set exactly one of `bootstrapTokenFile` and `apiKeyFile`. A
+                token deployed through a secrets manager has usually expired
+                by the time the unit starts; use `apiKeyFile` for that.
+              '';
+            };
+
+            apiKeyFile = lib.mkOption {
+              type = lib.types.nullOr lib.types.path;
+              default = null;
+              example = "/run/secrets/ah-enroll-api-key";
+              description = ''
+                File holding a long-lived, revocable API key for
+                `remoteServer`, one allowed to mint executor bootstrap tokens
+                (the key `ah executors mint-token` authenticates with). It is
+                handed to the unit as a systemd credential (so it may be
+                readable by root only) and never appears on a command line, in
+                the environment or in the Nix store. While the enrollment holds
+                no SVID, each start runs
+                `ah enroll install --api-key-file … --unless-enrolled`, which
+                mints a fresh single-use token for this host (executor id: the
+                hostname) and stages it for the daemon to redeem; the minted
+                fleet URL is used when `fleetUrl` is null. Once enrolled, later
+                starts make no mint request and keep the identity. The file
+                must keep existing (systemd refuses to start a unit whose
+                credential source is missing); revoke the key on the server to
+                stop it from enrolling anything further.
+
+                Set exactly one of `bootstrapTokenFile` and `apiKeyFile`.
               '';
             };
 
@@ -258,14 +318,22 @@ in
             bootstrapTokenFile = "/run/secrets/ah-bootstrap-token";
             default = true;
           };
+          # A host deployed later from a secrets manager: a revocable API
+          # key mints its own token on first start.
+          edge = {
+            remoteServer = "https://edge-hub.example.test:3001";
+            apiKeyFile = "/run/secrets/ah-enroll-api-key";
+          };
         }
       '';
       description = ''
         Declarative operator enrollments (Self-Hosted-Fleet.md §3.2): each
         entry runs `ah enroll install --bootstrap-token-file … --unless-enrolled`
-        before the daemon starts, so a headless host enrolls with no
-        interactive step and later boots leave its identity alone. Enrollments
-        added at runtime with `ah enroll install` are unaffected.
+        (or, with `apiKeyFile`, `ah enroll install --api-key-file …
+        --unless-enrolled`, which mints the token itself) before the daemon
+        starts, so a headless host enrolls with no interactive step and later
+        boots leave its identity alone. Enrollments added at runtime with
+        `ah enroll install` are unaffected.
       '';
     };
 
@@ -291,6 +359,10 @@ in
       {
         assertion = lib.all validEnrollmentName (lib.attrNames cfg.enrollments);
         message = "services.agent-harbor.enrollment-daemon.enrollments: names must match [A-Za-z0-9][A-Za-z0-9._-]{0,63}";
+      }
+      {
+        assertion = ambiguousCredentials == [ ];
+        message = "services.agent-harbor.enrollment-daemon.enrollments: set exactly one of bootstrapTokenFile and apiKeyFile for each enrollment (offending: ${lib.concatStringsSep ", " ambiguousCredentials})";
       }
       {
         assertion = lib.length (lib.filter (e: e.default) (lib.attrValues cfg.enrollments)) <= 1;
@@ -370,7 +442,13 @@ in
       # runtime via `systemctl enable --now ah-enrollment-daemon`.
       wantedBy = lib.optional cfg.enable "multi-user.target";
 
-      after = [ "network.target" ];
+      # An `apiKeyFile` enrollment mints its token over the network in
+      # ExecStartPre, so wait for the network to be up rather than merely
+      # configured.
+      after = [
+        "network.target"
+      ]
+      ++ lib.optional (lib.any usesApiKey (lib.attrValues cfg.enrollments)) "network-online.target";
       wants = [ "network-online.target" ];
 
       # Prepend runtime user/profile locations to the NixOS-generated service
@@ -394,11 +472,16 @@ in
             --state-dir ${cfg.stateDir}
         '';
 
-        # Declarative enrollments (see `enrollments`): stage each token before
-        # the daemon starts so its first reconcile redeems it.
+        # Declarative enrollments (see `enrollments`): stage each token (given,
+        # or minted with the enrollment's API key) before the daemon starts so
+        # its first reconcile redeems it.
         ExecStartPre = lib.mkIf (cfg.enrollments != { }) [ provisionEnrollments ];
         LoadCredential = lib.mapAttrsToList (
-          name: enrollment: "${tokenCredential name}:${toString enrollment.bootstrapTokenFile}"
+          name: enrollment:
+          let
+            credential = enrollmentCredential name enrollment;
+          in
+          "${credential.id}:${toString credential.source}"
         ) cfg.enrollments;
 
         User = cfg.user;
