@@ -1038,8 +1038,11 @@ OUTPUT
   failures, failure_class, window_ms, min_failures, unhealthy_at_ms?,
   cause? (persisted | second_channel_confirmed | organization_refused),
   second_channel? {outcome,
-  at_ms, method, detail?}, recovered? {cause, at_ms}}) with state as of now
-  and why, the human view's explanation. It is added by the command from
+  at_ms, method, detail?}, recovered? {cause (success | verified | recheck),
+  at_ms}, rechecks?, last_recheck_at_ms?, last_recheck_outcome? (refused |
+  restored | inconclusive), last_recheck_detail?}) with state as of now
+  and why, the human view's explanation, plus note and note_at_ms when the
+  operator noted the account (ah credentials note; RLP-AREQ7). It is added by the command from
   this host's store, not served by the daemon; --watch --json does not
   carry it yet.
 
@@ -1067,6 +1070,27 @@ EXAMPLES
   ah credentials status --refresh --provider anthropic
   ah credentials status claude:work-a --history weekly --since 7d
   ah credentials status claude:work-a --history 5h --since 2026-10-24T00:00:00Z --json
+```
+
+### ah credentials note
+
+```text
+ah credentials note <ACCOUNT> <TEXT>
+ah credentials note <ACCOUNT> --clear
+
+Store a short free-text note on an account of this host's registry, with
+the time it was written: typically why the provider refuses the account and
+who resolves it ("unpaid invoice; owner pays by Nov 10"). One note per
+account; a new one replaces the old. At most 500 characters; it must not
+hold a secret (it is shown on every surface that shows the account).
+ah credentials status shows it under the account's health block, --json as
+note and note_at_ms. Never a metric label. Design:
+Remote-LLM-Proxy-Account-Selection.md § Tracking a refusal to its
+resolution (RLP-AREQ7).
+
+EXAMPLES
+  ah credentials note claude:work-b "unpaid invoice, subscription paused; owner to pay"
+  ah credentials note claude:work-b --clear
 ```
 
 ### ah credentials refresh-usage
