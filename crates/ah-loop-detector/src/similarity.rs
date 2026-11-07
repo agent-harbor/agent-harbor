@@ -340,6 +340,10 @@ pub const MAX_COMPARED_DIFFERENCE: usize = 8192;
 ///    budget is spent.
 fn chars_are_similar(a: &[char], b: &[char], threshold: f64) -> bool {
     let longer = a.len().max(b.len());
+    if threshold.is_nan() || threshold > 1.0 {
+        // Nothing, not even identical text, reaches a similarity above 1 (or NaN).
+        return false;
+    }
     if longer == 0 {
         return true;
     }
@@ -413,6 +417,13 @@ fn banded_distance(a: &[char], b: &[char], budget: usize) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_a_threshold_above_one_matches_nothing() {
+        assert!(!commands_are_same_with_threshold("ls", "ls", 1.5));
+        assert!(!commands_are_same_with_threshold("ls", "ls", f64::NAN));
+        assert!(commands_are_same_with_threshold("ls", "ls", 1.0));
+    }
 
     #[test]
     fn test_levenshtein_empty_strings() {
