@@ -349,6 +349,24 @@ impl AhTab {
         }
     }
 
+    /// Replace the process of the pane `pane_id` in place ([`AhPane::respawn`]).
+    /// `Ok(false)` when this tab has no such pane.
+    pub fn respawn_pane(
+        &mut self,
+        pane_id: &str,
+        command: Option<&str>,
+        cwd: Option<&Path>,
+        env: Option<&[(&str, &str)]>,
+    ) -> Result<bool, PaneError> {
+        match self.panes.get_mut(pane_id) {
+            Some(pane) => {
+                pane.respawn(command, cwd, env)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     /// Spawn a shell in the focused pane
     pub fn spawn_in_focused(
         &mut self,

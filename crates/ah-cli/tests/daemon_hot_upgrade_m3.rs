@@ -2428,7 +2428,40 @@ async fn upgrade_apply_hands_an_older_daemon_over_to_the_installed_version() -> 
     let mut daemon_n = spawn_daemon(&env, &identity_n, None, None, None)?;
     let pid_n = wait_for_pid(&env, &identity_n, None).await?;
 
-    let handed = apply("apply-older-daemon").await?;
+    // Run as from inside a session: the successor starts outside it, with
+    // none of its command-trace or session variables
+    // (`specs/Live-Upgrades.md` § Running an older build; the rollback to an
+    // older build starts through the same spawn).
+    let session_shim_env = [
+        // Empty: a preload variable is withheld whatever it names.
+        ("LD_PRELOAD", ""),
+        ("AH_CMDTRACE_SOCKET", "/nonexistent/cmdtrace.sock"),
+        ("AH_CMDTRACE_LOG", "0"),
+        ("STACKABLE_HOOKS_LOG", "0"),
+        ("AH_SESSION_ID", "lu-inside-a-session"),
+        ("AH_RECORDER_IPC_SOCKET", "/nonexistent/recorder.sock"),
+        ("AH_RUNNER_AGENT_FILE", "/nonexistent/s.agent.json"),
+        ("AH_DAEMON_SPAWN_SOCKET", "/nonexistent/spawn.sock"),
+        ("AH_NOTIFICATION_SOCKET", "/nonexistent/notify.sock"),
+        ("AH_BRANCH_ID", "lu-outer-branch"),
+    ];
+    let handed = {
+        let mut cmd = env.command();
+        cmd.args(["upgrade", "apply"])
+            .envs(session_shim_env)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = cmd.output().await.context("running ah upgrade apply")?;
+        std::fs::write(
+            env.evidence_dir.join("apply-older-daemon.stdout.log"),
+            &output.stdout,
+        )?;
+        std::fs::write(
+            env.evidence_dir.join("apply-older-daemon.stderr.log"),
+            &output.stderr,
+        )?;
+        output
+    };
     let handed_stdout = String::from_utf8_lossy(&handed.stdout).into_owned();
     assert!(
         handed.status.success(),
@@ -2456,8 +2489,18 @@ async fn upgrade_apply_hands_an_older_daemon_over_to_the_installed_version() -> 
         "{handed_stdout}"
     );
 
-    // The successor runs with the pin the activation recorded.
+    // The successor runs with the pin the activation recorded, and with none
+    // of the session variables the activation ran with.
     let environ = std::fs::read(format!("/proc/{}/environ", successor.pid))?;
+    for (key, _) in session_shim_env {
+        let prefix = format!("{key}=");
+        assert!(
+            !environ
+                .split(|byte| *byte == 0)
+                .any(|entry| entry.starts_with(prefix.as_bytes())),
+            "the successor inherited {key}"
+        );
+    }
     let pin_entry = format!("AH_RUNTIME_GC_ROOT={}", runtime_pin.display());
     assert!(
         environ.split(|byte| *byte == 0).any(|entry| entry == pin_entry.as_bytes()),

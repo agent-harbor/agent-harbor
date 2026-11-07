@@ -49,6 +49,45 @@ fn default_allow_kvm() -> bool {
     cfg!(target_os = "linux") && Path::new("/dev/kvm").exists()
 }
 
+/// The `AH_FS_SNAPSHOTS_DAEMON_SOCKET` the macOS interpose sandbox pins for
+/// the sandboxed process, given the value it `inherited` and this process's
+/// `home`: `None` to leave the variable as it is, otherwise the socket the
+/// client and the daemon resolve for this build
+/// ([`ah_domain_types::DaemonPaths::socket_path_without_override`]), so the
+/// child talks to the daemon this process would, and never resolves a socket
+/// of its own (from a different working directory, in dev mode, it would get
+/// a different workspace id).
+///
+/// An inherited value is kept exactly when
+/// [`ah_domain_types::DaemonPaths::socket_path`] would honour it as an
+/// override: non-empty and valid UTF-8. Any other value is replaced, because
+/// that resolution ignores it too.
+///
+/// With `HOME` unset or empty nothing is pinned, as before this rule existed:
+/// the macOS dev-mode socket lives under `HOME`, and
+/// [`ah_domain_types::DaemonPaths::for_current_platform`] panics without it,
+/// which must not abort a sandbox launch. The child then resolves the socket
+/// by the same rule itself.
+///
+/// Only macOS calls this; it is compiled for tests everywhere because the
+/// rule is platform-independent.
+#[cfg(any(target_os = "macos", test))]
+fn interpose_snapshots_daemon_socket_to_pin(
+    inherited: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if inherited
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|socket| !socket.is_empty())
+    {
+        return None;
+    }
+    if home.is_none_or(std::ffi::OsStr::is_empty) {
+        return None;
+    }
+    Some(ah_domain_types::DaemonPaths::for_current_platform().socket_path_without_override())
+}
+
 /// Render an error into a `tracing` field together with EVERY underlying cause.
 ///
 /// `tracing`'s `%` sigil formats the value with its plain [`std::fmt::Display`].
@@ -3010,17 +3049,18 @@ impl SandboxRunArgs {
             // Note: AGENTHARBORFS_INTERPOSE_SOCKET is already added to unix_socket_allow via
             // record_socket_path() above, no need to add it again here.
 
-            // Default daemon control socket for macOS interpose if not provided.
-            if std::env::var("AH_FS_SNAPSHOTS_DAEMON_SOCKET").is_err() {
-                if let Ok(home) = std::env::var("HOME") {
-                    let default_socket = PathBuf::from(home)
-                        .join("Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock");
-                    std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &default_socket);
-                    env_vars.push((
-                        "AH_FS_SNAPSHOTS_DAEMON_SOCKET".into(),
-                        default_socket.to_string_lossy().into_owned(),
-                    ));
-                }
+            // Default daemon control socket for macOS interpose if not provided:
+            // the one the daemon binds for this build.
+            if let Some(default_socket) = interpose_snapshots_daemon_socket_to_pin(
+                std::env::var_os("AH_FS_SNAPSHOTS_DAEMON_SOCKET").as_deref(),
+                std::env::var_os("HOME").as_deref(),
+            ) {
+                std::env::set_var("AH_FS_SNAPSHOTS_DAEMON_SOCKET", &default_socket);
+                env_vars.retain(|(k, _)| k != "AH_FS_SNAPSHOTS_DAEMON_SOCKET");
+                env_vars.push((
+                    "AH_FS_SNAPSHOTS_DAEMON_SOCKET".into(),
+                    default_socket.to_string_lossy().into_owned(),
+                ));
             }
 
             // Collect all shims to inject via DYLD_INSERT_LIBRARIES.
@@ -8649,6 +8689,82 @@ mod tests {
     use clap::Parser;
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
+
+    /// The macOS interpose sandbox pins, for its child, the snapshots-daemon
+    /// socket the client and the daemon resolve ([`DaemonPaths`]), not a path
+    /// of its own.
+    ///
+    /// Regression (issue `2026-11-04-the-macos-interpose-sandbox-defaults-the-snapshots-socket-to-a-path-no-daemon-binds`):
+    /// the default was a hard-coded
+    /// `$HOME/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock`,
+    /// which matches neither the LaunchDaemon's socket nor the dev-mode
+    /// per-workspace one, so no daemon ever listened there. The rule is the
+    /// same on every platform, so this runs (and was seen failing) on Linux.
+    ///
+    /// @tag sandbox
+    /// @tag unit
+    /// @spec specs/FS-Snapshots/FS-Snapshots-Overview.md
+    #[test]
+    fn interpose_sandbox_pins_the_snapshots_socket_daemon_paths_resolves() {
+        use std::ffi::OsStr;
+        let home = Some(OsStr::new("/Users/dev"));
+        let resolved =
+            ah_domain_types::DaemonPaths::for_current_platform().socket_path_without_override();
+        assert_eq!(
+            interpose_snapshots_daemon_socket_to_pin(None, home),
+            Some(resolved.clone()),
+            "with no AH_FS_SNAPSHOTS_DAEMON_SOCKET, the sandbox pins the socket DaemonPaths \
+             resolves for this build"
+        );
+        // An empty value is no override for `DaemonPaths::socket_path`, so the
+        // sandbox treats it the same way rather than passing it on.
+        assert_eq!(
+            interpose_snapshots_daemon_socket_to_pin(Some(OsStr::new("")), home),
+            Some(resolved.clone()),
+            "an empty AH_FS_SNAPSHOTS_DAEMON_SOCKET is no override"
+        );
+        // Nor is a value that is not UTF-8: `socket_path` reads the variable
+        // with `std::env::var`, which rejects it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            assert_eq!(
+                interpose_snapshots_daemon_socket_to_pin(
+                    Some(OsStr::from_bytes(b"/tmp/\xff")),
+                    home
+                ),
+                Some(resolved),
+                "a non-UTF-8 AH_FS_SNAPSHOTS_DAEMON_SOCKET is no override"
+            );
+        }
+        assert_eq!(
+            interpose_snapshots_daemon_socket_to_pin(
+                Some(OsStr::new("/tmp/explicit/ah-fs-snapshots-daemon")),
+                home
+            ),
+            None,
+            "an explicit AH_FS_SNAPSHOTS_DAEMON_SOCKET is kept as the caller set it"
+        );
+    }
+
+    /// With `HOME` unset or empty the interpose sandbox pins no
+    /// snapshots-daemon socket: the macOS dev-mode socket is under `HOME`, and
+    /// resolving it without one panics, which must not abort the launch.
+    ///
+    /// @tag sandbox
+    /// @tag unit
+    /// @spec specs/FS-Snapshots/FS-Snapshots-Overview.md
+    #[test]
+    fn interpose_sandbox_pins_no_snapshots_socket_without_home() {
+        use std::ffi::OsStr;
+        for home in [None, Some(OsStr::new(""))] {
+            assert_eq!(
+                interpose_snapshots_daemon_socket_to_pin(None, home),
+                None,
+                "HOME {home:?}: nothing to resolve the dev-mode socket under"
+            );
+        }
+    }
 
     /// What the delegated-scope supervisor does after forwarding a stop
     /// signal, step by step: it waits for the inner launcher's own exit for

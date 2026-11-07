@@ -491,7 +491,10 @@ process slot**:
 2. It writes its restart state to a private file (session id, follower
    cursor, scroll position, viewer mode, `--launched` and the exit-status
    duty) and `execve`s the new build's `ah` with
-   `session attach --resume-viewer <state file>`.
+   `session attach --resume-viewer <state file>`. The file is the viewer's
+   own: `viewer-restart-<pid>.json` in the session's run directory (one per
+   viewer, since a session may have several), written 0600 and removed by
+   the viewer that resumes from it.
    The PID, the controlling terminal and the pane are unchanged, so tmux,
    zellij, screen, WezTerm, kitty and the native multiplexer see nothing, and
    the layout cannot rearrange.
@@ -501,15 +504,16 @@ process slot**:
 
 A viewer that is gone (crashed, or the pane's process was killed) is not an
 upgrade: the session runs on. Reopening it in the same pane needs an
-in-place respawn, which the `Multiplexer` trait (`crates/ah-mux-core`) does
-not have today: `run_command` types into the pane's shell on tmux, zellij
-and screen, and is `NotAvailable` on the native multiplexer. LU-M4 adds a
-respawn operation to the trait ([OD-3](#od-3-in-place-respawn-on-multiplexers-without-one)) and implements it on every backend
-that can replace a pane's process in place: `tmux respawn-pane -k`, and
-kill-then-spawn in the same `AhPane` on the native multiplexer. Zellij,
-screen, WezTerm and kitty implement it where their control interface
-allows, and each backend's spec records the primitive it uses or why it has
-none. A backend without one reopens a crashed viewer in a new window with
+in-place respawn (`run_command` is no substitute: it types into the pane's
+shell on tmux, zellij and screen, and is `NotAvailable` on the native
+multiplexer). The `Multiplexer` trait (`crates/ah-mux-core`) has it as
+`respawn_pane` ([OD-3](#od-3-in-place-respawn-on-multiplexers-without-one)), `NotAvailable` by default and implemented on every
+backend that can replace a pane's process in place: `tmux respawn-pane -k`
+([tmux.md § Replacing a Pane's Process](Terminal-Multiplexers/tmux.md#replacing-a-panes-process-respawn)), and kill-then-spawn in the same
+`AhPane` on the native multiplexer (`AhMultiplexer::respawn_pane`, whose
+trait method cannot mutate it). Zellij, screen, WezTerm and kitty implement
+it where their control interface allows, and each backend's spec records the
+primitive it uses or why it has none. A backend without one reopens a crashed viewer in a new window with
 `ah session attach --running`. Upgrades use `execve` in place on every
 backend, and the respawn is the crash path, because `execve` keeps the
 process, the terminal and the pane, and is the faster and smoother of the
@@ -536,6 +540,29 @@ is caught by the multiplexer's view of the pane (the process exits), which
 is the crash case above. The 10 s budget is suspended while the session
 reports `RunnerReplacing`, so a viewer upgrade during an agent upgrade
 waits for `RunnerReplaced`. The agent is never touched.
+
+`--check-viewer` connects to the session socket as an ordinary follower and
+takes neither the `--launched` duty nor the exit-status duty: it reads the
+state file, proves it can follow the session, and disconnects.
+
+### Running an older build
+
+Any path that starts an older build than the one it runs under (the viewer's
+fallback, an agent or runner rollback, § Failure and rollback) starts it
+without the newer build's command-trace environment. An older `ah` started
+from inside a newer session's shim environment inherits both builds' shims,
+and its command supervisor spins (observed by nixos-ci-bare-003:viewer-enter).
+So none of the variables a session sets for its agent's processes are
+passed to it: the preload variables (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`,
+whatever they name, since a daemon runs no preload of its own), the
+command-trace variables (`AH_CMDTRACE_*`, the shim's switches), the session
+markers (`AH_SESSION_ID`, `AH_BRANCH_*`), the recorder's socket, endpoints
+and daemon-spawn route, and the runner's agent file. A daemon is outside every
+session for the same reasons, whichever build it is. The one list is
+`ah_core::session_shim_environment`, which says why for each. It is applied
+to an auto-spawned daemon, to every activation hand-over (so the rollback to
+the previous daemon starts outside the session too) and to the activation's
+`--version` probe of the build it hands over to.
 
 ### Legacy panes
 

@@ -221,16 +221,32 @@
       the fallback to the previous build.
     - [ ] The =--check-viewer= pre-flight before the =execve=, and the wait
       while the session reports =RunnerReplacing=.
+    - [ ] Running an older build outside the newer session (§ Running an
+      older build).
+      - [X] The one variable list (=ah_core::session_shim_environment=),
+        applied to the auto-spawned daemon, every activation hand-over (the
+        daemon rollback included) and the activation's version probe;
+        verified by =upgrade_apply_hands_an_older_daemon_over_to_the_installed_version=.
+      - [ ] The viewer fallback and the agent rollback, when they exist
+        (=rollback_launch_has_no_shim_environment=).
     - [ ] A respawn operation on the =Multiplexer= trait, used for crashed
       viewers only (upgrades stay on =execve=): tmux =respawn-pane -k=,
       kill-then-spawn in the same =AhPane=, and zellij, screen, WezTerm and
       kitty wherever their control interface allows, each backend's spec
       recording its primitive or why it has none.
+      - [X] =Multiplexer::respawn_pane= (=NotAvailable= by default), tmux
+        =respawn-pane -k= (=respawn_pane_replaces_the_process_in_place= in
+        =ah-mux=, which runs only with =CI= unset, as every tmux runtime
+        test there), and the native =AhMultiplexer::respawn_pane= /
+        =AhPane::respawn= (=respawn_replaces_the_process_in_place=).
+      - [ ] zellij, screen, WezTerm and kitty; the crash detection that calls
+        it (needs LU-M3's viewer); the named =crashed_viewer_is_respawned_in_place_<backend>= tests.
 
 *** Verification
     - =viewer_upgrade_in_place_tmux=, =viewer_upgrade_in_place_native=,
       =viewer_upgrade_falls_back_to_previous_build=,
-      =crashed_viewer_is_respawned_in_place_<backend>=. (=viewer_and_agent_upgrade_at_once=
+      =crashed_viewer_is_respawned_in_place_<backend>=,
+      =rollback_launch_has_no_shim_environment=. (=viewer_and_agent_upgrade_at_once=
       needs LU-M6 and is verified there.)
 
 ** LU-M5: The activity record, safe checkpoints and the restart capture
