@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1 — create the shared OTLP span/metric exporter foundation, W3C traceparent context propagation across ah-server, ah-recorder, and llm-api-proxy, and the mandatory Outbound Secret Shielding telemetry scrubber.
-  :last_updated: 2026-10-22
-  :current_milestone: M1
-  :executive_summary: Planned: native OpenTelemetry (OTLP/gRPC and OTLP/HTTP) span and metric export bridge across llm-api-proxy, ah-active-proxy, ah-recorder, and ah-server using gen_ai.* and ah.* semantic conventions, guaranteed Outbound Secret Shielding before export, and turnkey presets for Langfuse, Datadog, Grafana Tempo, and Honeycomb.
+  :next_steps: Implement M2 — enrich the proxy's gen_ai.chat / gen_ai.responses spans (built on crates/ah-otel and llm-api-proxy/src/otel.rs) with ah-llm-cost usage, cost and wait attributes, and add the credential-wait, rate-limit-wait and Active Proxy child spans.
+  :last_updated: 2026-11-07
+  :current_milestone: M2
+  :executive_summary: M1 done (crates/ah-otel exporter, AH_TRACEPARENT propagation, telemetry shield); config loading into the binaries lands with M4. Planned: native OpenTelemetry (OTLP/gRPC and OTLP/HTTP) span and metric export bridge across llm-api-proxy, ah-active-proxy, ah-recorder, and ah-server using gen_ai.* and ah.* semantic conventions, guaranteed Outbound Secret Shielding before export, and turnkey presets for Langfuse, Datadog, Grafana Tempo, and Honeycomb.
   :END:
 
 * Introduction
@@ -50,29 +50,29 @@
 
 ** M1: OTLP Exporter Core, W3C Trace Context Propagation & Mandatory Secret Shielding Gate
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] Define =[telemetry.otel]= configuration types in =crates/ah-config-types= with fail-closed validation ensuring secret keys are referenced via environment variables or secret files, never inline plaintext in committed repo config.
-    - [ ] Build the non-blocking OTLP/gRPC and OTLP/HTTP batch exporter pipeline with bounded ring buffers (=max_queue_size=), drop counters (=ah.otel.exporter.dropped_items=), and W3C =traceparent= generation/parsing across =ah-server=, =ah-recorder=, and =llm-api-proxy=.
-    - [ ] Strip internal =AH_TRACEPARENT= headers at the =llm-api-proxy= egress boundary before forwarding requests to upstream LLM providers.
-    - [ ] Enforce the mandatory Outbound Secret Shielding scrubber (=scrub_telemetry_attributes=) on all span attributes and events prior to queueing, operating on the pre-rehydrated tokenized stream for LLM responses and fail-closing (suppressing content attributes with =ah.secret_shield.content_suppressed = true=) if the shield fails to initialize.
+    - [X] Define =[telemetry.otel]= configuration types in =crates/ah-config-types= with fail-closed validation ensuring secret keys are referenced via environment variables or secret files, never inline plaintext in committed repo config.
+    - [X] Build the non-blocking OTLP/gRPC and OTLP/HTTP batch exporter pipeline with bounded ring buffers (=max_queue_size=), drop counters (=ah.otel.exporter.dropped_items=), and W3C =traceparent= generation/parsing across =ah-server=, =ah-recorder=, and =llm-api-proxy=.
+    - [X] Strip internal =AH_TRACEPARENT= headers at the =llm-api-proxy= egress boundary before forwarding requests to upstream LLM providers.
+    - [X] Enforce the mandatory Outbound Secret Shielding scrubber (=scrub_telemetry_attributes=) on all span attributes and events prior to queueing, operating on the pre-rehydrated tokenized stream for LLM responses and fail-closing (suppressing content attributes with =ah.secret_shield.content_suppressed = true=) if the shield fails to initialize.
 
 *** Verification
     - test_name: test_otel_exporter_scrubs_secrets_and_taps_pre_rehydrated_response
       description: Spans and prompt/completion events exported with include_prompts=true carry only tokenized placeholders and scrubbed command arguments, never leaking raw secrets or rehydrated trusted-session values to the OTLP collector.
-      status: pending
+      status: passing
       file: crates/llm-api-proxy/src/secret_shielding.rs
       vacuity_guard: Sends a prompt containing a known project secret and a simulated trusted-session response that rehydrates that secret for the local agent, then inspects the captured OTLP protobuf/JSON batch and asserts the placeholder is present while the plaintext secret byte sequence appears zero times.
       negative_control: Non-secret model metadata (`gen_ai.request.model`, token counts, latency) passes through unaltered.
-      falsifying_mutation: Tapping the response stream after `response_rehydrate.rs` instead of before it leaks the plaintext secret into the OTLP batch and fails the test.
+      falsifying_mutation: Tapping the response stream after `response_rehydrate.rs` instead of before it hands the plaintext secret to the completion event; the tap assertion fails, and the scrubber (defence in depth) must then redact it, which changes `ah.secret_shield.redactions_applied` in the OTLP batch and fails the test.
       allowed_mocks: Local in-process OTLP/HTTP collector receiver.
 
     - test_name: test_w3c_traceparent_propagates_across_server_recorder_and_proxy_without_leaking_upstream
       description: A campaign trace_id minted by ah-server propagates into ah-recorder session/turn spans and llm-api-proxy gen_ai.* spans as a single parent-child tree, while the upstream LLM provider request carries no AH_TRACEPARENT header.
-      status: pending
+      status: passing
       file: crates/llm-api-proxy/src/proxy.rs
       vacuity_guard: Asserts identical 128-bit `trace_id` across the exported `ah.campaign`, `ah.session`, `ah.turn`, and `gen_ai.chat` spans and verifies parent `span_id` linkage at each hop.
       negative_control: Inspects the raw HTTP headers received by the mock upstream LLM provider and asserts `ah-traceparent` and `traceparent` are absent.
@@ -80,12 +80,63 @@
       allowed_mocks: Local mock LLM upstream and local OTLP collector.
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    Implemented 2026-11-07.
+
+    - New crate =crates/ah-otel= is the shared foundation for ah-server, ah-recorder
+      and llm-api-proxy. It carries no OpenTelemetry SDK: spans are a small
+      =SpanRecord= model encoded with the official =opentelemetry-proto= 0.33
+      messages (prost/tonic 0.14, already in the workspace). Owning the queue is
+      what lets the scrubber sit in front of it and the drop counter carry reasons.
+    - =ExportPipeline=: a bounded drop-oldest queue (=max_queue_size=) filled by a
+      short mutex, never by I/O. A dedicated thread with its own current-thread
+      runtime exports batches over OTLP/HTTP (binary protobuf) or OTLP/gRPC, with
+      exponential back-off capped at 60 s after a failure.
+      =ah.otel.exporter.dropped_items= is counted per =ah.otel.signal= and
+      =ah.otel.reason= (=queue_full=, =timeout=, =upstream_error=), read through
+      =stats()=, and exported as a cumulative monotonic Sum.
+    - =TelemetryEmitter::emit= is the only way into the queue, and it always runs
+      =scrub_telemetry_attributes= first. The scrubber drops content the
+      =ContentPolicy= does not opt into, so the default is metadata-only. It
+      fail-closes on a failed shield: content is suppressed and
+      =ah.secret_shield.content_suppressed= is set. It scans the name, attributes,
+      events and status with the session scanners plus a built-in URL-credential
+      stripper, and stamps =ah.secret_shield.redactions_applied=.
+    - llm-api-proxy supplies the session scanner (=telemetry_shield=). Known values
+      map to the placeholder the provider saw, and =ah_credentials= pattern hits
+      become =[REDACTED]=. It also supplies =ResponseContentTap=, which
+      =mitm::AgentFacingTransform= feeds with provider bytes before the rehydrator.
+      =otel::ProxyTelemetry= builds the minimal =gen_ai.chat= / =gen_ai.responses=
+      span (identity, status, shielded content events) on both =proxy.rs= and
+      =mitm.rs=; M2 adds usage, cost and wait attributes.
+    - W3C trace context: =ah_otel::trace_context= parses and formats =traceparent=
+      per W3C §3.2. =TaskExecutor::session_trace_env= derives the session context
+      from the root of the spawn DAG and exports =AH_TRACEPARENT= on launch and
+      relaunch. The recorder (=ah agent record=) validates it and re-exports it
+      canonically. The proxy parents LLM spans under =ah-traceparent= or the
+      session context. All four trace headers are stripped at both egress paths
+      (the MITM path is covered by
+      =mitm::tests::request_header_forwarding_drops_trace_context_headers=).
+    - =[telemetry.otel]= is =ah_config_types::telemetry::OtelConfig=, with
+      fail-closed validation of inline secrets, endpoint user-info, unknown keys
+      and ranges. =ExporterSettings::from_config= resolves =headers_env= and names
+      any missing variable.
+    - Not in M1: loading =[telemetry.otel]= from layered config into the daemon,
+      recorder and proxy processes and installing the exporter there. That lands
+      with the preset resolvers and the exporter lifecycle in M4. Delivering the
+      recorder's current turn to the proxy lands with the turn spans in M3.
 
 *** Key Source Files
-    - =crates/ah-config-types/src/lib.rs= — =[telemetry.otel]= configuration schema and preset definitions
-    - =crates/llm-api-proxy/src/secret_shielding.rs= — mandatory pre-export secret scrubbing and pre-rehydration tap
+    - =crates/ah-config-types/src/telemetry.rs= — =[telemetry.otel]= configuration types and fail-closed validation
+    - =crates/ah-otel/src/trace_context.rs= — W3C =traceparent= parsing/formatting, =AH_TRACEPARENT= conventions, derived campaign/session ids
+    - =crates/ah-otel/src/pipeline.rs= — bounded non-blocking OTLP/HTTP + OTLP/gRPC exporter and =ah.otel.exporter.dropped_items=
+    - =crates/ah-otel/src/shield.rs= — =scrub_telemetry_attributes=, content policy and fail-closed suppression
+    - =crates/ah-otel/src/emitter.rs= — =TelemetryEmitter=, the only (scrubbing) way into the queue
+    - =crates/llm-api-proxy/src/secret_shielding.rs= — the proxy's telemetry scanner and the pre-rehydration tap
+    - =crates/llm-api-proxy/src/otel.rs= — LLM span construction and trace parentage
     - =crates/llm-api-proxy/src/proxy.rs= — trace context extraction and upstream header stripping
+    - =crates/llm-api-proxy/src/mitm.rs= — MITM header stripping, tap wiring and span emission
+    - =crates/ah-recorder/src/trace_context.rs= — recorder hop of trace context propagation
+    - =crates/ah-rest-server/src/executor.rs= — =AH_TRACEPARENT= derivation at session launch
 
 ** M2: LLM Generation & Active Proxy Spans (gen_ai.* and ah.cost.*)
    :PROPERTIES:

@@ -155,6 +155,7 @@ ah-notification-routing = { workspace = true }
 # signed-in principal to their request-category grants + mint-authority role.
 # Consumed by the server-side `GranteeResolver` that replaces the header seam.
 ah-org-context = { workspace = true }
+ah-otel = { workspace = true }
 # Experimental Plugin Framework: relay plugin WebUI frames over the SSE/WS
 # fan-out (behind experimental.plugins). See specs/Plugin-Framework.md.
 ah-passthrough-protocol = { workspace = true }
