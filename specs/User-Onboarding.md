@@ -992,6 +992,12 @@ multiplexer = "zellij"
 
 1. `detect_agents()` checks the Agent Harbor credential registry (`accounts.toml` + `keys/`) first,
    which Step 1's post-login vault sync just populated via `vault_bridge::materialize_into_registry`.
+   It reads the registry and the vault sync ledger (`vault/sync-state.toml`) in the credentials
+   directory the configuration names (`[credentials] storage-path`, else `$AH_HOME/credentials`,
+   else the user configuration directory's `credentials/`; [Configuration.md](Configuration.md)),
+   the same directory the sign-in sync and the imports write. `ah onboard` passes its own
+   resolution (`detect_agents_in`); the REST status endpoint resolves the discovered system and
+   user files.
 2. Any installed agent that already has a valid credential in the synced vault (`VaultSynced`) or
    local registry (`LocalRegistry`) is marked `authenticated = true`, `already_synced = true`, and
    **automatically pre-selected**.
