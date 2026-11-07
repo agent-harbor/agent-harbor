@@ -23,7 +23,9 @@
 
 use std::fmt::Write as _;
 
-use ah_rest_api_contract::{SessionExcerptResponse, SessionSearchHit, SessionSearchResponse};
+use ah_rest_api_contract::{
+    AgentHarborSessionHit, SessionExcerptResponse, SessionSearchHit, SessionSearchResponse,
+};
 use ah_rest_client::AuthMethod;
 use anyhow::{Context as _, Result};
 use serde::de::DeserializeOwned;
@@ -130,8 +132,11 @@ fn shorten(text: &str, max: usize) -> String {
 }
 
 /// The table `ah search --sessions` prints: one row per hit, best first
-/// (score, session, agent, kind: `recorded`, `imported` or `native`, origin
-/// node, last update, title), then where the match was and the snippet.
+/// (score, session, agent, kind: `harbor` for a session the server holds or
+/// `native` for one found in place, origin node, last update, title), then
+/// where the match was and the snippet, the working directory, and the
+/// session's provenance where it has one (the host it came from, the id its
+/// agent gave it and its native path; Fleet-Session-Archive.md §4 "CLI").
 pub fn render_search_table(response: &SessionSearchResponse) -> String {
     let mut out = String::new();
     if response.hits.is_empty() {
@@ -146,14 +151,13 @@ pub fn render_search_table(response: &SessionSearchResponse) -> String {
     for hit in &response.hits {
         match hit {
             SessionSearchHit::AgentHarbor(hit) => {
-                let kind = if hit.imported { "imported" } else { "recorded" };
                 let _ = writeln!(
                     out,
                     "{:<5.2}  {:<36}  {:<12}  {:<8}  {:<24}  {:<16}  {}",
                     hit.score,
                     hit.session_id,
                     shorten(&hit.agent_type, 12),
-                    kind,
+                    "harbor",
                     shorten(&hit.origin_node, 24),
                     hit.updated_at.format("%Y-%m-%d %H:%M"),
                     shorten(&hit.title, 60),
@@ -163,8 +167,8 @@ pub fn render_search_table(response: &SessionSearchResponse) -> String {
                 if let Some(cwd) = &hit.working_directory {
                     let _ = writeln!(out, "       cwd: {cwd}");
                 }
-                if let (Some(host), Some(path)) = (&hit.node_hostname, &hit.native_file_path) {
-                    let _ = writeln!(out, "       native: {host}:{path}");
+                if let Some(provenance) = provenance_line(hit) {
+                    let _ = writeln!(out, "       {provenance}");
                 }
             }
             SessionSearchHit::AgentNative(hit) => {
@@ -190,6 +194,23 @@ pub fn render_search_table(response: &SessionSearchResponse) -> String {
         );
     }
     out
+}
+
+/// The provenance line of a hit whose session states one: `native:` followed
+/// by the host, the native path and the native session id, each where
+/// present; `None` for a session without provenance.
+fn provenance_line(hit: &AgentHarborSessionHit) -> Option<String> {
+    let mut parts = Vec::new();
+    match (&hit.node_hostname, &hit.native_file_path) {
+        (Some(host), Some(path)) => parts.push(format!("{host}:{path}")),
+        (Some(host), None) => parts.push(host.clone()),
+        (None, Some(path)) => parts.push(path.clone()),
+        (None, None) => {}
+    }
+    if let Some(native_id) = &hit.native_session_id {
+        parts.push(format!("(native id {native_id})"));
+    }
+    (!parts.is_empty()).then(|| format!("native: {}", parts.join(" ")))
 }
 
 /// Fetch and print the excerpt of one session around `query`.

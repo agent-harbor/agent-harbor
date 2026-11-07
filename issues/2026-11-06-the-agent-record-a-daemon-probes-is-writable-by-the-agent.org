@@ -1,0 +1,53 @@
+#+TITLE: The agent record a pending-upgrade check probes lives where the session's agent can write it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: the LU-M6 pending-upgrade detection (agent-harbor =agents=, ah-live-upgrades), by its adversarial review
+  :area: =crates/ah-agents/src/agent_record.rs=, =crates/ah-cli/src/upgrade_cmd.rs= (=pending_agent_upgrades=), the runners directory
+  :specs: [[file:../specs/Live-Upgrades.md][Live-Upgrades.md]] § Detecting a pending upgrade
+  :END:
+
+* Observed
+
+  A session's agent record (=runners/{session_id}.agent.json= in the
+  runners directory, =${XDG_RUNTIME_DIR}/ah/runners= by default) is written
+  by the inner =ah <agent>= launch or by the runner, as the user. The agent
+  runs as the same user, so an unsandboxed agent can rewrite the file: its
+  recorded =override_value= and =PATH= decide what =ah upgrade status= then
+  runs with =--version= (=ah_agents::installed_version::version_of_blocking=,
+  and Codex's resolution, which probes every =codex= on that =PATH=), outside
+  any sandbox the agent ran in. Once the daemon applies the =eager= policy
+  (the next LU-M6 deliverables), it would also relaunch the agent from what
+  the record resolves to.
+
+  For an unsandboxed agent this gives it nothing it lacks: it can already
+  replace =~/.local/bin/claude= or run anything as the user. It matters for
+  an agent confined by a local sandbox that can still write the runners
+  directory, which would then reach the host through the probe.
+
+  The record's file permissions (0600, a fresh exclusive temporary file, an
+  owner-only directory whose owner is checked) and the runner-owner check
+  (only the runner's direct child writes) keep other users and nested
+  launches out; they do not keep the agent out.
+
+* Expected
+
+  Live-Upgrades.md § Detecting a pending upgrade has the record describe what
+  the launch resolved, for the daemon to recompute from. A recomputation
+  must not run or relaunch anything a confined agent chose.
+
+* Options
+
+  - Keep the record where a confined agent cannot write: have the runner
+    (not its child) hold it, outside the sandbox's writable paths, or check
+    that the sandbox profile denies the runners directory.
+  - Validate the recorded inputs before use: the =PATH= and override must be
+    the ones the runner's own launch environment had (the runner can record
+    a digest of them in its manifest, which it writes before the agent
+    starts).
+  - Probe versions inside the session's sandbox, not on the host.
+
+  The choice is part of the daemon-side detection and the =eager= policy
+  (LU-M6); until then only =ah upgrade status= reads the record, on demand.

@@ -707,3 +707,1219 @@ pub fn validate_destination(
         _sealed: (),
     })
 }
+
+// ===========================================================================
+// SaaS connector destinations (Department SaaS Connectors M2)
+// ===========================================================================
+//
+// The provider allowlist above is a **compile-time** closed set: four LLM
+// hosts, one credential, `Authorization`/`x-api-key` injection. A department
+// connector is the opposite shape — the host set is declared per connector in
+// its manifest (`[connector_policy] allowed_egress_hosts`) and recorded with the
+// sealed credential, the credential rides in whatever header the SaaS API wants,
+// and the agent never names the credential, only a placeholder
+// (`ah_broker_ref:<svc>:<cred>`, see [`crate::relay`]).
+//
+// What carries over unchanged is the doctrine: **validate the destination first,
+// read the credential second**, with the ordering carried by a value
+// ([`ConnectorDestination`]) whose only constructor is
+// [`validate_connector_destination`].
+//
+// # SNI **and** Host, both, and equal
+//
+// `specs/Department-SaaS-Connectors.md` § "Out-of-Process Refresh &
+// Destination-Locked Injection" releases a credential only when the TLS SNI and
+// the HTTP `Host` both match the connector's `allowed_egress_hosts`. Each alone
+// is forgeable by the sandboxed process that builds the request: it can dial
+// `evil.example.com` and write `Host: api.stripe.com` (domain fronting in
+// reverse), or present `SNI: api.stripe.com` to a listener it controls and ask
+// for any `Host`. Requiring both, and requiring them to be the *same* host,
+// closes both, and the comparison is exact over a normalized host:
+//
+// * ASCII only. A non-ASCII (IDN) host is refused outright rather than
+//   converted: `xn--` labels are compared as the opaque ASCII they are, so
+//   `аpi.stripe.com` (Cyrillic `а`) and its punycode form can never equal
+//   `api.stripe.com`, and no IDNA table is involved to disagree with the
+//   resolver's.
+// * Case-insensitive (RFC 4343): `API.Stripe.COM` is the allowed host.
+// * A trailing dot is **refused**, not stripped. RFC 6066 §3 forbids it in SNI,
+//   and `api.stripe.com.` is a different DNS name (and HTTP origin) from
+//   `api.stripe.com` that some servers route to a default virtual host.
+// * Exactly one `Host` header, and no port but the default 443: a second `Host`
+//   or a different port is a second destination nobody declared.
+// * No userinfo anywhere (`https://api.stripe.com@evil.example/`), no backslash
+//   or control character, no IP literal, no wildcard. The allowlist entries are
+//   validated by the same strict rule the manifest uses
+//   (`allowed_egress_hosts entries are compared by string equality`).
+
+/// The most hosts one connector may declare. A connector that needs more than
+/// this is not an API client; the cap bounds the policy a hostile manifest or
+/// sealed bundle can make the broker hold.
+pub const MAX_CONNECTOR_HOSTS: usize = 32;
+
+/// The longest service or credential name in a placeholder.
+pub const MAX_REF_COMPONENT_LEN: usize = 64;
+
+/// Whether `name` is a valid placeholder component: 1 to
+/// [`MAX_REF_COMPONENT_LEN`] of ASCII letters, digits, `_` and `-`.
+///
+/// The alphabet has no `:` (the placeholder's own separator), no `.` (a
+/// trailing sentence period must not become part of a credential name) and no
+/// whitespace, so a placeholder's extent in a header value is unambiguous.
+pub fn is_valid_ref_component(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_REF_COMPONENT_LEN
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Why a connector's egress policy could not be built.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConnectorPolicyError {
+    /// The service name is not a valid placeholder component.
+    InvalidService {
+        /// The name as given.
+        service: String,
+    },
+    /// No egress host: a credential that may go nowhere is a configuration
+    /// error, and an empty allowlist must never read as "anywhere".
+    NoHosts,
+    /// More than [`MAX_CONNECTOR_HOSTS`].
+    TooManyHosts {
+        /// How many were given.
+        count: usize,
+    },
+    /// An entry is not an exact, lowercase, ASCII DNS host name.
+    InvalidHost {
+        /// The entry as given (truncated).
+        host: String,
+        /// Which rule it broke.
+        reason: String,
+    },
+}
+
+impl ConnectorPolicyError {
+    /// The stable, greppable identifier.
+    pub const fn id(&self) -> &'static str {
+        match self {
+            Self::InvalidService { .. } => "connector_policy_invalid_service",
+            Self::NoHosts => "connector_policy_no_hosts",
+            Self::TooManyHosts { .. } => "connector_policy_too_many_hosts",
+            Self::InvalidHost { .. } => "connector_policy_invalid_host",
+        }
+    }
+}
+
+impl fmt::Display for ConnectorPolicyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let id = self.id();
+        match self {
+            Self::InvalidService { service } => {
+                write!(f, "{id}: {service:?} is not a valid service name")
+            }
+            Self::NoHosts => write!(f, "{id}: a connector must declare at least one egress host"),
+            Self::TooManyHosts { count } => {
+                write!(
+                    f,
+                    "{id}: {count} hosts exceeds the cap of {MAX_CONNECTOR_HOSTS}"
+                )
+            }
+            Self::InvalidHost { host, reason } => {
+                write!(f, "{id}: {host:?} is not an allowed egress host: {reason}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConnectorPolicyError {}
+
+/// The rule for an `allowed_egress_hosts` entry, which is **the same rule**
+/// `ExtraManifest::validate` applies (`specs/Department-SaaS-Connectors.md`
+/// § "`allowed_egress_hosts` entries"): it is the one function
+/// `ah_domain_types::egress_host::validate_egress_host`, shared with the
+/// manifest validator so the two cannot drift. The broker re-applies it to
+/// whatever policy it is handed, so a sealed bundle or a caller cannot widen
+/// the allowlist past what the manifest could.
+pub fn validate_allowed_host(host: &str) -> Result<(), String> {
+    ah_domain_types::egress_host::validate_egress_host(host)
+}
+
+/// Where one connector's credential may be sent, and where its token endpoint
+/// lives.
+///
+/// Built only by [`Self::new`], which re-validates every host, so a policy that
+/// exists is a policy that obeys the manifest's host rule.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConnectorEgressPolicy {
+    service: String,
+    hosts: Vec<String>,
+    token_hosts: Vec<String>,
+}
+
+impl ConnectorEgressPolicy {
+    /// A policy for `service` releasing its credential to `hosts` only.
+    ///
+    /// `token_hosts` are the hosts of the OAuth token endpoint used to refresh
+    /// (empty for a static credential). They are a **separate** list: the
+    /// refresh token is a more powerful secret than the access token and goes
+    /// only to the issuer, never to an API host.
+    pub fn new(
+        service: &str,
+        hosts: &[String],
+        token_hosts: &[String],
+    ) -> Result<Self, ConnectorPolicyError> {
+        if !is_valid_ref_component(service) {
+            return Err(ConnectorPolicyError::InvalidService {
+                service: truncated(service),
+            });
+        }
+        if hosts.is_empty() {
+            return Err(ConnectorPolicyError::NoHosts);
+        }
+        for list in [hosts, token_hosts] {
+            if list.len() > MAX_CONNECTOR_HOSTS {
+                return Err(ConnectorPolicyError::TooManyHosts { count: list.len() });
+            }
+            for host in list {
+                validate_allowed_host(host).map_err(|reason| {
+                    ConnectorPolicyError::InvalidHost {
+                        host: truncated(host),
+                        reason,
+                    }
+                })?;
+            }
+        }
+        let dedup = |list: &[String]| {
+            let mut out: Vec<String> = Vec::with_capacity(list.len());
+            for host in list {
+                if !out.contains(host) {
+                    out.push(host.clone());
+                }
+            }
+            out
+        };
+        Ok(Self {
+            service: service.to_string(),
+            hosts: dedup(hosts),
+            token_hosts: dedup(token_hosts),
+        })
+    }
+
+    /// The service name.
+    pub fn service(&self) -> &str {
+        &self.service
+    }
+
+    /// The hosts the credential may be sent to.
+    pub fn hosts(&self) -> &[String] {
+        &self.hosts
+    }
+
+    /// The hosts a token refresh may be sent to.
+    pub fn token_hosts(&self) -> &[String] {
+        &self.token_hosts
+    }
+
+    /// The policy restricted to the hosts that are in **both** `self` and
+    /// `other`. Used to combine the hosts sealed with a credential with the
+    /// hosts the connector manifest declares: a host in only one of them is not
+    /// one both parties agreed to. Fails when nothing is left.
+    pub fn intersect_hosts(&self, other: &[String]) -> Result<Self, ConnectorPolicyError> {
+        let hosts: Vec<String> = self.hosts.iter().filter(|h| other.contains(h)).cloned().collect();
+        Self::new(&self.service, &hosts, &self.token_hosts)
+    }
+}
+
+/// Cap an attacker-controlled string echoed into a diagnostic.
+fn truncated(text: &str) -> String {
+    const MAX: usize = 64;
+    let mut out: String = text.chars().take(MAX).collect();
+    if text.chars().count() > MAX {
+        out.push('…');
+    }
+    out
+}
+
+/// What the broker observed about an outbound request before it releases a
+/// credential into it.
+///
+/// Every field is something the **sandboxed process** chose, so none is
+/// trusted: the destination check compares them against the policy and against
+/// each other.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ObservedEgress {
+    /// The TLS ClientHello `server_name`. `None` when the client sent none
+    /// (an IP-literal connection), which is refused.
+    pub sni: Option<String>,
+    /// Every `Host` header (HTTP/1.1) or `:authority` pseudo-header (HTTP/2)
+    /// value, as received. A well-formed request has exactly one.
+    pub host_headers: Vec<String>,
+    /// The authority of an absolute-form request target, when the request line
+    /// carried one (`GET https://host/path HTTP/1.1`). It must agree with the
+    /// `Host`; RFC 9112 §3.2.2 makes it win over the header, which is exactly
+    /// the disagreement a smuggler uses.
+    pub target_authority: Option<String>,
+}
+
+impl ObservedEgress {
+    /// An observation of a well-formed request: SNI and a single `Host` equal to
+    /// `host`.
+    pub fn to(host: &str) -> Self {
+        Self {
+            sni: Some(host.to_string()),
+            host_headers: vec![host.to_string()],
+            target_authority: None,
+        }
+    }
+}
+
+/// Why a connector destination was refused. Stable ids, no secret in any
+/// payload (hosts are not secrets, and are truncated).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConnectorRefusal {
+    /// No TLS server name was presented.
+    SniMissing,
+    /// No `Host` header.
+    HostHeaderMissing,
+    /// More than one `Host` header.
+    DuplicateHostHeader {
+        /// How many were seen.
+        count: usize,
+    },
+    /// A host that is not plain ASCII (including any IDN `U-label`).
+    NonAsciiHost {
+        /// Where it was seen (`sni`, `host`, `target`, `redirect`).
+        source: &'static str,
+    },
+    /// A trailing dot (a different DNS name from the allowed one).
+    TrailingDot {
+        /// Where it was seen.
+        source: &'static str,
+    },
+    /// A host with characters no DNS name has (whitespace, control, `\`, `@`,
+    /// `/`, `%`, brackets, an empty or over-long label, an IP literal).
+    MalformedHost {
+        /// Where it was seen.
+        source: &'static str,
+        /// The value (truncated).
+        value: String,
+    },
+    /// Userinfo in a URL or authority (`user@host`).
+    UserinfoInUrl {
+        /// Where it was seen.
+        source: &'static str,
+    },
+    /// A port other than 443.
+    NonDefaultPort {
+        /// Where it was seen.
+        source: &'static str,
+    },
+    /// SNI and Host name different hosts.
+    SniHostMismatch {
+        /// The normalized SNI.
+        sni: String,
+        /// The normalized Host.
+        host: String,
+    },
+    /// The absolute-form request target names a different host from `Host`.
+    TargetHostMismatch {
+        /// The normalized `Host`.
+        host: String,
+        /// The normalized target authority.
+        target: String,
+    },
+    /// The (agreed) host is not in the connector's allowlist.
+    HostNotAllowlisted {
+        /// The normalized host.
+        host: String,
+    },
+    /// A URL that is not `https`.
+    SchemeNotHttps,
+    /// A URL carrying a character that URL parsers disagree about
+    /// (backslash, whitespace, control, non-ASCII, `%` in the authority).
+    MalformedUrl,
+    /// A redirect leaves the host the credential was released to.
+    RedirectLeavesDestination {
+        /// The host the credential was released to.
+        from: String,
+        /// The redirect target's host.
+        to: String,
+    },
+    /// More redirect hops than [`MAX_REDIRECT_HOPS`](crate::redirect::MAX_REDIRECT_HOPS).
+    RedirectChainTooLong {
+        /// How many hops there were.
+        hops: usize,
+    },
+}
+
+impl ConnectorRefusal {
+    /// The stable, greppable identifier. Exhaustive: a refusal without an id does
+    /// not compile.
+    pub const fn id(&self) -> &'static str {
+        match self {
+            Self::SniMissing => "connector_sni_missing",
+            Self::HostHeaderMissing => "connector_host_header_missing",
+            Self::DuplicateHostHeader { .. } => "connector_duplicate_host_header",
+            Self::NonAsciiHost { .. } => "connector_non_ascii_host",
+            Self::TrailingDot { .. } => "connector_trailing_dot",
+            Self::MalformedHost { .. } => "connector_malformed_host",
+            Self::UserinfoInUrl { .. } => "connector_userinfo_in_url",
+            Self::NonDefaultPort { .. } => "connector_non_default_port",
+            Self::SniHostMismatch { .. } => "connector_sni_host_mismatch",
+            Self::TargetHostMismatch { .. } => "connector_target_host_mismatch",
+            Self::HostNotAllowlisted { .. } => "connector_host_not_allowlisted",
+            Self::SchemeNotHttps => "connector_scheme_not_https",
+            Self::MalformedUrl => "connector_malformed_url",
+            Self::RedirectLeavesDestination { .. } => "connector_redirect_leaves_destination",
+            Self::RedirectChainTooLong { .. } => "connector_redirect_chain_too_long",
+        }
+    }
+
+    /// Every shape with a placeholder payload, so a sweep can drive the closed
+    /// set (same contract as [`DestinationRefusal::all_shapes`]).
+    pub fn all_shapes() -> Vec<Self> {
+        vec![
+            Self::SniMissing,
+            Self::HostHeaderMissing,
+            Self::DuplicateHostHeader { count: 2 },
+            Self::NonAsciiHost { source: "sni" },
+            Self::TrailingDot { source: "sni" },
+            Self::MalformedHost {
+                source: "sni",
+                value: String::new(),
+            },
+            Self::UserinfoInUrl { source: "target" },
+            Self::NonDefaultPort { source: "host" },
+            Self::SniHostMismatch {
+                sni: String::new(),
+                host: String::new(),
+            },
+            Self::TargetHostMismatch {
+                host: String::new(),
+                target: String::new(),
+            },
+            Self::HostNotAllowlisted {
+                host: String::new(),
+            },
+            Self::SchemeNotHttps,
+            Self::MalformedUrl,
+            Self::RedirectLeavesDestination {
+                from: String::new(),
+                to: String::new(),
+            },
+            Self::RedirectChainTooLong { hops: 0 },
+        ]
+    }
+}
+
+impl fmt::Display for ConnectorRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let id = self.id();
+        match self {
+            Self::SniMissing => write!(f, "{id}: the connection presented no TLS server name"),
+            Self::HostHeaderMissing => write!(f, "{id}: the request carried no Host header"),
+            Self::DuplicateHostHeader { count } => {
+                write!(f, "{id}: the request carried {count} Host headers")
+            }
+            Self::NonAsciiHost { source } => write!(f, "{id}: the {source} host is not ASCII"),
+            Self::TrailingDot { source } => {
+                write!(f, "{id}: the {source} host ends in a dot")
+            }
+            Self::MalformedHost { source, value } => {
+                write!(
+                    f,
+                    "{id}: the {source} host {value:?} is not a plain DNS name"
+                )
+            }
+            Self::UserinfoInUrl { source } => write!(f, "{id}: the {source} carries userinfo"),
+            Self::NonDefaultPort { source } => {
+                write!(f, "{id}: the {source} names a port other than 443")
+            }
+            Self::SniHostMismatch { sni, host } => {
+                write!(
+                    f,
+                    "{id}: SNI {sni:?} and Host {host:?} name different hosts"
+                )
+            }
+            Self::TargetHostMismatch { host, target } => write!(
+                f,
+                "{id}: the request target names {target:?} but Host names {host:?}"
+            ),
+            Self::HostNotAllowlisted { host } => {
+                write!(
+                    f,
+                    "{id}: {host:?} is not in the connector's allowed egress hosts"
+                )
+            }
+            Self::SchemeNotHttps => write!(f, "{id}: the URL is not https"),
+            Self::MalformedUrl => write!(
+                f,
+                "{id}: the URL contains characters parsers disagree about"
+            ),
+            Self::RedirectLeavesDestination { from, to } => write!(
+                f,
+                "{id}: a request authenticated for {from:?} may not be redirected to {to:?}"
+            ),
+            Self::RedirectChainTooLong { hops } => {
+                write!(f, "{id}: refusing a redirect chain of {hops} hops")
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConnectorRefusal {}
+
+/// Normalize a host name (no port) for exact comparison, or refuse it.
+///
+/// See the section comment above for each rule and why.
+pub fn normalize_connector_host(
+    raw: &str,
+    source: &'static str,
+) -> Result<String, ConnectorRefusal> {
+    if raw.len() > MAX_HOST_LEN {
+        return Err(ConnectorRefusal::MalformedHost {
+            source,
+            value: truncated(raw),
+        });
+    }
+    if !raw.is_ascii() {
+        return Err(ConnectorRefusal::NonAsciiHost { source });
+    }
+    if raw.contains('@') {
+        return Err(ConnectorRefusal::UserinfoInUrl { source });
+    }
+    if raw.ends_with('.') {
+        return Err(ConnectorRefusal::TrailingDot { source });
+    }
+    let lowered = raw.to_ascii_lowercase();
+    // The same structural rule an allowlist entry obeys, applied to the
+    // observed host, so a host that could never be on the allowlist is refused
+    // as malformed rather than reported as merely "not allowlisted".
+    if validate_allowed_host(&lowered).is_err() {
+        return Err(ConnectorRefusal::MalformedHost {
+            source,
+            value: truncated(raw),
+        });
+    }
+    Ok(lowered)
+}
+
+/// Split an authority (`host` or `host:443`) into a normalized host, refusing
+/// userinfo and any port but the default.
+fn normalize_connector_authority(
+    raw: &str,
+    source: &'static str,
+) -> Result<String, ConnectorRefusal> {
+    // OWS around a field value is not part of it (RFC 9110 §5.5).
+    let raw = raw.trim_matches([' ', '\t']);
+    // Whitespace or a control byte inside the field is a header-splitting or
+    // two-hosts-in-one-value attempt, whatever else the value says.
+    if raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(ConnectorRefusal::MalformedHost {
+            source,
+            value: truncated(raw),
+        });
+    }
+    if raw.contains('@') {
+        return Err(ConnectorRefusal::UserinfoInUrl { source });
+    }
+    let (host, port) = match raw.rsplit_once(':') {
+        // An IPv6 literal contains colons; it is refused as malformed below.
+        Some((host, port)) if !host.contains(':') && !host.starts_with('[') => (host, Some(port)),
+        _ => (raw, None),
+    };
+    if let Some(port) = port {
+        if port != "443" {
+            return Err(ConnectorRefusal::NonDefaultPort { source });
+        }
+    }
+    normalize_connector_host(host, source)
+}
+
+/// A destination the broker has judged releasable: SNI and `Host` agree, and
+/// name a host in the connector's allowlist.
+///
+/// Like [`ValidatedDestination`], the only constructor is the validating
+/// function and the field is private: reading a credential for a destination
+/// that was not validated does not typecheck.
+#[derive(Debug)]
+pub struct ConnectorDestination {
+    host: String,
+    /// Private, unit-valued: blocks struct-literal construction elsewhere.
+    _sealed: (),
+}
+
+impl ConnectorDestination {
+    /// The validated, normalized host.
+    pub fn host(&self) -> &str {
+        &self.host
+    }
+}
+
+/// Judge an outbound request against one connector's policy.
+///
+/// Order, structural first: SNI present and well-formed; exactly one `Host`,
+/// well-formed, default port; SNI equals Host; the absolute-form target (if
+/// any) equals Host; the host is allowlisted. A request failing two checks
+/// reports the earlier, and every arm has a fixture built so the earlier ones
+/// pass.
+///
+/// Pure: it does not read the credential, dial, or log.
+pub fn validate_connector_destination(
+    policy: &ConnectorEgressPolicy,
+    observed: &ObservedEgress,
+) -> Result<ConnectorDestination, ConnectorRefusal> {
+    // Bound the work before doing any of it (census axis 4): the observation
+    // comes from the sandbox.
+    if observed.host_headers.len() > 1 {
+        return Err(ConnectorRefusal::DuplicateHostHeader {
+            count: observed.host_headers.len(),
+        });
+    }
+    let sni = observed.sni.as_deref().ok_or(ConnectorRefusal::SniMissing)?;
+    let sni = normalize_connector_host(sni, "sni")?;
+    let host_header = observed.host_headers.first().ok_or(ConnectorRefusal::HostHeaderMissing)?;
+    let host = normalize_connector_authority(host_header, "host")?;
+    if sni != host {
+        return Err(ConnectorRefusal::SniHostMismatch { sni, host });
+    }
+    if let Some(target) = observed.target_authority.as_deref() {
+        let target = normalize_connector_authority(target, "target")?;
+        if target != host {
+            return Err(ConnectorRefusal::TargetHostMismatch { host, target });
+        }
+    }
+    if !policy.hosts.contains(&host) {
+        return Err(ConnectorRefusal::HostNotAllowlisted { host });
+    }
+    Ok(ConnectorDestination { host, _sealed: () })
+}
+
+/// The authority part of an absolute or protocol-relative URL, or `None` for a
+/// relative reference (which stays on the current host).
+///
+/// Strict where URL parsers are lenient: the WHATWG parser treats `\` as `/`
+/// and silently strips tab and newline, which turns
+/// `https://api.stripe.com\.evil.example/` and `https://evil.example\@api.stripe.com/`
+/// into different hosts for different consumers. Here any such byte is
+/// refused outright ([`ConnectorRefusal::MalformedUrl`]), so there is exactly
+/// one reading.
+pub fn url_authority(url: &str) -> Result<Option<&str>, ConnectorRefusal> {
+    if url.len() > MAX_PATH_LEN + MAX_HOST_LEN + 16 {
+        return Err(ConnectorRefusal::MalformedUrl);
+    }
+    if url.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b'\\' || b >= 0x80) {
+        return Err(ConnectorRefusal::MalformedUrl);
+    }
+    let after_scheme = if let Some((scheme, rest)) = url.split_once("://") {
+        // `://` must come before any `/`, `?`, `#`, so a path that merely
+        // contains `://` (a relative redirect) is not read as a scheme.
+        if scheme.contains(['/', '?', '#']) {
+            return Ok(None);
+        }
+        if !scheme.eq_ignore_ascii_case("https") {
+            return Err(ConnectorRefusal::SchemeNotHttps);
+        }
+        rest
+    } else if let Some(rest) = url.strip_prefix("//") {
+        rest
+    } else {
+        // A reference with a scheme but no `//` (`https:evil.example`) is read
+        // by the WHATWG parser as an absolute URL for a special scheme, and as
+        // an opaque non-HTTP reference for any other. Neither is a relative
+        // path, so a colon before the first `/`, `?` or `#` is refused.
+        let first_delimiter = url.find(['/', '?', '#']).unwrap_or(url.len());
+        if url[..first_delimiter].contains(':') {
+            return Err(ConnectorRefusal::SchemeNotHttps);
+        }
+        return Ok(None);
+    };
+    let end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..end];
+    if authority.contains('@') {
+        return Err(ConnectorRefusal::UserinfoInUrl { source: "redirect" });
+    }
+    Ok(Some(authority))
+}
+
+/// Whether following `location` from a request released to `from` keeps the
+/// credential on the same host.
+///
+/// A relative reference stays put. An absolute or protocol-relative one must
+/// name exactly `from` after the same normalization as the original request —
+/// not merely "an allowlisted host": the credential was released for one host,
+/// and a redirect to a sibling host (`api.example.com` to `files.example.com`)
+/// is a request to a destination nobody validated for this call.
+pub fn check_connector_redirect(
+    from: &ConnectorDestination,
+    location: &str,
+) -> Result<(), ConnectorRefusal> {
+    let Some(authority) = url_authority(location)? else {
+        return Ok(());
+    };
+    let to = normalize_connector_authority(authority, "redirect")?;
+    if to != from.host {
+        return Err(ConnectorRefusal::RedirectLeavesDestination {
+            from: from.host.clone(),
+            to,
+        });
+    }
+    Ok(())
+}
+
+/// Walk a redirect chain (the `Location` values, in order) for a request
+/// released to `from`. Every hop is compared with `from`, not with its
+/// predecessor, for the reason [`crate::redirect::follow_redirects`] states.
+pub fn check_connector_redirect_chain(
+    from: &ConnectorDestination,
+    chain: &[&str],
+) -> Result<(), ConnectorRefusal> {
+    if chain.len() > crate::redirect::MAX_REDIRECT_HOPS {
+        return Err(ConnectorRefusal::RedirectChainTooLong { hops: chain.len() });
+    }
+    for location in chain {
+        check_connector_redirect(from, location)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod connector_tests {
+    //! Tests for the SaaS connector destination lock.
+    //!
+    //! # What is faked, and why
+    //!
+    //! Nothing here is mocked at a boundary this crate owns. The destination
+    //! check is a pure function of an [`ObservedEgress`] value, so each fixture
+    //! *is* the observation a sandboxed process could produce (this crate opens
+    //! no sockets, by design: see the crate docs), and the relay under test is
+    //! the real [`ConnectorRelay`]. The one stand-in is [`NoTokenService`], an
+    //! [`OAuthTokenService`] whose `refresh`/`persist` **panic**: these
+    //! connectors hold static keys, so any call to it is a bug, and a panic is
+    //! the strongest way to assert "no refresh happened". The OAuth refresh path
+    //! is exercised against a real local HTTP issuer in
+    //! `ah-cli/src/credentials/service_credentials.rs` and against a recording
+    //! service in `relay.rs`.
+
+    use super::*;
+    use crate::relay::{
+        ConnectorRelay, EgressRequest, OAuthTokenService, PersistError, PersistRequest,
+        RefreshRequest, RefreshedTokens, SubstitutionRefusal, TokenRefreshError,
+    };
+
+    struct NoTokenService;
+
+    impl OAuthTokenService for NoTokenService {
+        fn refresh(&self, _: &RefreshRequest<'_>) -> Result<RefreshedTokens, TokenRefreshError> {
+            panic!("a static credential must never trigger a token refresh");
+        }
+        fn persist(&self, _: &PersistRequest<'_>) -> Result<(), PersistError> {
+            panic!("a static credential must never persist tokens");
+        }
+    }
+
+    const STRIPE_KEY: &str = "STRIPE-RESTRICTED-KEY-VALUE-NOT-A-REAL-KEY";
+
+    fn hosts(list: &[&str]) -> Vec<String> {
+        list.iter().map(ToString::to_string).collect()
+    }
+
+    fn stripe_relay() -> (ConnectorRelay, String) {
+        let policy = ConnectorEgressPolicy::new("stripe", &hosts(&["api.stripe.com"]), &[])
+            .expect("a valid policy");
+        let mut relay = ConnectorRelay::new();
+        let reference = relay
+            .register_static("stripe-restricted-key", policy, STRIPE_KEY.to_string())
+            .expect("a valid binding");
+        (relay, reference.placeholder())
+    }
+
+    fn bearer(placeholder: &str) -> Vec<(String, String)> {
+        vec![("Authorization".to_string(), format!("Bearer {placeholder}"))]
+    }
+
+    fn send(
+        relay: &mut ConnectorRelay,
+        observed: &ObservedEgress,
+        headers: &[(String, String)],
+    ) -> Result<crate::relay::SubstitutedRequest, SubstitutionRefusal> {
+        relay.substitute(
+            &EgressRequest {
+                observed,
+                target: "/v1/balance",
+                headers,
+                body: b"",
+            },
+            &NoTokenService,
+            1_000,
+        )
+    }
+
+    fn destination_refusal(
+        result: Result<crate::relay::SubstitutedRequest, SubstitutionRefusal>,
+    ) -> ConnectorRefusal {
+        match result.expect_err("the request must be refused") {
+            SubstitutionRefusal::Destination { refusal, .. } => refusal,
+            other => panic!("expected a destination refusal, got {other}"),
+        }
+    }
+
+    /// Plan verification (Department-SaaS-Connectors M2): a `stripe-restricted-key`
+    /// bound to `api.stripe.com` is substituted on requests to `api.stripe.com`
+    /// and refused fail-closed when the sandbox sends the placeholder to
+    /// `evil.example.com`, with the secret read exactly once overall.
+    #[test]
+    fn test_egress_broker_refuses_credential_substitution_on_non_allowlisted_host() {
+        let (mut relay, placeholder) = stripe_relay();
+        assert_eq!(placeholder, "ah_broker_ref:stripe:stripe-restricted-key");
+        let headers = bearer(&placeholder);
+
+        // Positive control: the allowlisted host gets the real key, exactly once.
+        let ok = send(&mut relay, &ObservedEgress::to("api.stripe.com"), &headers)
+            .expect("the allowlisted host is served");
+        let injected: Vec<(&str, &str)> = ok.headers().collect();
+        assert_eq!(
+            injected,
+            vec![("authorization", format!("Bearer {STRIPE_KEY}").as_str())]
+        );
+        assert_eq!(ok.injected_header_names(), vec!["authorization"]);
+        assert_eq!(relay.lend_count(), 1);
+
+        // The same placeholder sent to a host that is not allowlisted is refused,
+        // and the secret is not read again.
+        let refusal = destination_refusal(send(
+            &mut relay,
+            &ObservedEgress::to("evil.example.com"),
+            &headers,
+        ));
+        assert_eq!(
+            refusal,
+            ConnectorRefusal::HostNotAllowlisted {
+                host: "evil.example.com".into()
+            }
+        );
+        assert_eq!(refusal.id(), "connector_host_not_allowlisted");
+        assert_eq!(
+            relay.lend_count(),
+            1,
+            "a refusal must not read the credential"
+        );
+
+        // A refusal never echoes the secret.
+        let error = send(
+            &mut relay,
+            &ObservedEgress::to("evil.example.com"),
+            &headers,
+        )
+        .expect_err("refused")
+        .to_string();
+        assert!(!error.contains(STRIPE_KEY), "{error}");
+        assert_eq!(relay.lend_count(), 1);
+    }
+
+    #[test]
+    fn sni_and_host_must_both_name_the_allowlisted_host() {
+        let (mut relay, placeholder) = stripe_relay();
+        let headers = bearer(&placeholder);
+        // Dial the attacker, claim the victim's Host.
+        let observed = ObservedEgress {
+            sni: Some("evil.example.com".into()),
+            host_headers: vec!["api.stripe.com".into()],
+            target_authority: None,
+        };
+        assert_eq!(
+            destination_refusal(send(&mut relay, &observed, &headers)),
+            ConnectorRefusal::SniHostMismatch {
+                sni: "evil.example.com".into(),
+                host: "api.stripe.com".into()
+            }
+        );
+        // The mirror image: the victim's SNI, the attacker's Host.
+        let observed = ObservedEgress {
+            sni: Some("api.stripe.com".into()),
+            host_headers: vec!["evil.example.com".into()],
+            target_authority: None,
+        };
+        assert_eq!(
+            destination_refusal(send(&mut relay, &observed, &headers)),
+            ConnectorRefusal::SniHostMismatch {
+                sni: "api.stripe.com".into(),
+                host: "evil.example.com".into()
+            }
+        );
+        // No SNI (an IP-literal connection), no Host, two Hosts.
+        let mut observed = ObservedEgress::to("api.stripe.com");
+        observed.sni = None;
+        assert_eq!(
+            destination_refusal(send(&mut relay, &observed, &headers)),
+            ConnectorRefusal::SniMissing
+        );
+        let mut observed = ObservedEgress::to("api.stripe.com");
+        observed.host_headers.clear();
+        assert_eq!(
+            destination_refusal(send(&mut relay, &observed, &headers)),
+            ConnectorRefusal::HostHeaderMissing
+        );
+        let mut observed = ObservedEgress::to("api.stripe.com");
+        observed.host_headers.push("evil.example.com".into());
+        assert_eq!(
+            destination_refusal(send(&mut relay, &observed, &headers)),
+            ConnectorRefusal::DuplicateHostHeader { count: 2 }
+        );
+        // An absolute-form target that disagrees with Host.
+        let mut observed = ObservedEgress::to("api.stripe.com");
+        observed.target_authority = Some("evil.example.com".into());
+        assert_eq!(
+            destination_refusal(send(&mut relay, &observed, &headers)),
+            ConnectorRefusal::TargetHostMismatch {
+                host: "api.stripe.com".into(),
+                target: "evil.example.com".into()
+            }
+        );
+        // ...and one that agrees is fine.
+        let mut observed = ObservedEgress::to("api.stripe.com");
+        observed.target_authority = Some("API.stripe.com:443".into());
+        send(&mut relay, &observed, &headers).expect("an agreeing target authority is served");
+        assert_eq!(relay.lend_count(), 1);
+    }
+
+    #[test]
+    fn case_dot_unicode_punycode_port_and_userinfo_tricks_fail_closed() {
+        let (mut relay, placeholder) = stripe_relay();
+        let headers = bearer(&placeholder);
+        let host_only = |sni: &str, host: &str| ObservedEgress {
+            sni: Some(sni.to_string()),
+            host_headers: vec![host.to_string()],
+            target_authority: None,
+        };
+
+        // Positive controls: DNS is case-insensitive (RFC 4343), the default port
+        // may be written, and surrounding OWS is not part of the field value.
+        for (sni, host) in [
+            ("API.Stripe.COM", "api.stripe.com"),
+            ("api.stripe.com", "API.STRIPE.COM"),
+            ("api.stripe.com", "api.stripe.com:443"),
+            ("api.stripe.com", "  api.stripe.com \t"),
+        ] {
+            send(&mut relay, &host_only(sni, host), &headers)
+                .unwrap_or_else(|e| panic!("{sni} / {host:?} must be served: {e}"));
+        }
+        let lends_after_controls = relay.lend_count();
+        assert_eq!(lends_after_controls, 4);
+
+        let cases: Vec<(&str, &str, &str)> = vec![
+            // A trailing dot is a different DNS name; refused, not stripped.
+            (
+                "api.stripe.com.",
+                "api.stripe.com",
+                "connector_trailing_dot",
+            ),
+            (
+                "api.stripe.com",
+                "api.stripe.com.",
+                "connector_trailing_dot",
+            ),
+            // Non-ASCII: a Cyrillic `а` look-alike, and fullwidth dots.
+            (
+                "\u{0430}pi.stripe.com",
+                "\u{0430}pi.stripe.com",
+                "connector_non_ascii_host",
+            ),
+            (
+                "api\u{3002}stripe.com",
+                "api\u{3002}stripe.com",
+                "connector_non_ascii_host",
+            ),
+            // A punycode label is opaque ASCII, never mapped to its Unicode form.
+            (
+                "xn--pi-7cd.stripe.com",
+                "xn--pi-7cd.stripe.com",
+                "connector_host_not_allowlisted",
+            ),
+            // Suffix / prefix / subdomain / parent tricks.
+            (
+                "api.stripe.com.evil.example",
+                "api.stripe.com.evil.example",
+                "connector_host_not_allowlisted",
+            ),
+            (
+                "evil.api.stripe.com",
+                "evil.api.stripe.com",
+                "connector_host_not_allowlisted",
+            ),
+            (
+                "xapi.stripe.com",
+                "xapi.stripe.com",
+                "connector_host_not_allowlisted",
+            ),
+            ("stripe.com", "stripe.com", "connector_host_not_allowlisted"),
+            // Userinfo in the Host, both orders.
+            (
+                "api.stripe.com",
+                "api.stripe.com@evil.example",
+                "connector_userinfo_in_url",
+            ),
+            (
+                "api.stripe.com",
+                "evil.example@api.stripe.com",
+                "connector_userinfo_in_url",
+            ),
+            // Ports.
+            (
+                "api.stripe.com",
+                "api.stripe.com:8443",
+                "connector_non_default_port",
+            ),
+            (
+                "api.stripe.com",
+                "api.stripe.com:",
+                "connector_non_default_port",
+            ),
+            (
+                "api.stripe.com",
+                "api.stripe.com:0443",
+                "connector_non_default_port",
+            ),
+            // Characters URL parsers disagree about, IP literals, empties.
+            (
+                "api.stripe.com",
+                "api.stripe.com\\.evil.example",
+                "connector_malformed_host",
+            ),
+            (
+                "api.stripe.com",
+                "api.stripe.com/",
+                "connector_malformed_host",
+            ),
+            (
+                "api.stripe.com",
+                "api.stripe.com%2eevil.example",
+                "connector_malformed_host",
+            ),
+            (
+                "api.stripe.com",
+                "api.stripe.com\r\nX: y",
+                "connector_malformed_host",
+            ),
+            (
+                "api.stripe.com",
+                "api.stripe.com evil.example",
+                "connector_malformed_host",
+            ),
+            ("1.2.3.4", "1.2.3.4", "connector_malformed_host"),
+            ("[::1]", "[::1]", "connector_malformed_host"),
+            ("", "", "connector_malformed_host"),
+            (
+                "api..stripe.com",
+                "api..stripe.com",
+                "connector_malformed_host",
+            ),
+            ("*.stripe.com", "*.stripe.com", "connector_malformed_host"),
+        ];
+        for (sni, host, expected) in cases {
+            let refusal = destination_refusal(send(&mut relay, &host_only(sni, host), &headers));
+            assert_eq!(
+                refusal.id(),
+                expected,
+                "SNI {sni:?} Host {host:?}: {refusal}"
+            );
+        }
+        assert_eq!(
+            relay.lend_count(),
+            lends_after_controls,
+            "no refusal may read the credential"
+        );
+    }
+
+    #[test]
+    fn a_policy_obeys_the_manifest_host_rule() {
+        let ok = |list: &[&str]| ConnectorEgressPolicy::new("stripe", &hosts(list), &[]);
+        assert!(ok(&["api.stripe.com", "files.stripe.com"]).is_ok());
+        // Duplicates collapse rather than widening anything.
+        assert_eq!(
+            ok(&["api.stripe.com", "api.stripe.com"]).unwrap().hosts().len(),
+            1
+        );
+        for bad in [
+            "*.stripe.com",
+            "API.stripe.com",
+            "https://api.stripe.com",
+            "api.stripe.com/v1",
+            "api.stripe.com:443",
+            "user@api.stripe.com",
+            "api.stripe.com.",
+            ".api.stripe.com",
+            "api..stripe.com",
+            "stripe",
+            "1.2.3.4",
+            "-api.stripe.com",
+            "api-.stripe.com",
+            "\u{0430}pi.stripe.com",
+            "api_stripe.com",
+            "",
+        ] {
+            let err = ok(&[bad]).expect_err(bad);
+            assert_eq!(err.id(), "connector_policy_invalid_host", "{bad}: {err}");
+        }
+        assert_eq!(ok(&[]).unwrap_err().id(), "connector_policy_no_hosts");
+        let many: Vec<String> =
+            (0..=MAX_CONNECTOR_HOSTS).map(|i| format!("h{i}.example.com")).collect();
+        assert_eq!(
+            ConnectorEgressPolicy::new("stripe", &many, &[]).unwrap_err().id(),
+            "connector_policy_too_many_hosts"
+        );
+        // The service name is a placeholder component.
+        for bad in [
+            "",
+            "a:b",
+            "a b",
+            "a.b",
+            &"x".repeat(MAX_REF_COMPONENT_LEN + 1),
+        ] {
+            assert_eq!(
+                ConnectorEgressPolicy::new(bad, &hosts(&["api.stripe.com"]), &[])
+                    .unwrap_err()
+                    .id(),
+                "connector_policy_invalid_service"
+            );
+        }
+        // The exact-length boundary is accepted.
+        assert!(
+            ConnectorEgressPolicy::new(
+                &"x".repeat(MAX_REF_COMPONENT_LEN),
+                &hosts(&["a.example.com"]),
+                &[]
+            )
+            .is_ok()
+        );
+        // Intersection keeps only hosts both sides declared, and never empties silently.
+        let policy = ok(&["api.stripe.com", "files.stripe.com"]).unwrap();
+        let narrowed = policy
+            .intersect_hosts(&hosts(&["files.stripe.com", "other.example.com"]))
+            .unwrap();
+        assert_eq!(narrowed.hosts(), ["files.stripe.com".to_string()]);
+        assert_eq!(
+            policy.intersect_hosts(&hosts(&["other.example.com"])).unwrap_err().id(),
+            "connector_policy_no_hosts"
+        );
+    }
+
+    fn released_to(host: &str) -> ConnectorDestination {
+        let policy = ConnectorEgressPolicy::new("stripe", &hosts(&[host]), &[]).unwrap();
+        validate_connector_destination(&policy, &ObservedEgress::to(host)).unwrap()
+    }
+
+    #[test]
+    fn redirects_may_not_leave_the_host_the_credential_was_released_to() {
+        let from = released_to("api.stripe.com");
+        // Allowed: relative references and the same host in any case / with port 443.
+        for location in [
+            "/v1/charges?page=2",
+            "v1/charges",
+            "?page=2",
+            "#frag",
+            "https://api.stripe.com/v1/other",
+            "HTTPS://API.STRIPE.COM/v1",
+            "https://api.stripe.com:443/v1",
+            "//api.stripe.com/v1",
+            "/redirect?next=https://evil.example/",
+        ] {
+            check_connector_redirect(&from, location)
+                .unwrap_or_else(|e| panic!("{location} must be followed: {e}"));
+        }
+        // Refused, each with the id that names why.
+        let cases: Vec<(&str, &str)> = vec![
+            (
+                "https://evil.example/",
+                "connector_redirect_leaves_destination",
+            ),
+            ("//evil.example/", "connector_redirect_leaves_destination"),
+            (
+                "https://files.stripe.com/",
+                "connector_redirect_leaves_destination",
+            ),
+            (
+                "https://api.stripe.com.evil.example/",
+                "connector_redirect_leaves_destination",
+            ),
+            ("https://api.stripe.com:8443/", "connector_non_default_port"),
+            ("http://api.stripe.com/", "connector_scheme_not_https"),
+            ("ftp://api.stripe.com/", "connector_scheme_not_https"),
+            ("https:evil.example", "connector_scheme_not_https"),
+            ("javascript:alert(1)", "connector_scheme_not_https"),
+            (
+                "https://api.stripe.com@evil.example/",
+                "connector_userinfo_in_url",
+            ),
+            (
+                "https://evil.example@api.stripe.com/",
+                "connector_userinfo_in_url",
+            ),
+            (
+                "https://api.stripe.com\\@evil.example/",
+                "connector_malformed_url",
+            ),
+            (
+                "https://api.stripe.com\\.evil.example/",
+                "connector_malformed_url",
+            ),
+            (
+                "https://api.stripe.com\t.evil.example/",
+                "connector_malformed_url",
+            ),
+            (
+                "https://api.stripe.com\n.evil.example/",
+                "connector_malformed_url",
+            ),
+            ("https://api.stripe.com /", "connector_malformed_url"),
+            ("https://\u{0430}pi.stripe.com/", "connector_malformed_url"),
+            ("https://api.stripe.com./", "connector_trailing_dot"),
+            ("https://1.2.3.4/", "connector_malformed_host"),
+        ];
+        for (location, expected) in cases {
+            let refusal = check_connector_redirect(&from, location).expect_err(location);
+            assert_eq!(refusal.id(), expected, "{location:?}: {refusal}");
+        }
+        // An absurdly long Location is refused before it is parsed.
+        let long = format!("/{}", "a".repeat(MAX_PATH_LEN + MAX_HOST_LEN + 16));
+        assert_eq!(
+            check_connector_redirect(&from, &long).unwrap_err().id(),
+            "connector_malformed_url"
+        );
+    }
+
+    #[test]
+    fn a_redirect_chain_is_judged_against_the_origin_not_the_previous_hop() {
+        let from = released_to("api.stripe.com");
+        let at_bound: Vec<&str> = vec!["/a"; crate::redirect::MAX_REDIRECT_HOPS];
+        check_connector_redirect_chain(&from, &at_bound).expect("a chain at the bound is followed");
+        let over: Vec<&str> = vec!["/a"; crate::redirect::MAX_REDIRECT_HOPS + 1];
+        assert_eq!(
+            check_connector_redirect_chain(&from, &over).unwrap_err(),
+            ConnectorRefusal::RedirectChainTooLong {
+                hops: crate::redirect::MAX_REDIRECT_HOPS + 1
+            }
+        );
+        // Every hop is compared with the origin: a second hop that leaves is caught
+        // although the first stayed.
+        assert_eq!(
+            check_connector_redirect_chain(&from, &["/ok", "https://evil.example/"])
+                .unwrap_err()
+                .id(),
+            "connector_redirect_leaves_destination"
+        );
+    }
+
+    #[test]
+    fn every_connector_refusal_has_a_unique_stable_id() {
+        let shapes = ConnectorRefusal::all_shapes();
+        let mut ids: Vec<&str> = shapes.iter().map(ConnectorRefusal::id).collect();
+        let before = ids.len();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), before, "ids must be unique");
+        assert_eq!(before, 15);
+        for shape in &shapes {
+            assert!(shape.to_string().starts_with(shape.id()), "{shape}");
+        }
+    }
+}

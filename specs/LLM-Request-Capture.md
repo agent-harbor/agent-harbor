@@ -1,7 +1,7 @@
 ---
 title: LLM Request Capture Design Rationale
 status: Draft
-last_updated: 2026-10-20
+last_updated: 2026-11-07
 ---
 
 # LLM Request Capture Design Rationale
@@ -1017,8 +1017,11 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   30, 0 disables the cache, never past the token's expiry); a negative answer
   is never cached. When the server is unreachable or answers anything but an
   introspection result, the request is refused (`503`): there is no fallback.
-  A rejected token closes every capture session issued under it, so a tunnel
-  opened earlier carries nothing more, and the tokens of open connections are
+  A rejected token closes every capture session issued under it that the
+  proxy holds in memory, so a tunnel opened earlier carries nothing more (a
+  session only on disk, not used since the proxy started, is not closed; it
+  is usable again only once the token is accepted again, which binding it
+  needs), and the tokens of open connections are
   verified again every `--token-revalidate-interval` seconds (default 30; 0
   disables), so a revoked token stops even without a new connection.
   Revalidation fails closed as admission does: when the server cannot be
@@ -1075,7 +1078,8 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   - A request under a closed session from its own device and token gets
     `403` `remote_proxy_capture_session_expired` (`502` with that code when
     it arrives inside an already open tunnel). Nothing is sent upstream. The
-    device opens a new session. Any other device still gets
+    device opens a new session: a running relay does so itself and retries
+    the refused tunnel ([LRC-AREQ5](#lrc-areq5)). Any other device still gets
     `remote_proxy_capture_session_rejected`.
   - After a restart, a reloaded session's last use is the later of its
     creation and the last write to its `requests.jsonl`.
@@ -1473,6 +1477,7 @@ provider traffic goes.
        --remote-proxy https://HOST:PORT --remote-proxy-ca PEM \
        --remote-proxy-ca-sha256 HEX --remote-proxy-credential-fifo PATH \
        [--remote-proxy-dial IP:PORT] \
+       [--remote-proxy-capture-session-request FILE] \
        [--remote-proxy-credential-shim-root DIR \
         --remote-proxy-credential-shim-layout home|goose-path-root|grok-home|claude-secure-storage \
         --remote-proxy-credential-shim-agent AGENT \
@@ -1593,6 +1598,115 @@ remote mode is ruled out and the launch proceeds as before.
 (`{"url", "capture_session_id"}`, never the token) and writes it as
 `session_metadata.llm_proxy`, so the remote proxy's per-session capture log
 can be correlated with the AHR recording.
+
+<a id="lrc-areq5"></a>
+
+#### LRC-AREQ5: A relay whose capture session was closed opens a new one and retries
+
+(Requested by the fleet's main-manager on 2026-11-07 after the incident
+below; not yet approved by a human.) When the remote proxy answers a
+provider `CONNECT` of a running relay `403` with
+`remote_proxy_capture_session_expired` (the session was closed: expired,
+evicted, or closed because the proxy could not revalidate the token it was
+opened with) or `remote_proxy_capture_session_rejected` (the proxy does not
+know the session, for example after its state was lost), the relay opens a
+new capture session itself and repeats that `CONNECT` once under it, before
+it answers the agent. The agent sees an opened tunnel, not
+`ERR_PROXY_TUNNEL`.
+
+- **The request.** The relay sends exactly the capture-session request the
+  closed session was opened with (`ah_session_id`, `agent`, and `account`,
+  `associated_account` and `llm_policy` when the launch had them) to
+  `POST /.well-known/agent-harbor/capture-sessions` with
+  `Proxy-Authorization: Bearer <token>`, over its own TLS connection that
+  trusts only the verified CA. `ah` keeps that request from the moment it
+  opens the session (a recorded launch hands it to the inner launch in
+  `AH_RECORD_LLM_PROXY`, `capture_request`, which is not recorded), so the
+  new session names the same AH session even when no session id was given.
+  `ah` writes it, with the `placeholder` descriptor the proxy answered, to
+  `capture-session-request.json` in the launch's directory
+  (`{"request", "placeholder"}`) and passes it as
+  `--remote-proxy-capture-session-request FILE`; the relay reads it once,
+  before the agent starts, so the agent cannot change what is sent later. It
+  holds no secret. A guest relay gets the same in memory. A relay started
+  without it does not re-register, as before. The proxy's session affinity
+  ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md))
+  binds the new session to the account the AH session last had, or to the
+  account the request names.
+- **The same login.** A new session whose `placeholder` descriptor differs
+  from the first session's (it is bound to another held login, whose
+  placeholder the agent was not given) is not used: the request counts as
+  failed, and the refusal stands.
+- **One session for every tunnel.** Every later `CONNECT`, and the credential
+  shim link, present the new session. A refusal of a session the relay has
+  already replaced is repeated under the replacement without a new request,
+  so a burst of tunnels refused together opens one session. A shim link
+  refused for its session is retried, with its back-off, until the relay
+  has a new one.
+- **Bounds.** At most one new session and one repetition per `CONNECT`, and
+  at most one capture-session request per relay every 10 seconds,
+  successful or not; the request has 30 seconds in all, and a tunnel waits
+  at most 30 seconds for a request another tunnel is making. A tunnel
+  refused during the 10 seconds, or refused again after its repetition,
+  gets the proxy's refusal verbatim. When the proxy refuses the request
+  itself (`401` for a rejected token, a `403` policy refusal, a `503` from a
+  verifier it cannot reach), the relay passes the original refusal on and
+  tries again only after the 10 seconds. It never replaces the device token
+  (Q28). A device running more relays than `--capture-sessions-per-device`
+  allows (64 by default) makes each re-registration evict the least
+  recently used session of another relay, which re-registers on its next
+  `CONNECT`; before LRC-AREQ5 that relay stopped working instead.
+- **Recorded.** Each request is one line of `relay-tunnels.jsonl`, written
+  even past the file's 4 MiB soft limit as a refusal is:
+  `{"time", "method": "POST", "target": <the proxy's host:port>, "route":
+"remote_proxy", "outcome": "capture_session_reopened" |
+"capture_session_reopen_failed", "status": <the proxy's answer to the
+request, 0 when there was none>, "code": <the refusal that triggered it>,
+"previous_capture_session_id", "capture_session_id", "account",
+"selection_reason", "detail"}`, and a `tracing` event (`info` when it
+  succeeded, `warn` when it did not). A capture session id is not a
+  credential: the proxy binds each id to the device and the token, so the
+  log may name them, which correlates it with the proxy's own
+  `closed capture session` lines and with its refusal lines, which name the
+  refused session too.
+- **Traffic sources.** The relay's traffic report reads the proxy's request
+  records of each session in the order the relay presented them. It moves
+  on from a session once the proxy reports it closed and every record is
+  read (or the proxy no longer knows it), sends that session's last batch
+  as final, and declares the next session as a proxy capture source of its
+  own, read from its first record
+  ([LLM-Traffic-Sources.md](LLM-Traffic-Sources.md)). The recording's
+  `session_metadata.llm_proxy` still names the first session.
+- **Out of scope.** A request inside a tunnel that was already open when its
+  session closed is answered `502` `remote_proxy_capture_session_expired` by
+  the proxy inside the agent's TLS session, which the relay cannot see or
+  repeat. The agent's next `CONNECT` is served under a new session.
+
+_Why_: on 2026-11-06 from 23:52 EET the Agent Harbor server that
+macbook-2012's proxy verifies tokens with stalled on its database for up to
+30 s at a time, so introspection timed out (10 s) and, because revalidation
+fails closed and the 30 s positive cache had lapsed, the proxy closed every
+capture session it held in memory for the affected tokens (46 sessions on 5
+devices in five such events by 00:50). The relays of the running sessions
+kept presenting the closed sessions, so every provider `CONNECT` they made
+after that was refused `403` `remote_proxy_capture_session_expired`
+(m4: 14 of its 38 relays, each refused on every provider tunnel), and each
+session sat idle after `ERR_PROXY_TUNNEL` until it was relaunched. The
+relays whose sessions were only on disk at the time (not used since the
+proxy's last start) were not closed, which is why the failure looked
+intermittent across a device's sessions. This section already said that
+the device opens a new session, but no relay did. _Observed_:
+`device_relay_reopens_a_capture_session_the_proxy_closed_mid_session`
+(`crates/llm-api-proxy/tests/device_relay.rs`): the proxy evicts a running
+relay's session, and the agent's next two requests are both served, under
+one new session, with one `capture_session_reopened` line;
+`device_relay_opens_one_new_session_for_tunnels_refused_together`: five
+tunnels refused together are served after one request, and the traffic
+report delivers the first session's records as final and the new
+session's after its declaration;
+`device_relay_passes_the_refusal_on_when_no_new_capture_session_opens`: a
+request the proxy refuses leaves the agent the original `403`, with one
+`capture_session_reopen_failed` line for two refused tunnels.
 
 ## Automated Test Strategy
 
@@ -1785,7 +1899,7 @@ reports are EP15 of the Enabled Practices plan.
 
 ## Live Usage, Session Cost and Context Occupancy
 
-☐ Proposed (2026-11-04). The session viewer shows a session's cost and context
+Approved (operator, 2026-11-05). The session viewer shows a session's cost and context
 occupancy while it runs ([Session-Viewer-Status-Bar.md](Session-Viewer-Status-Bar.md)),
 and the account-limits store calibrates plan capacity from served usage
 ([Credentials-Management.md § Plan cost](Credentials-Management.md#mas-plan-cost)).
@@ -1800,7 +1914,7 @@ daemon.
 
 <a id="lrc-areq1"></a>
 
-#### LRC-AREQ1: Every request yields one usage record, live, in every proxy mode `[status:proposed]`
+#### LRC-AREQ1: Every request yields one usage record, live, in every proxy mode
 
 Each LLM request a session makes yields exactly one usage record carrying the
 provider's usage (every `UsageBreakdown` category), the model, the provider
@@ -1828,7 +1942,7 @@ compaction delivers each record once, live.
 
 <a id="lrc-areq2"></a>
 
-#### LRC-AREQ2: The session cost counts every request once, across resets `[status:proposed]`
+#### LRC-AREQ2: The session cost counts every request once, across resets
 
 (Operator, 2026-11-04.) A session's cost is the sum over its usage records of
 each request's API-equivalent cost and of its plan cost
@@ -1844,7 +1958,7 @@ inherit a fork's parent; the proxy sees every request. _Observed_: a replayed
 session with a `/clear` and a resume reports one monotone total equal to the
 sum of its requests.
 
-**Spending rate** `[status:proposed]` (operator, 2026-11-05). A session's
+**Spending rate** (operator, 2026-11-05). A session's
 spending rate, in each of the two figures, is the cost it incurred in a
 trailing window of wall-clock time divided by the window, in dollars per hour.
 The window is at most 5 minutes: 5 by default, settable down to 1
@@ -1860,7 +1974,7 @@ rate history is kept in 1-minute buckets over the session's life, for the
 
 <a id="lrc-areq3"></a>
 
-#### LRC-AREQ3: Context occupancy is the last main request `[status:proposed]`
+#### LRC-AREQ3: Context occupancy is the last main request
 
 (Operator, 2026-11-04.) A session's context occupancy is its last `main`
 request's `input + cache_read + cache_write + output` tokens over the context
@@ -1874,7 +1988,7 @@ request differ shows the last request.
 
 <a id="lrc-areq4"></a>
 
-#### LRC-AREQ4: The context breakdown is computed where the plaintext is `[status:proposed]`
+#### LRC-AREQ4: The context breakdown is computed where the plaintext is
 
 For the last `main` request, the proxy that holds its plaintext computes a
 breakdown and emits it beside the usage record, never the bodies: the share of

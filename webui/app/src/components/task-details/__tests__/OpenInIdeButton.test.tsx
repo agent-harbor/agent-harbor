@@ -70,6 +70,37 @@ describe('OpenInIdeButton', () => {
     expect(parsed.searchParams.get('workspace')).toBe('/workspace/Agent Harbor');
   });
 
+  it('asks the app for the editor when the user has none stored', async () => {
+    const client = preferencesClient({});
+    const openExternal = vi.fn();
+    render(() => (
+      <OpenInIdeButton
+        taskId="task-rest-m13"
+        session={session()}
+        platformMode="local"
+        preferencesClient={client}
+        openExternal={openExternal}
+      />
+    ));
+    await waitFor(() => expect(client.getUserPreferences).toHaveBeenCalled());
+
+    const select = screen.getByTestId('open-ide-preference') as HTMLSelectElement;
+    // The menu shows that no editor is set, so picking VS Code is a change.
+    expect(select.value).toBe('');
+    await fireEvent.click(screen.getByTestId('open-ide-button'));
+    const first = new URL(openExternal.mock.calls[0]![0] as string);
+    expect(first.searchParams.get('ide')).toBe('ask');
+
+    // Picking an editor in the menu stores it and the link names it.
+    await fireEvent.change(select, { target: { value: 'vscode' } });
+    await waitFor(() =>
+      expect(client.updateUserPreferences).toHaveBeenCalledWith({ open_ide_preference: 'vscode' }),
+    );
+    await fireEvent.click(screen.getByTestId('open-ide-button'));
+    const second = new URL(openExternal.mock.calls[1]![0] as string);
+    expect(second.searchParams.get('ide')).toBe('vscode');
+  });
+
   it('shows hosted remote instructions and persists IDE changes without opening a local URL', async () => {
     const client = preferencesClient({ open_ide_preference: 'windsurf' });
     const openExternal = vi.fn();

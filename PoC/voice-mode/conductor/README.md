@@ -150,7 +150,7 @@ log has `smart_turn_submitted`, `smart_turn_verdict` (p, inference seconds,
 outcome: complete, incomplete, confirmed, vetoed, stale), `turn_confirmed`
 and `turn_retracted`.
 
-Chosen turn-end configuration: `vad0.6-veto` (`--vad-stop-secs 0.6 --smart-turn veto`), provisional: its latency is diagnostic until the bench's idle-m4 runs land ([../latency/results/2026-11-03-m4-turn-end.md](../latency/results/2026-11-03-m4-turn-end.md); `../latency/README.md` "Turn end").
+Chosen turn-end configuration: `vad0.6-veto` (`--vad-stop-secs 0.6 --smart-turn veto`), provisional: its latency is diagnostic until the bench's idle-m4 runs land ([../latency/results/2026-11-03-m4-turn-end.md](../latency/results/2026-11-03-m4-turn-end.md); `../latency/README.md` "Turn end"). The m1-mini everyday-use run (2026-11-05, [../latency/results/2026-11-05-m1-mini-turn-end.md](../latency/results/2026-11-05-m1-mini-turn-end.md)) measured its latency (0.62 s median, 0.68 s p90) and the criterion picks it again, but its check fails on one load-dependent gate decision (vad0.2-gate, h300a), so the choice stays provisional until the operator rules on that.
 
 Why. On 50 `say` utterances with 44 mid-sentence pauses no configuration
 met the bounds fixed before the runs (false cut-offs ≤ 10 %, fallback ends
@@ -382,7 +382,7 @@ while the talker plays).
 ./run.sh --talker ws://127.0.0.1:8770            # ../talker on this Mac
 ./run.sh --talker ws://gpu-server-002.home.arpa:8770 # ../talker on gpu-server-002 (MiniCPM-o 4.5)
 ./run.sh --talker openai                         # OpenAI Realtime, OPENAI_API_KEY (--talker-model, --voice)
-./run.sh --talker gemini                         # Gemini Live, GEMINI_API_KEY (free tier works)
+./run.sh --talker gemini                         # Gemini Live, GEMINI_API_KEY or the Keychain key (../keys/README.md)
 ./run.sh --fake-talker                           # fake_talker.py on a free port
 ./run.sh --fake-ga                               # the fake in OpenAI's GA dialect, via --talker openai --openai-url
 
@@ -548,7 +548,10 @@ File mode, `say` (Samantha) WAVs, real brain (Claude Code, `--responder none`).
   sent in the `x-goog-api-key` header, never in the WebSocket URL, so no
   handshake error or log that repeats the URL carries it. Keep the key in
   the process environment for one run; do not write it to a file here.
-  As of 2026-11-03 the operator's vault holds no Gemini API key (VMP-M8 in
+  `just voice-gemini-key-setup` seals one in the macOS login Keychain, and
+  `./run.sh --talker gemini` loads it from there when the environment has
+  none; `../keys/with-gemini-key -- <cmd>` does the same for any command
+  (`../keys/README.md`; VMP-M8 in
   `milestones/2026-11-02-Voice-Mode-Prototypes.milestones.org`).
 - gpu-server-002 talker: streams slower than real time (1 s audio chunks
   with gaps, up to 7 stalls and 4.9 s of silence in one reply), takes 1–10 s

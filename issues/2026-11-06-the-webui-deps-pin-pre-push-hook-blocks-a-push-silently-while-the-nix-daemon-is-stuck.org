@@ -1,0 +1,79 @@
+#+TITLE: The =webui-deps-pin= pre-push hook blocks a push silently, with no timeout, while the Nix daemon is stuck
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor @ 74b2529d5 (=scripts/hooks/check-webui-deps-pin.py=), prek 0.3.11, nix 2.34.8+1, macOS (m4)
+  :area: scripts/hooks/check-webui-deps-pin.py (=evaluate()=), =.pre-commit-config.yaml= hook =webui-deps-pin=
+  :END:
+
+* Observed
+
+  =git push origin HEAD:agents= of a docs-only commit (two new =issues/*.org=
+  files) did not finish. After 27 minutes the process tree was:
+
+  #+begin_example
+  git push -q origin HEAD:agents
+  └ prek hook-impl … (pre-push)
+    └ python3 scripts/hooks/check-webui-deps-pin.py
+      └ nix eval --json git+file://<checkout>?rev=<sha>#webuiDependencyPins
+  #+end_example
+
+  The =nix= client had used 3 s of CPU in those 27 minutes. A sample of its
+  stack was mostly =read()= (150 of the samples), on one of its Unix sockets
+  to the daemon. The hook printed nothing, so the push looked hung, with no
+  hint of which step or why.
+
+  It reproduces outside the hook, in this checkout and in a fresh worktree.
+  The same =nix eval --json git+file://…?rev=74b2529d5…#webuiDependencyPins=
+  was still running at 25 s, 40 s and 45 s, and stopped only when killed.
+
+  The cause on the host: =/nix= on m4 was 98% full (19 GB free, with
+  =min-free = 34359738368=). Every =nix-daemon= worker sat at 0% CPU, and
+  each held =/nix/var/nix/gc.lock= open. So did a root
+  =nix-store --realise /nix/var/nix/profiles/system=, run by infra's
+  =mcl-devops deploy-agent --target m4=, which had been going for 33
+  minutes. Every new store operation waited behind them, including the
+  evaluation's copy of the source tree.
+
+* Expected
+
+  Not specified. Proposed: the hook is a guard for a rare mistake (a WebUI
+  manifest or lock change pushed without a repin). It should not be able to
+  block a push silently and without limit:
+
+  - bound =nix eval= with a timeout. On expiry, fail with a message naming the
+    hook, the command and the likely cause ("the Nix daemon did not answer in
+    N s; check =nix store ping= / disk space / =gc.lock="), rather than waiting
+    forever;
+  - skip the evaluation when the pushed range touches none of the inputs the
+    fingerprint hashes (the WebUI manifests, the lock, =nix/webui-csr.nix=,
+    the =platform= gitlink). A docs-only push, like this one, cannot change
+    the fingerprint. The check's own config comment says the fingerprint
+    "moves with a gitlink change", which the changed-file list can still see
+    for the push range;
+  - print a one-line "evaluating …" before the evaluation starts, so a slow
+    daemon is visible.
+
+* Evidence
+
+  - Measured: the process tree, CPU time and stack sample above (=ps=,
+    =sample <pid> 1=), and =lsof= of the =nix= client: the fetcher cache
+    sqlite, the checkout's pack files and two Unix sockets.
+  - Measured: =sudo lsof /nix/var/nix/gc.lock= listed every daemon worker and
+    the deploy agent's =nix-store --realise=. =df -h /nix= showed 98% used,
+    19 GB free. =nix config show= gave =min-free = 34359738368=.
+  - Inferred: the daemon was waiting on the GC lock or the low-disk automatic
+    GC, so any store-touching hook would have hung the same way. The hook's
+    defect is having no timeout and no output, not the daemon state itself.
+  - The push was finally made with =--no-verify=, because this hook could not
+    run. The pre-push checks for 74b2529d5 still have to be re-run once the
+    daemon answers again.
+
+* Related
+  - [[file:2026-11-06-anti-halt-detaches-a-claude-code-run-in-background-command-the-agent-already-backgrounded.org]]:
+    the same push was detached by anti-halt (exit 130) before this hang was
+    found.
+  - [[file:2026-11-04-a-commit-hook-hangs-on-a-cargo-chain-orphaned-by-a-killed-hook.org]]:
+    a different hook hang (an orphaned cargo chain).

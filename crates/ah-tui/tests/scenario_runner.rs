@@ -1091,6 +1091,20 @@ impl DualScenarioRunner {
         self.capture(step)
     }
 
+    /// Advance to `up_to_event_index` and render both views WITHOUT reading or
+    /// writing goldens. Preservation checklists (AFID-AREQ5) use this: they
+    /// judge the activity render against the native screen directly, so a
+    /// golden file can neither be the oracle nor be created as a side effect.
+    pub fn peek(&mut self, up_to_event_index: usize) -> DualSnapshot {
+        self.advance_to_event_index(up_to_event_index);
+        self.render_pair()
+    }
+
+    /// Like [`Self::peek`], at the end of the recording.
+    pub fn peek_final(&mut self) -> DualSnapshot {
+        self.peek(self.events.len())
+    }
+
     /// Advance to the end of the recording and capture both views.
     pub fn snapshot_final(&mut self, step: &str) -> DualSnapshot {
         self.advance_to_event_index(self.events.len());
@@ -1102,6 +1116,20 @@ impl DualScenarioRunner {
     /// renders read the SAME `SwitchableSession` with no advance in between, so
     /// they are guaranteed to be of the identical moment.
     fn capture(&mut self, step: &str) -> DualSnapshot {
+        let DualSnapshot { native, activity } = self.render_pair();
+
+        self.goldens
+            .compare_dual_golden(&self.scenario_name, step, DualView::Native, &native)
+            .unwrap_or_else(|e| panic!("native golden mismatch: {e}"));
+        self.goldens
+            .compare_dual_golden(&self.scenario_name, step, DualView::Activity, &activity)
+            .unwrap_or_else(|e| panic!("activity golden mismatch: {e}"));
+
+        DualSnapshot { native, activity }
+    }
+
+    /// Render both views from the current shared state (no golden I/O).
+    fn render_pair(&mut self) -> DualSnapshot {
         let mut sw = NoopModeSwitch;
         let prev = self.session.active();
 
@@ -1121,13 +1149,6 @@ impl DualScenarioRunner {
 
         // Restore the originally-active view so capture is side-effect free.
         self.session.set_active(prev, &mut sw).expect("restore active");
-
-        self.goldens
-            .compare_dual_golden(&self.scenario_name, step, DualView::Native, &native)
-            .unwrap_or_else(|e| panic!("native golden mismatch: {e}"));
-        self.goldens
-            .compare_dual_golden(&self.scenario_name, step, DualView::Activity, &activity)
-            .unwrap_or_else(|e| panic!("activity golden mismatch: {e}"));
 
         DualSnapshot { native, activity }
     }

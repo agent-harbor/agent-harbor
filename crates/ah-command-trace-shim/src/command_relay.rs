@@ -46,8 +46,8 @@ impl RelayConfig {
     /// relay an absolute path. `None` otherwise — no interposition.
     #[must_use]
     pub fn from_env() -> Option<Self> {
-        let socket = std::env::var_os(TAKEOVER_SOCKET_ENV)?;
-        let relay = std::env::var_os(RELAY_PATH_ENV)?;
+        let socket = crate::fork_window::var_os(TAKEOVER_SOCKET_ENV)?;
+        let relay = crate::fork_window::var_os(RELAY_PATH_ENV)?;
         if socket.is_empty() || !relay.as_bytes().starts_with(b"/") {
             return None;
         }
@@ -118,7 +118,7 @@ fn resolve_program(target: &[u8], search: bool) -> Option<Vec<u8>> {
     let candidates: Vec<Vec<u8>> = if !search || target.contains(&b'/') {
         vec![target.to_vec()]
     } else {
-        let path = std::env::var_os("PATH")
+        let path = crate::fork_window::var_os("PATH")
             .map(|path| path.as_bytes().to_vec())
             .unwrap_or_else(|| b"/usr/bin:/bin".to_vec());
         path.split(|byte| *byte == b':')

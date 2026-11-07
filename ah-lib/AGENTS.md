@@ -67,7 +67,7 @@ These assets are consumed directly by AI agents working on software implementati
 1. **Universal & Project-Agnostic**:
    - All assets committed to `ah-lib/` must remain completely generic and project-agnostic.
    - Project-specific conventions, proprietary tooling, or company policies must **never** be hardcoded into unconditional prompts or guidance. They belong in project-local overlays (`.ah/ah-lib-overlay/`).
-   - [Enabled Practices](../specs/Enabled-Practices.md) proposes opt-in branching models and build-tool guidance, including the agents branch workflow. Repository-specific settings remain overlays.
+   - Selectable methodology lives in the built-in [practices](../specs/Enabled-Practices.md) under `extensions/`, not in the system or role prompts: `spec-driven-development` (enabled by default) carries the spec-first guidance, and the opt-in `feature-branches`, `agents-branch-workflow` and `reprobuild` carry branching and build-tool guidance. The system prompts keep only what every session needs, including the milestone closure gate. Repository-specific settings remain overlays.
 
 2. **System Prompts vs. Standard Library**:
    - `AH-lite-system-prompt.md` is designed to be **appended** as extra instructions to an existing agent (Claude Code, Codex, etc.).

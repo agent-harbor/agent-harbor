@@ -999,6 +999,7 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
         SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
         SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
+        SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
     }
 }
 
@@ -8326,6 +8327,7 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::RateLimitAbsorbed(_))
                             | Ok(ExpectedEventRequest::LlmTraffic(_))
                             | Ok(ExpectedEventRequest::ProxySilence(_))
+                            | Ok(ExpectedEventRequest::TrafficSourceRecords(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are
@@ -8931,6 +8933,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
+        TaskManagerMessage::ScreenBacklogRequest(_) => "ScreenBacklogRequest",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -9875,6 +9878,11 @@ async fn handle_recorder_connection(
             }
             Ok(TaskManagerMessage::RecorderControlVerdict(_)) => {
                 debug!(session = %session_id, "Received a recorder-control verdict on REST executor socket; ignoring");
+            }
+            Ok(TaskManagerMessage::ScreenBacklogRequest(_)) => {
+                // A viewer's request, read by the recorder's session socket. The
+                // executor socket never serves followers.
+                debug!(session = %session_id, "Received a screen-backlog request on REST executor socket; ignoring");
             }
             Ok(TaskManagerMessage::ProducerDrained(version)) => {
                 // The portable publication barrier. Treat it exactly like the

@@ -168,6 +168,10 @@ pub mod task_graph;
 /// shared by program mode and graph execution.
 pub mod task_operations;
 pub mod task_socket;
+/// Public telemetry badges (badge M2): materializing a user's badge rollup
+/// per 5-minute bucket over the per-user deduplicated ledger, its default-off
+/// gate, and the settings save that invalidates it.
+pub mod telemetry_badges;
 pub mod terminal_logs;
 /// The screen snapshot an attaching terminal follower is painted from.
 pub mod terminal_snapshot;
@@ -181,6 +185,7 @@ mod test_env;
 #[cfg(feature = "test-support")]
 pub mod test_harness;
 pub mod tray_metrics;
+pub mod upgrade_marks;
 /// LR3 — pluggable hook for the `POST /api/v1/vm-sessions/launch`
 /// handler. The handler co-locates the bootstrap-JWT mint + presence
 /// poll inside the server process; the launcher trait owns the
@@ -194,6 +199,7 @@ pub mod webui_passkey;
 /// The WebUI password of the OSS single-user hub (Self-Hosted-Fleet §3.9, step 2a):
 /// the hash store, the sign-in endpoint and its throttle.
 pub mod webui_password;
+pub mod webui_session;
 pub mod whatsapp_inbound;
 /// Graph-Workflows GW3 — the server's validation of workflow-graph
 /// definitions: the contract crate's validator with this server's JSON Schema

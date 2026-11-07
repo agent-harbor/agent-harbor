@@ -19,8 +19,8 @@ use crate::error::ServerError;
 use crate::handlers::sessions::session_snapshot_footprint;
 use crate::state::AppState;
 use ah_analytics::{
-    AnalyticsStore, MetricProcessor, PreventedHaltsDerivation, ProjectMembership, Scope,
-    SessionContext, ingest_session, roll_up,
+    AnalyticsStore, DeepResearchDerivation, GitThroughputDerivation, MetricProcessor,
+    PreventedHaltsDerivation, ProjectMembership, Scope, SessionContext, ingest_session, roll_up,
 };
 use ah_local_db::TenantContext;
 use ah_rest_api_contract::{
@@ -119,10 +119,17 @@ pub async fn get_analytics(
     let selection = select_sessions(&state, &tenant_ctx, &query).await?;
 
     // Replay every in-scope session's recorded events into a session-tier store,
-    // recording project membership so the rollup can group by project.
+    // recording project membership so the rollup can group by project. The
+    // badge derivations (Public-Telemetry-Badges.md § "Analytics Store & Rollup
+    // Extensions") count each session's attributed commits, lines, requests,
+    // inventory and deep-research briefs at the session tier. This endpoint is
+    // authenticated and tenant-scoped; the repository fingerprints in those
+    // buckets are private data and never reach a public badge output.
     let processor = {
         let mut p = MetricProcessor::with_default_generic_derivations();
         p.register(Box::new(PreventedHaltsDerivation::new()));
+        p.register(Box::new(GitThroughputDerivation::new()));
+        p.register(Box::new(DeepResearchDerivation::new()));
         p
     };
     let mut session_store = AnalyticsStore::new();

@@ -175,6 +175,26 @@ pub trait Multiplexer {
         Err(MuxError::NotAvailable(self.id()))
     }
 
+    /// Replace the process running in `pane` with `cmd`, in place: the pane
+    /// keeps its id, position and size, and the process it ran is ended
+    /// first. This is how a crashed viewer reopens in its own pane
+    /// (`specs/Live-Upgrades.md` § Restart in place, OD-3); an upgrade does
+    /// not use it, because `execve` keeps the process and is smoother.
+    ///
+    /// Optional: a backend whose control interface cannot replace a pane's
+    /// process in place returns `NotAvailable`, and its caller reopens the
+    /// viewer in a new window instead. `run_command` is not a substitute: it
+    /// types into the pane's shell.
+    fn respawn_pane(
+        &self,
+        pane: &PaneId,
+        cmd: &str,
+        opts: &CommandOptions,
+    ) -> Result<(), MuxError> {
+        let _ = (pane, cmd, opts);
+        Err(MuxError::NotAvailable(self.id()))
+    }
+
     /// Focus a window or pane.
     fn focus_window(&self, window: &WindowId) -> Result<(), MuxError>;
     fn focus_pane(&self, pane: &PaneId) -> Result<(), MuxError>;
@@ -316,6 +336,14 @@ impl<M: Multiplexer + ?Sized> Multiplexer for Box<M> {
     }
     fn send_text(&self, pane: &PaneId, text: &str) -> Result<(), MuxError> {
         (**self).send_text(pane, text)
+    }
+    fn respawn_pane(
+        &self,
+        pane: &PaneId,
+        cmd: &str,
+        opts: &CommandOptions,
+    ) -> Result<(), MuxError> {
+        (**self).respawn_pane(pane, cmd, opts)
     }
     fn focus_window(&self, window: &WindowId) -> Result<(), MuxError> {
         (**self).focus_window(window)

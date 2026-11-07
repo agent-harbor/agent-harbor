@@ -235,7 +235,7 @@ incremental-search footer, the fork tooltip) and the popups its segments open.
 
 `keys:toggle-context-sidebar` (`F2`) toggles a sidebar on the right listing the
 files loaded into the agent's context, grouped by why they were loaded
-(`agents_md`, `referenced_guide`, `requested`), and, `[status:proposed]`
+(`agents_md`, `referenced_guide`, `requested`), and,
 (2026-11-04), the context breakdown of
 [LLM-Request-Capture.md § LRC-AREQ4](LLM-Request-Capture.md#lrc-areq4): the same
 content as the status bar's `N% ctx` popup.

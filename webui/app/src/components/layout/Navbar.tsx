@@ -48,8 +48,13 @@ export const Navbar = (props: NavbarProps) => {
   const location = useLocation();
 
   const isActive = (path: string) => location.pathname === path;
-  const { capabilities } = usePlatform();
-  const menuSections = () => getAppMenuSections(capabilities());
+  const platform = usePlatform();
+  // A browser signed in to a hub that requires sign-in can end its session
+  // from the menu (WSIGN-AREQ3).
+  const menuSections = () =>
+    getAppMenuSections(platform.capabilities(), {
+      signedInToHub: platform.webSession() !== null,
+    });
 
   const workspaces = () => props.workspaces ?? [defaultWorkspace];
   const current = () => props.currentWorkspace ?? defaultWorkspace;

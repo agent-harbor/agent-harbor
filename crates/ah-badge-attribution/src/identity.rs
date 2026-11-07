@@ -28,6 +28,8 @@ use sha2::{Digest, Sha256};
 pub const REPO_FINGERPRINT_DOMAIN: &str = "ah-badge-repo-v1:";
 /// Domain-separation prefix of a project fingerprint.
 pub const PROJECT_FINGERPRINT_DOMAIN: &str = "ah-badge-project-v1:";
+/// Domain-separation prefix of a blinded patch id ([`patch_id_digest`]).
+pub const PATCH_ID_DOMAIN: &str = "ah-badge-patch-v1:";
 
 /// What identifies a repository before it is hashed. It never leaves the
 /// process that computed it: only its fingerprint is recorded.
@@ -59,6 +61,17 @@ impl RepoIdentity {
     pub fn project_fingerprint(&self) -> String {
         domain_digest(PROJECT_FINGERPRINT_DOMAIN, self.as_hash_input())
     }
+}
+
+/// `hex(SHA256("ah-badge-patch-v1:" || patch_id))`: the `patch_id_sha256` a
+/// commit event carries, from the id `git patch-id --stable` printed for the
+/// commit's change. The same change applied on a different parent (a rebase,
+/// a cherry-pick) has the same patch id, so the per-user ledger can count it
+/// once (`specs/Public-Telemetry-Badges.md` § "Commit & PR Deduplication
+/// Ledger"). Hashed under its own domain so the value is always 64 hex
+/// characters, whatever the repository's object format.
+pub fn patch_id_digest(patch_id: &str) -> String {
+    domain_digest(PATCH_ID_DOMAIN, patch_id)
 }
 
 /// Lowercase hex SHA-256 of `domain || value`.

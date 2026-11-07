@@ -1,0 +1,69 @@
+#+TITLE: =ah agent kill= and =list-background= say "no recorder" for a session whose recorder is recording
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor-cli 0.6.16-dev (channel release, =/nix/store/5jb4qz707ikxjc6b7hz5k2wfi88lx5lz-agent-harbor-cli-0.6.16=), macOS (m4) and m1-mini; ah-lite launches (=ah claude --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host=)
+  :area: specs/Agent-Anti-Halting.md ("CLI Commands for Background Process Interaction"), specs/CLI/server.md (=ah agent list-background=); crates/ah-cli/src/agent/background.rs; the recorder's control endpoint
+  :END:
+
+* Observed
+
+  The =[AH-ANTI-HALT]= block tells the agent to manage the command it detached
+  with =ah agent kill <COMMAND_ID>= and =ah agent list-background=. Both fail,
+  and while the processes are still running:
+
+  #+begin_example
+  $ ah agent kill cmd-18e5621037a22270-7
+  Error: no Agent Harbor recorder is recording session d4ad6075-ea3d-442c-bdd6-c105930b7977; its background processes, if any, ended with it
+  #+end_example
+
+  The same happened for =cmd-18e562105f0ceca0-8=. Both processes (PIDs 34546
+  and 35198) were alive, and had to be killed by PID. =anti-halting-mgr= saw
+  the same error from =ah agent list-background= on m1-mini, for session
+  =2201f841-b923-4759-a730-7831e4e56213=, while the command it had detached
+  (PID 38711) was still running.
+
+  It reproduces in a live session, with no detach needed:
+
+  #+begin_example
+  $ echo $AH_SESSION_ID
+  26829ac5-a108-4000-9034-8271e8eb070f
+  $ ah agent list-background
+  Error: no Agent Harbor recorder is recording session 26829ac5-a108-4000-9034-8271e8eb070f; its background processes, if any, ended with it
+  #+end_example
+
+  The session is being recorded. These exist:
+  =~/Library/Application Support/agent-harbor/recordings/26829ac5-…=,
+  =run/leases/26829ac5-….json= and =session-reports/26829ac5-….json=. The
+  recorder process (=ah claude …=, PID 79690) holds its recording, takeover
+  and command-trace sockets (=…/T/ah/rec-*/…/s=, =takeover-*/takeover.sock=,
+  =trace-*/cmdtrace.sock=). But
+  =~/Library/Application Support/agent-harbor/run/background/= is empty, and
+  =AH_HOME= is unset.
+
+* Expected
+
+  specs/Agent-Anti-Halting.md, "CLI Commands for Background Process
+  Interaction": the recorder binds a control endpoint,
+  =<state base>/run/background/<session_id>.sock=, "for as long as it
+  records". On macOS the state base is
+  =~/Library/Application Support/agent-harbor=. The four commands send their
+  requests there. So while the session is being recorded, the socket should
+  exist, =list-background= should list the taken-over commands, and =kill=
+  should end them.
+
+* Evidence
+
+  - Measured: the outputs above, and
+    =ls -la "$HOME/Library/Application Support/agent-harbor/run/background/"=
+    (empty, modified Oct 22). =lsof -p 79690= showed no socket under =run/background=.
+  - Inferred: the recorder in this launch path does not bind the background
+    control endpoint, so every follow-up command the =[AH-ANTI-HALT]= block
+    prints fails. Either the endpoint is bound only in another launch mode, or
+    the CLI looks for it somewhere else. Not checked against the code.
+
+* Related
+  - [[file:2026-11-06-anti-halt-detaches-a-claude-code-run-in-background-command-the-agent-already-backgrounded.org]]:
+    the detach that leaves the agent needing these commands.

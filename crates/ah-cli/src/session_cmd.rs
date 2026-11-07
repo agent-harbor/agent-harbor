@@ -323,6 +323,16 @@ pub struct SessionListArgs {
     /// Request the full unbounded session list.
     #[arg(long)]
     pub all: bool,
+    /// Only the running sessions whose runner is on an older Agent Harbor
+    /// build than the one installed on their host (`runner behind`). Lists
+    /// from every running session, not one page.
+    #[arg(long = "runner-behind", conflicts_with = "status")]
+    pub runner_behind: bool,
+    /// Only the running sessions with an agent upgrade pending (a newer
+    /// agent executable installed). Lists from every running session, not
+    /// one page.
+    #[arg(long = "upgrade-pending", conflicts_with = "status")]
+    pub upgrade_pending: bool,
 }
 
 #[derive(Args, Clone)]
@@ -1118,7 +1128,8 @@ pub async fn handle_session_command(
         SessionCommands::List(args) => {
             let filters = session_list_filters(&args);
             let target = args.rest.client_or_observe_local_daemon(config).await?;
-            let response = target.rest_client().list_sessions(Some(&filters)).await?;
+            let mut response = target.rest_client().list_sessions(Some(&filters)).await?;
+            keep_listed_sessions(&mut response, &args);
             if json {
                 print_json(&response)
             } else {
@@ -2284,6 +2295,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             server = %server,
             "attached through the local daemon to a session on a connected server"
         );
+        let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
         let exit = run_attached_terminal(
             stream,
             args.read_only,
@@ -2292,6 +2304,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             // The terminal crosses the network behind the daemon.
             crate::show_execution::PredictionTransport::RemoteViaDaemon,
             Some(stop_on_close(&session_id)),
+            snapshots,
         )
         .await?;
         report_attach_exit(&session_id, exit);
@@ -2318,6 +2331,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         AttachRoute::Local { .. } => {
             let socket = local_socket.context("local route without a resolved socket")?;
             let stream = crate::session_attach_terminal::connect_local(&socket).await?;
+            let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
             run_attached_terminal(
                 stream,
                 args.read_only,
@@ -2325,11 +2339,22 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                 prediction_threshold,
                 crate::show_execution::PredictionTransport::Local,
                 Some(stop_on_close(&session_id)),
+                snapshots,
             )
             .await?
         }
         AttachRoute::Fleet { session_id, server } => {
             let close_target = session_id.clone();
+            // The server that holds the session answers for its snapshot mode.
+            let snapshot_client = match &fleet_client {
+                Some(client) => Some(client.clone()),
+                None => args
+                    .rest
+                    .client_for_base_url(&server)
+                    .ok()
+                    .map(|target| target.rest_client().clone()),
+            };
+            let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, snapshot_client, &session_id);
             let (cols, rows) = crate::session_attach_terminal::current_viewport();
             let stream = crate::session_attach::connect_within(
                 crate::session_attach::AttachRequest {
@@ -2358,6 +2383,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                     crate::show_execution::PredictionTransport::RemoteViaDaemon
                 },
                 Some(stop_on_close(&close_target)),
+                snapshots,
             )
             .await?
         }
@@ -3128,18 +3154,33 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     // frames, so the local `all_snapshots()` is empty). Best-effort: a session
     // whose recording is not held by the server (M15 delegation) 404s here and
     // the viewer degrades to the (empty) local moment source without failing.
-    let recording_moment_index = match client.get_recording_moments(&args.session_id).await {
-        Ok(index) => {
-            tracing::debug!(
-                moments = index.moments.len(),
-                "session view(M14): sourced follower moment index from RPC"
-            );
-            Some(index)
-        }
-        Err(e) => {
-            tracing::debug!(error = %e, "session view(M14): no follower moment index (leader / not-held recording); scrubbing uses local moments");
-            None
-        }
+    //
+    // Fetched beside the terminal, not before it: the server builds the
+    // index from the whole recording, which for a long session took seconds
+    // (2026-11-05), and the viewer showed only its footer until it returned.
+    // The index reaches the running viewer as a `FollowerUpdate`.
+    let (updates_tx, updates_rx) =
+        crossbeam_channel::unbounded::<ah_tui::follower_updates::FollowerUpdate>();
+    let moment_index_fetch = {
+        let client = Arc::clone(&client);
+        let session_id = args.session_id.clone();
+        let updates_tx = updates_tx.clone();
+        tokio::spawn(async move {
+            match client.get_recording_moments(&session_id).await {
+                Ok(index) => {
+                    tracing::debug!(
+                        moments = index.moments.len(),
+                        "session view(M14): sourced follower moment index from RPC"
+                    );
+                    let _ = updates_tx.send(ah_tui::follower_updates::FollowerUpdate::MomentIndex(
+                        Box::new(index),
+                    ));
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "session view(M14): no follower moment index (leader / not-held recording); scrubbing uses local moments");
+                }
+            }
+        })
     };
     // The seek RPC seam backs pre-backlog scrubbing (Session-Sharing M14). The
     // follower's buffered-window floor (`earliest_buffered_byte`) is no longer
@@ -3176,6 +3217,7 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     // Self-Hosted-Fleet M5: the terminal WebSocket presents the same credential
     // (stored session or catalog API key) as the REST target.
     let terminal_client = Some(target.rest_client().clone());
+    let follower_updates_tx = updates_tx;
     // The follower reports whether it reached the session BEFORE the viewer
     // starts. Otherwise a failure was only a log line and the viewer opened
     // over a terminal that would never receive a byte — indistinguishable from
@@ -3222,9 +3264,12 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
                     transport,
                     prediction_mode,
                     prediction_threshold,
-                    pty_tx,
-                    keystroke_rx,
-                    backlog_floor_tx,
+                    SessionViewChannels {
+                        pty_tx,
+                        keystroke_rx,
+                        backlog_floor_tx,
+                        updates_tx: Some(follower_updates_tx),
+                    },
                 )
                 .await
                 {
@@ -3258,7 +3303,15 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     // up from history and then followed live. Both come from the REST server
     // the follower already talks to, and both are best effort — the terminal
     // view does not depend on them.
-    let agent_display_name = session_agent_display_name(&client, &args.session_id).await;
+    let agent = session_agent_software(&client, &args.session_id).await;
+    let agent_display_name = agent.map(|software| software.short_display_name().to_string());
+    // The status row's gutter follows the agent and its changes segment the
+    // session's snapshot mode (`specs/Session-Viewer-Status-Bar.md`
+    // SVSB-AREQ1, SVSB-AREQ5); best effort like the rest.
+    let status_row_facts = ah_tui::session_viewer_deps::SessionStatusRowFacts {
+        agent_software: agent,
+        fs_snapshot_mode: session_fs_snapshot_mode(&client, &args.session_id).await,
+    };
     let (event_tx, event_rx) = crossbeam_channel::unbounded::<ah_core::SessionEvent>();
     let event_feed = tokio::spawn(feed_session_view_events(
         client.as_ref().clone(),
@@ -3271,35 +3324,115 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
         args.session_id.clone(),
         pty_rx,
         keystroke_tx,
-        recording_moment_index,
+        // Arrives later, as a `FollowerUpdate` (`moment_index_fetch`).
+        None,
         recording_seek_rpc,
         backlog_floor_rx,
     );
     deps.agent_display_name = agent_display_name;
+    deps.status_row_facts = status_row_facts;
     deps.live_session_event_rx = Some(event_rx);
+    deps.follower_updates_rx = Some(updates_rx);
     let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
     // The event stream follows a live session indefinitely; the viewer is gone.
     event_feed.abort();
+    moment_index_fetch.abort();
     // The follower thread exits when its stdio pipes close (viewer dropped) or the
     // remote session ends; join best-effort so we don't leak it.
     join_bridge(bridge).await;
     result
 }
 
-/// The concise display name of `session_id`'s agent (e.g. `Claude`), from the
-/// session record — the form the recorder's own viewer names it in
-/// (`AgentSoftware::short_display_name`). `None` when the server cannot say.
-async fn session_agent_display_name(
+/// `session_id`'s agent, from the session record; the viewer names it by its
+/// concise display name (`AgentSoftware::short_display_name`, e.g. `Claude`),
+/// the form the recorder's own viewer uses. `None` when the server cannot say.
+async fn session_agent_software(
     client: &ah_rest_client::RestClient,
     session_id: &str,
-) -> Option<String> {
+) -> Option<ah_domain_types::AgentSoftware> {
     match client.get_session(session_id).await {
-        Ok(session) => Some(session.agent.agent.software.short_display_name().to_string()),
+        Ok(session) => Some(session.agent.agent.software),
         Err(error) => {
             tracing::debug!(%error, "session view: the session record names no agent");
             None
         }
     }
+}
+
+/// Whether `session_id` takes filesystem snapshots, from the server's answer
+/// to `GET /api/v1/sessions/{id}/fs-snapshots` (`snapshotsDisabled`, set for a
+/// session launched with `--fs-snapshots disable`). Asks for no snapshot
+/// rows, only the flag. A server that cannot say leaves the default: a
+/// session that takes them.
+async fn session_fs_snapshot_mode(
+    client: &ah_rest_client::RestClient,
+    session_id: &str,
+) -> ah_tui::view_model::FsSnapshotMode {
+    let query = ListSessionFsSnapshotsQuery {
+        branchable: None,
+        limit: Some(0),
+    };
+    match client.list_session_fs_snapshots(session_id, Some(&query)).await {
+        Ok(response) => {
+            ah_tui::view_model::FsSnapshotMode::from_disabled(response.snapshots_disabled)
+        }
+        Err(error) => {
+            tracing::debug!(%error, "session view: the server cannot say whether the session takes snapshots");
+            ah_tui::view_model::FsSnapshotMode::default()
+        }
+    }
+}
+
+/// How long `ah session attach` keeps asking for the snapshot mode. The
+/// answer only trims the palette, so it is never waited for: until it
+/// arrives, and when it does not, the palette lists every command.
+const ATTACH_SNAPSHOT_MODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Ask, in the background, whether the session `ah session attach` attaches to
+/// takes filesystem snapshots, and return the cell the answer lands in; the
+/// attached viewer's palette reads it when it opens
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
+///
+/// The server asked is `client` when the attach already holds one (a fleet
+/// server, or this machine's daemon on the daemon route), otherwise this
+/// machine's daemon if its pid file names a running one. The daemon is never
+/// started, probed or restarted for this: the local route is answered without
+/// it, and an attach must not wait for or disturb anything to trim a palette.
+/// A server that cannot say within [`ATTACH_SNAPSHOT_MODE_TIMEOUT`] leaves the
+/// cell empty, which reads as a session that takes snapshots.
+fn spawn_attach_fs_snapshot_mode(
+    rest: &crate::rest_cli::RestTargetArgs,
+    client: Option<ah_rest_client::RestClient>,
+    session_id: &str,
+) -> crate::session_attach_terminal::SnapshotModeCell {
+    let cell = crate::session_attach_terminal::SnapshotModeCell::default();
+    let client = client.or_else(|| {
+        let pid_file = crate::daemon::resolve_active_pid_file_path();
+        let base_url = crate::rest_cli::local_daemon_rest_base_url_from_pid_file(&pid_file).ok()?;
+        rest.client_for_base_url(&base_url)
+            .ok()
+            .map(|target| target.rest_client().clone())
+    });
+    let Some(client) = client else {
+        tracing::debug!("session attach: no server to ask for the snapshot mode");
+        return cell;
+    };
+    let answer = std::sync::Arc::clone(&cell);
+    let session_id = session_id.to_string();
+    tokio::spawn(async move {
+        match tokio::time::timeout(
+            ATTACH_SNAPSHOT_MODE_TIMEOUT,
+            session_fs_snapshot_mode(&client, &session_id),
+        )
+        .await
+        {
+            Ok(mode) => {
+                let _ = answer.set(mode);
+            }
+            Err(_) => tracing::debug!("session attach: the snapshot mode did not arrive in time"),
+        }
+    });
+    cell
 }
 
 /// Feed `ah session view`'s Agent Activity view: the session's event stream
@@ -3371,9 +3504,12 @@ pub async fn run_session_view_follower(
         transport,
         prediction_mode,
         prediction_threshold,
-        pty_tx,
-        keystroke_rx,
-        backlog_floor_tx,
+        SessionViewChannels {
+            pty_tx,
+            keystroke_rx,
+            backlog_floor_tx,
+            updates_tx: None,
+        },
     )
     .await
 }
@@ -3516,7 +3652,14 @@ pub async fn resolve_session_view_stream_authorized(
         server: server.clone(),
         session_id: session_id.to_string(),
         read_only: false,
-        backlog: None,
+        // The viewer draws into a terminal model of its own, so it is painted
+        // from a screen snapshot: the agent's grid, then one frame that draws
+        // the current screen, cursor and modes. The binary framing's default,
+        // the retained frames, starts mid-stream — a byte tail that assumes a
+        // screen it never drew, which scrambled the view (2026-11-05), and
+        // nothing at all for a session that has been quiet since the server
+        // restarted.
+        backlog: Some("screen".to_string()),
         cols,
         rows,
         client: terminal_client,
@@ -3540,25 +3683,57 @@ pub async fn resolve_session_view_stream_authorized(
     ))
 }
 
+/// The viewer's ends of an in-process follower's channels
+/// ([`follow_session_view_stream`]).
+pub struct SessionViewChannels {
+    /// The follower's output, one chunk per write.
+    pub pty_tx: crossbeam_channel::Sender<Vec<u8>>,
+    /// Keys typed in the viewer, forwarded to the session.
+    pub keystroke_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    /// The recorder-advertised backlog floor (Session-Sharing M14).
+    pub backlog_floor_tx: crossbeam_channel::Sender<u64>,
+    /// The agent's terminal sizes, in order with the output; `None` for a
+    /// caller that keeps a grid of its own size.
+    pub updates_tx: Option<crossbeam_channel::Sender<ah_tui::follower_updates::FollowerUpdate>>,
+}
+
 /// Drive the in-process follower over `stream`, bridging its PTY output onto
 /// `pty_tx` and its keystroke input from `keystroke_rx`.
+///
+/// Each write of the follower's output is one chunk on `pty_tx`, and each
+/// size the agent's terminal takes is reported on `updates_tx` with the
+/// number of chunks sent before it
+/// ([`ah_tui::follower_updates::AgentGridResize`]), so the viewer sizes its
+/// grid at that exact place in the output. `updates_tx` is `None` for callers
+/// that keep a grid of their own size.
 pub async fn follow_session_view_stream(
     stream: ah_core::task_manager_ipc::BoxedIpcStream,
     transport: crate::show_execution::PredictionTransport,
     prediction_mode: crate::show_execution::PredictionMode,
     prediction_threshold: std::time::Duration,
-    pty_tx: crossbeam_channel::Sender<Vec<u8>>,
-    mut keystroke_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
-    backlog_floor_tx: crossbeam_channel::Sender<u64>,
+    channels: SessionViewChannels,
 ) -> Result<()> {
-    use crate::show_execution::{FollowerOptions, FollowerStdio, run_follower_with_options};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let SessionViewChannels {
+        pty_tx,
+        mut keystroke_rx,
+        backlog_floor_tx,
+        updates_tx,
+    } = channels;
+    use crate::show_execution::{
+        FollowerOptions, FollowerStdio, ResizeSink, run_follower_with_options,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::io::AsyncWriteExt;
 
-    // Two in-memory pipes stand in for process stdio: the follower reads its
-    // "stdin" from `follower_stdin` (fed by keystrokes) and writes its "stdout"
-    // to `follower_stdout` (drained onto `pty_tx`).
+    // The follower reads its "stdin" from an in-memory pipe fed by keystrokes,
+    // and writes its "stdout" straight onto `pty_tx`, counting the chunks.
     let (follower_stdin, mut stdin_writer) = tokio::io::duplex(8192);
-    let (follower_stdout, mut stdout_reader) = tokio::io::duplex(64 * 1024);
+    let chunks_sent = Arc::new(AtomicU64::new(0));
+    let follower_stdout = ChunkChannelWriter {
+        tx: pty_tx,
+        sent: Arc::clone(&chunks_sent),
+    };
 
     // Keystroke pump: crossbeam-free tokio mpsc → follower stdin.
     let keystroke_pump = tokio::spawn(async move {
@@ -3570,20 +3745,19 @@ pub async fn follow_session_view_stream(
         }
     });
 
-    // PTY pump: follower stdout → crossbeam channel the TUI selects on.
-    let pty_pump = tokio::spawn(async move {
-        let mut buf = vec![0u8; 8192];
-        loop {
-            match stdout_reader.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
-                    if pty_tx.send(buf[..n].to_vec()).is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
+    // The follower reports a size after it wrote the output before it, so
+    // `chunks_sent` is where in the output the size applies.
+    let resize_sink = updates_tx.map(|updates| {
+        ResizeSink::new(move |cols, rows| {
+            let resize = ah_tui::follower_updates::AgentGridResize {
+                cols,
+                rows,
+                before_chunk: chunks_sent.load(Ordering::SeqCst),
+            };
+            let _ = updates.send(ah_tui::follower_updates::FollowerUpdate::AgentGridResize(
+                resize,
+            ));
+        })
     });
 
     let stdio = FollowerStdio {
@@ -3598,13 +3772,56 @@ pub async fn follow_session_view_stream(
             prediction_transport: transport,
             prediction_threshold,
             backlog_floor_tx: Some(backlog_floor_tx),
+            resize_sink,
             ..FollowerOptions::default()
         },
     )
     .await;
     keystroke_pump.abort();
-    pty_pump.abort();
     result
+}
+
+/// The in-process follower's stdout: each write is sent whole as one chunk
+/// on the viewer's PTY channel, and counted. A viewer that is gone (the
+/// channel closed) is a broken pipe, which ends the follower's output.
+struct ChunkChannelWriter {
+    tx: crossbeam_channel::Sender<Vec<u8>>,
+    sent: std::sync::Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl tokio::io::AsyncWrite for ChunkChannelWriter {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if buf.is_empty() {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        match self.tx.send(buf.to_vec()) {
+            Ok(()) => {
+                self.sent.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::task::Poll::Ready(Ok(buf.len()))
+            }
+            Err(_) => {
+                std::task::Poll::Ready(Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe)))
+            }
+        }
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
 }
 
 /// Discover the recorder session socket for `session_id` under the runtime
@@ -5190,20 +5407,47 @@ fn stored_report_for(session_id: &str) -> Option<crate::session_report::SessionR
 }
 
 fn session_list_filters(args: &SessionListArgs) -> FilterQuery {
-    let (page, per_page) = if args.all {
+    // `--runner-behind` and `--upgrade-pending` are applied to the rows
+    // ([`keep_listed_sessions`]), so they ask for every running session; that
+    // works against a server that knows no such filter
+    // (`specs/Live-Upgrades.md` § Display).
+    let client_filtered = args.runner_behind || args.upgrade_pending;
+    let status = if client_filtered {
+        Some(ah_rest_api_contract::SessionStatus::Running.to_string())
+    } else {
+        args.status.clone()
+    };
+    let (page, per_page) = if args.all || client_filtered {
         (None, Some(0))
     } else {
         (Some(args.page), Some(args.per_page))
     };
 
     FilterQuery {
-        status: args.status.clone(),
+        status,
         agent: args.agent.clone(),
         project_id: args.project_id.clone(),
         org_id: args.org_id.clone(),
         task_id: args.task_id.clone(),
         page,
         per_page,
+    }
+}
+
+/// Keep the rows selected by the filters `ah session list` applies itself:
+/// `--runner-behind` keeps the sessions the server marked `runner_behind`,
+/// `--upgrade-pending` those it marked `agent_upgrade_pending`, and both
+/// keep those it marked both. The total then counts the rows kept.
+fn keep_listed_sessions(
+    response: &mut ah_rest_api_contract::SessionListResponse,
+    args: &SessionListArgs,
+) {
+    if args.runner_behind || args.upgrade_pending {
+        response.items.retain(|session| {
+            (!args.runner_behind || session.activity.runner_behind)
+                && (!args.upgrade_pending || session.activity.agent_upgrade_pending)
+        });
+        response.total = u32::try_from(response.items.len()).ok();
     }
 }
 
@@ -5236,6 +5480,8 @@ fn empty_session_list_note(
     ]
     .into_iter()
     .filter_map(|(flag, value)| value.as_ref().map(|value| format!("{flag} {value}")))
+    .chain(args.runner_behind.then(|| "--runner-behind".to_string()))
+    .chain(args.upgrade_pending.then(|| "--upgrade-pending".to_string()))
     .collect();
     let mut subject = format!("sessions on {place}");
     if !filters.is_empty() {
@@ -5356,7 +5602,7 @@ fn fold_session_list(sessions: &[Session]) -> Vec<(usize, &Session)> {
 /// the rows shown. `--json` carries the full id.
 fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
     format!(
-        "{}\t{}{}{}{}{}",
+        "{}\t{}{}{}{}{}{}",
         listed_session_id(&session.id, listed),
         session.status,
         // Beside the status, never in place of it (`specs/Live-Upgrades.md`
@@ -5375,8 +5621,26 @@ fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
         format_awaiting_input(session)
             .map(|phrase| format!("\t{phrase}"))
             .unwrap_or_default(),
+        format_upgrade_column(session)
+            .map(|phrase| format!("\t{phrase}"))
+            .unwrap_or_default(),
         format_session_identity_columns(session),
     )
+}
+
+/// The `UPGRADE` column of `ah session list` (`specs/Live-Upgrades.md`
+/// § Display), empty when there is nothing to say: `pending agent
+/// <reported>→?` when an agent upgrade is pending (the daemon judges it
+/// without running anything, so it has no new version; `ah upgrade status`
+/// probes it), else `runner behind`. The states of an upgrade under way come
+/// with the version transitions.
+fn format_upgrade_column(session: &Session) -> Option<String> {
+    if session.activity.agent_upgrade_pending {
+        let from = ah_rest_api_contract::reported_agent_detail(&session.agent.agent.version)
+            .unwrap_or("?");
+        return Some(format!("pending agent {from}→?"));
+    }
+    session.activity.runner_behind.then(|| "runner behind".to_string())
 }
 
 /// The trailing `ah session list` columns that tell sessions apart: the host
@@ -6222,6 +6486,8 @@ pub(crate) mod tests {
             page: DEFAULT_SESSION_LIST_PAGE,
             per_page: DEFAULT_SESSION_LIST_PER_PAGE,
             all: false,
+            runner_behind: false,
+            upgrade_pending: false,
         }
     }
 
@@ -6777,6 +7043,122 @@ pub(crate) mod tests {
         session.activity.reconnecting = false;
         assert!(!format_session_list_row(&session, &[]).contains("reconnecting"));
         assert!(!format_session_detail(&session).contains("Recorder:"));
+    }
+
+    /// A running session with an agent upgrade pending reads `pending agent
+    /// <reported>→?` in the `UPGRADE` column, in place of `runner behind`;
+    /// `--upgrade-pending` keeps only such rows from every running session,
+    /// and with `--runner-behind` only those marked both.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_prints_and_filters_a_pending_agent_upgrade() {
+        let mut pending = sample_session();
+        pending.id = "pending".to_string();
+        pending.status = SessionStatus::Running;
+        pending.agent.agent.version = "2.1.312".to_string();
+        pending.activity.agent_upgrade_pending = true;
+        pending.activity.runner_behind = true;
+        let row = format_session_list_row(&pending, &[]);
+        let columns: Vec<&str> = row.split('\t').collect();
+        assert_eq!(
+            columns[2], "pending agent 2.1.312→?",
+            "the agent upgrade wins over runner behind: {row}"
+        );
+        let mut unreported = pending.clone();
+        unreported.id = "unreported".to_string();
+        unreported.agent.agent.version = "latest".to_string();
+        assert!(
+            format_session_list_row(&unreported, &[]).contains("\tpending agent ?→?"),
+            "a session that reported no version reads ?"
+        );
+        let mut behind = pending.clone();
+        behind.id = "behind".to_string();
+        behind.activity.agent_upgrade_pending = false;
+
+        let mut args = unfiltered_list_args();
+        args.upgrade_pending = true;
+        let filters = session_list_filters(&args);
+        assert_eq!(filters.status.as_deref(), Some("running"));
+        assert_eq!((filters.page, filters.per_page), (None, Some(0)));
+        let mut response = ah_rest_api_contract::SessionListResponse {
+            items: vec![pending.clone(), unreported.clone(), behind.clone()],
+            next_page: None,
+            total: Some(3),
+        };
+        keep_listed_sessions(&mut response, &args);
+        let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
+        assert_eq!(ids, ["pending", "unreported"]);
+        assert_eq!(
+            empty_session_list_note(true, "http://127.0.0.1:4545/", &args, Some(0)),
+            "No sessions on the local daemon at http://127.0.0.1:4545/ that match \
+             --upgrade-pending."
+        );
+
+        // Both filters keep the sessions marked both.
+        args.runner_behind = true;
+        unreported.activity.runner_behind = false;
+        let mut response = ah_rest_api_contract::SessionListResponse {
+            items: vec![pending, unreported, behind],
+            next_page: None,
+            total: Some(3),
+        };
+        keep_listed_sessions(&mut response, &args);
+        let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
+        assert_eq!(ids, ["pending"]);
+    }
+
+    /// A running session whose runner is on an older build reads `runner
+    /// behind` in the `UPGRADE` column, after the status columns and before
+    /// the identity ones; `--runner-behind` keeps only such rows from every
+    /// running session, and an empty result names the filter.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn session_list_prints_and_filters_runner_behind() {
+        let mut behind = sample_session();
+        behind.id = "behind".to_string();
+        behind.status = SessionStatus::Running;
+        behind.activity.runner_behind = true;
+        let row = format_session_list_row(&behind, &[]);
+        let columns: Vec<&str> = row.split('\t').collect();
+        assert_eq!(columns[1], "running", "{row}");
+        assert_eq!(columns[2], "runner behind", "{row}");
+        assert_eq!(columns[3], "host: executor-7", "{row}");
+        let mut current = behind.clone();
+        current.id = "current".to_string();
+        current.activity.runner_behind = false;
+        assert!(!format_session_list_row(&current, &[]).contains("runner behind"));
+
+        let mut args = unfiltered_list_args();
+        args.runner_behind = true;
+        args.page = 3;
+        let filters = session_list_filters(&args);
+        assert_eq!(filters.status.as_deref(), Some("running"));
+        assert_eq!((filters.page, filters.per_page), (None, Some(0)));
+
+        let mut response = ah_rest_api_contract::SessionListResponse {
+            items: vec![behind, current],
+            next_page: None,
+            total: Some(2),
+        };
+        keep_listed_sessions(&mut response, &args);
+        let ids: Vec<&str> = response.items.iter().map(|session| session.id.as_str()).collect();
+        assert_eq!(ids, ["behind"]);
+        assert_eq!(response.total, Some(1));
+        assert_eq!(
+            empty_session_list_note(true, "http://127.0.0.1:4545/", &args, Some(0)),
+            "No sessions on the local daemon at http://127.0.0.1:4545/ that match \
+             --runner-behind."
+        );
+
+        let parsed = <crate::Cli as clap::Parser>::try_parse_from([
+            "ah",
+            "session",
+            "list",
+            "--runner-behind",
+            "--status",
+            "failed",
+        ]);
+        assert!(parsed.is_err(), "--runner-behind takes no --status");
     }
 
     /// `ah session show` surfaces a restore by prompt replay with its

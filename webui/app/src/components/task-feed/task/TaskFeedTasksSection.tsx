@@ -175,11 +175,15 @@ export const TaskFeedTasksSection = (props: TaskFeedTasksSectionProps) => {
   return (
     <Show when={sortedTasks().length > 0}>
       <div class="mt-1">
+        {/* The reviewed design's grid: as many columns as fit at 320px each; a single
+            hero card takes the row. */}
         <ul
           role="list"
-          class={
-            size() === 'hero' ? 'grid grid-cols-1 gap-3' : 'grid grid-cols-1 lg:grid-cols-2 gap-3'
-          }
+          class="grid items-start gap-3"
+          style={{
+            'grid-template-columns':
+              size() === 'hero' ? '1fr' : 'repeat(auto-fill, minmax(320px, 1fr))',
+          }}
         >
           <For each={sortedTasks()}>
             {task => (

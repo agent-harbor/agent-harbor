@@ -1,0 +1,65 @@
+#+TITLE: WebUI Session Handle: show the tmux host:window slug
+
+* Document
+  :PROPERTIES:
+  :next_steps: M1 starts once hub-session-identity confirms the handle field of the session record; stories and tests come first.
+  :last_updated: 2026-11-06
+  :current_milestone: M0
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Show a session's <host>:<name> handle, the tmux slug agents quote, on the task details page, the session list and the dashboard cards, and make it searchable.
+  :related_specs: [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]
+  :END:
+
+  Operator decision of 2026-11-06 (ledger row R32). The requirement is
+  WSID-AREQ1 in specs/WebUI-PRD.md. The handle is defined by
+  hub-session-identity and resolved in the terminal by webui-term-links; the
+  WebUI only shows what the server sends.
+
+* Milestones
+
+** M0: Requirement
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [x] WSID-AREQ1 with design and observable checks in specs/WebUI-PRD.md
+    - [ ] The handle field of the session record confirmed by hub-session-identity
+
+*** Verification
+    - test_name: just lint-specs
+      description: Markdown, spelling and prose lint of the specs passes
+      status: pending
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks
+
+** M1: Show and search the handle
+   :PROPERTIES:
+   :status: planned
+   :depends_on: M0
+   :END:
+
+*** Deliverables
+    - [ ] Handle chip with copy button in the task details header, stories first
+    - [ ] Handle line on the sidebar rows and the dashboard cards
+    - [ ] The sidebar search matches the handle
+
+*** Verification
+    - test_name: wsid_areq1_displayed_handle_equals_the_tmux_slug
+      description: Component level, the chip, the list row and the card render the exact handle of the fixture and none when the session has none; end to end, the chip text equals the tmux window name of a real daemon session
+      status: pending
+      file: webui/app/src/pages/__tests__/session-handle.test.tsx
+    - test_name: wsid_areq1_the_search_finds_a_session_by_its_handle
+      description: A handle copied from terminal output typed into the sidebar search leaves exactly that session
+      status: pending
+      file: webui/app/src/pages/__tests__/session-handle.test.tsx
+
+*** Implementation Details
+*** Key Source Files
+*** Outstanding Tasks

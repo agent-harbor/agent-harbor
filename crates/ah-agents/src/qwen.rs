@@ -30,7 +30,7 @@ impl QwenAgent {
         // pins a specific installed build this way, exactly like
         // claude/codex/opencode/goose/grok/gemini). Only when nothing is resolved
         // do we fall back to a plain `qwen` PATH lookup.
-        let resolved = binary_resolver::resolve_preferred_binary("qwen", "AH_QWEN_BINARY");
+        let resolved = binary_resolver::resolve_agent_binary(ah_domain_types::AgentSoftware::Qwen);
         let binary_path = match resolved.source {
             ResolvedBinarySource::Fallback => which::which("qwen")
                 .ok()

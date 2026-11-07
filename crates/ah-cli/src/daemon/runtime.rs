@@ -837,6 +837,39 @@ fn registered_daemon(primary: bool) -> ah_rest_api_contract::DirectSessionDaemon
     .sanitized()
 }
 
+/// Log `daemon_started` once the daemon serves (specs/Fleet-Observability.md
+/// § 3.2): what an operator needs to tell this daemon from another one of the
+/// machine, or from the one it replaced. `isolated` is a daemon other than the
+/// machine's primary one ([`holds_reverse_stream`]). A value the build or the
+/// platform does not know is logged as `not reported`.
+fn log_daemon_started(pid_file: &DaemonPidFile, isolated: bool) {
+    const NOT_REPORTED: &str = "not reported";
+    let exe = std::env::current_exe().map_or_else(
+        |_| NOT_REPORTED.to_string(),
+        |path| path.display().to_string(),
+    );
+    // Only Unix exposes the parent in the standard library; the field is part
+    // of the event on every platform, so elsewhere it is not reported.
+    #[cfg(unix)]
+    let parent_pid = std::os::unix::process::parent_id().to_string();
+    #[cfg(not(unix))]
+    let parent_pid = NOT_REPORTED.to_string();
+    info!(
+        event = "daemon_started",
+        version = %pid_file.version,
+        commit = %pid_file.commit.as_deref().unwrap_or(NOT_REPORTED),
+        exe = %exe,
+        pid = pid_file.pid,
+        parent_pid = %parent_pid,
+        log_file = %pid_file
+            .log_file
+            .as_ref()
+            .map_or_else(|| NOT_REPORTED.to_string(), |path| path.display().to_string()),
+        isolated,
+        "daemon started"
+    );
+}
+
 /// Run the unified per-user server until it shuts down.
 ///
 /// The body is boxed: its future is very large (it holds every listener,
@@ -845,6 +878,16 @@ fn registered_daemon(primary: bool) -> ah_rest_api_contract::DirectSessionDaemon
 /// through them the whole `ah` command dispatch — would otherwise carry that
 /// state in its own frame, on the 16 MiB entrypoint stack every `ah` command
 /// runs on (`ah_core::async_entrypoint`).
+/// The daemon database this server opens, as an absolute path: the REST
+/// server's database and the pid file's `database` both come from here, so
+/// `ah server set-password` writes beside the file the server reads even when
+/// `AH_DAEMON_DB_PATH` or `AH_HOME` was relative to the server's own working
+/// directory (<https://doc.rust-lang.org/std/path/fn.absolute.html>).
+fn opened_daemon_database() -> std::path::PathBuf {
+    let database = ah_server::recorder::default_daemon_db_path();
+    std::path::absolute(&database).unwrap_or(database)
+}
+
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     Box::pin(run_unified_server_inner(config)).await
 }
@@ -1295,7 +1338,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // default is `:memory:`, which is fine for tests but wrong for a
         // long-running daemon — channel registrations and chat history
         // would vanish on every restart.
-        let daemon_db_path = ah_server::recorder::default_daemon_db_path();
+        let daemon_db_path = opened_daemon_database();
         if let Some(parent) = daemon_db_path.parent() {
             if let Err(err) = std::fs::create_dir_all(parent) {
                 warn!(?parent, ?err, "failed to ensure daemon DB parent directory");
@@ -1461,6 +1504,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             // database (`ah server set-password` writes the same file).
             webui_password_path: Some(webui_password_path),
             webui_sign_in: crate::webui_sign_in::configured_webui_sign_in(webui_passkey_path),
+            // WSIGN-AREQ4, WSIGN-AREQ5: web session lifetimes and trusted proxies.
+            webui_session: crate::webui_sign_in::configured_webui_session(),
             // SDS9: the Apple Messages history adapter reads its foreign store
             // through this binary's `ah history read-apple-messages`, in a
             // process that never holds the history key.
@@ -2937,6 +2982,14 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             Some(state) => aggregator.with_reconnect_window(state.reconnect_window.clone()),
             None => aggregator,
         };
+        // The running sessions whose runner is on an older build than the
+        // installed one, or with an agent upgrade pending, shown over REST
+        // (`specs/Live-Upgrades.md` § Display).
+        if let Some(state) = direct_upstream_state.as_ref() {
+            state.upgrade_marks.install(crate::upgrade_cmd::upgrade_marks_source(
+                pid_file_path.clone(),
+            ));
+        }
         shutdown_aggregator = Some(AggregatorShutdownOnDrop(aggregator.clone()));
         if reconcile_stale_sessions_on_startup {
             // Once the grace period has told live sessions from the ones a
@@ -3031,14 +3084,29 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         fleet: None,
         acp_sock: acp_sock_path.clone(),
         task_manager_sock: task_manager_sock_path.clone(),
+        // The database the REST server opened, from the same function, so a
+        // command acting on this server writes beside it (SETPW-AREQ1).
+        database: Some(opened_daemon_database()),
         // The daemon records its own channel and checkout id, which clients
         // compare with theirs in the handshake (Local-State-Channels.md
         // § Runtime endpoints and the handshake).
         build: Some(ah_domain_types::BuildIdentity::current()),
+        // What `ah daemon status` names besides the version (Fleet-Observability.md
+        // § 4.2): the build's commit when it embeds one, and the log file.
+        commit: crate::daemon::own_build_commit(),
+        log_file: crate::daemon::own_log_file(),
     };
     write_pid_file_atomic(&pid_file_path, &contents)
         .with_context(|| format!("writing PID file {}", pid_file_path.display()))?;
     info!(path = %pid_file_path.display(), pid = contents.pid, "daemon PID file written");
+    log_daemon_started(
+        &contents,
+        !holds_reverse_stream(
+            acp_sock_path.as_deref(),
+            &ah_acp_bridge::default_uds_path(),
+            daemon_is_isolated(),
+        ),
+    );
     // Stop reporting steps before `serving` is recorded, so nothing overwrites it.
     startup.finish();
     // A hot-upgrade successor has now taken over: record it for the
@@ -4215,7 +4283,10 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            database: None,
             build: None,
+            commit: None,
+            log_file: None,
         }
     }
 

@@ -263,39 +263,45 @@ fn scrolling_up_and_back_to_the_bottom_past_the_cap() {
     );
 }
 
-/// The status row's `N/N` counter counts every line the session has output,
-/// so it keeps counting past the cap instead of stopping at the number of
-/// lines still held.
+/// The 1-based absolute number of the last line the viewer drew, from the
+/// first line of its last frame (`last_scroll_top`, absolute, §7.7).
+fn last_drawn_line(vm: &SessionViewerViewModel) -> usize {
+    vm.last_scroll_top + PTY_ROWS as usize
+}
+
+/// The absolute line numbering counts every line the session has output, so
+/// it keeps counting past the cap instead of stopping at the number of lines
+/// still held, and the viewport is placed in it (`specs/ah-agent-record.md`
+/// §7.7). The status row no longer shows it as an `N/N` counter
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ2).
 #[test]
-fn scroll_counter_keeps_counting_past_the_cap() {
+fn absolute_line_numbering_keeps_counting_past_the_cap() {
     let mut vm = make_view_model();
     feed_past_the_cap(&mut vm);
     let _ = frame(&mut vm);
 
     let total = vm.recording_terminal_state.borrow().total_output_lines();
-    let scroll = vm.status_bar_indicators().scroll.expect("content is scrollable");
     assert_eq!(
-        (scroll.current, scroll.total),
-        (total, total),
-        "following: the last visible line is the newest of all output"
+        last_drawn_line(&vm),
+        total,
+        "following: the last drawn line is the newest of all output"
     );
 
     feed(&mut vm, b"\r\none more\r\n$ ");
     let _ = frame(&mut vm);
-    let scroll = vm.status_bar_indicators().scroll.expect("content is scrollable");
     assert_eq!(
-        (scroll.current, scroll.total),
-        (total + 2, total + 2),
-        "the counter advances with each new line past the cap"
+        vm.recording_terminal_state.borrow().total_output_lines(),
+        total + 2,
+        "the numbering advances with each new line past the cap"
     );
+    assert_eq!(last_drawn_line(&vm), total + 2);
 
     let _ = vm.run_operation(KeyboardOperation::ScrollUpOneScreen);
     let _ = frame(&mut vm);
-    let scroll = vm.status_bar_indicators().scroll.expect("content is scrollable");
     assert_eq!(
-        (scroll.current, scroll.total),
-        (total + 2 - PTY_ROWS as usize, total + 2),
-        "scrolled up one screen: the counter names the absolute last visible line"
+        last_drawn_line(&vm),
+        total + 2 - PTY_ROWS as usize,
+        "scrolled up one screen: the viewport is placed at its absolute line"
     );
 }
 
@@ -649,7 +655,7 @@ fn dropped_moment_notice_clears_on_the_live_recorders_keys() {
 /// scrollback on the alternate screen) are the session's oldest lines: the
 /// viewer reaches them with Home until the main scrollback passes its cap,
 /// and then they are the first lines discarded, so Home lands on the oldest
-/// held main line and the counter still counts the frame lines
+/// held main line and the absolute numbering still counts the frame lines
 /// (`specs/ah-agent-record.md` section 7.7).
 #[test]
 fn full_screen_agent_frames_are_discarded_first_past_the_cap() {
@@ -691,18 +697,17 @@ fn full_screen_agent_frames_are_discarded_first_past_the_cap() {
 
     let _ = vm.run_operation(KeyboardOperation::MoveToEndOfDocument);
     let _ = frame(&mut vm);
-    let scroll = vm.status_bar_indicators().scroll.expect("content is scrollable");
     assert_eq!(
-        scroll.total,
+        vm.recording_terminal_state.borrow().total_output_lines(),
         frame_lines + 32,
-        "the counter counts the discarded frame lines, the 30 numbered lines, the \
+        "the numbering counts the discarded frame lines, the 30 numbered lines, the \
          marker and the prompt"
     );
 }
 
 /// A full reset (`ESC c`) from the agent clears the pane but not the output
 /// recorded before it: Home still reaches the first line, the moment taken
-/// before the reset still shows its own line, and the counter keeps counting
+/// before the reset still shows its own line, and the absolute numbering keeps counting
 /// the lines before the reset, the screen rows at it included
 /// (`specs/ah-agent-record.md` section 7.7). Fails if the reset empties the
 /// viewer's scrollback and restarts its numbering.
@@ -722,11 +727,10 @@ fn full_reset_keeps_the_output_before_it_scrollable() {
         ["after", "$"],
         "the pane shows the agent's screen after the reset"
     );
-    let scroll = vm.status_bar_indicators().scroll.expect("content is scrollable");
     assert_eq!(
-        scroll.total,
+        vm.recording_terminal_state.borrow().total_output_lines(),
         usize::from(PTY_ROWS) * 2,
-        "the counter counts the five screen rows before the reset and the five after it"
+        "the numbering counts the five screen rows before the reset and the five after it"
     );
 
     let _ = vm.run_operation(KeyboardOperation::MoveToBeginningOfDocument);

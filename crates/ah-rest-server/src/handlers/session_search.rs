@@ -8,8 +8,12 @@
 //! - `GET /api/v1/search/sessions?q=&limit=&agent=&stream=`: the sessions of
 //!   the caller's tenant whose recording matches `q`, ranked
 //!   (`ah_local_db::chat_history::session_index`, "Ranking"), as the
-//!   `agent_harbor` hits of the §5 schema. An imported session's hit carries
-//!   `imported: true` and its origin. With `stream=true` the hits arrive as
+//!   `agent_harbor` hits of the §5 schema. A hit carries the session's
+//!   provenance where it has one (an imported session's origin host, native
+//!   id and path), and `has_filesystem_snapshots` from the session's own
+//!   snapshot state (`ah_local_db::SessionStore::ids_with_filesystem_snapshots`),
+//!   never from how the session was created. With `stream=true` the hits
+//!   arrive as
 //!   the §3.1 stream: Server-Sent Events when the client accepts
 //!   `text/event-stream`, newline-delimited JSON otherwise.
 //! - `GET /api/v1/sessions/{id}/excerpt?around=&context=&max=`: the turns of
@@ -227,12 +231,25 @@ pub async fn search_sessions(
     tx.commit().await.map_err(ah_local_db::Error::from)?;
 
     let addressable = addressable_sessions(&state, &team, &org_id, &found.hits).await?;
-    let mut hits: Vec<SessionSearchHit> = found
+    let ranked: Vec<SessionIndexHit> = found
         .hits
         .into_iter()
         .filter(|hit| addressable.contains(&hit.session_id))
         .take(limit)
-        .map(hit_of)
+        .collect();
+    let ranked_ids: Vec<String> = ranked.iter().map(|hit| hit.session_id.clone()).collect();
+    let with_snapshots = ah_local_db::SessionStore::for_database(&state.db, &tenant)
+        .ids_with_filesystem_snapshots(&ranked_ids)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!("reading the sessions' snapshot state: {error}"))
+        })?;
+    let mut hits: Vec<SessionSearchHit> = ranked
+        .into_iter()
+        .map(|hit| {
+            let has_snapshots = with_snapshots.contains(&hit.session_id);
+            hit_of(hit, has_snapshots)
+        })
         .collect();
     if let Some(read) = read {
         let mut masked = 0usize;
@@ -308,10 +325,11 @@ async fn addressable_sessions(
     Ok(visible)
 }
 
-/// The §5 `agent_harbor` hit of one ranked session.
-fn hit_of(hit: SessionIndexHit) -> SessionSearchHit {
+/// The §5 `agent_harbor` hit of one ranked session; `has_filesystem_snapshots`
+/// is the session's own snapshot state. The provenance fields are whatever
+/// the session's entry states (an imported session's), absent otherwise.
+fn hit_of(hit: SessionIndexHit, has_filesystem_snapshots: bool) -> SessionSearchHit {
     let metadata = hit.metadata;
-    let imported = metadata.imported;
     SessionSearchHit::AgentHarbor(Box::new(AgentHarborSessionHit {
         session_id: hit.session_id,
         task_id: None,
@@ -326,11 +344,10 @@ fn hit_of(hit: SessionIndexHit) -> SessionSearchHit {
         updated_at: session_index::parse_time(&metadata.updated_at),
         matched_snippet: hit.snippet,
         score: hit.score,
-        has_filesystem_snapshots: !imported,
-        imported,
-        native_session_id: metadata.native_session_id.filter(|_| imported),
-        native_file_path: metadata.native_path.filter(|_| imported),
-        node_hostname: metadata.origin_host.filter(|_| imported),
+        has_filesystem_snapshots,
+        native_session_id: metadata.native_session_id,
+        native_file_path: metadata.native_path,
+        node_hostname: metadata.origin_host,
         working_directory: metadata.working_directory,
         matched_in: hit.matched_kind.map(kind_name),
         pull_requests: metadata.pull_requests,

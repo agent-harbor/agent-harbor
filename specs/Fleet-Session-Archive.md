@@ -125,8 +125,9 @@ for each session file:
     agent+version, parent, timestamps)
   write AHR frames (converter_version)
   POST /api/v1/sessions/import  ───────────►  find or create the session row
-    (+ native_len, native_sha256,             (kind = imported, idempotent on
-     native_prefix)                           origin+agent+native id)
+    (+ native_len, native_sha256,             (+ provenance; recording under
+     native_prefix)                           generations; idempotent on
+                                              origin+agent+native id)
                                 ◄───────────  {session_id, action,
                                                acknowledged_seq,
                                                converter_version,
@@ -140,12 +141,11 @@ for each session file:
 ```
 
 - **Registration** (`POST /api/v1/sessions/import`) creates a session row
-  without placing or launching an agent. The row's kind is `imported`. It
-  records the provenance fields and `VcsInfo` (repo, branch) where the
-  native file has them.
-  - The `sessions` table has no kind column. The kind `imported` is the
-    presence of the session's row in the `imported_sessions` table, which
-    holds the provenance (origin node, agent, agent version, model, native
+  without placing or launching an agent. It records the provenance fields
+  and `VcsInfo` (repo, branch) where the native file has them, and gives the
+  session the one property its recording needs (Session properties, below).
+  - The `sessions` table has no kind column. An imported session is one with
+    a row in the `imported_sessions` table, which holds the provenance (origin node, agent, agent version, model, native
     session id, native path, the importing host's name, `converter_version`,
     and `native_len` and `native_sha256`, the length and hash of the native
     bytes the recording was converted from), the native links (below), the
@@ -156,21 +156,86 @@ for each session file:
     registration writes one, with an empty prompt (an imported session had
     no Agent Harbor task). A side table leaves the `sessions` column lists,
     which every session query reads in both database dialects, unchanged.
-  - The one exception is `sessions.imported` (0 or 1, never `NULL`), which
-    marks the same fact on the session row for a reader that cannot read
-    `imported_sessions`. On the hosted platform that table is
-    request-signed, while the server's background store, which also
-    projects sub-session events (Sub-agents and forks, below), connects as
-    the worker login: it reads `sessions` through its cross-organization
-    policy and holds no grant on `imported_sessions`.
-    `ImportedSessions::insert` sets the marker in the transaction that
-    writes the `imported_sessions` row, and nothing changes it afterwards: a
-    session is imported from its creation or never. No session query's
-    column list reads it; the projection reads it alone
-    (`SessionStore::is_imported`). Migration
-    `20261027000200_sessions_imported_marker` (both dialects) adds it,
-    marks the sessions that already have an `imported_sessions` row, and
-    changes no grant or policy (Hosted-Tenant-Isolation.md).
+  - **Session properties.** Nothing in the server branches on a session
+    having been imported. What an imported session lacks (filesystem
+    snapshots, a placement, a live run) is a valid state for other sessions
+    too, so the server decides from properties that every session has,
+    imported or not, and the provenance only describes the session
+    (operator direction of 2026-11-06, FSA10; until then a
+    `sessions.imported` marker copied the existence of the
+    `imported_sessions` row onto the session row):
+    - **How the recording is received**: `sessions.recording_generation`,
+      `NULL` or an integer from 1.
+      - `NULL`: the server ingests the recording from the running session.
+        It is uploaded through the live append path, which neither requires
+        nor reads a generation, or the QUIC ingest helper, and the server
+        itself appends the `SubAgent` events it projects from the session's
+        sub-sessions (Sub-agents and forks, below).
+      - Set: only the session's origin node uploads the recording, under
+        recording generations (Recording generation, below), and the value
+        is the current generation. Every append and finalize names it and
+        takes the session's events lock; the QUIC ingest refuses the
+        session; no sub-session's events are projected into it; and a
+        `session_import` token reaches its recording routes only when the
+        import registration names the token's executor as the session's
+        origin (Authentication, below).
+      - The import registration sets it to 1 in the transaction that writes
+        the `imported_sessions` row (`RecordingGenerations::start`, from
+        `ImportedSessions::insert`), and raises it with every `reimport` and
+        `append` registration (`RecordingGenerations::advance`). Nothing
+        else writes it.
+      - **Direct sessions do not carry it.** A direct session's daemon
+        streams the recording through the live append path while the
+        session runs, resuming from `acknowledged_seq`; no registration
+        truncates or supersedes it, so it has no generation to name, and
+        its uploader sends none. Its uploads are already restricted to its
+        origin by `X-AH-Device-Id` (`require_direct_upload_origin`, REST
+        `PUT /api/v1/sessions/{id}/direct`). Giving it the property would
+        require generation semantics it does not have. Registered and
+        launched continuations (§5), and placed and recorded sessions, do
+        not carry it either.
+      - It is on `sessions` because every principal that has to obey it
+        reads that table: the request role in its signed tenant
+        transaction, and on the hosted platform the background worker
+        login, which also projects sub-session events and holds no grant on
+        the request-signed `imported_sessions`
+        (Hosted-Tenant-Isolation.md). No session query's column list reads
+        it; the gates read it alone (`RecordingGenerations::get`,
+        `SessionStore::recording_generation`).
+    - **Whether the session has filesystem snapshots**, derived from its
+      snapshot state and never from how it was created: a session has them
+      when its row names a `head_snapshot_id`, a `base_snapshot_id` or an
+      `agentharborfs_branch_id`, or when it has a snapshot or moment of its
+      own in `fs_snapshots` (the session timeline's)
+      (`SessionStore::ids_with_filesystem_snapshots`). An imported session,
+      a direct session and a registered continuation have none until one is
+      taken. The search hit's `has_filesystem_snapshots` is this (§4).
+    - **Provenance** stays in `imported_sessions`: the origin node and
+      host, agent, agent version, model, native session id and path, which
+      describe the session (the session index, §4, and the search hits
+      show them), beside the registration's own state (the key, the
+      native-file check values, the native links and the owner), which only
+      the registration route uses. The `session_import` scope's check of
+      which executor's import a session is reads the key's `origin_node`.
+    - Migration `20261107000100_sessions_recording_generation` (both
+      dialects) adds the column, gives every session marked `imported` the
+      generation of its `imported_sessions` row, leaves every other session
+      `NULL`, and changes no grant or policy. `sessions.imported`
+      (`20261027000200_sessions_imported_marker`) and
+      `imported_sessions.recording_generation` are no longer read or
+      written by the server. They stay until a flatten: dropping a column is
+      not a backward-compatible change within a lineage
+      (docs/Database-Migrations.md rule 8), and the build before FSA10 still
+      reads and writes them when a failed hand-over gives it the database
+      back (Live-Upgrades.md LU-AREQ7). Until then two triggers keep the
+      marker and the property in step: an older build's registration marks
+      `imported`, which starts the generation from its `imported_sessions`
+      row, and this build's start marks `imported`, which the older build's
+      projection reads. The generation value is not mirrored: an upload
+      naming a generation the other build does not hold is `409`, and its
+      client registers again. On PostgreSQL the backfill lifts FORCE RLS on
+      both tables for its statement and restores it, as `20261027000200`
+      does (§8, open question on its promotion to `dev`).
   - Creating a session through `SessionStore::create_session` takes a task
     request and queues the agent for placement. Registration writes the
     `sessions` row (status `completed`, the cwd as its workspace path, the
@@ -269,36 +334,39 @@ for each session file:
     is made only in `parent_session_ids`, which registers no fan-out, and
     an imported sub-agent's upload publishes to its own subscribers alone
     (below).
-  - No sub-agent's events are projected into an imported session's
-    recording. The server projects a live sub-session's events into its
+  - No sub-agent's events are projected into a recording its origin
+    uploads under recording generations (an imported session's; Session
+    properties, above). The server projects a live sub-session's events into its
     parent: it wraps each in a `SubAgent` event and appends it to the
     parent's events, `events.ahr` and high-water mark (the fan-out
     registered by `parentSessionId` when the sub-session is created, and the
     projection of a delivered event to the `parent_session_ids` of its
-    session). An imported recording is the conversion of its native file
-    alone: its frames and their sequence numbers come only from its uploads,
-    under its recording generation. A server-written frame would take a
+    session). Such a recording (an imported one is the conversion of its
+    native file alone) takes its frames and their sequence numbers only
+    from its origin's uploads, under its recording generation. A server-written frame would take a
     sequence number the next upload needs and move the high-water mark past
     frames that were never uploaded, so a grown file's `append` would skip
     them; it would also escape the generation check and survive no
-    re-import. The projection therefore skips every parent that is an
-    imported session (a `sessions` row in the child's tenant with the
-    `imported` marker set, Registration above): neither its recording nor
-    its subscribers receive the wrapped event.
+    re-import. The projection therefore skips every parent whose
+    `recording_generation` is set (a `sessions` row in the child's tenant,
+    Session properties above): neither its recording nor its subscribers
+    receive the wrapped event.
     - An imported sub-agent is linked only through `parent_session_ids`
       and is a recorded session of its own. Its upload publishes to its own
       subscribers, and the parent's recording is unchanged.
     - A live session may name an imported session as its parent (any
       session of the tenant may be one). It keeps the link, and its own
       recording, but the imported parent receives none of its events.
-    - The check is `DatabaseSessionStore::without_imported_parents`, applied
-      on each projection path. It reads the marker through the store that
-      makes the projection: the request store in the request's signed
-      tenant transaction, and on the hosted platform the background store
-      on the worker login, which needs no grant on `imported_sessions`
-      for it. The marker is the check's only source, so every store
-      decides alike. A failed read projects nothing. The in-memory store
-      holds no imported session: registration writes database rows only.
+    - The check is `DatabaseSessionStore::without_origin_uploaded_parents`,
+      applied on each projection path. It reads the parent's
+      `recording_generation` (`SessionStore::recording_generation`) through
+      the store that makes the projection: the request store in the
+      request's signed tenant transaction, and on the hosted platform the
+      background store on the worker login, which needs no grant on
+      `imported_sessions` for it. The column is the check's only source, so
+      every store decides alike. A failed read projects nothing. The
+      in-memory store holds no such session: registration writes database
+      rows only.
   - A session that was continued in another names its continuation
     (Claude Code 2.1.280's `continued-in` record, `continuedInSessionId`,
     which the conversion carries raw): the registration carries it as
@@ -402,8 +470,8 @@ for each session file:
     touching a recording the first one's client may already be uploading. A
     crash before the commit leaves the placeholder, so the next registration
     re-imports again. The same transaction raises the session's
-    `recording_generation` by one (`imported_sessions.recording_generation`,
-    1 at creation), so the new generation and the empty recording commit or
+    `recording_generation` by one (`sessions.recording_generation`, 1 at
+    creation; Session properties above), so the new generation and the empty recording commit or
     roll back together. The server takes the session's events lock (below)
     before that transaction and releases it after the commit. `append`
     reopens a finalized recording before it stores the grown values, for the
@@ -450,8 +518,9 @@ for each session file:
   that may still be running: a client that registered before it (or that
   registers concurrently and loses) can still be sending frames or the
   finalize of the old one. Each upload therefore names the generation it belongs to:
-  - Every `recording/append` and `recording/finalize` request of an
-    imported session carries the header `X-AH-Recording-Generation` (decimal
+  - Every `recording/append` and `recording/finalize` request of a session
+    under recording generations (`sessions.recording_generation` set,
+    Session properties above; today an imported session) carries the header `X-AH-Recording-Generation` (decimal
     `u64`), the `recording_generation` of the registration response the
     client is uploading for. One without it is `400`.
   - When it is not the stored generation, the request is `409`, and it
@@ -473,13 +542,16 @@ for each session file:
     refused. The lock is a file lock, so the order also holds between server
     processes that share the recordings directory. Every holder takes it
     before any database lock.
-  - Live sessions are not affected: their recording routes neither require
-    nor read the header and take no lock across a request.
-  - The HTTP routes above are the only upload path of an imported session.
+  - Sessions whose recording the server ingests from the running session
+    (`recording_generation` `NULL`: live, direct and continuation sessions)
+    are not affected: their recording routes neither require nor read the
+    header and take no lock across a request.
+  - The HTTP routes above are the only upload path of a session under
+    recording generations.
     The QUIC ingest helper (`quic_recording_ingest::ingest_recording_stream`,
     the same append over a stream of frames) carries no generation, so it
-    refuses a session that is imported in its caller's tenant before it
-    reads a frame. No route or enrollment stream invokes the helper today:
+    refuses a session of its caller's tenant whose `recording_generation`
+    is set before it reads a frame. No route or enrollment stream invokes the helper today:
     the enrollment connection's streams carry heartbeats and control
     messages only. The refusal keeps a later wiring from bypassing the
     generation check.
@@ -593,18 +665,19 @@ for each session file:
       it has the same lifetime as a recording-upload token.
     - The tenant middleware accepts a `session_import` token on
       `POST /api/v1/sessions/import`, and on the append and finalize routes
-      of a session whose `imported_sessions` row has the token's executor id
-      as `origin_node` and the token's organization. Every other route
-      refuses it.
+      of a session under recording generations whose `imported_sessions`
+      row has the token's executor id as `origin_node` and the token's
+      organization. Every other route refuses it.
     - It accepts it in both deployment modes. On a multi-tenant server the
       tenant context is the token's organization, so an import can reach
       only its own tenant's sessions; on a single-user server it is tenant
       zero, as for every request there. The `recording_upload` scope keeps
       today's rule: single-user servers only.
-    - The recording handlers admit the token only on a session whose
-      `imported_sessions` row, in the request's tenant, has the token's
-      executor id as `origin_node`; a live session, another executor's
-      import, or another tenant's session is `403`.
+    - The recording handlers admit the token only on a session of the
+      request's tenant that is under recording generations and whose
+      `imported_sessions` row has the token's executor id as `origin_node`;
+      a session the server ingests from the running session, another
+      executor's import, or another tenant's session is `403`.
     - The imported session belongs to the token's `owner_user_id`. When the
       SVID has no owner, the session belongs to the deployment owner on a
       single-user server, and the gateway refuses the token on a
@@ -837,8 +910,11 @@ stores, searches and excerpts entries).
   the session id, under the session's tenant, whose sealed payload holds the
   session as turns:
   - turn 0, the session's metadata: title, agent and agent version, model,
-    working directory, repository, branch, origin (node and host), and for an
-    imported session its native session id and path;
+    working directory, repository, branch, origin (node and host), and the
+    native session id and path where its provenance states them (an
+    imported session's). Before FSA10 an imported session's turn also read
+    `Imported: yes` and its entry carried an `imported` key; an entry
+    written again drops the key, and nothing reads it;
   - turn 1, the pull requests the session is linked to (a `SessionInfo`
     `pr_url`, which a Claude Code `pr-link` record converts to,
     Native-Session-Migration.md R2). On the hosts audited, a Claude Code
@@ -864,7 +940,11 @@ stores, searches and excerpts entries).
   host, native id and path, agent version, model) and an import's
   session-information frames (`ah_import` `session_info`: cwd, branch, agent
   version, model, `pr_url`). A session without a prompt takes its first user
-  message's first line as its title.
+  message's first line as its title. The row's start and update times are
+  the entry's times unless the session's recording is uploaded by its
+  origin under recording generations (Session properties, §3): such a
+  recording is written after the session ran, so the row is as old as its
+  registration, and the recording's own event times say when it ran.
 - **Bounds.** A sealed payload holds at most 64 MiB uncompressed
   (`MAX_UNCOMPRESSED_PAYLOAD_BYTES`). Per turn: messages, thinking and tool
   inputs keep 32 KiB of text; tool output keeps 3 KiB, its first 2 KiB and
@@ -946,12 +1026,17 @@ stores, searches and excerpts entries).
   tenant, and its team where teams scope sessions
   (`existing_session_ids_for_team`, as `GET /api/v1/sessions` lists), and on
   a single-user server also a recording without a session row. Every hit is
-  `session_kind: agent_harbor`. An imported session's hit has
-  `imported: true`, `has_filesystem_snapshots: false`, `origin_node` (the
-  importing executor), `node_hostname`, `native_session_id` and
-  `native_file_path`; a live session's has `origin_node: "local"`. Both carry
-  `working_directory` when the recording states one, `matched_in` (where the
-  best match was) and the linked `pull_requests`; `task_id` is `null`. The
+  `session_kind: agent_harbor`. A hit carries the session's provenance
+  where it has one (an imported session's): `origin_node` (the importing
+  executor), `node_hostname`, `native_session_id` and `native_file_path`; a
+  session without provenance has `origin_node: "local"` and none of the
+  other three. `has_filesystem_snapshots` is the session's own snapshot
+  state (Session properties, §3), so it is `false` for an imported, a
+  direct and a continuation session until a snapshot is taken of it. Every
+  hit carries `working_directory` when the recording states one, `matched_in`
+  (where the best match was) and the linked `pull_requests`; `task_id` is
+  `null`. The hit has no `imported` field since FSA10 (a hit from an earlier
+  server carries one, which clients ignore). The
   CLI fills `origin_server` with the server it asked. With `stream=true` the
   same hits arrive as §3.1's stream (`hit` events, the server's `progress`,
   then `done`): Server-Sent Events when the client accepts
@@ -1018,9 +1103,11 @@ n / (n + 1.2)) / 8`, in `[0, 1)`, so occurrences never lift a session past a
 - **CLI.** `ah search --sessions <query>` (options `--server <name|url>`,
   `--agent`, `--limit`, `--format text|table|json`) asks one server (the one
   `--server` names, else this machine's daemon) and prints a table, one row
-  per hit (score, session, agent, kind `recorded` or `imported`, origin,
-  update time, title) followed by where it matched and the snippet, or the
-  response as JSON. `ah session show <id> --around <query>` (option
+  per hit (score, session, agent, kind `harbor` for a session the server
+  holds or `native` for one found in place, origin, update time, title)
+  followed by where it matched and the snippet, the working directory, and
+  the session's provenance where it has one (`native: <host>:<path> (native
+id <id>)`), or the response as JSON. `ah session show <id> --around <query>` (option
   `--context <n>`) prints the excerpt, as JSON with `--json`. `ah search`
   without `--sessions` searches documentation as before. Against this
   machine's daemon, with no `--api-key` or `--bearer-token`, both commands
@@ -1546,11 +1633,11 @@ names what does not exist yet and the milestone that builds it.
     `reopen`, and `AhrEventWriterRegistry::truncate_session`, which drops
     the cached writer and removes `events.ahr`; the recording generation's
     lock, `AhrEventWriterRegistry::lock_session` and `SessionEventsGuard`
-    (`ahr_events.rs`), and its checks, `append_imported` and
+    (`ahr_events.rs`), and its checks, `append_under_generation` and
     `require_current_generation` in `handlers/recording.rs`; the cached
     writer's identity, `FileIdentity` (`ahr_events.rs`); the projection's
-    skip of imported parents, `DatabaseSessionStore::without_imported_parents`
-    (`models.rs`).
+    skip of parents under recording generations,
+    `DatabaseSessionStore::without_origin_uploaded_parents` (`models.rs`).
 - **Sessions (§3).** `SessionStore` and `DatabaseSessionStore` in
   `crates/ah-rest-server/src/models.rs`; the API object `Session`, with
   `vcs: VcsInfo` (`repo_url`, `branch`, `commit`), `parent_session_ids` and
@@ -1561,9 +1648,13 @@ names what does not exist yet and the milestone that builds it.
   `crates/ah-local-db/src/imported_sessions.rs`, over the `imported_sessions`
   table (migrations `20261024000500_imported_sessions` and
   `20261025000100_imported_sessions_recording_generation`, both dialects;
-  the `sessions.imported` marker, migration
-  `20261027000200_sessions_imported_marker`, read by
-  `SessionStore::is_imported`;
+  the retired `sessions.imported` marker, migration
+  `20261027000200_sessions_imported_marker`; the session property
+  `sessions.recording_generation`, migration
+  `20261107000100_sessions_recording_generation`, written and read by
+  `RecordingGenerations` in `crates/ah-local-db/src/recording_generations.rs`
+  and read by `SessionStore::recording_generation`; the snapshot state,
+  `SessionStore::ids_with_filesystem_snapshots`;
   request-signed in hosted mode, `REQUEST_SIGNED_TENANT_TABLES` in
   `crates/ah-migrate/src/lib.rs`); the route
   `handlers::session_import::import_session` in
@@ -1780,7 +1871,31 @@ names what does not exist yet and the milestone that builds it.
 
 ## 8. Open Questions
 
-None. The questions FSA0 raised were decided on 2026-10-21 (FSA0 review):
+- **Promoting `20261107000100_sessions_recording_generation` to `dev`
+  (FSA10).** Its PostgreSQL backfill runs in a `DO` block that lifts FORCE
+  RLS for its statement, as `20261027000200_sessions_imported_marker` did,
+  because the migration login matches none of the forced policies of a
+  converged hosted database. The `dev` range check (the `--range` mode of
+  `scripts/hooks/check-migrations-append-only.py` against `origin/dev`;
+  Database-Promotion-Gates.md, "The range check") refuses PostgreSQL `DO`
+  blocks without exception, and refuses the SQLite backfill `UPDATE` only until DBISO-M10 implements the approved backfill
+  carve-out (rule 3); those two are its only findings against this
+  migration (FSA10 review, 2026-11-07). The precedent does not carry over:
+  `20261027000200` reached `dev` and is frozen, so the check no longer
+  examines it. On `agents` no gate runs the check. Before the promotion, a
+  human decides one of: drop the PostgreSQL backfill (correct only if no
+  hosted database holds an imported session); move the backfill out of the
+  migration chain into a step that may lift FORCE (for example
+  `ah-migrate`'s convergence); or amend the range check's allow-list to
+  admit a `DO` block of this shape.
+- **A direct session as a projection parent (FSA10).** A direct session
+  does not carry the recording-generation property (§3 "Session
+  properties"), so a live sub-session that names it as `parentSessionId`
+  is projected into it; the projection moves its high-water mark as it
+  would an imported recording's. Whether that drops frames its daemon then
+  uploads is not established (`issues/2026-11-07-a-live-sub-session-projected-into-a-direct-parent-may-move-its-uploads-high-water-mark.org`).
+
+The questions FSA0 raised were decided on 2026-10-21 (FSA0 review):
 
 - import into multi-user and hosted servers: §3 _Authentication_ and §4
   _Tenancy and dialect_;

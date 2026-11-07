@@ -32,6 +32,11 @@ export interface SessionDirectoryEntry {
   label?: string;
   /** The session's `workspace.host`, when it names one. */
   host?: string;
+  /**
+   * The session's handle, `<host>:<name>` (the tmux `host:window` slug,
+   * TLINK-AREQ9), when it was launched with a name.
+   */
+  handle?: string;
 }
 
 /** What an id-shaped token names. */
@@ -41,6 +46,14 @@ export type SessionIdResolution =
   | { kind: 'none' }
   /** A canonical UUID the list does not hold: ask the hub (`GET /sessions/{id}`). */
   | { kind: 'ask-hub'; id: string };
+
+/** What a `<host>:<name>` token names (TLINK-AREQ9). */
+export type SessionHandleResolution =
+  | { kind: 'match'; id: string }
+  | { kind: 'ambiguous' }
+  | { kind: 'none' }
+  /** The host is one the list names, the name is not: ask the hub (`GET /sessions/{handle}`). */
+  | { kind: 'ask-hub'; handle: string };
 
 /** A session name found in a line of text. */
 export interface SessionNameMatch {
@@ -106,10 +119,35 @@ function sameId(listed: string, token: string): boolean {
   );
 }
 
+/** `<host>:<name>` split at the first `:`, or undefined when there is none. */
+function splitHandle(handle: string): { host: string; name: string } | undefined {
+  const colon = handle.indexOf(':');
+  if (colon <= 0 || colon === handle.length - 1) return undefined;
+  return { host: handle.slice(0, colon), name: handle.slice(colon + 1) };
+}
+
+/**
+ * Whether two handles name the same session: hosts compare
+ * case-insensitively (DNS names do), names exactly (tmux window names are
+ * case-sensitive). The rule the hub-session-identity spec gives the hub.
+ */
+export function sameSessionHandle(a: string, b: string): boolean {
+  const x = splitHandle(a);
+  const y = splitHandle(b);
+  return (
+    x !== undefined &&
+    y !== undefined &&
+    x.name === y.name &&
+    x.host.toLowerCase() === y.host.toLowerCase()
+  );
+}
+
 export class SessionLinkDirectory {
   private readonly entries: SessionDirectoryEntry[];
   /** Label → the ids that carry it. */
   private readonly byLabel = new Map<string, Set<string>>();
+  /** Every host the list names, lower-cased: the hosts a handle may be asked about. */
+  private readonly hosts = new Set<string>();
 
   constructor(entries: readonly SessionDirectoryEntry[]) {
     const seen = new Set<string>();
@@ -118,6 +156,10 @@ export class SessionLinkDirectory {
       if (!entry.id || seen.has(entry.id)) continue;
       seen.add(entry.id);
       this.entries.push(entry);
+      const host = entry.host?.trim();
+      if (host) this.hosts.add(host.toLowerCase());
+      const handleHost = entry.handle ? splitHandle(entry.handle.trim())?.host : undefined;
+      if (handleHost) this.hosts.add(handleHost.toLowerCase());
       const label = entry.label?.trim();
       if (label && label.length >= MIN_LABEL_LENGTH) {
         const ids = this.byLabel.get(label) ?? new Set<string>();
@@ -182,6 +224,38 @@ export class SessionLinkDirectory {
   }
 
   /**
+   * Resolve a `<host>:<name>` token (TLINK-AREQ9): a listed `handle`, then
+   * `<workspace.host>:<description>` of a session with no handle, then —
+   * only for a host the list names — the hub.
+   */
+  resolveHandle(token: string, options: SessionLinkOptions = {}): SessionHandleResolution {
+    const parts = splitHandle(token);
+    if (!parts) return { kind: 'none' };
+    let candidates = this.entries.filter(
+      entry => entry.handle !== undefined && sameSessionHandle(entry.handle.trim(), token),
+    );
+    if (candidates.length === 0) {
+      // A label two sessions share names neither (TLINK-AREQ2).
+      const labelled = this.byLabel.get(parts.name);
+      candidates =
+        labelled?.size === 1
+          ? this.entries.filter(
+              entry =>
+                !entry.handle &&
+                labelled.has(entry.id) &&
+                entry.host?.trim().toLowerCase() === parts.host.toLowerCase(),
+            )
+          : [];
+    }
+    if (candidates.length > 1) return { kind: 'ambiguous' };
+    const [only] = candidates;
+    if (only)
+      return only.id === options.excludeId ? { kind: 'none' } : { kind: 'match', id: only.id };
+    return this.hosts.has(parts.host.toLowerCase())
+      ? { kind: 'ask-hub', handle: token }
+      : { kind: 'none' };
+  }
+  /**
    * The session names in `text`, left to right and never overlapping
    * (TLINK-AREQ1, TLINK-AREQ2). Of overlapping spellings the longer wins, so
    * `host:label` is one name, not a host and a name.
@@ -195,7 +269,9 @@ export class SessionLinkDirectory {
       if (id === options.excludeId) continue;
       const host = this.entry(id)?.host?.trim();
       const spellings = [`@${label}`];
-      if (host) spellings.push(`${host}:${label}`);
+      // A session with a handle is spelled `<host>:<name>` by its handle
+      // (resolveHandle), never by its description.
+      if (host && !this.entry(id)?.handle) spellings.push(`${host}:${label}`);
       if (FLEET_LABEL_RE.test(label)) spellings.push(label);
       for (const spelling of spellings) {
         for (let at = text.indexOf(spelling); at >= 0; at = text.indexOf(spelling, at + 1)) {

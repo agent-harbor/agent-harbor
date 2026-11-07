@@ -21,6 +21,7 @@
  * goes (the inbox context in the app) is the caller's.
  */
 
+import { Present } from '../../lib/Present';
 import { For, Show, createSignal, onCleanup, createUniqueId, type JSX } from 'solid-js';
 
 import type { SessionPriority } from '@agent-harbor/rest-client';
@@ -228,13 +229,13 @@ export function PriorityLight(props: PriorityLightProps): JSX.Element {
               </div>
             )}
           </For>
-          <Show when={error()}>
+          <Present when={error()}>
             {message => (
               <p class="px-3 py-1 text-[11px] text-red-300" role="alert">
                 Could not change the priority: {message()}
               </p>
             )}
-          </Show>
+          </Present>
         </div>
       </Show>
     </div>

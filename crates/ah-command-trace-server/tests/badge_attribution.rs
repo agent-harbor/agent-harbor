@@ -122,17 +122,23 @@ fn traced_git_commit_attributes_only_the_commits_it_created() {
     let created = commit(&repo, 1_700_000_101, "new.txt");
     let job = observer.observe(&end(11, 0, 1_700_000_102)).expect("job at end");
     let events = job.run();
-    assert_eq!(events.len(), 1);
-    let SessionEvent::SessionGitCommitAttributed(event) = &events[0] else {
-        panic!("expected a commit event, got {events:?}");
+    // The commit, then its patch id in an event of its own (LU-AREQ7).
+    let [
+        SessionEvent::SessionGitCommitAttributed(event),
+        SessionEvent::SessionGitCommitPatchId(patch_id),
+    ] = events.as_slice()
+    else {
+        panic!("expected a commit event and its patch id, got {events:?}");
     };
+    assert_eq!(patch_id.commit_sha, event.commit_sha);
+    assert_eq!(patch_id.patch_id_sha256.len(), 64);
     assert_eq!(event.session_id, b"ses-trace");
     assert_eq!(String::from_utf8_lossy(&event.commit_sha), created);
     assert_ne!(String::from_utf8_lossy(&event.commit_sha), old);
     assert_eq!(event.lines_added, 1);
     let fingerprints = RepoFingerprints::of(&repo, Some(&repo)).expect("fingerprints");
     assert_eq!(event.repo_fingerprint, fingerprints.repo.as_bytes());
-    let json = serde_json::to_string(&events[0]).expect("json");
+    let json = serde_json::to_string(&events).expect("json");
     for secret in ["widgets", "acme", "secret message", "new.txt"] {
         assert!(!json.contains(secret), "{secret} leaked: {json}");
     }

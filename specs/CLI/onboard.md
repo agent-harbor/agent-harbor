@@ -31,6 +31,9 @@ OPTIONS
   --step <STEP>                Run one step alone instead of the whole wizard.
                                STEP: manager-name (name the Manager and set up
                                voice). ☐ Planned.
+  --manager-name <NAME>        Name the Manager without asking, for scripts
+                               that know the name. Used with
+                               --non-interactive or --defaults. ☐ Planned.
 ```
 
 `--step manager-name` (☐ planned, MN-Q11, approved 2026-11-03 by Zahary
@@ -40,13 +43,33 @@ step alone: choosing the name and where it is saved, then the optional say-it
 check, voice enrollment and always-on offer. It needs an interactive terminal,
 works whether or not onboarding has completed, and does not change
 `[onboarding].completed`. Run inside a workspace, it offers to save the name
-for that workspace only. The naming step has no default name, so what
-`--non-interactive` and `--defaults` do with it is an open question (MN-Q15 in
-[Voice-Channel.md → Open questions](../Voice-Channel.md#manager-name-open-questions)).
+for that workspace only.
+
+`--non-interactive`, `--defaults` and `--manager-name <NAME>` (☐ planned,
+MN-Q15, decided 2026-11-04 by Zahary Karadjov; the details below beyond that
+answer's words, from the user scope to the usage error, were written
+2026-11-05 and await the operator's review): the naming step has no default
+name, and a run without a person to answer never writes one. Without
+`--manager-name` it finishes every other step and leaves the Manager unnamed;
+the next interactive run offers the naming step once. With
+`--manager-name <NAME>` it saves NAME as the Manager's name for every
+workspace (the user scope). NAME is checked against the vetting rules: a rule
+it fails is printed as a warning on stderr and the name is still saved; it is
+not ranked on synthetic voices. A NAME another workspace already uses is
+refused before any step runs, with exit code `1`. Neither form runs the
+say-it check or voice enrollment, or switches always-on voice on: always-on
+voice stays unavailable until a name is chosen and, for a name given this
+way, until the user runs the say-it check (`ah onboard --step manager-name`).
+`--manager-name` without `--non-interactive` or `--defaults` is a usage error
+(exit `1`): an interactive run asks for the name. The behaviour is specified
+in
+[User-Onboarding.md → Onboarding without a person to answer](../User-Onboarding.md#manager-name-non-interactive).
 
 EXIT CODES:
 
-- `0`: Onboarding completed successfully and configuration written.
+- `0`: Onboarding completed successfully and configuration written. A run
+  without a person to answer and without `--manager-name` also exits `0`,
+  leaving the Manager unnamed.
 - `1`: User aborted setup or unrecoverable error during prerequisite verification.
 
 ---

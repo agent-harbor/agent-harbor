@@ -8,8 +8,12 @@
  * home screen (specs/WebUI-PRD.md § "Portal navigation from the home screen").
  *
  * The tasks view (`/`) runs in a real browser against the SSR dev server and
- * the mock REST server. The top bar's "Portal pages" menu is opened with the
- * mouse and with the keyboard, and each entry is followed to its page.
+ * the mock REST server. The top bar's menu (the hamburger menu of
+ * b90cd4cd3, TDP-AREQ6 and TDP-AREQ8, which holds every destination of the
+ * app) is opened with the mouse and with the keyboard; the portal pages are the
+ * entries of its titled sections ("Portal" and the portal sidebar's other
+ * sections), and each is followed to its page. The
+ * bar itself no longer carries a "Portal pages" button.
  *
  * The deployment mode is chosen by answering
  * `GET /api/v1/platform/capabilities` in the browser (`page.route`), the same
@@ -84,9 +88,14 @@ async function useCapabilities(page: Page, capabilities: Record<string, unknown>
   }
 }
 
-const menuButton = (page: Page) =>
-  page.getByRole('navigation', { name: 'Primary' }).getByRole('button', { name: 'Portal pages' });
-const menuPanel = (page: Page) => page.getByTestId('nav-portal-menu-panel');
+const menuButton = (page: Page) => page.getByRole('banner').getByRole('button', { name: 'Menu' });
+const menuPanel = (page: Page) => page.getByTestId('nav-hamburger-menu-panel');
+/**
+ * The portal pages: the entries of the menu's titled sections, in order ("Portal"
+ * first, then the portal sidebar's other sections). The app's own destinations
+ * are the untitled section above them.
+ */
+const portalList = (page: Page) => menuPanel(page).locator('ul[aria-labelledby]');
 
 async function openHome(page: Page): Promise<void> {
   // In the hosted run, the page just opened may still be redirecting to the
@@ -104,13 +113,13 @@ async function expectMenuEntries(page: Page, pages: Array<[string, string]>): Pr
     if ((await menuButton(page).getAttribute('aria-expanded')) !== 'true') {
       await menuButton(page).click();
     }
-    await expect(menuPanel(page).getByRole('link')).toHaveText(
+    await expect(portalList(page).getByRole('link')).toHaveText(
       pages.map(([name]) => name),
       { timeout: 1_000 },
     );
   }).toPass({ timeout: 30_000 });
   for (const [name, path] of pages) {
-    await expect(menuPanel(page).getByRole('link', { name, exact: true })).toHaveAttribute(
+    await expect(portalList(page).getByRole('link', { name, exact: true })).toHaveAttribute(
       'href',
       path,
     );
@@ -131,7 +140,7 @@ test.describe('Portal navigation from the home screen (AL47)', () => {
     for (const [name, path] of LOCAL_PAGES) {
       await openHome(page);
       await expectMenuEntries(page, LOCAL_PAGES);
-      await menuPanel(page).getByRole('link', { name, exact: true }).click();
+      await portalList(page).getByRole('link', { name, exact: true }).click();
       await expect(page).toHaveURL(new RegExp(`${path.replace(/\//g, '\\/')}$`));
       await expect(menuPanel(page)).toHaveCount(0);
     }
@@ -147,7 +156,7 @@ test.describe('Portal navigation from the home screen (AL47)', () => {
     for (const [name, path] of ALL_PAGES) {
       await openHome(page);
       await expectMenuEntries(page, ALL_PAGES);
-      await menuPanel(page).getByRole('link', { name, exact: true }).click();
+      await portalList(page).getByRole('link', { name, exact: true }).click();
       // The entry navigates to its page. The mock server has no hosted
       // session for this browser, so a page whose data request it refuses
       // (401) is sent on to the hosted sign-in page with that page as `next`;
@@ -169,13 +178,16 @@ test.describe('Portal navigation from the home screen (AL47)', () => {
     await expect(menuPanel(page)).toHaveCount(0);
     await expect(menuButton(page)).toBeFocused();
 
+    // ArrowDown opens the menu onto its first entry (an app destination) and then
+    // moves down; End goes to the last entry, which is the last portal page.
     await page.keyboard.press('ArrowDown');
     const links = menuPanel(page).getByRole('link');
-    await expect(links.nth(0)).toBeFocused();
+    await expect(links.first()).toBeFocused();
     await page.keyboard.press('ArrowDown');
     await expect(links.nth(1)).toBeFocused();
     await page.keyboard.press('End');
-    await expect(links.nth(2)).toBeFocused();
+    await expect(links.last()).toBeFocused();
+    await expect(links.last()).toHaveText(LOCAL_PAGES[LOCAL_PAGES.length - 1]![0]);
     await page.keyboard.press('Escape');
     await expect(menuPanel(page)).toHaveCount(0);
     await expect(menuButton(page)).toBeFocused();
@@ -184,9 +196,13 @@ test.describe('Portal navigation from the home screen (AL47)', () => {
     await page.keyboard.press('Enter');
     await expect(menuPanel(page)).toBeVisible();
     await page.keyboard.press('Tab');
-    await expect(links.nth(0)).toBeFocused();
+    await expect(links.first()).toBeFocused();
+    await page.keyboard.press('End');
+    await expect(links.last()).toBeFocused();
     await page.keyboard.press('Enter');
-    await expect(page).toHaveURL(/\/portal\/credentials$/);
+    await expect(page).toHaveURL(
+      new RegExp(`${LOCAL_PAGES[LOCAL_PAGES.length - 1]![1].replace(/\//g, '\\/')}$`),
+    );
   });
 
   test('on a phone-width screen the menu fits the viewport', async ({ page }) => {
@@ -200,7 +216,7 @@ test.describe('Portal navigation from the home screen (AL47)', () => {
     expect(box!.x + box!.width).toBeLessThanOrEqual(375);
     // A long list scrolls inside the panel instead of running off the screen.
     expect(box!.y + box!.height).toBeLessThanOrEqual(740);
-    await menuPanel(page).getByRole('link', { name: 'Marketplace', exact: true }).click();
+    await portalList(page).getByRole('link', { name: 'Marketplace', exact: true }).click();
     await expect(page).toHaveURL(
       url =>
         url.pathname === '/portal/marketplace' ||

@@ -658,8 +658,10 @@ are the implementing agent's wording, not yet reviewed by the operator:
 [The suggestion pool](#the-suggestion-pool) (the suggestion-pool answer and
 MN-Q3) and
 [How the listener learns every name](#how-the-listener-learns-every-name)
-(MN-Q8). The questions they could not settle are under
-[Open questions](#manager-name-open-questions). Each rule cites what the
+(MN-Q8). The questions they could not settle (MN-Q14 to MN-Q17) were decided
+2026-11-04 by Zahary Karadjov and are recorded under
+[Decisions](#manager-name-decisions) with the others; the text those answers
+settle is marked as decided where it stands. Each rule cites what the
 prototype in `PoC/voice-mode/wake-and-voice-id/` measured (`name-selection.md`,
 `README.md` and its reports, October and November 2026). The onboarding step
 that asks the user for the name is
@@ -687,7 +689,10 @@ the suffix.
 
 ### Before a name is chosen
 
-_Written 2026-11-04 to carry out MN-Q10; awaiting the operator's review._
+_Written 2026-11-04 to carry out MN-Q10; awaiting the operator's review. The
+first and last items below (the `NoManagerName` reason and the tray item,
+and onboarding without a person to answer) were decided 2026-11-04 by Zahary
+Karadjov (MN-Q14, MN-Q15)._
 
 Nothing supplies a name in place of the user's choice. Until
 `voice.desktop.leader` resolves to a name for a workspace
@@ -695,9 +700,14 @@ Nothing supplies a name in place of the user's choice. Until
 
 - The always-on listener does not listen for that workspace. When no workspace
   has a name, the listener does not run at all, and switching always-on on is
-  refused with the reason that the Manager has no name yet. How that reason is
-  represented in `ModeUnavailable` is
-  [MN-Q14](#manager-name-open-questions).
+  refused: `ModeStatus.unavailable_reason` for `AlwaysOnVoice` is
+  `ModeUnavailable::NoManagerName`, rendered "Name your Manager first"
+  ([User-Onboarding.md → Data Structures](User-Onboarding.md#data-structures);
+  MN-Q14). The tray item, whose label would otherwise carry the name, reads
+  **Listen for your Manager's name** and is shown disabled. Clicking it does
+  not switch the listener on; it opens the naming step (Settings → Voice,
+  [User-Onboarding.md → Redoing it and reaching it directly](User-Onboarding.md#manager-name-redoing-it)).
+  No name is filled into the label.
 - Hold-to-talk, voice memos, `ah task --voice-input` and real-time calls need no
   name and work as before.
 - An installation updated from a version that listened for the built-in
@@ -707,8 +717,12 @@ Nothing supplies a name in place of the user's choice. Until
   before the naming step existed is offered the step once
   ([User-Onboarding.md → Redoing it and reaching it directly](User-Onboarding.md#manager-name-redoing-it)).
 - Onboarding without a person to answer (`ah onboard --non-interactive` or
-  `--defaults`) cannot choose a name; what it does instead is
-  [MN-Q15](#manager-name-open-questions). It never writes a default name.
+  `--defaults`) cannot choose a name. It finishes every other step and leaves
+  naming to the next interactive run, which offers the step once (MN-Q11). A
+  script that knows the name passes it with `--manager-name <NAME>`
+  ([User-Onboarding.md → Onboarding without a person to answer](User-Onboarding.md#manager-name-non-interactive);
+  MN-Q15). It never writes a default name, and always-on voice stays
+  unavailable (`NoManagerName`) until a name is chosen.
 
 ### Wake detection stages
 
@@ -788,7 +802,9 @@ with the keyword spotter of stage 1.
 _The bar and the re-ranking duty were approved 2026-11-03 by Zahary Karadjov
 (MN-Q3, and the operator's answer that onboarding offers a large set of
 names). The description of the method below was written 2026-11-04 and awaits
-the operator's review._
+the operator's review. Which names are suggested now and what must happen
+before onboarding ships, and the treatment of a name the user types, were
+decided 2026-11-04 by Zahary Karadjov (MN-Q17, MN-Q16)._
 
 Onboarding offers the user a large set of suggested names, not a handful. A
 name enters the pool only by being measured as follows; the prototype's
@@ -838,21 +854,40 @@ than the handful first recommended, but they are not yet the large set the
 operator asked for: they give 3 to 9 names per style, and no scientist met the
 bar. The pool grows by further ranking runs, each of which needs the
 operator's approval of its disk use on the measuring host; the next runs are
-listed in `name-selection.md` → "Growing the pool". Two gaps in the current
-measurements are stated there and are [MN-Q17](#manager-name-open-questions):
-the 10 names first measured in November 2026 were ranked without a real
-person's recordings, so for them "no false alarm" covers other names' clips
-only, and the three sets of runs that produced the pool were not measured
-against each other's clips, so rule 5 has not yet been measured across the
-whole pool.
+listed in `name-selection.md` → "Growing the pool".
+
+<a id="the-pool-before-onboarding-ships"></a>
+
+**What is suggested now, and what must happen before onboarding ships**
+(MN-Q17, decided 2026-11-04 by Zahary Karadjov). Onboarding suggests all 20
+admitted names. The operator chose this knowingly, with two gaps in the
+current measurements:
+
+- Ten of the names lack the real-recording check: Electra, Draco, Apollo,
+  Argus, Caspian, Rufus, Cedric, Leopold, Magnus and Silas, the names first
+  measured in November 2026, were ranked without a real person's recordings.
+  For them "no false alarm" covers other names' clips only.
+- The three sets of runs that produced the pool (October 2026 and two batches
+  in November) were not measured against each other's clips, so rule 5 has
+  not yet been measured across the whole pool.
+
+Before the naming step ships to users, the pool MUST be grown by further
+ranking runs toward the large set described above, and the whole pool MUST
+be re-ranked in one run that includes a real person's recordings, so that
+every suggested name has met the bar on real speech and rule 5 holds across
+the pool. A name that falls below the bar in that run leaves the pool, as in
+item 6. Until then the measurements stay as stated here; this requirement
+does not block the prototypes milestone (VMP-M9). The commands for both runs
+are in `name-selection.md` → "Growing the pool".
 
 **A name the user types** is checked against rules 1 to 5 before it is
 accepted, and against rule 6 by the say-it check. The check tells the user
 which rule the name fails, in their words ("it sounds like an ordinary word",
 "it is close to Onyx, your other Manager"). A name that fails a rule is
-accepted after that warning if the user keeps it (MN-Q4). Whether a typed name
-is also ranked on synthetic voices, as pool names are, is
-[MN-Q16](#manager-name-open-questions).
+accepted after that warning if the user keeps it (MN-Q4). A typed name gets
+the vetting-rule warning and the say-it check only: it is not ranked on
+synthetic voices as pool names are (MN-Q16, decided 2026-11-04 by Zahary
+Karadjov).
 
 <a id="the-say-it-check"></a>
 
@@ -1006,7 +1041,9 @@ as above. The voice profile is a sealed vault object, not a configuration value.
 
 ### Decisions
 
-Each answer was approved 2026-11-03 by Zahary Karadjov.
+MN-Q1 to MN-Q13 were approved 2026-11-03 by Zahary Karadjov. MN-Q14 to
+MN-Q17, raised on 2026-11-04 while carrying those out, were decided 2026-11-04
+by Zahary Karadjov.
 
 - **MN-Q1:** the wake phrase is `{name}, …`, as the prototypes measured it.
   `leader_suffix` is empty by default.
@@ -1034,45 +1071,21 @@ Each answer was approved 2026-11-03 by Zahary Karadjov.
   brain receives.
 - **MN-Q12:** verifying that the speaker is the one enrolled user is not the
   excluded "speaker identification". Voice enrollment and stage 4 stay.
-- MN-Q10, MN-Q11 and MN-Q13 are recorded in
+- **MN-Q14:** `ModeUnavailable` gains `NoManagerName`, rendered "Name your
+  Manager first", reported for `AlwaysOnVoice` while no workspace has a name.
+  The tray item then reads "Listen for your Manager's name", is disabled, and
+  opens the naming step when clicked
+  ([Before a name is chosen](#before-a-name-is-chosen)). The `ResidentMode` API
+  change is approved.
+- **MN-Q16:** a name the user types is not ranked on synthetic voices. It gets
+  the vetting-rule warning and the say-it check only.
+- **MN-Q17:** onboarding suggests all 20 admitted names now, 10 of which lack
+  the real-recording check. Before onboarding ships, the pool is grown and
+  re-ranked with real recordings
+  ([What is suggested now](#the-pool-before-onboarding-ships)). This no longer
+  blocks VMP-M9.
+- MN-Q10, MN-Q11, MN-Q13 and MN-Q15 are recorded in
   [User-Onboarding.md → Decisions for this step](User-Onboarding.md#manager-name-onboarding-decisions).
-
-<a id="manager-name-open-questions"></a>
-
-### Open questions
-
-Raised on 2026-11-04 while carrying out the decisions above.
-
-- **Decision Needed (MN-Q14):** How does `ModeStatus` report that always-on
-  cannot be switched on because no workspace has a Manager name: a new
-  `ModeUnavailable` variant (for example `NoManagerName`, rendered "Name your
-  Manager first"), or an existing one? The behaviour is settled
-  ([Before a name is chosen](#before-a-name-is-chosen)); only the API
-  representation is not, and adding a variant is a change to the
-  `ResidentMode` API that needs approval. The same question covers what the
-  tray item `Listen for "<leader>"`
-  ([Slint-Tier1-Launcher-PRD.md → Always-On Leader Keyword](Slint-Tier1-Launcher-PRD.md#always-on-leader-keyword))
-  shows while there is no name: its label needs one, and no name may be
-  filled in for it.
-- **Decision Needed (MN-Q15):** What does onboarding without a person to answer
-  (`ah onboard --non-interactive` or `--defaults`) do with the naming step,
-  which cannot be skipped and has no default? The options are to require a
-  name on the command line (a new `--manager-name <NAME>` option), to fail, or to
-  finish every other step and leave this one to the next interactive run (the
-  offer of [MN-Q11](User-Onboarding.md#manager-name-onboarding-decisions)).
-- **Decision Needed (MN-Q16):** Is a name the user types also ranked on
-  synthetic voices, as pool names are? The MN-Q4 answer covers only what
-  happens when it fails a rule. Ranking one name takes macOS `say` voices and
-  Whisper large-v3-turbo; its time for one name was not measured.
-- **Decision Needed (MN-Q17):** May a name that met the bar on other names'
-  clips but was never ranked against a real person's recordings be
-  suggested? Ten of the 20 admitted names are such names, and the pool's three
-  sets of runs were never measured against each other's clips (rule 5). The
-  pool admits them under the bar as approved, which says "no false alarm"
-  without naming the recordings. The options are to suggest them as they are,
-  to hold them back until a whole-pool re-rank with real recordings (the pool
-  would then have 10 names), or to require that re-rank before onboarding
-  ships. The re-rank's command is in `name-selection.md` → "Growing the pool".
 
 ## Transcription Pipeline
 

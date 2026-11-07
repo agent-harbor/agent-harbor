@@ -188,7 +188,23 @@ mod macos {
             // `deny mach-lookup` hardening blocks macOS DNS resolution unless the
             // resolver service remains reachable. Keep this tied to explicit
             // network enablement so network-isolated profiles stay fully offline.
-            self.allow_mach_lookup_names.push("com.apple.mDNSResponder".to_string());
+            self.allow_mach_lookup_names.extend(
+                [
+                    "com.apple.mDNSResponder",
+                    // Security.framework evaluates TLS chains through trustd, rather than
+                    // only reading a CA bundle. The system daemon and per-user agent
+                    // use different bootstrap names (e.g. launchd CI versus GUI sessions).
+                    // SecurityServer/ocspd support keychain certificates and revocation.
+                    // Keep these exact names network-gated; never allow generic Mach IPC.
+                    // See Chromium's TLS allowances:
+                    // https://chromium.googlesource.com/chromium/src/+/main/sandbox/policy/mac/network.sb
+                    "com.apple.trustd",
+                    "com.apple.trustd.agent",
+                    "com.apple.SecurityServer",
+                    "com.apple.ocspd",
+                ]
+                .map(str::to_string),
+            );
             self
         }
 

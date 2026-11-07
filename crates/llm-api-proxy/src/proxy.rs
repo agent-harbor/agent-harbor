@@ -274,6 +274,190 @@ fn headers_with_credential(
     headers
 }
 
+/// The code the base-URL proxy refuses a subscription request with when the
+/// session lacks the cloaking permission
+/// (`specs/3rd-Party-Agents/Credential-Switching.md` § Configuration flags
+/// (ACS-M2), decision Q3). `ah agent start` refuses such a launch with the
+/// same code before the agent starts.
+pub const LLM_PROXY_CLOAKING_DISABLED: &str = "llm_proxy_cloaking_disabled";
+
+/// Whether `name` is a header of the client's connection to the proxy or of
+/// its body's framing, which never describes the request to the provider:
+/// the hop-by-hop headers of RFC 9110 § 7.6.1
+/// (<https://www.rfc-editor.org/rfc/rfc9110#section-7.6.1>), `host`, the
+/// WebSocket handshake (RFC 6455 § 4.1), the body's `content-length` and
+/// `content-type` (the proxy sets its own for the body it sends), and
+/// `accept-encoding`: forwarding the client's would make the proxy's HTTP
+/// client stop decoding the answer, which the proxy then reads as text.
+pub fn is_connection_or_framing_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    matches!(
+        name.as_str(),
+        "host"
+            | "connection"
+            | "keep-alive"
+            | "te"
+            | "trailer"
+            | "trailers"
+            | "transfer-encoding"
+            | "upgrade"
+            | "expect"
+            | "content-length"
+            | "content-type"
+            | "content-encoding"
+            | "accept-encoding"
+    ) || name.starts_with("proxy-")
+        || name.starts_with("sec-websocket-")
+}
+
+/// Whether `name` is an account the agent claims or a session it carries
+/// that is not the proxy's to send on: the OpenAI account, organization and
+/// project (`chatgpt-account-id`, `openai-organization`, `openai-project`;
+/// <https://platform.openai.com/docs/api-reference/authentication>) and
+/// `cookie`. The proxy sends its own account's credential, so the agent's
+/// claims would describe another account beside it.
+fn is_agent_account_claim(name: &str) -> bool {
+    [
+        "chatgpt-account-id",
+        "openai-organization",
+        "openai-project",
+        "cookie",
+    ]
+    .iter()
+    .any(|claim| claim.eq_ignore_ascii_case(name))
+}
+
+/// Whether `name` is one of the proxy's own control headers (`x-ah-*`,
+/// `x-scenario-*`), which scenario playback and the proxy's handlers set and
+/// read internally and which describe nothing to a provider or a backend.
+pub fn is_proxy_control_header(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.starts_with("x-ah-") || name.starts_with("x-scenario-")
+}
+
+/// Whether two wire formats are the same API, so that a request in the one
+/// is the agent's own request to a provider of the other. OpenAI's Chat
+/// Completions and Responses APIs are one provider API family.
+fn same_wire_family(left: ApiFormat, right: ApiFormat) -> bool {
+    matches!(
+        (left, right),
+        (ApiFormat::Anthropic, ApiFormat::Anthropic)
+            | (
+                ApiFormat::OpenAI | ApiFormat::OpenAIResponses,
+                ApiFormat::OpenAI | ApiFormat::OpenAIResponses,
+            )
+    )
+}
+
+/// The agent's own request headers that the base-URL proxy forwards to
+/// `provider` (decision Q6; review row 10 of
+/// `specs/3rd-Party-Agents/Credential-Substitution-Review.md`).
+///
+/// The proxy replaces only the credential, so it drops what is the agent's
+/// credential or account here (its key is the session key, and the account
+/// it claims is not the one the proxy sends): every account-bound header
+/// ([`is_account_bound_header`]) and every account claim
+/// ([`is_agent_account_claim`]). It drops the connection's and the body's
+/// own headers ([`is_connection_or_framing_header`]) and the proxy's own
+/// control headers ([`is_proxy_control_header`]).
+///
+/// Nothing is forwarded when the request is not the agent's own for this
+/// provider: a different wire format (the proxy then sends a request the
+/// agent did not shape), or a credential the proxy sends by its own path
+/// (a subscription login is cloaked, a browser backend has no HTTP request).
+fn forwardable_client_headers(
+    client_headers: &HashMap<String, String>,
+    client_format: ApiFormat,
+    provider: &ProviderInfo,
+) -> Vec<(String, String)> {
+    if !same_wire_family(client_format, provider.api_format)
+        || !matches!(provider.auth_mode, AuthMode::ApiKey | AuthMode::BearerToken)
+    {
+        return Vec::new();
+    }
+    let mut forwarded: Vec<(String, String)> = client_headers
+        .iter()
+        .filter(|(name, _)| {
+            !is_account_bound_header(name)
+                && !is_agent_account_claim(name)
+                && !is_connection_or_framing_header(name)
+                && !is_proxy_control_header(name)
+        })
+        .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
+        .collect();
+    // A stable order, so the same request is sent the same way each time.
+    forwarded.sort();
+    forwarded
+}
+
+/// The headers of a request to `provider`: the agent's forwarded headers,
+/// then the provider's configured headers over them, then `credential` over
+/// both. A later layer **replaces** a same-named header of an earlier one,
+/// so the request carries exactly one credential, the account's, and the
+/// configured headers win over the agent's (decision Q6). A header that is
+/// not a valid HTTP header is skipped.
+fn outbound_provider_headers(
+    provider: &ProviderInfo,
+    credential: Option<(&str, String)>,
+) -> reqwest::header::HeaderMap {
+    use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+
+    fn parse(name: &str, value: &str) -> Option<(HeaderName, HeaderValue)> {
+        Some((
+            HeaderName::from_bytes(name.as_bytes()).ok()?,
+            HeaderValue::from_str(value).ok()?,
+        ))
+    }
+
+    let mut headers = HeaderMap::new();
+    for (name, value) in &provider.client_headers {
+        if let Some((name, value)) = parse(name, value) {
+            headers.append(name, value);
+        }
+    }
+    for (name, value) in &provider.headers {
+        if let Some((name, value)) = parse(name, value) {
+            headers.insert(name, value);
+        }
+    }
+    if let Some((name, value)) = credential {
+        if let Some((name, value)) = parse(name, &value) {
+            headers.insert(name, value);
+        }
+    }
+    headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    headers
+}
+
+/// The proxy's answer to a subscription request of a session without the
+/// cloaking permission: `403` with [`LLM_PROXY_CLOAKING_DISABLED`], in the
+/// client's own error shape, so the agent reports it instead of retrying.
+/// It names no credential.
+fn cloaking_disabled_response(provider: &ProviderInfo, client_format: ApiFormat) -> ProxyResponse {
+    let message = format!(
+        "{LLM_PROXY_CLOAKING_DISABLED}: provider {} is configured with a subscription login, \
+         which this proxy can send only by making the request look like another client \
+         (cloaking), and the session does not allow cloaking",
+        provider.name
+    );
+    let payload = match client_format {
+        ApiFormat::Anthropic => serde_json::json!({
+            "type": "error",
+            "error": {"type": "permission_error", "message": message}
+        }),
+        ApiFormat::OpenAI | ApiFormat::OpenAIResponses => serde_json::json!({
+            "error": {
+                "message": message,
+                "type": "permission_error",
+                "code": LLM_PROXY_CLOAKING_DISABLED
+            }
+        }),
+    };
+    let mut headers = HashMap::new();
+    headers.insert("content-type".to_string(), "application/json".to_string());
+    ProxyResponse::with_defaults(403, payload, headers, None)
+}
+
 fn provider_with_credential_set(
     provider: &ProviderInfo,
     credential: &CredentialSet,
@@ -323,6 +507,13 @@ pub struct ProviderDefinition {
     /// extracts `Authorization: Bearer` from configured credential headers.
     #[serde(default)]
     pub auth_mode: AuthMode,
+    /// Whether the session may send an `OAuthSubscription` credential under
+    /// the forged client identity of [`crate::subscription_mode`]
+    /// (cloaking; `specs/3rd-Party-Agents/Credential-Switching.md`
+    /// § Configuration flags (ACS-M2), decision Q3). Absent, the proxy
+    /// refuses such a request with `llm_proxy_cloaking_disabled`.
+    #[serde(default)]
+    pub cloaking: bool,
     /// Browser backend configuration (required when auth_mode is BrowserBackend).
     #[serde(default)]
     pub browser_backend: Option<BrowserBackendConfig>,
@@ -1282,6 +1473,7 @@ impl SessionManager {
                 rate_limit_rpm: None,
                 timeout_seconds: None,
                 auth_mode: provider_def.auth_mode,
+                cloaking: provider_def.cloaking,
                 browser_backend: provider_def.browser_backend,
             };
 
@@ -2918,7 +3110,7 @@ impl LlmApiProxy {
             None
         };
 
-        let provider = if let Some(session_config) = &session_config {
+        let mut provider = if let Some(session_config) = &session_config {
             // Use session-specific routing
             let session_router = DynamicRouter::new_from_session(session_config.clone()).await?;
             session_router.select_provider(request).await?
@@ -2932,6 +3124,26 @@ impl LlmApiProxy {
             base_url = %provider.base_url,
             "Routing request to provider"
         );
+
+        // ACS-M2, decision Q3: a subscription login goes out under a forged
+        // client identity, so only a session with the cloaking permission
+        // may take that path. Refused here, before any send, so neither the
+        // credential switch nor the limit recording sees a request that was
+        // never made.
+        if provider.auth_mode == AuthMode::OAuthSubscription && !provider.cloaking {
+            warn!(
+                request_id = %request.request_id,
+                provider = %provider.name,
+                code = LLM_PROXY_CLOAKING_DISABLED,
+                "Refusing a subscription request: the session does not allow cloaking"
+            );
+            return Ok(cloaking_disabled_response(&provider, request.client_format));
+        }
+        // Decision Q6: the agent's own headers go to the provider, with only
+        // the credential replaced; a credential switch keeps them, since it
+        // re-points only the provider's headers.
+        provider.client_headers =
+            forwardable_client_headers(&request.headers, request.client_format, &provider);
 
         // Convert request format if needed
         let converted_request = self.convert_request_for_provider(request, &provider).await?;
@@ -3031,12 +3243,18 @@ impl LlmApiProxy {
             .timeout(std::time::Duration::from_secs(300));
 
         for (key, value) in &request.headers {
-            match key.as_str() {
-                "host" | "connection" | "content-length" | "transfer-encoding" => continue,
-                _ => {
-                    req_builder = req_builder.header(key.as_str(), value.as_str());
-                }
+            // Not the connection's or the body's own headers (the client's
+            // `accept-encoding` in particular would stop reqwest decoding
+            // the backend's answer), nor an account the agent claims or the
+            // proxy's own control headers. The session key the backend has
+            // always received is kept.
+            if is_connection_or_framing_header(key)
+                || is_agent_account_claim(key)
+                || is_proxy_control_header(key)
+            {
+                continue;
             }
+            req_builder = req_builder.header(key.as_str(), value.as_str());
         }
 
         let result = req_builder.send().await;
@@ -3378,27 +3596,22 @@ impl LlmApiProxy {
             format!("{}/v1/{}", provider.base_url, path_suffix)
         };
 
-        let mut request_builder =
-            self.http_client.post(&url).header("Content-Type", "application/json");
-
-        // Add authentication
-        if let Some(api_key) = &provider.api_key {
-            match provider.api_format {
-                ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
-                    request_builder = request_builder.bearer_auth(api_key);
-                }
-                ApiFormat::Anthropic => {
-                    request_builder = request_builder.header("x-api-key", api_key);
-                }
+        // The agent's headers, the configured ones and the credential, each
+        // replacing a same-named header of the one before, so exactly one
+        // credential is sent (decision Q6).
+        let credential = provider.api_key.as_ref().map(|api_key| match provider.api_format {
+            ApiFormat::OpenAI | ApiFormat::OpenAIResponses => {
+                ("authorization", format!("Bearer {api_key}"))
             }
-        }
-
-        // Add any additional headers
-        for (key, value) in &provider.headers {
-            request_builder = request_builder.header(key, value);
-        }
-
-        let response = request_builder.json(&request).send().await?;
+            ApiFormat::Anthropic => ("x-api-key", api_key.clone()),
+        });
+        let response = self
+            .http_client
+            .post(&url)
+            .headers(outbound_provider_headers(provider, credential))
+            .json(&request)
+            .send()
+            .await?;
 
         let status = response.status();
         let captured_headers = capture_response_headers(response.headers());
@@ -4443,6 +4656,17 @@ impl LlmApiProxy {
         provider: &ProviderInfo,
         mut request: serde_json::Value,
     ) -> Result<ProviderResponse> {
+        // `handle_live_request` refuses such a session before it gets here;
+        // this keeps the forged path closed for any other caller (ACS-M2,
+        // decision Q3).
+        if !provider.cloaking {
+            return Err(Error::Authentication {
+                message: format!(
+                    "{LLM_PROXY_CLOAKING_DISABLED}: provider {} does not allow cloaking",
+                    provider.name
+                ),
+            });
+        }
         let api_key = provider.api_key.as_deref().unwrap_or("");
 
         match provider.api_format {
@@ -4570,21 +4794,19 @@ impl LlmApiProxy {
     ) -> Result<ProviderResponse> {
         let url = format!("{}/chat/completions", provider.base_url);
 
-        let mut request_builder =
-            self.http_client.post(&url).header("Content-Type", "application/json").header(
-                "Authorization",
-                format!(
-                    "Bearer {}",
-                    provider.api_key.as_ref().unwrap_or(&"".to_string())
-                ),
-            );
-
-        // Add OpenRouter-specific headers
-        for (key, value) in &provider.headers {
-            request_builder = request_builder.header(key, value);
-        }
-
-        let response = request_builder.json(&request).send().await?;
+        // As in `send_provider_request`: the agent's headers, then
+        // OpenRouter's configured ones, then the one credential.
+        let credential = (
+            "authorization",
+            format!("Bearer {}", provider.api_key.as_deref().unwrap_or("")),
+        );
+        let response = self
+            .http_client
+            .post(&url)
+            .headers(outbound_provider_headers(provider, Some(credential)))
+            .json(&request)
+            .send()
+            .await?;
 
         let status = response.status();
         let captured_headers = capture_response_headers(response.headers());
@@ -5060,6 +5282,15 @@ pub struct ProviderInfo {
     /// When set to `BearerToken`, leaves routing unchanged and injects an
     /// opaque provider-native bearer credential.
     pub auth_mode: AuthMode,
+    /// Whether an `OAuthSubscription` credential may be sent under the
+    /// forged client identity of [`crate::subscription_mode`] (ACS-M2,
+    /// decision Q3); see [`ProviderDefinition::cloaking`].
+    pub cloaking: bool,
+    /// The agent's own request headers that are forwarded to this provider
+    /// (decision Q6), as [`forwardable_client_headers`] selected them for
+    /// the request being served; empty outside a request. The provider's
+    /// configured headers and the credential are set over them.
+    pub client_headers: Vec<(String, String)>,
     /// Browser backend configuration (when auth_mode is BrowserBackend).
     pub browser_backend: Option<BrowserBackendConfig>,
 }
@@ -6158,6 +6389,7 @@ mod tests {
                 h
             },
             auth_mode: AuthMode::default(),
+            cloaking: false,
             browser_backend: None,
         };
 
@@ -6414,6 +6646,7 @@ mod tests {
                             headers
                         },
                         auth_mode,
+                        cloaking: false,
                         browser_backend: None,
                     },
                     alternate_credentials: vec![CredentialSet {
@@ -6514,6 +6747,7 @@ mod tests {
                             headers
                         },
                         auth_mode: AuthMode::ApiKey,
+                        cloaking: false,
                         browser_backend: None,
                     },
                     alternate_credentials,
@@ -6783,6 +7017,7 @@ mod tests {
                             "Bearer primary-token".to_string(),
                         )]),
                         auth_mode: AuthMode::ApiKey,
+                        cloaking: false,
                         browser_backend: None,
                     },
                     alternate_credentials: Vec::new(),
@@ -7001,6 +7236,7 @@ mod tests {
                             "Bearer primary-token".to_string(),
                         )]),
                         auth_mode: AuthMode::ApiKey,
+                        cloaking: false,
                         browser_backend: None,
                     },
                     alternate_credentials: Vec::new(),

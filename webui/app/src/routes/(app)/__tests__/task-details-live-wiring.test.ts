@@ -144,7 +144,7 @@ describe('Task details live wiring', () => {
       'task-details-file-inspection-errors',
       [
         `route=${routePath}`,
-        `declares_sessionFilesError=${source.includes('const [sessionFilesError')}`,
+        `declares_sessionFilesError=${source.includes('const sessionFilesError = () => sessionFilesData.error')}`,
         `declares_diffError=${source.includes('const [diffError')}`,
         `uses_describeApiError=${source.includes('describeApiError(error')}`,
         `uses_fileInspectionEmptyState=${source.includes('fileInspectionEmptyState(fileInspectionError(), fileInspectionLoading())')}`,
@@ -155,7 +155,9 @@ describe('Task details live wiring', () => {
       ].join('\n'),
     );
 
-    expect(source, `log: ${logPath}`).toContain('const [sessionFilesError');
+    expect(source, `log: ${logPath}`).toContain(
+      'const sessionFilesError = () => sessionFilesData.error',
+    );
     expect(source, `log: ${logPath}`).toContain('const [diffError');
     expect(source, `log: ${logPath}`).toContain('describeApiError(error');
     expect(source, `log: ${logPath}`).toContain('const fileInspectionLoading = createMemo');
@@ -223,15 +225,13 @@ describe('Task details live wiring', () => {
       'task-details-mobile-activity-priority',
       [
         `route=${routePath}`,
-        `scrubber_secondary=${source.includes('class="hidden border-b border-bdr px-3 py-3 sm:block"')}`,
+        `strip_secondary=${source.includes('class="hidden px-0 sm:block"')}`,
         `composer_secondary=${source.includes("'hidden sm:block': centerView() !== 'terminal'")}`,
         `activity_still_flex=${source.includes('class="min-h-0 flex-1"')}`,
       ].join('\n'),
     );
 
-    expect(source, `log: ${logPath}`).toContain(
-      'class="hidden border-b border-bdr px-3 py-3 sm:block"',
-    );
+    expect(source, `log: ${logPath}`).toContain('class="hidden px-0 sm:block"');
     expect(source, `log: ${logPath}`).toContain("'hidden sm:block': centerView() !== 'terminal'");
     expect(source, `log: ${logPath}`).toContain('class="min-h-0 flex-1"');
   });

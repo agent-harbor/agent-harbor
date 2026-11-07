@@ -39,8 +39,27 @@ TESTS_FAILED=0
 # CLI binary
 AH_CLI="$TARGET_ROOT/debug/ah"
 
-# Daemon socket
-DAEMON_SOCKET="${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-$HOME/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock}"
+# Daemon socket: an explicit AH_FS_SNAPSHOTS_DAEMON_SOCKET, else the socket
+# DaemonPaths resolves for this checkout, which is what the daemon binds and
+# what `ah sandbox` pins for its child. daemonctl prints it; `just
+# restart-daemon-dev` builds the debug one, and start-ah-fs-snapshots-daemon.sh
+# asks the same command for the socket it starts the daemon on.
+DAEMON_SOCKET="${AH_FS_SNAPSHOTS_DAEMON_SOCKET:-}"
+if [[ -z "$DAEMON_SOCKET" ]]; then
+  DAEMONCTL=""
+  for candidate in "$TARGET_ROOT/debug/ah-fs-snapshots-daemonctl" "$TARGET_ROOT/release/ah-fs-snapshots-daemonctl"; do
+    if [[ -x "$candidate" ]]; then
+      DAEMONCTL="$candidate"
+      break
+    fi
+  done
+  if [[ -z "$DAEMONCTL" ]]; then
+    echo -e "${RED}ERROR: ah-fs-snapshots-daemonctl not found in $TARGET_ROOT/{debug,release}${NC}"
+    echo "Run: just restart-daemon-dev"
+    exit 1
+  fi
+  DAEMON_SOCKET="$("$DAEMONCTL" print-socket-path)"
+fi
 
 # Helper functions
 run_test_cmd() {

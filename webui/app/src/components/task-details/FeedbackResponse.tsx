@@ -1,6 +1,7 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
+import { Present } from '../../lib/Present';
 import {
   Accessor,
   Component,
@@ -268,7 +269,7 @@ const AnnotatableAttachment: Component<{
       data-attachment-id={key()}
       data-attachment-type={props.attachment.type}
     >
-      <Show
+      <Present
         when={reference()}
         fallback={
           <img
@@ -284,7 +285,7 @@ const AnnotatableAttachment: Component<{
         {frame => (
           <RenderedHtmlFrame src={props.src} title={`Rendered ${label()}`} reference={frame()} />
         )}
-      </Show>
+      </Present>
       <svg
         ref={surface}
         viewBox="0 0 1 1"
@@ -323,13 +324,13 @@ const AnnotatableAttachment: Component<{
             </Show>
           )}
         </For>
-        <Show when={draft()}>{mark => <MarkShape mark={mark()} draft />}</Show>
+        <Present when={draft()}>{mark => <MarkShape mark={mark()} draft />}</Present>
       </svg>
       <For each={entries()}>
         {entry => {
           const mark = entry.annotation.mark;
           return (
-            <Show when={mark.kind === 'pin' ? mark : null}>
+            <Present when={mark.kind === 'pin' ? mark : null}>
               {pin => (
                 <span
                   class="pointer-events-none absolute flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-amber-500 text-[10px] font-bold text-gray-950 shadow"
@@ -339,7 +340,7 @@ const AnnotatableAttachment: Component<{
                   {entry.index + 1}
                 </span>
               )}
-            </Show>
+            </Present>
           );
         }}
       </For>
@@ -457,14 +458,14 @@ const AttachmentList: Component<{
             {/* Presented through the shared viewmodel, which pairs a derived
                 mockup with its disclaimer (the request was checked as a whole
                 before any attachment is rendered). */}
-            <Show when={presentFeedbackAttachment(attachment).disclaimer}>
+            <Present when={presentFeedbackAttachment(attachment).disclaimer}>
               {disclaimer => (
                 <MockupDisclaimerBanner
                   disclaimer={disclaimer()}
                   attachmentId={attachmentAnnotationKey(attachment)}
                 />
               )}
-            </Show>
+            </Present>
             <Show when={attachment.type === 'image' && !props.annotation}>
               <img
                 src={resolveAttachmentSrc(props.contentUrl, attachment.src)}
@@ -474,7 +475,7 @@ const AttachmentList: Component<{
                 class="max-w-full rounded border border-gray-700 bg-gray-950"
               />
             </Show>
-            <Show when={isAnnotatableAttachment(attachment) && props.annotation}>
+            <Present when={isAnnotatableAttachment(attachment) && props.annotation}>
               {annotation => (
                 <AnnotatableAttachment
                   attachment={attachment}
@@ -482,7 +483,7 @@ const AttachmentList: Component<{
                   annotation={annotation()}
                 />
               )}
-            </Show>
+            </Present>
             <Show when={attachment.type === 'video'}>
               <video
                 controls
