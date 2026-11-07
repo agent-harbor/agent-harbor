@@ -21,6 +21,7 @@ Nothing `ah enroll` does is lost:
 | `ah enroll` today ([server.md § ah enroll](server.md#ah-enroll))                        | Planned                                                                                                                                            |
 | --------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `ah enroll install --bootstrap-token[-file]` (unattended, `ah executors mint-token`)    | `ah login --bootstrap-token[-file] <TOKEN>`                                                                                                        |
+| `ah enroll install --api-key-file` (mints its own token; the NixOS `apiKeyFile` option) | `ah login --api-key-file <PATH>` in the unattended form (alone, it stays the OSS sign-in)                                                          |
 | `--identity-provider spiffe\|files\|vault\|exec` and its socket and certificate options | the same options on `ah login`                                                                                                                     |
 | `--fleet-url`                                                                           | `ah login --fleet-url`                                                                                                                             |
 | `--unless-enrolled` (idempotent re-runs; the NixOS `enrollments` option)                | `ah login --unless-enrolled`                                                                                                                       |
@@ -80,6 +81,7 @@ OPTIONS
   --browser                    Force browser-based Authorization Code + PKCE flow
   --device-code                Force OAuth2 device authorization code flow
   --api-key-file <PATH>        Log in to an OSS single-user server by exchanging the API key in this file
+                               (in the unattended form: mint the bootstrap token with it instead)
   --passphrase-file <PATH>     Read vault unlock passphrase from file
   --json                       Emit machine-readable JSON session metadata
 ```
@@ -136,7 +138,7 @@ Signing in is optional. Every Agent Harbor feature that does not inherently requ
 #### Unattended enrollment and enrollment management
 
 ```text
-ah login --bootstrap-token <TOKEN> | --bootstrap-token-file <PATH> | --identity-provider <spiffe|files|vault|exec> [...]
+ah login --bootstrap-token <TOKEN> | --bootstrap-token-file <PATH> | --api-key-file <PATH> | --identity-provider <spiffe|files|vault|exec> [...]
          [--server <NAME|URL>] [--fleet-url <URL>] [--unless-enrolled]
          [--enrollment <NAME>] [--default]
          [--identity-spiffe-socket <PATH>] [--identity-cert <PATH> --identity-key <PATH>]
@@ -165,16 +167,37 @@ The **unattended form** writes an operator enrollment for the hub
 ([Executor-Enrollment.md](../Executor-Enrollment.md) §2.3) and signs nobody
 in: it reads and writes no session, runs no browser or device grant, and
 needs no terminal. Any of `--bootstrap-token`, `--bootstrap-token-file`, the
-`--identity-*` options, `--fleet-url` or `--unless-enrolled` selects it. It
-refuses the sign-in options (`--browser`, `--device-code`, `--no-sync`,
-`--api-key-file`, `--passphrase-file`, `--device-name`, `--unlock`, `--json`),
-and `--enrollment` or `--default` without one of the selecting options is an
-error rather than a sign-in. The options mean what they mean on `ah enroll
+`--identity-*` options, `--fleet-url`, `--unless-enrolled`, `--enrollment` or
+`--default` selects it. It refuses the sign-in options (`--browser`,
+`--device-code`, `--no-sync`, `--passphrase-file`, `--device-name`,
+`--unlock`, `--json`), and `--enrollment` or `--default` without a way to
+obtain the identity (a token option, `--api-key-file`, or one of the other
+selecting options) is an error rather than a sign-in.
+
+`--api-key-file <PATH>` is the one option the two forms share, and the form
+decides what it means. On its own (`ah login --server <URL> --api-key-file
+<PATH>`) it does not select the unattended form: it is the OSS sign-in of
+[§ OSS single-user servers](#oss-single-user-servers-api-key-login),
+unchanged. In the unattended form it is the credential the bootstrap token is
+minted with, exactly as `ah enroll install --api-key-file` does
+([server.md § ah enroll](server.md#ah-enroll), Self-Hosted-Fleet.md §3.2): the
+key (surrounding whitespace trimmed) is sent to the hub only as
+`Authorization: ApiKey <key>` to mint a token for this host's hostname, and
+that token is staged and redeemed as a `--bootstrap-token-file` one would be.
+The mint happens after the `--unless-enrolled` check, so an enrolled host
+makes no mint request; it waits at most 60 s, and a refused or unanswered mint
+fails the command and writes nothing. The minted fleet URL is recorded when
+`--fleet-url` is absent. Neither the key nor the minted token is printed or
+logged. `--api-key-file` with `--bootstrap-token` or `--bootstrap-token-file`
+is refused, and, like a token, it requires the `spiffe` identity provider. A
+promotion that keeps the automatic enrollment's SVID (below) mints nothing.
+
+The options mean what they mean on `ah enroll
 install` ([server.md § ah enroll](server.md#ah-enroll)): the hub is `--server`
 resolved as for a sign-in (a catalog name or a raw URL) and is the origin the
 token is redeemed against; `--fleet-url` is the QUIC gateway dialed with the
 redeemed SVID; `--unless-enrolled` leaves an enrollment of that name that
-already holds an SVID untouched, without reading the token.
+already holds an SVID untouched, without reading (or minting) the token.
 `AH_EXECUTOR_BOOTSTRAP_TOKEN` supplies the token when neither token option is
 given, and only in this form, so an ambient token never turns a person's
 `ah login` into an operator enrollment.

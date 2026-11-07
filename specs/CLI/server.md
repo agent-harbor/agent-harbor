@@ -907,7 +907,8 @@ GLOBAL OPTIONS
 SUBCOMMANDS
   install --remote-server <URL>
           [--fleet-url <URL>]
-          [--bootstrap-token <TOKEN> | --bootstrap-token-file <PATH>]
+          [--bootstrap-token <TOKEN> | --bootstrap-token-file <PATH>
+           | --api-key-file <PATH>]
           [--unless-enrolled]
           [--name <ID>]
           [--identity-provider spiffe|files|vault|exec]
@@ -931,9 +932,34 @@ SUBCOMMANDS
                        (whitespace trimmed) so it never appears in a process
                        listing; mutually exclusive with --bootstrap-token.
 
+                       --api-key-file <PATH> mints the token at install time
+                       instead of taking one: it reads an API key from the file
+                       (whitespace trimmed) and calls
+                       `POST {remote-server}/api/v1/executors/bootstrap-token`
+                       with `Authorization: ApiKey <key>`, as `ah executors
+                       mint-token` does, for executor id = this host's
+                       hostname. The minted token is staged like
+                       --bootstrap-token, and the minted `fleet_url` is used
+                       when --fleet-url is absent. A headless host can thus
+                       hold a long-lived, revocable key rather than a token
+                       that expires within 15 minutes (Self-Hosted-Fleet.md
+                       §3.2). Neither the key nor the token is printed or
+                       logged; a refused or unanswered mint (60 s) fails the
+                       install and writes nothing. With --unless-enrolled, an
+                       enrollment that already holds an SVID makes no mint
+                       request, and neither does a promotion of an `auto` row
+                       that already holds an SVID (Executor-Enrollment.md
+                       §2.4.4). Mutually exclusive with --bootstrap-token and
+                       --bootstrap-token-file; requires
+                       `--identity-provider spiffe`. The unattended form of
+                       `ah login` takes the same flag with the same meaning
+                       (CLI/login.md § Unattended enrollment and enrollment
+                       management).
+
                        --unless-enrolled leaves an enrollment of this name that
                        already holds an SVID untouched (the token is not even
-                       read). Declarative setups run the same install at every
+                       read, nor minted with --api-key-file). Declarative
+                       setups run the same install at every
                        boot with it: the first run enrolls, later runs keep the
                        live identity instead of replacing it with a spent token.
                        The NixOS enrollment-daemon module's `enrollments`
@@ -1031,7 +1057,9 @@ OPTIONS
 ```
 
 `ah executors` is an alias of `ah executor`; both spellings reach this command.
-See `Executor-Enrollment.md` §2.3 for how the minted token is redeemed.
+See `Executor-Enrollment.md` §2.3 for how the minted token is redeemed. A host
+that should mint its own token with an API key, with no catalog entry, uses
+`ah enroll install --api-key-file <PATH>` instead (§ `ah enroll` above).
 
 ### ah servers proxy
 
