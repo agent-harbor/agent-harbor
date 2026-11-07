@@ -5386,13 +5386,14 @@ fn session_list_lines(sessions: &[Session]) -> Vec<String> {
     // The ids of the whole page, so each row's short id is unambiguous among
     // the rows the user sees.
     let listed: Vec<&str> = sessions.iter().map(|session| session.id.as_str()).collect();
+    let form = HandleForm::for_listing(sessions);
     fold_session_list(sessions)
         .into_iter()
         .map(|(depth, session)| {
             format!(
                 "{}{}",
                 "  ".repeat(depth),
-                format_session_list_row(session, &listed)
+                format_session_list_row(session, &listed, form)
             )
         })
         .collect()
@@ -5460,7 +5461,7 @@ fn fold_session_list(sessions: &[Session]) -> Vec<(usize, &Session)> {
 /// the list prints can be typed back into any `ah session` verb; `listed` is
 /// the ids of the same listing, which keeps that short form unambiguous among
 /// the rows shown. `--json` carries the full id.
-fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
+fn format_session_list_row(session: &Session, listed: &[&str], form: HandleForm) -> String {
     format!(
         "{}\t{}{}{}{}{}",
         listed_session_id(&session.id, listed),
@@ -5481,16 +5482,63 @@ fn format_session_list_row(session: &Session, listed: &[&str]) -> String {
         format_awaiting_input(session)
             .map(|phrase| format!("\t{phrase}"))
             .unwrap_or_default(),
-        format_session_identity_columns(session),
+        format_session_identity_columns(session, form),
     )
 }
 
-/// The trailing `ah session list` columns that tell sessions apart: the host
-/// the session runs on (`host: <name>`) when the server names one, then the
-/// operator's `--description`. Both are text another machine supplied, so
-/// they are printed inert.
-fn format_session_identity_columns(session: &Session) -> String {
+/// How a listing writes each session's handle (`specs/Session-Handles.md`
+/// SH-AREQ6): in full, `<qualifier>:<name>`, when the sessions shown are of
+/// more than one scope, and in short, `@<name>`, when they share one — a
+/// short handle is then as unambiguous and is what people type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HandleForm {
+    Full,
+    Short,
+}
+
+impl HandleForm {
+    /// The form for a page of `sessions`: short only when every handle on it
+    /// is in one scope. Judged by the page shown, which is all the scopes
+    /// the reader of this listing can see.
+    fn for_listing(sessions: &[Session]) -> Self {
+        let mut scopes = sessions
+            .iter()
+            .filter_map(|session| session.handle.as_ref())
+            .map(|handle| (handle.scope, handle.qualifier.as_str()));
+        match scopes.next() {
+            Some(first) if scopes.any(|scope| scope != first) => Self::Full,
+            _ => Self::Short,
+        }
+    }
+
+    /// `handle` in this form, marked `(superseded)` when the session no
+    /// longer holds it (SH-AREQ5: it keeps the name in its record).
+    fn show(self, handle: &ah_rest_api_contract::SessionHandleView) -> String {
+        let written = match self {
+            Self::Full => handle.display.clone(),
+            Self::Short => handle.short(),
+        };
+        if handle.superseded {
+            format!("{written} (superseded)")
+        } else {
+            written
+        }
+    }
+}
+
+/// The trailing `ah session list` columns that tell sessions apart: the
+/// session's handle (`name: <handle>`, `specs/Session-Handles.md` SH-AREQ6)
+/// when it has one, the host the session runs on (`host: <name>`) when the
+/// server names one, then the operator's `--description`. All are text
+/// another machine supplied, so they are printed inert.
+fn format_session_identity_columns(session: &Session, form: HandleForm) -> String {
     let mut columns = String::new();
+    if let Some(handle) = session.handle.as_ref() {
+        columns.push_str(&format!(
+            "\tname: {}",
+            crate::session_report::inert_text(&form.show(handle))
+        ));
+    }
     if let Some(host) = session.workspace.host.as_deref().filter(|host| !host.is_empty()) {
         columns.push_str(&format!(
             "\thost: {}",
@@ -5651,6 +5699,15 @@ fn format_awaiting_input(session: &Session) -> Option<&'static str> {
 fn format_session_detail(session: &Session) -> String {
     let mut out = String::new();
     out.push_str(&format!("ID:        {}\n", session.id));
+    // The handle in full (`specs/Session-Handles.md` SH-AREQ6): `show` names
+    // one session, with nothing beside it to say which scope a short handle
+    // would be read in.
+    if let Some(handle) = &session.handle {
+        out.push_str(&format!(
+            "Name:      {}\n",
+            crate::session_report::inert_text(&HandleForm::Full.show(handle))
+        ));
+    }
     out.push_str(&format!("Status:    {}\n", session.status));
     // The daemon restarted and the session's recorder has not reconnected yet
     // (`specs/Live-Upgrades.md` § Display, OD-5).
@@ -6489,6 +6546,7 @@ pub(crate) mod tests {
             head_snapshot: None,
             activity: Default::default(),
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: SessionLinks {
                 self_link: "/api/v1/sessions/demo-repo/feature".to_string(),
@@ -6509,13 +6567,13 @@ pub(crate) mod tests {
     fn session_list_rows_carry_the_reported_outcome() {
         let mut session = sample_session();
         assert!(
-            !format_session_list_row(&session, &[]).contains("outcome"),
+            !format_session_list_row(&session, &[], HandleForm::Short).contains("outcome"),
             "{}",
-            format_session_list_row(&session, &[])
+            format_session_list_row(&session, &[], HandleForm::Short)
         );
         session.activity.reported_outcome = Some("partial".to_string());
         assert_eq!(
-            format_session_list_row(&session, &[]),
+            format_session_list_row(&session, &[], HandleForm::Short),
             "demo-repo/feature\trunning\toutcome: partial\thost: executor-7"
         );
         assert!(format_session_detail(&session).contains("Reported:  outcome partial"));
@@ -6631,7 +6689,7 @@ pub(crate) mod tests {
         }
         assert!(!detail.contains("Repo:"), "{detail}\n{}", log_hint(&log));
         assert_eq!(
-            format_session_list_row(&session, &[]),
+            format_session_list_row(&session, &[], HandleForm::Short),
             "demo-repo/feature\trunning\thost: build-07\tnightly flaky-test triage",
             "{}",
             log_hint(&log)
@@ -6657,6 +6715,88 @@ pub(crate) mod tests {
                 && !detail.contains("Description:"),
             "{detail}\n{}",
             log_hint(&log)
+        );
+    }
+
+    /// SH-AREQ6 (the part that needs no route): `ah session list` writes a
+    /// session's handle as a `name:` column, short (`@<name>`) when the page
+    /// holds one scope and in full (`<qualifier>:<name>`) when it holds
+    /// more, and `ah session show` prints `Name:` in full. A session with no
+    /// handle (a server that predates them) prints neither. The handle
+    /// history `show` is also to print is not here yet: it needs the hub's
+    /// history route (milestone M5).
+    ///
+    /// Fails if either surface drops the handle, prints the short form where
+    /// two scopes would make it ambiguous, or invents one.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn sh_areq6_list_and_show_print_the_name() {
+        let view = |qualifier: &str, name: &str| {
+            ah_rest_api_contract::SessionHandleView::of(
+                &ah_domain_types::session_handle::SessionHandle {
+                    scope: ah_domain_types::session_handle::HandleScopeKind::Host,
+                    qualifier: qualifier.to_string(),
+                    name: ah_domain_types::session_handle::SessionName::parse(name)
+                        .expect("a name"),
+                },
+            )
+        };
+        let mut named = sample_session();
+        named.handle = Some(view("nixos-ci-bare-002", "webui-term-links@agent-upgrades"));
+        let unnamed = sample_session();
+
+        // One scope on the page: the short form.
+        let lines = session_list_lines(std::slice::from_ref(&named));
+        assert!(
+            lines[0].contains("\tname: @webui-term-links@agent-upgrades"),
+            "{lines:?}"
+        );
+        // Two scopes: the full form, for every row.
+        let mut other = sample_session();
+        other.id = "other-session".to_string();
+        other.handle = Some(view("nixos-ci-bare-004", "brisk-otter-42"));
+        let lines = session_list_lines(&[named.clone(), other]);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line
+                    .contains("\tname: nixos-ci-bare-002:webui-term-links@agent-upgrades")),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("\tname: nixos-ci-bare-004:brisk-otter-42")),
+            "{lines:?}"
+        );
+        // No handle, no column and no line.
+        assert!(!session_list_lines(std::slice::from_ref(&unnamed))[0].contains("name:"));
+        assert!(!format_session_detail(&unnamed).contains("Name:"));
+
+        let detail = format_session_detail(&named);
+        assert!(
+            detail.contains("Name:      nixos-ci-bare-002:webui-term-links@agent-upgrades\n"),
+            "{detail}"
+        );
+        // A session that gave its handle up keeps it, marked superseded.
+        let mut superseded = named.clone();
+        if let Some(handle) = superseded.handle.as_mut() {
+            handle.superseded = true;
+        }
+        assert!(
+            format_session_detail(&superseded).contains(
+                "Name:      nixos-ci-bare-002:webui-term-links@agent-upgrades (superseded)\n"
+            ),
+            "{}",
+            format_session_detail(&superseded)
+        );
+        assert!(
+            session_list_lines(std::slice::from_ref(&superseded))[0]
+                .contains("\tname: @webui-term-links@agent-upgrades (superseded)"),
         );
     }
 
@@ -6693,7 +6833,7 @@ pub(crate) mod tests {
         let printed: Vec<String> = sessions
             .iter()
             .map(|session| {
-                let row = format_session_list_row(session, &listed);
+                let row = format_session_list_row(session, &listed, HandleForm::Short);
                 row.split('\t').next().expect("the row has an id column").to_string()
             })
             .collect();
@@ -6776,7 +6916,7 @@ pub(crate) mod tests {
         ] {
             let mut session = sample_session();
             session.status = status.clone();
-            let row = format_session_list_row(&session, &[]);
+            let row = format_session_list_row(&session, &[], HandleForm::Short);
             let listed = row.split('\t').nth(1).expect("the row has a status column");
             let detail = format_session_detail(&session);
             let shown = detail
@@ -6812,7 +6952,7 @@ pub(crate) mod tests {
             session.activity.awaiting_input = true;
             session.activity.awaiting_input_source = Some(source.to_string());
 
-            let row = format_session_list_row(&session, &[]);
+            let row = format_session_list_row(&session, &[], HandleForm::Short);
             let listed = row.split('\t').nth(2).expect("the row has an awaiting-input column");
             assert_eq!(listed, phrase, "{row}");
 
@@ -6845,7 +6985,9 @@ pub(crate) mod tests {
 
         // A session that does not await input says nothing about it in either.
         let session = sample_session();
-        assert!(!format_session_list_row(&session, &[]).contains("awaiting input"));
+        assert!(
+            !format_session_list_row(&session, &[], HandleForm::Short).contains("awaiting input")
+        );
         assert!(!format_session_detail(&session).contains("awaiting input"));
         assert!(!format_session_detail(&session).contains("Awaiting input:"));
     }
@@ -6862,7 +7004,7 @@ pub(crate) mod tests {
         session.status = SessionStatus::Running;
         session.activity.reconnecting = true;
 
-        let row = format_session_list_row(&session, &[]);
+        let row = format_session_list_row(&session, &[], HandleForm::Short);
         let columns: Vec<&str> = row.split('\t').collect();
         assert_eq!(
             columns[1], "running",
@@ -6881,7 +7023,9 @@ pub(crate) mod tests {
         assert!(!detail.contains("stopped"), "{detail}");
 
         session.activity.reconnecting = false;
-        assert!(!format_session_list_row(&session, &[]).contains("reconnecting"));
+        assert!(
+            !format_session_list_row(&session, &[], HandleForm::Short).contains("reconnecting")
+        );
         assert!(!format_session_detail(&session).contains("Recorder:"));
     }
 
@@ -7539,13 +7683,16 @@ pub(crate) mod tests {
         let listed: Vec<&str> = page.iter().map(|session| session.id.as_str()).collect();
         let lines = session_list_lines(&page);
         assert_eq!(lines.len(), page.len(), "{lines:#?}");
-        let row = format_session_list_row(&page[3], &listed);
+        let row = format_session_list_row(&page[3], &listed, HandleForm::Short);
         assert_eq!(
             lines[3],
             format!("    {row}"),
             "the grandchild, two levels deep"
         );
-        assert_eq!(lines[0], format_session_list_row(&page[1], &listed));
+        assert_eq!(
+            lines[0],
+            format_session_list_row(&page[1], &listed, HandleForm::Short)
+        );
         assert_eq!(
             lines[3].split_whitespace().collect::<Vec<_>>(),
             row.split_whitespace().collect::<Vec<_>>()

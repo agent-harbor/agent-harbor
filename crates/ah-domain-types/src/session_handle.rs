@@ -197,12 +197,17 @@ fn is_qualifier_char(ch: char) -> bool {
 /// The qualifier of a `host` scope named `device_name`: the name with every
 /// character [`is_valid_qualifier`] refuses (whitespace, `:`, `/`, `~`, `@`,
 /// control characters) replaced by `-`, or `unknown-device` when nothing is
-/// left. A device name the operator set by hand (`AH_DEVICE_NAME="Work
-/// Mac"`) still yields a qualifier that `<qualifier>:<name>` parses back.
+/// left, folded to lowercase. A device name the operator set by hand
+/// (`AH_DEVICE_NAME="Work Mac"`) still yields a qualifier that
+/// `<qualifier>:<name>` parses back. Host names compare case-insensitively
+/// ([RFC 4343](https://www.rfc-editor.org/rfc/rfc4343)), so a typed
+/// `zaharys-macbook.local:x` names the same scope as the machine's own
+/// `Zaharys-MacBook.local`; resolvers fold a typed qualifier the same way.
 pub fn qualifier_from_device_name(device_name: &str) -> String {
     let mapped: String = device_name
         .trim()
         .chars()
+        .flat_map(char::to_lowercase)
         .map(|ch| if is_qualifier_char(ch) { ch } else { '-' })
         .collect();
     let trimmed = mapped.trim_matches('-');
@@ -565,6 +570,14 @@ mod tests {
         }
         assert!(is_valid_qualifier("nixos-ci-bare-002"));
         assert!(is_valid_qualifier("Zaharys-MacBook.local"));
+        // Host names compare case-insensitively (RFC 4343), so the qualifier
+        // is folded to lowercase and a typed handle matches it.
+        assert_eq!(
+            qualifier_from_device_name("Zaharys-MacBook.local"),
+            "zaharys-macbook.local"
+        );
+        assert_eq!(qualifier_from_device_name(" Work Mac "), "work-mac");
+        assert_eq!(qualifier_from_device_name(" @:/ "), "unknown-device");
         for bad in ["", "a b", "a:b", "a/b", "~", "a@b", "a\tb"] {
             assert!(!is_valid_qualifier(bad), "{bad:?}");
         }

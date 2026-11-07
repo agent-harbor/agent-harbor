@@ -238,6 +238,7 @@ pub(crate) fn hosted_task_session(
             head_snapshot: None,
             activity: Default::default(),
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
@@ -622,6 +623,7 @@ async fn create_executor_startup_anchor_session(
             head_snapshot: None,
             activity: Default::default(),
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),

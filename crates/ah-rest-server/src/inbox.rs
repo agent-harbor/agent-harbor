@@ -581,6 +581,7 @@ fn summary(session: &Session) -> InboxSessionSummary {
         host: session.workspace.host.clone().filter(|host| !host.is_empty()),
         agent: session.agent.agent.software,
         status: session.status.clone(),
+        handle: session.handle.clone(),
         label: String::new(),
     };
     summary.label = summary.label();

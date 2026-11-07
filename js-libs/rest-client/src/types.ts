@@ -1045,11 +1045,52 @@ export interface Session {
    */
   description?: string | undefined;
   /**
+   * The session's handle, the name it is quoted by (specs/Session-Handles.md
+   * SH-AREQ6): `display` is `<qualifier>:<name>`; a child session shows its
+   * parent's handle followed by `.<suffix>`. Absent for a session written
+   * before handles existed, and from an older server.
+   */
+  handle?: SessionHandle | undefined;
+  /**
    * The fields this server does not know because the machine running the
    * session withholds them (`workspace`, `prompt`, `vcs`): a withheld field
    * reads back empty, never as a placeholder. Absent when nothing is withheld.
    */
   withheld?: string[] | undefined;
+}
+
+/**
+ * A session's handle (specs/Session-Handles.md SH-AREQ6). Show `display`
+ * in full when sessions of more than one scope can appear, else `@<name>`.
+ */
+export interface SessionHandle {
+  /** The kind of scope the name is unique in. */
+  scope: 'host' | 'workspace' | 'project' | 'org';
+  /** Which instance of the scope: the device name for `host`. */
+  qualifier: string;
+  /** The name (for a child session, the parent's name and `.<suffix>`). */
+  name: string;
+  /** The full form, `<qualifier>:<name>`. */
+  display: string;
+  /**
+   * The session no longer holds this handle: it moved to another session or
+   * was claimed after the session ended (SH-AREQ5). Absent while it holds it.
+   */
+  superseded?: boolean;
+}
+
+/**
+ * `GET /api/v1/sessions/resolve?ref=` (SH-AREQ7): the session, as
+ * `GET /api/v1/sessions/{id}` shows it, and whether the reference was a
+ * handle the session no longer holds.
+ */
+export type ResolvedSession = Session & { superseded?: boolean };
+
+/** The `409` answer to a session reference that names more than one session. */
+export interface AmbiguousSessionReference {
+  code: 'ambiguous_session_reference';
+  message: string;
+  candidates: { id: string; handle?: SessionHandle }[];
 }
 
 /** A session's user-set priority, most urgent first. */
@@ -1097,9 +1138,12 @@ export interface InboxItem {
     host?: string;
     agent: string;
     status: SessionStatus;
+    /** The session's handle (SH-AREQ6), when it has one. */
+    handle?: SessionHandle;
     /**
-     * How clients name the session, filled by the server: the title (with
-     * the host), else the agent, host and short id. Absent from an older
+     * How clients name the session, filled by the server: its handle with the
+     * title (else the agent) beside it, else the title (with the host), else
+     * the agent, host and short id. Absent from an older
      * server; see `inboxSessionLabel`.
      */
     label?: string;
@@ -1318,6 +1362,14 @@ export interface CreateSessionRequest {
    * session split due to context window limits, not a fork in the DAG.
    */
   continuesFrom?: string;
+  /**
+   * The session's name (`--name`, specs/Session-Handles.md SH-AREQ2), unique
+   * among the live sessions of its scope; without one the session is given a
+   * generated name. A held name is refused with `409` naming its holder.
+   */
+  name?: string;
+  /** Take the name over from the live session holding it (`--replace`). */
+  replace?: boolean;
 }
 
 /**

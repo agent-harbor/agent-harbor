@@ -224,6 +224,37 @@ names the handle as the identifier to quote.
 - **Persistent-Agents.md, CLI/session.md § Planned aliases:** an alias is the
   handle written in short. `--alias` becomes `--name` (D1).
 
+## Implementation status
+
+- **Where handles are stored.** Only SQLite stores claim handles: the
+  daemons and the single-user hubs of home fleets. A PostgreSQL store,
+  hosted or single-user, has the `session_handles` table but leaves it
+  empty until milestone M7 converges the table into the hosted plane's
+  tenant posture. Until then its sessions show no handle, and SH-AREQ1 does
+  not hold for them.
+- **The host qualifier.** A `host` qualifier is the device name, folded to
+  lowercase with every character a qualifier cannot hold replaced by `-`.
+  Host names compare case-insensitively
+  ([RFC 4343](https://www.rfc-editor.org/rfc/rfc4343)). The device name is
+  `AH_DEVICE_NAME` when set, else the host name, read by the process that
+  writes the session's row, which is the same rule AD-AREQ6 uses. A machine
+  whose CLI and daemon see different `AH_DEVICE_NAME` values therefore puts
+  its sessions in two scopes. Keep the variable the same for both, or unset.
+- **Rewritten rows.** A session's row is written many times, so its name is
+  decided by its binding history, not by the write. A row with no binding
+  claims one. A requested name replaces an earlier generated one when the
+  name is free. Nothing else changes a handle, so a superseded session's
+  later writes never take its name back. A generated name is never one that
+  has been bound before in its scope, so a name someone quoted keeps naming
+  the session it named.
+- **Launches that record no session.** `--name` names the session's row,
+  so a launch that writes no row drops it, as it drops `--description`.
+  Examples are `--no-record` with no recorder holding a row, and `ah code`
+  or `ah acp client` outside a recorder.
+- **Launches through `--server`.** The CLI refuses `--name` together with
+  `--server` until milestone M5 carries the name in the task request,
+  instead of dropping the name silently.
+
 ## Decisions
 
 The `agent-upgrades` manager decided these on 2026-11-06, under the

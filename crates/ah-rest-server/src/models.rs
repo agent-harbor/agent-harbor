@@ -1555,6 +1555,7 @@ impl SessionStore for InMemorySessionStore {
                     head_snapshot: None,
                     activity: Default::default(),
                     description: None,
+                    handle: None,
                     withheld: Vec::new(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
@@ -3026,6 +3027,7 @@ impl DatabaseSessionStore {
                 head_snapshot,
                 activity: Default::default(),
                 description: persisted.description.clone(),
+                handle: None,
                 withheld: persisted.withheld.clone(),
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{}", session_id),
@@ -3088,6 +3090,10 @@ impl DatabaseSessionStore {
         if persisted.session.description.is_some() {
             cached.session.description = persisted.session.description;
         }
+        // The handle is the store's (its own table), never the cache's.
+        if persisted.session.handle.is_some() {
+            cached.session.handle = persisted.session.handle;
+        }
         if !persisted.session.withheld.is_empty() {
             cached.session.withheld = persisted.session.withheld;
             cached.session.workspace.host = persisted.session.workspace.host;
@@ -3106,7 +3112,13 @@ impl DatabaseSessionStore {
         };
         let task_store = self.db_task_store(tenant);
         let task_record = task_store.get_by_session(session_id).await?;
-        Ok(Some(Self::record_to_internal_session(record, task_record)))
+        let mut internal = Self::record_to_internal_session(record, task_record);
+        // The handle lives in its own table (Session-Handles.md SH-AREQ6).
+        internal.session.handle =
+            crate::session_handles::handle_views(&self.db, tenant, &[session_id])
+                .await?
+                .remove(session_id);
+        Ok(Some(internal))
     }
 
     async fn refresh_cached_session_from_db(
@@ -3165,6 +3177,14 @@ impl DatabaseSessionStore {
         let cached_sessions = self.sessions.read().await.clone();
         let session_ids = records.iter().map(|record| record.id.clone()).collect::<Vec<_>>();
         let task_records = task_store.list_by_sessions(&session_ids).await?;
+        // Every row's handle in one lookup (Session-Handles.md SH-AREQ6).
+        let handle_tenant = Self::tenant_context_for_optional_tenant_id(org_id)?;
+        let mut handles = crate::session_handles::handle_views(
+            &self.db,
+            &handle_tenant,
+            &session_ids.iter().map(String::as_str).collect::<Vec<_>>(),
+        )
+        .await?;
 
         let mut sessions_map = HashMap::new();
         let mut refreshed_cache = HashMap::new();
@@ -3172,7 +3192,8 @@ impl DatabaseSessionStore {
             let session_id = record.id.clone();
             let task_record = task_records.get(&session_id).cloned();
             let has_launch_params = task_record.is_some();
-            let persisted = Self::record_to_internal_session(record, task_record);
+            let mut persisted = Self::record_to_internal_session(record, task_record);
+            persisted.session.handle = handles.remove(&session_id);
             let cached = cached_sessions.get(&session_id).cloned();
             let was_cached = cached.is_some();
             let mut internal = if let Some(cached) = cached {
@@ -4198,6 +4219,7 @@ impl SessionStore for DatabaseSessionStore {
                         head_snapshot: None,
                         activity: Default::default(),
                         description: None,
+                        handle: None,
                         withheld: Vec::new(),
                         links: SessionLinks {
                             self_link: format!("/api/v1/sessions/{}", session_id),
@@ -7498,6 +7520,7 @@ mod tests {
                 head_snapshot: None,
                 activity: Default::default(),
                 description: None,
+                handle: None,
                 withheld: Vec::new(),
                 links: SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),

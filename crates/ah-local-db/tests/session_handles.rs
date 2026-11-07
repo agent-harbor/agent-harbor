@@ -422,3 +422,260 @@ async fn sh_areq8_rename_moves_the_handle_in_the_store() {
     let names: Vec<&str> = history.iter().map(|b| b.handle.name.as_str()).collect();
     assert_eq!(names, vec!["alpha", "gamma"]);
 }
+
+// Regressions found by the M1/M2 adversarial review.
+
+#[tokio::test]
+async fn sh_areq5_reupsert_of_a_superseded_session_neither_fails_nor_steals() {
+    let mut fx =
+        Fixture::new("sh_areq5_reupsert_of_a_superseded_session_neither_fails_nor_steals").await;
+    let old = fresh_id();
+    let new = fresh_id();
+    // Both launches ask for the window's name with --replace, as `ai`
+    // relaunching in the same tmux window does.
+    fx.insert(&record(
+        &old,
+        "running",
+        config(Some("win@mgr"), true, None),
+    ))
+    .await
+    .unwrap();
+    fx.insert(&record(
+        &new,
+        "running",
+        config(Some("win@mgr"), true, None),
+    ))
+    .await
+    .unwrap();
+    // The old session's row is written again: it ends.
+    fx.insert(&record(
+        &old,
+        "completed",
+        config(Some("win@mgr"), true, None),
+    ))
+    .await
+    .expect("a superseded session's row can still be written");
+    assert_eq!(fx.current_name(&new).await.as_deref(), Some("win@mgr"));
+    assert_eq!(fx.current(&old).await, None);
+    // Without --replace, the old row's write is not refused either.
+    fx.insert(&record(
+        &old,
+        "completed",
+        config(Some("win@mgr"), false, None),
+    ))
+    .await
+    .expect("no refusal on a re-write");
+    let mut conn = fx.db.pool().acquire().await.unwrap();
+    assert_eq!(
+        SessionHandles::history(&mut conn, ORG, &old).await.unwrap().len(),
+        1
+    );
+    assert_eq!(
+        SessionHandles::history(&mut conn, ORG, &new).await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn sh_areq1_requested_name_upgrades_an_earlier_generated_one() {
+    let mut fx = Fixture::new("sh_areq1_requested_name_upgrades_an_earlier_generated_one").await;
+    let id = fresh_id();
+    // A component that knows nothing of the launch writes the row first.
+    fx.insert(&SessionRecord::new(&id, "running", "2026-11-06T08:00:00Z"))
+        .await
+        .unwrap();
+    let generated = fx.current(&id).await.expect("a generated handle");
+    assert!(!generated.requested);
+    // Then the launch's own row, carrying --name.
+    fx.insert(&record(
+        &id,
+        "running",
+        config(Some("late-name"), false, None),
+    ))
+    .await
+    .unwrap();
+    let binding = fx.current(&id).await.expect("handle");
+    assert_eq!(binding.handle.name.as_str(), "late-name");
+    assert!(binding.requested);
+    // A requested name is never replaced by a later write's request.
+    fx.insert(&record(
+        &id,
+        "running",
+        config(Some("other-name"), false, None),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(fx.current_name(&id).await.as_deref(), Some("late-name"));
+}
+
+#[tokio::test]
+async fn sh_areq7_short_handle_prefers_live_holders_and_flags_superseded() {
+    let mut fx =
+        Fixture::new("sh_areq7_short_handle_prefers_live_holders_and_flags_superseded").await;
+    let with_host = |requested: &str, host: &str| {
+        let mut value: serde_json::Value =
+            serde_json::from_str(&config(Some(requested), false, None)).unwrap();
+        value["workspace"]["host"] = serde_json::json!(host);
+        value.to_string()
+    };
+    let live = fresh_id();
+    let ended = fresh_id();
+    fx.insert(&record(&live, "running", with_host("probe", "host-a")))
+        .await
+        .unwrap();
+    fx.insert(&record(&ended, "running", with_host("probe", "host-b")))
+        .await
+        .unwrap();
+    fx.insert(&record(&ended, "completed", with_host("probe", "host-b")))
+        .await
+        .unwrap();
+    let mut conn = fx.db.pool().acquire().await.unwrap();
+    let short = SessionHandles::resolve_short(&mut conn, ORG, &name("probe")).await.unwrap();
+    assert_eq!(short.len(), 1, "only the live holder counts: {short:?}");
+    assert_eq!(short[0].session_id, live);
+    assert!(!short[0].is_superseded());
+    // A full handle whose holder ended resolves to it, flagged superseded.
+    let full = SessionHandles::resolve_full(&mut conn, ORG, "host-b", &name("probe"))
+        .await
+        .unwrap()
+        .expect("resolves");
+    assert_eq!(full.session_id, ended);
+    assert!(full.is_superseded());
+    // With no live holder anywhere, the short handle names the last holder.
+    drop(conn);
+    fx.insert(&record(&live, "completed", with_host("probe", "host-a")))
+        .await
+        .unwrap();
+    let mut conn = fx.db.pool().acquire().await.unwrap();
+    let short = SessionHandles::resolve_short(&mut conn, ORG, &name("probe")).await.unwrap();
+    assert_eq!(short.len(), 1, "{short:?}");
+    assert!(short[0].is_superseded());
+    // Qualifiers match case-insensitively, as host names do.
+    assert!(
+        SessionHandles::resolve_full(&mut conn, ORG, "HOST-A", &name("probe"))
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[tokio::test]
+async fn sh_areq1_dotted_id_without_a_parent_is_not_a_child() {
+    let mut fx = Fixture::new("sh_areq1_dotted_id_without_a_parent_is_not_a_child").await;
+    let id = "imported.session-1".to_string();
+    fx.insert(&record(&id, "running", config(Some("dotted"), false, None)))
+        .await
+        .unwrap();
+    assert_eq!(fx.current_name(&id).await.as_deref(), Some("dotted"));
+}
+
+#[tokio::test]
+async fn sh_areq3_production_entropy_reaches_odd_numbers() {
+    // The generator's number comes from the entropy's low bits; a source
+    // with a fixed bit there (a UUID's version nibble) would halve the
+    // name space.
+    let numbers: std::collections::HashSet<u32> = (0..2_000)
+        .map(|_| {
+            let name = ah_domain_types::session_handle::generated_name(
+                ah_local_db::session_handles::random_entropy(),
+            );
+            name.as_str().rsplit('-').next().unwrap().parse().unwrap()
+        })
+        .collect();
+    assert!(
+        numbers.iter().any(|n| n % 2 == 1),
+        "only even numbers: {numbers:?}"
+    );
+    assert!(numbers.len() > 80, "{} distinct numbers", numbers.len());
+}
+
+#[tokio::test]
+async fn sh_areq3_generated_names_avoid_names_with_history() {
+    let mut fx = Fixture::new("sh_areq3_generated_names_avoid_names_with_history").await;
+    let first = fresh_id();
+    fx.insert(&SessionRecord::new(
+        &first,
+        "running",
+        "2026-11-06T08:00:00Z",
+    ))
+    .await
+    .unwrap();
+    fx.insert(&SessionRecord::new(
+        &first,
+        "completed",
+        "2026-11-06T08:00:00Z",
+    ))
+    .await
+    .unwrap();
+    let quoted = fx.current(&first).await.expect("handle").handle;
+    // A draw that lands on the ended session's name moves on, so a name
+    // already quoted in logs keeps naming the session it named.
+    let target = fresh_id();
+    fx.insert(&SessionRecord::new(
+        &target,
+        "running",
+        "2026-11-06T08:00:00Z",
+    ))
+    .await
+    .unwrap();
+    let mut conn = fx.db.pool().acquire().await.unwrap();
+    sqlx::query("DELETE FROM session_handles WHERE session_id = ?")
+        .bind(&target)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    let quoted_entropy = (0u64..)
+        .find(|e| ah_domain_types::session_handle::generated_name(*e) == quoted.name)
+        .expect("every generated name has an entropy");
+    let mut draws = vec![quoted_entropy + 1, quoted_entropy].into_iter();
+    let mut entropy = move || draws.next_back().unwrap_or(7);
+    let request = HandleRequest {
+        scope: HandleScopeKind::Host,
+        qualifier: quoted.qualifier.clone(),
+        name: None,
+        replace: false,
+        on_conflict: NameConflict::Refuse,
+    };
+    let binding = SessionHandles::claim_on(&mut conn, ORG, &target, &request, &mut entropy)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(binding.handle.name, quoted.name);
+}
+
+#[tokio::test]
+async fn sh_areq8_rename_of_a_superseded_live_session_claims_a_name() {
+    let mut fx = Fixture::new("sh_areq8_rename_of_a_superseded_live_session_claims_a_name").await;
+    let old = fresh_id();
+    let new = fresh_id();
+    fx.insert(&record(
+        &old,
+        "running",
+        config(Some("shared"), false, None),
+    ))
+    .await
+    .unwrap();
+    fx.insert(&record(&new, "running", config(Some("shared"), true, None)))
+        .await
+        .unwrap();
+    let mut conn = fx.db.pool().acquire().await.unwrap();
+    let renamed = SessionHandles::rename_on(&mut conn, ORG, &old, &name("fresh"), false)
+        .await
+        .expect("a live session without a handle can take a new name");
+    assert_eq!(renamed.handle.name.as_str(), "fresh");
+    assert_eq!(renamed.handle.qualifier, HOST);
+    // An ended session cannot be renamed.
+    drop(conn);
+    fx.insert(&record(
+        &old,
+        "completed",
+        config(Some("shared"), false, None),
+    ))
+    .await
+    .unwrap();
+    let mut conn = fx.db.pool().acquire().await.unwrap();
+    let error = SessionHandles::rename_on(&mut conn, ORG, &old, &name("again"), false)
+        .await
+        .expect_err("ended sessions are not renamed");
+    assert!(matches!(error, Error::Conflict(_)), "{error:?}");
+}

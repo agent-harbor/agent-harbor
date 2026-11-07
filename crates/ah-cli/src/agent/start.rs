@@ -7374,8 +7374,13 @@ impl AgentStartArgs {
             branch: self.branch.clone(),
             priority: resolved.level,
             description: self.description.clone(),
+            // `ah agent start` takes no `--name`. A launcher's name travels on
+            // the `LaunchSession` it registers itself
+            // (`crate::agent_launchers::AgentLaunch`), never through these
+            // arguments.
+            name: None,
         };
-        Ok(crate::session_priority::settle_unrecorded_launch_priority(
+        crate::session_priority::settle_unrecorded_launch_priority(
             &resolved,
             self.task_manager_socket.as_deref(),
             launch,
@@ -7383,7 +7388,7 @@ impl AgentStartArgs {
              list, the inbox or `ah session priority` can see; launch with `ah session new`, \
              `ah <agent>` or `ah task` to give the session a priority",
         )
-        .await)
+        .await
     }
 
     // ---------------------------------------------------------------------

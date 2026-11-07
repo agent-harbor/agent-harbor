@@ -167,6 +167,25 @@ fn internal(error: ah_local_db::Error) -> Response {
     ServerError::Database(error).into_response()
 }
 
+/// Whether `error` from writing a registration's row is a concurrent
+/// registration's doing: a unique key it took first, or a name a claim
+/// racing this one holds. The message is read too: `sqlx`'s `Any` driver
+/// does not forward `is_unique_violation` consistently, and SQLite and
+/// PostgreSQL word it differently (as `ah_local_db::branch_workspaces`
+/// notes for the same check).
+fn is_concurrent_write(error: &ah_local_db::Error) -> bool {
+    match error {
+        ah_local_db::Error::Database(sqlx::Error::Database(database)) => {
+            let message = database.message().to_ascii_lowercase();
+            database.is_unique_violation()
+                || message.contains("unique constraint")
+                || message.contains("duplicate key")
+        }
+        ah_local_db::Error::SessionNameHeld { .. } | ah_local_db::Error::Conflict(_) => true,
+        _ => false,
+    }
+}
+
 fn conflict() -> Response {
     (
         StatusCode::CONFLICT,
@@ -324,6 +343,43 @@ fn runtime_config(registration: &DirectSessionRegistration) -> String {
     serde_json::Value::Object(config).to_string()
 }
 
+/// The `runtime_config` of a direct session's first registration: the
+/// identity ([`runtime_config`]) and what the store claims its handle from
+/// (`specs/Session-Handles.md` SH-AREQ5). The name is claimed in the host
+/// scope the registration names; a live session there holding it gives the
+/// session a generated name rather than refusing the registration, unless
+/// the launch passed `--replace` and the registration names its host (one
+/// with none is claimed in this server's own scope, where `replace` is not
+/// honoured). Re-registrations rewrite the identity
+/// only: the store claims a handle once, when the row is first written.
+fn first_runtime_config(registration: &DirectSessionRegistration) -> String {
+    let mut config: serde_json::Value = serde_json::from_str(&runtime_config(registration))
+        .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+    if let serde_json::Value::Object(map) = &mut config {
+        if let Some(name) = registration.name.as_deref() {
+            map.insert(
+                ah_local_db::session_handles::RUNTIME_CONFIG_NAME_KEY.to_string(),
+                json!(name),
+            );
+        }
+        // A registration naming no host is claimed in this server's own host
+        // scope, beside the sessions this server runs itself: there it never
+        // takes a name over, or another machine's session could move the
+        // handle of one of them.
+        if registration.replace && registration.host.is_some() {
+            map.insert(
+                ah_local_db::session_handles::RUNTIME_CONFIG_REPLACE_KEY.to_string(),
+                json!(true),
+            );
+        }
+        map.insert(
+            ah_local_db::session_handles::RUNTIME_CONFIG_CONFLICT_KEY.to_string(),
+            json!("generate"),
+        );
+    }
+    config.to_string()
+}
+
 fn session_record(session_id: &str, registration: &DirectSessionRegistration) -> SessionRecord {
     let started_at = registration.started_at.unwrap_or_else(chrono::Utc::now);
     SessionRecord {
@@ -350,7 +406,7 @@ fn session_record(session_id: &str, registration: &DirectSessionRegistration) ->
         started_at: started_at.to_rfc3339(),
         ended_at: registration.ended_at.map(|at| at.to_rfc3339()),
         agent_config: agent_config(registration, None),
-        runtime_config: Some(runtime_config(registration)),
+        runtime_config: Some(first_runtime_config(registration)),
         parent_session_ids: None,
         continues_from: None,
         forked_from_session_id: None,
@@ -449,8 +505,13 @@ pub async fn register_direct_session(
                 )
                 .await
                 .map_err(internal)?,
-                // A concurrent registration wrote the row first.
-                Err(_) => false,
+                // A concurrent registration wrote the row first: read back
+                // below. Any other failure (the store, or the handle claim
+                // written with the row) is the server's, answered `500`,
+                // never a `409` telling the daemon the id is another
+                // machine's.
+                Err(error) if is_concurrent_write(&error) => false,
+                Err(error) => return Err(internal(error)),
             };
             if !inserted {
                 drop(tx);
@@ -461,7 +522,7 @@ pub async fn register_direct_session(
                     Some(row) if row.origin_device_id == origin => {
                         update_registered(&state, &tenant_ctx, &session_id, &origin, &registration)
                             .await?;
-                        Ok(registered(StatusCode::OK, &session_id, &origin))
+                        registered(&state, &tenant_ctx, StatusCode::OK, &session_id, &origin).await
                     }
                     Some(row) => {
                         log_refused(
@@ -510,18 +571,31 @@ pub async fn register_direct_session(
     } else {
         StatusCode::OK
     };
-    Ok(registered(status, &session_id, &origin))
+    registered(&state, &tenant_ctx, status, &session_id, &origin).await
 }
 
-fn registered(status: StatusCode, session_id: &str, origin: &str) -> Response {
-    (
+/// The answer of a registration, with the handle this server gave the
+/// session (`specs/Session-Handles.md` SH-AREQ5), which the daemon adopts.
+async fn registered(
+    state: &AppState,
+    tenant: &TenantContext,
+    status: StatusCode,
+    session_id: &str,
+    origin: &str,
+) -> Result<Response, Response> {
+    let handle = crate::session_handles::handle_views(&state.db, tenant, &[session_id])
+        .await
+        .map_err(internal)?
+        .remove(session_id);
+    Ok((
         status,
         Json(DirectSessionRegistered {
             session_id: session_id.to_string(),
             origin: origin.to_string(),
+            handle,
         }),
     )
-        .into_response()
+        .into_response())
 }
 
 /// Apply a re-registration: the origin's status, times and identity (agent

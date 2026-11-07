@@ -324,6 +324,28 @@ pub(crate) async fn caller_may_address_session(
     }
 }
 
+/// The candidates of an ambiguous session reference that the caller may
+/// address ([`caller_may_address_session`]), in their order: what the
+/// resolve route and an ambiguous `{id}` both decide on (Session-Handles.md
+/// SH-AREQ7), so another team's session is neither listed nor counted.
+async fn visible_candidates(
+    state: &AppState,
+    team_ctx: &ah_local_db::TeamContext,
+    principal: &AuthenticatedTenantPrincipal,
+    request_principal: &RequestPrincipal,
+    candidates: Vec<ah_rest_api_contract::SessionReferenceCandidate>,
+) -> ServerResult<Vec<ah_rest_api_contract::SessionReferenceCandidate>> {
+    let mut visible = Vec::new();
+    for candidate in candidates {
+        if caller_may_address_session(state, team_ctx, principal, request_principal, &candidate.id)
+            .await?
+        {
+            visible.push(candidate);
+        }
+    }
+    Ok(visible)
+}
+
 /// Enforce the selected-team ownership contract before any session handler.
 ///
 /// This lives at the HTTP boundary rather than in selected handlers so native
@@ -414,6 +436,37 @@ pub(crate) async fn session_team_scope_middleware(
         .cloned()
         .unwrap_or_default();
     let request_principal = req.extensions().get::<RequestPrincipal>().cloned().unwrap_or_default();
+    // Session-Handles.md SH-AREQ7: the `{id}` was a reference naming more
+    // than one session (`crate::session_handles::resolve_session_path_reference`
+    // left it unresolved). Decided here, once the caller is authenticated,
+    // among the candidates it may address, as the resolve route decides:
+    // none is not found (under the reference as sent), one is that session,
+    // several are `409` listing them.
+    if let Some(ambiguous) =
+        req.extensions().get::<crate::session_handles::AmbiguousSessionPath>().cloned()
+    {
+        let candidates = ambiguous.candidates.clone();
+        let mut visible = match visible_candidates(
+            &state,
+            &team_ctx,
+            &principal,
+            &request_principal,
+            candidates,
+        )
+        .await
+        {
+            Ok(visible) => visible,
+            Err(error) => return error.into_response(),
+        };
+        return match visible.len() {
+            0 => ServerError::SessionNotFound(ambiguous.reference).into_response(),
+            1 => {
+                let only = visible.remove(0).id;
+                ambiguous.readdress(req, &only).await
+            }
+            _ => crate::session_handles::ambiguous_reference_response(visible),
+        };
+    }
 
     let authorized = match caller_may_address_session(
         &state,
@@ -437,8 +490,14 @@ pub(crate) async fn session_team_scope_middleware(
             "selected team does not own requested session"
         );
         // Fail as not-found so a caller cannot use team selection to enumerate
-        // session ids belonging to another team in the same organization.
-        return ServerError::SessionNotFound(session_id).into_response();
+        // session ids belonging to another team in the same organization. A
+        // handle or prefix the path resolver replaced by this id is named as
+        // sent (SH-AREQ7): the id it resolved to is not the caller's to learn.
+        let shown = req
+            .extensions()
+            .get::<crate::session_handles::SentSessionReference>()
+            .map_or(session_id, |sent| sent.0.clone());
+        return ServerError::SessionNotFound(shown).into_response();
     }
 
     next.run(req).await
@@ -2877,6 +2936,7 @@ fn legacy_internal_session_from_summary(
             head_snapshot: None,
             activity: summary.activity,
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{session_id}"),
@@ -3811,6 +3871,12 @@ pub async fn create_session(
         ));
     }
     validate_create_session_acp_launch_command(&request, state.config.deployment_mode)?;
+    // SH-AREQ2: the refusal names the rule broken, never the name sent.
+    if let Some(name) = request.name.as_deref() {
+        ah_domain_types::session_handle::SessionName::parse(name).map_err(|error| {
+            ServerError::BadRequest(format!("name is not a session name: {error}"))
+        })?;
+    }
     // A hosted deployment places this session on one of the org's own
     // executors and never runs it here (Hosted-Tenant-Isolation.md "Hosted
     // session placement"); one with no executor gateway refuses outright.
@@ -3877,11 +3943,28 @@ pub async fn create_session(
             output,
             sandbox: request.sandbox.clone(),
         };
-        Some(serde_json::to_string(&extended).map_err(|err| {
+        let mut config = serde_json::to_value(&extended).map_err(|err| {
             ServerError::Internal(format!(
                 "failed to serialize runtime configuration for session {session_id}: {err}"
             ))
-        })?)
+        })?;
+        // The name the store claims for the session when its row is written
+        // (Session-Handles.md SH-AREQ5); a held one is refused, as `409`.
+        if let serde_json::Value::Object(map) = &mut config {
+            if let Some(name) = request.name.as_deref() {
+                map.insert(
+                    ah_local_db::session_handles::RUNTIME_CONFIG_NAME_KEY.to_string(),
+                    json!(name),
+                );
+            }
+            if request.replace {
+                map.insert(
+                    ah_local_db::session_handles::RUNTIME_CONFIG_REPLACE_KEY.to_string(),
+                    json!(true),
+                );
+            }
+        }
+        Some(config.to_string())
     };
 
     let mut parent_session_ids = request.parent_session_ids.clone();
@@ -3997,9 +4080,14 @@ pub async fn create_session(
         session_store
             .insert_with_launch_params(&session_record, &task_launch_params)
             .await
-            .map_err(|e| {
-                tracing::error!(error = %e, session_id = %session_id, "Failed to create session");
-                ServerError::Internal(format!("Failed to create session: {}", e))
+            .map_err(|e| match e {
+                // The caller's conflict, naming the session that holds the
+                // name (SH-AREQ5).
+                held @ ah_local_db::Error::SessionNameHeld { .. } => ServerError::Database(held),
+                e => {
+                    tracing::error!(error = %e, session_id = %session_id, "Failed to create session");
+                    ServerError::Internal(format!("Failed to create session: {}", e))
+                }
             })?;
     }
 
@@ -4053,6 +4141,7 @@ pub async fn create_session(
             head_snapshot: None,
             activity: Default::default(),
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),
@@ -4684,6 +4773,77 @@ async fn local_report(database: &FsPath, session_id: &str) -> Option<serde_json:
     serde_json::from_slice(&bytes).ok()
 }
 
+/// `GET /api/v1/sessions/resolve?ref=<reference>` (`specs/Session-Handles.md`
+/// SH-AREQ7): the session a reference names — an exact id, a full handle, a
+/// short handle or an id prefix, tried in that order
+/// ([`crate::session_handles::resolve_reference`]) — as
+/// `GET /api/v1/sessions/{id}` shows it, `superseded` when the reference was
+/// a handle the session no longer holds; `409` with every candidate when it
+/// names more than one; `404` when it names none.
+///
+/// Only sessions the caller may address count: a candidate outside the
+/// selected team is dropped as the `{id}` routes would refuse it
+/// ([`caller_may_address_session`]), so the answer never discloses another
+/// team's session.
+pub async fn resolve_session_reference(
+    Extension(tenant_ctx): Extension<TenantContext>,
+    Extension(team_ctx): Extension<ah_local_db::TeamContext>,
+    principal: Option<Extension<AuthenticatedTenantPrincipal>>,
+    request_principal: Option<Extension<RequestPrincipal>>,
+    State(state): State<AppState>,
+    Query(query): Query<ResolveSessionQuery>,
+) -> ServerResult<Response> {
+    use crate::session_handles::{SessionResolution, resolve_reference};
+    let principal = principal.map(|Extension(principal)| principal).unwrap_or_default();
+    let request_principal =
+        request_principal.map(|Extension(principal)| principal).unwrap_or_default();
+    let may_address = |session_id: String| {
+        let (state, team_ctx, principal, request_principal) =
+            (&state, &team_ctx, &principal, &request_principal);
+        async move {
+            caller_may_address_session(state, team_ctx, principal, request_principal, &session_id)
+                .await
+        }
+    };
+    let resolution = resolve_reference(&state.db, &tenant_ctx, &query.reference)
+        .await
+        .map_err(ServerError::Database)?;
+    let (session_id, superseded) = match resolution {
+        SessionResolution::Found {
+            session_id,
+            superseded,
+        } => (session_id, superseded),
+        SessionResolution::Ambiguous(candidates) => {
+            let mut visible = visible_candidates(
+                &state,
+                &team_ctx,
+                &principal,
+                &request_principal,
+                candidates,
+            )
+            .await?;
+            match visible.len() {
+                0 => return Err(ServerError::SessionNotFound(query.reference)),
+                1 => (visible.remove(0).id, false),
+                _ => {
+                    return Ok(crate::session_handles::ambiguous_reference_response(
+                        visible,
+                    ));
+                }
+            }
+        }
+        // Not in the database: the reference may still be a session this
+        // server holds only in memory, or one of a connected server's
+        // (Self-Hosted-Fleet M15), which `get_session` serves by its id.
+        SessionResolution::NotFound => (query.reference.clone(), false),
+    };
+    if !may_address(session_id.clone()).await? {
+        return Err(ServerError::SessionNotFound(query.reference));
+    }
+    let Json(view) = get_session(Extension(tenant_ctx), State(state), Path(session_id)).await?;
+    Ok(Json(ResolvedSession { view, superseded }).into_response())
+}
+
 /// Get a specific session
 pub async fn get_session(
     Extension(tenant_ctx): Extension<TenantContext>,
@@ -5231,6 +5391,7 @@ async fn create_hosted_session_branch(
             ..Default::default()
         },
         description: None,
+        handle: None,
         withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
@@ -5772,6 +5933,7 @@ async fn create_session_branch_from_request(
             ..Default::default()
         },
         description: None,
+        handle: None,
         withheld: Vec::new(),
         links: SessionLinks {
             self_link: format!("/api/v1/sessions/{}", child_session_id),
@@ -10665,6 +10827,8 @@ mod session_logs_tests {
             parent_session_id: None,
             parent_session_ids: Vec::new(),
             continues_from: None,
+            name: None,
+            replace: false,
         }
     }
 
@@ -15681,6 +15845,7 @@ mod tests {
             head_snapshot: None,
             activity: Default::default(),
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: SessionLinks {
                 self_link: format!("/api/v1/sessions/{id}"),

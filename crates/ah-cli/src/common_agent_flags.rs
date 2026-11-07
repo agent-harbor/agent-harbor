@@ -137,6 +137,16 @@ fn parse_session_description(text: &str) -> Result<String, String> {
         .map_err(|error| format!("invalid --description: {error}"))
 }
 
+/// Parse `--name <NAME>` by the session-name grammar of
+/// `specs/Session-Handles.md` SH-AREQ2
+/// ([`ah_domain_types::session_handle::SessionName::parse`]). The text is never
+/// rewritten, so an invalid name refuses the launch before it starts, naming
+/// the rule it broke.
+fn parse_session_name(text: &str) -> Result<ah_domain_types::session_handle::SessionName, String> {
+    ah_domain_types::session_handle::SessionName::parse(text)
+        .map_err(|error| format!("invalid --name: {error}"))
+}
+
 /// Built-in `--llm-api` aliases → base URL. Local backends first, then the
 /// well-known cloud providers (mirrors the proxy's provider base URLs). User
 /// `[[llm-provider]]` presets take precedence over these.
@@ -543,6 +553,22 @@ pub struct CommonAgentFlags {
     #[arg(long = "description", value_name = "TEXT", value_parser = parse_session_description)]
     pub description: Option<String>,
 
+    /// The session's name, the slug its handle is made of (`<host>:<name>`,
+    /// quoted in short as `@<name>`): unique among the live sessions of its
+    /// scope, and independent of `--description`. 1 to 64 characters,
+    /// starting with `[a-z0-9]` and continuing with `[a-z0-9._-]`, with at
+    /// most one `@` that is neither first nor last; it is never rewritten. A
+    /// name another live session holds is refused, naming that session,
+    /// unless `--replace` is given. Without it the session is given a
+    /// generated name (`brisk-otter-42`).
+    #[arg(long = "name", value_name = "NAME", value_parser = parse_session_name)]
+    pub name: Option<ah_domain_types::session_handle::SessionName>,
+
+    /// Take the `--name` over from the live session holding it. That session
+    /// is not ended; it keeps the name in its record, marked superseded.
+    #[arg(long = "replace", requires = "name")]
+    pub replace: bool,
+
     /// Add an Extra to the effective set for this launch, as
     /// `name[@version][:key=value[,key=value…]]` (the optional inline suffix sets
     /// per-task EX13 option overrides). Repeatable. Resolved AFTER the config
@@ -735,6 +761,17 @@ pub(crate) fn viewer_terminal_available() -> bool {
 }
 
 impl CommonAgentFlags {
+    /// The name this launch asks for (`--name`, with `--replace`), as the
+    /// session row records it; `None` when the session is to be given a
+    /// generated one (`specs/Session-Handles.md` SH-AREQ3).
+    #[must_use]
+    pub fn requested_name(&self) -> Option<crate::run_sessions::RequestedName> {
+        self.name.clone().map(|name| crate::run_sessions::RequestedName {
+            name,
+            replace: self.replace,
+        })
+    }
+
     /// Whether direct-launcher recording should avoid the interactive viewer.
     ///
     /// `has_terminal` is whether this process has a terminal the viewer could
@@ -2470,6 +2507,8 @@ mod tests {
             mcp: McpConvenienceFlags::default(),
             priority: None,
             description: None,
+            name: None,
+            replace: false,
             native_bypass: NativeSandboxBypassFlags::default(),
             allowed_tools: None,
             sandbox_mode: None,
