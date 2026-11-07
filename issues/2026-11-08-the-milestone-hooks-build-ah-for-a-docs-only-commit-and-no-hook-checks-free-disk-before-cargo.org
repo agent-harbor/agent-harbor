@@ -1,0 +1,84 @@
+#+TITLE: The milestone hooks build =ah= for a docs-only commit, and no hook checks free disk before it starts cargo
+
+* Issue
+  :PROPERTIES:
+  :status: open (fix on branch prek-hook-guard)
+  :recorded: 2026-11-08
+  :observed_in: a commit in the manager's =~/ah/dev= checkout on m4 (macOS), reported by the fleet manager; the hook text is as on agents @ 8bb78baaeb2
+  :area: =.pre-commit-config.yaml= (=milestone-lint=, =milestone-status-gate=, =clippy=, =clippy-workspace=), =tests/milestone_hook_target_contract.py=
+  :END:
+
+* Observed
+
+  A =git commit= of a spec-only change ("docs(specs): RLP-AREQ7, track an
+  account its organization refuses ...") ran prek's hook, and the hook ran
+  =cargo build --locked -p ah-cli --bin ah= into
+  =~/.cache/ah/cargo-target/9a6ddaa38a9f7df7=. The comment in the entry says
+  why it builds: "Resolve the binary through CARGO_TARGET_DIR, and always build
+  it".
+
+  m4's free disk went from 11G to 1.2G in about 15 minutes. That nearly filled
+  the host every fleet manager runs on, and left it below Nix's =min-free=.
+  These figures are the manager's measurement on m4; they were not reproduced
+  here (this session is on Linux, and filling a real disk is not a test).
+
+  The cause is in the synced checkout, not only in the report.
+  =milestone-lint= selects =\.(milestones|plan)\.org$=, so a commit that
+  touches a plan or milestone file is by definition a docs commit, and the
+  entry builds the whole =ah-cli= dependency graph (a debug build into a
+  target directory that may be cold) just to lint a text file.
+  =milestone-status-gate= does the same for a single milestone file. Neither
+  looks at the filesystem it is about to write to.
+
+  The other cargo-starting hooks, =clippy= and =clippy-workspace=, share the
+  second half of the defect: =cargo clippy= writes a full check build into the
+  same target directory, and nothing compares free space to a floor first.
+  =scripts/run-test-suite.sh= has such a check (=AH_TEST_MIN_FREE_DISK_GB=,
+  default 20); no hook does.
+
+* Expected
+
+  =docs/contributors/Cargo-Target-Disk-Policy.md= § 1 ("The root is bounded by
+  free space, not by its own size") makes free space on the volume the primary
+  signal, and says a run below the floor must stop rather than fail later on a
+  truncated object file. The hooks do not honour it. No spec decides the
+  floors for hooks, so this is "Not specified. Proposed:":
+
+  - a commit that touches only docs (=specs/=, =docs/=, =milestones/=,
+    =issues/=, =*.md=, =*.org=) builds no =ah= and no other Rust;
+  - a hook about to start a cargo build refuses, with a message that names the
+    path, the free space, the floor and the knob, when the target
+    directory's filesystem holds less than the floor: 15 GiB on Linux, and on
+    macOS Nix's =min-free= (32 GiB) plus what the build needs; the floor is
+    configurable.
+
+* Evidence
+
+  - =.pre-commit-config.yaml=, hook =milestone-lint=: the entry's
+    =cargo build --locked -p ah-cli --bin ah >/dev/null= precedes
+    =exec "$AH_BIN" lint "$@"= with no condition.
+  - =tests/milestone_hook_target_contract.py= pins that shape: it rejects any
+    =if [=, =skip= or =exit 0= in the entry and requires the build to be
+    unconditional. The contract exists to stop a stale =target/debug/ah= from
+    being linted with (a 17-day-old binary was observed), so the fix must keep
+    a stale binary from ever gating, not just remove the build.
+  - CI runs =prek run --all-files= in the =lint= job, where no commit is
+    staged, so "docs-only" has to mean "the staged commit", or CI would lose
+    the milestone gate. =agents= has no CI; the gate that remains for a
+    docs-only commit is the promotion pull request.
+
+* Suggested direction
+
+  One script both hooks run, with the disk check as a library the clippy entry
+  calls too. For a docs-only commit it lints with an already-built =ah= only
+  when that binary is newer than the newest commit that touched anything
+  non-docs, and otherwise says plainly that the lint was deferred to CI. The
+  alternative, never linting on a docs-only commit, is simpler and drops the
+  gate for everybody who has a fresh binary.
+
+* Related
+
+  - =docs/contributors/Cargo-Target-Disk-Policy.md=
+  - =docs/contributors/how-to-fix-pre-commit-issues.md=
+  - The pre-push whole-workspace clippy (about 15 minutes, and pushes lose the
+    race when =agents= moves) is context for this report, not part of it.
