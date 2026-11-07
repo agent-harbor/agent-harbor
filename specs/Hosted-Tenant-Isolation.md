@@ -456,8 +456,11 @@ Four mechanisms keep the catalog at the posture above.
    The gap list may only **shrink**: a listed relation that becomes forced, or
    loses all request access, fails the test until its entry is removed. A new
    unforced tenant relation fails it too. The gap list has been empty since
-   Batch 9. The test also requires each class S relation, which has no tenant
-   column, to be forced with the exact `ah_user_isolation` policy. Each class
+   Batch 9. The test also requires each class S relation, and each class B
+   relation keyed by user alone (`HOSTED_BADGE_RELATIONS` with
+   `HostedBadgeScope::User`), none of which has a tenant column, to be forced
+   with the exact `ah_user_isolation` policy; the class B relations with an
+   `org_id` are enumerated with the tenant-column relations. Each class
    R, S, G and U relation also has its own convergence test in the same file,
    and a boot-refusal test in `crates/ah-rest-server/tests/hosted_rls_boot.rs`
    that mutates the catalog and expects refusal. The class L relations are covered by the ledger and
@@ -496,12 +499,6 @@ These are known and scheduled
   handlers reads `audit_events`; the admin API reads any organization by
   design). A user-keyed audit relation, or an INSERT-only SECURITY DEFINER for
   the personal events, would remove the shared bucket.
-- The catalog guardrail test covers the class B relations with an `org_id` (they are
-  forced with `ah_tenant_isolation`), but, unlike the personal vault, it does not check the
-  two user-keyed badge relations for their `ah_user_isolation` floor; the product boot check
-  does. The platform's hosted test fixture teardown
-  (`test_support::hosted_fixture_role_names`) does not list the badge service role, so a
-  fixture leaves that cluster-global NOLOGIN role behind unless its test drops it.
 - The product boot checks do not yet cover the `start_token_uses` posture, the
   `policy_decision_log` append-only trigger, or column-only grants on every
   relation.

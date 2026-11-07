@@ -3374,15 +3374,9 @@ async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_rol
     let restored_error = restored.as_ref().err().map(ToString::to_string);
     drop(restored);
     log.record(format!("restored boot: {restored_error:?}"));
+    // The release drops the badge role with the fixture's other
+    // cluster-global roles (`test_support::hosted_fixture_role_names`).
     fixture.release().await;
-    // The badge role is cluster-global like the fixture's other roles; the
-    // platform's fixture teardown does not know it, so drop it here.
-    let admin = admin_pool(&admin_url).await;
-    sqlx::raw_sql(&format!("DROP ROLE IF EXISTS {badge_role}"))
-        .execute(&admin)
-        .await
-        .expect("drop the badge role");
-    admin.close().await;
 
     for (table, refused) in &request_refusals {
         let refused = refused
@@ -4559,7 +4553,7 @@ async fn aborted_hosted_rls_fixture_does_not_poison_the_shared_crypto_executor()
     assert!(
         recorded.iter().any(|line| line.starts_with("pre_abort_roles=")
             && aborted_roles.iter().all(|role| line.contains(role))),
-        "the doomed fixture must really have created all seven cluster-global roles; \
+        "the doomed fixture must really have created every cluster-global role; \
          evidence={recorded:?}; log={}",
         log.path.display()
     );
