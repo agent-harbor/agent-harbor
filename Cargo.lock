@@ -2841,6 +2841,7 @@ version = "0.6.16"
 dependencies = [
  "ah-rest-api-contract",
  "anyhow",
+ "chrono",
  "clap",
  "dirs 5.0.1",
  "fs2",
@@ -3433,6 +3434,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tui-textarea",
+ "unicode-width 0.2.0",
  "vt100",
  "winapi",
 ]
