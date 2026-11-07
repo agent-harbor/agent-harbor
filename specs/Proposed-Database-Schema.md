@@ -212,6 +212,16 @@ CREATE TABLE sessions (
     recording_size_bytes BIGINT,            -- Size of recording file
     recording_duration_ms BIGINT,           -- Duration in milliseconds
     recording_status TEXT DEFAULT 'recording', -- recording, finalized, archived
+    -- How the server receives the recording (Fleet-Session-Archive.md §3
+    -- "Session properties"): NULL when it ingests it from the running
+    -- session; the current recording generation (from 1) when only the
+    -- session's origin node uploads it, under recording generations (an
+    -- imported session's). It gates the generation check of append and
+    -- finalize, the QUIC ingest's refusal and the sub-session projection.
+    -- Provenance (origin, native ids) is descriptive and lives in
+    -- imported_sessions; filesystem snapshots are derived from the snapshot
+    -- columns and fs_snapshots, never from how the session was created.
+    recording_generation BIGINT CHECK (recording_generation IS NULL OR recording_generation >= 1),
 
     -- Session branching (Agent Time-Travel)
     parent_session_id TEXT REFERENCES sessions(id), -- If this is a SessionBranch

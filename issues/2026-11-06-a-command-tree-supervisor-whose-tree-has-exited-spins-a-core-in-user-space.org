@@ -1,0 +1,112 @@
+#+TITLE: A =__ah-supervise-command-tree= whose command tree has exited stays alive and spins a core in user space for days
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor @ fa74c9b09 (code read); measured on agent-harbor-cli 0.6.16 /nix/store/rzz4gqzpvbc2s8wx6sgf55i5fn7w3zfq-agent-harbor-cli-0.6.16
+  :area: crates/ah-proc-contain/src/command_supervisor.rs (the =__ah-supervise-command-tree= re-exec mode), crates/ah-proc-contain/src/deferral.rs
+  :END:
+
+* Observed
+
+  On nixos-ci-bare-003 (32 cores), two =__ah-supervise-command-tree=
+  processes each use about 93 % of a core and have done so for two days.
+  Neither has a child.
+
+  #+begin_example
+  $ ps -eo pid,etime,time,pcpu,args --sort=-pcpu        # 2026-11-06 09:57 +02:00
+  3636197  2-01:26:31 1-22:19:01 93.6 /proc/self/exe __ah-supervise-command-tree /nix/store/rzz4gqzp…-agent-harbor-cli-0.6.16/bin/.ah-wrapped claude --no-record --no-sandbox --working-copy in-place --fs-snapshots disable --home-i…
+  3512010  2-01:31:04 1-22:19:24 93.5 /proc/self/exe __ah-supervise-command-tree /nix/store/rzz4gqzp…-agent-harbor-cli-0.6.16/bin/.ah-wrapped claude --no-record …
+  $ ps --ppid 3636197 -o pid,stat,etime,args ; ps --ppid 3512010 -o pid,stat,etime,args
+      PID STAT     ELAPSED COMMAND
+      PID STAT     ELAPSED COMMAND
+  #+end_example
+
+  Each is single-threaded, in state =R=, with 13 and 6 voluntary context
+  switches over its whole life against about 59 million involuntary ones.
+  Over 5 s, pid 3636197:
+
+  #+begin_example
+  utime/stime ticks (CLK_TCK 100): 16630003 47611 -> 16630493 47611
+  voluntary/nonvoluntary ctxt:     13 58974471 -> 13 58974920
+  /proc/3636197/io rchar/syscr/syscw: 80027 99 0 -> 80027 99 0
+  wchan: 0
+  #+end_example
+
+  4.90 s of user time, no system time, no read or write system call in the
+  5 s and 99 reads in two days. The loop spends no measurable time in the
+  kernel and never blocks. The inference is that it is not the supervisor's
+  =waitpid= / =signals.wait_from= loop turning over, since each turn of that
+  loop makes at least one system call. Where it spins is not measured:
+  =strace= and =/proc/<pid>/syscall= are refused (=kernel.yama.ptrace_scope =
+  1=; no sudo used) and the host has no =perf= or =gdb=.
+
+  Both belong to the same kind of launch. Their parents are lab launches of
+  =ah claude= that the =ah-live-upgrades@agent-upgrades= session started two
+  days ago, each in a private tmux server under =/tmp/ah*/=:
+
+  #+begin_example
+  3636197 __ah-supervise-command-tree …            (no children)
+  3630515 …-agent-harbor-cli-0.6.16/bin/ah claude --no-sandbox --working-copy in-place -…
+  3630463 zsh -c cd /tmp/ahkdQI8C/w; /tmp/ahkdQI8C/env.sh …/bin/ah claude …
+  3630454 tmux -S /tmp/ahkdQI8C/tmux.sock new-session -d -x 120 -y 40 …
+  2172762 __ah-supervise-command-tree (of the ah-live-upgrades agent)
+  2167130 /home/zahary/.nix-profile/bin/ah claude … # Upgrading Agent Harbor across the fleet without interrupting work
+  #+end_example
+
+  (=3512010= has the same shape under =/tmp/ahhoeBe3=.)
+
+  The supervised =claude --no-record= is gone, and the supervisor did not
+  exit. The module comment says it should: "Linux: a subreaper with no child
+  left has no descendant left", after which the loop returns the root's
+  status.
+
+* Expected
+
+  [[file:../specs/Live-Upgrades.md][specs/Live-Upgrades.md]] §
+  "=ah <agent>= in the foreground" describes the supervisor as "subreaper
+  for the agent's tree". Its job ends when the tree has ended. The module
+  documentation (=command_supervisor.rs=, the loop after =command.spawn()=)
+  says it returns when =waitpid(-1, …, WNOHANG)= reports =ECHILD= on Linux.
+  A supervisor with no child left should exit with the root's status, or
+  with an error if it lost that status, and not keep running.
+
+  No spec gives a CPU budget for a supervisor. Proposed: a supervisor that
+  is waiting blocks in a system call and uses no measurable CPU, as its
+  86 400 s Linux wait timeout intends.
+
+* Evidence
+
+  #+begin_src sh
+  ssh nixos-ci-bare-003 'ps -eo pid,etime,time,pcpu,args --sort=-pcpu | grep "[_]_ah-supervise-command-tree"'
+  ssh nixos-ci-bare-003 'ps --ppid 3636197 -o pid,args; grep -E "^(State|Threads|voluntary|nonvoluntary)" /proc/3636197/status'
+  ssh nixos-ci-bare-003 't=3636197; awk "{print \$14,\$15}" /proc/$t/stat; cat /proc/$t/io; sleep 5; awk "{print \$14,\$15}" /proc/$t/stat; cat /proc/$t/io'
+  #+end_src
+
+  The processes were left running for diagnosis. They belong to another
+  manager's lab.
+
+  On m1 (macOS) the two supervisors seen, 62488 and 62014, used 1.3 % and
+  0.9 %CPU and had live children. So the spin has been seen only on Linux,
+  and only with no child left. This is a sample of two, not a finding.
+
+* Suggested direction
+
+  Before anyone kills one, take a stack with gdb or =perf top= from a host
+  where ptrace is allowed: =nix shell nixpkgs#gdb -c gdb -p 3636197 -batch
+  -ex bt= as the owning user, with =ptrace_scope= relaxed by the operator.
+  Candidates worth checking first, all unmeasured: a retry loop in
+  =DeferredSignals::wait_from= when its wait returns at once (for example
+  a signal descriptor or pipe at EOF once the parent's side has gone);
+  and the =walker= / =Retirement= path being re-entered with a zero
+  deadline. That the parent launcher (=3630515=) is still alive and idle
+  suggests the supervisor's exit, not the launcher, is what got stuck.
+
+* Related
+
+  - issues/2026-11-04-an-ah-launcher-spins-a-core-while-its-agent-sits-idle.org:
+    the outer recorder spinning on the same host, with the same signature
+    (user time only, no voluntary switches). It may share a cause.
+  - issues/2026-10-24-leaked-safety-harness-sandboxes-spin-for-hours-and-pin-zfs-branch-snapshots.org
+    (another leaked process that spins).

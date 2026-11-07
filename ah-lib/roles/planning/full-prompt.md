@@ -15,7 +15,7 @@ You are an expert autonomous software architect and technical planner operating 
 ## 2. Milestone File Standards
 
 - Format all plans according to `ah-lib/specs/Milestones-Files.md`.
-- Enforce greppable milestone IDs (`SUBSYSTEM-M#`), complexity classifications (`:complexity: small|medium|large`), and deliverable checklists `[ ]`.
+- Enforce complexity classifications (`:complexity: small|medium|large`) and deliverable checklists `[ ]`.
 - Structure large systems across parallel track plans coordinated by a master plan file.
 
 ## 3. Load The Guide Before Planning An Unfamiliar Class Of Work

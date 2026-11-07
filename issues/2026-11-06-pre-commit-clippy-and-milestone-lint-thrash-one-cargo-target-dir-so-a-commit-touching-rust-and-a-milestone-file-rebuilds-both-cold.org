@@ -1,0 +1,77 @@
+#+TITLE: pre-commit clippy and milestone-lint share one CARGO_TARGET_DIR but use different rustc frontends, so a commit touching a .rs AND a .milestones.org rebuilds the workspace cold twice (20-40 min)
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor =agents= (=d1ee957bc1a=), committing on =gpu-server-002= (NixOS) from the Nix dev shell with a warm =CARGO_TARGET_DIR=. A loaded shared host (other fleet workloads competing for CPU) made the absolute times worse, but the thrash is host-independent.
+  :area: pre-commit hooks =.pre-commit-config.yaml= — the =clippy= hook (:537) and the =milestone-lint= hook (:1021/entry :1055), which both build into the inherited =CARGO_TARGET_DIR=
+  :END:
+
+* Observed
+
+  A single commit that staged one Rust file
+  (=crates/ah-fs-snapshots/src/agentharborfs.rs=) **and** one milestone file
+  (=milestones/2026-11-06-AgentHarborFS-Branch-Trial.milestones.org=) took
+  **20-40+ minutes**, dominated by =cargo-clippy= running cold for ~15-19 min —
+  twice, across attempts — even though the Rust change was a few lines and the
+  dependency artifacts were warm in =CARGO_TARGET_DIR=.
+
+  Root cause — two hooks fight over one target directory:
+  - The =clippy= hook (=.pre-commit-config.yaml:650=) runs
+    =cargo clippy --locked $SCOPE --tests --all-targets $FEATURES --no-deps --
+    -D warnings=, and its own comment (:646-649) states =CARGO_TARGET_DIR= is
+    inherited from the dev shell so "these runs share artefacts". =cargo clippy=
+    compiles every **workspace** crate through =clippy-driver= (via
+    =RUSTC_WORKSPACE_WRAPPER=).
+  - The =milestone-lint= hook entry (:1080-1082) runs
+    =cargo build --locked -p ah-cli --bin ah= into the **same**
+    =CARGO_TARGET_DIR=, then =ah lint=. Its comment (:1071) assumes "A no-op
+    incremental build costs ~2s".
+
+  Cargo fingerprints a workspace crate's artifact on the compiler frontend, so
+  the =clippy-driver= build and the plain =rustc= build of the same crate have
+  **different fingerprints**. =ah-cli= pulls in most of the workspace, so
+  =cargo build -p ah-cli= rebuilds (with plain =rustc=) every workspace crate
+  clippy had just built — and then a subsequent =clippy= run rebuilds them all
+  again with the wrapper. When a commit touches both file kinds, both hooks run
+  in the same invocation and each invalidates the other, so the milestone-lint
+  build is **not** the assumed ~2s no-op and clippy re-runs cold. (crates.io
+  dependencies are not run through the workspace wrapper, so they stay shared;
+  it is the workspace crates that churn — and there are many.)
+
+* Expected
+
+  Committing a small Rust change plus a milestone-file edit should cost one warm
+  clippy pass plus a near-no-op =ah= build, not a double cold rebuild of the
+  workspace. The two hooks should not invalidate each other's cached artifacts.
+
+* Suggested direction
+
+  Give the =ah=-for-linting build its **own** target directory so it never
+  shares workspace fingerprints with clippy — e.g. in both the =milestone-lint=
+  and =milestone-status-gate= entries:
+  #+begin_example
+  AH_LINT_TARGET="${CARGO_TARGET_DIR:-target}/ah-lint-bin"
+  CARGO_TARGET_DIR="$AH_LINT_TARGET" cargo build --locked -p ah-cli --bin ah >/dev/null
+  AH_BIN="$AH_LINT_TARGET/debug/ah"
+  #+end_example
+  Then the linter binary stays warm across commits and clippy keeps its own warm
+  workspace artifacts; neither churns the other. (Cost: one extra =ah=-sized
+  target tree on disk — small next to the churn it removes.)
+
+  Alternatives to weigh: build =ah= once per pre-commit run and cache it keyed on
+  the tree, or run the two hooks' cargo invocations under a shared
+  =RUSTC_WORKSPACE_WRAPPER= so their fingerprints match (harder — clippy needs
+  the clippy driver, the plain build must not lint).
+
+  Note the =milestone-lint= comment's "~2s no-op build" claim (:1071) is only
+  true in isolation; update it once the target dirs are separated.
+
+* Cross-references
+  - dotfiles =docs/agentharborfs-dogfood-notes.md= (the trial where this was hit
+    repeatedly while landing milestone M1).
+  - Related hangs already recorded:
+    =issues/2026-11-04-a-commit-hook-hangs-on-a-cargo-chain-orphaned-by-a-killed-hook.org=
+    (a different failure mode of the same clippy hook) and
+    =issues/2026-11-05-cargo-under-the-0.6.16-shim-can-hang-holding-the-target-lock.org=.

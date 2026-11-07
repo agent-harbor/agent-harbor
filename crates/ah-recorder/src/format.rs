@@ -111,6 +111,7 @@ pub fn session_event_kind_tag(event: &ah_rest_api_contract::SessionEvent) -> u8 
         SessionEvent::SessionGitCommitAttributed(_)
         | SessionEvent::SessionPullRequestAttributed(_)
         | SessionEvent::SessionRepoInventorySample(_)
+        | SessionEvent::SessionGitCommitPatchId(_)
         | SessionEvent::SessionDeepResearchCompleted(_) => EVENT_TAG_SESSION_INFO,
     }
 }

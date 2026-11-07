@@ -558,10 +558,16 @@ test.describe('Account limits deep link (AL46)', () => {
     await expectDashboard(page);
   });
 
-  test('the top bar has an Account limits entry that opens the dashboard', async () => {
+  test('the top bar menu has an Account limits entry that opens the dashboard', async () => {
     const page = await launch([]);
     await expect(page).toHaveURL(/^http:\/\/[^/]+\/$/, { timeout: 30_000 });
-    const entry = page.getByRole('navigation', { name: 'Primary' }).getByRole('link', {
+    // b90cd4cd3 (TDP-AREQ6/8) moved every destination into the top bar's
+    // hamburger menu, which sits in the bar beside the Primary navigation;
+    // the bar itself links to no portal page.
+    const bar = page.getByRole('banner');
+    await expect(bar.getByRole('link', { name: 'Account limits' })).toHaveCount(0);
+    await bar.getByRole('button', { name: 'Menu' }).click();
+    const entry = page.getByTestId('nav-hamburger-menu-panel').getByRole('link', {
       name: 'Account limits',
     });
     await expect(entry).toBeVisible();
@@ -573,16 +579,18 @@ test.describe('Account limits deep link (AL46)', () => {
    * AL47 (`specs/WebUI-PRD.md` § "Portal navigation from the home screen",
    * `specs/Agent-Harbor-GUI.md` § App Navigation): the app's home screen
    * reaches every portal page the deployment offers. The mock server reports
-   * local mode, so the "Portal pages" menu lists exactly the local pages, and
-   * each one opens from it.
+   * local mode, so the top bar's menu (the hamburger menu of b90cd4cd3, which
+   * lists every destination) holds exactly the local pages, and each one
+   * opens from it.
    */
-  test('the top bar Portal pages menu lists the local portal pages and opens each', async () => {
+  test('the top bar menu lists the local portal pages and opens each', async () => {
     const page = await launch([]);
     await expect(page).toHaveURL(/^http:\/\/[^/]+\/$/, { timeout: 30_000 });
-    const button = page
-      .getByRole('navigation', { name: 'Primary' })
-      .getByRole('button', { name: 'Portal pages' });
-    const panel = page.getByTestId('nav-portal-menu-panel');
+    const button = page.getByRole('banner').getByRole('button', { name: 'Menu' });
+    const panel = page.getByTestId('nav-hamburger-menu-panel');
+    // The menu opens with the app's own destinations; the portal pages follow
+    // under the "Portal" heading, and that list is what AL47 is about.
+    const portal = panel.getByRole('list', { name: 'Portal' });
     const local: Array<[string, RegExp]> = [
       ['Credentials', /\/portal\/credentials$/],
       ['Account limits', /\/portal\/account-limits$/],
@@ -592,8 +600,8 @@ test.describe('Account limits deep link (AL46)', () => {
     for (const [name, url] of local) {
       await expect(button).toBeVisible({ timeout: 30_000 });
       await button.click();
-      await expect(panel.getByRole('link')).toHaveText(local.map(([entry]) => entry));
-      await panel.getByRole('link', { name, exact: true }).click();
+      await expect(portal.getByRole('link')).toHaveText(local.map(([entry]) => entry));
+      await portal.getByRole('link', { name, exact: true }).click();
       await expect(page).toHaveURL(url, { timeout: 30_000 });
       await backToTasks(page);
     }
@@ -601,7 +609,7 @@ test.describe('Account limits deep link (AL46)', () => {
     // The keyboard opens it too, and Escape closes it on the button.
     await button.focus();
     await page.keyboard.press('ArrowDown');
-    await expect(panel.getByRole('link', { name: 'Credentials' })).toBeFocused();
+    await expect(panel.getByRole('link').first()).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(panel).toHaveCount(0);
     await expect(button).toBeFocused();

@@ -283,7 +283,14 @@ fn replay_recording(replay: ReplayResult, scrollback: usize) -> ServerResult<Rep
     let mut terminal = TerminalState::new_with_scrollback(initial_rows, initial_cols, scrollback);
     let mut moments = Vec::new();
     let mut ordinal = 0usize;
-    for (idx, event) in events.iter().enumerate() {
+    // Only a `Snapshot` needs the terminal (for its line and column), so the
+    // replay stops at the last one: the output after it changes no moment.
+    // A long session with no snapshot at all is then not replayed: its
+    // megabytes of output went through the emulator, with a million lines of
+    // scrollback, only to return an empty list, which is what kept
+    // `ah session view` waiting seconds before its first paint.
+    let replayed = moment_replay_len(&events);
+    for (idx, event) in events[..replayed].iter().enumerate() {
         match event {
             AhrEvent::Data { data, .. } => terminal.process_data(data),
             AhrEvent::Resize { cols, rows, .. } => terminal.resize(*cols, *rows),
@@ -332,6 +339,15 @@ fn replay_recording(replay: ReplayResult, scrollback: usize) -> ServerResult<Rep
         moments,
         scrollback,
     })
+}
+
+/// How many of `events`, from the first, the moment index has to replay: up
+/// to and including the last `Snapshot`, and none when there is no snapshot.
+fn moment_replay_len(events: &[AhrEvent]) -> usize {
+    events
+        .iter()
+        .rposition(|event| matches!(event, AhrEvent::Snapshot(_)))
+        .map_or(0, |last| last + 1)
 }
 
 /// Replay up to a stop point and return the terminal state plus the PTY byte
@@ -1420,5 +1436,163 @@ mod tests {
             "a moment whose line dropped off is not in the grid; {}",
             hint(&log)
         );
+    }
+
+    /// Full-screen redraws as a TUI agent (Claude Code) draws them: each frame
+    /// hides the cursor and rewrites every row of a 197x42 grid by absolute
+    /// cursor addressing, with colour; `frames` of them.
+    fn redraw_frames(frames: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for frame in 0..frames {
+            out.extend_from_slice(b"\x1b[?25l\x1b[H");
+            for row in 1..=42 {
+                out.extend_from_slice(
+                    format!(
+                        "\x1b[{row};1H\x1b[2K\x1b[38;5;{}m\u{2502} frame {frame:06} row {row:02} \u{25cf} working on the task\x1b[0m",
+                        (frame + row) % 256
+                    )
+                    .as_bytes(),
+                );
+            }
+            out.extend_from_slice(b"\x1b[?25h");
+        }
+        out
+    }
+
+    /// `count` lines of agent-like output: colored text, a cursor move up and
+    /// a line erase each, so the emulator does real work per byte.
+    fn busy_output(count: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for line in 0..count {
+            out.extend_from_slice(
+                format!(
+                    "\x1b[1A\x1b[2K\x1b[38;5;{}m● working on step {line}\x1b[0m\r\n",
+                    line % 256
+                )
+                .as_bytes(),
+            );
+        }
+        out
+    }
+
+    #[test]
+    fn the_moment_replay_stops_at_the_last_snapshot() {
+        let data = |ts_ns| AhrEvent::Data {
+            ts_ns,
+            start_byte_off: 0,
+            data: b"x".to_vec(),
+        };
+        assert_eq!(moment_replay_len(&[]), 0);
+        assert_eq!(
+            moment_replay_len(&[data(1), data(2)]),
+            0,
+            "no snapshot: nothing to replay"
+        );
+        let events = [
+            data(1),
+            AhrEvent::Snapshot(AhrSnapshot::new(2).with_pty_byte_offset(1)),
+            data(3),
+            AhrEvent::Snapshot(AhrSnapshot::new(4).with_pty_byte_offset(1)),
+            data(5),
+            data(6),
+        ];
+        assert_eq!(
+            moment_replay_len(&events),
+            4,
+            "through the last snapshot, inclusive"
+        );
+    }
+
+    /// TMUX-AREQ2 (`specs/Terminal-Multiplexers/tmux.md`): the moment index
+    /// of a long recording answers within a fixed bound. The operator's
+    /// report (2026-11-05): `GET .../recording/moments` of a long session
+    /// with no snapshot took 3.3-4.1 s to answer `"moments":[]`, and
+    /// `ah session view` waited for it before its first paint. Measured here
+    /// from the file, as the handler does it: read, decode, index.
+    #[test]
+    fn tmux_areq2_moments_cost_bounded() {
+        use ah_recorder::format::{RecData, RecResize, Record};
+        use ah_recorder::writer::{AhrWriter, WriterConfig};
+
+        // At least 4 MB of full-screen redraws, written in recorder-sized
+        // records, with no snapshot (an interactive Claude session's shape).
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("recording.ahr");
+        let mut writer = AhrWriter::create(&path, WriterConfig::default()).expect("AHR writer");
+        writer
+            .append_record(Record::Resize(RecResize::new(1, 197, 42)))
+            .expect("resize record");
+        let chunk = redraw_frames(2);
+        let mut total = 0u64;
+        let mut ts = 2u64;
+        while total < 4 * 1024 * 1024 {
+            writer
+                .append_record(Record::Data(RecData::new(ts, total, chunk.clone())))
+                .expect("data record");
+            total += chunk.len() as u64;
+            ts += 1;
+        }
+        writer.finalize().expect("finalize AHR");
+
+        let started = std::time::Instant::now();
+        let LocalRecording::Held(rec) = load_recording_from_path(&path).expect("loads") else {
+            panic!("the recording is held");
+        };
+        let index = build_moment_index("s".into(), rec, RedactionPolicy::None);
+        let took = started.elapsed();
+        let log = write_test_log(
+            "tmux-areq2-moments-cost-bounded",
+            &format!("{total} bytes of output, no snapshot: indexed in {took:?}\n"),
+        );
+        assert!(index.moments.is_empty(), "{}", hint(&log));
+        assert_eq!(index.total_bytes, total, "{}", hint(&log));
+        // Replaying the output through the emulator (the old behavior) took
+        // 2.8 s here in a debug build on a loaded host, 3-7 s for the
+        // operator's 4.4 MB session in a release build; reading and decoding
+        // the file takes about 6 ms. The bound leaves a loaded debug-build CI
+        // host room on both sides.
+        assert!(
+            took < std::time::Duration::from_millis(500),
+            "indexing took {took:?}; {}",
+            hint(&log)
+        );
+    }
+
+    /// Stopping at the last snapshot changes no moment: output after it is
+    /// not where any moment stands.
+    #[test]
+    fn output_after_the_last_snapshot_changes_no_moment() {
+        let before = busy_output(50);
+        let anchor = before.len() as u64;
+        let events = |tail: &[u8]| {
+            vec![
+                AhrEvent::Resize {
+                    ts_ns: 1,
+                    cols: 40,
+                    rows: 10,
+                },
+                AhrEvent::Data {
+                    ts_ns: 2,
+                    start_byte_off: 0,
+                    data: before.clone(),
+                },
+                AhrEvent::Snapshot(
+                    AhrSnapshot::new(3).with_pty_byte_offset(anchor).with_label("m".into()),
+                ),
+                AhrEvent::Data {
+                    ts_ns: 4,
+                    start_byte_off: anchor,
+                    data: tail.to_vec(),
+                },
+            ]
+        };
+        let moments = |tail: &[u8]| {
+            let replay = replay_ahr_events(events(tail)).expect("valid replay timeline");
+            replay_recording(replay, 100).expect("replayed recording").moments
+        };
+        let short = moments(b"done\r\n");
+        let long = moments(&busy_output(500));
+        assert_eq!(short.len(), 1);
+        assert_eq!(short, long);
     }
 }

@@ -49,8 +49,9 @@ const SUITE: &str = "live-upgrades-m3";
 const MARKER: &str = "LU-M3-AGENT-MARKER";
 
 /// Variables of the test runner's own environment that would change where the
-/// launch goes: the dev shell's cache locations, an ambient branch context, and
-/// an enclosing agent shell.
+/// launch goes or what its agent's screen shows: the dev shell's cache
+/// locations, an ambient branch context, an enclosing agent shell, and the
+/// wrapper's interposer diagnostics.
 const AMBIENT: &[&str] = &[
     "XDG_CACHE_HOME",
     "CARGO_HOME",
@@ -59,6 +60,14 @@ const AMBIENT: &[&str] = &[
     "RUSTC_WRAPPER",
     "RUSTC_WORKSPACE_WRAPPER",
     "IN_AGENT_SHELL",
+    // The test wrapper turns the hook library's debug output on
+    // (`scripts/run-test-suite.sh`, `scripts/check-test-resource-guard.sh`).
+    // Once the command-trace shim is built beside `ah`, the runner preloads it
+    // into the agent's command tree, and a debug build prints a line per hooked
+    // call of every process the stand-in agent runs onto the agent's screen,
+    // which these tests read: the marker scrolls away. As in
+    // `launch_with_every_account_at_its_limit.rs`.
+    "STACKABLE_HOOKS_LOG",
     "AH_REMOTE_SERVER",
     "AH_REST_BASE_URL",
     "AH_API_BASE_URL",
@@ -495,9 +504,24 @@ fn start_launch(
     log: &mut FailureLog,
 ) -> (String, String, u32) {
     let launch = spawn_pane(keep, &fixture.launch_script());
+    // Keep the launch's window after it exits, so a failed launch's output can
+    // still be read below.
+    tmux_out(
+        keep,
+        &["set-option", "-w", "-t", &launch, "remain-on-exit", "on"],
+    );
     let started = wait_for(Duration::from_secs(60), || {
         read_trimmed(&fixture.session_file).is_some() && read_trimmed(&fixture.pid_file).is_some()
     });
+    if !started {
+        // The launch's own words are the only evidence of why the agent did not
+        // start; keep them in the log before the assertion fails.
+        let output = tmux_out(
+            keep,
+            &["capture-pane", "-p", "-J", "-S", "-", "-t", &launch],
+        );
+        log.note(&format!("launch pane output:\n{output}"));
+    }
     assert!(
         started,
         "the agent never started (see {})",

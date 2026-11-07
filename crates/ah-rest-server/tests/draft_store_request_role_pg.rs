@@ -3965,22 +3965,24 @@ async fn hosted_session_import_uses_signed_request_role_transactions() {
 }
 
 /// Fleet-Session-Archive §3 "Sub-agents and forks" on the hosted platform's
-/// background store: no sub-agent's events are projected into an imported
-/// session's recording, also when the projection is made by the store that
-/// connects as the worker login.
+/// background store: no sub-agent's events are projected into a recording its
+/// origin uploads under recording generations (an imported session's), also
+/// when the projection is made by the store that connects as the worker
+/// login.
 ///
 /// That store (`with_shared_runtime_state_background` over the delivery
 /// worker login, exactly as `real_hosted` dependency construction builds it)
 /// has no tenant transaction context and no grant on the request-signed
-/// `imported_sessions`, which the test first proves. Before the
-/// `sessions.imported` marker it therefore saw every parent as live, and a
-/// live child of an imported parent wrote `SubAgent` frames into the
+/// `imported_sessions`, which the test first proves. Before a property on
+/// `sessions` (the FSA4 `imported` marker, replaced in FSA10 by
+/// `sessions.recording_generation`) it therefore saw every parent as live,
+/// and a live child of an imported parent wrote `SubAgent` frames into the
 /// imported recording.
 ///
 /// * The parent is registered through the production import route on the
-///   request login, which sets its marker in the registration's signed
-///   transaction; the worker reads the marker through its policy on
-///   `sessions`.
+///   request login, which puts it under recording generation 1 in the
+///   registration's signed transaction; the worker reads the generation
+///   through its policy on `sessions`.
 /// * A live child registered under the imported parent pushes an event
 ///   through the background store: the parent's `events.ahr` stays
 ///   byte-identical and its high-water mark is unchanged.
@@ -4076,14 +4078,14 @@ async fn hosted_worker_projection_skips_an_imported_parent() {
         .expect("index")
         .map(|row| row.acknowledged_seq);
 
-    // The marker, as each principal reads it.
-    let markers: Vec<(String, i64)> =
-        sqlx::query_as("SELECT id, imported FROM sessions WHERE id = $1")
+    // The property, as the worker reads it.
+    let generations: Vec<(String, Option<i64>)> =
+        sqlx::query_as("SELECT id, recording_generation FROM sessions WHERE id = $1")
             .bind(&imported_parent)
             .fetch_all(worker_db.pool())
             .await
-            .expect("the worker reads the marker through its sessions policy");
-    assert_eq!(markers, vec![(imported_parent.clone(), 1)]);
+            .expect("the worker reads the generation through its sessions policy");
+    assert_eq!(generations, vec![(imported_parent.clone(), Some(1))]);
 
     // A live child of the imported parent and a live child of a live parent.
     let workspace = tempfile::tempdir().expect("session workspace");
@@ -4111,12 +4113,16 @@ async fn hosted_worker_projection_skips_an_imported_parent() {
         .register_parent_session(&live_parent_child, &live_parent)
         .await
         .expect("register the live parent");
-    let live_marker: i64 = sqlx::query_scalar("SELECT imported FROM sessions WHERE id = $1")
-        .bind(&live_child)
-        .fetch_one(worker_db.pool())
-        .await
-        .expect("a live session's marker");
-    assert_eq!(live_marker, 0, "a live session is not marked");
+    let live_generation: Option<i64> =
+        sqlx::query_scalar("SELECT recording_generation FROM sessions WHERE id = $1")
+            .bind(&live_child)
+            .fetch_one(worker_db.pool())
+            .await
+            .expect("a live session's generation");
+    assert_eq!(
+        live_generation, None,
+        "a live session is not under recording generations"
+    );
 
     // Projected through the background store on the worker login.
     let pushed = background.add_session_event(&live_child, event(2)).await;
@@ -4367,7 +4373,8 @@ async fn hosted_session_index_is_tenant_scoped_under_the_request_role() {
     log.record(format_args!("org A, its marker: {status} {own}"));
     assert_eq!(status, StatusCode::OK, "{own}");
     assert_eq!(ids(&own), vec![session_a.clone()], "{own}");
-    assert_eq!(own["hits"][0]["imported"], true);
+    assert!(own["hits"][0].get("imported").is_none(), "{own}");
+    assert_eq!(own["hits"][0]["has_filesystem_snapshots"], false, "{own}");
     assert_eq!(own["hits"][0]["origin_node"], "exec-a");
     let (status, foreign) = search(org_b.clone(), "HOSTED-INDEX-MARKER-ORCA").await;
     log.record(format_args!("org B, org A's marker: {status} {foreign}"));

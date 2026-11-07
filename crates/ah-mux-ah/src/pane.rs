@@ -859,6 +859,27 @@ impl AhPane {
         self.spawn_process(process, cwd, env)
     }
 
+    /// Replace this pane's process with `command`, in place: the process the
+    /// pane runs, and the tree it still has, is ended ([`Self::kill`]); the
+    /// screen starts empty, the title is cleared, and `command` runs in the
+    /// same pane, at the same size. This is the native multiplexer's respawn
+    /// (`specs/Live-Upgrades.md` § Restart in place, OD-3): how a crashed
+    /// viewer reopens in its own pane. A crashed process has no tree left to
+    /// end: what it forked was reparented when it died. If ending the old
+    /// process fails, the pane is left without a process and the error is
+    /// returned.
+    pub fn respawn(
+        &mut self,
+        command: Option<&str>,
+        cwd: Option<&Path>,
+        env: Option<&[(&str, &str)]>,
+    ) -> Result<(), PaneError> {
+        self.kill()?;
+        self.terminal_state = TerminalState::new(self.rows, self.cols);
+        self.title.clear();
+        self.spawn(command, cwd, env)
+    }
+
     /// Spawn an executable and argument vector directly in this pane.
     ///
     /// Unlike [`Self::spawn`], this method never asks a shell to reinterpret the
@@ -1367,6 +1388,17 @@ impl AhPane {
         ))
     }
 
+    /// Respawn is not supported on this platform: it fails as [`Self::spawn`]
+    /// does.
+    pub fn respawn(
+        &mut self,
+        command: Option<&str>,
+        cwd: Option<&Path>,
+        env: Option<&[(&str, &str)]>,
+    ) -> Result<(), PaneError> {
+        self.spawn(command, cwd, env)
+    }
+
     /// Direct argv spawning is not supported on this platform.
     pub fn spawn_argv(
         &mut self,
@@ -1424,6 +1456,58 @@ mod tests {
     #[cfg(unix)]
     fn test_log_size(log: &std::fs::File) -> u64 {
         log.metadata().map(|metadata| metadata.len()).unwrap_or(0)
+    }
+
+    /// `respawn` replaces the pane's process in place (`specs/Live-Upgrades.md`
+    /// § Restart in place, OD-3): the old process is gone, the new one runs
+    /// the given command in the same pane, and the screen starts empty rather
+    /// than showing what the old process drew.
+    #[cfg(unix)]
+    #[test]
+    fn respawn_replaces_the_process_in_place() {
+        use std::io::Write as _;
+
+        let (mut log, log_path) = process_test_log("respawn_replaces_the_process_in_place");
+        let read_screen = |pane: &mut AhPane, marker: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let _ = pane.read_and_process();
+                let contents = pane.terminal_state().parser().screen().contents();
+                if contents.contains(marker) || Instant::now() >= deadline {
+                    return contents;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        let mut pane = AhPane::new("respawn-pane".to_string(), 80, 24);
+        pane.spawn(Some("echo old-viewer; exec sleep 300"), None, None)
+            .expect("spawn the first process");
+        let first = read_screen(&mut pane, "old-viewer");
+        let old_pid = pane.child_pid().expect("the first process runs");
+        writeln!(log, "first={first:?} pid={old_pid}").expect("write log");
+
+        pane.respawn(Some("echo new-viewer; exec sleep 300"), None, None)
+            .expect("respawn");
+        let second = read_screen(&mut pane, "new-viewer");
+        let new_pid = pane.child_pid().expect("the new process runs");
+        writeln!(
+            log,
+            "second={second:?} pid={new_pid} state={:?}",
+            pane.state()
+        )
+        .expect("write log");
+        let old_gone = nix::sys::signal::kill(old_pid, None).is_err();
+        let _ = pane.kill();
+
+        let hint = format!("log={} ({} bytes)", log_path.display(), test_log_size(&log));
+        assert!(first.contains("old-viewer"), "{hint}");
+        assert_ne!(old_pid, new_pid, "{hint}");
+        assert!(old_gone, "the old process is ended: {hint}");
+        assert!(second.contains("new-viewer"), "{hint}");
+        assert!(
+            !second.contains("old-viewer"),
+            "the screen starts empty: {hint}"
+        );
     }
 
     /// Verifies pane creation with correct initial state

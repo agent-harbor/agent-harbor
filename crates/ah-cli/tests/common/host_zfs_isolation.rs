@@ -40,7 +40,7 @@ pub fn isolated_snapshots_socket() -> String {
             ah_domain_types::get_default_socket_path().to_string_lossy().into_owned()
         });
     assert!(
-        !socket.starts_with(ah_domain_types::LINUX_SYSTEM_SOCKET_DIR),
+        !ah_domain_types::workspace::is_system_wide_snapshots_socket(std::path::Path::new(&socket)),
         "refusing to run: the snapshot daemon socket {socket} is the machine-wide one; run in \
          the development environment (AH_DEV_MODE=1) or set AH_FS_SNAPSHOTS_DAEMON_SOCKET to \
          this checkout's daemon"

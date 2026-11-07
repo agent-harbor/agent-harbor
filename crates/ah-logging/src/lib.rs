@@ -8,6 +8,7 @@
 
 mod file_logging;
 pub mod logging_config;
+mod redacting_writer;
 
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -17,6 +18,7 @@ use tracing_subscriber::{EnvFilter, layer::SubscriberExt, util::SubscriberInitEx
 pub use file_logging::{
     DEFAULT_MAX_LOG_FILE_SIZE_BYTES, DEFAULT_RETAINED_LOG_FILES, FileLoggingConfig,
 };
+pub use redacting_writer::{RedactingMakeWriter, RedactingWriter};
 
 // Re-export clap for convenience when using CliLoggingArgs
 pub use clap;
@@ -638,6 +640,10 @@ where
 {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(default_env_filter_directive(default_level, component)));
+    // Every record is scrubbed of credentials on its way to the writer
+    // (specs/Fleet-Observability.md FOBS-AREQ4), so error text another
+    // process sent cannot leak a token whichever call site logs it.
+    let writer = RedactingMakeWriter::new(writer);
 
     match format {
         LogFormat::Json => {

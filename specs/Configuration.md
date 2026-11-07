@@ -592,6 +592,13 @@ Configuration keys are therefore split into two classes:
     and `deny-urls` — a repository or workspace layer may pause screen
     capture and add deny-list entries, never resume capture or remove an
     entry (see [`[screen-activity]`](#screen-activity-section)).
+  - `[credentials.interventions] cloaking` and `cloaking-risk-acknowledged`
+    — cloaking sends a subscription login under another client's identity,
+    which a provider may answer by restricting the account, so a
+    repository or workspace layer may only turn it off and cannot
+    acknowledge the risk, and a third-party grant pins both off
+    (`third_party_cloaking_forbidden`; see
+    [Credential-Switching.md § Configuration flags (ACS-M2)](3rd-Party-Agents/Credential-Switching.md#configuration-flags-acs-m2)).
   - `[anti_halting.proxy_silence] on_silence` — `investigate` launches an
     agent session that reads a stalled session's evidence and files issues
     into a repository, so a repository or workspace layer may only set
@@ -1046,6 +1053,7 @@ Examples:
 - `enrollment.workspace-roots`: array of strings (absolute paths; default: unset) — the directories an enrolled executor serves hosted session workspaces from: a hosted workspace root, and an `ExecuteAgent` `cwd`, is served only inside one of them, and never when it is, is inside, or contains one of the daemon's own directories ([Executor-Enrollment.md §6.9](Executor-Enrollment.md#69-hosted-workspace-operations), "Workspace roots"). Unset, the executor serves the home of the account its agent sessions run as (`/home/agent` for the built-in account; the user's home for a user's own daemon, whose sessions run as that user; nothing for a service daemon whose sessions' identities are resolved per session: a Windows service, or a Unix one with neither `agent-session-user` nor the `agent` account) and its default agent workspace — never the directory holding every user's home, which on a multi-user executor would let one session's operations reach another user's. An empty array serves only the default agent workspace; a relative entry is logged and ignored. Read from the host's own layers (system, user, environment), never a workspace's. `AH_EXECUTOR_WORKSPACE_ROOTS` (an OS path list) overrides it for the daemon process; the NixOS module's `services.agent-harbor.enrollment-daemon.workspaceRoots` sets that variable for the unit.
 - `ui-default`: string — back-compat alias for `ui`.
 - `terminal-multiplexer`: string — terminal multiplexer (`tmux` etc.). On the TUI root also spelled `multiplexer` (+ `default-multiplexer`).
+- `terminal-local-echo`: `boolean` (default `true`) — WebUI live terminal: draw typed printable characters dim before the agent echoes them, over a link whose measured round trip is slow. Off in read-only views, recorded replays and ended sessions whatever the value. A viewer can also turn it off in the panel for that browser only. Spec: [WebUI-PRD.md § Live Terminal: Predictive Local Echo](WebUI-PRD.md#live-terminal-predictive-local-echo-planned) (LECHO-AREQ2). Delivery to the browser is an open question there.
 - `editor`: string — editor command.
 - `log-level`: string — log level (see also the [Logging keys](#logging-keys)).
 - `service-base-url`: string — WebUI/REST fetch base URL (also `[sharing].share-base-url` fallback).
@@ -1636,6 +1644,44 @@ Instead the CLI validates every layer that sets the key, including layers a high
 one overrides, and refuses to create the session with an error that names the
 layer (for example, `invalid [inbox] default-priority in the repo configuration
 layer: unknown session priority 'critical'`).
+
+### `[upgrades]` Section
+
+What happens to running sessions when a new third-party agent executable is
+installed. The behavior is specified in
+[Live-Upgrades.md § Policy](Live-Upgrades.md#policy).
+
+```toml
+[upgrades]
+agent-policy = "new-sessions"   # new-sessions (default) | eager; the fleet sets eager
+wait-for-background = "0"       # a duration; how long an upgrade at a checkpoint
+                                # waits for background work and watchers
+[upgrades.agents.codex]
+policy = "eager"                # per agent, overriding agent-policy
+```
+
+- `upgrades.agent-policy`, `upgrades.agents.<agent>.policy`: `new-sessions`
+  leaves running sessions on their executable until they end or someone runs
+  `ah upgrade <agent>`; `eager` upgrades each at its next safe checkpoint. An
+  agent's own `policy` wins over `agent-policy`. Read by the daemon, which
+  applies the policy, and by `ah upgrade status`, which shows it.
+- `upgrades.wait-for-background`: the duration syntax of `[notifications]`;
+  `0` does not wait.
+- There is no runner policy: an Agent Harbor update alone never restarts an
+  agent ([Live-Upgrades.md OD-14](Live-Upgrades.md#od-14-whether-an-agent-harbor-only-update-restarts-agents)).
+  The section refuses unknown keys.
+
+Flag / ENV / REST mapping: `ah upgrade apply --policy <new-sessions|eager>`
+applies a policy for one run without changing the configuration. No
+environment variable maps to these keys.
+
+**Validation**: the schema types the policies and the duration as strings, as
+in `[inbox]`, so a misspelled string does not make its file fail to load; it
+is reported where it is read, in an error that starts with its key (for
+example `upgrades.agents.grok.policy:`) and names the policies it accepts. A
+value of another type (`wait-for-background = 0`, not `"0"`), or an unknown
+key, fails the section. An agent name under `[upgrades.agents]` is not
+checked: a misspelled one applies to no agent.
 
 ### `[notifications]` Section
 

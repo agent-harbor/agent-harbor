@@ -4,10 +4,6 @@
  */
 
 import { app, BrowserWindow } from 'electron';
-import { dirname, join } from 'path';
-import { fileURLToPath } from 'url';
-
-const __dirname = dirname(fileURLToPath(import.meta.url));
 
 export interface AutomationShellOptions {
   show?: boolean;
@@ -43,7 +39,11 @@ export class AutomationShell {
         nodeIntegration: false,
         sandbox: false,
         webviewTag: true,
-        preload: join(__dirname, '../renderer/preload.mjs'),
+        // No preload. This window named `../renderer/preload.mjs`, which from
+        // the bundled `dist-electron/index.js` lies outside the app, so it
+        // never loaded; the shell page already works without `electronAPI`
+        // (its Hide button checks for it). The shared preload could not work
+        // here anyway: it uses `contextBridge`, which needs context isolation.
       },
     });
 

@@ -104,6 +104,60 @@ export const PHASE_TONE = Object.freeze({
 });
 
 /**
+ * What each phase means, in a few words (the procedure step it maps onto, see
+ * `phases.mjs`), for the phase chips' and tabs' tooltips. Ordered as {@link PHASE_KEYS}.
+ */
+export const PHASE_HINT = Object.freeze({
+  'anomaly-several-open': 'more than one unlanded stabilisation branch',
+  'pr-red': 'pull request into dev open, checks failing',
+  'pr-closed-unmerged': 'pull request closed without merging',
+  'step5-owed': 'dev has commits agents lacks (Step 5 skipped)',
+  'stale-stabilising': 'stabilisation branch older than 48 h, no pull request',
+  'pr-pending': 'pull request into dev open, no verdict from checks yet',
+  stabilising: 'stabilisation branch open, no pull request yet',
+  'pr-green': 'pull request into dev open, checks passing',
+  'to-promote': 'agents is ahead, no stabilisation branch',
+  'in-sync': 'agents holds nothing dev lacks',
+  'no-agents-branch': 'no agents or dev branch',
+  unknown: 'the forge returned no repository',
+});
+
+/**
+ * The hint of a phase key (see {@link PHASE_HINT}), own properties only.
+ *
+ * @param {string} key
+ * @returns {string}
+ */
+export function hintOf(key) {
+  return Object.hasOwn(PHASE_HINT, key) ? PHASE_HINT[/** @type {keyof typeof PHASE_HINT} */ (key)] : '';
+}
+
+/**
+ * Whether the repository's owning session waits for input.
+ *
+ * @param {Row} row
+ * @returns {boolean}
+ */
+export function awaitsInput(row) {
+  return row.session?.awaitingInput === true;
+}
+
+/**
+ * The repositories that need someone now: a phase in the error or attention
+ * tone (several open branches, a red or closed pull request), or an owning
+ * session that waits for input.
+ *
+ * @param {Row[]} rows
+ * @returns {number}
+ */
+export function needsSomeone(rows) {
+  return rows.filter(r => {
+    const tone = toneOf(phaseKey(r));
+    return tone === 'error' || tone === 'attention' || awaitsInput(r);
+  }).length;
+}
+
+/**
  * The key a row is counted and filtered under: its phase, or why it has none.
  *
  * @param {Row} row

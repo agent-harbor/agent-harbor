@@ -38,7 +38,8 @@ use crate::click_to_open::{self, EditorPlacement, OpenAction, OpenContext};
 use crate::compositor::{ViewCompositor, ViewRef, ViewSwitcher};
 pub use crate::live_keys::{CommandPalette, InboxSource, InboxStep, PaletteEntry};
 use crate::live_keys::{
-    INBOX_STEPS, LIVE_RECORDER_COMMANDS, leader_caption, leader_caption_short, leader_followers,
+    INBOX_STEPS, LIVE_RECORDER_COMMANDS, leader_caption, leader_caption_key, leader_caption_short,
+    leader_followers,
 };
 use crate::live_mouse::AgentMouseTracking;
 use crate::settings::{KeyboardOperation, Settings};
@@ -59,19 +60,20 @@ use ah_mux_ah::cursor::{CursorShapeSync, FrameCursor, OverlayCursor};
 /// clicking it (or pressing the bound key) flips to the Agent Activity UI. The
 /// copy names the destination UI (the Agent Harbor Activity UI, "AH TUI") and is
 /// prefixed with the dynamically-resolved key hint (e.g. `F4`) when a binding
-/// exists. One space of padding on each side keeps the clickable segment legible.
+/// exists. The status row sets it off from its neighbours
+/// (`specs/Session-Viewer-Status-Bar.md` § Layout).
 pub fn switch_label_to_activity(key: Option<&str>) -> String {
     match key {
-        Some(k) => format!(" {k} Switch to AH TUI "),
-        None => " Switch to AH TUI ".to_string(),
+        Some(k) => format!("{k} Switch to AH TUI"),
+        None => "Switch to AH TUI".to_string(),
     }
 }
 
-/// The short form of the native view's switch affordance, ` AH TUI `, which
-/// the live recorder's status row falls back to when it is too narrow for
-/// " Switch to AH TUI " (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5).
+/// The short form of the native view's switch affordance, `AH TUI`, which the
+/// status row falls back to when it is too narrow for the full label
+/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
 pub fn switch_label_to_activity_short() -> String {
-    " AH TUI ".to_string()
+    "AH TUI".to_string()
 }
 
 /// Encode a crossterm [`KeyEvent`] into the terminal byte sequence a PTY-based
@@ -141,18 +143,26 @@ pub fn activity_title(agent: &str) -> String {
 pub fn switch_label_to_native(key: Option<&str>, agent: Option<&str>) -> String {
     let agent = agent.unwrap_or("Native");
     match key {
-        Some(k) => format!(" {k} Switch to {agent} TUI "),
-        None => format!(" Switch to {agent} TUI "),
+        Some(k) => format!("{k} Switch to {agent} TUI"),
+        None => format!("Switch to {agent} TUI"),
     }
+}
+
+/// The short form of the Agent Activity view's switch affordance,
+/// `<agent> TUI` (`Native TUI` when the agent is unknown), which the status
+/// row falls back to when it is too narrow for the full label
+/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
+pub fn switch_label_to_native_short(agent: Option<&str>) -> String {
+    format!("{} TUI", agent.unwrap_or("Native"))
 }
 
 /// Build the **passive**, non-interactive footer label shown by the Agent
 /// Activity UI in structured-only ACP sessions (no native view, so no switch
-/// affordance). It identifies the bridged ACP agent — formatted ` <Agent> (ACP) `
-/// with one space of padding on each side, mirroring the switch labels — and is
-/// informational only: it registers no hit zone and clicking it does nothing.
+/// affordance). It identifies the bridged ACP agent — formatted `<Agent> (ACP)`,
+/// like the switch labels without padding of its own — and is informational
+/// only: it registers no hit zone and clicking it does nothing.
 pub fn acp_info_label(name: &str) -> String {
-    format!(" {name} (ACP) ")
+    format!("{name} (ACP)")
 }
 
 /// Which of the two co-owned UIs is currently rendered.
@@ -717,8 +727,9 @@ impl SwitchableSession {
     ///
     /// Its native view routes keys through [`Self::handle_live_key`]: every
     /// key is the agent's unless it follows the leader (§6.0.5), so the native
-    /// footer offers the switch as a click target without a key and names the
-    /// leader instead.
+    /// status row names the leader and shows no switch affordance: the leader
+    /// and the palette reach the switch (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ4).
     pub fn for_live_recording(
         native: SessionViewerViewModel,
         activity: AgentSessionViewModel,
@@ -778,15 +789,15 @@ impl SwitchableSession {
     /// same propagation path as `show_switch_affordance`).
     fn refresh_switch_labels(&mut self) {
         let key = self.toggle_key_hint();
-        // In the live recorder the toggle is a follower of the leader, so the
-        // native affordance names no key (LRK-AREQ5); the Activity view's keys
-        // are bare and its affordance keeps the key.
-        let native_key = if self.live { None } else { key.as_deref() };
-        let native_label = switch_label_to_activity(native_key);
-        let activity_label =
-            switch_label_to_native(key.as_deref(), self.agent_display_name.as_deref());
-        self.native.switch_affordance_label = native_label;
-        self.activity.set_switch_affordance_label(activity_label);
+        // The live recorder's native view draws no affordance (SVSB-AREQ4):
+        // there the toggle is a follower of the leader. The post-record
+        // viewer's and the Activity view's affordances name the bare key.
+        let agent = self.agent_display_name.as_deref();
+        self.native.switch_affordance_label = switch_label_to_activity(key.as_deref());
+        self.native.switch_affordance_short = switch_label_to_activity_short();
+        self.activity
+            .set_switch_affordance_label(switch_label_to_native(key.as_deref(), agent));
+        self.activity.set_switch_affordance_short(switch_label_to_native_short(agent));
     }
 
     /// Set the recorded agent's display name (e.g. "Codex", "Claude Code") used
@@ -825,8 +836,30 @@ impl SwitchableSession {
         self.keystroke_tx.is_some()
     }
 
+    /// Set whether the session takes filesystem snapshots, on both views:
+    /// without them neither shows the changes segment and the
+    /// recorded-changes command is not offered — not in the palette, not as
+    /// a follower of the leader, not by its key in the native view
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
+    pub fn set_fs_snapshot_mode(
+        &mut self,
+        mode: crate::view_model::session_indicators::FsSnapshotMode,
+    ) {
+        self.native.set_fs_snapshot_mode(mode);
+        self.activity.set_fs_snapshot_mode(mode);
+    }
+
+    /// Set the session's third-party agent, whose row inset the native views'
+    /// status row matches at both ends (`specs/Session-Viewer-Status-Bar.md`
+    /// SVSB-AREQ5, § Gutters). The Agent Activity view keeps the default
+    /// gutter. `None` (unknown) gives the default too.
+    pub fn set_status_row_agent(&mut self, agent: Option<ah_domain_types::AgentSoftware>) {
+        self.native
+            .set_status_row_inset(crate::view::status_bar::status_row_inset(agent));
+    }
+
     /// Set the bridged ACP agent's display name for structured-only sessions and
-    /// push the derived passive footer label ` <Agent> (ACP) ` onto the Activity
+    /// push the derived passive footer label `<Agent> (ACP)` onto the Activity
     /// view model (the native view is never shown in ACP mode). `None`/empty
     /// clears the label. This label is informational: the render site draws it
     /// without registering any hit zone, so clicking it does nothing and the
@@ -1242,6 +1275,17 @@ impl SwitchableSession {
     /// following the recording while the Activity UI is shown.
     pub fn feed_pty_bytes(&mut self, bytes: &[u8]) {
         self.native.recording_terminal_state.borrow_mut().process_data(bytes);
+    }
+
+    /// Size the native view's terminal grid to the followed agent's
+    /// terminal (`cols`×`rows`), as its PTY was resized. Its output is drawn
+    /// for that grid; fed into one of another width, every line wraps where
+    /// the agent's did not.
+    pub fn resize_native_grid(&mut self, cols: u16, rows: u16) {
+        if cols == 0 || rows == 0 {
+            return;
+        }
+        self.native.recording_terminal_state.borrow_mut().resize(cols, rows);
     }
 
     /// Number of terminal rows the native model currently holds (for tests).
@@ -2016,7 +2060,7 @@ impl SwitchableSession {
         self.native.live_status = Some(crate::view_model::session_viewer_model::LiveStatusRow {
             leader_caption: leader_caption(&keymap),
             leader_caption_short: leader_caption_short(&keymap),
-            switch_affordance_short: Some(switch_label_to_activity_short()),
+            leader_key: leader_caption_key(&keymap),
             leader_followers: self.leader_pending.then(|| leader_followers(&keymap)),
             inbox_count: self.inbox.as_ref().map(|inbox| inbox.count()),
         });
@@ -2052,11 +2096,27 @@ impl SwitchableSession {
         keymap: &crate::settings::KeymapConfig,
         key: &KeyEvent,
     ) -> Option<KeyboardOperation> {
+        // The first command bound to the key decides, offered or not: the key
+        // of a command the session does not offer (the recorded changes
+        // without snapshots) does nothing rather than run the next command
+        // whose binding it also matches (`Ctrl+Shift+S` would match the
+        // search's `Ctrl+S`).
         LIVE_RECORDER_COMMANDS
             .iter()
             .map(|cmd| cmd.operation)
             .find(|op| keymap.matches(*op, key))
+            .filter(|op| self.live_command_availability().offers(*op))
             .or_else(|| self.inbox_step_for(keymap, key).map(InboxStep::operation))
+    }
+
+    /// Which of the live recorder's conditional commands this session
+    /// offers: the inbox steps while an inbox source is attached (LRK-AREQ7),
+    /// the recorded changes while the session takes snapshots (SVSB-AREQ1).
+    fn live_command_availability(&self) -> crate::live_keys::LiveCommandAvailability {
+        crate::live_keys::LiveCommandAvailability {
+            inbox: self.inbox.is_some(),
+            recorded_changes: self.native.fs_snapshot_mode().records_changes(),
+        }
     }
 
     /// Run a live-recorder command, from its follower key or the palette:
@@ -2102,8 +2162,10 @@ impl SwitchableSession {
     }
 
     fn open_palette(&mut self) {
-        let entries =
-            crate::live_keys::palette_entries(&self.settings.keymap(), self.inbox.is_some());
+        let entries = crate::live_keys::palette_entries(
+            &self.settings.keymap(),
+            self.live_command_availability(),
+        );
         self.palette = Some(CommandPalette::new(entries));
     }
 

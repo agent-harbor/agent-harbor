@@ -36,6 +36,7 @@
  * interactive.
  */
 
+import { Present } from '../../lib/Present';
 import {
   Show,
   createEffect,
@@ -519,13 +520,16 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         props.onViewerSize?.(size);
       };
       let fitObserver: ResizeObserver | undefined;
+      // The pending resize frame: cancelled on dispose so it cannot report after the viewer is gone.
+      let fitFrame = 0;
       if (typeof ResizeObserver !== 'undefined') {
-        fitObserver = new ResizeObserver(() =>
-          requestAnimationFrame(() => {
+        fitObserver = new ResizeObserver(() => {
+          cancelAnimationFrame(fitFrame);
+          fitFrame = requestAnimationFrame(() => {
             reportViewerSize();
             paneResized();
-          }),
-        );
+          });
+        });
         fitObserver.observe(host);
       }
       // An interactive terminal is ready to type into as soon as it shows.
@@ -834,6 +838,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       cleanup = () => {
         closedForGood = true;
         fitObserver?.disconnect();
+        cancelAnimationFrame(fitFrame);
         reporter.dispose();
         host.removeEventListener('focusin', onActivity);
         host.removeEventListener('pointerdown', onActivity);
@@ -891,7 +896,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           terminal's size; the tooltip never takes the pointer, so a click
           always reaches the link under it. The Links… control is reached with
           Tab and shown only while it has focus, so it never covers the grid. */}
-      <Show when={linkTip()}>
+      <Present when={linkTip()}>
         {tip => (
           <div
             role="tooltip"
@@ -905,8 +910,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             {tip().text}
           </div>
         )}
-      </Show>
-      <Show when={openLinkList()}>
+      </Present>
+      <Present when={openLinkList()}>
         {open => (
           <button
             type="button"
@@ -922,8 +927,8 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             Links…
           </button>
         )}
-      </Show>
-      <Show when={linkMenu()}>
+      </Present>
+      <Present when={linkMenu()}>
         {menu => (
           <TerminalLinksMenu
             title={menu().title}
@@ -933,7 +938,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
             onClose={closeLinkMenu}
           />
         )}
-      </Show>
+      </Present>
     </div>
   );
 }

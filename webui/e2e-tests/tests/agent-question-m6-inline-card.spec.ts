@@ -123,6 +123,13 @@ test.describe('AQA M6 — inline AGENT QUESTION card', () => {
     await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true');
     await expect(page.locator('[data-testid="task-details"]:visible')).toBeVisible();
 
+    // A coding session opens on its Terminal (specs/WebUI-PRD.md, "View switch"),
+    // where the agent's own TUI shows a question and takes the answer. This spec
+    // is about the inline card, which lives in the Activity timeline, so the viewer
+    // chooses Activity: "a click on either tab is the viewer's choice". (The mock
+    // harness has no PTY, so there is no TUI to answer through.)
+    await page.locator('[data-testid="center-view-tab-activity"]:visible').click();
+
     // The inline card renders, distinct from a feedback card.
     const card = page.locator('[data-testid="agent-question-card"]:visible');
     await expect(card).toBeVisible();

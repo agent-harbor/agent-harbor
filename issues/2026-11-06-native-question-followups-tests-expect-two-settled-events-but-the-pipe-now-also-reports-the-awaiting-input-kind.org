@@ -1,0 +1,47 @@
+#+TITLE: Four =native_question_answer_followups= tests expect two settled events, but the native question pipe now also reports the awaiting-input kind, so they fail on an unmodified =agents=
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor @ 820d21ed1 (origin/agents merged into inbox), Linux x86_64 (NixOS), a scratch worktree with no change applied
+  :area: crates/ah-tui/tests/native_question_answer_followups.rs, crates/ah-tui/src/native_tui_question_pipe.rs
+  :END:
+
+* Observed
+
+  =just test-rust-package-focused ah-tui= on an unmodified tree fails these
+  four tests, each on its first =settle=:
+
+  #+begin_src text
+  native_question_answer_followups human_answer_uses_latest_terminal_focus           (line 101)
+  native_question_answer_followups human_answer_rejects_an_option_scrolled_out_of_view (line 120)
+  native_question_answer_followups human_answer_timeout_keeps_the_same_question_retryable (line 143)
+  native_question_answer_followups duplicate_answer_during_confirmation_preserves_the_park (line 170)
+    assertion `left == right` failed   left: 3   right: 2
+  #+end_src
+
+  The test log shows the three events the pipe now settles for one native
+  question frame: =SessionAwaitingInput=, =AgentQuestion= and
+  =SessionAwaitingInputKind=.
+
+* Expected
+
+  The tests assert what the pipe reports for a parked native question.
+  38a57e490 ("feat(activity): awaiting-input kind, checkpoint rules and
+  restart capture") added the =SessionAwaitingInputKind= refinement to what
+  =native_tui_question_pipe.rs= emits, which
+  [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]] § "How the
+  server serves it" reads ("its =session_awaiting_input_kind= refinement").
+  The tests were not updated with it.
+
+* Suggested fix
+
+  Assert the three events (the park, the question and its kind) rather than a
+  count of two, so the refinement is checked, not merely tolerated.
+
+* Found during
+
+  Inbox-Prioritization M7 (TUI parity): the =ah-tui= package run. The change
+  under test does not touch the native question pipe; the same four tests
+  fail on its base commit.

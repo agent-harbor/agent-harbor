@@ -132,6 +132,24 @@ pub fn resolution_store(
     resolution_store_over(config, ah_extras::store::extensions_store_roots())
 }
 
+/// Write the on-disk copies of the built-in Extensions compiled into this
+/// binary into `$AH_HOME/cache/builtin-extensions`, best effort.
+///
+/// `ah sandbox` calls this before it starts its workload: in the static
+/// posture the workload's `$AH_HOME` is read-only, and when the workload is
+/// another `ah` launch, the built-ins its launch resolves (a default-enabled
+/// one is in every launch's set) could otherwise not be written, refusing the
+/// launch for an Extension the user never chose. A built-in an ah-lib overlay
+/// or base supplies resolves to that directory and needs no copy; the
+/// embedded tier is the same bytes whichever chain the workload's
+/// configuration selects, so its copies serve every chain.
+pub fn prewarm_builtin_extensions() {
+    let catalog = ah_extras::builtin::BuiltinCatalog::discover(&ah_lib_loader::AhLib::embedded());
+    for problem in catalog.materialize_embedded() {
+        tracing::debug!(problem = %problem, "built-in Extension not pre-written");
+    }
+}
+
 /// The Extensions a configuration makes effective before any per-task
 /// override or entitlement check: the merged `extensions.<name>.enabled = true`
 /// keys (the built-in defaults among them) together with the `[extensions]

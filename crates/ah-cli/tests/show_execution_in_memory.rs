@@ -161,6 +161,9 @@ async fn predictive_echo_renders_before_delayed_server_echo_and_reconciles() {
 
         loop {
             match FollowerToServer::read_from(&mut server_stream).await {
+                // The viewer's screen-backlog request is for the recorder; this
+                // fake server has no backlog to choose between.
+                Ok(FollowerToServer::RequestScreenBacklog) => {}
                 Ok(FollowerToServer::Ping(id)) => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     ServerToFollower::Pong(id)
@@ -211,6 +214,8 @@ async fn predictive_echo_renders_before_delayed_server_echo_and_reconciles() {
                 backlog_floor_tx: None,
                 exit_status_tx: None,
                 control_rx: None,
+                resize_sink: None,
+                request_screen_backlog: false,
             },
         )
         .await

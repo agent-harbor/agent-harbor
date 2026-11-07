@@ -13,14 +13,17 @@
  */
 
 import type {
+  LlmTrafficAvailability,
   LlmTrafficBlock,
   LlmTrafficExchangeDetail,
   LlmTrafficExchangeSummary,
   LlmTrafficFilter,
   LlmTrafficList,
   LlmTrafficPart,
+  LlmTrafficSourceKind,
   LlmTrafficState,
   LlmTrafficThread,
+  LlmTrafficTunnel,
 } from '@agent-harbor/rest-client';
 
 /** The filters the page applies itself; `q` goes to the server. */
@@ -471,4 +474,91 @@ export function exchangeChanged(
     previous.endedAtMs !== next.endedAtMs ||
     previous.bodies !== next.bodies
   );
+}
+
+// ---------------------------------------------------------------------------
+// Traffic sources (`specs/LLM-Traffic-Sources.md`)
+// ---------------------------------------------------------------------------
+
+/** Where the task page's availability check stands. */
+export type TrafficAvailabilityCheck =
+  | { status: 'loading' }
+  | { status: 'failed' }
+  | { status: 'ready'; availability: LlmTrafficAvailability };
+
+/** How the task page draws its "LLM traffic" button. */
+export interface TrafficButtonState {
+  disabled: boolean;
+  /** The explanation shown on hover, focus and click; empty when enabled. */
+  tooltip: string;
+}
+
+/**
+ * LTS-AREQ2: the button is disabled only when the server established there
+ * is no traffic (`none`). A check in flight, or one that failed, leaves it
+ * enabled, so a failed check never hides traffic.
+ */
+export function trafficButtonState(check: TrafficAvailabilityCheck): TrafficButtonState {
+  if (check.status === 'ready' && check.availability.state === 'none') {
+    return { disabled: true, tooltip: check.availability.detail };
+  }
+  return { disabled: false, tooltip: '' };
+}
+
+/** How the traffic page words an empty exchange list. */
+export interface TrafficEmptyState {
+  /** True only for `none`: the one state that may say "no traffic". */
+  noTraffic: boolean;
+  message: string;
+  /** Each source that was not read, with its state and reason. */
+  sources: string[];
+}
+
+const SOURCE_LABELS: Record<LlmTrafficSourceKind, string> = {
+  'session-events': "session's own capture",
+  'proxy-capture': "remote LLM proxy's capture log",
+  'relay-tunnels': "device relay's tunnel log",
+};
+
+/**
+ * LTS-AREQ1: the empty list's wording. Without an availability report (an
+ * older server) nothing is established, so the page says what it read
+ * rather than that there is nothing.
+ */
+export function trafficEmptyState(
+  availability: LlmTrafficAvailability | undefined,
+): TrafficEmptyState {
+  if (!availability) {
+    return {
+      noTraffic: false,
+      message:
+        'Nothing in the records this server holds. It does not report where else this ' +
+        "session's traffic could be, so that cannot be ruled out.",
+      sources: [],
+    };
+  }
+  const sources = availability.sources
+    .filter(source => source.state === 'unreachable' || source.state === 'pending')
+    .map(
+      source =>
+        `${SOURCE_LABELS[source.kind]}: ${source.state}${source.reason ? ` (${source.reason})` : ''}`,
+    );
+  return { noTraffic: availability.state === 'none', message: availability.detail, sources };
+}
+
+/** The "Connections" panel: the device relay's tunnels (LTS-AREQ4). */
+export interface TunnelPanel {
+  opened: number;
+  refused: number;
+  /** Refused tunnels first (they explain missing traffic), then in time order. */
+  rows: LlmTrafficTunnel[];
+}
+
+export function tunnelPanel(tunnels: LlmTrafficTunnel[] | undefined): TunnelPanel | null {
+  if (!tunnels || tunnels.length === 0) return null;
+  const refused = tunnels.filter(tunnel => tunnel.refused).length;
+  const rows = [...tunnels].sort(
+    (a, b) => Number(b.refused) - Number(a.refused) || (a.atMs ?? 0) - (b.atMs ?? 0),
+  );
+  return { opened: tunnels.length - refused, refused, rows };
 }

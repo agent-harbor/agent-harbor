@@ -49,7 +49,7 @@ All native search hits delivered—whether originating from the local workstatio
 7. **Seamless Resumption & Forking**: Any native session can be resumed in its native format or forked into an Agent Harbor supervised session.
 8. **Honest Snapshot Disclaimers**: Explicitly inform the user whenever forking a native session that filesystem copy-on-write snapshots are unavailable for past turns, preventing developer confusion about workspace state.
 
-Goal 6 governs sessions that were never recorded. The separate path that turns a native session into a recorded one is **import** ([Fleet-Session-Archive.md](Fleet-Session-Archive.md)): a host converts its native session files to AHR and uploads them to its server as imported sessions, outside any search. From then on the server's own index finds them, and their hits carry `imported: true` (§5). Federated search does not trigger, wait for, or depend on an import.
+Goal 6 governs sessions that were never recorded. The separate path that turns a native session into a recorded one is **import** ([Fleet-Session-Archive.md](Fleet-Session-Archive.md)): a host converts its native session files to AHR and uploads them to its server as imported sessions, outside any search. From then on the server's own index finds them, and their hits carry their provenance (§5). Federated search does not trigger, wait for, or depend on an import.
 
 ### Non-Goals
 
@@ -177,7 +177,7 @@ The local daemon initiates parallel streaming searches across:
 
 When an Agent Harbor server receives a session search request, it executes two concurrent operations:
 
-1. Queries its central database and optional search indices (FTS5 / semantic embeddings) for registered Agent Harbor sessions, streaming hits immediately. These include sessions imported from native stores ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4), which the server indexed when their upload was finalized; their hits carry `imported: true` and their origin (§5). Built (FSA5): `GET /api/v1/search/sessions` searches the server's session index of the caller's tenant, which covers every recorded session in full (Fleet-Session-Archive.md §4 specifies the index, its ranking and the excerpt route). Without `stream=true` it answers one JSON object (`query`, `hits`, `total_hits`, `truncated`, `elapsed_ms`); with it, the §3.1 stream (Server-Sent Events for `Accept: text/event-stream`, else newline-delimited `{"event", "data"}` objects), in which the server is the only node until item 2 is built.
+1. Queries its central database and optional search indices (FTS5 / semantic embeddings) for registered Agent Harbor sessions, streaming hits immediately. These include sessions imported from native stores ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4), which the server indexed when their upload was finalized; their hits carry their provenance: origin node and host, native id and path (§5). Built (FSA5): `GET /api/v1/search/sessions` searches the server's session index of the caller's tenant, which covers every recorded session in full (Fleet-Session-Archive.md §4 specifies the index, its ranking and the excerpt route). Without `stream=true` it answers one JSON object (`query`, `hits`, `total_hits`, `truncated`, `elapsed_ms`); with it, the §3.1 stream (Server-Sent Events for `Accept: text/event-stream`, else newline-delimited `{"event", "data"}` objects), in which the server is the only node until item 2 is built.
 2. Fans out the search to **all actively connected executors** via the existing control-plane RPC multiplexer:
 
 ```protobuf
@@ -366,11 +366,9 @@ pub enum SessionSearchHit {
         updated_at: DateTime<Utc>,
         matched_snippet: String,
         score: f32,
-        has_filesystem_snapshots: bool, // true; false for an imported session
-        /// Imported from a native session file (Fleet-Session-Archive.md).
-        /// The fields below are set only when `imported` is true.
-        #[serde(default)]
-        imported: bool,
+        has_filesystem_snapshots: bool, // the session's own snapshot state
+        /// The session's provenance, where it has one (an imported
+        /// session's; Fleet-Session-Archive.md §3): absent otherwise.
         native_session_id: Option<String>, // the agent's own session id
         native_file_path: Option<String>,  // path on the origin machine
         node_hostname: Option<String>,     // hostname of the origin machine
@@ -406,13 +404,13 @@ pub enum SessionSearchHit {
 }
 ```
 
-An **imported** session ([Fleet-Session-Archive.md](Fleet-Session-Archive.md)) is a recorded session on the server, so its hit is `agent_harbor` with `imported: true`:
+An **imported** session ([Fleet-Session-Archive.md](Fleet-Session-Archive.md)) is a recorded session on the server, so its hit is `agent_harbor`, carrying its provenance:
 
 - `session_id` is the server's session id; `native_session_id` is the id the agent gave it, and `agent_type` is the agent that wrote it.
 - `origin_node` is the executor id of the machine it was imported from, the same id that machine's live `agent_native` hits carry. `node_hostname`, `native_file_path` and `working_directory` are the values recorded on that machine at import.
-- `has_filesystem_snapshots` is `false`: the session ran outside Agent Harbor.
+- `has_filesystem_snapshots` is the session's own snapshot state, never how it was created ([Fleet-Session-Archive.md §3](Fleet-Session-Archive.md#3-import-flow), "Session properties"): `false` for an imported session, which ran outside Agent Harbor, and for a direct or continuation session, until a snapshot is taken of it.
 - A live session the server ran itself has `origin_node: "local"`. `task_id` is `null` in the server's hits (FSA5). The server leaves `origin_server` `null`; the client that queried it names it.
-- `#[serde(default)]` on `imported`, and absent optional fields, keep the type compatible with hits produced before import existed.
+- Absent optional fields keep the type compatible with hits produced before import existed. A hit has no `imported` flag since FSA10; a hit of an earlier server carries `imported`, which a client ignores. A client tells a hit with provenance by its `native_session_id`.
 
 An `agent_native` hit and an imported `agent_harbor` hit for the same session, that is the same `origin_node`, agent and native session id (the `agent_native` hit's `session_id`), are one result. The merged result is the imported hit, which the server can show and resume even when the origin machine is offline.
 
@@ -455,7 +453,6 @@ An imported session, served from the server's index:
   "matched_snippet": "gh pr create --repo example-org/infra ...",
   "score": 0.91,
   "has_filesystem_snapshots": false,
-  "imported": true,
   "native_session_id": "5b0c9d2e-1a2b-4c3d-8e4f-0a1b2c3d4e5f",
   "native_file_path": "/home/dev/.claude/projects/-home-dev-work-infra/5b0c9d2e-1a2b-4c3d-8e4f-0a1b2c3d4e5f.jsonl",
   "node_hostname": "build-03",

@@ -30,9 +30,15 @@
 //!   recorder's), Enter and C-m as CR, Down, Alt+x, Ctrl-C and a bracketed
 //!   multi-line paste; leader F10 ends the session and neither key is
 //!   written to the agent.
+//! * `recorder_forwards_a_typed_burst_in_one_write`: a note typed in one
+//!   burst (`send-keys -l`) reaches the agent in one write, and the Enter
+//!   pressed 0.3 s later in a read of its own (§4.1 "Input keeps the pieces
+//!   the terminal sent").
 //! * `recorder_live_view_switches_to_agent_activity_and_back`: the live
-//!   viewer's status row offers "Switch to AH TUI" and names the leader;
-//!   leader F4 flips to the Agent Activity view (" F4 Switch to Claude TUI ")
+//!   viewer's status row names the leader and shows neither a switch
+//!   affordance nor, in this `--fs-snapshots disable` launch, a changes
+//!   segment (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1, SVSB-AREQ4);
+//!   leader F4 flips to the Agent Activity view ("F4 Switch to Claude TUI")
 //!   and back to the agent's terminal, which kept everything the agent
 //!   printed meanwhile (`specs/ah-agent-record.md` §6.0.2, §6.0.5).
 //! * `recorder_question_mark_mid_prompt_reaches_the_agent`,
@@ -54,6 +60,11 @@
 //!   (position, visibility, shape), the command palette owns it while open,
 //!   and text after a wide character stays in the agent's columns
 //!   (`specs/ah-agent-record.md` §6.0.6).
+//! * `ssh_from_a_recorded_session_is_intact`: a stand-in agent's `ssh`
+//!   (the command-trace shim preloaded, its recorder live) downloads 2 MB
+//!   intact from a private `sshd`, and an interactive `ssh -tt` answers typed
+//!   input and exits 0 (`specs/Command-Execution-Tracing.md` § "2. Fail-Open
+//!   Connection Strategy").
 //! * `real_claude_tui_accepts_keys_through_the_recorder` and
 //!   `real_codex_tui_accepts_keys_through_the_recorder`: the real Claude Code
 //!   and Codex TUIs. Each key's effect must show on the agent's screen: the
@@ -100,6 +111,10 @@ use std::{
 
 #[path = "common/private_tmux.rs"]
 mod private_tmux;
+
+// The private OpenSSH server the command-trace shim tests use.
+#[path = "../../ah-command-trace-e2e-tests/tests/support/private_sshd.rs"]
+mod private_sshd;
 
 use private_tmux::{PrivateTmux, server_command, tmux_available};
 
@@ -325,7 +340,7 @@ impl World {
         if let Some(proxy) = ah_test_paths::find_executable("llm-api-proxy") {
             vars.push(("AH_LLM_API_PROXY_BIN".into(), proxy.display().to_string()));
         }
-        if let Some(shim) = ah_test_paths::find_shared_library("ah_command_trace_shim") {
+        if let Some(shim) = command_trace_shim() {
             vars.push(("AH_CMDTRACE_SHIM_PATH".into(), shim.display().to_string()));
         }
         vars.extend(env.iter().map(|(key, value)| ((*key).to_string(), value.clone())));
@@ -357,7 +372,16 @@ impl World {
         for (key, value) in &vars {
             script.push_str(&format!("export {key}={}\n", quote(value)));
         }
+        // Nor is that session's command-trace shim, which `ah` would keep in
+        // the agent's `LD_PRELOAD` beside its own. `unset` cannot remove it:
+        // the shim is loaded into this shell (tmux inherited it from the
+        // test), and its exec hook names it again in the `LD_PRELOAD` of
+        // every program the shell starts. `env -u` can: it starts `ah` with
+        // `execvp`, whose environment no shim hook rewrites.
         let mut command = vec![
+            "env".to_string(),
+            "-u".into(),
+            "LD_PRELOAD".into(),
             quote(env!("CARGO_BIN_EXE_ah")),
             launcher.to_string(),
             "--no-sandbox".into(),
@@ -381,6 +405,15 @@ impl World {
         std::fs::write(&path, script).expect("write launch script");
         format!("bash {}", quote(&path.display().to_string()))
     }
+}
+
+/// The command-trace shim the sessions preload: the one the nextest setup
+/// script built (`AH_CMDTRACE_SHIM`, also a way to test another build), else
+/// the one in the target directory.
+fn command_trace_shim() -> Option<PathBuf> {
+    std::env::var_os("AH_CMDTRACE_SHIM")
+        .map(PathBuf::from)
+        .or_else(|| ah_test_paths::find_shared_library("ah_command_trace_shim"))
 }
 
 /// The `--ah-lite` composition's isolation flag, for the caller's HOME.
@@ -560,11 +593,12 @@ done
 "#;
 
 /// The live recorder offers the runtime switch to the Agent Activity view
-/// (`specs/ah-agent-record.md` §6.0.2): the native view's status row shows
-/// " F4 Switch to AH TUI " (the key resolved from
-/// `keys:toggle-agent-activity-ui`), F4 flips to the Agent Activity view,
-/// whose status row names the recorded agent (" F4 Switch to Claude TUI "),
-/// and F4 again flips back to the agent's terminal with nothing lost: the
+/// (`specs/ah-agent-record.md` §6.0.2) behind the leader: the native view's
+/// status row names the leader and has no switch affordance
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4), and, the launch taking
+/// no snapshots, no changes segment (SVSB-AREQ1). Leader F4 flips to the
+/// Agent Activity view, whose status row names the recorded agent
+/// ("F4 Switch to Claude TUI"), and leader F4 again flips back to the agent's terminal with nothing lost: the
 /// marker printed before the switch and the output the agent produced while
 /// the Activity view was shown are both on the screen. F10 still closes the
 /// session afterwards. Neither F4 press reaches the agent, while a key typed
@@ -609,17 +643,21 @@ fn recorder_live_view_switches_to_agent_activity_and_back() {
         log.path.display()
     );
 
-    // The native view advertises the switch (a click target; its key is a
-    // follower of the leader, which the status row names: §6.0.5 LRK-AREQ5).
+    // The native view's status row names the leader, whose follower is the
+    // switch (§6.0.5 LRK-AREQ5), and shows no switch affordance (SVSB-AREQ4);
+    // the launch runs with `--fs-snapshots disable`, so it shows no changes
+    // segment either (SVSB-AREQ1). The halts segment proves the row is drawn.
     let screen = tmux.wait_for(
         &mut log,
-        "the native status row offers the switch",
-        |screen| screen.contains("Switch to AH TUI"),
+        "the native status row names the leader",
+        |screen| screen.contains(LEADER_CAPTION) && screen.contains("halts prevented"),
     );
-    assert!(
-        screen.contains(LEADER_CAPTION),
-        "the status row names the leader; screen:\n{screen}"
-    );
+    for gone in ["Switch to AH TUI", "changes recorded"] {
+        assert!(
+            !screen.contains(gone),
+            "the live status row shows no `{gone}`; screen:\n{screen}"
+        );
+    }
 
     // Leader F4 flips to the Agent Activity view, whose affordance names the
     // agent.
@@ -627,7 +665,7 @@ fn recorder_live_view_switches_to_agent_activity_and_back() {
         &mut log,
         "leader F4 shows the Agent Activity view",
         &[LEADER, "F4"],
-        |screen| screen.contains("F4 Switch to Claude TUI") && !screen.contains("Switch to AH TUI"),
+        |screen| screen.contains("F4 Switch to Claude TUI") && !screen.contains(LEADER_CAPTION),
     );
 
     // The agent keeps running and printing while its terminal is hidden.
@@ -659,7 +697,8 @@ fn recorder_live_view_switches_to_agent_activity_and_back() {
         "leader F4 returns to the agent's terminal",
         &[LEADER, "F4"],
         |screen| {
-            screen.contains("Switch to AH TUI")
+            screen.contains(LEADER_CAPTION)
+                && !screen.contains("Switch to Claude TUI")
                 && screen.contains("LIVE-SWITCH-START")
                 && screen.contains("PRINTED-WHILE-ACTIVITY-SHOWN")
         },
@@ -1427,6 +1466,111 @@ fn recorder_question_mark_mid_prompt_reaches_the_agent() {
     });
 }
 
+/// A stand-in agent that logs the pieces its input arrives in: every read(2)
+/// of its terminal is one line of `$UXFIX_BYTES`, the bytes it returned as
+/// two hex digits each. `dd count=1` is exactly one read.
+const READ_LOGGER: &str = r#"#!/usr/bin/env bash
+printf '\033[?2004h'
+echo "BYTE-LOGGER READY"
+stty raw -echo
+while true; do
+  r=$(dd bs=65536 count=1 2>/dev/null | od -An -v -tx1 | tr -d ' \n')
+  [ -n "$r" ] || break
+  printf '%s\n' "$r" >> "$UXFIX_BYTES"
+done
+"#;
+
+/// The note the fleet's `fleet-campaign send` types into a manager's pane:
+/// several lines, about 1.4 KiB, typed with `tmux send-keys -l`.
+fn typed_note() -> String {
+    let line = "Operator note: continue with the trial; file the daemon issue first, \
+                then reproduce it as a scenario before you change any code.";
+    (1..=10).map(|n| format!("{n}. {line}")).collect::<Vec<_>>().join("\n")
+}
+
+/// `specs/ah-agent-record.md` §4.1 "Input keeps the pieces the terminal
+/// sent": a note typed in one burst reaches the agent's PTY in one write, and
+/// the Enter pressed 0.3 s later is a read of its own.
+///
+/// The fleet's `fleet-campaign send` types a note with `tmux send-keys -l`
+/// and presses Enter 0.3 s later. tmux hands the whole note to the pane in
+/// one piece, and a terminal running Claude Code directly gives it one read
+/// for the note and one for the Enter. The recorder wrote one PTY write per
+/// key: the agent read the note in hundreds of pieces, and an agent busy
+/// redrawing after each piece read the Enter together with the note's tail.
+/// Claude Code takes a multi-character read holding a carriage return for a
+/// paste, so the note stayed in its composer with a line break added
+/// (main-manager, 2026-11-06, a 16-hour session whose note took 14 s to
+/// arrive). The test fails on that per-key relay: the note arrives in many
+/// reads, or the Enter shares a read with text.
+///
+/// The stand-in reads promptly, so this pins the recorder's writes, not a
+/// slow agent's reads: an agent that has not read the note before the Enter
+/// is queued gets both in one read, with or without the recorder.
+///
+/// Stand-in, and why: only a program that logs each read(2) shows how the
+/// recorder chunked its writes; no real TUI exposes that.
+#[test]
+fn recorder_forwards_a_typed_burst_in_one_write() {
+    let name = "recorder_forwards_a_typed_burst_in_one_write";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let (tmux, reads) = launch_byte_logger(&world, &mut log, "burst", READ_LOGGER);
+
+    let note = typed_note();
+    // Typed `\n` reaches the agent as LF (Ctrl+J), each other key as itself.
+    let note_hex: String = note.bytes().map(|b| format!("{b:02x}")).collect();
+    tmux.type_text(&note);
+    std::thread::sleep(Duration::from_millis(300));
+    tmux.keys(&["Enter"]);
+
+    let expected = format!("{note_hex}0d");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let pieces: Vec<String> = loop {
+        let pieces: Vec<String> = read_bytes(&reads).lines().map(str::to_owned).collect();
+        if pieces.concat() == expected || Instant::now() > deadline {
+            break pieces;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    log.line(format!(
+        "{} reads, sizes {:?}",
+        pieces.len(),
+        pieces.iter().map(|piece| piece.len() / 2).collect::<Vec<_>>()
+    ));
+    assert_eq!(
+        pieces.concat(),
+        expected,
+        "the agent must receive the typed note and then Enter, in order; log: {}",
+        log.path.display()
+    );
+    assert_eq!(
+        pieces.last().map(String::as_str),
+        Some("0d"),
+        "the Enter pressed 0.3 s after the note must be a read of its own, not part of \
+         the note's tail ({} reads); log: {}",
+        pieces.len(),
+        log.path.display()
+    );
+    // One write for the burst. The terminal reader may hand it over in a few
+    // parts (its read buffer is smaller than the note), never key by key.
+    assert!(
+        pieces.len() <= 4,
+        "the typed note must reach the agent in one piece, not key by key: {} reads; log: {}",
+        pieces.len(),
+        log.path.display()
+    );
+
+    tmux.keys(&[LEADER, "F10"]);
+    tmux.wait_for(&mut log, "leader F10 closes the recorder", |screen| {
+        screen.contains("AH-EXITED")
+    });
+}
+
 /// LRK-AREQ1/3/4/5/6 in the real terminal: a bare F4 is written to the agent
 /// and switches nothing; the status row names the leader; leader ? opens the
 /// command palette, `activity` + Enter runs the view toggle (the Agent
@@ -1939,4 +2083,159 @@ fn recorder_mirrors_the_agents_cursor() {
     tmux.wait_for(&mut log, "leader F10 closes the recorder", |screen| {
         screen.contains("AH-EXITED")
     });
+}
+
+/// A stand-in agent that uses `ssh` from inside the session: it downloads
+/// `$SSH_PAYLOAD` from the private server and compares it, then opens an
+/// interactive `ssh -tt` the test types into. `ah` first runs it as
+/// `--version`, which it answers at once (no version, as a probe that timed
+/// out). It records in `$SSH_LOG.shim` whether its recorder socket is live
+/// and its `LD_PRELOAD`, in a file because the screen is cleared when a
+/// session ends: without the shim under test and a live recorder the test
+/// would prove nothing.
+const SSH_AGENT: &str = r#"#!/usr/bin/env bash
+[ "$1" = --version ] && exit 0
+if [[ -S "$AH_CMDTRACE_SOCKET" ]]; then
+  printf 'RECORDER-LIVE\n%s\n' "$LD_PRELOAD" > "$SSH_LOG.shim"
+else
+  printf 'RECORDER-ABSENT %s\n%s\n' "$AH_CMDTRACE_SOCKET" "$LD_PRELOAD" > "$SSH_LOG.shim"
+fi
+if ssh -F "$SSH_CONFIG" t "cat '$SSH_PAYLOAD'" 2>"$SSH_LOG" | cmp -s - "$SSH_PAYLOAD"; then
+  echo "SSH-DOWNLOAD intact"
+else
+  echo "SSH-DOWNLOAD corrupted"
+fi
+echo "SSH-AGENT READY"
+ssh -tt -F "$SSH_CONFIG" t "exec bash --norc --noprofile -i" 2>>"$SSH_LOG"
+printf 'SSH-TT-EXITED %s\n' "$?"
+sleep 600
+"#;
+
+/// `ssh` run by an agent under the live recorder (the `--ah-lite`
+/// composition, with the command-trace shim preloaded and its recorder
+/// socket live) moves bytes intact, and an interactive `ssh -tt` takes typed
+/// input and exits cleanly. The 0.6.16 shim wrote its trace frames into
+/// ssh's TCP connection, which ssh had reclaimed descriptor 3 for: the
+/// download came back corrupted and the interactive session was dropped at
+/// its first output (`specs/Command-Execution-Tracing.md` § "2. Fail-Open
+/// Connection Strategy"; fixed by 788872cd6a). The only command-trace shim
+/// in the agent's preload must be the one under test: a shim inherited from
+/// an `ah` session the test runs in would be loaded into `ssh` as well.
+///
+/// Stand-in, and why: the agent is a script so it can run `ssh` itself; the
+/// recorder, the shim, `ssh`, `sshd` and the terminal are real. The server
+/// is private (its own keys, a free loopback port) and killed with the test.
+#[test]
+fn ssh_from_a_recorded_session_is_intact() {
+    let name = "ssh_from_a_recorded_session_is_intact";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    if let Some(missing) = private_sshd::OPENSSH_BINARIES
+        .iter()
+        .find(|binary| private_sshd::find_on_path(binary).is_none())
+    {
+        eprintln!("SKIP {name}: {missing} is not installed");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let sshd_dir = world.root.path().join("sshd");
+    std::fs::create_dir_all(&sshd_dir).expect("sshd dir");
+    let sshd = private_sshd::PrivateSshd::start(&sshd_dir);
+    // 2 MB that no transport would produce by accident.
+    let payload: Vec<u8> =
+        (0u32..2_000_000).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let payload_path = world.root.path().join("payload");
+    std::fs::write(&payload_path, &payload).expect("write payload");
+    let ssh_log = world.root.path().join("ssh.log");
+
+    let agent = world.root.path().join("ssh-agent");
+    std::fs::write(&agent, SSH_AGENT).expect("write stand-in");
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod stand-in");
+    let script = world.launch_script(
+        "claude",
+        HOST_HOME,
+        &[],
+        &[
+            ("AH_CLAUDE_BINARY", agent.display().to_string()),
+            ("SSH_CONFIG", sshd.client_config.display().to_string()),
+            ("SSH_PAYLOAD", payload_path.display().to_string()),
+            ("SSH_LOG", ssh_log.display().to_string()),
+        ],
+    );
+    let tmux = TmuxServer::start(world.root.path(), "ssh", &script);
+    let screen = tmux.wait_for(&mut log, "the stand-in's download", |screen| {
+        screen.contains("SSH-AGENT READY") || screen.contains("AH-EXITED")
+    });
+    let ssh_stderr = || std::fs::read_to_string(&ssh_log).unwrap_or_default();
+    let shim_report =
+        std::fs::read_to_string(ssh_log.with_extension("log.shim")).unwrap_or_default();
+    let mut report = shim_report.lines();
+    let recorder = report.next().unwrap_or_default();
+    let preloaded_shims: Vec<&str> = report
+        .next()
+        .unwrap_or_default()
+        .split([':', ' '])
+        .filter(|entry| entry.contains("ah_command_trace_shim"))
+        .collect();
+    let shim_under_test = command_trace_shim()
+        .expect("the command-trace shim, built")
+        .display()
+        .to_string();
+    assert!(
+        recorder == "RECORDER-LIVE"
+            && !preloaded_shims.is_empty()
+            && preloaded_shims.iter().all(|shim| *shim == shim_under_test),
+        "the stand-in agent must run under the command-trace shim under test and no other \
+         ({shim_under_test}) with a live recorder socket: {shim_report:?}; \
+         screen:\n{screen}\nlog: {}",
+        log.path.display()
+    );
+    assert!(
+        screen.contains("SSH-DOWNLOAD intact"),
+        "ssh's download from inside the recorded session was not intact; screen:\n{screen}\n\
+         ssh stderr: {}\nlog: {}",
+        ssh_stderr(),
+        log.path.display()
+    );
+
+    // The remote shell is up once its prompt (`bash --norc`'s default,
+    // `bash-<version>$ `) has been drawn; type into it.
+    let screen = tmux.wait_for(&mut log, "the remote shell's prompt", |screen| {
+        screen.contains("bash-") || screen.contains("SSH-TT-EXITED")
+    });
+    assert!(
+        !screen.contains("SSH-TT-EXITED"),
+        "the interactive ssh session ended before its prompt; screen:\n{screen}\n\
+         ssh stderr: {}\nlog: {}",
+        ssh_stderr(),
+        log.path.display()
+    );
+    tmux.type_text("echo typed-$((6*7))");
+    tmux.keys(&["Enter"]);
+    let screen = tmux.wait_for(&mut log, "the remote shell's answer", |screen| {
+        screen.contains("typed-42") || screen.contains("SSH-TT-EXITED")
+    });
+    assert!(
+        screen.contains("typed-42") && !screen.contains("SSH-TT-EXITED"),
+        "the interactive ssh session did not answer typed input; screen:\n{screen}\n\
+         ssh stderr: {}\nlog: {}",
+        ssh_stderr(),
+        log.path.display()
+    );
+    tmux.type_text("exit");
+    tmux.keys(&["Enter"]);
+    let screen = tmux.wait_for(&mut log, "the interactive ssh's exit", |screen| {
+        screen.contains("SSH-TT-EXITED")
+    });
+    assert!(
+        screen.contains("SSH-TT-EXITED 0"),
+        "the interactive ssh session did not exit cleanly; screen:\n{screen}\n\
+         ssh stderr: {}\nlog: {}",
+        ssh_stderr(),
+        log.path.display()
+    );
 }

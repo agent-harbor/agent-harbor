@@ -8897,6 +8897,13 @@
               "type": "string"
             }
           },
+          "servers": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FleetServerExecutorSummary"
+            },
+            "description": "On a daemon connected to other servers (`[servers.<name>]`,\nSelf-Hosted-Fleet §3.8), each one's own summary, by catalog name.\nThe counts above include every entry that has no `error`\n(DAPP-AREQ3, `specs/Agent-Harbor-GUI.md`). Absent on a server\nconnected to no other."
+          },
           "total": {
             "type": "integer",
             "description": "Total number of registered executors.",
@@ -10685,6 +10692,48 @@
               "$ref": "#/components/schemas/UnmetRequirement"
             },
             "description": "Unmet requirements with reasons"
+          }
+        }
+      },
+      "FleetServerExecutorSummary": {
+        "type": "object",
+        "description": "One connected server's executor summary, as the daemon relays it in\n[`ExecutorSummaryResponse::servers`].",
+        "required": [
+          "server",
+          "total",
+          "available"
+        ],
+        "properties": {
+          "available": {
+            "type": "integer",
+            "description": "Its executors available for tasks (0 when it could not be asked).",
+            "minimum": 0
+          },
+          "byOs": {
+            "type": "object",
+            "description": "Its per-OS breakdown (empty when it could not be asked).",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/OsExecutorCount"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Why the server could not be asked; its counts are then not included."
+          },
+          "server": {
+            "type": "string",
+            "description": "The `[servers.<name>]` catalog name."
+          },
+          "total": {
+            "type": "integer",
+            "description": "Its executors (0 when it could not be asked).",
+            "minimum": 0
           }
         }
       },
@@ -16272,6 +16321,10 @@
         "type": "object",
         "description": "Event-derived session metadata shared by show, list and REST clients.",
         "properties": {
+          "agent_upgrade_pending": {
+            "type": "boolean",
+            "description": "The session is `running`, and a new launch of its agent would run\nanother executable than the one it runs (usually a newer build): an\nagent upgrade is pending.\nThe new version is not carried (the daemon judges this without\nrunning anything the session recorded); clients show it as `pending\nagent <reported version>→?`. Absent (false) otherwise, when nothing\ntells what the session's agent runs, and from servers that predate it."
+          },
           "awaiting_input": {
             "type": "boolean",
             "description": "Whether the session is waiting for user input."
@@ -16322,7 +16375,7 @@
           },
           "reconnecting": {
             "type": "boolean",
-            "description": "The session is `running`, but the daemon that answered restarted and\nhas not heard from the session's recorder since: the recorder still\nruns and is expected to reconnect (`specs/Live-Upgrades.md` § Display,\nOD-5). Clients show it as `reconnecting`, never as `stopped`. It is a\nfield beside the status rather than a `SessionStatus`, because older\nclients and servers reject a status they do not know. Absent (false)\notherwise, and from servers that predate it."
+            "description": "The session is `running`, but the daemon that answered restarted and\nhas not heard from the session's recorder since: the recorder still\nruns and is expected to reconnect. Clients show it as `reconnecting`,\nnever as `stopped`. It is a field beside the status rather than a\n`SessionStatus`, because older clients and servers reject a status they\ndo not know. Absent (false) otherwise, and from servers that predate\nit."
           },
           "reported_outcome": {
             "type": [
@@ -16330,6 +16383,10 @@
               "null"
             ],
             "description": "The `outcome:` the session's own report states — `done`, `partial`,\n`blocked` or `failed` — once it has settled with one\n(`specs/Sub-Session-Reporting.md` § \"How the result reaches the\nparent\": \"Triage without opening every report\"). The agent's claim,\nvalidated against that closed vocabulary; `ah session report <id>` has\nAgent Harbor's annotations on it."
+          },
+          "runner_behind": {
+            "type": "boolean",
+            "description": "The session is `running`, and its runner (the process that owns the\nagent's terminal) is on an older Agent Harbor build than the one\ninstalled on its host. This is information, not a pending upgrade:\nan Agent Harbor update alone never restarts an agent, so the runner\nmoves to the installed build the next time its agent restarts anyway.\nClients show it as `runner behind`. Absent (false) otherwise, when the\nhost has no installed version to compare with, and from servers that\npredate it."
           }
         }
       },
@@ -18731,6 +18788,29 @@
               }
             ],
             "description": "Badge attribution: a deep-research brief the session produced."
+          },
+          {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/SessionGitCommitPatchIdEvent",
+                "description": "Badge attribution: the patch id of the commit the preceding\n`SessionGitCommitAttributed` named. Appended last so every earlier SSZ\nunion index is unchanged; a reader that does not know it drops it and\nkeeps the commit."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "session_git_commit_patch_id"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Badge attribution: the patch id of the commit the preceding\n`SessionGitCommitAttributed` named. Appended last so every earlier SSZ\nunion index is unchanged; a reader that does not know it drops it and\nkeeps the commit."
           }
         ]
       },
@@ -19435,6 +19515,61 @@
             "type": "integer",
             "format": "int64",
             "description": "Unix timestamp (seconds) at which the commit was observed.",
+            "minimum": 0
+          }
+        }
+      },
+      "SessionGitCommitPatchIdEvent": {
+        "type": "object",
+        "description": "Badge attribution: the blinded patch id of a commit that a\n[`SessionGitCommitAttributedEvent`] attributed, carried by\n[`SessionEvent::SessionGitCommitPatchId`].\n\nEmitted right after the commit event it refines, and only for a commit\nthat has a patch of its own. A reader that does not know this event still\ncounts the commit, without the rebase/cherry-pick deduplication the patch\nid adds.",
+        "required": [
+          "session_id",
+          "repo_fingerprint",
+          "commit_sha",
+          "patch_id_sha256",
+          "timestamp"
+        ],
+        "properties": {
+          "commit_sha": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The commit event's `commit_sha`."
+          },
+          "patch_id_sha256": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The commit's blinded patch id, 64 lowercase hex chars:\n`SHA256(\"ah-badge-patch-v1:\" || git patch-id --stable)`. Stable across\na rebase or cherry-pick that leaves the change itself unchanged, so\nthe per-user ledger counts such a commit once."
+          },
+          "repo_fingerprint": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The commit event's `repo_fingerprint`."
+          },
+          "session_id": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "The session of the commit event this refines. UTF-8 encoded."
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The commit event's `timestamp`.",
             "minimum": 0
           }
         }

@@ -45,3 +45,25 @@ and =test_inbound_message_api_config_from_env=.
 - A clean-HEAD run of the two named tests completes on this host with a result.
 - If the crash recurs, the crashing process and the first glibc message are recorded
   alongside the host's allocator and toolchain versions.
+
+* Possibly the command-trace shim (2026-11-05)
+
+  The glibc messages here (=malloc_consolidate(): unaligned fastbin chunk
+  detected=, =corrupted double-linked list=, =malloc(): unsorted double
+  linked list corrupted=) match the ones that the 0.6.16 command-trace shim
+  causes in processes that reap children from a =SIGCHLD= handler:
+  [[file:2026-11-04-the-command-trace-shim-allocates-in-sigchld-context-and-aborts-bash.org]].
+  If these runs were started from an agent session, the shim was preloaded
+  into every process of the run, including the bash wrappers
+  (=scripts/nix-env.sh=, the test-suite helpers) that start =cargo=. A
+  =cargo= exit status of 101, not the 134 of an abort, fits a child of
+  cargo's dying and cargo reporting it.
+
+  Confidence is low to moderate. The mechanism is confirmed for bash. cargo
+  and nextest do not reap from a signal handler; tokio's =SIGCHLD= handler
+  only writes to a self-pipe, which the shim does not trace. No cargo,
+  nextest or rustc core was found on nixos-ci-bare-002 in the last 48 hours,
+  and this issue does not record whether the shim was loaded. To tell: rerun
+  with =env -u LD_PRELOAD -u AH_CMDTRACE_SOCKET -u AH_CMDTRACE_LOG=, or with
+  a shim built with the fix.
+

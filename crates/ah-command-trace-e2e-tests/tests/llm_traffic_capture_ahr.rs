@@ -63,6 +63,7 @@ fn capture_flags() -> Vec<String> {
 /// the investigator uses, run as a separate process.
 async fn replay_llm_traffic(ahr: &Path, json: bool) -> String {
     let mut cmd = Command::new(ah_path());
+    clear_enclosing_session_env(&mut cmd);
     cmd.args(["agent", "replay", "--print-llm-traffic"]);
     if json {
         cmd.arg("--json");

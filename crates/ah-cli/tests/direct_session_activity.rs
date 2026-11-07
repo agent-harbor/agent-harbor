@@ -6,7 +6,11 @@
 #![cfg(unix)]
 
 use ah_rest_api_contract::SessionEvent;
-use ah_server::recorder::RecordingAggregator;
+
+#[path = "common/daemon_stand_in.rs"]
+mod daemon_stand_in;
+
+use daemon_stand_in::services;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -61,77 +65,6 @@ fn initialize_workspace(workspace: &Path) {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-}
-
-struct Services(Vec<tokio::task::JoinHandle<()>>);
-impl Drop for Services {
-    fn drop(&mut self) {
-        for handle in &self.0 {
-            handle.abort();
-        }
-    }
-}
-
-async fn services(home: &Path) -> (Services, String, PathBuf, PathBuf, PathBuf) {
-    let recordings = home.join("recordings");
-    std::fs::create_dir_all(&recordings).unwrap();
-    let control = home.join("control.sock");
-    let task = home.join("task.sock");
-    let pid = home.join("daemon.pid");
-    let mut control_listener = ah_ipc::IpcListener::bind(&control).unwrap();
-    let mut listener = ah_ipc::IpcListener::bind(&task).unwrap();
-    ah_server::pidfile::write_pid_file_atomic(
-        &pid,
-        &ah_server::pidfile::DaemonPidFile {
-            pid: std::process::id(),
-            version: env!("CARGO_PKG_VERSION").into(),
-            started_at: chrono::Utc::now().to_rfc3339(),
-            control_sock: control.clone(),
-            rest: None,
-            fleet: None,
-            acp_sock: None,
-            task_manager_sock: Some(task.clone()),
-            build: None,
-            commit: None,
-            log_file: None,
-        },
-    )
-    .unwrap();
-    let aggregator = RecordingAggregator::new(recordings.clone());
-    let control_handle =
-        tokio::spawn(async move { while control_listener.accept().await.is_ok() {} });
-    let recorder_handle = tokio::spawn(async move {
-        let mut connections = tokio::task::JoinSet::new();
-        while let Ok(stream) = listener.accept().await {
-            let aggregator = aggregator.clone();
-            connections.spawn(async move {
-                let _ = aggregator.handle_connection(stream).await;
-            });
-        }
-    });
-    let config = ah_rest_server::ServerConfig {
-        bind_addr: "127.0.0.1:0".parse().unwrap(),
-        database_path: home.join("daemon.sqlite").to_string_lossy().into_owned(),
-        recordings_dir: Some(recordings),
-        ..Default::default()
-    };
-    let deps = ah_rest_server::dependencies::DefaultServerDependencies::new_read_only(config)
-        .await
-        .unwrap();
-    let (state, _abort) = deps.into_state_with_abort_handles();
-    let server = ah_rest_server::Server::with_state(state.config.clone(), state).await.unwrap();
-    let bound = server.bind().await.unwrap();
-    let url = format!("http://{}", bound.local_addr());
-    let rest_handle = tokio::spawn(async move {
-        bound.serve().await.unwrap();
-    });
-    (
-        Services(vec![control_handle, recorder_handle, rest_handle]),
-        url,
-        task,
-        pid,
-        control,
-    )
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -856,4 +789,140 @@ async fn a_foreground_launch_whose_agent_is_killed_says_which_signal() {
         "agent exited with status 143 (SIGTERM)",
     )
     .await;
+}
+
+/// A direct `ah claude` launch in the `ai --ah-lite` composition (host HOME,
+/// `--home-isolation host`; `specs/CLI/direct-launchers.md` "Host-home
+/// launches") whose Claude transcript lands where Claude Code writes it,
+/// `$HOME/.claude/projects/<slug>/<id>.jsonl`, must deliver the transcript's
+/// content (user input, tool use, tool result) to the daemon's event store.
+///
+/// Only the LLM/agent is faked: a script behind `AH_CLAUDE_BINARY` that writes
+/// the recorded Claude transcript fixture. The `ah` launcher, recorder,
+/// aggregator and AHR reader are the real ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_claude_host_home_launch_content_reaches_local_event_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("ah-home");
+    let host_home = tmp.path().join("host-home");
+    std::fs::create_dir_all(&host_home).unwrap();
+    let (_services, _url, _task, pid, control) = services(&home).await;
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    initialize_workspace(&work);
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../ah-tui/tests/fixtures/dual_ui/claude.session.jsonl");
+    let fake = tmp.path().join("claude");
+    // Mirrors Claude Code: transcript under $HOME/.claude/projects/<cwd slug>/.
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import datetime, json, os, pathlib, sys, time
+if '--version' in sys.argv:
+    print('2.1.272 (Claude Code)'); sys.exit(0)
+time.sleep(0.5)
+cwd = os.getcwd()
+base = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=30)
+project = pathlib.Path(os.environ.get('CLAUDE_CONFIG_DIR') or pathlib.Path.home() / '.claude') / 'projects' / cwd.replace('/', '-')
+project.mkdir(parents=True, exist_ok=True)
+out = project / 'fake-claude-session.jsonl'
+with out.open('w') as f:
+    for i, line in enumerate(pathlib.Path({fixture:?}).read_text().splitlines()):
+        row = json.loads(line)
+        row['cwd'] = cwd
+        row['timestamp'] = (base + datetime.timedelta(seconds=i)).isoformat()
+        f.write(json.dumps(row) + '\n')
+        f.flush()
+        time.sleep(0.2)
+time.sleep(3)
+"#,
+        fixture = fixture.to_string_lossy()
+    );
+    ah_test_process_tree::write_executable(&fake, script).unwrap();
+    let log_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/direct-session-activity");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log = log_dir.join(format!(
+        "direct-claude-content-{}.log",
+        uuid::Uuid::new_v4()
+    ));
+    let output = tokio::time::timeout(
+        Duration::from_secs(90),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"))
+            .args([
+                "claude",
+                "--non-interactive",
+                "--no-viewer",
+                "--no-sandbox",
+                "--working-copy",
+                "in-place",
+                "--fs-snapshots",
+                "disable",
+                "--home-isolation",
+                "host",
+                "content test",
+            ])
+            .env("HOME", &host_home)
+            // The launcher resolves the caller's home from the passwd database; this
+            // test-only override (`ah_core::user_home::AH_TEST_HOME_ENV`) points it at
+            // the fixture home the stand-in agent writes to.
+            .env("_AH_TEST_HOME", &host_home)
+            .env("AH_HOME", &home)
+            .env("AH_CLAUDE_BINARY", &fake)
+            .env("ANTHROPIC_API_KEY", FAKE_ANTHROPIC_API_KEY)
+            .env("AH_DAEMON_PID_FILE", pid)
+            .env("AH_DAEMON_CONTROL_SOCK", control)
+            .env_remove("ANTHROPIC_AUTH_TOKEN")
+            .env_remove("ANTHROPIC_API_KEY_FILE")
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("AH_CLAUDE_CREDENTIALS_JSON_FILE")
+            .current_dir(&work)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    std::fs::write(
+        &log,
+        format!(
+            "status={}\nstdout={}\nstderr={}\n",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
+    .unwrap();
+    let recordings = home.join("recordings");
+    let mut dirs: Vec<String> = std::fs::read_dir(&recordings)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    dirs.sort();
+    let id = dirs
+        .iter()
+        .find(|d| recordings.join(d).join("events.ahr").exists())
+        .unwrap_or_else(|| {
+            panic!(
+                "no session wrote events.ahr; dirs={dirs:?}; log={}",
+                log.display()
+            )
+        })
+        .clone();
+    let persisted = ah_rest_server::ahr_events::reconstruct_session_events(
+        &recordings.join(&id).join("events.ahr"),
+    )
+    .unwrap();
+    let kinds: Vec<String> = persisted
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap()["type"].as_str().unwrap_or("?").to_owned())
+        .collect();
+    for wanted in ["user_input", "tool_use", "tool_result"] {
+        assert!(
+            kinds.iter().any(|k| k == wanted),
+            "daemon event store (events.ahr of {id}) missing `{wanted}`; kinds={kinds:?}; log={}",
+            log.display()
+        );
+    }
 }

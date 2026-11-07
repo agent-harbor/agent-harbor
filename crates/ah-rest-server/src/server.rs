@@ -1819,6 +1819,11 @@ impl Server {
                 "/sessions/:id/llm-traffic/export",
                 get(handlers::session_llm_traffic::export_llm_traffic),
             )
+            // What every traffic source held (specs/LLM-Traffic-Sources.md).
+            .route(
+                "/sessions/:id/llm-traffic/availability",
+                get(handlers::session_llm_traffic::get_llm_traffic_availability),
+            )
             // Fleet-Session-Archive FSA5 — search the session index of the
             // caller's tenant, and excerpt one session around a match.
             .route(
@@ -2826,11 +2831,26 @@ impl Server {
                     "/auth/password/session",
                     post(crate::webui_password::password_session),
                 )
+                // SETPW-AREQ2: the owner sets the WebUI password over the admin
+                // API (`ah server set-password --server`). Not tenant-exempt.
+                .route(
+                    "/auth/webui-password",
+                    axum::routing::put(crate::webui_password::set_password),
+                )
                 // Self-Hosted-Fleet §3.9 (step 2b): the passkey sign-in. The sign-in
                 // routes authenticate their own caller; enrolment needs a WebUI session.
                 .route(
                     "/auth/webui/sign-in",
                     get(crate::webui_passkey::sign_in_methods),
+                )
+                // WSIGN-AREQ3 and WSIGN-AREQ6: the browser's own session, its
+                // sign-out, and the sign-in counters. Not tenant-exempt: on a hub
+                // with REST authentication they need the session or a credential.
+                .route("/auth/webui/session", get(crate::webui_session::session))
+                .route("/auth/webui/sign-out", post(crate::webui_session::sign_out))
+                .route(
+                    "/auth/webui/sign-in/stats",
+                    get(crate::webui_session::sign_in_stats),
                 )
                 .route(
                     "/auth/passkey/sign-in/options",
@@ -4488,6 +4508,7 @@ impl BoundServer {
                     session_listener,
                     gated.into_make_service_with_connect_info::<SocketAddr>(),
                 )
+                .tcp_nodelay(true)
                 .await
                 {
                     warn!(%error, "the session listener stopped");
@@ -4498,10 +4519,19 @@ impl BoundServer {
         // The peer address reaches handlers as `ConnectInfo`: the remote LLM
         // proxy routes refuse to issue a token over plain HTTP to a
         // non-loopback peer (`handlers::llm_proxy`, decision Q29).
+        //
+        // `TCP_NODELAY` on every accepted connection: the terminal WebSocket
+        // sends an echo and the agent's redraw as two small frames moments
+        // apart, and Nagle's algorithm holds the second until the client
+        // acknowledges the first, a whole network round trip later
+        // (specs/WebUI-Terminal-Size.md TSIZE-AREQ8;
+        // issues/2026-11-06-hub-listener-does-not-set-tcp-nodelay.org).
+        // https://www.rfc-editor.org/rfc/rfc896
         let rest_server = axum::serve(
             listener,
             app.into_make_service_with_connect_info::<SocketAddr>(),
         )
+        .tcp_nodelay(true)
         .with_graceful_shutdown(shutdown);
 
         // M3: the supervisor's per-bot workers run as a detached task

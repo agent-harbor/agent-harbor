@@ -313,11 +313,15 @@ fn set_executable(path: &Path) {
 // ---------------------------------------------------------------------------
 
 /// Golden files of the assembled full and lite prompts for each built-in role
-/// and two representative Extension sets: none, and the two fixture practices
-/// (a file-form practice with base, role and task fragments, an interpolated
-/// option and a role- and tier-limited fragment; and a prompt-program practice
-/// filling the `build-tool` slot). Any drift in a base prompt, a role prompt, a
-/// fragment or the assembly rule shows as a golden diff in review.
+/// and three representative Extension sets: none (the base and role prompts
+/// alone); the built-in Extensions that are enabled by default (what a user
+/// who configures nothing receives: the base prompt, the
+/// `spec-driven-development` practice EP3 moved the spec-driven guidance into,
+/// and the role prompt); and the two fixture practices (a file-form practice
+/// with base, role and task fragments, an interpolated option and a role- and
+/// tier-limited fragment; and a prompt-program practice filling the
+/// `build-tool` slot). Any drift in a base prompt, a role prompt, a fragment or
+/// the assembly rule shows as a golden diff in review.
 ///
 /// Anti-vacuity: the cell first proves the two sets assemble differently and
 /// that the fixtures' markers land where their targets say, so a golden file
@@ -340,7 +344,30 @@ fn e2e_practices_prompt_golden_per_combination() {
         ),
         load(&fixtures.join("computed-guidance"), &[]),
     ];
-    let sets: [(&str, &[AssemblyExtension]); 2] = [("none", &[]), ("practices", &practices)];
+    let temp = tempfile::tempdir().expect("tempdir");
+    let catalog = ah_extensions::builtin::BuiltinCatalog::discover(&ah_lib)
+        .with_cache_root(temp.path().join("builtin-cache"));
+    let defaults: Vec<AssemblyExtension> = catalog
+        .entries()
+        .filter(|entry| entry.manifest.declared_default_enabled())
+        .map(|entry| {
+            let dir = catalog
+                .materialized_dir(&entry.manifest.name)
+                .expect("materialize")
+                .expect("a directory");
+            AssemblyExtension::load(&dir, BTreeMap::new(), "built-in").expect("load")
+        })
+        .collect();
+    assert_eq!(
+        defaults.iter().map(AssemblyExtension::name).collect::<Vec<_>>(),
+        vec!["spec-driven-development"],
+        "the built-ins enabled by default"
+    );
+    let sets: [(&str, &[AssemblyExtension]); 3] = [
+        ("none", &[]),
+        ("default", &defaults),
+        ("practices", &practices),
+    ];
     let update = std::env::var_os("AH_UPDATE_GOLDEN").is_some();
     let mut mismatches = Vec::new();
     let mut compared = 0;
@@ -375,6 +402,11 @@ fn e2e_practices_prompt_golden_per_combination() {
                 } else {
                     assert!(snapshot.task_text.is_empty());
                     assert!(!snapshot.system_text.contains("EP2-FIXTURE"));
+                    assert_eq!(
+                        snapshot.system_text.contains("the `spec-driven-development` practice"),
+                        set == "default",
+                        "{set}/{role}/{tier}: only the default set carries the default practice"
+                    );
                 }
                 let rendered = format!(
                     "<!-- golden: role={role} tier={tier} set={set} delivery={} \
@@ -411,7 +443,7 @@ fn e2e_practices_prompt_golden_per_combination() {
             }
         }
     }
-    assert_eq!(compared, 2 * BUILT_IN_ROLES.len() * TIERS.len());
+    assert_eq!(compared, sets.len() * BUILT_IN_ROLES.len() * TIERS.len());
     assert!(
         mismatches.is_empty(),
         "assembled prompts drifted from their golden files (rerun with AH_UPDATE_GOLDEN=1 \
@@ -656,7 +688,25 @@ fn e2e_practices_base_prompt_mandatory() {
                 .materialized_dir(&entry.manifest.name)
                 .expect("materialize")
                 .expect("a directory");
-            AssemblyExtension::load(&dir, BTreeMap::new(), "built-in").expect("load")
+            // A required option without a default (`agents-branch-workflow`'s
+            // `repository-class`) needs a value to assemble; take its first
+            // allowed value.
+            let options: BTreeMap<String, String> = entry
+                .manifest
+                .options
+                .iter()
+                .filter(|option| option.required && option.default.is_none())
+                .map(|option| {
+                    let value = option.enum_values.first().cloned().unwrap_or_else(|| {
+                        panic!(
+                            "{}: required option {} has no enum",
+                            entry.manifest.name, option.key
+                        )
+                    });
+                    (option.key.clone(), value)
+                })
+                .collect();
+            AssemblyExtension::load(&dir, options, "built-in").expect("load")
         })
         .collect();
     assert!(

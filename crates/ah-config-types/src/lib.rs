@@ -56,6 +56,7 @@ pub mod spend;
 pub mod starting_point;
 pub mod sudo;
 pub mod ui;
+pub mod upgrades;
 
 #[cfg(test)]
 mod manager_config_tests {

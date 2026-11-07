@@ -1,6 +1,6 @@
 ---
 title: Session Viewer Status Bar
-status: Approved in part; SVSB-AREQ1..7 proposed (2026-11-04)
+status: Approved (operator, 2026-11-05)
 last_updated: 2026-11-04
 ---
 
@@ -48,11 +48,11 @@ stays put across a runtime UI switch
 
 ## Authoritative requirements
 
-Operator decisions of 2026-11-04, `[status:proposed]` until approved.
+Operator decisions of 2026-11-04 and 2026-11-05, approved 2026-11-05.
 
 <a id="svsb-areq1"></a>
 
-### SVSB-AREQ1: The changes segment follows the snapshot mode `[status:proposed]`
+### SVSB-AREQ1: The changes segment follows the snapshot mode
 
 A session that runs with filesystem snapshots disabled (`--fs-snapshots
 disable`) shows no changes segment in any view, and the recorded-changes
@@ -63,14 +63,14 @@ recorded`.
 
 <a id="svsb-areq2"></a>
 
-### SVSB-AREQ2: No scroll position in the row `[status:proposed]`
+### SVSB-AREQ2: No scroll position in the row
 
 The row shows no scroll position (formerly `42/61 ↕`) in any view. _Why_: it
 carries nothing the operator uses. _Observed_: no `↕` in any rendered row.
 
 <a id="svsb-areq3"></a>
 
-### SVSB-AREQ3: `N% ctx`, clickable `[status:proposed]`
+### SVSB-AREQ3: `N% ctx`, clickable
 
 The context figure reads `N% ctx` and is shown whenever a usage source is
 attached, including the native live recorder of a session launched through
@@ -82,7 +82,7 @@ opens the breakdown.
 
 <a id="svsb-areq4"></a>
 
-### SVSB-AREQ4: No switch affordance in the native live recorder `[status:proposed]`
+### SVSB-AREQ4: No switch affordance in the native live recorder
 
 The native live recorder's row shows no `Switch to AH TUI` affordance. The
 switch remains reachable as the leader followed by
@@ -93,7 +93,7 @@ native live row contains no `Switch to AH TUI`.
 
 <a id="svsb-areq5"></a>
 
-### SVSB-AREQ5: The row's gutter matches the agent's `[status:proposed]`
+### SVSB-AREQ5: The row's gutter matches the agent's
 
 The blank columns at both ends of the row equal the inset the session's
 third-party agent uses for its own rows ([gutter table](#gutters)). _Why_: the
@@ -103,7 +103,7 @@ session the row's first glyph is in the same column as Claude Code's
 
 <a id="svsb-areq6"></a>
 
-### SVSB-AREQ6: The session cost, switchable between real and API-equivalent `[status:proposed]`
+### SVSB-AREQ6: The session cost, switchable between real and API-equivalent
 
 The row shows the session's cost in dollars. Clicking it opens the
 [cost popup](#cost-popup), which breaks the cost down and has a **Show real
@@ -116,7 +116,7 @@ viewer, and the popup shows both figures.
 
 <a id="svsb-areq7"></a>
 
-### SVSB-AREQ7: Runway to rotation, with rotate-now `[status:proposed]`
+### SVSB-AREQ7: Runway to rotation, with rotate-now
 
 The row shows how long the session's current account lasts before a rotation
 is needed. Clicking it opens the [account popup](#account-popup), which shows
@@ -127,7 +127,7 @@ session's next request to another account.
 
 <a id="svsb-areq8"></a>
 
-### SVSB-AREQ8: The row is a user-configurable template of named widgets `[status:proposed]`
+### SVSB-AREQ8: The row is a user-configurable template of named widgets
 
 What the row shows, and in what order, is a template the user sets in
 configuration, naming each widget by its name
@@ -141,7 +141,7 @@ template of `{cost} {spacer} {context}` renders exactly those two widgets.
 
 <a id="svsb-areq9"></a>
 
-### SVSB-AREQ9: Extensions contribute widgets `[status:proposed]`
+### SVSB-AREQ9: Extensions contribute widgets
 
 An [Extension](Extensions.md) can contribute status-bar widgets, which a
 template names as `<plugin-id>.<widget-id>`. A contributed widget behaves like a
@@ -154,7 +154,7 @@ widget named in the template renders, updates, shortens and opens its panel.
 
 <a id="svsb-areq10"></a>
 
-### SVSB-AREQ10: The spending rate, next to the total, by default `[status:proposed]`
+### SVSB-AREQ10: The spending rate, next to the total, by default
 
 The row shows the session's spending rate in dollars per hour (`$4.20/h`) next
 to its total cost, and the default templates show both. The rate follows the
@@ -209,7 +209,8 @@ Label details:
 The row is laid out from its view's template (SVSB-AREQ8). Widgets left of
 `{spacer}` form the left group, those right of it are right-aligned, and
 adjacent widgets in a group are separated by `•` (docked widgets: `switch`,
-`acp`, `leader`, by two spaces). A widget that is not shown at the moment (the
+`acp`, `leader`, by two spaces). The spacer is at least two columns wide, so
+the two groups never read as one. A widget that is not shown at the moment (the
 segment table's "Shown when") takes no space and no separator. The relay
 notice is not a template widget: it always takes the left edge.
 

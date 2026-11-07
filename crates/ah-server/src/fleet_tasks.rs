@@ -13,10 +13,11 @@
 //! to the control socket (`LaunchTask` with a fleet target,
 //! `GetFleetTargets`).
 
+use ah_domain_types::SessionPriority;
 use ah_rest_api_contract::Session;
 use ah_rest_api_contract::{
-    CreateTaskRequest, CreateTaskResponse, ExecutorInventory, FleetServer, InboxResponse,
-    ProblemDetails, SessionOrigin,
+    CreateTaskRequest, CreateTaskResponse, ExecutorInventory, ExecutorSummaryResponse, FleetServer,
+    InboxResponse, ProblemDetails, SessionOrigin,
 };
 use ah_rest_client::{RestClient, RestClientError};
 use ah_rest_server::fleet_upstream::{
@@ -119,6 +120,18 @@ impl UpstreamBroker {
             .map_err(|error| upstream_error(server, error))
     }
 
+    /// `server`'s own executor summary (its `GET /api/v1/executors/summary`).
+    pub async fn fleet_executor_summary(
+        &self,
+        server: &str,
+    ) -> Result<ExecutorSummaryResponse, FleetUpstreamError> {
+        let client = self.fleet_client(server)?;
+        client
+            .get_executor_summary()
+            .await
+            .map_err(|error| upstream_error(server, error))
+    }
+
     /// `server`'s inbox (its `GET /api/v1/inbox`).
     pub async fn fleet_inbox(&self, server: &str) -> Result<InboxResponse, FleetUpstreamError> {
         let client = self.fleet_client(server)?;
@@ -205,6 +218,13 @@ impl FleetUpstream for UpstreamBroker {
         self.fleet_executors(server).await
     }
 
+    async fn executor_summary(
+        &self,
+        server: &str,
+    ) -> Result<ExecutorSummaryResponse, FleetUpstreamError> {
+        self.fleet_executor_summary(server).await
+    }
+
     async fn create_task(
         &self,
         server: &str,
@@ -227,6 +247,15 @@ impl FleetUpstream for UpstreamBroker {
 
     async fn session(&self, server: &str, session_id: &str) -> Result<Session, FleetUpstreamError> {
         self.fleet_session(server, session_id).await
+    }
+
+    async fn update_session_priority(
+        &self,
+        server: &str,
+        session_id: &str,
+        priority: SessionPriority,
+    ) -> Result<Session, FleetUpstreamError> {
+        self.fleet_update_session_priority(server, session_id, priority).await
     }
 
     fn session_pty(

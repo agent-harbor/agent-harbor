@@ -1,0 +1,891 @@
+#!/usr/bin/env python3
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+
+"""Decide what the pre-push `clippy-workspace` hook lints, from past passes.
+
+The pre-push gate lints the whole workspace, which takes up to half an hour on
+a loaded host. On a busy branch another session often lands a push while the
+gate runs; the remote then rejects ours, the session merges or rebases onto
+the new tip, and the retry used to lint the whole workspace again although the
+tree it had checked passed and only the incoming change was new. This script
+remembers passing runs and uses them to narrow the retry:
+
+1. A push of a tree that already passed with the same lint inputs (``key``)
+   lints nothing.
+2. A push whose tree is exactly the clean merge of a commit that passed with
+   the remote tip being pushed to (``git merge-tree --write-tree <passed>
+   <remote>`` yields ``HEAD^{tree}``), which covers a merge and a rebase that
+   needed no hand edits, lints the packages the difference from the passed
+   tree touches, plus their reverse dependencies: the commit-scoped selection
+   of scripts/hooks/clippy-scope.py, with its whole-workspace fallbacks,
+   applied to that difference, widened by the packages that compile a changed
+   non-Rust file (see ``compile_time_readers``), which that selection, made
+   for ``.rs`` and ``Cargo.toml`` paths, never sees.
+3. Anything else lints the whole workspace, unless the push changes no file
+   a workspace member compiles: the difference between the remote tip prek
+   reports (``PRE_COMMIT_FROM_REF``) and the pushed commit, read the same way
+   as the incoming change in 2, selects nothing. Such a push lints nothing
+   and records nothing, since no lint ran. This is decided before anything
+   else (whatever the working tree holds), because the hook runs on every
+   push (``always_run``): the ``files`` pattern it once had saw only ``.rs``
+   and Cargo paths, so a push that changed only a file a crate compiles
+   (``include_str!``, a build script's input) or only deleted a source was
+   never linted. A push whose change does reach a member, and that touches
+   (adds, changes or deletes) a path the ``files`` pattern matched
+   (``RUST_PATH``), lints the whole workspace as before; one that touches
+   none, so only non-Rust files a member compiles, lints the members that
+   selection names, plus their reverse dependencies, or the whole workspace
+   when the selection falls back to it. That narrowed run checks part of
+   the tree, so it is recorded only when the remote tip's tree is itself a
+   recorded pass.
+
+Only a push narrows: the hook outside ``git push`` (CI runs it with
+``prek run --all-files --hook-stage pre-push``) always lints the whole
+workspace, and in CI (``GITHUB_ACTIONS`` set; the dev shell exports ``CI=1``
+on every host, so ``CI`` cannot tell) nothing is read or written.
+
+The pushed tree is the one clippy checks only when ``HEAD`` is the pushed
+commit and the working tree is clean, with no assume-unchanged or
+skip-worktree index entry hiding a difference (the hook lints the working
+tree, not the pushed commit); otherwise the whole workspace is linted and nothing is
+recorded.
+
+The key holds every lint input that is not in the tree: the platform, the
+hook entry's text and arguments, the features and excluded packages, the
+identity of rustc, cargo, cargo-clippy and clippy-driver (resolved path and
+version output), the ``CARGO_*``/``RUST*`` environment, the Nix store paths on
+``PATH`` (the dev shell's tools, which build scripts may run), the cargo
+configuration files outside the checkout, and the blobs of the scripts the
+hook runs that the crate selection does not treat as global. The tree itself
+covers everything else, and on the merge path the selection reads any change
+to a global input (root ``Cargo.toml``, ``clippy.toml``, ``rust-toolchain``,
+...) as the whole workspace.
+
+The cache lives in the repository's common git directory
+(``$(git rev-parse --git-common-dir)/ah-clippy-push-gate``), shared by every
+worktree: an entry is addressed by its full key plus tree, with the checkout
+path normalised out, so a pass recorded in one worktree is equally valid in
+another, and the reviewer's or a sibling worktree's pass narrows this one's
+retry. Entries are written whole to a temporary file and renamed into place,
+so concurrent writers never expose a partial entry. An entry that does not
+parse, whose digest or file name does not match its content, or whose key or
+format differs is a miss; so is an unreadable directory. Nothing but a
+successful lint writes an entry. An entry older than ``MAX_AGE_SECONDS``
+(by the time it records) is a miss and is pruned, and at most
+``MAX_ENTRIES`` are kept, the oldest dropped first.
+
+Usage, from the hook entry::
+
+    clippy-push-gate.py plan [--features=F] [--exclude P ...] -- MODE [ARGS...]
+    clippy-push-gate.py record --token TOKEN [--features=F] [--exclude P ...] -- MODE [ARGS...]
+
+``plan`` prints one line: ``skip``, or a record token (``-`` when the run must
+not be recorded) followed by the cargo package arguments. ``record`` stores a
+pass after clippy succeeded. Neither ever fails the hook by itself: a plan
+that cannot be computed lints the whole workspace, unrecorded, and a record
+that cannot be written is reported and dropped.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import importlib.util
+import json
+import os
+import platform
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parents[2]
+
+#: Bumped whenever the entry layout or the meaning of a key field changes, so
+#: entries written by an older gate are misses.
+FORMAT = 1
+#: The cache keeps the most recent entries only, per repository (the cache
+#: is shared by its worktrees).
+MAX_ENTRIES = 200
+#: A pass older than this is not reused: the inputs the key cannot see (a
+#: dependency's sources in a cache, the host) are trusted for a bounded time.
+MAX_AGE_SECONDS = 14 * 24 * 3600
+#: Clock skew tolerated for an entry stored "in the future".
+_FUTURE_SLACK_SECONDS = 3600
+#: How many passes with the current key are tried as the base of a merge.
+MAX_CANDIDATES = 16
+CACHE_DIR_NAME = "ah-clippy-push-gate"
+
+#: Tree paths the hook runs that the crate selection does not count as global.
+#: Their blobs are part of the key, so a change to one (in the pushed tree or
+#: in the incoming change) never reuses a pass.
+HOOK_SCRIPTS = (
+    "scripts/hooks/clippy-push-gate.py",
+    "scripts/check-cargo-subcommand-toolchain.sh",
+    "dev-bin/cargo",
+)
+
+#: ``CARGO_*``/``RUST*`` variables that cannot change a lint result: output
+#: locations and parallelism, terminal and logging, network and credentials
+#: (whose values must not be stored either).
+_IGNORED_ENV = re.compile(
+    r"^(?:CARGO_TARGET_DIR|CARGO_BUILD_TARGET_DIR|CARGO_BUILD_JOBS|CARGO_INCREMENTAL|CARGO_MAKEFLAGS"
+    r"|CARGO_TERM_.*|CARGO_LOG.*|CARGO_HTTP_.*|CARGO_NET_.*|CARGO_REGISTRIES_.*|CARGO_REGISTRY_.*"
+    r"|RUST_LOG.*|RUST_BACKTRACE|RUST_LIB_BACKTRACE)$"
+)
+_KEY_ENV = re.compile(r"^(?:CARGO_|RUST)")
+_HEX = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+
+
+def _log(message: str) -> None:
+    print(f"clippy-push-gate: {message}", file=sys.stderr)
+
+
+def _git(*args: str, check: bool = True) -> subprocess.CompletedProcess[bytes]:
+    return subprocess.run(["git", *args], cwd=ROOT, capture_output=True, check=check)
+
+
+def _git_out(*args: str) -> str:
+    return _git(*args).stdout.decode("utf-8", "surrogateescape").strip()
+
+
+def _digest(text: str | bytes) -> str:
+    data = text.encode("utf-8", "surrogateescape") if isinstance(text, str) else text
+    return hashlib.sha256(data).hexdigest()
+
+
+def _canonical(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+# -- the cache ----------------------------------------------------------------
+
+
+class CacheError(Exception):
+    """An entry that cannot be trusted."""
+
+
+@dataclass(frozen=True)
+class Entry:
+    tree: str
+    commit: str
+    path: Path
+
+
+class Cache:
+    """Passing runs, one file per (key, tree)."""
+
+    def __init__(self, directory: Path) -> None:
+        self.directory = directory
+
+    @staticmethod
+    def name(key: dict[str, Any], tree: str) -> str:
+        return _digest(_canonical({"key": key, "tree": tree})) + ".json"
+
+    def _read(self, path: Path, key: dict[str, Any]) -> Entry:
+        try:
+            data = json.loads(path.read_bytes().decode("utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as error:
+            raise CacheError(f"{path.name}: unreadable ({error})") from error
+        if not isinstance(data, dict) or data.get("format") != FORMAT:
+            raise CacheError(f"{path.name}: unknown format")
+        body = {k: v for k, v in data.items() if k != "digest"}
+        if data.get("digest") != _digest(_canonical(body)):
+            raise CacheError(f"{path.name}: digest does not match its content")
+        tree, commit = data.get("tree"), data.get("commit")
+        if not (isinstance(tree, str) and _HEX.match(tree) and isinstance(commit, str) and _HEX.match(commit)):
+            raise CacheError(f"{path.name}: malformed tree or commit")
+        if data.get("key") != key:
+            raise CacheError(f"{path.name}: recorded with other lint inputs")
+        stored = data.get("stored")
+        if not isinstance(stored, int) or isinstance(stored, bool):
+            raise CacheError(f"{path.name}: no storage time")
+        age = time.time() - stored
+        if age > MAX_AGE_SECONDS or age < -_FUTURE_SLACK_SECONDS:
+            raise CacheError(f"{path.name}: expired (stored {int(age) // 86400} days ago)")
+        if path.name != self.name(key, tree):
+            raise CacheError(f"{path.name}: file name does not match its content")
+        return Entry(tree, commit, path)
+
+    def lookup(self, key: dict[str, Any], tree: str) -> Entry | None:
+        path = self.directory / self.name(key, tree)
+        try:
+            entry = self._read(path, key)
+        except CacheError as error:
+            if path.exists():
+                _log(f"ignoring cache entry {error}")
+            return None
+        return entry if entry.tree == tree else None
+
+    def candidates(self, key: dict[str, Any]) -> list[Entry]:
+        """Passes recorded with ``key``, newest first."""
+
+        try:
+            paths = [p for p in self.directory.iterdir() if p.suffix == ".json"]
+            paths.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            return []
+        found = []
+        for path in paths:
+            try:
+                found.append(self._read(path, key))
+            except CacheError:
+                continue
+            if len(found) >= MAX_CANDIDATES:
+                break
+        return found
+
+    def store(self, key: dict[str, Any], tree: str, commit: str) -> None:
+        self.directory.mkdir(parents=True, exist_ok=True)
+        body = {"format": FORMAT, "key": key, "tree": tree, "commit": commit, "stored": int(time.time())}
+        data = {**body, "digest": _digest(_canonical(body))}
+        handle, temporary = tempfile.mkstemp(dir=self.directory, prefix=".tmp-", suffix=".part")
+        try:
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                stream.write(json.dumps(data, sort_keys=True, indent=1))
+            os.replace(temporary, self.directory / self.name(key, tree))
+        except BaseException:
+            Path(temporary).unlink(missing_ok=True)
+            raise
+        self._prune()
+
+    def _prune(self) -> None:
+        try:
+            paths = sorted(
+                (p for p in self.directory.iterdir() if p.suffix in (".json", ".part")),
+                key=lambda p: p.stat().st_mtime,
+                reverse=True,
+            )
+        except OSError:
+            return
+        now = time.time()
+        stale_parts = [p for p in paths if p.suffix == ".part" and now - p.stat().st_mtime > 3600]
+        entries = [p for p in paths if p.suffix == ".json"]
+        expired = [p for p in entries[:MAX_ENTRIES] if self._expired(p, now)]
+        for path in entries[MAX_ENTRIES:] + expired + stale_parts:
+            path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _expired(path: Path, now: float) -> bool:
+        """Whether the entry at ``path`` records a storage time past the expiry.
+
+        Read from the content, not the mtime, which a copy or a checkout tool
+        can refresh. An entry that cannot be read is left to the reader, which
+        ignores it, and to the cap.
+        """
+
+        try:
+            stored = json.loads(path.read_bytes().decode("utf-8")).get("stored")
+        except (OSError, UnicodeDecodeError, ValueError, AttributeError):
+            return False
+        return isinstance(stored, int) and now - stored > MAX_AGE_SECONDS
+
+
+def cache_directory() -> Path:
+    common = _git_out("rev-parse", "--path-format=absolute", "--git-common-dir")
+    return Path(common) / CACHE_DIR_NAME
+
+
+# -- the key ------------------------------------------------------------------
+
+
+def _normalise(value: str) -> str:
+    """Drop the checkout's own path, so worktrees of one repository share entries."""
+
+    return value.replace(str(ROOT), "<checkout>")
+
+
+def _tool(name: str, *args: str) -> dict[str, str]:
+    path = shutil.which(name)
+    if path is None:
+        return {"path": "<absent>"}
+    output = subprocess.run([path, *args], cwd=ROOT, capture_output=True, check=False)
+    return {
+        "path": _normalise(os.path.realpath(path)),
+        "version": output.stdout.decode("utf-8", "replace") + f"exit {output.returncode}",
+    }
+
+
+def _cargo_configs_outside_checkout() -> dict[str, str]:
+    """Cargo reads configuration from every parent directory and CARGO_HOME."""
+
+    found: dict[str, str] = {}
+    directories = list(ROOT.parents)
+    cargo_home = os.environ.get("CARGO_HOME")
+    homes = [Path(cargo_home)] if cargo_home else [Path.home() / ".cargo"]
+    candidates = [d / ".cargo" / n for d in directories for n in ("config", "config.toml")]
+    candidates += [h / n for h in homes for n in ("config", "config.toml")]
+    for path in candidates:
+        try:
+            found[str(path)] = _digest(path.read_bytes())
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise RuntimeError(f"cannot read {path}: {error}") from error
+    return found
+
+
+def _tree_blob(tree: str, path: str) -> str:
+    result = _git("rev-parse", "--verify", "--quiet", f"{tree}:{path}", check=False)
+    return result.stdout.decode().strip() if result.returncode == 0 else "<absent>"
+
+
+def lint_key(tree: str, mode_args: list[str], features: str, excludes: list[str]) -> dict[str, Any]:
+    entry = os.environ.get("CLIPPY_HOOK_ENTRY")
+    if not entry:
+        raise RuntimeError("CLIPPY_HOOK_ENTRY (the hook entry's text) is not set")
+    env = {
+        name: _digest(_normalise(value))
+        for name, value in sorted(os.environ.items())
+        if _KEY_ENV.match(name) and not _IGNORED_ENV.match(name)
+    }
+    store_paths = [p for p in os.environ.get("PATH", "").split(os.pathsep) if p.startswith("/nix/store/")]
+    return {
+        "platform": f"{platform.system()} {platform.machine()}",
+        "hook": {"entry": _digest(entry), "args": mode_args, "features": features, "excluded": excludes},
+        "tools": {
+            "rustc": _tool("rustc", "-vV"),
+            "cargo": _tool("cargo", "-vV"),
+            "cargo-clippy": _tool("cargo-clippy", "--version"),
+            "clippy-driver": _tool("clippy-driver", "-vV"),
+        },
+        "env": env,
+        "path_store_entries": _digest("\n".join(store_paths)),
+        "cargo_config": _cargo_configs_outside_checkout(),
+        "scripts": {path: _tree_blob(tree, path) for path in HOOK_SCRIPTS},
+    }
+
+
+# -- the plan -----------------------------------------------------------------
+
+
+def _load_scope():
+    # A `__pycache__/` beside the selector would make the working tree read as
+    # dirty to `record`, in a checkout that does not ignore it.
+    sys.dont_write_bytecode = True
+    path = ROOT / "scripts" / "hooks" / "clippy-scope.py"
+    spec = importlib.util.spec_from_file_location("clippy_scope", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _workspace_args(excludes: list[str]) -> str:
+    return " ".join(["--workspace", *[f"--exclude {name}" for name in excludes]])
+
+
+def _clean_working_tree() -> bool:
+    status = _git("status", "--porcelain=v1", "-z", "--untracked-files=normal", "--ignore-submodules=none")
+    if status.stdout != b"":
+        return False
+    # `git status` does not compare an assume-unchanged (lower-case tag) or a
+    # skip-worktree (`S`) entry with its file, so clippy may read content the
+    # tree does not hold.
+    for record in _git("ls-files", "-v", "-z").stdout.split(b"\0"):
+        if record and (record[:1].islower() or record[:1] == b"S"):
+            return False
+    return True
+
+
+def _commit(ref: str) -> str | None:
+    result = _git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", check=False)
+    return result.stdout.decode().strip() if result.returncode == 0 else None
+
+
+def _merged_tree(base: str, remote: str) -> str | None:
+    """The tree of a conflict-free merge of ``base`` and ``remote``, or None."""
+
+    result = _git("merge-tree", "--write-tree", "--no-messages", base, remote, check=False)
+    if result.returncode != 0:
+        return None
+    lines = result.stdout.decode().split("\n")
+    return lines[0].strip() or None
+
+
+#: A gitlink's mode in a raw diff: a submodule, whose sources the tree does not hold.
+_GITLINK = "160000"
+
+
+def _changed_paths(old_tree: str, new_tree: str) -> tuple[list[str], list[str]]:
+    """The paths that differ between two trees, and which of them are submodules."""
+
+    output = _git("diff-tree", "-r", "-z", "--raw", "--no-renames", old_tree, new_tree).stdout
+    fields = output.decode("utf-8", "surrogateescape").split("\0")
+    paths: list[str] = []
+    gitlinks: list[str] = []
+    # Raw records are `:<old mode> <new mode> <old sha> <new sha> <status>` NUL `<path>` NUL.
+    for header, path in zip(fields[0::2], fields[1::2]):
+        if not header.startswith(":"):
+            continue
+        old_mode, new_mode = header[1:].split(" ")[:2]
+        paths.append(path)
+        if _GITLINK in (old_mode, new_mode):
+            gitlinks.append(path)
+    return paths, gitlinks
+
+
+def _blob_text(tree: str, path: str) -> str | None:
+    result = _git("cat-file", "blob", f"{tree}:{path}", check=False)
+    if result.returncode != 0:
+        return None
+    try:
+        return result.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+#: A string literal holding a parent-directory step: the only way a member's
+#: compile-time read (``include_str!``, ``#[folder = ...]``, a build script)
+#: reaches a file outside its own directories by a literal path.
+_PARENT_LITERAL = re.compile(r'"([^"\\\n]*\.\.[/\\][^"\\\n]*|[^"\\\n]*[/\\]\.\.)"')
+#: A macro invocation or an attribute: where a literal is read at compile time.
+_COMPILE_TIME_USE = re.compile(r"[A-Za-z_]\s*!\s*[(\[{]|#!?\[")
+_ANY_LITERAL = re.compile(r'"([^"\\\n]+)"')
+#: A build script that climbs out of its package by API rather than by literal.
+_CLIMBS = re.compile(r"\.parent\(\)|\.ancestors\(\)|\.\.[/\\]|[/\\]\.\.")
+
+
+@dataclass(frozen=True)
+class Reader:
+    """A member that may read a non-Rust path outside its own roots while compiling."""
+
+    package: str
+    #: Repository-relative paths it reads, each a file or a directory subtree.
+    targets: frozenset[str]
+    #: Literals a build script that leaves its directory uses, matched against
+    #: a changed path's name or trailing components (it joins them at run time).
+    names: frozenset[str] = frozenset()
+    #: A build script that reaches the repository root reads anything.
+    everything: bool = False
+
+
+def _resolve(base: str, literal: str) -> str | None:
+    target = posixpath.normpath(posixpath.join(base, literal.replace("\\", "/")))
+    if target.startswith("../") or target == ".." or posixpath.isabs(target):
+        return None
+    return "" if target == "." else target
+
+
+def _literal_targets(source: str, home: str, literal: str) -> set[str | None]:
+    """Where ``literal`` resolves from the file's directory and from its package's (cargo's cwd)."""
+
+    tails = {literal}
+    marker = literal.replace("\\", "/").find("../")
+    if marker > 0:
+        # `format!("{}/../../x", dir)`, `concat!(env!("CARGO_MANIFEST_DIR"), "/../x")`.
+        tails.add(literal[marker:])
+    found: set[str | None] = set()
+    for tail in tails:
+        for base in (posixpath.dirname(source), home):
+            found.add(_resolve(base, tail.lstrip("/") if tail.startswith("/..") else tail))
+    return found
+
+
+def _symlinks(tree: str) -> list[tuple[str, str | None]]:
+    """Every symlink in ``tree``: its path and the repository path it names (None: outside, "": the root)."""
+
+    found = []
+    records = _git("ls-tree", "-r", "-z", "--full-tree", tree).stdout.decode("utf-8", "surrogateescape")
+    for record in records.split("\0"):
+        header, _, path = record.partition("\t")
+        fields = header.split(" ")
+        if len(fields) != 3 or fields[0] != "120000":
+            continue
+        link = _git("cat-file", "blob", fields[2]).stdout.decode("utf-8", "surrogateescape")
+        found.append((path, _resolve(posixpath.dirname(path), link)))
+    return found
+
+
+def compile_time_readers(root: Path, metadata: dict[str, Any], packages: list, tree: str) -> list[Reader]:
+    """Members that may compile a non-Rust file outside their own roots.
+
+    The crate selection counts ``.rs`` and ``Cargo.toml`` paths only, which is
+    right for the pre-commit hook (whose ``files`` pattern passes nothing
+    else) but not for a diff: ``include_str!``, ``include_bytes!``,
+    ``include!`` of a non-``.rs`` file, ``#[folder = ...]`` embeds and build
+    scripts read other files, and a change to one of them can break the
+    member. A file inside a member's roots counts for that member (see
+    ``incoming_selection``); this finds the readers of everything else:
+
+    * a literal with a ``..`` step inside a macro call or an attribute, in any
+      tracked source of a member, resolved from that file's directory and from
+      its package directory;
+    * every literal in a build script, the same way, and, when the script
+      leaves its directory (a ``..`` step, ``.parent()``, ``.ancestors()``),
+      its other literals as names to match against a changed path; one that
+      reaches the repository root reads everything;
+    * a symlink in ``tree`` inside a member, whose target it reads.
+
+    Sources and build scripts are read from the working tree, which the
+    caller has checked holds the Rust sources and manifests of ``tree``.
+    """
+
+    scope = _load_scope()
+    homes = {p.name: p.roots[0] for p in packages}
+    workspace_root = str(metadata["workspace_root"]).replace("\\", "/")
+    members = set(metadata["workspace_members"])
+    build_scripts: dict[str, str] = {}
+    for package in metadata["packages"]:
+        if package["id"] not in members:
+            continue
+        for target in package.get("targets", []):
+            if "custom-build" in target.get("kind", []):
+                path = posixpath.relpath(str(target["src_path"]).replace("\\", "/"), workspace_root)
+                build_scripts[path] = package["name"]
+
+    targets: dict[str, set[str]] = {}
+    names: dict[str, set[str]] = {}
+    everything: set[str] = set()
+
+    output = subprocess.run(
+        ["git", "grep", "--recurse-submodules", "-I", "-z", "-n", "-E", r'"[^"]*\.\.', "--", "*.rs"],
+        cwd=root, check=False, capture_output=True,
+    )
+    # `git grep` exits 1 when nothing matches, which is not a failure.
+    if output.returncode not in (0, 1):
+        raise RuntimeError(f"git grep failed: {output.stderr.decode('utf-8', 'replace').strip()}")
+    for record in output.stdout.decode("utf-8", "surrogateescape").split("\n"):
+        fields = record.split("\0")
+        if len(fields) < 3 or fields[0] in build_scripts:
+            continue
+        source, text = fields[0], "\0".join(fields[2:])
+        if text.lstrip().startswith("//") or not _COMPILE_TIME_USE.search(text):
+            continue
+        owner = scope.owning_package(source, packages)
+        if owner is None:
+            continue
+        for match in _PARENT_LITERAL.finditer(text):
+            for target in _literal_targets(source, homes[owner], match.group(1)):
+                # A macro does not read the repository root as a file.
+                if target:
+                    targets.setdefault(owner, set()).add(target)
+
+    for source, owner in build_scripts.items():
+        try:
+            text = (root / source).read_text(encoding="utf-8", errors="replace")
+        except OSError as error:
+            raise RuntimeError(f"cannot read the build script {source}: {error}") from error
+        climbs = bool(_CLIMBS.search(text))
+        for match in _ANY_LITERAL.finditer(text):
+            literal = match.group(1)
+            for target in _literal_targets(source, homes[owner], literal):
+                if target == "":
+                    everything.add(owner)
+                elif target is not None and ".." in literal:
+                    targets.setdefault(owner, set()).add(target)
+            if climbs and " " not in literal and literal.strip("/") not in ("", ".", ".."):
+                names.setdefault(owner, set()).add(literal.strip("/"))
+
+    for path, target in _symlinks(tree):
+        owner = scope.owning_package(path, packages)
+        if owner is None:
+            continue
+        if target is None or target == "":
+            everything.add(owner)
+        else:
+            targets.setdefault(owner, set()).add(target)
+
+    readers = set(targets) | set(names) | everything
+    return [
+        Reader(name, frozenset(targets.get(name, ())), frozenset(names.get(name, ())), name in everything)
+        for name in sorted(readers)
+    ]
+
+
+def _reads(reader: Reader, path: str) -> bool:
+    if reader.everything:
+        return True
+    if any(path == t or path.startswith(t + "/") for t in reader.targets):
+        return True
+    parts = path.split("/")
+    suffixes = {"/".join(parts[i:]) for i in range(len(parts))}
+    return any(name in suffixes for name in reader.names)
+
+
+#: Clippy reads the nearest of these at or above a crate's manifest directory.
+_CLIPPY_CONFIGS = ("clippy.toml", ".clippy.toml")
+
+
+def _compile_input_seeds(
+    scope, paths: list[str], packages: list, readers: list[Reader], links: list[tuple[str, str | None]]
+) -> tuple[set[str], list[str]]:
+    """The members a changed path can break that the crate selection misses.
+
+    Those are the readers of any path (``include_bytes!("../../other/src/x.rs")``
+    reads a source of a member it need not depend on, and fails to compile
+    once that file moves), the owner of a non-Rust path, which compiles it
+    through a literal relative to itself, and every member below a
+    ``clippy.toml``. A path under a symlink's target is also read under the
+    symlink's name (``links``), which is the name a literal uses.
+    """
+
+    seeds: set[str] = set()
+    reasons: list[str] = []
+    for path in paths:
+        if path == scope.LOCK_PATH or path in scope.GLOBAL_PATHS:
+            continue
+        names = {path} | {
+            link + path[len(target):]
+            for link, target in links
+            if target and (path == target or path.startswith(target + "/"))
+        }
+        found = {r.package for r in readers for name in names if _reads(r, name)}
+        if not scope._is_rust_input(path):
+            for name in names:
+                owner = scope.owning_package(name, packages)
+                if owner is not None:
+                    found.add(owner)
+        if posixpath.basename(path) in _CLIPPY_CONFIGS:
+            directory = posixpath.dirname(path)
+            found |= {p.name for p in packages if scope._within(p.roots[0], directory)}
+        if found:
+            reasons.append(f"{path}: a compile input of {', '.join(sorted(found))}")
+            seeds |= found
+    return seeds, reasons
+
+
+def incoming_selection(passed_tree: str, tree: str, excludes: list[str]):
+    """The commit-scoped selection applied to the change from ``passed_tree`` to ``tree``.
+
+    Widened by the members a changed file can break through a compile-time
+    read (see ``compile_time_readers`` and ``_compile_input_seeds``), which the
+    commit-scoped selection never sees.
+    """
+
+    scope = _load_scope()
+    paths, gitlinks = _changed_paths(passed_tree, tree)
+    if gitlinks:
+        # A submodule bump changes the member crates inside it (`platform/`),
+        # and the selection never sees their sources as paths.
+        return paths, scope.Selection(
+            "workspace", reasons=tuple(f"{path}: submodule changed -> whole workspace" for path in gitlinks)
+        )
+    metadata = scope.cargo_metadata(ROOT)
+    packages = scope.packages_from_metadata(metadata)
+    if not packages:
+        raise RuntimeError("cargo metadata lists no workspace members")
+    includes = scope.path_includes(ROOT, packages)
+    lock = None
+    if scope.LOCK_PATH in paths:
+        lock = scope.lock_change(
+            _blob_text(passed_tree, scope.LOCK_PATH), _blob_text(tree, scope.LOCK_PATH), (p.name for p in packages)
+        )
+    selection = scope.select(paths, packages, excludes, ROOT, includes, lock)
+    if selection.mode == "workspace":
+        return paths, selection
+    links = _symlinks(tree)
+    extra, extra_reasons = _compile_input_seeds(
+        scope, paths, packages, compile_time_readers(ROOT, metadata, packages, tree), links
+    )
+    if not extra:
+        return paths, selection
+    reasons = (*selection.reasons, *extra_reasons)
+    lintable = {p.name for p in packages} - set(excludes)
+    chosen = scope.reverse_closure(set(selection.packages) | extra, packages) & lintable
+    if lintable and lintable <= chosen:
+        return paths, scope.Selection("workspace", reasons=(*reasons, "the selection covers every member -> whole workspace"))
+    if not chosen:
+        return paths, scope.Selection("none", reasons=(*reasons, "every selected package is excluded"))
+    return paths, scope.Selection("packages", tuple(sorted(chosen)), reasons)
+
+
+#: The paths the hook's ``files`` pattern used to match (the pre-commit
+#: ``clippy`` hook still has it): Rust sources, Cargo files and the inputs
+#: clippy-scope.py treats as global. A push touching none of them changes
+#: only non-Rust files, which lint narrowed (see ``plan``).
+RUST_PATH = re.compile(
+    r"(\.rs|(^|/)Cargo\.toml|^Cargo\.lock|^\.cargo/config(\.toml)?|^\.?clippy\.toml|^rust-toolchain(\.toml)?"
+    r"|^scripts/rustc-workspace-wrapper\.sh|^scripts/hooks/clippy-scope\.py)$"
+)
+
+
+@dataclass(frozen=True)
+class PushedChange:
+    """What the push changes: from the remote tip prek reports to the pushed commit."""
+
+    remote_tree: str
+    paths: list[str]
+    selection: Any
+
+
+def pushed_change(excludes: list[str]) -> PushedChange | None:
+    """The push's change, read as ``incoming_selection`` reads an incoming change.
+
+    None when it is not a push or either commit is unknown here, so the
+    caller lints the whole workspace. None too when the checkout's Rust
+    sources, manifests or submodules differ from the pushed commit's (a push
+    of another branch, or staged edits): the crate graph and the compile-time
+    readers are read from the checkout, so they would describe other crates.
+    """
+
+    pushed, remote = os.environ.get("PRE_COMMIT_TO_REF"), os.environ.get("PRE_COMMIT_FROM_REF")
+    pushed_commit = _commit(pushed) if pushed else None
+    remote_commit = _commit(remote) if remote else None
+    if pushed_commit is None or remote_commit is None:
+        return None
+    gitlinks = [
+        record.partition("\t")[2]
+        for record in _git("ls-tree", "-r", "-z", "--full-tree", pushed_commit).stdout.decode("utf-8", "surrogateescape").split("\0")
+        if record.startswith("160000 ")
+    ]
+    crate_graph = [":(glob)**/*.rs", ":(glob)**/Cargo.toml", *(f":(literal){path}" for path in gitlinks)]
+    if _git("diff", "--quiet", "--ignore-submodules=untracked", pushed_commit, "--", *crate_graph, check=False).returncode != 0:
+        _log(
+            "the checkout's Rust sources, manifests or submodules are not the pushed commit's "
+            "-> the push's reach is not read from them"
+        )
+        return None
+    remote_tree = _git_out("rev-parse", f"{remote_commit}^{{tree}}")
+    paths, selection = incoming_selection(remote_tree, _git_out("rev-parse", f"{pushed_commit}^{{tree}}"), excludes)
+    return PushedChange(remote_tree, paths, selection)
+
+
+def plan(mode_args: list[str], features: str, excludes: list[str]) -> str:
+    whole = _workspace_args(excludes)
+    # GITHUB_ACTIONS, not CI: a setup hook in the dev shell exports CI=1 on
+    # every host (nix/devshell.nix), so CI says nothing about where this runs.
+    if os.environ.get("GITHUB_ACTIONS"):
+        _log("CI (GITHUB_ACTIONS): whole workspace, no cache")
+        return f"- {whole}"
+    change = pushed_change(excludes)
+    if change is not None and change.selection.mode == "none":
+        for reason in change.selection.reasons:
+            _log(f"clippy-scope: {reason}")
+        _log(
+            f"the push ({len(change.paths)} path(s)) changes no file a workspace member compiles "
+            "-> nothing to lint, not recorded"
+        )
+        return "skip"
+    head = _commit("HEAD")
+    if head is None:
+        _log("no HEAD commit -> whole workspace, not recorded")
+        return f"- {whole}"
+    tree = _git_out("rev-parse", "HEAD^{tree}")
+    if not _clean_working_tree():
+        _log("the working tree differs from HEAD -> whole workspace, not recorded")
+        return f"- {whole}"
+    key = lint_key(tree, mode_args, features, excludes)
+    token = f"{tree}:{head}:{_digest(_canonical(key))}"
+
+    pushed = os.environ.get("PRE_COMMIT_TO_REF")
+    if not pushed:
+        _log("not run by a push -> whole workspace")
+        return f"{token} {whole}"
+    pushed_commit = _commit(pushed)
+    if pushed_commit is None or _git_out("rev-parse", f"{pushed_commit}^{{tree}}") != tree:
+        _log("the pushed commit's tree is not HEAD's, which is what clippy checks -> whole workspace")
+        return f"{token} {whole}"
+
+    cache = Cache(cache_directory())
+    hit = cache.lookup(key, tree)
+    if hit is not None:
+        _log(f"tree {tree[:12]} already passed with these lint inputs (as {hit.commit[:12]}) -> nothing to lint")
+        return "skip"
+
+    remote = os.environ.get("PRE_COMMIT_FROM_REF")
+    remote_commit = _commit(remote) if remote else None
+    if remote_commit is None:
+        _log("no known remote tip to merge with -> whole workspace")
+        return f"{token} {whole}"
+    for candidate in cache.candidates(key):
+        if _commit(candidate.commit) is None or _merged_tree(candidate.commit, remote_commit) != tree:
+            continue
+        _log(
+            f"tree {tree[:12]} is the clean merge of {candidate.commit[:12]}, which passed, "
+            f"with the remote tip {remote_commit[:12]}: linting what the merge changed"
+        )
+        _, selection = incoming_selection(candidate.tree, tree, excludes)
+        for reason in selection.reasons:
+            _log(f"clippy-scope: {reason}")
+        if selection.mode == "none":
+            _log("the incoming change touches no lint input -> nothing to lint")
+            cache.store(key, tree, head)
+            return "skip"
+        if selection.mode == "packages":
+            _log(f"linting {len(selection.packages)} package(s)")
+            return f"{token} {' '.join(selection.cargo_args(excludes))}"
+        return f"{token} {whole}"
+    narrowed = _narrow_non_rust_push(change, cache, key, token, excludes)
+    if narrowed is not None:
+        return narrowed
+    _log("no passing commit merges cleanly with the remote tip into this tree -> whole workspace")
+    return f"{token} {whole}"
+
+
+def _narrow_non_rust_push(change: PushedChange | None, cache: Cache, key: dict[str, Any], token: str, excludes: list[str]) -> str | None:
+    """The plan for a push that changes only non-Rust files members compile, or None.
+
+    Lints the members the push's selection names (with their reverse
+    dependencies; its whole-workspace fallbacks, a submodule bump among
+    them, give None). Such a run checks part of the tree, so it is recorded
+    only when the remote tip's tree already passed with this key: then the
+    two together cover the pushed tree, as on the merge path.
+    """
+
+    if change is None or change.selection.mode != "packages":
+        return None
+    touched = [path for path in change.paths if RUST_PATH.search(path)]
+    if touched:
+        _log(f"the push touches Rust or Cargo paths ({', '.join(touched[:3])}{', ...' if len(touched) > 3 else ''}) -> not narrowed")
+        return None
+    for reason in change.selection.reasons:
+        _log(f"clippy-scope: {reason}")
+    base_passed = cache.lookup(key, change.remote_tree) is not None
+    _log(
+        f"the push changes only non-Rust files members compile: linting {len(change.selection.packages)} package(s), "
+        + ("recorded (the remote tip's tree passed)" if base_passed else "not recorded (the remote tip's tree is not a recorded pass)")
+    )
+    return f"{token if base_passed else '-'} {' '.join(change.selection.cargo_args(excludes))}"
+
+
+def record(token: str, mode_args: list[str], features: str, excludes: list[str]) -> None:
+    tree, head, digest = token.split(":")
+    if _git_out("rev-parse", "HEAD^{tree}") != tree:
+        _log("HEAD moved while clippy ran -> not recorded")
+        return
+    if not _clean_working_tree():
+        status = _git("status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none")
+        _log("the working tree changed while clippy ran -> not recorded:\n" + status.stdout.decode("utf-8", "replace"))
+        return
+    key = lint_key(tree, mode_args, features, excludes)
+    if _digest(_canonical(key)) != digest:
+        _log("the lint inputs changed while clippy ran -> not recorded")
+        return
+    Cache(cache_directory()).store(key, tree, head)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("action", choices=("plan", "record"))
+    parser.add_argument("--token", help="record: the token `plan` printed")
+    parser.add_argument("--features", default="")
+    parser.add_argument("--exclude", action="append", default=[], metavar="PACKAGE")
+    parser.add_argument("mode_args", nargs="*", help="the hook's own arguments, after --")
+    args = parser.parse_args(argv)
+    if args.action == "plan":
+        try:
+            print(plan(args.mode_args, args.features, args.exclude))
+        except Exception as error:  # noqa: BLE001 - any failure must lint everything
+            _log(f"cannot use the cache ({type(error).__name__}: {error}) -> whole workspace, not recorded")
+            print(f"- {_workspace_args(args.exclude)}")
+        return 0
+    try:
+        if not args.token:
+            raise RuntimeError("record needs --token")
+        record(args.token, args.mode_args, args.features, args.exclude)
+    except Exception as error:  # noqa: BLE001 - the lint passed; only the record is lost
+        _log(f"cannot record the pass ({type(error).__name__}: {error})")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

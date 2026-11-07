@@ -1750,9 +1750,13 @@ fn handle_request(
     match request {
         DaemonChannelRequest::Diff { id, session_id } => {
             let local = local.clone();
-            answer_json(client, device_id, id, "diff", async move {
-                local.diff(&session_id).await
-            });
+            answer_json(
+                client,
+                device_id,
+                id,
+                "diff",
+                ah_rest_server::session_git::relayed(async move { local.diff(&session_id).await }),
+            );
         }
         DaemonChannelRequest::Logs {
             id,
@@ -1766,9 +1770,15 @@ fn handle_request(
         }
         DaemonChannelRequest::Participants { id, session_id } => {
             let local = local.clone();
-            answer_json(client, device_id, id, "participants", async move {
-                local.participants(&session_id).await
-            });
+            answer_json(
+                client,
+                device_id,
+                id,
+                "participants",
+                ah_rest_server::session_git::relayed(async move {
+                    local.participants(&session_id).await
+                }),
+            );
         }
         DaemonChannelRequest::FsSnapshots {
             id,
@@ -1776,9 +1786,15 @@ fn handle_request(
             query,
         } => {
             let local = local.clone();
-            answer_json(client, device_id, id, "snapshots", async move {
-                local.fs_snapshots(&session_id, &query).await
-            });
+            answer_json(
+                client,
+                device_id,
+                id,
+                "snapshots",
+                ah_rest_server::session_git::relayed(async move {
+                    local.fs_snapshots(&session_id, &query).await
+                }),
+            );
         }
         DaemonChannelRequest::Files {
             id,
@@ -1786,9 +1802,15 @@ fn handle_request(
             query,
         } => {
             let local = local.clone();
-            answer_json(client, device_id, id, "files", async move {
-                local.files(&session_id, &query).await
-            });
+            answer_json(
+                client,
+                device_id,
+                id,
+                "files",
+                ah_rest_server::session_git::relayed(async move {
+                    local.files(&session_id, &query).await
+                }),
+            );
         }
         DaemonChannelRequest::FileMetadata {
             id,
@@ -1797,9 +1819,15 @@ fn handle_request(
             query,
         } => {
             let local = local.clone();
-            answer_json(client, device_id, id, "file metadata", async move {
-                local.file_metadata(&session_id, &path, &query).await
-            });
+            answer_json(
+                client,
+                device_id,
+                id,
+                "file metadata",
+                ah_rest_server::session_git::relayed(async move {
+                    local.file_metadata(&session_id, &path, &query).await
+                }),
+            );
         }
         DaemonChannelRequest::FileContent {
             id,
@@ -1819,9 +1847,15 @@ fn handle_request(
             query,
         } => {
             let local = local.clone();
-            answer_json(client, device_id, id, "file diff", async move {
-                local.file_diff(&session_id, &path, &query).await
-            });
+            answer_json(
+                client,
+                device_id,
+                id,
+                "file diff",
+                ah_rest_server::session_git::relayed(async move {
+                    local.file_diff(&session_id, &path, &query).await
+                }),
+            );
         }
         DaemonChannelRequest::Attach {
             id,

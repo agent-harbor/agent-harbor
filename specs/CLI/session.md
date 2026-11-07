@@ -180,6 +180,11 @@ OPTIONS
   --page <N>                  Select a 1-based result page (default: 1)
   --per-page <N>              Sessions per page (default: 50)
   --all                       Request the full unbounded session list
+  --runner-behind             Only running sessions whose runner is on an older
+                              Agent Harbor build (Live-Upgrades.md § Display)
+  --upgrade-pending           Only running sessions with an agent upgrade pending
+                              (Live-Upgrades.md § Display)
+                              (with --runner-behind: only those marked both)
   --workspace <...>           Filter by workspace
   --repo <...>                Filter by repository
   --server <NAME|URL>         Target server (catalog name or URL); wins over --remote-server
@@ -207,8 +212,10 @@ SESSION IDENTIFIERS:
   complete REST response.
 - In single-user local daemon mode, `ah session list` also includes
   foreground launcher sessions that have durable daemon event recordings.
-- Each row is the session's short id and status, then, when known, the
-  agent's reported outcome, whether it awaits input, `host: <name>` when the
+- Each row is the session's short id and status, then, when known,
+  `reconnecting`, the agent's reported outcome, whether it awaits input,
+  the `UPGRADE` state (`pending agent 2.1.312→?`, `runner behind`;
+  Live-Upgrades.md § Display), `host: <name>` when the
   session names the machine it runs on, and the session's `--description`;
   `--json` carries them as `workspace.host` and `description`.
 - **Sub-sessions fold under their parent.** A session whose parent
@@ -1800,7 +1807,7 @@ capture that fails is reported, as before, to the requests that were waiting
 for it; the next request starts a new one. Through a server the
 origin's `503 inspection_in_progress` is relayed as it is, `Retry-After`
 included, so the answer is the same through the server as on the host and is
-never `origin_no_answer` while the machine is still capturing.
+never `origin_no_answer` while the machine is still capturing. A relayed read of the panels the hub shows (the diff, participants, snapshot list, file list, file metadata and per-file diff) waits for no capture at all: a running capture refuses it at once with the same `503 inspection_in_progress`, so the hub never gives up on a machine that is busy capturing (PLB-AREQ7).
 
 `ah session files`, `file` and `diff` do not retry on their own: the answer
 deadline already bounds how long one invocation waits, and a caller that wants
@@ -2246,15 +2253,15 @@ same meaning in each. `--launched-by` and `--executor` are defined once, in the
 `awaiting_input` stays and equals `attention.state == input`.
 
 ```text
-ah session complete <SESSION_ID>...
+ah session complete [--undo] <SESSION_ID>...
 ah session prompt <SESSION_ID> --answer <OPTION_ID> [--text <TEXT>]
 ah session prompt <SESSION_ID> --keys <KEY>... --question <QUESTION_ID>
 ```
 
 `complete` marks an `ended` session complete (the `session.complete` grant for a human; for
-an agent, the consent-boundary flag `allow_session_complete`, default launcher chain only):
+an agent, the consent-boundary flag `allow_session_complete`, default launcher chain only): on a running session it first stops it with the semantics of `ah agent kill` and marks it once it has ended (a refused or failed stop marks nothing);
 its attention ends, it leaves the standard views at once, and the reaper is told the session's
-work is finished. It destroys nothing, and no verb clears the mark: `ah session resume --agent` registers a
+work is finished. It destroys nothing. `ah session complete --undo` clears the mark (same permission; it restores the ending's attention and, within `view_clear_after`, the standard views, and is refused with exit 3 once the reaper has cleaned up the session's resources, or when the session is not marked). `ah session resume --agent` registers a
 continuation (a new session, `continuesFrom`; its launcher and incognito flag are copied from
 the original and the caller is recorded as `resumed_by`, but only when the caller is the
 principal the original ran as; for anyone else the continuation is registered with no

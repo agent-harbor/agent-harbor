@@ -151,6 +151,33 @@ pub struct FollowerOptions {
     /// frame and desynchronize the session for good; routing every frame
     /// through the one task makes that unrepresentable.
     pub control_rx: Option<tokio::sync::mpsc::UnboundedReceiver<FollowerToServer>>,
+    /// Where the agent's terminal size is reported, from each
+    /// [`ServerToFollower::Resize`] (a snapshot starts with one), in order with
+    /// the output written to stdout: the report is made after the output that
+    /// precedes it was written, and before the output after it. `None` for
+    /// consumers that draw into a terminal whose size is not theirs to set.
+    pub resize_sink: Option<ResizeSink>,
+    /// Live-Upgrades LU-M3: ask the recorder for a screen snapshot of the session
+    /// instead of its retained frames. The request is the first frame written,
+    /// before any other, so the recorder can paint this follower from its model.
+    pub request_screen_backlog: bool,
+}
+
+/// A callback taking the agent's terminal size `(cols, rows)`
+/// ([`FollowerOptions::resize_sink`]).
+#[derive(Clone)]
+pub struct ResizeSink(Arc<dyn Fn(u16, u16) + Send + Sync>);
+
+impl ResizeSink {
+    pub fn new(report: impl Fn(u16, u16) + Send + Sync + 'static) -> Self {
+        Self(Arc::new(report))
+    }
+}
+
+impl std::fmt::Debug for ResizeSink {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ResizeSink")
+    }
 }
 
 impl Default for FollowerOptions {
@@ -163,6 +190,8 @@ impl Default for FollowerOptions {
             backlog_floor_tx: None,
             exit_status_tx: None,
             control_rx: None,
+            resize_sink: None,
+            request_screen_backlog: false,
         }
     }
 }
@@ -327,6 +356,7 @@ where
     let reader_echo = predictive_echo.clone();
     let reader_floor_tx = options.backlog_floor_tx.clone();
     let reader_exit_tx = options.exit_status_tx.clone();
+    let reader_resize_sink = options.resize_sink.clone();
     let mut reader_task = tokio::spawn(async move {
         for frame in buffered_frames {
             if handle_server_frame(
@@ -336,6 +366,7 @@ where
                 clock_origin,
                 &reader_floor_tx,
                 &reader_exit_tx,
+                &reader_resize_sink,
             )
             .await
             {
@@ -351,6 +382,7 @@ where
                 clock_origin,
                 &reader_floor_tx,
                 &reader_exit_tx,
+                &reader_resize_sink,
             )
             .await
             {
@@ -460,6 +492,7 @@ async fn handle_server_frame<O>(
     clock_origin: StdInstant,
     backlog_floor_tx: &Option<crossbeam_channel::Sender<u64>>,
     exit_status_tx: &Option<crossbeam_channel::Sender<u32>>,
+    resize_sink: &Option<ResizeSink>,
 ) -> bool
 where
     O: AsyncWrite + Unpin + Send + 'static,
@@ -485,6 +518,9 @@ where
         }
         ServerToFollower::Resize { cols, rows } => {
             debug!(cols, rows, "session socket resize");
+            if let Some(sink) = resize_sink {
+                (sink.0)(cols, rows);
+            }
             false
         }
         ServerToFollower::CommandChunk(chunk) => {
@@ -526,4 +562,36 @@ where
     let mut stdout = stdout.lock().await;
     let _ = stdout.write_all(bytes).await;
     let _ = stdout.flush().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A viewer that asks for the screen writes that request before anything
+    /// else, so the recorder can read it before it sends any backlog.
+    #[tokio::test]
+    async fn viewer_asks_for_the_screen_before_anything_else() {
+        let (client, mut server) = tokio::io::duplex(4096);
+        let options = FollowerOptions {
+            request_screen_backlog: true,
+            ..Default::default()
+        };
+        let stdio = FollowerStdio {
+            stdin: tokio::io::empty(),
+            stdout: tokio::io::sink(),
+        };
+        let run = tokio::spawn(run_follower_with_options(client, stdio, options));
+        let first = tokio::time::timeout(
+            Duration::from_secs(5),
+            FollowerToServer::read_from(&mut server),
+        )
+        .await;
+        run.abort();
+        assert_eq!(
+            first.expect("the viewer wrote a frame").expect("the frame decodes"),
+            FollowerToServer::RequestScreenBacklog
+        );
+    }
 }

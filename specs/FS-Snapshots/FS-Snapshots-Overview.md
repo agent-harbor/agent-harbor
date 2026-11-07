@@ -546,8 +546,12 @@ of a test) or the explicit marker `AH_TEST_HARNESS`, which
 - on a dataset of the ZFS test pool: a dataset path with an `AH_test_zfs`
   component, or the dataset `AH_ZFS_TEST_DATASET` names and its descendants
   and `-ah_…` siblings ([Test-Filesystem.md](../Test-Filesystem.md)); and
-- never through the machine-wide socket (`/run/agentharborfsd/…`), whatever
-  the dataset.
+- never through a machine-wide socket — Linux's `/run/agentharborfsd/…` or the
+  macOS LaunchDaemon's `/var/run/agent-harbor/…` — whatever the dataset, and
+  on every platform. Each is recognised under the spelling a well-known
+  symlink also gives it (`/var/run/agentharborfsd/…`,
+  `/private/var/run/agent-harbor/…`); the check compares path components and
+  never resolves a path.
 
 Anything else fails loudly with a message naming the dataset or socket and the
 rule, decided **before** a request is sent or a `zfs` command runs: in the
@@ -602,6 +606,13 @@ units.
 #### Environment Variable Overrides
 
 - `AH_FS_SNAPSHOTS_DAEMON_SOCKET`: Override daemon socket path
+  - When it is unset (or empty), the macOS interpose sandbox sets it for the
+    sandboxed process and its children to the socket the client and the daemon
+    resolve for the running build — the production socket above, or in dev mode
+    the per-workspace one — so the child does not resolve a socket of its own.
+    A value `socket_path` would ignore (empty, or not UTF-8) is replaced the
+    same way. With `HOME` unset or empty it pins nothing, since the dev-mode
+    socket lives under `HOME`, and the child resolves the socket itself.
 - `AGENTHARBORFS_FUSE_MOUNT_POINT`: Override FUSE mount point
 - `AGENTHARBORFS_INTERPOSE_SOCKET`: Override interpose socket path (macOS)
 

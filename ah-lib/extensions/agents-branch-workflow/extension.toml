@@ -1,0 +1,63 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# extension.toml - the built-in `agents-branch-workflow` practice
+# (specs/Enabled-Practices.md, "Branching practices").
+#
+# Repository-class mainlines, the shared `agents` integration branch of a
+# product repository, the `agents-to-dev-<YYYY-MM-DD>` promotion and the
+# merge-commit-only landing of PR-gated branches. The rules restate the
+# Metacraft branching policy and its promotion procedure; they are written by
+# hand and tested for agreement with the pinned snapshot of both documents in
+# fixtures/metacraft-branching-policy/ (crates/ah-cli/tests/enabled_practices_ep3.rs,
+# `e2e_practices_branching_policy_agreement`).
+#
+# The promotion schedule (`[[schedules]]`, every `promotion-check-interval`
+# for a `product` repository) is declared by Enabled-Practices EP9, with the
+# workflow it runs; its `[[landing_branch_rules]]` are declared in EP9 too,
+# once EP6 adds the rule schema.
+name = "agents-branch-workflow"
+title = "Agents branch workflow"
+version = "1.0.0"
+description = "Repository-class mainlines, a shared agents integration branch for product repositories, and dated agents-to-dev promotion."
+readme = "README.md"
+categories = ["practice"]
+provides = ["branching-model"]
+
+[[options]]
+key = "repository-class"
+type = "enum"
+label = "Repository class"
+description = "Decides the mainline and where agents land work: product (dev; agents), specification (latest), infrastructure (live), third-party-fork (the product-named branch)."
+enum = ["product", "specification", "infrastructure", "third-party-fork"]
+required = true
+
+[[options]]
+key = "promotion-check-interval"
+type = "duration"
+label = "Promotion check interval"
+description = "How often a product repository checks whether agents has work dev lacks, to promote it."
+default = "30m"
+
+# The `branching-model` slot contract. The landing-branch default is the
+# agent landing branch of a product repository; any other class names its
+# own (its mainline, or a fork's product-named branch).
+[[options]]
+key = "landing-branch"
+type = "string"
+label = "Landing branch"
+description = "Default landing branch for milestone files when task input names none. Set it to the mainline in a specification, infrastructure or third-party-fork repository."
+default = "agents"
+
+[[options]]
+key = "publish-landing-branch-on-start"
+type = "bool"
+label = "Publish the landing branch on start"
+description = "Commit and publish a newly assigned :landing_branch: before dispatching implementation."
+default = false
+
+[[prompt_fragments]]
+id = "branching-rules"
+target = "base"
+roles = ["implementation", "reviewer"]
+order = 200
+path = "prompts/branching-rules.md"

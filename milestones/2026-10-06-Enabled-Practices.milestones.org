@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: EP1, EP2, EP8, EP10, EP14, EP16 and EP17 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key). Next are EP5 (owned schedules) and EP3 (standard practice content, on EP2's assembly), then, EP4, EP6 and EP7; EP11 (persistent-agent type) then waits on EP1, EP5, EP10 and Agent-Session-Supervision M1 and M5; EP12 (the Coordinator) is superseded by the fleet manager (specs/Manager-Agent.md), which consumes the EP17 feed; EP15 can start once EP11 lands. The sweep plans with the built-in plain Git materializer; the Reprobuild adapter's tracked branches reach it once WA2b makes the server plan through the materializer a workspace names. A multi-tenant sweep fetches public repositories only, without the server's Git credentials; private ones need the scoped repository credentials WA5 releases. Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md.
-  :last_updated: 2026-10-28
-  :current_milestone: EP3
-  :executive_summary: EP1, EP8, EP10, EP14, EP16 and EP17 done: practices are Extensions with categories, exclusive slots, depends_on/conflicts checks explained by origin, duration options, default-enabled built-ins and per-scope enable/disable over the renamed extensions fragment; the workspace event feed (log, checkpoints, producers) is swept by the server over each enrolled workspace's tracked branches. EP2 (prompt assembly) is done: one assembly function, fragments (including admin =ah-db://= ones), prompt programs and per-session snapshots on every launch path, sessions placed on organization executors (assembled and recorded when they are placed, so a dispatch recovered after a restart sends the same prompt) and =ah acp client= launches included; resumes reuse the snapshot, continuations of archived sessions on enrolled executors included.
+  :next_steps: EP1, EP2, EP3, EP8, EP10, EP14, EP16 and EP17 are complete (live legs opt-in and not yet run: EP8 needs AH_FORGE_LIVE_REPO/AH_FORGE_LIVE_TOKEN; EP10 live_agent_fork_cache_read needs AH_LIVE_AGENT_FORK=1; EP14 live_cost_predicted_hit_billed_as_hit needs AH_LIVE_COST=1 and a provider key). Next is EP5 (owned schedules), then EP4, EP6 and EP7 (EP7 now has EP3's standard practices to enable); EP11 (persistent-agent type) then waits on EP1, EP5, EP10 and Agent-Session-Supervision M1 and M5; EP12 (the Coordinator) is superseded by the fleet manager (specs/Manager-Agent.md), which consumes the EP17 feed; EP15 can start once EP11 lands. The sweep plans with the built-in plain Git materializer; the Reprobuild adapter's tracked branches reach it once WA2b makes the server plan through the materializer a workspace names. A multi-tenant sweep fetches public repositories only, without the server's Git credentials; private ones need the scoped repository credentials WA5 releases. Review Enabled-Practices.md, Persistent-Agents.md, Coordinator-Agent.md and Spec-Index-Agent.md.
+  :last_updated: 2026-11-05
+  :current_milestone: EP5
+  :executive_summary: EP1, EP8, EP10, EP14, EP16 and EP17 done: practices are Extensions with categories, exclusive slots, depends_on/conflicts checks explained by origin, duration options, default-enabled built-ins and per-scope enable/disable over the renamed extensions fragment; the workspace event feed (log, checkpoints, producers) is swept by the server over each enrolled workspace's tracked branches. EP2 (prompt assembly) is done: one assembly function, fragments (including admin =ah-db://= ones), prompt programs and per-session snapshots on every launch path, sessions placed on organization executors (assembled and recorded when they are placed, so a dispatch recovered after a restart sends the same prompt) and =ah acp client= launches included; resumes reuse the snapshot, continuations of archived sessions on enrolled executors included. EP3 (standard practice content) is done: the spec-driven guidance moved out of the base and role prompts into the default-enabled =spec-driven-development= built-in (the closure gate stays in the base prompts), and =feature-branches=, =agents-branch-workflow= and =reprobuild= ship opt-in, the branching rules tested against a pinned snapshot of the Metacraft policy.
   :END:
 
 * Introduction
@@ -312,29 +312,48 @@
 
 ** EP3: Standard practice content
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: EP2
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Extract spec-driven-development guidance from the base and role prompts into the =spec-driven-development= built-in, enabled by default: spec authority and spec-first changes, specs as target reality, spec and milestone separation, greppable milestone IDs, the research → spec → plan workflow, and the =Spec-Driven-Development.md= reference. The milestone closure gate (=ah milestone check= / =complete=, never hand-edit =:status:=) is a workflow protocol rule and stays in the base prompts. In the same change, update =specs/ah-lib/ah-lib-file-inventory.md=: its rows for =AH-full-system-prompt.md= and =roles/implementation/= describe those prompts as enforcing or following Spec-Driven Development, which stops being true when the guidance moves into the practice.
-    - [ ] Author =feature-branches= and =agents-branch-workflow= (options, including =promotion-check-interval= as EP1's =duration= type with default =30m=, fragments, landing-branch defaults) and =reprobuild=. The promotion schedule declaration is added in EP9, with the workflow it runs, because =[[schedules]]= parsing arrives in EP5.
-    - [ ] Commit a pinned snapshot of =policies/branching-policy.md= and =policies/how-to-promote-agents-to-dev.md= from metacraft-dev-guidelines =latest= under =fixtures/metacraft-branching-policy/=, with a =SOURCE.toml= recording repository URL, branch, commit and a SHA-256 per file. Add a =just refresh-branching-policy-snapshot [<checkout>]= recipe (default =../metacraft-dev-guidelines=) that refuses a dirty or non-=latest= checkout, copies both files and rewrites =SOURCE.toml=. The agents-branch-workflow rules are hand-written and tested against the snapshot, which needs no sibling checkout in CI.
+    - [X] Extract spec-driven-development guidance from the base and role prompts into the =spec-driven-development= built-in, enabled by default: spec authority and spec-first changes, specs as target reality, spec and milestone separation, greppable milestone IDs, the research → spec → plan workflow, and the =Spec-Driven-Development.md= reference. The milestone closure gate (=ah milestone check= / =complete=, never hand-edit =:status:=) is a workflow protocol rule and stays in the base prompts. In the same change, update =specs/ah-lib/ah-lib-file-inventory.md=: its rows for =AH-full-system-prompt.md= and =roles/implementation/= describe those prompts as enforcing or following Spec-Driven Development, which stops being true when the guidance moves into the practice.
+    - [X] Author =feature-branches= and =agents-branch-workflow= (options, including =promotion-check-interval= as EP1's =duration= type with default =30m=, fragments, landing-branch defaults) and =reprobuild=. The promotion schedule declaration is added in EP9, with the workflow it runs, because =[[schedules]]= parsing arrives in EP5.
+    - [X] Commit a pinned snapshot of =policies/branching-policy.md= and =policies/how-to-promote-agents-to-dev.md= from metacraft-dev-guidelines =latest= under =fixtures/metacraft-branching-policy/=, with a =SOURCE.toml= recording repository URL, branch, commit and a SHA-256 per file. Add a =just refresh-branching-policy-snapshot [<checkout>]= recipe (default =../metacraft-dev-guidelines=) that refuses a dirty or non-=latest= checkout, copies both files and rewrites =SOURCE.toml=. The agents-branch-workflow rules are hand-written and tested against the snapshot, which needs no sibling checkout in CI.
 
 *** Verification
     - test_name: e2e_practices_default_guidance_preserved
+      file: crates/ah-cli/tests/enabled_practices_ep3.rs
       description: With default enablement, every role's assembled prompt contains the spec-driven guidance it carried before extraction.
-      status: pending
+      status: passing
     - test_name: e2e_practices_branching_policy_agreement
+      file: crates/ah-cli/tests/enabled_practices_ep3.rs
       description: For each =repository-class=, the rendered agents-branch-workflow fragment states the mainline the snapshot's mainline table gives that class, the =agents-to-dev-<YYYY-MM-DD>= promotion name and the merge-commit-only rule; a copy of the snapshot with one mainline changed makes the check fail; the hashes in =SOURCE.toml= match the committed files.
-      status: pending
+      status: passing
     - test_name: e2e_practices_spec_driven_disabled_keeps_protocol_rules
+      file: crates/ah-cli/tests/enabled_practices_ep3.rs
       description: With =spec-driven-development= disabled at user scope, every role's assembled prompt lacks the spec-first guidance and still contains the milestone closure-gate rule.
-      status: pending
+      status: passing
     - test_name: e2e_practices_branching_and_build_independent
+      file: crates/ah-cli/tests/enabled_practices_ep3.rs
       description: Branching and build practices appear only when selected and in any combination; users selecting neither see no change.
-      status: pending
+      status: passing
+    - test_name: refresh_branching_policy_snapshot_refuses_dirty_or_non_latest_checkouts
+      file: crates/ah-cli/tests/enabled_practices_ep3.rs
+      description: The snapshot refresh script refuses a checkout on another branch, a detached HEAD, uncommitted and untracked changes, writing nothing, and from a clean =latest= copies both documents and writes a =SOURCE.toml= the provenance check accepts.
+      status: passing
+
+*** Implementation Details
+    - =spec-driven-development= (=ah-lib/extensions/spec-driven-development/=, =default_enabled = true=) carries the moved guidance as file fragments at the position it had: =target = "base"= per tier for the base prompts' text, =target = "role"= for the =implementation= and =planning= role prompts' text, each at =order = 100=. Lines were moved verbatim; five mixed lines were split, the guidance part moving into the practice and the rest staying (for example the full base prompt's "Note the greppable milestone ID" step keeps "Note the milestone ID"). The closure-gate lines stay in both base prompts. The =research=, =reviewer=, =supervisor= and =auditor= prompts carried no methodology and are unchanged.
+    - =feature-branches= and =agents-branch-workflow= provide =branching-model= with its contract options (=publish-landing-branch-on-start= default =false=); =agents-branch-workflow= adds =repository-class= (required enum) and =promotion-check-interval= (=duration=, default =30m=), and defaults =landing-branch= to =agents= (a product repository's agent landing branch; other classes set it), while =feature-branches= has no =landing-branch= default. =reprobuild= provides =build-tool= and has no options. The branching fragments go to =implementation= and =reviewer=, the build fragment also to =auditor=, all =target = "base"=. File fragments only (no prompt programs), so none of the practices is privileged and a repository scope may enable them.
+    - The branching fragment states the class through =${options.repository-class}= and a table of every class's mainline and agent landing branch; =e2e_practices_branching_policy_agreement= parses the snapshot's "Mainline Branch" and "Agent Landing Branch" tables and the promotion and merge-commit rules and compares them with the fragment rendered for each class.
+    - Snapshot: =fixtures/metacraft-branching-policy/= at metacraft-dev-guidelines =latest= ce6dab1901a; =just refresh-branching-policy-snapshot [<checkout>]= runs =scripts/refresh-branching-policy-snapshot.sh=. The snapshot is excluded from prettier, markdownlint and cspell, which would otherwise rewrite the bytes its hashes cover.
+    - Oracle: =crates/ah-cli/tests/fixtures/enabled-practices-ep3/pre-extraction/= holds =git show 856566ebe4c:ah-lib/<path>= for both base prompts and every built-in role prompt; the cells recompute each file's git blob id from its bytes, so no repository history is needed in CI. Every old line must reach the default prompt verbatim (indentation, heading and list markers aside) except the five split lines, listed in the test with the guidance span that must reach the prompt and the line the current prompt keeps in their place, both checked. The launch cells run the real =ah claude --role= with a stand-in =claude= (=AH_CLAUDE_BINARY=) that records the delivered system text.
+    - Workspace templates (=crates/ah-cli/src/workspace_template.rs=): now that =agents-branch-workflow= resolves as a built-in, a template practice whose required option has no value is recorded and hinted, not enabled (it would fail prompt assembly in every launch it contributes to); =--set agents-branch-workflow.repository-class=<class>= enables it. Specified in Workspace-Templates.md.
+    - Revert checks (each run through the real build, then restored): removing a moved line from the lite base fragment fails =e2e_practices_default_guidance_preserved= naming that line for every lite role; changing the fragment's product mainline to =main= fails =e2e_practices_branching_policy_agreement= ("the fragment's mainline is `main`, the policy's is dev"); leaving the lite base prompt's spec-driven line in place fails =e2e_practices_spec_driven_disabled_keeps_protocol_rules= ("spec-first guidance reached a session with the practice disabled"); declaring =reprobuild= enabled by default fails =e2e_practices_branching_and_build_independent= ("a user selecting neither sees the default prompt").
+    - Default enablement in a read-only home (found by the full suite: =test_agent_start_in_a_static_sandbox_delivers_through_the_launchers_endpoint=): the first default-enabled built-in made every launch need its embedded copy written under =$AH_HOME/cache/builtin-extensions=, which =ah agent start= inside =ah sandbox --mode static= cannot write, so such launches were refused for =spec-driven-development=. =ah sandbox= now writes the embedded built-ins' copies before it starts its workload (=extras_resolve::prewarm_builtin_extensions=, =BuiltinCatalog::materialize_embedded=), and =BuiltinCatalog::materialized_dir= falls back to the user's private =ah-builtin-extensions-<uid>= directory of the temporary directory when the cache cannot be written (test =test_unwritable_cache_root_falls_back_to_the_private_temporary_root=). Specified in Extensions.md §"Built-in Extensions".
+    - Downstream: EP2's golden cell gains a =default= set (base, the default-enabled practice, role) beside =none= (base and role alone), and its goldens are regenerated; its base-prompt cell gives required built-in options a value.
 
 *** Key Source Files
     - ah-lib/AH-full-system-prompt.md - Spec-driven text to extract
@@ -344,6 +363,18 @@
     - specs/ah-lib/ah-lib-file-inventory.md - Inventory rows describing the spec-driven text, updated with the extraction
     - fixtures/ - Parent of the new =metacraft-branching-policy/= snapshot and its =SOURCE.toml=
     - Justfile - Home of the new =refresh-branching-policy-snapshot= recipe
+    - ah-lib/extensions/spec-driven-development/ - The default-enabled practice and its fragments
+    - ah-lib/extensions/feature-branches/ - Feature-branch branching practice
+    - ah-lib/extensions/agents-branch-workflow/ - Agents branch workflow practice
+    - ah-lib/extensions/reprobuild/ - Reprobuild build-tool practice
+    - fixtures/metacraft-branching-policy/ - Pinned policy snapshot and its =SOURCE.toml=
+    - scripts/refresh-branching-policy-snapshot.sh - The refresh recipe's script
+    - crates/ah-cli/tests/enabled_practices_ep3.rs - EP3 verification
+    - crates/ah-cli/tests/fixtures/enabled-practices-ep3/pre-extraction/ - The pre-extraction oracle
+    - crates/ah-cli/src/workspace_template.rs - Required practice options gate template enablement
+    - crates/ah-extensions/src/builtin.rs - Built-in copies: the private temporary fallback and =materialize_embedded=
+    - crates/ah-cli/src/sandbox.rs - =ah sandbox= writes the built-ins' copies before its workload
+    - crates/ah-cli/src/extras_resolve.rs - =prewarm_builtin_extensions=
 
 ** EP5: Extension-owned schedules and reconciliation
    :PROPERTIES:
@@ -629,7 +660,7 @@
    :END:
 
 *** Deliverables
-    - [ ] Declare the promotion schedule in =agents-branch-workflow= (=[[schedules]]=, every =promotion-check-interval=, =product= repositories only), and its =[[landing_branch_rules]]= (EP6): =product= allows =agents= and =dev=, =specification= =latest=, =infrastructure= =live=, =third-party-fork= its =landing-branch= option; every class denies =stable= and =agents-to-dev-*=.
+    - [ ] Declare the promotion schedule in =agents-branch-workflow= (=[[schedules]]=, every =promotion-check-interval=, =product= repositories only), and its =[[landing_branch_rules]]= (EP6): =product= allows =agents= and =dev=, =specification= =latest=, =infrastructure= =live=, =third-party-fork= its =landing-branch= option; every class denies =stable= and =agents-to-dev-*=, and every class but =product= denies =agents= (EP3's =landing-branch= default, which a class that has not set the option must not land on).
     - [ ] Promotion workflow run by the agents-branch-workflow schedule with =Forbid= concurrency, returning immediately when there is nothing to do.
     - [ ] Discover unlanded =agents-to-dev-*= branches through EP8's prefix listing and pull-request lookup; adopt exactly one, or contribute to the newest and report the rest by name, tip and pull request when several are unlanded.
     - [ ] Before creating a branch, finish a predecessor: when =agents= does not contain =dev=, complete the predecessor's back-merge first.
@@ -643,7 +674,7 @@
 
 *** Verification
     - test_name: e2e_practices_agents_branch_landing_rules_follow_snapshot
-      description: For each =repository-class=, the built-in's landing-branch rules accept the landing branch the pinned branching-policy snapshot gives that class and refuse =stable= and an =agents-to-dev-<date>= name, through the EP6 validation path.
+      description: For each =repository-class=, the built-in's landing-branch rules accept the landing branch the pinned branching-policy snapshot gives that class and refuse =stable= and an =agents-to-dev-<date>= name, and outside =product= refuse =agents=, the =landing-branch= default, through the EP6 validation path.
       status: pending
     - test_name: e2e_practices_promotion_fixpoint_with_arrivals
       description: Real Git remotes and the fake forge; features arrive during promotion and dev moves; the sequence ends at zero divergence with fixed cuts.

@@ -285,6 +285,7 @@ rcgen = { workspace = true }
 rustls-pemfile = { workspace = true }
 sha2 = { workspace = true }
 time = "0.3"
+whoami = { workspace = true }
 x509-parser = { version = "0.16", features = ["verify"] }
 # Inbound message API adapter keys are wiped from memory on drop.
 zeroize = "1.6"

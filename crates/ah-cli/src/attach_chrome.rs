@@ -23,10 +23,17 @@ pub struct Row {
 /// The palette's rows: the in-process palette's own entries, so the two never
 /// drift apart (`ah_tui::live_keys::palette_entries`), with the default keymap
 /// the recorder uses. Commands without a binding are left out, as they are in
-/// the in-process palette.
-pub fn palette_rows() -> Vec<Row> {
+/// the in-process palette. The recorded-changes command is offered only when
+/// the session takes snapshots (`snapshots`,
+/// `specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1); the attached viewer has
+/// no inbox source, so the inbox steps are never offered.
+pub fn palette_rows(snapshots: ah_tui::view_model::FsSnapshotMode) -> Vec<Row> {
     let keymap = ah_tui::settings::KeymapConfig::default();
-    ah_tui::live_keys::palette_entries(&keymap, false)
+    let available = ah_tui::live_keys::LiveCommandAvailability {
+        inbox: false,
+        recorded_changes: snapshots.records_changes(),
+    };
+    ah_tui::live_keys::palette_entries(&keymap, available)
         .into_iter()
         .filter(|entry| !entry.keys.is_empty())
         .map(|entry| Row {
@@ -131,10 +138,29 @@ mod tests {
     /// The palette names the AH TUI switch and the close command.
     #[test]
     fn palette_lists_the_rows_it_is_given() {
-        let rows = palette_rows();
+        let rows = palette_rows(ah_tui::view_model::FsSnapshotMode::Enabled);
         let bytes = String::from_utf8_lossy(&palette(40, 120, "", &rows)).to_string();
         assert!(bytes.contains("Switch between native and Agent Activity UI"));
         assert!(bytes.contains("Close session, return to dashboard"));
+    }
+
+    /// SVSB-AREQ1: a session that takes no snapshots is not offered the
+    /// recorded-changes command in the attached viewer's palette; one that
+    /// takes them is, and every other row is the same in both.
+    #[test]
+    fn palette_rows_offer_recorded_changes_only_with_snapshots() {
+        use ah_tui::view_model::FsSnapshotMode;
+        let name = ah_tui::settings::KeyboardOperation::ShowRecordedChanges
+            .english_description()
+            .to_string();
+        let with = palette_rows(FsSnapshotMode::Enabled);
+        let without = palette_rows(FsSnapshotMode::Disabled);
+        assert!(with.iter().any(|row| row.name == name), "{with:?}");
+        assert!(!without.iter().any(|row| row.name == name), "{without:?}");
+        let others: Vec<_> = with.iter().filter(|row| row.name != name).cloned().collect();
+        assert_eq!(without, others);
+        let shown = String::from_utf8_lossy(&palette(40, 120, "", &without)).to_string();
+        assert!(!shown.contains(&name), "{shown:?}");
     }
 
     /// A repaint clears, paints the snapshot, then draws the status row.
@@ -174,7 +200,7 @@ mod tests {
     /// does not leave the rows it dropped on the screen.
     #[test]
     fn palette_clears_its_area_before_drawing() {
-        let rows = palette_rows();
+        let rows = palette_rows(ah_tui::view_model::FsSnapshotMode::Enabled);
         let bytes = String::from_utf8_lossy(&palette(40, 120, "clos", &rows[..1])).to_string();
         assert!(
             bytes.contains("\x1b[2K"),

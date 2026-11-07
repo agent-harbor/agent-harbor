@@ -123,6 +123,11 @@ pub struct SchemaRoot {
     #[serde(default)]
     pub inbox: Option<ah_config_types::inbox::InboxConfig>,
 
+    /// Agent upgrades (`[upgrades]`): `agent-policy`, `wait-for-background`
+    /// and per-agent `policy`. See `specs/Live-Upgrades.md` § Policy.
+    #[serde(default)]
+    pub upgrades: Option<ah_config_types::upgrades::UpgradesConfig>,
+
     /// Chat and session history: where its master key may be kept
     /// (`[history] key-storage`). See
     /// `specs/Encrypted-Chat-History-Database.md` § "Key storage".

@@ -25,14 +25,19 @@ use ah_credentials::traffic_redaction::{
     TrafficRedactor, is_sensitive_header_name, redaction_marker,
 };
 use ah_rest_api_contract::llm_traffic_chunks::{LlmTrafficExchangeChunks, LlmTrafficPartChunks};
+use ah_rest_api_contract::llm_traffic_sources::{
+    ProxyRequestRecord, RelayTunnelRecord, TrafficSourceEvent, is_valid_capture_session_id,
+};
 use ah_rest_api_contract::{SessionEvent, SessionLlmRequestEvent};
 
 use crate::filter::TrafficFilter;
 use crate::model::{
-    ApiKind, BlockKind, BodiesState, CapNotice, ExchangeDetail, ExchangeState, ExchangeSummary,
-    PartView, TimingPrecision, TrafficLinks, TrafficList, TrafficThread, TrafficUpdate, Usage,
+    ApiKind, BlockKind, BodiesState, CapNotice, ExchangeDetail, ExchangeOrigin, ExchangeState,
+    ExchangeSummary, PartView, TimingPrecision, TrafficAvailability, TrafficLinks, TrafficList,
+    TrafficThread, TrafficUpdate, TunnelSummary, Usage,
 };
 use crate::parse::{self, RequestFacts};
+use crate::sources::SourceTally;
 use crate::threads::{self, ThreadInput, ThreadKey};
 
 /// Longest preview, in characters.
@@ -56,6 +61,9 @@ struct Entry {
     /// ([`ah_rest_api_contract::llm_traffic_chunks`]).
     chunks: LlmTrafficExchangeChunks,
     llm: Option<SessionLlmRequestEvent>,
+    /// A remote proxy's record of the exchange: its capture session and line
+    /// (`specs/LLM-Traffic-Sources.md` § "The view").
+    proxy: Option<(String, ProxyRequestRecord)>,
     derived: Option<Derived>,
 }
 
@@ -70,6 +78,13 @@ pub struct TrafficView {
     threads: Vec<TrafficThread>,
     /// The thread id of each entry, by entry index.
     thread_ids: Vec<String>,
+    /// What every traffic source held.
+    tally: SourceTally,
+    /// The relay's tunnel records, by their sequence number.
+    tunnels: std::collections::BTreeMap<(String, u64), RelayTunnelRecord>,
+    /// Set when the caller knows the session ended (its history holds a
+    /// terminal status), so a silent source is `unreachable`, not `pending`.
+    session_ended: bool,
 }
 
 /// A recording timestamp in milliseconds. AHR event timestamps are Unix
@@ -105,7 +120,7 @@ impl TrafficView {
     pub fn from_events<'a>(events: impl IntoIterator<Item = (u64, &'a SessionEvent)>) -> Self {
         let mut view = Self::new();
         for (cursor, event) in events {
-            if let Some(index) = view.apply(cursor, event) {
+            for index in view.apply(cursor, event) {
                 view.entries[index].derived = None;
             }
         }
@@ -163,17 +178,18 @@ impl TrafficView {
         index
     }
 
-    /// Apply one event; the index of the entry it changed.
-    fn apply(&mut self, cursor: u64, event: &SessionEvent) -> Option<usize> {
+    /// Apply one event; the indices of the entries it changed.
+    fn apply(&mut self, cursor: u64, event: &SessionEvent) -> Vec<usize> {
+        self.tally.observe(event);
         match event {
             SessionEvent::LlmTraffic(chunk) => {
                 self.captured = true;
                 let id = utf8(&chunk.exchange_id);
                 let index = self.entry_for(&id, cursor, chunk.timestamp);
                 if !self.entries[index].chunks.push(chunk) {
-                    return None;
+                    return Vec::new();
                 }
-                Some(index)
+                vec![index]
             }
             SessionEvent::LlmRequest(request) => {
                 let id = request
@@ -190,7 +206,7 @@ impl TrafficView {
                     });
                 let index = self.entry_for(&id, cursor, request.timestamp);
                 self.entries[index].llm = Some(request.clone());
-                Some(index)
+                vec![index]
             }
             SessionEvent::LlmTrafficCapReached(notice) => {
                 self.cap.get_or_insert_with(|| CapNotice {
@@ -198,9 +214,43 @@ impl TrafficView {
                     max_bytes: notice.max_bytes,
                     dropped_exchange_id: utf8(&notice.dropped_exchange_id),
                 });
-                None
+                Vec::new()
             }
-            _ => None,
+            SessionEvent::Orchestration(orchestration) => {
+                match TrafficSourceEvent::from_event(event) {
+                    // The id becomes part of exchange ids and URLs, so only a
+                    // well-formed one is taken.
+                    Some(TrafficSourceEvent::ProxyRequests(batch))
+                        if is_valid_capture_session_id(&batch.capture_session_id) =>
+                    {
+                        let mut changed = Vec::new();
+                        for record in batch.records {
+                            // Stable however the events are merged or replayed;
+                            // a record delivered twice is one exchange.
+                            let id = format!("proxy-{}-{}", batch.capture_session_id, record.seq);
+                            if self.by_id.contains_key(&id) {
+                                continue;
+                            }
+                            let index = self.entry_for(&id, cursor, orchestration.timestamp);
+                            self.entries[index].proxy =
+                                Some((batch.capture_session_id.clone(), record));
+                            changed.push(index);
+                        }
+                        changed
+                    }
+                    Some(TrafficSourceEvent::RelayTunnels(batch)) => {
+                        // `seq` restarts at 1 in each relay launch.
+                        for record in batch.records {
+                            self.tunnels
+                                .entry((batch.capture_session_id.clone(), record.seq))
+                                .or_insert(record);
+                        }
+                        Vec::new()
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -211,8 +261,10 @@ impl TrafficView {
         let had_cap = self.cap.is_some();
         let changed = self.apply(cursor, event);
         let mut updates = Vec::new();
-        if let Some(index) = changed {
-            self.entries[index].derived = None;
+        if !changed.is_empty() {
+            for index in &changed {
+                self.entries[*index].derived = None;
+            }
             let before = self.threads.clone();
             let before_ids = self.thread_ids.clone();
             self.refresh_threads();
@@ -220,14 +272,16 @@ impl TrafficView {
             // resolved later) is resent too.
             let moved: Vec<usize> = (0..self.thread_ids.len())
                 .filter(|other| {
-                    *other != index
+                    !changed.contains(other)
                         && before_ids.get(*other).is_some_and(|old| *old != self.thread_ids[*other])
                 })
                 .collect();
             for other in moved {
                 updates.push(TrafficUpdate::Exchange(Box::new(self.summary_at(other))));
             }
-            updates.push(TrafficUpdate::Exchange(Box::new(self.summary_at(index))));
+            for index in changed {
+                updates.push(TrafficUpdate::Exchange(Box::new(self.summary_at(index))));
+            }
             if self.threads != before {
                 updates.push(TrafficUpdate::Threads(self.threads.clone()));
             }
@@ -319,7 +373,33 @@ impl TrafficView {
             exchanges: self.filtered(filter),
             threads: self.threads.clone(),
             links,
+            availability: self.availability(),
+            tunnels: self.tunnels(),
         }
+    }
+
+    /// Tell the view whether the session has ended (its history holds a
+    /// terminal status), so a remote source that never reported is
+    /// `unreachable` rather than `pending` ([`SourceTally::report`]).
+    pub fn set_session_ended(&mut self, ended: bool) {
+        self.session_ended = ended;
+    }
+
+    /// What every source of the session's traffic held.
+    pub fn availability(&self) -> TrafficAvailability {
+        self.tally.report(self.session_ended, &self.redactor)
+    }
+
+    /// The relay's tunnel records, redacted, in order.
+    pub fn tunnels(&self) -> Vec<TunnelSummary> {
+        let mut out: Vec<TunnelSummary> = self
+            .tunnels
+            .values()
+            .map(|record| tunnel_summary(&self.redactor, record))
+            .collect();
+        // In time order across launches; within one, in the relay's order.
+        out.sort_by_key(|tunnel| tunnel.at_ms.unwrap_or(0));
+        out
     }
 
     /// One exchange's detail.
@@ -433,7 +513,126 @@ fn launch_texts(input: &str) -> Vec<String> {
         .collect()
 }
 
+/// Unix milliseconds of an RFC 3339 time.
+fn rfc3339_ms(time: &str) -> Option<u64> {
+    chrono::DateTime::parse_from_rfc3339(time)
+        .ok()
+        .and_then(|time| u64::try_from(time.timestamp_millis()).ok())
+}
+
+/// Text from a remote source, redacted (`specs/LLM-Traffic-Sources.md`
+/// § "Redaction").
+fn redacted(redactor: &TrafficRedactor, text: &str, redactions: &mut u32) -> String {
+    let result = redactor.redact_text(text);
+    *redactions += result.redactions as u32;
+    result.text
+}
+
+/// A tunnel record as the surfaces show it: every text field redacted.
+fn tunnel_summary(redactor: &TrafficRedactor, record: &RelayTunnelRecord) -> TunnelSummary {
+    let mut ignored = 0;
+    let mut text = |value: &str| redacted(redactor, value, &mut ignored);
+    TunnelSummary {
+        seq: record.seq,
+        at_ms: rfc3339_ms(&record.time),
+        method: text(&record.method),
+        target: text(&record.target),
+        route: text(&record.route),
+        refused: record.outcome != "tunnelled" || record.status != 200,
+        status: record.status,
+        code: record.code.as_deref().map(&mut text),
+        cause: record.cause.as_deref().map(&mut text),
+        detail: record.detail.as_deref().map(&mut text),
+    }
+}
+
+/// An exchange known only from the remote proxy's log: metadata, no bodies.
+/// The path decides whether it was an inference call, since the proxy's line
+/// says nothing else about it.
+fn derive_proxy(redactor: &TrafficRedactor, entry: &Entry, record: &ProxyRequestRecord) -> Derived {
+    let mut redactions = 0_u32;
+    // The proxy logs paths without their query; one that kept a query (an
+    // older line) is redacted like any request target.
+    let path = redact_path(redactor, &record.path, &mut redactions);
+    let host = redacted(redactor, &record.host, &mut redactions);
+    let account =
+        (!record.account.is_empty()).then(|| redacted(redactor, &record.account, &mut redactions));
+    let api = parse::detect_api(&path, None);
+    let inference = api != ApiKind::Other;
+    let method = redacted(redactor, &record.method, &mut redactions);
+    let ended_at_ms = rfc3339_ms(&record.at).or(Some(timestamp_ms(entry.first_ts)));
+    let started_at_ms = ended_at_ms.map(|ended| ended.saturating_sub(record.latency_ms));
+    let status = (record.status != 0).then_some(record.status);
+    let summary = ExchangeSummary {
+        id: entry.id.clone(),
+        seq: entry.seq,
+        event_cursor: entry.cursor,
+        started_at_ms,
+        responded_at_ms: None,
+        ended_at_ms,
+        duration_ms: Some(record.latency_ms),
+        timing_precision: TimingPrecision::Ms,
+        transport: "http".to_string(),
+        preview: format!("Logged by the remote LLM proxy (no bodies): {method}"),
+        method,
+        route: format!("{host}{path}"),
+        host,
+        path,
+        status,
+        state: if status.is_some_and(|status| status >= 400) {
+            ExchangeState::Error
+        } else {
+            ExchangeState::Complete
+        },
+        inference,
+        api,
+        model: None,
+        stream: false,
+        usage: Usage::default(),
+        account,
+        thread_id: String::new(),
+        message_count: 0,
+        tool_calls: Vec::new(),
+        tool_results: 0,
+        stop_reason: None,
+        request_bytes: record.request_bytes,
+        response_bytes: record.response_bytes,
+        redactions,
+        bodies: BodiesState::Absent,
+        origin: ExchangeOrigin::RemoteProxy,
+    };
+    let thread = ThreadInput {
+        id: entry.id.clone(),
+        seq: entry.seq,
+        start_ms: started_at_ms.unwrap_or(0),
+        end_ms: ended_at_ms.unwrap_or(0),
+        // No body, so no conversation key: inference calls join the
+        // session's own thread, the rest the `other` one.
+        key: if inference {
+            ThreadKey::SessionTied
+        } else {
+            ThreadKey::Other
+        },
+        ..ThreadInput::default()
+    };
+    Derived {
+        detail: ExchangeDetail {
+            summary,
+            ..ExchangeDetail::default()
+        },
+        thread,
+    }
+}
+
 fn derive(redactor: &TrafficRedactor, entry: &Entry) -> Derived {
+    if let Some((_, record)) = &entry.proxy {
+        if entry.llm.is_none()
+            && entry.chunks.request().is_none()
+            && entry.chunks.response().is_none()
+        {
+            return derive_proxy(redactor, entry, record);
+        }
+    }
     let mut redactions = 0_u32;
     let request_head = entry.chunks.request().and_then(|part| part.head().cloned());
     let response_head = entry.chunks.response().and_then(|part| part.head().cloned());
@@ -627,6 +826,7 @@ fn derive(redactor: &TrafficRedactor, entry: &Entry) -> Derived {
         response_bytes: response.as_ref().map_or(0, |part| part.body.len() as u64),
         redactions: upstream_redactions + redactions,
         bodies,
+        origin: ExchangeOrigin::Session,
     };
 
     let key = if !inference {

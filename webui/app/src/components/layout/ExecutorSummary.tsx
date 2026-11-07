@@ -104,6 +104,25 @@ export const ExecutorSummary = () => {
               </div>
             </div>
           </Show>
+
+          <Show when={vm().serverRows.length > 0}>
+            <div class="mt-2 space-y-1.5 border-t border-white/10 pt-2">
+              <For each={vm().serverRows}>
+                {row => (
+                  <div
+                    class="flex items-center justify-between rounded px-2 py-1"
+                    data-testid={`executor-server-${row.server}`}
+                    title={row.error ?? undefined}
+                  >
+                    <span class="font-mono text-sm text-gray-300">{row.server}</span>
+                    <span class={`font-mono text-sm font-medium ${row.color}`}>
+                      {row.countText}
+                    </span>
+                  </div>
+                )}
+              </For>
+            </div>
+          </Show>
         </div>
       </Show>
     </div>

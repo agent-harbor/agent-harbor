@@ -261,6 +261,8 @@ export async function startHub(root: string, log: TestLog): Promise<Hub> {
   fs.mkdirSync(path.join(home, 'sockets'), { recursive: true });
   const restPort = await freeTcpPort();
   const fleetPort = await freeUdpPort();
+  // Benchmarks that probe the hub from another machine need a reachable listener.
+  const restHost = process.env.AH_BENCH_REST_HOST ?? '127.0.0.1';
   const apiKey = `sk-m14-${randomUUID().replace(/-/g, '')}`;
   const pidFile = path.join(home, 'daemon.pid');
   const restBase = `http://127.0.0.1:${restPort}`;
@@ -270,6 +272,8 @@ export async function startHub(root: string, log: TestLog): Promise<Hub> {
     [
       'server',
       'start',
+      '--rest-host',
+      restHost,
       '--rest-port',
       String(restPort),
       '--fleet-listen',
