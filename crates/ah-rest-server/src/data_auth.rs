@@ -399,8 +399,42 @@ pub enum DataPrincipal {
     /// The user, through the Electron GUI or a signed-in WebUI, holding the
     /// UI credential `credential`.
     HumanUi { credential: UiCredentialId },
-    /// A REST client with a credential the tenant middleware validated.
+    /// A REST client with a credential the tenant middleware validated. On a
+    /// multi-tenant server the data-auth layer inserts this before the tenant
+    /// middleware has run, and a handler that budgets its reads per caller
+    /// attributes it with [`DataPrincipal::attributed_to_tenant`].
     RestCredential,
+    /// A REST credential on a multi-tenant server, attributed to the
+    /// organization and user the tenant middleware authenticated
+    /// (`specs/Sensitive-Data-Sources.md` § "Read budgets on a multi-tenant
+    /// server"). `user_id` is the platform user id (a Bearer JWT's `sub`, or
+    /// the hosted browser session's user), `None` for a credential that
+    /// names no user (an `AhSdkToken`).
+    TenantRestCredential {
+        org_id: String,
+        user_id: Option<String>,
+    },
+}
+
+impl DataPrincipal {
+    /// The principal of a multi-tenant request: a [`Self::RestCredential`]
+    /// becomes a [`Self::TenantRestCredential`] of `org_id` and the user the
+    /// tenant middleware resolved (`caller`); any other principal is returned
+    /// unchanged (the multi-tenant data-auth layer admits only REST
+    /// credentials, so there is none today).
+    pub fn attributed_to_tenant(
+        self,
+        org_id: &str,
+        caller: Option<&crate::middleware::tenant::AuthenticatedTenantPrincipal>,
+    ) -> Self {
+        match self {
+            Self::RestCredential => Self::TenantRestCredential {
+                org_id: org_id.to_string(),
+                user_id: caller.and_then(|caller| caller.user_id.clone()),
+            },
+            other => other,
+        }
+    }
 }
 
 /// Which UI credential a control-socket client asks the daemon for.
@@ -1451,7 +1485,9 @@ fn principal_label(principal: &DataPrincipal) -> &'static str {
     match principal {
         DataPrincipal::AgentSession { .. } => "agent-session",
         DataPrincipal::HumanUi { .. } => "human-ui",
-        DataPrincipal::RestCredential => "rest-credential",
+        DataPrincipal::RestCredential | DataPrincipal::TenantRestCredential { .. } => {
+            "rest-credential"
+        }
     }
 }
 

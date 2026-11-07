@@ -577,7 +577,7 @@ pub fn init_to_file_with_config(
     let (nonblocking, worker) = tracing_appender::non_blocking::NonBlockingBuilder::default()
         .buffered_lines_limit(8_192)
         .lossy(true)
-        .thread_name("ah-log-writer")
+        .thread_name(LOG_WRITER_THREAD)
         .finish(writer);
     let dropped_lines = nonblocking.error_counter();
 
@@ -591,6 +591,7 @@ pub fn init_to_file_with_config(
             .map(|cwd| cwd.join(log_path))
             .unwrap_or_else(|_| log_path.to_path_buf())
     };
+    let _ = CURRENT_LOG_FILE_SETUP.set((format, config));
     let _ = CURRENT_LOG_FILE_PATH.set(canonical_path);
     Ok(LoggingGuard::file(worker, dropped_lines))
 }
@@ -849,8 +850,192 @@ pub mod test_utils {
     }
 }
 
+/// The format and limits the process's file log was set up with, for
+/// [`record_panic`], which writes to it without the logging pipeline.
+static CURRENT_LOG_FILE_SETUP: OnceLock<(LogFormat, file_logging::FileLoggingConfig)> =
+    OnceLock::new();
+
+/// The name of the thread that writes the file log ([`init_to_file_with_config`]).
+const LOG_WRITER_THREAD: &str = "ah-log-writer";
+
+/// Record a panic in the process's log file, synchronously, from a panic hook
+/// (specs/Logging-Guidelines.md § Panics).
+///
+/// Release builds abort on a panic, which discards the records still queued
+/// for the background log writer, and the standard library prints the panic
+/// only to stderr: for a viewer that is the terminal it panicked over, often
+/// one that is gone (a closed tmux pane, where every write fails). So the
+/// hook writes this one record itself, through the same secure writer the
+/// log uses (its directory, permission and rotation rules), scrubbed of
+/// secrets as every record is.
+///
+/// The record names the message, where the panic happened, the thread and
+/// the process. It is written only when the process logs to a file; a
+/// process that logs to stderr has the standard library's message there. A
+/// panic on the log-writer thread itself is not recorded: that thread may
+/// hold the log's lock. The hook waits at most [`PANIC_RECORD_DEADLINE`] for
+/// the record, so a log locked by a stopped process does not keep this one
+/// from aborting. Every failure is ignored: a panic hook has nowhere to report
+/// one. A build that unwinds (development, tests) records every panic too,
+/// caught ones included.
+pub fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
+    let thread = std::thread::current();
+    let thread_name = thread.name().unwrap_or("unnamed");
+    // The log writer may hold the log's lock; a panic on the helper below
+    // would only start another.
+    if thread_name == LOG_WRITER_THREAD || thread_name == PANIC_RECORD_THREAD {
+        return;
+    }
+    let Some(path) = CURRENT_LOG_FILE_PATH.get() else {
+        return;
+    };
+    let (format, config) = CURRENT_LOG_FILE_SETUP.get().cloned().unwrap_or((
+        LogFormat::Plaintext,
+        file_logging::FileLoggingConfig::default(),
+    ));
+    let payload = info.payload();
+    let message = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or("(a panic payload that is not a string)");
+    let location = info
+        .location()
+        .map(|location| {
+            format!(
+                "{}:{}:{}",
+                location.file(),
+                location.line(),
+                location.column()
+            )
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let (message, location, thread_name) = (message.to_string(), location, thread_name.to_string());
+    let pid = std::process::id();
+    let path = path.clone();
+    // Written by a helper thread the hook waits for a bounded time: the log is
+    // shared with other processes, and one stopped while it holds the log's
+    // lock must not keep this process from aborting. The scrubbing runs there
+    // too, so a scrubber that cannot finish on this thread (its patterns
+    // being built when the panic struck) holds up only the helper.
+    let (done, finished) = std::sync::mpsc::channel();
+    let helper =
+        std::thread::Builder::new()
+            .name(PANIC_RECORD_THREAD.to_string())
+            .spawn(move || {
+                let record =
+                    panic_record(format, &timestamp, &message, &location, &thread_name, pid);
+                if let Ok(mut writer) = file_logging::SecureFileWriter::new(&path, config, format) {
+                    let _ = std::io::Write::write_all(&mut writer, record.as_bytes());
+                }
+                let _ = done.send(());
+            });
+    if helper.is_ok() {
+        let _ = finished.recv_timeout(PANIC_RECORD_DEADLINE);
+    }
+}
+
+/// How long a panic hook waits for its record to be written ([`record_panic`]).
+const PANIC_RECORD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The thread [`record_panic`] writes its record from.
+const PANIC_RECORD_THREAD: &str = "ah-panic-record";
+
+/// One panic record in the log's own format: a line like the plaintext
+/// formatter's, or one JSON object like the JSON formatter's. The message and
+/// location are scrubbed of secrets before they are escaped: an escape (`\n`
+/// before a key) would hide a secret from the scrubber's word boundary.
+fn panic_record(
+    format: LogFormat,
+    timestamp: &str,
+    message: &str,
+    location: &str,
+    thread: &str,
+    pid: u32,
+) -> String {
+    let message = ah_rest_api_contract::redaction::redact_secret_tokens(message);
+    let location = ah_rest_api_contract::redaction::redact_secret_tokens(location);
+    match format {
+        LogFormat::Plaintext => {
+            // One line: a message with newlines is escaped as `\n`.
+            let message = message.escape_debug();
+            format!(
+                "{timestamp} ERROR panic: panicked: {message} \
+                 location={location} thread={thread} pid={pid}\n"
+            )
+        }
+        LogFormat::Json => {
+            let mut line = serde_json::json!({
+                "timestamp": timestamp,
+                "level": "ERROR",
+                "target": "panic",
+                "fields": {
+                    "message": format!("panicked: {message}"),
+                    "location": location,
+                    "thread": thread,
+                    "pid": pid,
+                },
+            })
+            .to_string();
+            line.push('\n');
+            line
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    /// A panic record is one line (plaintext) or one JSON object, names the
+    /// message, location, thread and process, and carries no secret, even one
+    /// right after a newline the record escapes.
+    #[test]
+    fn a_panic_record_is_one_scrubbed_record_in_the_logs_format() {
+        let key = "sk-ant-api03-0123456789abcdefghijklmnopqrstuvwxyzABCDEF";
+        let message = format!("bad config:\n{key}\tand ahpx_0123456789abcdefABCDEF");
+        let plain = super::panic_record(
+            super::LogFormat::Plaintext,
+            "2026-11-07T13:23:03.000000Z",
+            &message,
+            "crates/ah-cli/src/run_sessions.rs:1160:9",
+            "settle",
+            42,
+        );
+        assert_eq!(plain.matches('\n').count(), 1, "one line: {plain}");
+        assert!(
+            plain.starts_with("2026-11-07T13:23:03.000000Z ERROR panic: panicked: bad config:\\n"),
+            "{plain}"
+        );
+        assert!(
+            plain
+                .contains("location=crates/ah-cli/src/run_sessions.rs:1160:9 thread=settle pid=42"),
+            "{plain}"
+        );
+        let json = super::panic_record(
+            super::LogFormat::Json,
+            "2026-11-07T13:23:03.000000Z",
+            &message,
+            "x.rs:1:2",
+            "settle",
+            42,
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(json.trim_end()).expect("one JSON object");
+        assert_eq!(value["level"], "ERROR");
+        assert_eq!(value["fields"]["location"], "x.rs:1:2");
+        assert_eq!(value["fields"]["pid"], 42);
+        for record in [&plain, &json] {
+            assert!(
+                !record.contains("sk-ant-api03"),
+                "the key is scrubbed: {record}"
+            );
+            assert!(
+                !record.contains("ahpx_0123"),
+                "the token is scrubbed: {record}"
+            );
+        }
+    }
+
     use super::*;
     use std::sync::{Mutex, OnceLock};
     use tracing::{debug, error, info, trace, warn};

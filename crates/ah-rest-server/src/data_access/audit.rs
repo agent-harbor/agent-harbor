@@ -74,16 +74,29 @@ pub struct AuditPrincipal {
     /// For a UI credential: the first 8 bytes of its digest, in hex.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+    /// For a REST credential on a multi-tenant server: the platform user it
+    /// was attributed to. Never serialized into the detail: it reaches the
+    /// record only through the tenant-scoped actor pseudonym, so the log
+    /// tells a tenant's users apart without naming them.
+    #[serde(skip)]
+    pub user: Option<String>,
 }
 
 impl AuditPrincipal {
     /// The string the actor pseudonym is derived from.
     fn actor(&self) -> String {
-        match (&self.session_id, &self.credential) {
-            (Some(session), _) => format!("{}:{session}", self.kind),
-            (None, Some(credential)) => format!("{}:{credential}", self.kind),
-            (None, None) => self.kind.to_string(),
+        match (&self.session_id, &self.credential, &self.user) {
+            (Some(session), _, _) => format!("{}:{session}", self.kind),
+            (None, Some(credential), _) => format!("{}:{credential}", self.kind),
+            (None, None, Some(user)) => format!("{}:user:{user}", self.kind),
+            (None, None, None) => self.kind.to_string(),
         }
+    }
+
+    /// The actor pseudonym this principal's records carry in `org_id`'s
+    /// chain (`ah_local_db::policy_decision_log::hash_actor`).
+    pub fn actor_id_hash(&self, org_id: &str) -> String {
+        ah_local_db::policy_decision_log::hash_actor(org_id, &self.actor())
     }
 }
 
@@ -155,7 +168,7 @@ pub async fn append(
         org_id: org_id.to_string(),
         decision_id: uuid::Uuid::new_v4().to_string(),
         request_id: String::new(),
-        actor_id_hash: ah_local_db::policy_decision_log::hash_actor(org_id, &principal.actor()),
+        actor_id_hash: principal.actor_id_hash(org_id),
         executor_id: entry.resource.map(str::to_string),
         verb: entry.verb.to_string(),
         decision: entry.outcome,

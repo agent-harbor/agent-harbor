@@ -422,6 +422,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
             host: None,
             agent: ah_domain_types::AgentSoftware::Claude,
             status: SessionStatus::Stopped,
+            handle: None,
             label: String::new(),
         },
         priority,

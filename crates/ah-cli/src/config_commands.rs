@@ -510,6 +510,10 @@ pub async fn explain(
     config_file: Option<&str>,
 ) -> Result<()> {
     let (_, resolved) = resolve_here(repo.as_deref(), config_file)?;
+    if key == Some("spend") {
+        print!("{}", render_spend_explain(&resolved.paths));
+        return Ok(());
+    }
     let mut out = String::new();
     if let Some(key) = key {
         out.push_str(&render_key_explain(
@@ -523,6 +527,87 @@ pub async fn explain(
     out.push_str(&render_configuration_sources(&resolved));
     print!("{out}");
     Ok(())
+}
+
+/// `ah config --explain spend`: the effective hierarchical spend policy, the
+/// layer that set each ceiling, and the pin that bounds it.
+///
+/// Built on the file layers only (system, user, repo, `--config`). The
+/// database-backed org and team layers, and the repo-user layer, are not read
+/// here yet; the output names them so an absent pin is never mistaken for an
+/// absent org policy.
+fn render_spend_explain(paths: &config_core::paths::Paths) -> String {
+    use std::fmt::Write as _;
+    let (layers, notes) = ah_rest_server::budget::spend_file_layers(paths);
+    let effective = ah_org_context::spend_policy::resolve_spend_policy(&layers);
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Spend policy (effective):");
+    if effective.numeric.is_empty() {
+        let _ = writeln!(out, "  (no ceilings set)");
+    }
+    for (key, resolved) in &effective.numeric {
+        let value = if key.ends_with("_usd") {
+            format!("${}", format_microdollars(resolved.value))
+        } else {
+            resolved.value.to_string()
+        };
+        let pinned = match resolved.pinned_by {
+            Some(pin) => format!("pinned by {}", pin.label()),
+            None => "not pinned".to_string(),
+        };
+        let _ = writeln!(
+            out,
+            "  {key:<34} {value:>18}   set by {:<16} {pinned}",
+            resolved.set_by.label()
+        );
+    }
+    if let Some(mode) = &effective.subscription_accounting {
+        let _ = writeln!(
+            out,
+            "  {:<34} {:?} (set by {})",
+            "subscription_accounting",
+            mode.value,
+            mode.set_by.label()
+        );
+    }
+    if let Some(policy) = &effective.unpriced_model_policy {
+        let _ = writeln!(
+            out,
+            "  {:<34} {:?} (set by {})",
+            "unpriced_model_policy",
+            policy.value,
+            policy.set_by.label()
+        );
+    }
+    if !effective.diagnostics.is_empty() {
+        let _ = writeln!(out, "Refused by a pin:");
+        for d in &effective.diagnostics {
+            let _ = writeln!(
+                out,
+                "  {}: {} asked for {} but {} pins {}",
+                d.field,
+                d.layer.label(),
+                d.requested,
+                d.pinned_by.label(),
+                d.kept
+            );
+        }
+    }
+    let _ = writeln!(out, "Layers:");
+    for note in notes {
+        let _ = writeln!(out, "  {note}");
+    }
+    out
+}
+
+/// Render microdollars as a decimal USD amount with six fractional digits.
+fn format_microdollars(microdollars: u64) -> String {
+    format!(
+        "{}.{:06}",
+        microdollars / 1_000_000,
+        microdollars % 1_000_000
+    )
 }
 
 /// Where the layer a resolution loaded at `scope` came from, when it has a
@@ -2479,6 +2564,59 @@ mod tests {
         assert!(
             !plain.contains("note:") && !plain.contains("ignored:"),
             "{plain}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod spend_explain_tests {
+    use super::render_spend_explain;
+    use config_core::paths::Paths;
+
+    /// `ah config --explain spend` over real layer files: the system layer pins
+    /// `monthly_usd` at $1000 through its `enforced` list, and the repo layer
+    /// tightens it to $500. The output must show the tightened value, the layer
+    /// that set it, and the pin that binds it. No mocks.
+    #[test]
+    fn explain_spend_shows_the_tightened_value_and_both_layers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let system = dir.path().join("system.toml");
+        let repo = dir.path().join("repo.toml");
+        std::fs::write(
+            &system,
+            "enforced = [\"spend.monthly_usd\"]\n\n[spend]\nmonthly_usd = 1000.0\n",
+        )
+        .expect("write system layer");
+        std::fs::write(&repo, "[spend]\nmonthly_usd = 500.0\n").expect("write repo layer");
+        let paths = Paths {
+            system,
+            user: dir.path().join("absent-user.toml"),
+            repo: Some(repo),
+            repo_user: None,
+            cli_config: None,
+        };
+
+        let out = render_spend_explain(&paths);
+
+        let row = out
+            .lines()
+            .find(|line| line.trim_start().starts_with("monthly_usd"))
+            .unwrap_or_else(|| panic!("a monthly_usd row is shown:\n{out}"));
+        assert!(
+            row.contains("$500.000000"),
+            "the tightened value is shown: {row}"
+        );
+        assert!(
+            row.contains("set by repo"),
+            "the tightening layer is shown: {row}"
+        );
+        assert!(
+            row.contains("pinned by system"),
+            "the binding pin is shown: {row}"
+        );
+        assert!(
+            out.contains("org-db, team-db: not read by the file-layer walk"),
+            "the CLI states the database layers are not read:\n{out}"
         );
     }
 }

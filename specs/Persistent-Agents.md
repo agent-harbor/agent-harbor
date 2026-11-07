@@ -47,31 +47,34 @@ at `<manager-journal-dir>/<YYYY>/<MM>/<YYYY-MM-DDTHH-MM-SSZ>-<slug>.org` plus
 delivers delta updates for all three file groups in-context; when `context-token-budget` is
 reached, the server never runs lossy LLM `/compact` — it simply starts a fresh session loaded
 with the latest Workspace Index, Manager Behavior Files, and the trimmed tail of the Manager
-Journal, atomically re-pointing the manager's alias.
+Journal, atomically moving the manager's handle.
 
 An accumulating agent's knowledge exists only in its context, so losing context
 loses knowledge. A materialized agent's knowledge is a file, so its session can be
 discarded and rebuilt from that file at any time; the session exists only to make
 asking cheap.
 
-## Session Identity: Aliases and Descriptions
+## Session Identity: Handles and Descriptions
 
-A persistent agent is addressed by an **alias** rather than by its session ID:
-`@coordinator`, `@spec-index`. The alias is declared by the part, is unique per
-workspace, and resolves wherever `ah session` accepts a `SESSION_ID`
-([CLI → Session aliases](CLI/session.md#planned-changes-session-aliases-descriptions-and-questions)).
-The server re-points an alias atomically when it replaces the session behind it —
-a materialized rebuild, or a reset — so callers never track session IDs. Every
-binding change is recorded.
-
+A persistent agent is addressed by its **handle**, written short, rather than by
+its session ID: `@coordinator`, `@spec-index`. The handle is the session's name,
+unique among the live sessions of its scope
+([Session-Handles.md](Session-Handles.md)). The part declares it, and it resolves
+wherever `ah session` accepts a `SESSION_ID` (SH-AREQ7). An earlier draft called
+this an alias; the `agent-upgrades` manager's 2026-11-06 decision D1 under R32
+made the alias and the handle one concept ("--name replaces the planned --alias,
+including Persistent-Agents.md"). When the server replaces the session behind a
+handle (a materialized rebuild, or a reset), it moves the handle to the
+replacement atomically (SH-AREQ5), so callers never track session IDs. Every move
+is recorded.
 The part also declares a one-line **description** ("Workspace overview and
 interventions", "Which specs matter for a task"), shown by `ah session list`
-beside the alias. Any session may be given an alias and a description at start;
+beside the handle. Any session may be given a name and a description at start;
 persistent agents are simply the sessions that always have them.
 
 ## Questions
 
-A question is an ordinary `ah session prompt` to the agent's alias. What happens to
+A question is an ordinary `ah session prompt` to the agent's handle. What happens to
 it depends on the session's **prompt mode**, fixed when the session starts:
 
 - `turn` (the default for ordinary sessions): the prompt is a normal turn and
@@ -147,8 +150,8 @@ listed there.
 
 ### Seeding a session
 
-`ah session new --seed-from <ALIAS|SESSION_ID>`
-([CLI → Session aliases](CLI/session.md#planned-changes-session-aliases-descriptions-and-questions))
+`ah session new --seed-from <SESSION_ID>`
+([CLI → Session aliases](CLI/session.md#planned-changes-session-names-descriptions-and-questions))
 starts an ordinary, long-lived session whose history is a fork of the named
 session at its latest completed turn, made by the process or reconstruction
 mechanism above; an in-process fork is not used, because it lives only as long
@@ -207,7 +210,7 @@ usual policy of compacting when nearly full is precisely wrong here: the ceiling
 _the window minus what a real fork needs_, not a fraction of the window.
 
 Every persistent agent's cost — its own turns, its forks, its rebuilds — is
-measured from provider usage data by the proxy, attributed by alias, and reported
+measured from provider usage data by the proxy, attributed by handle, and reported
 with cache reads and writes separately
 ([LLM Request Capture → Cost and cache accounting](LLM-Request-Capture.md#planned-changes-cost-and-cache-accounting)).
 
@@ -311,7 +314,7 @@ Rules:
   blocks appended between two questions would push the last cached prefix out of
   reach and turn the next question into a full cache write.
 - **Rebuild** — write a fresh synthetic session from the current artifact and
-  re-point the alias — when any of these holds:
+  move the handle — when any of these holds:
   - the cache has expired or been observed missing (from the proxy's cache
     accounting), since the next question pays a full write either way;
   - the edit log exceeds the part's `max_edit_percent` of the artifact's size,
@@ -335,13 +338,13 @@ reader of one long investigation that other agents should consult instead of
 repeating it ([Manager Agent → The fleet manager](Manager-Agent.md#the-fleet-manager)).
 
 ```text
-ah session new --alias <NAME> --description <TEXT> --prompt-mode fork \
-               --persistent [--feed workspace] [--seed-from <ALIAS|ID>] \
+ah session new --name <NAME> --description <TEXT> --prompt-mode fork \
+               --persistent [--feed workspace] [--seed-from <SESSION_ID>] \
                [--context-token-budget <N>] <TASK>
 ```
 
 - `--persistent` asks the server to keep the session under this spec's
-  [Lifecycle](#lifecycle): one session per alias, owned under the supervision lease,
+  [Lifecycle](#lifecycle): one session per handle, owned under the supervision lease,
   woken by its feed if it has one, suspended rather than ended. Its owner is the
   principal that started it, not a practice.
 - An accumulating ad-hoc instance requires `--context-token-budget`, by the same rule
@@ -350,7 +353,7 @@ ah session new --alias <NAME> --description <TEXT> --prompt-mode fork \
 - `ah session list` marks it "ad-hoc oracle, started by <principal>"; its owner
   retires it with `ah session stop @NAME`, which suspends it with its checkpoint as
   retirement does for a practice-owned instance, and `--reset` discards it.
-- Its cost is attributed to its alias like any persistent agent's, so the operator can
+- Its cost is attributed to its handle like any persistent agent's, so the operator can
   see what each oracle costs against how often it is asked.
 
 ## Lifecycle
@@ -360,7 +363,7 @@ maintains **exactly one** session per persistent-agent part:
 
 - **Creation.** If no session is bound to the owner key, create one through the
   ordinary task path with a persisted launch intent and idempotency key, so a crash
-  during creation cannot produce a second session; then bind the alias.
+  during creation cannot produce a second session; then claim the handle.
 - **Single owner.** At most one server drives a persistent session, enforced by the
   session-supervision lease and fencing epoch; a heartbeat alone never implies
   ownership, and a takeover fences the previous owner first.
@@ -372,7 +375,7 @@ maintains **exactly one** session per persistent-agent part:
   interventions are deduplicated by event and recipient.
 - **Retirement.** When the owning Extension stops being effective, stop delivering,
   let the current turn finish, suspend the session with its checkpoint retained,
-  and leave the alias bound to the suspended session. Re-enabling resumes the same
+  and leave the handle with the suspended session. Re-enabling resumes the same
   session from the checkpoint. Only an explicit reset discards it.
 - **Pause.** A user may pause a persistent agent with `ah session pause @NAME`.
   While paused it receives no deliveries and is not rebuilt; unread events wait
@@ -405,7 +408,7 @@ sessions are listed as "managed by practice <title>" by `ah session list` and
 
 ## Acceptance Criteria
 
-- An alias resolves wherever a session ID is accepted, is listed with its
+- A handle resolves wherever a session ID is accepted, is listed with its
   description, and follows a rebuild atomically.
 - A fork-mode session answers `ah session prompt` from a fork whose first request
   reproduces the parent's prefix, and the parent's next request contains neither the
@@ -423,7 +426,7 @@ sessions are listed as "managed by practice <title>" by `ah session list` and
   request contains nothing from it.
 - A paused persistent agent receives no deliveries until resumed and still
   answers questions.
-- Cost per alias is reported with cache reads and writes separated.
+- Cost per handle is reported with cache reads and writes separated.
 
 ## Related Specifications
 

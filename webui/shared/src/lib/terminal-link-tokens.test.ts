@@ -199,7 +199,7 @@ describe('TLINK-AREQ9: session handles', () => {
     // Which one links is the resolver's call (the hub may not know the
     // handle); the other tokens are still recognized.
     const lines = [
-      'README.md:Some text',
+      'README.md:intro text',
       'see Cargo.toml:dependencies',
       '0f5c77d1:running',
       'ask mac-mini.local:webui-qa@agent-upgrades.',
@@ -211,10 +211,22 @@ describe('TLINK-AREQ9: session handles', () => {
       'path:mac-mini.local',
     ]);
     expect(lines.flatMap(line => findSessionHandles(line).map(token => token.value))).toEqual([
-      'README.md:Some',
+      'README.md:intro',
       'Cargo.toml:dependencies',
       '0f5c77d1:running',
       'mac-mini.local:webui-qa@agent-upgrades',
+    ]);
+  });
+
+  it('tlink_areq9_handle_names_follow_the_session_handles_grammar', () => {
+    // Session-Handles.md SH-AREQ2: a name is lowercase, with at most one
+    // inner `@`; a child session adds `.<suffix>` to its parent's handle.
+    const line =
+      'ask nixos-ci-bare-002:review-2.corner-cases or nixos-ci-bare-003:brisk-otter-42, ' +
+      'not build-03:Notes, build-03:a@b@c, build-03:_x or build-03:Hub-launch';
+    expect(findSessionHandles(line).map(token => token.value)).toEqual([
+      'nixos-ci-bare-002:review-2.corner-cases',
+      'nixos-ci-bare-003:brisk-otter-42',
     ]);
   });
 });

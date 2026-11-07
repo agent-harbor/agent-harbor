@@ -98,7 +98,7 @@ fn images_allowed(principal: &DataPrincipal, masks: bool) -> bool {
             sources.iter().any(|s| s == SCREEN_ACTIVITY_IMAGES_GRANT)
         }
         DataPrincipal::HumanUi { .. } => !masks,
-        DataPrincipal::RestCredential => false,
+        DataPrincipal::RestCredential | DataPrincipal::TenantRestCredential { .. } => false,
     }
 }
 

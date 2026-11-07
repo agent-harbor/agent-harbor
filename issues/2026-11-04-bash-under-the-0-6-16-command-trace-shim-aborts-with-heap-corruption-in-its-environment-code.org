@@ -158,3 +158,16 @@
   =ENV_HIDE_PRELOAD= removal and =POSIX_SPAWN_USEVFORK= at load, the
   passthrough markers' removal in =passthrough.rs=), is untouched. Not reproduced, so nothing here is
   claimed fixed.
+
+* 2026-11-07: the passthrough markers' removal in a forked child no longer calls =unsetenv=
+
+  In a child the shim's =fork= hook made, =fork_window::remove_var= (which
+  =passthrough.rs= uses to consume =AH_CMDTRACE_PASSTHROUGH= and clear a
+  stale =AH_CMDTRACE_SKIP_REWRITE=) used to call the C library's =unsetenv=,
+  which waits for ever on a lock a thread of a multithreaded parent held at
+  the fork. While the child still has only its forking thread it now drops
+  the entries from =environ= in place, as glibc's =unsetenv= does (the later
+  pointers move down; no string or array is allocated or freed), so the
+  ownership described above is unchanged: it still never frees memory the
+  calling process owns. It does not touch the heap-corruption mechanism
+  here, and nothing here is claimed fixed by it.

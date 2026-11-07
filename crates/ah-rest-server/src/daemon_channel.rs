@@ -46,6 +46,7 @@ use axum::body::Bytes;
 use futures::{Stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
+use tracing::{info, warn};
 
 /// How long the server waits for a daemon to answer a request.
 pub const DAEMON_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -148,6 +149,25 @@ pub enum DaemonChannelRequest {
     },
 }
 
+impl DaemonChannelRequest {
+    /// The session a request is about; an attachment's input and close name
+    /// only their attachment.
+    fn session_id(&self) -> Option<&str> {
+        match self {
+            Self::Attach { session_id, .. }
+            | Self::Diff { session_id, .. }
+            | Self::Logs { session_id, .. }
+            | Self::Participants { session_id, .. }
+            | Self::FsSnapshots { session_id, .. }
+            | Self::Files { session_id, .. }
+            | Self::FileMetadata { session_id, .. }
+            | Self::FileContent { session_id, .. }
+            | Self::FileDiff { session_id, .. } => Some(session_id),
+            Self::AttachInput { .. } | Self::AttachClose { .. } => None,
+        }
+    }
+}
+
 /// Why a request could not reach its daemon or got no answer.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ChannelError {
@@ -160,6 +180,32 @@ pub enum ChannelError {
     /// The daemon's answer was not well formed.
     #[error("the machine running this session sent a malformed answer: {0}")]
     Malformed(String),
+}
+
+impl ChannelError {
+    /// The `reason` of `daemon_channel_request_failed`
+    /// (specs/Fleet-Observability.md § 3.3).
+    fn log_reason(&self) -> &'static str {
+        match self {
+            Self::OriginUnreachable => "origin_unreachable",
+            Self::NoAnswer => "no_answer",
+            Self::Malformed(_) => "malformed_answer",
+        }
+    }
+}
+
+/// Log a relayed request the hub answers `503` (`daemon_channel_request_failed`,
+/// specs/Fleet-Observability.md § 3.3). The error's own text is not logged:
+/// a malformed answer quotes the daemon's bytes, and the reason names the case.
+fn log_request_failed(device_id: &str, session_id: &str, error: &ChannelError) {
+    warn!(
+        component = "daemon-channel",
+        event = "daemon_channel_request_failed",
+        origin_device_id = %device_id,
+        session_id = %session_id,
+        reason = error.log_reason(),
+        "a request relayed to a local daemon failed; answering 503"
+    );
 }
 
 /// `(organization, device id)`.
@@ -351,7 +397,17 @@ impl DaemonChannels {
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let origin = (org_id.to_string(), device_id.to_string());
         // The replaced stream's sender drops here, which ends its SSE body.
-        self.lock().streams.insert(origin.clone(), Slot { generation, tx });
+        let replaced = self.lock().streams.insert(origin.clone(), Slot { generation, tx });
+        if let Some(older) = replaced {
+            info!(
+                component = "daemon-channel",
+                event = "daemon_channel_replaced",
+                origin_device_id = %device_id,
+                generation,
+                replaced_generation = older.generation,
+                "a newer reverse stream of this daemon replaced the older one"
+            );
+        }
         OpenedChannel {
             requests,
             guard: ChannelGuard {
@@ -517,21 +573,44 @@ impl DaemonChannels {
         );
         let request = build(id.clone());
         let timeout = answer_timeout(&request);
+        let session_id = request.session_id().unwrap_or("not reported").to_string();
         let sent = self.send_to(&origin, request);
         if !sent {
             self.lock().pending.remove(&id);
-            return Err(ChannelError::OriginUnreachable);
+            let error = ChannelError::OriginUnreachable;
+            log_request_failed(device_id, &session_id, &error);
+            return Err(error);
         }
         let outcome = tokio::time::timeout(timeout, answer).await;
         self.lock().pending.remove(&id);
         match outcome {
             Ok(Ok(answer)) => Ok(answer),
-            _ => Err(ChannelError::NoAnswer),
+            _ => {
+                let error = ChannelError::NoAnswer;
+                log_request_failed(device_id, &session_id, &error);
+                Err(error)
+            }
         }
     }
 
-    /// Attach to `session_id` on `device_id`.
+    /// Attach to `session_id` on `device_id`. A failure to reach the daemon,
+    /// or a missing or malformed answer, is logged as
+    /// `daemon_channel_request_failed`; the daemon's own refusal is its answer.
     pub async fn open_attach(
+        self: &std::sync::Arc<Self>,
+        org_id: &str,
+        device_id: &str,
+        session_id: &str,
+        attach: AttachSessionTerminal,
+    ) -> Result<DirectAttachment, AttachRefusal> {
+        let outcome = self.open_attach_unlogged(org_id, device_id, session_id, attach).await;
+        if let Err(AttachRefusal::Channel(error)) = &outcome {
+            log_request_failed(device_id, session_id, error);
+        }
+        outcome
+    }
+
+    async fn open_attach_unlogged(
         self: &std::sync::Arc<Self>,
         org_id: &str,
         device_id: &str,
@@ -1065,5 +1144,118 @@ mod tests {
             query: ListSessionFilesQuery::default(),
         };
         assert_eq!(answer_timeout(&files), DAEMON_PANEL_ANSWER_TIMEOUT);
+    }
+
+    /// What one test logs, captured on its own thread (current-thread
+    /// runtime) and written to a file named on failure.
+    #[derive(Clone, Default)]
+    struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("captured logs").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    struct TestLog {
+        path: std::path::PathBuf,
+        captured: Captured,
+        _guard: tracing::subscriber::DefaultGuard,
+    }
+
+    impl TestLog {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "ah-rest-server-daemon-channel-{name}-{}.log",
+                std::process::id()
+            ));
+            let captured = Captured::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(captured.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::DEBUG)
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            Self {
+                path,
+                captured,
+                _guard: guard,
+            }
+        }
+
+        fn lines(&self, level: &str, event: &str) -> Vec<String> {
+            let level = format!(" {level} ");
+            let event = format!("event=\"{event}\"");
+            String::from_utf8_lossy(&self.captured.0.lock().expect("captured logs"))
+                .lines()
+                .filter(|line| line.contains(&level) && line.contains(&event))
+                .map(str::to_string)
+                .collect()
+        }
+    }
+
+    impl Drop for TestLog {
+        fn drop(&mut self) {
+            let text = self.captured.0.lock().map(|b| b.clone()).unwrap_or_default();
+            let _ = std::fs::write(&self.path, &text);
+            if std::thread::panicking() {
+                use std::io::Write as _;
+                let _ = writeln!(
+                    std::io::stderr().lock(),
+                    "test log: {} ({} bytes)",
+                    self.path.display(),
+                    text.len()
+                );
+            }
+        }
+    }
+
+    /// A newer stream of one origin replacing the older is logged once, at
+    /// INFO, as `daemon_channel_replaced` (Fleet-Observability.md § 3.3); a
+    /// first open replaces nothing and another origin's stream is not touched.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_replaced_stream_is_logged_once() {
+        let log = TestLog::new("replaced");
+        let channels = Arc::new(DaemonChannels::default());
+        let _first = channels.open("org", "device-a");
+        let _other = channels.open("org", "device-b");
+        let _second = channels.open("org", "device-a");
+        let replaced = log.lines("INFO", "daemon_channel_replaced");
+        assert_eq!(replaced.len(), 1, "{replaced:#?}");
+        assert!(
+            replaced[0].contains("origin_device_id=device-a"),
+            "{}",
+            replaced[0]
+        );
+    }
+
+    /// A relayed request the hub must answer `503` is logged at WARN as
+    /// `daemon_channel_request_failed` with the origin, the session and why.
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_request_to_an_unconnected_origin_is_logged() {
+        let log = TestLog::new("request-failed");
+        let channels = Arc::new(DaemonChannels::default());
+        let outcome = channels.request_diff("org", "device-a", "sess-1").await;
+        assert!(matches!(outcome, Err(ChannelError::OriginUnreachable)));
+        let failed = log.lines("WARN", "daemon_channel_request_failed");
+        assert_eq!(failed.len(), 1, "{failed:#?}");
+        for field in [
+            "origin_device_id=device-a",
+            "session_id=sess-1",
+            "reason=\"origin_unreachable\"",
+        ] {
+            assert!(failed[0].contains(field), "{field} missing: {}", failed[0]);
+        }
     }
 }

@@ -376,6 +376,7 @@ fn item(
             agent: AgentSoftware::Claude,
             status: SessionStatus::Running,
             label: String::new(),
+            handle: None,
         },
         priority,
         effective_priority: priority,

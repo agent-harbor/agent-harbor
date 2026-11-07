@@ -15,7 +15,7 @@ import { describe, expect, it } from 'vitest';
 
 import type { Session } from '@agent-harbor/rest-client';
 
-import { createSessionLinkDirectoryStore } from '../session-link-directory-store';
+import { createSessionLinkDirectoryStore, directoryEntryOf } from '../session-link-directory-store';
 
 function session(id: string, description?: string, host?: string): Session {
   return {
@@ -81,5 +81,41 @@ describe('session link directory store', () => {
     now = 60_000;
     expect(await store.refresh()).toBe(a);
     expect(store.current()).toBe(a);
+  });
+
+  it('tlink_areq9_a_superseded_handle_is_not_the_sessions_handle', () => {
+    // Session-Handles.md SH-AREQ5: a session keeps a handle that moved on,
+    // marked superseded; links name the session that holds it now.
+    const handle = {
+      scope: 'host' as const,
+      qualifier: 'nixos-ci-bare-003',
+      name: 'hub-launch',
+      display: 'nixos-ci-bare-003:hub-launch',
+    };
+    const holder = { ...session('a1', 'Hub launch', 'nixos-ci-bare-003'), handle };
+    const former = {
+      ...session('a0', 'Hub launch', 'nixos-ci-bare-003'),
+      handle: { ...handle, superseded: true },
+    };
+    expect(directoryEntryOf(holder)).toEqual({
+      id: 'a1',
+      label: 'Hub launch',
+      host: 'nixos-ci-bare-003',
+      handle: 'nixos-ci-bare-003:hub-launch',
+    });
+    expect(directoryEntryOf(former)).toEqual({
+      id: 'a0',
+      label: 'Hub launch',
+      host: 'nixos-ci-bare-003',
+      handle: 'nixos-ci-bare-003:hub-launch',
+      handleSuperseded: true,
+    });
+    // A string, or an object without `display`, is no handle.
+    expect(directoryEntryOf({ ...session('a2'), handle: {} } as unknown as Session)).toEqual({
+      id: 'a2',
+    });
+    expect(
+      directoryEntryOf({ ...session('a3'), handle: 'nixos-ci-bare-003:x' } as unknown as Session),
+    ).toEqual({ id: 'a3' });
   });
 });

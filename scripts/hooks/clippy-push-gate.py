@@ -38,7 +38,15 @@ remembers passing runs and uses them to narrow the retry:
    selection names, plus their reverse dependencies, or the whole workspace
    when the selection falls back to it. That narrowed run checks part of
    the tree, so it is recorded only when the remote tip's tree is itself a
-   recorded pass.
+   recorded pass. A change to the hook configuration or to a script the
+   hook entry runs (``HOOK_INPUTS``) selects the whole workspace wherever a
+   change is read (here and in 2): no crate compiles those files, yet they
+   decide what clippy checks and how.
+
+When ``cargo metadata`` fails, the plan is the whole workspace, unrecorded,
+and the gate prints one line saying what to do: the command that checks out
+the submodule cargo could not read (``git submodule update --init
+platform``), or cargo's first error line.
 
 Only a push narrows: the hook outside ``git push`` (CI runs it with
 ``prek run --all-files --hook-stage pre-push``) always lints the whole
@@ -131,6 +139,16 @@ HOOK_SCRIPTS = (
     "scripts/check-cargo-subcommand-toolchain.sh",
     "dev-bin/cargo",
 )
+#: Lint inputs that no crate compiles: the hook configuration (the entry, its
+#: arguments, features and excluded crates) and every script the entry runs
+#: (``HOOK_SCRIPTS`` and the selector, scripts/hooks/clippy-scope.py, which
+#: is also one of its own global paths, so is not in the key). A change to
+#: one lints the whole workspace, since the crate selection would read it as
+#: reaching no crate. scripts/test_clippy_push_gate.py derives the scripts
+#: from the entry and checks that each is here or global.
+HOOK_INPUTS = (".pre-commit-config.yaml", "scripts/hooks/clippy-scope.py", *HOOK_SCRIPTS)
+#: The selection reason a changed ``HOOK_INPUTS`` path gets, after the path.
+HOOK_INPUT_REASON = "the clippy hook's configuration or a script it runs -> whole workspace"
 
 #: ``CARGO_*``/``RUST*`` variables that cannot change a lint result: output
 #: locations and parallelism, terminal and logging, network and credentials
@@ -366,7 +384,15 @@ def lint_key(tree: str, mode_args: list[str], features: str, excludes: list[str]
 # -- the plan -----------------------------------------------------------------
 
 
+_SCOPE: Any = None
+
+
 def _load_scope():
+    """scripts/hooks/clippy-scope.py, loaded once, so its exception types stay the same objects."""
+
+    global _SCOPE
+    if _SCOPE is not None:
+        return _SCOPE
     # A `__pycache__/` beside the selector would make the working tree read as
     # dirty to `record`, in a checkout that does not ignore it.
     sys.dont_write_bytecode = True
@@ -376,6 +402,7 @@ def _load_scope():
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    _SCOPE = module
     return module
 
 
@@ -663,6 +690,12 @@ def incoming_selection(passed_tree: str, tree: str, excludes: list[str]):
 
     scope = _load_scope()
     paths, gitlinks = _changed_paths(passed_tree, tree)
+    hook_inputs = [path for path in paths if path in HOOK_INPUTS]
+    if hook_inputs:
+        return paths, scope.Selection(
+            "workspace",
+            reasons=tuple(f"{path}: {HOOK_INPUT_REASON}" for path in hook_inputs),
+        )
     if gitlinks:
         # A submodule bump changes the member crates inside it (`platform/`),
         # and the selection never sees their sources as paths.
@@ -765,6 +798,12 @@ def plan(mode_args: list[str], features: str, excludes: list[str]) -> str:
             "-> nothing to lint, not recorded"
         )
         return "skip"
+    if change is not None and change.selection.mode == "workspace":
+        # Said before any reuse of a pass, so a push that changes the hook
+        # and lints everything says why.
+        for reason in change.selection.reasons:
+            if reason.endswith(HOOK_INPUT_REASON):
+                _log(f"clippy-scope: {reason}")
     head = _commit("HEAD")
     if head is None:
         _log("no HEAD commit -> whole workspace, not recorded")
@@ -875,6 +914,13 @@ def main(argv: list[str] | None = None) -> int:
         try:
             print(plan(args.mode_args, args.features, args.exclude))
         except Exception as error:  # noqa: BLE001 - any failure must lint everything
+            if _SCOPE is not None and isinstance(error, _SCOPE.MetadataError):
+                # The clippy run that follows fails the same way, with cargo's
+                # whole error; this says what to do about it.
+                _log("`cargo metadata` failed, so what the push reaches is unknown -> whole workspace, not recorded")
+                _log(error.hint)
+                print(f"- {_workspace_args(args.exclude)}")
+                return 0
             _log(f"cannot use the cache ({type(error).__name__}: {error}) -> whole workspace, not recorded")
             print(f"- {_workspace_args(args.exclude)}")
         return 0

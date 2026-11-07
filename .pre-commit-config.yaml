@@ -531,8 +531,9 @@ repos:
       # (`clippy-workspace`) lints the whole workspace, except that a push
       # changing no file a crate compiles lints nothing, and a retry of a
       # tree that passed, or of its clean merge with the remote tip, reuses
-      # that pass (scripts/hooks/clippy-push-gate.py). CI lints the whole
-      # workspace.
+      # that pass (scripts/hooks/clippy-push-gate.py). This file and the
+      # scripts this entry runs count as changing every crate. CI lints the
+      # whole workspace.
       # docs/contributors/how-to-fix-pre-commit-issues.md states the rule.
       - id: clippy
         name: clippy (touched packages and their dependents)
