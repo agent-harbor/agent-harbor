@@ -10,6 +10,13 @@
 //! what a real hub never does on purpose — forget a session on every append,
 //! or refuse one outright — is staged here.
 //!
+//! The re-registration tests also use the stand-in, as a recorder of what the
+//! daemon sends, with a fixed `LocalSessions` in place of the daemon's REST
+//! state: what they measure is when the daemon registers a session again
+//! (a model learned late, a change of upgrade marks), which needs the
+//! session's description to change on cue — a real daemon's would change
+//! only by launching an agent and installing a newer build under it.
+//!
 //! Each test writes its tracing output to its own log file and prints the path
 //! and size only on failure.
 
@@ -720,17 +727,22 @@ async fn a_daemon_without_the_reverse_stream_opens_none_and_still_uploads() {
 /// as when the agent reports the model it selected.
 struct LearningSessions {
     model: Mutex<String>,
+    /// `runner_behind` and `agent_upgrade_pending`, as the daemon judges them.
+    marks: Mutex<(bool, bool)>,
 }
 
 #[async_trait::async_trait]
 impl LocalSessions for LearningSessions {
     async fn describe(&self, _session_id: &str) -> Option<DirectSessionRegistration> {
+        let (runner_behind, agent_upgrade_pending) = *self.marks.lock().unwrap();
         Some(DirectSessionRegistration {
             agent: Some("claude".to_string()),
             agent_version: Some("1.4.0".to_string()),
             model: Some(self.model.lock().unwrap().clone()),
             host: Some("build-07".to_string()),
             description: Some("  nightly triage  ".to_string()),
+            runner_behind,
+            agent_upgrade_pending,
             ..DirectSessionRegistration::bare(SessionStatus::Running)
         })
     }
@@ -840,6 +852,7 @@ async fn a_session_is_registered_again_when_its_identity_changes() {
     let pool = pool_for(Some(&url));
     let local = Arc::new(LearningSessions {
         model: Mutex::new("default".to_string()),
+        marks: Mutex::new((false, false)),
     });
     let upstream = DirectUpstream::start(
         pool.clone(),
@@ -885,6 +898,74 @@ async fn a_session_is_registered_again_when_its_identity_changes() {
     let second = bodies.lock().unwrap()[1].clone();
     assert_eq!(second["model"], "opus", "{second}");
     assert_eq!(second["host"], "build-07", "{second}");
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// The upgrade marks the daemon judges for a session go to the hub with its
+/// registration, sent only when set; a change of either registers the
+/// session again, so the hub lists what the daemon sees now
+/// (`specs/Live-Upgrades.md` § Display).
+#[tokio::test]
+async fn a_session_is_registered_again_when_its_upgrade_state_changes() {
+    let _log = TestLog::new("upgrade-marks-reregistration");
+    let tmp = tempfile::tempdir().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let url = start_recording_server(bodies.clone()).await;
+    let pool = pool_for(Some(&url));
+    let local = Arc::new(LearningSessions {
+        model: Mutex::new("opus".to_string()),
+        marks: Mutex::new((false, false)),
+    });
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        local.clone(),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started("s-marks");
+    let registered = |count: usize| {
+        let bodies = bodies.clone();
+        move || bodies.lock().unwrap().len() >= count
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), registered(1)).await,
+        "the session is registered"
+    );
+    let first = bodies.lock().unwrap()[0].clone();
+    for field in ["runnerBehind", "agentUpgradePending"] {
+        assert!(
+            first.get(field).is_none(),
+            "an unset mark is not sent: {first}"
+        );
+    }
+
+    *local.marks.lock().unwrap() = (true, false);
+    assert!(
+        wait_until(Duration::from_secs(20), registered(2)).await,
+        "a runner found behind registers the session again"
+    );
+    let second = bodies.lock().unwrap()[1].clone();
+    assert_eq!(second["runnerBehind"], true, "{second}");
+    assert!(second.get("agentUpgradePending").is_none(), "{second}");
+
+    *local.marks.lock().unwrap() = (true, true);
+    assert!(
+        wait_until(Duration::from_secs(20), registered(3)).await,
+        "an agent upgrade found pending registers the session again"
+    );
+    let third = bodies.lock().unwrap()[2].clone();
+    assert_eq!(third["agentUpgradePending"], true, "{third}");
+
+    // Unchanged: no further registration.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        bodies.lock().unwrap().len(),
+        3,
+        "unchanged marks are not sent again"
+    );
     upstream.shutdown();
     pool.shutdown();
 }

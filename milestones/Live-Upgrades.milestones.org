@@ -468,9 +468,13 @@
         page's header show =reconnecting= and the =UPGRADE= state
         (=pending agent <reported>→?=, else =runner behind=) of a running
         session, from the same fields the CLI reads (=session-upgrade-state-vm=).
-      - [ ] Steps (2) and (3) of =apply=, =--policy=, the agent forms, the
-        agent upgrade states in the column, =--upgrade-pending=, and the
-        hub fields (the hub needs the state uploaded with the session row).
+      - [X] The hub fields: a session's registration with each connected
+        server carries =runnerBehind= and =agentUpgradePending= as its daemon
+        judges them, and a change of either registers it again; the hub
+        stores them and lists them while the session runs, judging nothing
+        itself (§ Display; REST-Service/API.md =PUT /api/v1/sessions/{id}/direct=).
+      - [ ] Steps (2) and (3) of =apply=, =--policy=, the agent forms, and the
+        agent upgrade states in the column (the ones a policy acting gives).
     - [ ] dotfiles: the per-user activation on =home-switch= (once the pin has
       LU-M1 and LU-M2), then =ah upgrade apply=.
     - [ ] The fleet procedure in dotfiles =docs/agent-harbor-deployment.md=.
@@ -498,6 +502,14 @@
       file: crates/ah-cli/src/session_cmd.rs
       description: ah session list prints reconnecting after the unchanged status and show prints a Recorder: line.
       status: passing (failed with the fix disabled, 2026-11-05)
+    - test_name: the_hub_lists_the_upgrade_state_a_direct_sessions_daemon_reports
+      file: crates/ah-rest-server/tests/direct_session_upgrade_marks.rs
+      description: A hub with a marks source of its own lists and shows the marks each direct session's daemon registered, never asks its source about them, replaces them on re-registration, and shows none once the session ended.
+      status: passing (failed with the reported marks unstored, and with the hub judging direct sessions itself, 2026-11-07)
+    - test_name: a_session_is_registered_again_when_its_upgrade_state_changes
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      description: The daemon sends a session's marks only when set and registers it again when either changes, and not otherwise.
+      status: passing (failed with the marks left out of the re-registration key, 2026-11-07)
     - test_name: sessionUpgradeState (7 cases)
       file: webui/shared/src/viewmodel/session-upgrade-state-vm.test.ts
       description: The WebUI reads the UPGRADE state as the CLI prints it: pending agent <reported>→? (? for none or a stand-in) wins over runner behind, reconnecting beside either, nothing for a session that is not running.

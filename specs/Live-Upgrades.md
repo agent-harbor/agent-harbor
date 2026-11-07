@@ -1359,6 +1359,14 @@ Serves: LU-AREQ3, LU-AREQ6.
     the session reported (`?` when it reported none). `ah upgrade status`
     probes the new version on request. `--upgrade-pending` lists these
     sessions; with `--runner-behind` too, only the sessions marked both.
+  - A read that cannot judge a session keeps the session's last judgment of
+    each mark rather than clearing it: the daemon's marks source past its 2 s
+    deadline or failing, an activation store whose current pointer cannot be
+    read (an activation replacing it), or an agent recheck under way (one is
+    due every 10 minutes and whenever the installed version changes). The
+    marks go on to every hub the session is registered with (below), where a
+    mark cleared for one read would be withdrawn and sent again. A session
+    never judged reads unmarked until it is.
   - `ah session list` prints the column the way it prints `reconnecting`: the
     value after the status columns, nothing when it is empty. The filters are
     applied by the client to every `running` session (they imply
@@ -1408,9 +1416,16 @@ Serves: LU-AREQ3, LU-AREQ6.
   during `upgrading` the terminal panel shows the placeholder the viewers
   show.
 - The daemon uploads the upgrade state with the session row, so the hub lists
-  it, and a manager can find every session with an agent upgrade pending
-  with `ah session list --server <hub> --upgrade-pending`, and every session
-  whose runner is on an old build with `--runner-behind`.
+  it: a session's registration with each connected server carries
+  `runnerBehind` and `agentUpgradePending` as the daemon judges them, and the
+  daemon registers the session again when either changes
+  ([REST-Service/API.md](REST-Service/API.md) `PUT /api/v1/sessions/{id}/direct`).
+  The hub shows what the session's daemon reported and judges nothing itself:
+  it has neither the origin's installed version nor its runners. It lists the
+  marks for as long as the session is `running`, and a manager can find every
+  session with an agent upgrade pending with
+  `ah session list --server <hub> --upgrade-pending`, and every session whose
+  runner is on an old build with `--runner-behind`.
 - During a viewer or agent upgrade the session stays `running`. It is never
   shown `stopped`, `failed` or `paused` because of an upgrade.
 - `reconnecting` ([OD-5](#od-5-the-status-of-a-session-during-the-reconnect-window)):
