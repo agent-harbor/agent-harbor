@@ -450,6 +450,21 @@ pub struct UsageBreakdown {
     pub output: u64,
 }
 
+impl From<UsageBreakdown> for ah_domain_types::spend::SpendTurnUsage {
+    /// The same six categories, as the spend ledger stores a turn
+    /// (`specs/Spend-Circuit-Breakers.md` §"Precision and Accounting Rules").
+    fn from(usage: UsageBreakdown) -> Self {
+        Self {
+            uncached_input: usage.uncached_input,
+            cache_read: usage.cache_read,
+            cache_write_5m: usage.cache_write_5m,
+            cache_write_1h: usage.cache_write_1h,
+            cache_write_default: usage.cache_write_default,
+            output: usage.output,
+        }
+    }
+}
+
 impl UsageBreakdown {
     /// Split a typed usage record into billing categories.
     pub fn from_usage(usage: &TokenUsage) -> Self {

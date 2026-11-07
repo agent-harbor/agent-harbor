@@ -57,6 +57,7 @@ pub mod session_priority;
 pub mod session_spec;
 pub mod session_supervision;
 pub mod speech_events;
+pub mod spend;
 pub mod starting_point;
 pub mod task;
 pub mod telemetry_badge;

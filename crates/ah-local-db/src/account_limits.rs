@@ -1733,6 +1733,46 @@ impl<'a> AccountLimitStore<'a> {
         rows.iter().map(latest_row).collect()
     }
 
+    /// The primary window utilization of subscription account `account_id`
+    /// of `org_id` at `now_ms`, which the spend circuit-breaker holds against
+    /// `subscription_window_max_percent`
+    /// (`specs/Spend-Circuit-Breakers.md` §"Precision and Accounting Rules",
+    /// item 3).
+    ///
+    /// The primary window is the account's most used account-wide plan
+    /// window: of its latest rows with scope `''` and a period kind
+    /// (`rolling_5h`, `daily`, `weekly`, `monthly`), the highest
+    /// `used_percent` as shown at `now_ms`
+    /// ([`ah_account_limits::peak_used_percent`]: a rolled-over window reads
+    /// 0). Per-model and per-feature windows, per-minute API windows,
+    /// balances, overage and the proxy's load reports are not plan windows of
+    /// the account and are left out. `None` when no such window reports a
+    /// percentage; the caller must not estimate one.
+    pub async fn subscription_window_used_percent(
+        &self,
+        org_id: &str,
+        account_id: &str,
+        now_ms: i64,
+    ) -> Result<Option<f64>> {
+        let windows: Vec<WindowValues> = self
+            .latest_windows(org_id, Some(account_id))
+            .await?
+            .into_iter()
+            .map(|row| row.values)
+            .filter(|window| {
+                window.scope.is_empty()
+                    && matches!(
+                        window.window_kind,
+                        WindowKind::Rolling5h
+                            | WindowKind::Daily
+                            | WindowKind::Weekly
+                            | WindowKind::Monthly
+                    )
+            })
+            .collect();
+        Ok(ah_account_limits::peak_used_percent(&windows, now_ms, None))
+    }
+
     /// The history of one window of `org_id`, oldest first: rows observed at
     /// or after `since_ms` (all when `None`), at most `limit` rows (capped at
     /// [`HISTORY_READ_LIMIT`]). `future_skew` rows are included and flagged.

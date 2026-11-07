@@ -639,6 +639,15 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// * `direct_sessions`: the device each direct session was registered from.
 ///
+/// The spend ledger (Spend-Circuit-Breakers.md "Database Tables"; migration
+/// `20261107000200_spend_ledger`), which the turn settlement and pre-turn
+/// gate of that plan read and write in the local daemon and on the open
+/// server only:
+///
+/// * `spend_ledger_entries`: one row per settled LLM turn;
+/// * `spend_window_rollups`: per-scope, per-window running totals;
+/// * `spend_budget_overrides`: the audit log of approved top-ups.
+///
 /// The feed log itself, `workspace_feed_events`, has hosted writers and is
 /// converged separately (see [`WORKSPACE_FEED_EVENTS_REQUEST_PRIVILEGES`]),
 /// as are the commit sweep's own tables (see
@@ -646,7 +655,7 @@ const WORKFLOW_NODE_INSTANCES_REQUEST_PRIVILEGES: &str = "SELECT, INSERT, UPDATE
 ///
 /// The real-hosted boot posture check in
 /// `crates/ah-rest-server/src/dependencies.rs` asserts the same posture.
-const UNSERVED_TENANT_TABLES: [&str; 21] = [
+const UNSERVED_TENANT_TABLES: [&str; 24] = [
     "agents",
     "runtimes",
     "operations",
@@ -668,6 +677,9 @@ const UNSERVED_TENANT_TABLES: [&str; 21] = [
     "account_limit_device_status",
     "cache_gap_samples",
     "direct_sessions",
+    "spend_ledger_entries",
+    "spend_window_rollups",
+    "spend_budget_overrides",
 ];
 
 /// The workspace feed's commit sweep (Coordinator-Agent.md "What it is fed";

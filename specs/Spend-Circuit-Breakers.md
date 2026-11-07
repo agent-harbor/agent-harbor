@@ -8,7 +8,9 @@ last_updated: 2026-10-22
 
 # Hard Per-Department, Per-Campaign, and Per-Role Dollar & Token Spend Circuit-Breakers
 
-> **Status:** ☐ Planned. Milestones M0–M5 in
+> **Status:** 🚧 In Progress. ✓ M1 (policy schema and layered resolution) and
+> ✓ M2 (spend ledger, window rollups, subscription quota equivalence and the
+> pre-turn admission decision); ☐ M3–M5. Milestones M0–M5 in
 > [2026-10-22-Spend-Circuit-Breakers.milestones.org](../milestones/2026-10-22-Spend-Circuit-Breakers.milestones.org).
 
 ## Overview
@@ -142,6 +144,18 @@ coding-agent fleet**:
 | Org spend authority (`crates/ah-org-context/src/lib.rs`)                          | Parses `[org.spend]` per-role monthly USD envelopes and resolves `spend.approve` grants and `[org.escalation]` chains.                | Connected to live budget-override approvals (`--approve-budget`) and Smart Inbox escalation items.                                                                  |
 | Delegated-agent cost gate (`crates/ah-delegated-agent-session/src/quota_gate.rs`) | Monthly cent ledger (`delegated_agent_cost_ledger`) and `paused_due_to_cost_budget` flag for outbound AMPA bots.                      | Unified with the fleet-wide spend ledger so coding sessions, Manager loops, and delegated agents share one hierarchical budget model.                               |
 | Session lifecycle (`crates/ah-rest-api-contract`)                                 | `SessionStatus` covers `Starting`, `Running`, `AwaitingInput`, `Completed`, `Failed`, `Cancelled`.                                    | Adds `SessionStatus::PausedByBudget` (`paused_by_budget`) and `SessionEvent::BudgetCircuitBreakerTripped` / `SessionEvent::SpendWarning`.                           |
+
+**Delegated agents in the shared ledger (M2).** `QuotaGate::record_llm_turn`
+records a delegated agent's settled LLM turn in the spend ledger
+(`DelegatedAgentsStore::record_llm_turn_spend`), under the role
+`delegated_agent` and the campaign `delegated-agent:<agent_id>`, which groups
+every turn of the agent across its sessions. The agent's monthly cost
+(`DelegatedAgentsStore::read_cost_total_cents`, read by the gate and by
+`GET /api/v1/delegated-agents/{id}/cost-status`) is that campaign's `monthly`
+rollup in cents, rounded up so the gate never under-counts, plus whatever the
+pre-ledger cents ledger (`delegated_agent_cost_ledger`, still written by
+`add_cost_cents` for callers that know only a cents figure) holds for the
+month. Reaching `cost_budget_per_month_usd` pauses the agent as before
 
 ---
 
@@ -355,7 +369,11 @@ product-owner = { monthly_usd = 500 }
    The spend ledger converts `CostBreakdown::total()` from `ah_llm_cost::PriceTable`
    into exact integer **microdollars** (`1 USD = 1_000_000 microdollars`, matching
    `PER_MILLION` in `crates/ah-llm-cost/src/prices.rs`) when persisting and comparing
-   against ceilings.
+   against ceilings. The conversion is `CostBreakdown::total_microdollars`
+   (`PriceTable::cost_microdollars`): one turn's `f64` total rounded to the
+   nearest microdollar, once, so rounding never accumulates beyond half a
+   microdollar per turn. Every later sum and comparison is integer arithmetic;
+   a limit trips when `spent × 100 >= limit × hard_limit_percent`.
 2. **Full prompt-cache and reasoning token fidelity**:
    Every turn's cost is computed from `ah_llm_cost::UsageBreakdown`:
    - `uncached_input`: billed at `ResolvedRates::input` (including long-context
@@ -373,9 +391,29 @@ product-owner = { monthly_usd = 500 }
    - the API-equivalent microdollar cost from `PriceTable` (enforced against USD
      caps when `subscription_accounting` is `"api_equivalent"` or `"both"`), and
    - the latest live window utilization (`used_percent`) from
-     `ah_account_limits::AccountLimitStore` (enforced against
+     `ah_local_db::AccountLimitStore` (enforced against
      `subscription_window_max_percent` when `subscription_accounting` is
      `"quota_only"` or `"both"`).
+
+   **The primary window.** `AccountLimitStore::subscription_window_used_percent`
+   reads the account's most used account-wide plan window: of its latest
+   window rows with scope `""` and a period kind (`rolling_5h`, `daily`,
+   `weekly`, `monthly`), the highest `used_percent` as shown at the time of
+   the check, where a window that has rolled over reads 0
+   (`ah_account_limits::peak_used_percent`). Per-model and per-feature
+   windows, per-minute API windows, balances, overage and load reports are
+   not counted. A turn trips the cap when that reading is at or above
+   `subscription_window_max_percent`.
+
+   **No reading.** When the window cap applies but the account limits store
+   holds no percentage for the account, the turn is admitted with a
+   `subscription_window_unknown` notice. A percentage is never estimated
+   (§"Non-Goals").
+
+   Under `"quota_only"` a subscription-backed turn is not held to any USD cap,
+   so the unpriced-model rule below does not apply to it either. Token caps
+   apply in every mode.
+
 4. **Unpriced model handling**:
    If `PriceTable::cost` returns `None` (unknown model ID or prompt exceeding
    `max_prompt_tokens`), and any active scope enforces a USD cap:
@@ -383,7 +421,16 @@ product-owner = { monthly_usd = 500 }
      refuses the request before calling the upstream provider (using the request's
      `model` field) with error `unpriced_model_under_usd_budget`.
    - Under `unpriced_model_policy = "allow_if_token_capped"`, the turn is allowed
-     only if the session/campaign has an active finite token ceiling.
+     only if every scope that carries a USD cap also carries a finite token cap
+     (on any window).
+5. **Order of the pre-turn checks** (`SpendEnforcer::check_turn_admission` in
+   `crates/ah-llm-cost/src/spend.rs`, a pure function over committed spend and
+   the live reading the caller passes in): first every USD and token cap (the
+   most used tripped cap is reported, `budget_exhausted`), then the
+   subscription window cap (`budget_exhausted`, unit
+   `subscription_window_percent`), then the unpriced-model rule
+   (`unpriced_model_under_usd_budget`). An admitted turn carries a soft warning
+   for each cap at or above its `soft_warn_percent`.
 
 ### Boundary 1: `llm-api-proxy` and `ah-active-proxy` Turn Gate
 
@@ -571,9 +618,28 @@ a single database transaction:
 
 ### Database Tables (`crates/ah-local-db`)
 
+**M2 status.** Migration `20261107000200_spend_ledger` creates the three
+tables on SQLite and PostgreSQL, and `ah_local_db::SpendLedgerStore` records a
+turn (`record_turn`) and reads the rollups (`rollup`, `turn_rollups`). The
+store takes the turn's cost as an argument, computed by the caller with
+`PriceTable::cost_microdollars`, and its tokens as
+`ah_domain_types::spend::SpendTurnUsage`, the six categories of
+`ah_llm_cost::UsageBreakdown` (`impl From<UsageBreakdown>`). `ah-local-db`
+has no normal dependency on `ah-llm-cost` (its tests alone use it as a
+dev-dependency), because the platform workspace resolves `ah-local-db` by path
+and a normal dependency would change that workspace's lock file. The scope, window, unit and mode names are defined once, in
+`ah_domain_types::spend`, and re-exported by `ah-config-types` and
+`ah-llm-cost`.
+
+**Hosted posture.** Every table is keyed by `org_id`. No hosted serving path
+reads or writes them yet, so `ah-migrate` converges them to the forced tenant
+floor (`ah_tenant_isolation` on `org_id`) with no serving authority
+(class U, `UNSERVED_TENANT_TABLES`; [Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md)).
+The milestone that first serves them on the hosted plane designs their grants.
+
 1. **`spend_ledger_entries`** (append-only per-turn fact table, with rollups in
    `spend_window_rollups`):
-   - `entry_id TEXT PRIMARY KEY` (ULID)
+   - `entry_id TEXT PRIMARY KEY` (a time-ordered UUIDv7)
    - `org_id TEXT NOT NULL`
    - `team_id TEXT NULL`
    - `campaign_id TEXT NULL` (task ID)
@@ -586,22 +652,50 @@ a single database transaction:
      `cache_write_default_tokens BIGINT NOT NULL`, `output_tokens BIGINT NOT NULL`
    - `cost_microdollars BIGINT NULL` (`NULL` when unpriced)
    - `recorded_at_ms BIGINT NOT NULL`
-   - `UNIQUE (session_id, request_id)` for idempotent replay.
+   - `UNIQUE (session_id, request_id)` for idempotent replay. The insert is
+     `ON CONFLICT (session_id, request_id) DO NOTHING`, and the rollups are
+     updated only when it wrote a row, so a replayed turn changes nothing,
+     whatever its other values.
+   - `team_id` holds the team's key, the department scope's id (the key that
+     `[spend.departments.<key>]` names).
 2. **`spend_window_rollups`** (materialized fast-lookup counters updated in the same
    transaction as `spend_ledger_entries`):
    - `org_id TEXT NOT NULL`, `scope_kind TEXT NOT NULL` (`org`, `department`, `role`,
      `campaign`, `branch`), `scope_id TEXT NOT NULL`, `window_kind TEXT NOT NULL`
      (`daily`, `weekly`, `monthly`, `per_campaign`, `per_branch`),
-     `window_start_ms BIGINT NOT NULL`
+     `window_id TEXT NOT NULL DEFAULT ''`, `window_start_ms BIGINT NOT NULL`
    - `spent_microdollars BIGINT NOT NULL DEFAULT 0`
    - `spent_tokens BIGINT NOT NULL DEFAULT 0`
    - `unpriced_requests BIGINT NOT NULL DEFAULT 0`
    - `last_warned_percent INT NOT NULL DEFAULT 0`
    - `breaker_tripped_at_ms BIGINT NULL`
-   - `PRIMARY KEY (org_id, scope_kind, scope_id, window_kind, window_start_ms)`
+   - `PRIMARY KEY (org_id, scope_kind, scope_id, window_kind, window_id, window_start_ms)`
+
+   **Windows.** Calendar windows are UTC: `daily` starts at 00:00 UTC,
+   `weekly` on Monday 00:00 UTC (ISO 8601 weeks), `monthly` on the first of
+   the month at 00:00 UTC. Their `window_start_ms` is that start and their
+   `window_id` is `''`. A lifecycle window has `window_start_ms = 0` and is
+   identified by `window_id`: the branch (session id) for `per_branch`, the
+   campaign (task id) for `per_campaign`. A role's `per_branch` row is
+   therefore the role's spend within that branch, and its `per_campaign` row
+   the role's spend within that campaign, which is what a role's
+   `per_branch_usd` and `per_campaign_usd` caps mean.
+
+   **Rows per turn.** A turn updates, in the transaction that inserts its
+   entry, every scope it falls under (`branch`, `campaign` when the session
+   has a task, `role`, `department` when it runs for a team, `org`) on every
+   window: the three calendar windows containing its `recorded_at_ms`, the
+   `per_branch` window of its session and the `per_campaign` window of its
+   task. That is 25 rows for a turn with a task and a team. The rows are
+   written in key order, so concurrent turns on PostgreSQL lock shared rows
+   in the same order. `spent_tokens` counts all six token categories; an
+   unpriced turn adds its tokens, no microdollars and one
+   `unpriced_requests`.
+
 3. **`spend_budget_overrides`** (immutable audit log of human top-ups):
    - `override_id TEXT PRIMARY KEY`, `org_id TEXT NOT NULL`, `team_id TEXT NULL`,
      `scope_kind TEXT NOT NULL`, `scope_id TEXT NOT NULL`, `window_kind TEXT NOT NULL`,
+     `window_id TEXT NOT NULL DEFAULT ''` (as in `spend_window_rollups`),
      `window_start_ms BIGINT NOT NULL`, `unit TEXT NOT NULL`,
      `delta_microdollars BIGINT NULL`, `delta_tokens BIGINT NULL`,
      `approved_by_user_id TEXT NULL`, `approved_by_person_id TEXT NULL`,
