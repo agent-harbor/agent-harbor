@@ -33,8 +33,6 @@ jobs:
     name: Unit Tests
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 10
-    # Allow failure - some tests may depend on browser profiles with logged-in users
-    continue-on-error: true
 
     steps:
       - name: Checkout code
@@ -72,8 +70,6 @@ jobs:
     name: Integration Tests (Playwright + Electron)
     runs-on: [self-hosted, linux, x64]
     timeout-minutes: 15
-    # Allow failure until confirmed stable in CI environment
-    continue-on-error: true
 
     steps:
       # electron-build-webui imports the commercial platform viewmodels, so a
@@ -202,19 +198,20 @@ jobs:
     steps:
       - name: Check test results
         run: |
-          # All tests are allowed to fail until confirmed stable in CI
-          # Unit tests may depend on browser profiles with logged-in users
-          # Integration tests are experimental
+          # Both suites are required. They have been green on every executed
+          # run since 2026-08-05; a failure here is a real regression.
 
           if [ "${{ needs.unit-tests.result }}" != "success" ]; then
-            echo "::warning::Unit tests failed (allowed - may require logged-in browser profile)"
+            echo "Electron unit tests failed"
+            exit 1
           fi
 
           if [ "${{ needs.integration-tests.result }}" != "success" ]; then
-            echo "::warning::Integration tests failed (allowed - experimental)"
+            echo "Electron integration tests failed"
+            exit 1
           fi
 
-          echo "Electron test workflow completed (all failures allowed for now)"
+          echo "Electron tests passed (unit + integration)"
 
       - name: Post summary
         run: |
@@ -223,12 +220,8 @@ jobs:
 
           | Test Suite | Status | Required |
           |------------|--------|----------|
-          | Unit Tests | ${{ needs.unit-tests.result == 'success' && '✅ Passed' || '⚠️ Failed (allowed)' }} | No* |
-          | Integration Tests | ${{ needs.integration-tests.result == 'success' && '✅ Passed' || '⚠️ Failed (allowed)' }} | No* |
-
-          *All tests are allowed to fail until confirmed stable in CI:
-          - Unit tests may require browser profiles with logged-in users
-          - Integration tests are experimental (headless Electron)
+          | Unit Tests | ${{ needs.unit-tests.result == 'success' && '✅ Passed' || '❌ Failed' }} | Yes |
+          | Integration Tests | ${{ needs.integration-tests.result == 'success' && '✅ Passed' || '❌ Failed' }} | Yes |
 
           ## Test Coverage
 
