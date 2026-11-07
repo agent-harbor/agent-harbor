@@ -244,6 +244,10 @@
         ../ah-lib
         ../specs
         ../vendor/agent-client-protocol-schema
+        # The workspace patches crossterm to this patched copy
+        # (`[patch.crates-io]` in Cargo.toml); every crate that depends on
+        # crossterm fails to resolve without it.
+        ../vendor/crossterm
         ../ide-plugins/vscode/package.json
         # ah-cli's server installer embeds this launchd unit at compile time.
         # Select the file, not the entire packaging tree.

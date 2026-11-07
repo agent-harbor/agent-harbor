@@ -1826,6 +1826,47 @@ pub(crate) fn wrap_command_with_transparent_request_capture(
     )
 }
 
+/// Where a wrapper that runs the agent (the capture wrapper, or the remote
+/// mode's device relay) binds its notification socket, and the recorder's
+/// sink it also delivers to: the recorder's inherited `AH_NOTIFICATION_SOCKET`,
+/// or a socket of the launch's own; and inside the Linux local sandbox, which
+/// seals the recorder's socket directory read-only, a socket of the launch's
+/// own plus the recorder's sink (`specs/LLM-Request-Capture.md` § "The
+/// notification sink"). `None` when the launch has nowhere writable for a
+/// socket.
+pub(crate) fn request_capture_notification_endpoint(
+    session_id: &str,
+    inside_local_sandbox: bool,
+) -> Option<(PathBuf, Option<PathBuf>)> {
+    let notification_sink = inside_local_sandbox
+        .then(|| std::env::var_os(ah_core::expected_events_client::NOTIFICATION_SINK_ENV))
+        .flatten()
+        .filter(|sink| !sink.is_empty())
+        .map(PathBuf::from);
+    let inherited = std::env::var_os("AH_NOTIFICATION_SOCKET").filter(|_| {
+        if inside_local_sandbox && notification_sink.is_none() {
+            tracing::info!(
+                "the launch's wrapper runs inside the local sandbox, which seals the \
+                 recorder's notification socket directory read-only, and the recorder offers \
+                 no sink; the wrapper binds its own socket and the recorder will not receive \
+                 its notifications"
+            );
+        }
+        !inside_local_sandbox
+    });
+    let notification_socket = match inherited {
+        Some(socket) => PathBuf::from(socket),
+        None => {
+            let socket = request_capture_notification_socket(session_id);
+            if !socket.parent().is_some_and(capture_dir_is_writable) {
+                return None;
+            }
+            socket
+        }
+    };
+    Some((notification_socket, notification_sink))
+}
+
 // Each argument is an independent launch fact the caller resolved; bundling
 // them into a struct for this one internal builder would add a type without
 // removing any of them.
@@ -1936,32 +1977,8 @@ pub(crate) fn wrap_command_with_transparent_request_capture_backend(
     // (specs/LLM-Request-Capture.md § "The notification sink"). Without a
     // sink the recorder reports the degraded capture capability, as it does
     // for every launch whose capture never attaches.
-    let notification_sink = inside_local_sandbox
-        .then(|| std::env::var_os(ah_core::expected_events_client::NOTIFICATION_SINK_ENV))
-        .flatten()
-        .filter(|sink| !sink.is_empty())
-        .map(PathBuf::from);
-    let inherited = std::env::var_os("AH_NOTIFICATION_SOCKET").filter(|_| {
-        if inside_local_sandbox && notification_sink.is_none() {
-            tracing::info!(
-                "request capture runs inside the local sandbox, which seals the recorder's \
-                 notification socket directory read-only, and the recorder offers no sink; \
-                 the capture binds its own socket and the recorder will not receive \
-                 captured requests"
-            );
-        }
-        !inside_local_sandbox
-    });
-    let notification_socket = match inherited {
-        Some(socket) => PathBuf::from(socket),
-        None => {
-            let socket = request_capture_notification_socket(session_id);
-            if !socket.parent().is_some_and(capture_dir_is_writable) {
-                return None;
-            }
-            socket
-        }
-    };
+    let (notification_socket, notification_sink) =
+        request_capture_notification_endpoint(session_id, inside_local_sandbox)?;
     let proxy_bin = find_llm_api_proxy_bin()?;
     let (inject_node_ca, inject_curl_ca, inject_codex_ca) = request_capture_ca_injection(agent);
     let acp_wraps_cursor = matches!(agent, AgentSoftware::Acp)
@@ -3491,6 +3508,9 @@ impl AgentLaunch {
                 .unwrap_or(false),
             remote_starting_point,
             llm_proxy,
+            // `prepare_recorded_launch` above resolved the route: `llm_proxy`
+            // is set exactly when this is a remote-relay launch.
+            llm_route_resolved: true,
             anti_halting: None,
             // M-S3: the session's safety machinery. The state directory and
             // the Class 1 publisher are resolved below, next to the monitor's

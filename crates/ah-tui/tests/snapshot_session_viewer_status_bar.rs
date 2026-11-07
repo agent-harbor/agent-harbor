@@ -3,9 +3,9 @@
 
 //! Golden snapshot (ratatui `TestBackend`) for the SessionViewer status bar
 //! (Session-Analytics M3). Verifies that the status bar renders the
-//! halts-prevented and changes-recorded indicators, and that a docked scroll
-//! indicator appears on the opposite edge only when the content is scrollable —
-//! without shifting the health indicators.
+//! halts-prevented and changes-recorded indicators, and that scrollable
+//! content adds no scroll position to the row
+//! (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ2).
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -115,8 +115,8 @@ fn snapshot_session_viewer_status_bar_no_scroll() {
     insta::assert_snapshot!("status_bar_no_scroll", status_row(&buffer));
 }
 
-/// Status bar with scrollable content: docked scroll indicator on the right,
-/// health indicators unchanged.
+/// Status bar with scrollable content: the same row as without, no scroll
+/// position (SVSB-AREQ2).
 #[test]
 fn snapshot_session_viewer_status_bar_scrollable() {
     let mut vm = make_view_model();
@@ -139,19 +139,19 @@ const NARROW_WIDTH: u16 = 60;
 const NARROW_HEIGHT: u16 = 24;
 
 /// Give `vm` the live recorder's native status row as
-/// `SwitchableSession::for_live_recording` sets it up
-/// (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5): the keyless
-/// `Switch to AH TUI` affordance and the leader caption, each with its short
-/// form. It replaced the passive ` F10 Close session ` hint the live recorder
-/// docked at the right edge before.
+/// `SwitchableSession::for_live_recording` sets it up: the leader caption in
+/// its three forms (`specs/ah-agent-record.md` §6.0.5 LRK-AREQ5) and no
+/// switch affordance (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ4), even
+/// though the session has a native view to switch from.
 fn set_live_recorder_row(vm: &mut SessionViewerViewModel) {
     let keymap = ah_tui::settings::Settings::default().keymap();
     vm.show_switch_affordance = true;
-    vm.switch_affordance_label = ah_tui::switchable::switch_label_to_activity(None);
+    vm.switch_affordance_label = ah_tui::switchable::switch_label_to_activity(Some("F4"));
+    vm.switch_affordance_short = ah_tui::switchable::switch_label_to_activity_short();
     vm.live_status = Some(LiveStatusRow {
         leader_caption: ah_tui::live_keys::leader_caption(&keymap),
         leader_caption_short: ah_tui::live_keys::leader_caption_short(&keymap),
-        switch_affordance_short: Some(ah_tui::switchable::switch_label_to_activity_short()),
+        leader_key: ah_tui::live_keys::leader_caption_key(&keymap),
         ..LiveStatusRow::default()
     });
 }
@@ -173,17 +173,17 @@ fn narrow_live_recording() -> Buffer {
     render_sized(&mut vm, NARROW_WIDTH, NARROW_HEIGHT)
 }
 
-/// At 60 columns the row keeps the leader caption at its right edge, in its
-/// short form beside the short switch affordance (LRK-AREQ5), and switches
-/// the health group to its compact labels instead of cutting a word
-/// (`specs/Agent-Activity-TUI-PRD.md` § Footer, "When the row is too narrow").
+/// At 60 columns the row keeps the leader caption at its right edge in its
+/// short form (LRK-AREQ5), shows no switch affordance (SVSB-AREQ4), and
+/// switches the health group to its compact labels instead of cutting a word
+/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow").
 #[test]
 fn session_viewer_status_bar_at_60_columns_degrades_by_whole_segments() {
     let row = status_row(&narrow_live_recording());
     let words = row.split_whitespace().collect::<Vec<_>>().join(" ");
     assert_eq!(
-        words, "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB AH TUI Ctrl+^ AH commands",
-        "compact health labels, scroll indicator dropped, short affordance and caption kept"
+        words, "\u{26E8} 3 \u{2022} \u{25F3} 5 \u{00B7} 412 MB Ctrl+^ AH commands",
+        "compact health labels and the short caption, no switch affordance"
     );
     assert!(
         row.ends_with("Ctrl+^ AH commands"),
@@ -191,8 +191,8 @@ fn session_viewer_status_bar_at_60_columns_degrades_by_whole_segments() {
     );
 }
 
-/// Golden snapshot of the 60-column row (compact labels + the live
-/// recorder's short affordance and caption).
+/// Golden snapshot of the 60-column row (compact labels and the live
+/// recorder's short caption).
 #[test]
 fn snapshot_session_viewer_status_bar_narrow_live_recorder() {
     insta::assert_snapshot!(
@@ -223,7 +223,7 @@ fn exit_confirmation_row(width: u16) -> String {
 /// The exit-confirmation prompt replaces the bar with the health group and the
 /// "Press Esc again to quit" prompt. On a narrow row the health group gives up
 /// whole segments so the prompt stays whole
-/// (`specs/Agent-Activity-TUI-PRD.md` § Footer, "When the row is too narrow").
+/// (`specs/Session-Viewer-Status-Bar.md` § Overlays that replace the row).
 #[test]
 fn session_viewer_exit_confirmation_keeps_its_prompt_whole_on_a_narrow_row() {
     let cases: &[(u16, &str)] = &[

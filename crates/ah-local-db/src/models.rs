@@ -2248,29 +2248,78 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Whether `session_id` is an imported session of the current tenant: its
-    /// `sessions.imported` marker, which `ImportedSessions::insert` sets in the
-    /// registration's transaction (Fleet-Session-Archive.md §3, "Sub-agents
-    /// and forks"). `false` when the tenant has no such session.
+    /// The recording generation of `session_id` in the current tenant
+    /// (`sessions.recording_generation`, [`crate::RecordingGenerations`]):
+    /// `Some` when only the session's origin node uploads its recording,
+    /// under recording generations, so no sub-session's events may be
+    /// projected into it (Fleet-Session-Archive.md §3 "Session properties");
+    /// `None` for a recording the server ingests from the running session,
+    /// and when the tenant has no such session.
     ///
     /// Reads `sessions` only, so it answers on every principal that reads
     /// session rows: a request store in its signed tenant transaction, and
     /// the hosted background worker login through its cross-organization
     /// policy on `sessions`, which holds no grant on the request-signed
     /// `imported_sessions`.
-    pub async fn is_imported(&self, session_id: &str) -> crate::Result<bool> {
+    pub async fn recording_generation(&self, session_id: &str) -> crate::Result<Option<i64>> {
         let mut tx = self.begin_operation().await?;
-        let sql = portable_conn(
+        let generation = crate::RecordingGenerations::get(
             tx.as_mut(),
-            "SELECT imported FROM sessions WHERE id = ? AND CAST(org_id AS TEXT) = ?",
-        );
-        let marker: Option<i64> = sqlx::query_scalar(&sql)
-            .bind(session_id)
-            .bind(self.tenant.org_id().as_str())
-            .fetch_optional(tx.as_mut())
-            .await?;
+            self.tenant.org_id().as_str(),
+            session_id,
+        )
+        .await?;
         tx.commit().await?;
-        Ok(marker.is_some_and(|marker| marker != 0))
+        Ok(generation)
+    }
+
+    /// The sessions among `session_ids` that have filesystem snapshots in the
+    /// current tenant: a base or head snapshot, an AgentHarborFS branch, or a
+    /// snapshot or moment of their own in `fs_snapshots` (the session
+    /// timeline's). Derived from the session's snapshot state, never from how
+    /// the session was created (Fleet-Session-Archive.md §3 "Session
+    /// properties"): an imported session, a direct session and a
+    /// continuation have none until one is taken. Ids the tenant does not
+    /// hold are left out.
+    pub async fn ids_with_filesystem_snapshots(
+        &self,
+        session_ids: &[String],
+    ) -> crate::Result<HashSet<String>> {
+        const CHUNK_SIZE: usize = 500;
+
+        let mut tx = self.begin_operation().await?;
+        let mut with_snapshots = HashSet::new();
+        for chunk in session_ids.chunks(CHUNK_SIZE) {
+            if chunk.is_empty() {
+                continue;
+            }
+            let mut sql =
+                "SELECT id FROM sessions WHERE CAST(org_id AS TEXT) = ? AND id IN (".to_string();
+            for index in 0..chunk.len() {
+                if index > 0 {
+                    sql.push_str(", ");
+                }
+                sql.push('?');
+            }
+            sql.push_str(
+                ") AND (COALESCE(head_snapshot_id, '') <> '' \
+                 OR COALESCE(base_snapshot_id, '') <> '' \
+                 OR COALESCE(agentharborfs_branch_id, '') <> '' \
+                 OR EXISTS (SELECT 1 FROM fs_snapshots \
+                     WHERE fs_snapshots.session_id = sessions.id \
+                     AND CAST(fs_snapshots.org_id AS TEXT) = CAST(sessions.org_id AS TEXT)))",
+            );
+            let sql = portable_conn(tx.as_mut(), &sql);
+            let mut query = sqlx::query(&sql).bind(self.tenant.org_id().as_str());
+            for session_id in chunk {
+                query = query.bind(session_id);
+            }
+            for row in query.fetch_all(tx.as_mut()).await? {
+                with_snapshots.insert(row.try_get("id")?);
+            }
+        }
+        tx.commit().await?;
+        Ok(with_snapshots)
     }
 
     /// Get a session by its ID.

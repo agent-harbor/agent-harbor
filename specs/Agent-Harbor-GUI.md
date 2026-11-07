@@ -634,7 +634,12 @@ daemon (the app still talks to nothing else):
    items and marks the response `degraded` with the server's name. The
    order across servers is specified in
    [Inbox-Prioritization.md](Inbox-Prioritization.md) (an amendment the
-   inbox work owns).
+   inbox work owns). The WebUI's inbox list (the bell's dropdown) names a
+   hub item's server after its label, and while the response is `degraded`
+   it says which server could not be read and that its items are missing,
+   not answered ("macbook-2012 could not be read: its items are not
+   shown"), also when no item is listed: an unreachable hub must not look
+   like an empty inbox.
 4. **Notifications.** An inbox item that waits for the operator's input
    (`blocked_question`, `permission_gate`, `login_request` or `ended_turn`;
    not `async_feedback`), local or from the hub, raises one OS notification

@@ -57,8 +57,10 @@
 
 use crate::history::{ActionHistory, AgentAction, TestResult};
 use crate::patterns::LoopPattern;
-use crate::similarity::{DEFAULT_SIMILARITY_THRESHOLD, command_similarity};
+use crate::similarity::{DEFAULT_SIMILARITY_THRESHOLD, commands_are_same_with_threshold};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, PoisonError};
 
 /// Default number of actions to track in history.
 pub const DEFAULT_HISTORY_DEPTH: usize = 20;
@@ -205,6 +207,16 @@ pub struct LoopDetector {
 
     /// Detection configuration.
     config: LoopDetectorConfig,
+
+    /// The answer of the last [`Self::detect`], valid until the history next
+    /// changes. A monitor asks every sampling tick, and the answer is a pure
+    /// function of the history, so an idle agent costs one lookup per tick
+    /// instead of a pass over every command pair.
+    memo: Mutex<Option<Option<LoopPattern>>>,
+
+    /// How many times [`Self::detect`] analysed the history rather than
+    /// answering from the memo.
+    analyses: AtomicU64,
 }
 
 impl LoopDetector {
@@ -218,6 +230,8 @@ impl LoopDetector {
         Self {
             history: ActionHistory::new(config.history_depth),
             config,
+            memo: Mutex::new(None),
+            analyses: AtomicU64::new(0),
         }
     }
 
@@ -236,6 +250,20 @@ impl LoopDetector {
     /// * `action` - The action to record.
     pub fn record_action(&mut self, action: AgentAction) {
         self.history.push(action);
+        self.forget_memo();
+    }
+
+    /// Drops the memoised answer; every change of the history calls this.
+    fn forget_memo(&mut self) {
+        *self.memo.get_mut().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// How many times [`Self::detect`] analysed the history, as opposed to
+    /// answering from its memo. Lets a test pin that an unchanged history is
+    /// not analysed again.
+    #[must_use]
+    pub fn analyses_run(&self) -> u64 {
+        self.analyses.load(Ordering::Relaxed)
     }
 
     /// Detects if the agent is stuck in a loop.
@@ -270,6 +298,17 @@ impl LoopDetector {
     /// (`read X → edit X → read X`) is not a read loop.
     #[must_use]
     pub fn detect(&self) -> Option<LoopPattern> {
+        let mut memo = self.memo.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(answer) = memo.as_ref() {
+            return answer.clone();
+        }
+        self.analyses.fetch_add(1, Ordering::Relaxed);
+        let answer = self.analyse();
+        *memo = Some(answer.clone());
+        answer
+    }
+
+    fn analyse(&self) -> Option<LoopPattern> {
         // Check for command loop
         if let Some(pattern) = self.detect_command_loop() {
             return Some(pattern);
@@ -298,6 +337,7 @@ impl LoopDetector {
     /// This is useful after an intervention to reset the detector.
     pub fn clear(&mut self) {
         self.history.clear();
+        self.forget_memo();
     }
 
     /// Returns the number of actions in the history.
@@ -331,7 +371,7 @@ impl LoopDetector {
         let mut count = 1;
 
         for cmd in commands.iter().rev().skip(1) {
-            if command_similarity(cmd, last) >= self.config.similarity_threshold {
+            if commands_are_same_with_threshold(cmd, last, self.config.similarity_threshold) {
                 count += 1;
             } else {
                 break;
@@ -441,7 +481,7 @@ impl LoopDetector {
         let cmd_b = commands[len - 1];
 
         // Commands must be different
-        if command_similarity(cmd_a, cmd_b) >= self.config.similarity_threshold {
+        if commands_are_same_with_threshold(cmd_a, cmd_b, self.config.similarity_threshold) {
             return None;
         }
 
@@ -453,8 +493,10 @@ impl LoopDetector {
             let check_a = commands[pos - 2];
             let check_b = commands[pos - 1];
 
-            let a_matches = command_similarity(check_a, cmd_a) >= self.config.similarity_threshold;
-            let b_matches = command_similarity(check_b, cmd_b) >= self.config.similarity_threshold;
+            let a_matches =
+                commands_are_same_with_threshold(check_a, cmd_a, self.config.similarity_threshold);
+            let b_matches =
+                commands_are_same_with_threshold(check_b, cmd_b, self.config.similarity_threshold);
 
             if a_matches && b_matches {
                 cycles += 1;
@@ -711,5 +753,51 @@ mod tests {
 
         let pattern = detector.detect();
         assert!(matches!(pattern, Some(LoopPattern::CommandLoop { .. })));
+    }
+
+    #[test]
+    fn test_an_unchanged_history_is_analysed_once() {
+        let mut detector = LoopDetector::with_defaults();
+        for _ in 0..3 {
+            detector.record_action(AgentAction::command("cargo build"));
+        }
+        let first = detector.detect();
+        assert!(first.is_some());
+        for _ in 0..50 {
+            assert_eq!(detector.detect(), first);
+        }
+        assert_eq!(
+            detector.analyses_run(),
+            1,
+            "ticks over an idle history re-analysed it"
+        );
+
+        // A new action invalidates the answer.
+        detector.record_action(AgentAction::command("ls"));
+        assert_eq!(detector.detect(), None);
+        assert_eq!(detector.analyses_run(), 2);
+        detector.clear();
+        assert_eq!(detector.detect(), None);
+        assert_eq!(detector.analyses_run(), 3);
+    }
+
+    #[test]
+    fn test_detecting_over_long_commands_is_fast() {
+        let mut detector = LoopDetector::with_defaults();
+        let script = "python - <<'EOF'\n".to_string() + &"print('x')\n".repeat(10_000);
+        for n in 0..20 {
+            detector.record_action(AgentAction::command(format!("{script}# run {n}")));
+        }
+        let started = std::time::Instant::now();
+        assert!(
+            detector.detect().is_some(),
+            "twenty reruns of one script are a loop"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "detect over 20 commands of {} bytes took {:?}",
+            script.len(),
+            started.elapsed()
+        );
     }
 }

@@ -491,7 +491,10 @@ process slot**:
 2. It writes its restart state to a private file (session id, follower
    cursor, scroll position, viewer mode, `--launched` and the exit-status
    duty) and `execve`s the new build's `ah` with
-   `session attach --resume-viewer <state file>`.
+   `session attach --resume-viewer <state file>`. The file is the viewer's
+   own: `viewer-restart-<pid>.json` in the session's run directory (one per
+   viewer, since a session may have several), written 0600 and removed by
+   the viewer that resumes from it.
    The PID, the controlling terminal and the pane are unchanged, so tmux,
    zellij, screen, WezTerm, kitty and the native multiplexer see nothing, and
    the layout cannot rearrange.
@@ -501,15 +504,16 @@ process slot**:
 
 A viewer that is gone (crashed, or the pane's process was killed) is not an
 upgrade: the session runs on. Reopening it in the same pane needs an
-in-place respawn, which the `Multiplexer` trait (`crates/ah-mux-core`) does
-not have today: `run_command` types into the pane's shell on tmux, zellij
-and screen, and is `NotAvailable` on the native multiplexer. LU-M4 adds a
-respawn operation to the trait ([OD-3](#od-3-in-place-respawn-on-multiplexers-without-one)) and implements it on every backend
-that can replace a pane's process in place: `tmux respawn-pane -k`, and
-kill-then-spawn in the same `AhPane` on the native multiplexer. Zellij,
-screen, WezTerm and kitty implement it where their control interface
-allows, and each backend's spec records the primitive it uses or why it has
-none. A backend without one reopens a crashed viewer in a new window with
+in-place respawn (`run_command` is no substitute: it types into the pane's
+shell on tmux, zellij and screen, and is `NotAvailable` on the native
+multiplexer). The `Multiplexer` trait (`crates/ah-mux-core`) has it as
+`respawn_pane` ([OD-3](#od-3-in-place-respawn-on-multiplexers-without-one)), `NotAvailable` by default and implemented on every
+backend that can replace a pane's process in place: `tmux respawn-pane -k`
+([tmux.md § Replacing a Pane's Process](Terminal-Multiplexers/tmux.md#replacing-a-panes-process-respawn)), and kill-then-spawn in the same
+`AhPane` on the native multiplexer (`AhMultiplexer::respawn_pane`, whose
+trait method cannot mutate it). Zellij, screen, WezTerm and kitty implement
+it where their control interface allows, and each backend's spec records the
+primitive it uses or why it has none. A backend without one reopens a crashed viewer in a new window with
 `ah session attach --running`. Upgrades use `execve` in place on every
 backend, and the respawn is the crash path, because `execve` keeps the
 process, the terminal and the pane, and is the faster and smoother of the
@@ -536,6 +540,29 @@ is caught by the multiplexer's view of the pane (the process exits), which
 is the crash case above. The 10 s budget is suspended while the session
 reports `RunnerReplacing`, so a viewer upgrade during an agent upgrade
 waits for `RunnerReplaced`. The agent is never touched.
+
+`--check-viewer` connects to the session socket as an ordinary follower and
+takes neither the `--launched` duty nor the exit-status duty: it reads the
+state file, proves it can follow the session, and disconnects.
+
+### Running an older build
+
+Any path that starts an older build than the one it runs under (the viewer's
+fallback, an agent or runner rollback, § Failure and rollback) starts it
+without the newer build's command-trace environment. An older `ah` started
+from inside a newer session's shim environment inherits both builds' shims,
+and its command supervisor spins (observed by nixos-ci-bare-003:viewer-enter).
+So none of the variables a session sets for its agent's processes are
+passed to it: the preload variables (`LD_PRELOAD`, `DYLD_INSERT_LIBRARIES`,
+whatever they name, since a daemon runs no preload of its own), the
+command-trace variables (`AH_CMDTRACE_*`, the shim's switches), the session
+markers (`AH_SESSION_ID`, `AH_BRANCH_*`), the recorder's socket, endpoints
+and daemon-spawn route, and the runner's agent file. A daemon is outside every
+session for the same reasons, whichever build it is. The one list is
+`ah_core::session_shim_environment`, which says why for each. It is applied
+to an auto-spawned daemon, to every activation hand-over (so the rollback to
+the previous daemon starts outside the session too) and to the activation's
+`--version` probe of the build it hands over to.
 
 ### Legacy panes
 
@@ -876,19 +903,132 @@ Serves: LU-AREQ3, LU-AREQ4.
 
 At launch the runner records, in its manifest
 ([Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)),
-the agent executable it resolved (canonical path) and the agent version it
-reported (the `agent_version` the recorder already stores), and its own
-build identity.
+its own build identity, and beside the manifest an `agent` record (the
+agent file below):
 
-The daemon recomputes, whenever the activation store's current version
-changes and every 10 minutes, what a **new** launch of each running session's
-agent would resolve now. It uses the launcher's own resolution
-(`crates/ah-core/src/agent_binary.rs`): the `AH_<AGENT>_BINARY` override for
-the agents that have one (not Grok, OpenCode or Amp), then `~/.local/bin`,
-`~/.cargo/bin`, `~/.npm-global/bin`, pnpm's directory and `~/bin`, then
-`PATH` as the session's launch environment had it. A `home-switch` changes
-the profile directories those name. A session has an **upgrade pending**
-when the agent executable would change (`claude 2.1.312 → 2.1.320`).
+- `software`: the agent, as its command name (`claude`, `codex`, `agy`, …);
+- `executable`: the agent executable the launch resolved, and
+  `canonical_executable`, that path with its links resolved;
+- `identity`: the canonical file's size and modification time, and on Unix
+  its device and inode, so that an install that overwrites the same file
+  (`npm i -g` behind a stable `cli.js`, `cargo install` over
+  `~/.cargo/bin/<name>`) is told from the file the session started;
+- `version`: the version the launcher detected (the `agent_version` the
+  recorder already stores), absent when it detected none;
+- `resolution`: what the launch resolved the agent from: the agent's
+  override variable and its value when set, the real user home, and the
+  `PATH`, as the launch had them.
+
+The executable is resolved by the process that **launches the agent**, not
+read from the runner's own command, which is often `ah` itself (`ah agent
+record … -- ah claude --no-record …`). There the agent is resolved by that
+inner `ah <agent>`, through the table the daemon recomputes with, so it
+records what it resolved: the runner names the session's agent file in its
+child's environment (`AH_RUNNER_AGENT_FILE`: `{session_id}.agent.json` in
+the default manifest directory, wherever the manifest is, written 0600 on
+Unix), and
+the inner launch writes the `agent` object there once its executor has
+resolved the agent. The daemon finds it by the session id alone. When the
+runner's command is the agent itself (no inner launch: a command not named
+`ah` or `agent-harbor`), the runner records the file it spawns, with what a
+new launch would resolve from the same environment, before it spawns it.
+Either way the resolution inputs are the environment the agent is launched
+from: the runner's, with its `--env` overrides applied (the last of a
+repeated variable winning, case-insensitively on Windows). The runner creates the file empty, and only
+the first launch that finds it so writes it (a launch that resolves nothing
+writes a value no reader takes for a record): the agent and everything it
+starts inherit the variable, so a nested `ah` launch inside the session, or
+a re-run inside a local sandbox, would otherwise overwrite the session's
+record. The inner launch may be the runner's child or its grandchild (the
+runner's command supervisor forks it), so the claim, not the process tree,
+decides. A launch that records nothing (an agent in a devcontainer or VM),
+and a runner that spawns something other than `ah` and records nothing,
+close the claim the same way. The runners directory and its parent must be
+this user's and writable by no one else; under a parent like `/tmp`
+(`AH_SOCKET_DIR=/tmp`) the runner writes neither file, and logs why. A devcontainer or VM
+launch records nothing: its agent runs an executable this host's resolution
+does not see. A runner started inside a runner of the same session (whose
+environment already names that session's agent file) leaves the files to the
+outer one. A session without
+that file (a runner that predates it, or a launch that resolved no local
+executable) has no pending upgrade: nothing tells what its agent runs.
+
+Every recorded session's runner writes its manifest, at the default path of
+[Daemon-Hot-Upgrades.md § Session Runner Manifest](Daemon-Hot-Upgrades.md#session-runner-manifest)
+unless `--runner-manifest` names another, and removes it, with the agent
+file, when it exits.
+
+The daemon recomputes what a **new** launch of each running session's agent
+would resolve now when it lists or shows the session: at most every 10
+minutes per session, and at once after the activation store's current
+version changes. (A recheck that runs without a read, which the `eager`
+policy needs, comes with it.) It uses the resolution every agent launch uses
+(`crates/ah-agents/src/binary_resolver.rs`: `launch_resolution`, through
+which every executor resolves its binary), fed the recorded `resolution`
+rather than the daemon's own environment: the override when one was set,
+then `~/.local/bin`, `~/.cargo/bin`, `~/.npm-global/bin`, pnpm's directory
+and `~/bin` of the recorded home, then the recorded `PATH`. Antigravity's
+launch reads only its override, as written, and `PATH`; an empty override
+resolves to nothing. OpenCode's also tries its dev-shell alias
+`opencode-local` on `PATH` when nothing else resolves. Codex's resolution
+runs each `codex` on `PATH` with `--version` to pick the newest; the daemon's
+recheck does not (the security requirement below), and `ah upgrade status`
+runs it once per distinct recorded `resolution`, not once per session. (The agent catalog's resolver,
+`crates/ah-core/src/agent_binary.rs`, is not the one launches use.)
+A `home-switch` changes the profile directories those name.
+
+A session has an **upgrade pending** when a new launch would run another
+file: the canonical path a new launch resolves differs from the recorded
+`canonical_executable`, or it is the same path and its `identity` differs.
+A path under `/nix/store` never changes in place, so it is the same file
+whatever the store's own deduplication with hard links does to its
+inode. Elsewhere the inode counts: an npm package keeps a fixed
+modification time, so a reinstall of the same size changes only that.
+A Nix profile switch changes the store path behind the same profile link,
+so canonical paths are compared, not the paths as written. The pending
+state reads `claude 2.1.312 → 2.1.320`: the new version is the new
+executable's `--version`, probed as the launcher probes it, and a version
+that is not known (a probe that fails, a session that reported none) reads
+`?` (`pending agent 2.1.312→?`). A resolution that finds nothing (the
+agent was uninstalled) is not an upgrade, and leaves the session alone.
+
+**Security requirement: the daemon's recheck runs nothing a record names.**
+The agent file lives where the session's own agent can write it (an
+unsandboxed agent runs as the user; a sandboxed one may still reach the
+runners directory), so its recorded override and `PATH` are the agent's to
+choose. The daemon's recheck therefore never executes a path the record
+names or that resolving its inputs finds:
+_Manager decision (agent-upgrades, 2026-11-06), recorded in
+`issues/2026-11-06-the-agent-record-a-daemon-probes-is-writable-by-the-agent.org`._
+
+- It decides pending from the file comparison alone (paths, `stat`, links
+  resolved), and shows the new version as `?` (`pending agent 2.1.312→?`).
+- For Codex, whose launch runs each `codex` on `PATH` with `--version` to
+  pick the newest, it compares the recorded file against the first `codex`
+  `PATH` names, without running any. Because the launch may have picked a
+  later one, the recorded file still being one of the `codex` on `PATH`,
+  unchanged, is no upgrade; an override or a preferred directory still
+  decides alone, as it does for a launch. (Refines the manager decision:
+  without it a session whose older `codex` comes first on `PATH` would read
+  pending for good.) The cost is a miss: a newer `codex` installed in another
+  `PATH` directory while the recorded one stays is not marked; only
+  `ah upgrade status`, which ranks the candidates, shows it. The `eager` policy
+  cannot rely on this check for Codex.
+- It reads the agent file without following a link, without blocking (a
+  FIFO put in its place is refused), as a regular file of at most 64 KiB;
+  and a list or detail read waits at most 2 s for the recheck before it
+  answers without the marks, so a stalled filesystem holds up no read. A
+  session already being judged is not judged again until that judgement
+  returns (it reads unmarked meanwhile), so a judgement that hangs, on a
+  filesystem the agent controls, holds one thread rather than one per read.
+- The new version is probed only by an explicit `ah upgrade status`, which a
+  person runs and reads.
+- A test proves it: a recheck over a record whose override and `PATH` name
+  executables that leave a mark when run finds the upgrade pending and leaves
+  no mark.
+
+What a recheck may trust beyond this, before the `eager` policy relaunches
+agents from it, is still open in that issue.
 
 An Agent Harbor update alone never restarts a running agent ([OD-14](#od-14-whether-an-agent-harbor-only-update-restarts-agents)): agents
 are restarted only when their own version is upgraded. Because the runner
@@ -1203,6 +1343,36 @@ Serves: LU-AREQ3, LU-AREQ6.
   `failed (<reason>)`, `pending (checkpoint unobservable)`, and `runner
   behind` (information only, not pending). `--upgrade-pending` and
   `--runner-behind` filter.
+  - `runner behind` is judged by the daemon, as `ah upgrade status` judges a
+    runner build (below), and carried on the session list and detail
+    responses as `runner_behind: true`, beside
+    `reconnecting`. It is an additive field, absent when false and from
+    daemons that predate it, so older clients and servers read the row
+    unchanged. It is a separate flag rather than one more column value
+    because a session can have an agent upgrade pending and an old runner at
+    once; `--runner-behind` finds both. The column shows the agent upgrade
+    state when there is one, else `runner behind`.
+  - An agent upgrade pending is carried the same way, as
+    `agent_upgrade_pending: true`, judged by the daemon's recheck (§
+    Detecting a pending upgrade), which runs nothing, so it carries no new
+    version: the column reads `pending agent <reported>→?`, with the version
+    the session reported (`?` when it reported none). `ah upgrade status`
+    probes the new version on request. `--upgrade-pending` lists these
+    sessions; with `--runner-behind` too, only the sessions marked both.
+  - A read that cannot judge a session keeps the session's last judgment of
+    each mark rather than clearing it: the daemon's marks source past its 2 s
+    deadline or failing, an activation store whose current pointer cannot be
+    read (an activation replacing it), or an agent recheck under way (one is
+    due every 10 minutes and whenever the installed version changes). The
+    marks go on to every hub the session is registered with (below), where a
+    mark cleared for one read would be withdrawn and sent again. A session
+    never judged reads unmarked until it is.
+  - `ah session list` prints the column the way it prints `reconnecting`: the
+    value after the status columns, nothing when it is empty. The filters are
+    applied by the client to every `running` session (they imply
+    `--status running` and the whole list, not one page), so they work against a server
+    that has no such query parameter; such a server marks no session, and the
+    filtered list is empty.
 - `ah upgrade status` prints the installed version, the daemon's version,
   and one line per running session with its runner build, agent version,
   policy and upgrade state.
@@ -1235,15 +1405,27 @@ Serves: LU-AREQ3, LU-AREQ6.
     opening it, so it neither creates nor locks anything there. A source it
     cannot read (the current pointer, the daemon's session list, a reference
     file) is reported on its own line, and the rest is still printed.
-  - The policy and the agent upgrade state come with LU-M6 (§ Agent
-    Upgrades); until then the line carries the runner build only.
+  - The policy is the one `[upgrades]` gives the session's agent (§ Policy),
+    and the upgrade state is `pending agent <from>→<to>` (§ Detecting a
+    pending upgrade), read from the agent file the session's runner keeps;
+    `-` when there is none. A configuration it cannot read is reported on a
+    `policy` line, and the policy reads `-`. The states that follow from a
+    policy acting (`waiting for checkpoint`, `upgrading`, `failed`) come with
+    the version transitions.
 - The WebUI's session list and session page show the same state as a badge;
   during `upgrading` the terminal panel shows the placeholder the viewers
   show.
 - The daemon uploads the upgrade state with the session row, so the hub lists
-  it, and a manager can find every session with an agent upgrade pending
-  with `ah session list --server <hub> --upgrade-pending`, and every session
-  whose runner is on an old build with `--runner-behind`.
+  it: a session's registration with each connected server carries
+  `runnerBehind` and `agentUpgradePending` as the daemon judges them, and the
+  daemon registers the session again when either changes
+  ([REST-Service/API.md](REST-Service/API.md) `PUT /api/v1/sessions/{id}/direct`).
+  The hub shows what the session's daemon reported and judges nothing itself:
+  it has neither the origin's installed version nor its runners. It lists the
+  marks for as long as the session is `running`, and a manager can find every
+  session with an agent upgrade pending with
+  `ah session list --server <hub> --upgrade-pending`, and every session whose
+  runner is on an old build with `--runner-behind`.
 - During a viewer or agent upgrade the session stays `running`. It is never
   shown `stopped`, `failed` or `paused` because of an upgrade.
 - `reconnecting` ([OD-5](#od-5-the-status-of-a-session-during-the-reconnect-window)):
@@ -1285,6 +1467,41 @@ ah upgrade (<AGENT>… | --all | --session <SESSION_ID>…) [--asap | --now]
   every viewer to upgrade in place, and (3) applies the agent policy (the
   configured one, or `--policy` for this run) to every running session. It
   reports one line per session and exits non-zero if any step failed.
+  - Step (1) judges the daemon as `ah upgrade status` does (§ Display). A
+    daemon that is `behind`, or `unknown` while there is an installed
+    version, is handed over by repeating the activation that installed the
+    current version: the same installed-version directory, storage mode,
+    version id, runtime channel, daemon executable and runtime pin, read from
+    the current pointer's metadata, where the activation records them. A
+    managed activation records them as an external one does; before this
+    step it recorded nothing, not even the daemon it handed over, so its
+    pointer governed only the default daemon.
+    - The runtime pin is recorded since this step. A pointer that predates it
+      is repeated without one, and the successor then has no GC root rather
+      than the one of whichever build ran `apply`; the line says so. A `nix`
+      installation is never repeated without its pin, because its daemon
+      cannot launch sessions without one: the step fails and names the
+      activation (`home-switch`) to run instead.
+    - Only the pointer's own version runs: an installed-version directory
+      that is not the pointer's root, or a daemon executable outside it,
+      fails the step.
+    - `unknown` is a daemon whose identity names no executable, which
+      predates LU-M1, so it is restarted. The activation keeps a daemon whose
+      executable is the installed daemon executable reached through a link
+      outside the root, and the line says `kept by the activation`.
+    - A `current` daemon is left alone. With no daemon running there is
+      nothing to hand over (the next client starts the current build), and
+      with no installed version there is nothing to hand over to: both are
+      reported, not failures. A daemon that exits before the activation
+      reaches it is reported as not running.
+    - A current pointer that cannot be read, or a hand-over that fails (it
+      rolls back, § Daemon replacement), fails the step.
+    - The step is the activation, so like every activation it then stops the
+      user's idle isolated daemons of older builds (§ Daemon replacement).
+  - It prints `daemon\t<what it did>`, then a line per later step. Until
+    LU-M4 and LU-M6 land, steps (2) and (3) print
+    `viewers\tnot available in this build` and
+    `agents\tnot available in this build` and do not fail the command.
 - `ah upgrade <AGENT>…` (for example `ah upgrade claude codex`): LU-AREQ4
   ([OD-13](#od-13-what-upgrade-now-waits-for)). It upgrades every running session of the named agents (`--all`:
   of every agent), or the sessions given with `--session`, to the

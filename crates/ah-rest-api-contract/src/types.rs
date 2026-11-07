@@ -3294,13 +3294,59 @@ pub struct SessionActivity {
     pub cache_warmth: Option<SessionCacheWarmth>,
     /// The session is `running`, but the daemon that answered restarted and
     /// has not heard from the session's recorder since: the recorder still
-    /// runs and is expected to reconnect (`specs/Live-Upgrades.md` § Display,
-    /// OD-5). Clients show it as `reconnecting`, never as `stopped`. It is a
-    /// field beside the status rather than a `SessionStatus`, because older
-    /// clients and servers reject a status they do not know. Absent (false)
-    /// otherwise, and from servers that predate it.
+    /// runs and is expected to reconnect. Clients show it as `reconnecting`,
+    /// never as `stopped`. It is a field beside the status rather than a
+    /// `SessionStatus`, because older clients and servers reject a status they
+    /// do not know. Absent (false) otherwise, and from servers that predate
+    /// it.
+    // specs/Live-Upgrades.md § Display, OD-5.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reconnecting: bool,
+    /// The session's activity state (`specs/Session-Activity-States.md`
+    /// § States): `idle`, `working`, `waiting_on_background`,
+    /// `waiting_on_operator` or `ended`. Absent when nothing the session
+    /// recorded decides it; a consumer then falls back to `awaiting_input`,
+    /// which stays the needs-input predicate (`state = waiting_on_operator`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    /// What decided `state`: `claude-task-ledger`, `turn-end-hook`,
+    /// `native-question`, `session-status` (the session's terminal status) or
+    /// `legacy-park` (a recorder that predates the state, read from its park).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_source: Option<String>,
+    /// When the session entered `state`, in epoch milliseconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_since: Option<u64>,
+    /// How many items each observable class holds: `sub_agents`,
+    /// `tool_executions`, `background`, `watchers`, `schedules` and
+    /// `queued_input`. A class the agent cannot observe is absent here and
+    /// named in `state_unobservable`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_counts: Option<std::collections::BTreeMap<String, u64>>,
+    /// The classes the agent's signals cannot observe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_unobservable: Option<Vec<String>>,
+    /// The session is `running`, and its runner (the process that owns the
+    /// agent's terminal) is on an older Agent Harbor build than the one
+    /// installed on its host. This is information, not a pending upgrade:
+    /// an Agent Harbor update alone never restarts an agent, so the runner
+    /// moves to the installed build the next time its agent restarts anyway.
+    /// Clients show it as `runner behind`. Absent (false) otherwise, when the
+    /// host has no installed version to compare with, and from servers that
+    /// predate it.
+    // specs/Live-Upgrades.md § Display, § Detecting a pending upgrade (OD-14).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub runner_behind: bool,
+    /// The session is `running`, and a new launch of its agent would run
+    /// another executable than the one it runs (usually a newer build): an
+    /// agent upgrade is pending.
+    /// The new version is not carried (the daemon judges this without
+    /// running anything the session recorded); clients show it as `pending
+    /// agent <reported version>→?`. Absent (false) otherwise, when nothing
+    /// tells what the session's agent runs, and from servers that predate it.
+    // specs/Live-Upgrades.md § Detecting a pending upgrade, § Display.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_upgrade_pending: bool,
 }
 
 /// The state of a session's prompt-cache warmth estimate.

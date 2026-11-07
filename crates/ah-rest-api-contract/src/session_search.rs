@@ -5,11 +5,11 @@
 //! `GET /api/v1/sessions/{id}/excerpt`).
 //!
 //! The hit schema is `specs/Federated-Session-Search.md` §5: every hit names
-//! its `session_kind`, `agent_harbor` for a session the server holds (a live
-//! recorded session, or one imported from a native store, which carries
-//! `imported: true` and its origin) and `agent_native` for a native session an
-//! executor found in place. The server's index and its ranking are
-//! `specs/Fleet-Session-Archive.md` §4.
+//! its `session_kind`, `agent_harbor` for a session the server holds (recorded
+//! live or imported from a native store; a hit carries the session's
+//! provenance, its origin host and native id and path, where it has one) and
+//! `agent_native` for a native session an executor found in place. The
+//! server's index and its ranking are `specs/Fleet-Session-Archive.md` §4.
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -71,14 +71,17 @@ pub struct AgentHarborSessionHit {
     /// In `[0, 1)`; higher ranks first (`specs/Fleet-Session-Archive.md` §4,
     /// "Ranking").
     pub score: f32,
-    /// `false` for an imported session: it ran outside Agent Harbor.
+    /// Whether the session has filesystem snapshots, from its own snapshot
+    /// state (`specs/Fleet-Session-Archive.md` §3 "Session properties"):
+    /// `false` for a session none was taken of (an imported, direct or
+    /// continuation session, until one is).
     pub has_filesystem_snapshots: bool,
-    /// Imported from a native session file
-    /// (`specs/Fleet-Session-Archive.md`). The four fields after it are set
-    /// only when it is `true`, except `working_directory`, which a live
-    /// session's recording may state as well.
-    #[serde(default)]
-    pub imported: bool,
+    /// The session's provenance, where it has one (an imported session's;
+    /// `specs/Fleet-Session-Archive.md` §3): the id the agent gave it, its
+    /// native file or store path and the host it was imported from. Absent
+    /// otherwise. `working_directory` is any session's whose recording states
+    /// one. A hit of a server before FSA10 also carried `imported`, which a
+    /// client ignores.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

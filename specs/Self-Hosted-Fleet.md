@@ -820,7 +820,10 @@ As implemented (M15): fleet sessions in the local WebUI.
   credential). While the panel is open the session is raised to its full
   event and PTY stream (Federated-Remote-Daemon M2's elevation lease), held
   until the socket closes, normally or not, and closing it lets the session
-  fall back to lifecycle tracking. The panel's
+  fall back to lifecycle tracking. The daemon pings the panel every 20 s and
+  ends the relay, releasing the lease, after 45 s in which the panel sent
+  nothing, not even a Pong, so a half-open connection does not hold the
+  session raised. The panel's
   **Watch only** toggle reopens it as an observer (`mode=observer`), which the
   daemon, the hub and the executor each enforce. An ended fleet session has
   no live terminal: its panel plays the hub's `/pty` stream, which the daemon
@@ -882,9 +885,13 @@ the hub's single owner and no more.
     no ticket could be redeemed. A wrong password, an unset
     password, a corrupt file and a password over 1024 bytes all get the same
     `401` body, `{"error": "invalid_password", "message": "the password was not
-recognized"}`.
+recognized"}`. (Superseded on 2026-11-05 by
+    [SETPW-AREQ3](CLI/server.md): an unusable password answers
+    `password_not_set`.)
   - **Throttling** is per client address, keyed on the socket's peer address
-    and never on `X-Forwarded-For` (which the client chooses). After each failure
+    and never on an `X-Forwarded-For` the client chooses; behind a proxy listed
+    in `webui.trusted-proxies` it is the address that proxy appended
+    (WebUI-PRD WSIGN-AREQ5). After each failure
     the next attempt from that address waits 1 s, then 2 s, 4 s and so on, up to
     5 minutes. Only one attempt per address runs at a time, so parallel guesses
     from one address are not counted separately. A throttled request gets `429`
@@ -981,23 +988,30 @@ configuration (`crates/ah-cli/src/webui_sign_in.rs` reads them):
 (`password-session`) in the daemon's UI credential store (`crate::data_auth`).
 A passkey sign-in mints the same kind of session, after its own checks, and
 in `password+passkey` mode a session exists only after both factors:
-256 random bits, kept only as a SHA-256 digest, 12 hours, lost on a restart.
-The cookie is `ah_ui_session=<secret>; HttpOnly; SameSite=Strict; Path=/;
-Max-Age=43200`. The cookie authorizes:
+256 random bits, kept only as a SHA-256 digest. The digest is persisted in the
+server's database, so the session outlives a restart, and it can be revoked
+([WebUI-PRD WSIGN-AREQ3](WebUI-PRD.md)). Its lifetime is browser-length or,
+with "Keep me signed in", days, and slides on use (WSIGN-AREQ4). The cookie
+is `ah_ui_session=<secret>; HttpOnly; SameSite=Strict; Path=/`, with
+`Max-Age` only for a kept session and `Secure` when the request came over
+HTTPS through a trusted proxy (WSIGN-AREQ5). Every outcome is logged and
+counted (WSIGN-AREQ6). The cookie authorizes:
 
-- the data endpoints, as the `ui-login` session does; and
+- the data endpoints; and
 - every other REST route of the single-user hub, as the owner, for a request
-  that carries **no** `Authorization` header. A `ui-login` session keeps its
-  data-endpoint reach and does not gain the other routes.
+  that carries **no** `Authorization` header. A session redeemed from a
+  one-time link (`ui-login`) is a web session too and has the same reach
+  (SETPW-AREQ4, superseding "does not gain the other routes").
 
 A cookie request that is not `GET` or `HEAD` needs `Sec-Fetch-Site:
 same-origin`, which only the WebUI's own page sends, so a request without the
 header or with `none` (a typed address) cannot change anything; a request from
 another site is refused for every method. Step 2a has no separate
 CSRF token: `SameSite=Strict`, the JSON-only login and this Fetch Metadata
-check together stand in for one. Changing the password does not end sessions
-already signed in; they end at their 12-hour expiry or at a restart. Step 2a
-has no sign-out route.
+check together stand in for one. Setting the password over the admin API ends every
+WebUI session; writing it to the hub's file does not (SETPW-AREQ2,
+WSIGN-AREQ3). `POST /api/v1/auth/webui/sign-out` ends the cookie's own
+session.
 
 **Secure-context constraint (passkeys).** A browser runs WebAuthn only in a
 secure context: HTTPS, or `localhost`. The hub's WebUI is served on plain HTTP

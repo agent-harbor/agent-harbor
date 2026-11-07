@@ -1,0 +1,41 @@
+#+TITLE: An ah-source-snapshot nextest override sits ahead of the production WebUI reservation, failing two config guards
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-06
+  :observed_in: agents 4e3d6f77e
+  :area: =.config/nextest.toml= (=[[profile.default.overrides]]= order), =crates/cargo-test-catalog/tests/nextest_resource_config_tests.rs=
+  :introduced_by: cf614bffc0 test(source-snapshot): budget the real-Git recursive fixture for what it does
+  :requirement: the guards' own rule: nextest applies the first matching override, so the protected production WebUI build reservation must be the first =default= override
+  :END:
+
+* Observed
+
+  Two guards in =cargo-test-catalog= fail on =agents=, with or without other changes:
+
+  - =production_webui_csr_build_is_exclusive_without_weakening_timeout=:
+    "the exact production WebUI build selector must remain at index zero"
+    (left 1, right 0);
+  - =e2e_production_layer4_budget_test_reserves_full_runner_with_bounded_timeout=:
+    "the protected production WebUI reservation must remain first" (left 1,
+    right 0).
+
+  =cf614bffc0= added an override for =package(=ah-source-snapshot) &
+  test(/recursive/)= as the first =[[profile.default.overrides]]= entry
+  (line 244), so the production WebUI reservation became index 1.
+
+* Expected
+
+  The source-snapshot override sits after the protected reservation (the
+  guards say why it must be first), and both guards pass.
+
+* Reproduce
+
+  =just test-rust-package-focused cargo-test-catalog -E 'binary(nextest_resource_config_tests)'=
+
+* Resolution
+
+  The source-snapshot override moved to right after the production WebUI
+  reservation, unchanged otherwise, with a note on why it sits there. Both
+  guards pass.

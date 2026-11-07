@@ -42,10 +42,12 @@ import { ShareControl } from '../../components/task-details/ShareControl';
 import { ManagerPopupHeader } from '../../components/task-details/ManagerPopupHeader';
 import { ActivityStrip } from '../../components/task-details/ActivityStrip';
 import { OpenInIdeButton } from '../../components/task-details/OpenInIdeButton';
+import { LlmTrafficButton } from '../../components/llm-traffic/LlmTrafficButton';
 import { SnapshotBrowser } from '../../components/task-details/SnapshotBrowser';
 import { TaskHealthChips } from '../../components/task-details/TaskHealthChips';
 import { StartingPointSummary } from '../../components/task-details/StartingPointSummary';
 import { ContextReconstructionHint } from '../../components/task-details/ContextReconstructionHint';
+import { SessionUpgradeBadges } from '../../components/common/SessionUpgradeBadges';
 import { StartingPointMaintenanceStatus } from '../../components/task-details/StartingPointMaintenanceStatus';
 import { StartingPointImageGcStatus } from '../../components/task-details/StartingPointImageGcStatus';
 import {
@@ -427,6 +429,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     sudoApprovals,
     suggestions,
     switchCenterView,
+    loadLlmTrafficAvailability,
     task,
     taskDetailsLayout,
     taskDetailsResolving,
@@ -444,6 +447,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     terminalWsUrl,
     timelineFocusMoment,
     timelineSeek,
+    upgradeState,
     workspacePath,
   } = props.vm;
 
@@ -607,6 +611,10 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               </span>
             </Show>
 
+            {/* Live Upgrades: the upgrade state and `reconnecting`, as the
+                session list shows them. */}
+            <SessionUpgradeBadges state={upgradeState()} class="text-xs" />
+
             <Show when={healthChips()}>
               <TaskHealthChips chips={healthChips()!} onActivate={handleHealthChipActivate} />
             </Show>
@@ -736,16 +744,14 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
               </Show>
             </div>
 
-            {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md). */}
+            {/* The session's LLM traffic (specs/LLM-Traffic-Visualizer.md); gray, with
+                the reason, when there is none (specs/LLM-Traffic-Sources.md). */}
             <Present when={focusedSessionId()}>
               {sessionId => (
-                <a
-                  class="hidden flex-shrink-0 rounded px-2 py-1 text-xs text-secondary hover:bg-surface-hover sm:inline"
-                  href={`/traffic/${encodeURIComponent(sessionId())}`}
-                  data-testid="llm-traffic-link"
-                >
-                  LLM traffic
-                </a>
+                <LlmTrafficButton
+                  sessionId={sessionId()}
+                  loadAvailability={loadLlmTrafficAvailability}
+                />
               )}
             </Present>
 

@@ -340,6 +340,19 @@ fn runtime_config(registration: &DirectSessionRegistration) -> String {
             ah_rest_api_contract::SESSION_WITHHELD_VCS,
         ]),
     );
+    // The upgrade marks its daemon reported, shown while the session runs
+    // (`specs/Live-Upgrades.md` § Display); replaced by every registration,
+    // so one that omits them clears them.
+    let registration = registration.clone().without_marks_unless_running();
+    if let Some(marks) = crate::models::reported_upgrade_marks_json(
+        registration.runner_behind,
+        registration.agent_upgrade_pending,
+    ) {
+        config.insert(
+            crate::models::PERSISTED_REPORTED_UPGRADE_KEY.to_string(),
+            marks,
+        );
+    }
     serde_json::Value::Object(config).to_string()
 }
 

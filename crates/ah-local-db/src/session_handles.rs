@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Session handles (`specs/Session-Handles.md`; migration
-//! `20261106000100_session_handles`).
+//! `20261107000300_session_handles`).
 //!
 //! A session's handle is its name in a scope, `<qualifier>:<name>`, unique
 //! among the live sessions of that scope (SH-AREQ5). Each `session_handles`

@@ -1109,13 +1109,15 @@ enum Commands {
         /// this remote proxy (`https://` origin) with the device credential,
         /// and tunnel every other target locally. The trust variables point at
         /// `--remote-proxy-ca`. Every local-interception option is refused
-        /// with it.
+        /// with it. `--notification-socket` and `--notification-sink` are
+        /// not interception: with them the relay reports the session's
+        /// traffic sources to its recorder (specs/LLM-Traffic-Sources.md).
         #[arg(
             long = "remote-proxy",
             value_name = "URL",
             requires_all = ["remote_proxy_ca", "remote_proxy_ca_sha256", "remote_proxy_credential_fifo"],
             conflicts_with_all = [
-                "origins", "routes", "upstream_ca_cert", "disable_http2", "notification_socket",
+                "origins", "routes", "upstream_ca_cert", "disable_http2",
                 "shim", "node_connect_shim", "native_hide_preload_skip_count",
                 "populate_command_allowlist", "secret_shield_mode", "shield_secret", "shield_from",
                 "shield_env", "agent", "agent_version", "request_log", "plaintext_artifacts",
@@ -1159,6 +1161,20 @@ enum Commands {
             requires = "remote_proxy"
         )]
         remote_proxy_credential_fifo: Option<PathBuf>,
+
+        /// The launch's capture-session replay: the JSON body `ah` opened the
+        /// capture session with and the placeholder descriptor the proxy
+        /// answered (`{"request", "placeholder"}`). The relay sends the request
+        /// again to open a new session when the remote proxy closes or no
+        /// longer knows the one on the credential pipe (LRC-AREQ5 of `specs/LLM-Request-Capture.md`).
+        /// Read once, before the agent starts; it holds no secret. Without it
+        /// the relay keeps presenting the closed session.
+        #[arg(
+            long = "remote-proxy-capture-session-request",
+            value_name = "FILE",
+            requires = "remote_proxy"
+        )]
+        remote_proxy_capture_session_request: Option<PathBuf>,
 
         /// Open the TCP connection to the remote proxy at this address
         /// (`IP:PORT`) instead of the `--remote-proxy` URL's host and port.
@@ -1545,6 +1561,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             remote_proxy_ca,
             remote_proxy_ca_sha256,
             remote_proxy_credential_fifo,
+            remote_proxy_capture_session_request,
             remote_proxy_dial,
             remote_proxy_session_hosts,
             remote_proxy_credential_shim_root,
@@ -1562,9 +1579,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let exit_code = run_remote_relay_launch(
                     RemoteRelayCliArgs {
                         remote_proxy,
+                        notification_socket: notification_socket.clone(),
+                        notification_sink: notification_sink.clone(),
                         ca: remote_proxy_ca,
                         ca_sha256: remote_proxy_ca_sha256,
                         credential_fifo: remote_proxy_credential_fifo,
+                        capture_session_request: remote_proxy_capture_session_request,
                         dial: remote_proxy_dial,
                         session_hosts: remote_proxy_session_hosts,
                         credential_shim: CredentialShimCliArgs {
@@ -2732,9 +2752,16 @@ async fn load_device_ca(
 /// The `--remote-proxy*` options of `raw-tls-mitm-launch`.
 struct RemoteRelayCliArgs {
     remote_proxy: String,
+    /// `--notification-socket`: where the recorder connects for the
+    /// session's traffic records (specs/LLM-Traffic-Sources.md).
+    notification_socket: Option<PathBuf>,
+    /// `--notification-sink`: the recorder's listener, for a sandboxed relay.
+    notification_sink: Option<PathBuf>,
     ca: Option<PathBuf>,
     ca_sha256: Option<String>,
     credential_fifo: Option<PathBuf>,
+    /// `--remote-proxy-capture-session-request` (LRC-AREQ5).
+    capture_session_request: Option<PathBuf>,
     dial: Option<SocketAddr>,
     session_hosts: Vec<String>,
     credential_shim: CredentialShimCliArgs,
@@ -2847,6 +2874,13 @@ async fn run_remote_relay_launch(
     // without consuming the pipe.
     let placeholder: SocketAddr = SocketAddr::new(listen, 0);
     expand_child_env_templates(&child_env_templates, placeholder)?;
+    // LRC-AREQ5: read before the credential too, so a bad file fails the
+    // launch without consuming the pipe.
+    let capture_session_replay = args
+        .capture_session_request
+        .as_deref()
+        .map(relay::read_capture_session_replay)
+        .transpose()?;
 
     #[cfg(unix)]
     let credential = relay::read_credential_fifo(
@@ -2874,6 +2908,10 @@ async fn run_remote_relay_launch(
              named pipe, which this build supports on Unix and Windows only",
         )));
     };
+    let credential = match capture_session_replay {
+        Some(replay) => credential.with_capture_session_replay(replay),
+        None => credential,
+    };
 
     let exit_code = relay::run_launch(relay::RelayLaunch {
         remote,
@@ -2891,6 +2929,8 @@ async fn run_remote_relay_launch(
         strip_cmdtrace_skip_guard,
         session_hosts: args.session_hosts,
         credential_shim,
+        notification_socket: args.notification_socket,
+        notification_sink: args.notification_sink,
         command,
     })
     .await?;
@@ -3339,7 +3379,19 @@ async fn run_raw_tls_mitm_launch(
             "Starting raw MITM launch notification socket at {:?}",
             socket_path
         );
-        let server = NotificationSocketServer::bind(&socket_path).await?;
+        let mut server = NotificationSocketServer::bind(&socket_path).await?;
+        // LLM-Traffic-Sources: this wrapper runs the agent and captures its
+        // requests, so it declares the launch's sources, and only it knows
+        // whether bodies are recorded. Every connection gets the declaration
+        // first, however late the recorder connects (the sink below
+        // included), so it precedes every request.
+        server.set_greeting(
+            llm_api_proxy::notification_socket::ExpectedEventRequest::TrafficSourceRecords(
+                llm_api_proxy::notification_socket::local_capture_sources_declaration(
+                    llm_traffic_capture.is_some(),
+                ),
+            ),
+        );
         if let Some(sink) = notification_sink.as_deref() {
             // Before the child starts, so the recorder's one-shot sink is
             // taken by this launch and not by anything the agent runs.
@@ -6413,7 +6465,7 @@ async fn handle_cursor_run_sse(
         .unwrap_or_else(|| format!("cursor-{}", uuid::Uuid::new_v4()));
     tracing::info!("Received Cursor RunSSE request: {}", request_id);
 
-    let request_headers = extract_headers_for_proxy(&headers);
+    let request_headers = extract_session_headers_for_proxy(&headers);
     let (mut tx, rx) = futures::channel::mpsc::channel::<Result<Vec<u8>, std::io::Error>>(32);
     let stream_state = state.clone();
     let stream_request_id = request_id.clone();
@@ -6850,11 +6902,53 @@ fn cursor_connect_stream_response(
         .unwrap()
 }
 
-/// Convert Axum HeaderMap to HashMap for use in ProxyRequest.
-///
-/// Extracts relevant headers for API key lookup and authentication.
-/// Header names are converted to lowercase for case-insensitive matching.
+/// The agent's request headers, for a route that relays the agent's own
+/// request over HTTP (Messages, Chat Completions, Responses): every header
+/// except those of the connection itself and the proxy's own control
+/// headers (`x-ah-*`, `x-scenario-*`, which only the proxy may set), names
+/// lowercased. The proxy reads the
+/// session key and the conversation identity from them, and forwards the
+/// rest to the provider with only the credential replaced
+/// (`specs/3rd-Party-Agents/Credential-Switching.md` § Configuration flags
+/// (ACS-M2), decision Q6; `llm_api_proxy::proxy` selects what is sent). A
+/// repeated header is joined with `, ` (RFC 9110 § 5.3,
+/// <https://www.rfc-editor.org/rfc/rfc9110#section-5.3>), `cookie` with
+/// `; ` (RFC 6265 § 5.4). A value that is not visible ASCII is skipped.
 fn extract_headers_for_proxy(headers: &HeaderMap) -> std::collections::HashMap<String, String> {
+    let mut result: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for (name, value) in headers {
+        let name = name.as_str();
+        if llm_api_proxy::proxy::is_connection_or_framing_header(name)
+            || llm_api_proxy::proxy::is_proxy_control_header(name)
+        {
+            continue;
+        }
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        let separator = if name == "cookie" { "; " } else { ", " };
+        result
+            .entry(name.to_string())
+            .and_modify(|joined| {
+                joined.push_str(separator);
+                joined.push_str(value);
+            })
+            .or_insert_with(|| value.to_string());
+    }
+    result
+}
+
+/// The few request headers a route that **translates** the agent's request
+/// into another format reads (Gemini's `generateContent`, Cursor's run
+/// stream): the session key, `user-agent`, `anthropic-version` and the
+/// conversation identity. The request the proxy sends there is not the
+/// agent's, so the agent's other headers do not describe it. The Responses
+/// WebSocket route reads only these too: its headers are the handshake's,
+/// and the proxy sends each turn as an HTTP request, which the handshake's
+/// headers (Codex's `OpenAI-Beta: responses_websockets=…`) do not describe.
+fn extract_session_headers_for_proxy(
+    headers: &HeaderMap,
+) -> std::collections::HashMap<String, String> {
     let mut result = std::collections::HashMap::new();
 
     // Extract headers that are relevant for session lookup and authentication,
@@ -7766,7 +7860,7 @@ async fn handle_gemini_generate_content_inner(
         llm_api_proxy::proxy::ProxyMode::Live
     };
 
-    let mut request_headers = extract_headers_for_proxy(&headers);
+    let mut request_headers = extract_session_headers_for_proxy(&headers);
     normalize_gemini_headers(&mut request_headers);
     let request_id = format!("req-{}", uuid::Uuid::new_v4());
 
@@ -8613,7 +8707,7 @@ fn openai_responses_method_router(
     })
     .get(
         move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
-            let request_headers = extract_headers_for_proxy(&headers);
+            let request_headers = extract_session_headers_for_proxy(&headers);
             let event_tx = event_tx.clone();
             let proxy = proxy.clone();
             async move {
@@ -11422,7 +11516,7 @@ timeline:
             "/v1/responses",
             get(
                 move |headers: HeaderMap, ws: axum::extract::WebSocketUpgrade| {
-                    let request_headers = extract_headers_for_proxy(&headers);
+                    let request_headers = extract_session_headers_for_proxy(&headers);
                     let proxy = proxy_for_ws.clone();
                     async move {
                         ws.on_upgrade(move |socket| {
@@ -12309,20 +12403,33 @@ timeline:
             HeaderName::from_static("x-claude-code-agent-id"),
             HeaderValue::from_static("a50d7ee7e88a6a0db"),
         );
-        headers.insert("x-unrelated", HeaderValue::from_static("dropped"));
-        let kept = extract_headers_for_proxy(&headers);
-        for name in ah_domain_types::monitor_bootstrap::CONVERSATION_IDENTITY_HEADERS {
+        headers.insert("x-unrelated", HeaderValue::from_static("agent-header"));
+        headers.insert("connection", HeaderValue::from_static("keep-alive"));
+        headers.insert("content-length", HeaderValue::from_static("42"));
+        let relayed = extract_headers_for_proxy(&headers);
+        let translated = extract_session_headers_for_proxy(&headers);
+        for kept in [&relayed, &translated] {
+            for name in ah_domain_types::monitor_bootstrap::CONVERSATION_IDENTITY_HEADERS {
+                assert_eq!(
+                    kept.get(*name).map(String::as_str),
+                    headers.get(*name).and_then(|value| value.to_str().ok()),
+                    "{name} reaches the monitor bootstrap: {kept:?}"
+                );
+            }
             assert_eq!(
-                kept.get(*name).map(String::as_str),
-                headers.get(*name).and_then(|value| value.to_str().ok()),
-                "{name} reaches the monitor bootstrap: {kept:?}"
+                kept.get("x-claude-code-session-id").map(String::as_str),
+                Some("5d0c7a1b-9e2f-4a3b-8c4d-6e7f8a9b0c1d")
             );
+            assert!(!kept.contains_key("connection"), "{kept:?}");
+            assert!(!kept.contains_key("content-length"), "{kept:?}");
         }
+        // A relaying route keeps the agent's other headers to forward them
+        // (ACS-M2, decision Q6); a translating route reads only its few.
         assert_eq!(
-            kept.get("x-claude-code-session-id").map(String::as_str),
-            Some("5d0c7a1b-9e2f-4a3b-8c4d-6e7f8a9b0c1d")
+            relayed.get("x-unrelated").map(String::as_str),
+            Some("agent-header")
         );
-        assert!(!kept.contains_key("x-unrelated"), "{kept:?}");
+        assert!(!translated.contains_key("x-unrelated"), "{translated:?}");
     }
 
     /// The real config path activates the shielding transform only when

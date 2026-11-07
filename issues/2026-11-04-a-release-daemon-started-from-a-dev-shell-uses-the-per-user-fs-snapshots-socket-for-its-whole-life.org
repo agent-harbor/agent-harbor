@@ -69,10 +69,14 @@
     (=dev_mode_default_open_for=); an explicit =--unrestricted= is
     unchanged.
 
-  Left open:
-  - =crates/ah-cli/src/sandbox.rs= hard-codes a macOS socket default
+  Left open by this fix, and since fixed:
+  - =crates/ah-cli/src/sandbox.rs= hard-coded a macOS socket default
     (=~/Library/Caches/agent-harbor/run/ah-fs-snapshots-daemon.sock=) that
-    matches neither channel's path. It is older than this fix.
-  - The macOS system-socket check compares =/var/run/agent-harbor=
-    literally. An explicit =--socket-path= under =/private/var/run= is not
-    recognised as system-wide.
+    matched neither channel's path. It was older than this fix. Fixed by
+    "fix(sandbox): pin the snapshots socket DaemonPaths resolves for the
+    macOS interpose child".
+  - The macOS system-socket check compared =/var/run/agent-harbor=
+    literally, so an explicit =--socket-path= under =/private/var/run= was
+    not recognised as system-wide. Fixed by "fix(fs-snapshots): refuse the
+    macOS machine-wide snapshots socket in the test harness", which
+    recognises both spellings.

@@ -356,6 +356,15 @@ when the model yields it, wherever the sound starts in it. Through the real
 server, the first audio delta is on the wire while the model is still busy
 with the next chunk.
 
+On m1-mini, the operator's desktop, under its everyday load (everyday-use
+figures, not comparable in absolute terms with the m4 VMP-M2 baseline;
+2026-11-06), 180 bench runs on this talker against 200 on the VMP-M2
+talker, alternated repeat by repeat: the leading silence the conductor
+measures fell from a median 0.31 s to 0.15 s over 36 cases (shorter in 35),
+and end of speech → first audible reply from 1.78 to 1.45 s.
+[../latency/results/2026-11-05-m1-mini-gpu-server-002-m3.md](../latency/results/2026-11-05-m1-mini-gpu-server-002-m3.md),
+and ../latency/README.md "Talker reply on m1-mini (VMP-M3)".
+
 ## First audio (VMP-M3, 2026-11-02)
 
 Where the time from `response.create` to the first audio goes, with the model's

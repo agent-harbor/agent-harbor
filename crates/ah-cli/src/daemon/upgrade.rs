@@ -135,9 +135,13 @@ pub(crate) fn spawn_activation_successor(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(runtime_gc_root) = successor.runtime_gc_root {
-        cmd.env("AH_RUNTIME_GC_ROOT", runtime_gc_root);
-    }
+    // The pin is the activation's: without one the successor has none, rather
+    // than the GC root of whatever build ran the activation (its launcher
+    // exports its own, `nix/lib/agent-harbor-wrapper.nix`).
+    match successor.runtime_gc_root {
+        Some(runtime_gc_root) => cmd.env("AH_RUNTIME_GC_ROOT", runtime_gc_root),
+        None => cmd.env_remove("AH_RUNTIME_GC_ROOT"),
+    };
     // The installed-version id names the payload in the activation store's
     // live references (`AH_RUNTIME_VERSION`, `AH_RUNNER_VERSION`). It is not
     // the daemon's payload identity: the successor computes that for its own
@@ -146,6 +150,12 @@ pub(crate) fn spawn_activation_successor(
     // coordinator may run where a parent daemon's stamp is in the
     // environment.
     cmd.env_remove("AH_DAEMON_PAYLOAD_VERSION");
+    // A daemon starts outside any session the activation runs in: without
+    // its command-trace shim, session markers or agent file. For the rollback
+    // below, which starts the older build, this is what keeps it from
+    // inheriting both builds' shims (specs/Live-Upgrades.md § Running an
+    // older build).
+    ah_core::session_shim_environment::remove_session_shim_environment(&mut cmd);
     // `AH_BIN` names the executable the successor identifies itself by and
     // launches sessions with (`identity_executable`). Inherited, it would be
     // the coordinator's, which may be another generation (an activation run

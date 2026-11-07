@@ -1039,6 +1039,20 @@ export interface Session {
    */
   reconnecting?: boolean | undefined;
   /**
+   * The session is `running`, and its runner (the process that owns the
+   * agent's terminal) is on an older Agent Harbor build than the one installed
+   * on its host. Information only: the runner moves to the installed build when
+   * its agent next restarts. Shown as `runner behind`. Absent otherwise.
+   */
+  runner_behind?: boolean | undefined;
+  /**
+   * The session is `running`, and a new launch of its agent would run another
+   * executable than the one it runs: an agent upgrade is pending. The new
+   * version is not carried; shown as `pending agent <reported version>→?`.
+   * Absent otherwise.
+   */
+  agent_upgrade_pending?: boolean | undefined;
+  /**
    * The one-line label the operator gave the launch (`ah --description`,
    * specs/CLI/session.md), the name the hub knows the session by. Absent when
    * none was given.

@@ -130,7 +130,10 @@ disclaimer that CLIProxyAPI lacks.
 - `cloaking`: row 9, off by default, with the disclaimer (Q3); its scope
   is ACS-M3's.
 - `answer_auth`: rows 4 and 5, for the logins the proxy holds or answers.
-- Row 10 waits for the decision in § Findings 1. Rows 2, 6, 11 and 12 stay
+- Row 10: decided by Q6 of Credential-Switching.md (2026-11-05), the
+  base-URL proxy forwards the agent's headers and replaces only the
+  credential; implemented 2026-11-06 with row 9's cloaking opt-in
+  (Credential-Switching.md § Configuration flags (ACS-M2)). Rows 2, 6, 11 and 12 stay
   outside these flags: row 2 serves Claude Code's own shape, row 6 is the
   approved M1′, row 11 is a probe behind its own options, and row 12
   changes no identity.

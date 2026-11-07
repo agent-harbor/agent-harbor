@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: nixos-ci-bare-003 runs M1..M7 and M9 in order; M8 waits for m1; M10 (leader key) waits for the operator's decision.
-  :last_updated: 2026-11-05
-  :current_milestone: M1
+  :next_steps: M1 is reviewed and landed on agents. Next on nixos-ci-bare-003: M2, then M3, M4, M5, M6, M7, M9; m1 runs only M8. M10 (leader key) waits for the operator's decision.
+  :last_updated: 2026-11-06
+  :current_milestone: M2
   :executive_summary: Proposed: clean up the live recorder's status row (snapshot-aware changes segment, no scroll position, true and clickable N% ctx, no switch affordance, agent-matched gutter, a shift-free leader), feed per-request provider usage to the live view in every proxy mode, and add a session cost meter aggregated across resets, a subscription plan-cost oracle, a context breakdown, and an account runway with rotate-now.
   :END:
 
@@ -63,22 +63,30 @@
 
 ** M1: Status-bar cleanup (SVSB-AREQ1, 2, 4, 5)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :END:
 
 *** Deliverables
-    - [ ] The changes segment and the recorded-changes command depend on the session's snapshot mode, not on the count.
-    - [ ] The scroll-position indicator is removed from the status row and from SpinePlan's degradation steps.
-    - [ ] The native live recorder shows no switch affordance; leader F4 and the palette still switch.
-    - [ ] A per-agent status-row inset table (Claude Code 2, default 1) drives both gutters.
-    - [ ] The leader key and its caption stay as they are (LRK-AREQ2 is deferred to M10).
-    - [ ] Layout, segment order and drop order of Session-Viewer-Status-Bar.md § Layout and § When the row is too narrow; code comments that cite ah-agent-record.md § Status Bar Indicators or Agent-Activity-TUI-PRD.md § Footer cite the new spec.
+    - [X] The changes segment and the recorded-changes command depend on the session's snapshot mode, not on the count.
+    - [X] The scroll-position indicator is removed from the status row and from SpinePlan's degradation steps.
+    - [X] The native live recorder shows no switch affordance; leader F4 and the palette still switch.
+    - [X] A per-agent status-row inset table (Claude Code 2, default 1) drives both gutters.
+    - [X] The leader key and its caption stay as they are (LRK-AREQ2 is deferred to M10).
+    - [X] Layout, segment order and drop order of Session-Viewer-Status-Bar.md § Layout and § When the row is too narrow; code comments that cite ah-agent-record.md § Status Bar Indicators or Agent-Activity-TUI-PRD.md § Footer cite the new spec.
+
+    Notes for the reviewer:
+    - The renderer (=crates/ah-tui/src/view/status_bar.rs=) lays out a =StatusRow= of named widgets in template order with the spec's narrowing steps; =SpinePlan= and =RightDock= are gone.
+    - The snapshot mode reaches the live recorder from its =--fs-snapshots=, the post-record viewer from the recorder's arguments, and =ah session view= from =snapshotsDisabled= of =GET /api/v1/sessions/{id}/fs-snapshots=. =ah session attach= asks the same endpoint in the background (the fleet server or this machine's running daemon; the attach never waits for it), and its palette omits recorded changes without snapshots (=attach_chrome::tests::palette_rows_offer_recorded_changes_only_with_snapshots=, which fails with the old fixed =recorded_changes: true=). A session whose mode is unknown counts as taking snapshots.
+    - The context figure still reads =Context: N%=; its =N% ctx= label is SVSB-AREQ3 (M3). The cost, spending-rate, runway and shared widgets of the default templates come with M5 and M7.
+    - The Agent Activity view's row now spans the screen width, so its gutter is 1 (it was 2: the view's content margin plus the row's own); its 600-odd snapshots moved by one column.
+    - Spec amendment: Session-Viewer-Status-Bar.md § Layout now says the spacer is at least two columns wide.
 
 *** Verification
     - test_name: just test-rust-package ah-tui
+      file: crates/ah-tui/tests/status_row_layout.rs
       description: Render tests at 80, 120 and 202 columns for snapshots on and off, Claude Code and another agent, asserting exact rows, gutters and the drop order.
-      status: pending
+      status: passing (reviewed 2026-11-06: status_row_layout 6/6 and view::status_bar 7/7; the negative control fails 5 of the 6. Package run: 2341 tests, 2317 passed, 22 failed, 2 timed out. 22 of those 24 also fail on the base commit 514d9fa55; the other 2, forced_recorded_stop_signals_only_supervisor and snapshot_indicator_cursor_tui, pass when rerun. The ah-cli binaries that drive attach and session view fail only where the base fails too: 3 session_attach_placement_m6 zellij tests, and 6 live_upgrades_m3 tests, see issues/2026-11-06-live-upgrades-m3-fails-when-the-debug-command-trace-shim-logs-into-the-agents-terminal.org)
       vacuity_guard: The tests assert the absence of "changes recorded", "↕" and "Switch to AH TUI" in the native live row, and their presence where the spec keeps them.
       negative_control: Reverting the gutter table to 1 for Claude Code fails the 202-column assertion.
 

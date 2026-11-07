@@ -3,19 +3,24 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  *
  * Passkey (WebAuthn) sign-in and enrolment of the OSS single-user hub
- * (`specs/Self-Hosted-Fleet.md` §3.9, step 2b). The ceremony lives in
- * `~/lib/passkey-sign-in`; this page offers it.
+ * (`specs/Self-Hosted-Fleet.md` §3.9, step 2b), drawn by the shared
+ * `PasskeySignInView` on `SignInShell` (`specs/WebUI-PRD.md`, WSIGN-AREQ2). The
+ * ceremony lives in `~/lib/passkey-sign-in`; this route owns the page's state.
  *
- * Sign-in needs no session. Enrolment needs a WebUI session, so a browser that
- * has not signed in gets the hub's refusal, and the page says to sign in first.
- * A passkey is offered only on an `https` origin or on localhost, because a
- * browser runs WebAuthn only in a secure context.
+ * Sign-in needs no session, and offers "Keep me signed in" (unchecked on every
+ * visit, sent only when checked, WSIGN-AREQ4). Enrolment needs a WebUI session,
+ * so a browser that has not signed in gets the hub's refusal, and the page says
+ * to sign in first. A passkey is offered only on an `https` origin or on
+ * localhost, because a browser runs WebAuthn only in a secure context.
  */
 
-import { createSignal, onMount, Show } from 'solid-js';
+import { createSignal, onMount } from 'solid-js';
 import { Title } from '@solidjs/meta';
-import { A, useSearchParams } from '@solidjs/router';
+import { useSearchParams } from '@solidjs/router';
+import { PasskeySignInView } from '@agent-harbor/webui-shared/components/sign-in/index';
+import type { SignInNotice } from '@agent-harbor/webui-shared/components/sign-in/index';
 import { resolvePostLoginTarget } from '~/lib/auth-redirect';
+import { createThrottleWait } from '~/lib/countdown';
 import {
   enrolPasskey,
   fetchSignInMethods,
@@ -25,44 +30,53 @@ import {
 } from '~/lib/passkey-sign-in';
 import type { SignInMethods } from '~/lib/passkey-sign-in';
 
+const UNREACHABLE_MESSAGE = 'The hub could not be reached. Try again.';
+
 function PasskeyForm() {
   const [searchParams] = useSearchParams();
   const [methods, setMethods] = createSignal<SignInMethods | null>(null);
-  const [message, setMessage] = createSignal<string | null>(null);
+  const [message, setMessage] = createSignal<SignInNotice | null>(null);
   const [busy, setBusy] = createSignal(false);
   const [nickname, setNickname] = createSignal('');
+  const [keepSignedIn, setKeepSignedIn] = createSignal(false);
   const secure = () => passkeyContextAllows(new URL(window.location.href), window.isSecureContext);
+  const wait = createThrottleWait(() => setMessage(null));
 
   onMount(() => {
     fetchSignInMethods()
       .then(setMethods)
-      .catch(() => setMessage('The hub could not be reached. Try again.'));
+      .catch(() => setMessage({ tone: 'error', text: UNREACHABLE_MESSAGE }));
   });
 
   const onSignIn = async () => {
-    if (busy()) {
+    if (busy() || wait.seconds() > 0) {
       return;
     }
     setBusy(true);
     setMessage(null);
     try {
-      const outcome = await signInWithPasskey();
+      const outcome = await signInWithPasskey(undefined, keepSignedIn());
       if (outcome.kind === 'signed-in') {
         // `next` is honoured only for a path on this document.
         const next = typeof searchParams['next'] === 'string' ? searchParams['next'] : undefined;
         window.location.replace(resolvePostLoginTarget('/', next));
         return;
       }
-      setMessage(passkeyMessage(outcome));
+      if (outcome.kind === 'throttled') {
+        wait.start(outcome.retryAfterSeconds);
+      }
+      setMessage({
+        tone: outcome.kind === 'cancelled' ? 'info' : 'error',
+        text: passkeyMessage(outcome),
+      });
     } catch {
-      setMessage('The hub could not be reached. Try again.');
+      setMessage({ tone: 'error', text: UNREACHABLE_MESSAGE });
     } finally {
       setBusy(false);
     }
   };
 
-  const onEnrol = async (event: SubmitEvent) => {
-    event.preventDefault();
+  const onEnrol = async () => {
     if (busy()) {
       return;
     }
@@ -72,83 +86,53 @@ function PasskeyForm() {
       const outcome = await enrolPasskey(nickname().trim() || 'passkey');
       if (outcome.kind === 'enrolled') {
         setNickname('');
-        setMessage('The passkey is added. You can now sign in with it.');
+        setMessage({
+          tone: 'success',
+          text: 'The passkey is added. You can now sign in with it.',
+        });
       } else if (outcome.kind === 'failed' && outcome.status === 401) {
-        setMessage('Sign in with your password first, then add a passkey.');
+        setMessage({
+          tone: 'error',
+          text: 'Sign in with your password first, then add a passkey.',
+        });
       } else if (outcome.kind === 'failed' && outcome.status === 404) {
-        setMessage('Passkeys are not set up on this hub.');
+        setMessage({ tone: 'error', text: 'Passkeys are not set up on this hub.' });
       } else if (outcome.kind === 'refused') {
-        setMessage(outcome.message);
+        setMessage({ tone: 'error', text: outcome.message });
       } else if (outcome.kind === 'cancelled') {
-        setMessage('The passkey prompt was closed. Nothing was added.');
+        setMessage({ tone: 'info', text: 'The passkey prompt was closed. Nothing was added.' });
       } else {
-        setMessage('Adding the passkey failed. Try again.');
+        setMessage({ tone: 'error', text: 'Adding the passkey failed. Try again.' });
       }
     } catch {
-      setMessage('The hub could not be reached. Try again.');
+      setMessage({ tone: 'error', text: UNREACHABLE_MESSAGE });
     } finally {
       setBusy(false);
     }
   };
 
+  // While a throttle wait runs, its message follows the countdown.
+  const shownMessage = (): SignInNotice | null => wait.notice() ?? message();
+
   return (
-    <main class="mx-auto flex max-w-sm flex-col gap-4 p-6">
-      <h1 class="text-xl font-semibold">Sign in with a passkey</h1>
-      <Show when={!secure()}>
-        <p role="alert" class="text-sm">
-          A passkey needs this page to be opened over HTTPS, or on this computer at localhost. Open
-          the hub over HTTPS to use a passkey.
-        </p>
-      </Show>
-      <Show when={methods() && !methods()?.passkey && !methods()?.enrol}>
-        <p class="text-sm">Passkey sign-in is not set up on this hub.</p>
-      </Show>
-      <Show when={methods()?.mode === 'password+passkey'}>
-        <p class="text-sm">
-          This hub requires your password and a passkey.{' '}
-          <A href="/auth/password" class="underline">
-            Sign in with your password
-          </A>
-          , then confirm with your passkey.
-        </p>
-      </Show>
-      <Show when={secure() && methods()?.passkey && methods()?.mode !== 'password+passkey'}>
-        <button type="button" disabled={busy()} onClick={onSignIn} class="rounded border px-3 py-1">
-          Sign in with a passkey
-        </button>
-      </Show>
-      <Show when={secure() && methods()?.enrol}>
-        <form class="flex flex-col gap-3 border-t pt-4" onSubmit={onEnrol}>
-          <h2 class="text-base font-semibold">Add a passkey to this hub</h2>
-          <p class="text-sm">
-            Sign in with your password first. Then add the passkey for this device.
-          </p>
-          <label class="flex flex-col gap-1 text-sm" for="passkey-nickname">
-            Name for this passkey
-            <input
-              id="passkey-nickname"
-              name="nickname"
-              type="text"
-              maxLength={64}
-              disabled={busy()}
-              value={nickname()}
-              onInput={event => setNickname(event.currentTarget.value)}
-              class="rounded border px-2 py-1"
-            />
-          </label>
-          <button type="submit" disabled={busy()} class="rounded border px-3 py-1">
-            Add a passkey
-          </button>
-        </form>
-      </Show>
-      <Show when={message()}>
-        {text => (
-          <p role="alert" class="text-sm">
-            {text()}
-          </p>
-        )}
-      </Show>
-    </main>
+    <PasskeySignInView
+      secure={secure()}
+      methodsKnown={methods() !== null}
+      passkeyOffered={methods()?.passkey === true}
+      enrolOffered={methods()?.enrol === true}
+      bothFactors={methods()?.mode === 'password+passkey'}
+      passwordOffered={methods()?.password === true}
+      keepSignedIn={keepSignedIn()}
+      onKeepSignedInChange={setKeepSignedIn}
+      busy={busy()}
+      waitSeconds={wait.seconds()}
+      message={shownMessage()}
+      nickname={nickname()}
+      onNicknameInput={setNickname}
+      onSignIn={() => void onSignIn()}
+      onEnrol={() => void onEnrol()}
+      passwordHref="/auth/password"
+    />
   );
 }
 

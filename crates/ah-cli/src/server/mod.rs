@@ -273,7 +273,7 @@ impl ServerArgs {
             Some(ServerCommands::CleanupInstalledVersion(args)) => args.run().await,
             Some(ServerCommands::ActivateRoot(args)) => args.run().await,
             Some(ServerCommands::Footprint(args)) => args.run().await,
-            Some(ServerCommands::SetPassword(args)) => args.run(),
+            Some(ServerCommands::SetPassword(args)) => args.run(config).await,
             // Backwards-compatible flat form `ah server <access-point-flags>`:
             // identical to `ah server start <flags>`, so apply the same
             // SC2 unified-server defaults.

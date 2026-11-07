@@ -1,0 +1,20 @@
+# Copyright 2026 Schelling Point Labs Inc
+# SPDX-License-Identifier: AGPL-3.0-only
+#
+# Provenance of the pinned Metacraft branching-policy snapshot that the
+# agents-branch-workflow practice is tested against. Written by
+# `just refresh-branching-policy-snapshot`; do not edit by hand.
+
+repository = "https://github.com/metacraft-labs/metacraft-dev-guidelines"
+branch = "latest"
+commit = "ce6dab1901a2ccd16c732ed4bbc521da7ad482bd"
+
+[[files]]
+path = "branching-policy.md"
+source = "policies/branching-policy.md"
+sha256 = "14b0d4a82d6ab7c554d0c737d603348d1348c8db49928df1d659498ec070cb26"
+
+[[files]]
+path = "how-to-promote-agents-to-dev.md"
+source = "policies/how-to-promote-agents-to-dev.md"
+sha256 = "39bcaa1e7744f42da70057b46080a00440d01c2ca932b7d428eee0b614c6c89c"

@@ -25,7 +25,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use axum::{
     Json,
     extract::{ConnectInfo, State},
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD as B64};
@@ -38,7 +38,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
 use crate::data_access::step_up::write_private_json;
-use crate::data_auth::web_session_set_cookie;
 use crate::handlers::api_key_session::error as json_error;
 use crate::state::AppState;
 use crate::webui_password::SignInAttempt;
@@ -344,10 +343,12 @@ impl PasskeyStore {
 
 /// Random single-use values in memory: challenges and sign-in tickets. Each has
 /// a purpose, so a value issued for one purpose is refused for another, and an
-/// expiry. Redeeming removes the value whether or not it is accepted.
+/// expiry. Redeeming removes the value whether or not it is accepted. A
+/// sign-in ticket also carries the "Keep me signed in" choice made on the
+/// password step, so the passkey step uses that choice (WSIGN-AREQ4).
 #[derive(Debug, Default)]
 pub struct SingleUseBook {
-    entries: Mutex<HashMap<Vec<u8>, (Purpose, Instant)>>,
+    entries: Mutex<HashMap<Vec<u8>, (Purpose, Instant, bool)>>,
 }
 
 /// What a single-use value was issued for.
@@ -364,11 +365,29 @@ pub enum Purpose {
 impl SingleUseBook {
     /// Issue a new random value for `purpose`, valid for [`CHALLENGE_TTL`].
     pub fn issue(&self, purpose: Purpose, now: Instant) -> Result<Vec<u8>, PasskeyError> {
+        self.issue_carrying(purpose, false, now)
+    }
+
+    /// Issue a sign-in ticket that carries `keep_signed_in`.
+    pub fn issue_ticket(
+        &self,
+        keep_signed_in: bool,
+        now: Instant,
+    ) -> Result<Vec<u8>, PasskeyError> {
+        self.issue_carrying(Purpose::Ticket, keep_signed_in, now)
+    }
+
+    fn issue_carrying(
+        &self,
+        purpose: Purpose,
+        keep_signed_in: bool,
+        now: Instant,
+    ) -> Result<Vec<u8>, PasskeyError> {
         let mut entries = self
             .entries
             .lock()
             .map_err(|_| PasskeyError::Store("the challenge book is poisoned".to_string()))?;
-        entries.retain(|_, (_, expires)| *expires > now);
+        entries.retain(|_, (_, expires, _)| *expires > now);
         if entries.len() >= MAX_OUTSTANDING {
             return Err(PasskeyError::Store(
                 "too many outstanding challenges".to_string(),
@@ -376,19 +395,31 @@ impl SingleUseBook {
         }
         let mut value = vec![0u8; 32];
         rand::rngs::OsRng.fill_bytes(&mut value);
-        entries.insert(value.clone(), (purpose, now + CHALLENGE_TTL));
+        entries.insert(
+            value.clone(),
+            (purpose, now + CHALLENGE_TTL, keep_signed_in),
+        );
         Ok(value)
     }
 
     /// Redeem `value` for `purpose`. It is removed in every case; `true` only
     /// when it was issued for `purpose` and has not expired.
     pub fn redeem(&self, value: &[u8], purpose: Purpose, now: Instant) -> bool {
-        let Ok(mut entries) = self.entries.lock() else {
-            return false;
-        };
+        self.redeem_carrying(value, purpose, now).is_some()
+    }
+
+    /// Redeem a sign-in ticket: `Some(keep_signed_in)` when it is valid.
+    pub fn redeem_ticket(&self, value: &[u8], now: Instant) -> Option<bool> {
+        self.redeem_carrying(value, Purpose::Ticket, now)
+    }
+
+    fn redeem_carrying(&self, value: &[u8], purpose: Purpose, now: Instant) -> Option<bool> {
+        let mut entries = self.entries.lock().ok()?;
         match entries.remove(value) {
-            Some((issued_for, expires)) => issued_for == purpose && expires > now,
-            None => false,
+            Some((issued_for, expires, keep)) if issued_for == purpose && expires > now => {
+                Some(keep)
+            }
+            _ => None,
         }
     }
 }
@@ -649,11 +680,18 @@ fn now_unix() -> u64 {
         .unwrap_or_default()
 }
 
-/// `GET /api/v1/auth/webui/sign-in`: which sign-in methods the hub offers. It
-/// names no state of the hub beyond the mode and whether passkeys are on.
+/// `GET /api/v1/auth/webui/sign-in`: which sign-in methods the hub offers, and
+/// whether its WebUI requires a sign-in at all (`required`: a single-user
+/// server with REST authentication, WebUI-PRD WSIGN-AREQ1). It names no state
+/// of the hub beyond the mode, whether passkeys are on, and that.
 pub async fn sign_in_methods(State(state): State<AppState>) -> Response {
     let sign_in = state.ui_auth.passkey_sign_in();
+    let required = matches!(
+        state.config.deployment_mode,
+        crate::config::DeploymentMode::SingleUser
+    ) && crate::auth::AuthConfig::from_server_config(&state.config).requires_auth();
     Json(serde_json::json!({
+        "required": required,
         "mode": sign_in.config.mode.as_str(),
         "password": sign_in.config.mode.offers_password(),
         "passkey": sign_in.config.passkey_offered(),
@@ -724,6 +762,10 @@ pub struct PasskeySignInRequest {
     #[serde(default)]
     ticket: Option<String>,
     credential: AssertionCredential,
+    /// "Keep me signed in" (WSIGN-AREQ4). Ignored with a ticket, which
+    /// carries the choice made on the password step.
+    #[serde(default, rename = "keepSignedIn")]
+    keep_signed_in: bool,
 }
 
 /// The `credential` of a sign-in or a registration, as the browser serializes
@@ -743,7 +785,16 @@ pub async fn sign_in(
     headers: HeaderMap,
     Json(request): Json<PasskeySignInRequest>,
 ) -> Response {
+    use crate::webui_session::{SignInMethod, SignInOutcome, request_origin};
+    let origin = request_origin(
+        peer.map(|ConnectInfo(addr)| addr.ip()),
+        &headers,
+        &state.ui_auth.web_sessions().config().trusted_proxies,
+    );
+    let events = state.ui_auth.sign_in_events();
+    let record = |outcome| events.record(SignInMethod::Passkey, outcome, &origin);
     if !crate::webui_password::sign_in_fetch_is_allowed(&headers) {
+        record(SignInOutcome::CrossSite);
         return json_error(
             StatusCode::FORBIDDEN,
             "cross_site_sign_in",
@@ -751,77 +802,73 @@ pub async fn sign_in(
         );
     }
     let sign_in = state.ui_auth.passkey_sign_in();
-    if !sign_in.config.passkey_offered() {
-        return not_offered();
-    }
-    let Some(rp) = sign_in.config.relying_party.clone() else {
+    let Some(rp) = sign_in
+        .config
+        .relying_party
+        .clone()
+        .filter(|_| sign_in.config.passkey_offered())
+    else {
+        record(SignInOutcome::NotOffered);
         return not_offered();
     };
-    let address = peer.map(|ConnectInfo(addr)| addr.ip());
-    let attempt = match state.ui_auth.password_sign_in().throttle.begin(address, Instant::now()) {
-        Ok(attempt) => attempt,
-        Err(wait) => return crate::webui_password::throttled(wait),
-    };
+    let attempt =
+        match state.ui_auth.password_sign_in().throttle.begin(origin.client, Instant::now()) {
+            Ok(attempt) => attempt,
+            Err(wait) => {
+                record(SignInOutcome::Throttled {
+                    retry_after_s: crate::webui_password::retry_after_secs(wait),
+                });
+                return crate::webui_password::throttled(wait);
+            }
+        };
     let now = Instant::now();
+    let generation = state.ui_auth.web_sessions().generation();
+    let mut keep_signed_in = request.keep_signed_in;
     if sign_in.config.mode.needs_ticket() {
-        let ticket_ok = request
+        let carried = request
             .ticket
             .as_deref()
             .and_then(|ticket| unb64("ticket", ticket).ok())
-            .is_some_and(|ticket| sign_in.book.redeem(&ticket, Purpose::Ticket, now));
-        if !ticket_ok {
-            return fail_sign_in(attempt, now, address, &PasskeyError::UnknownChallenge);
+            .and_then(|ticket| sign_in.book.redeem_ticket(&ticket, now));
+        match carried {
+            Some(keep) => keep_signed_in = keep,
+            None => {
+                record(SignInOutcome::WrongPasskey);
+                return fail_sign_in(attempt, now, &PasskeyError::UnknownChallenge);
+            }
         }
     }
-    match finish_sign_in(&state, &rp, &request.credential, now) {
-        Ok(()) => {}
-        Err(error) => return fail_sign_in(attempt, now, address, &error),
+    if let Err(error) = finish_sign_in(&state, &rp, &request.credential, now) {
+        record(SignInOutcome::WrongPasskey);
+        return fail_sign_in(attempt, now, &error);
     }
-    let secret = match state.ui_auth.open_password_session() {
-        Ok(secret) => secret,
-        Err(error) => return error.into_response(),
-    };
-    attempt.succeeded();
-    let cookie = match web_session_set_cookie(&secret) {
-        Ok(cookie) => cookie,
-        Err(error) => return error.into_response(),
-    };
-    tracing::info!(
-        target: "ah_audit",
-        event = "webui_passkey_signed_in",
-        client = ?address.map(|a| a.to_string()),
-        "a WebUI signed in with a passkey"
-    );
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    let headers = response.headers_mut();
-    headers.insert(header::SET_COOKIE, cookie);
-    headers.insert(
-        header::CACHE_CONTROL,
-        "no-store".parse().expect("static header"),
-    );
-    headers.insert(
-        header::REFERRER_POLICY,
-        "no-referrer".parse().expect("static header"),
-    );
-    response
+    match crate::webui_session::signed_in_response(
+        &state.ui_auth,
+        crate::webui_session::WebSessionMethod::Passkey,
+        keep_signed_in,
+        &origin,
+        generation,
+    )
+    .await
+    {
+        Ok(response) => {
+            attempt.succeeded();
+            record(SignInOutcome::SignedIn);
+            response
+        }
+        Err(error) => {
+            record(SignInOutcome::Error);
+            error.into_response()
+        }
+    }
 }
 
-/// Record a failed passkey sign-in: the address waits, the audit log names the
-/// refusal (never the response bytes), and the client gets the generic `401`.
-fn fail_sign_in(
-    attempt: SignInAttempt<'_>,
-    now: Instant,
-    address: Option<std::net::IpAddr>,
-    error: &PasskeyError,
-) -> Response {
+/// Settle a failed passkey sign-in: the address waits, the reason goes to the
+/// debug log (never the response bytes; the outcome line is the caller's), and
+/// the client gets the generic `401`.
+fn fail_sign_in(attempt: SignInAttempt<'_>, now: Instant, error: &PasskeyError) -> Response {
     attempt.failed(now);
-    tracing::warn!(
-        target: "ah_audit",
-        event = "webui_passkey_refused",
-        client = ?address.map(|a| a.to_string()),
-        reason = %error,
-        "refused a WebUI passkey sign-in"
-    );
+    tracing::debug!(reason = %error, "refused a WebUI passkey sign-in");
     refused()
 }
 

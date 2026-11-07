@@ -190,6 +190,11 @@ OPTIONS
   --page <N>                  Select a 1-based result page (default: 1)
   --per-page <N>              Sessions per page (default: 50)
   --all                       Request the full unbounded session list
+  --runner-behind             Only running sessions whose runner is on an older
+                              Agent Harbor build (Live-Upgrades.md § Display)
+  --upgrade-pending           Only running sessions with an agent upgrade pending
+                              (Live-Upgrades.md § Display)
+                              (with --runner-behind: only those marked both)
   --workspace <...>           Filter by workspace
   --repo <...>                Filter by repository
   --server <NAME|URL>         Target server (catalog name or URL); wins over --remote-server
@@ -217,8 +222,10 @@ SESSION IDENTIFIERS:
   complete REST response.
 - In single-user local daemon mode, `ah session list` also includes
   foreground launcher sessions that have durable daemon event recordings.
-- Each row is the session's short id and status, then, when known, the
-  agent's reported outcome, whether it awaits input, `host: <name>` when the
+- Each row is the session's short id and status, then, when known,
+  `reconnecting`, the agent's reported outcome, whether it awaits input,
+  the `UPGRADE` state (`pending agent 2.1.312→?`, `runner behind`;
+  Live-Upgrades.md § Display), `host: <name>` when the
   session names the machine it runs on, and the session's `--description`;
   `--json` carries them as `workspace.host` and `description`.
 - **Sub-sessions fold under their parent.** A session whose parent
@@ -1810,7 +1817,7 @@ capture that fails is reported, as before, to the requests that were waiting
 for it; the next request starts a new one. Through a server the
 origin's `503 inspection_in_progress` is relayed as it is, `Retry-After`
 included, so the answer is the same through the server as on the host and is
-never `origin_no_answer` while the machine is still capturing.
+never `origin_no_answer` while the machine is still capturing. A relayed read of the panels the hub shows (the diff, participants, snapshot list, file list, file metadata and per-file diff) waits for no capture at all: a running capture refuses it at once with the same `503 inspection_in_progress`, so the hub never gives up on a machine that is busy capturing (PLB-AREQ7).
 
 `ah session files`, `file` and `diff` do not retry on their own: the answer
 deadline already bounds how long one invocation waits, and a caller that wants

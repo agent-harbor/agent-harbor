@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: M4 browser test against a real daemon, adversarial review, push to agents; then webui-qa re-tests on the real hub. TDP-AREQ1 wires onWarmSession when its warm-item cache lands.
-  :last_updated: 2026-11-05
-  :current_milestone: M4
+  :next_steps: M5 (TLINK-AREQ9, R32 handles) passes its unit tests against the contract agreed with hub-session-identity; it links once the hub serves Session.handle and GET /sessions/{handle}. Then webui-qa re-tests on the real hub. TDP-AREQ1 wires onWarmSession when its warm-item cache lands.
+  :last_updated: 2026-11-06
+  :current_milestone: M5
   :END:
 
 * Introduction
@@ -159,6 +159,73 @@
     - Passed on the merged tree (13.5 s). An earlier run failed at the switch on a page crash, resolved upstream by the page split (issues/2026-11-05-task-page-crashes-after-client-side-switch-between-live-sessions.org).
     - The test follows changed files: an unchanged file cannot open read-only (issues/2026-11-05-session-file-content-refuses-unchanged-files.org).
     - webui-qa re-tests on the real hub after the push.
+
+** M5: Session handles (TLINK-AREQ9, operator request R32)
+   :PROPERTIES:
+   :status: completed
+   :depends_on: M4
+   :END:
+
+   The handle (=<host>:<name>=, the tmux host:window slug) is the
+   hub-session-identity work's; the contract was agreed with it on 2026-11-06:
+   =Session.handle=, =GET /sessions/{handle}= with =404= unknown and =409=
+   =ambiguous_handle=, host compared case-insensitively, name exactly.
+
+*** Deliverables
+    - [x] terminal-link-tokens.ts: session-handle tokens (shape and bounds of TLINK-AREQ9)
+    - [x] session-link-directory.ts: handle entries, resolveHandle (listed handle, host:description fallback, ask the hub only for a known host)
+    - [x] terminal-smart-links.ts and terminal-link-rest.ts: handle resolution before names, hub lookup by handle with 404 and 409 as answers
+    - [x] rest-client: Session.handle; the directory store reads it
+
+*** Verification
+    - test_name: tlink_areq9_fleet_output_handles_are_tokens
+      description: Handles quoted in real fleet output (milestone coordination lines, manager relays, tmux window lists) are session-handle tokens with their whole extent
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq9_handle_near_misses_are_not_tokens
+      description: localhost:3000, Cargo.toml:12, user@host:path, host:dir/file, a:b:c, URLs and C:\ paths are not handles
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq9_directory_resolves_handles
+      description: Listed handle matches (host case-insensitive, name exact); host:description fallback for rows without one; a duplicated handle and the viewed session do not link; an unknown name on a known host asks the hub; an unknown host is none
+      status: passing
+      file: webui/shared/src/lib/session-link-directory.test.ts
+    - test_name: tlink_areq9_handle_links_switch_sessions
+      description: A listed handle links to its session over its whole extent, ahead of the bare name inside it; a hub answer links only when its handle is the token; 404 and 409 make no link and are not asked again within the TTL; an unknown host is never asked
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_handle_lookup_answers
+      description: The handle is sent percent-encoded to GET /sessions/{id}; 404 and 409 are answers (null); other errors are failures
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-link-rest.test.ts
+    - test_name: tlink_areq9_handle_shapes_do_not_take_paths_or_ids_away
+      description: (review finding) README.md:Some, Cargo.toml:dependencies and 0f5c77d1:running keep their path and id tokens; handles are recognized beside them
+      status: passing
+      file: webui/shared/src/lib/terminal-link-tokens.test.ts
+    - test_name: tlink_areq9_a_handle_shape_the_hub_does_not_know_takes_nothing_away
+      description: (review finding) On a listed host, a path, a multi-word host:label and a short id keep their links and the hub is not asked
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_hub_lookups_are_capped
+      description: (review finding) At most 4 handles of a row are asked of the hub
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_hub_answers_expire_and_hosts_share_one
+      description: (review finding) A hub answer expires after 60 s; spellings differing in host case share it
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_a_handle_loads_the_directory
+      description: (review finding) A row with a handle loads the session list when none has loaded
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+    - test_name: tlink_areq9_a_name_inside_an_unlisted_handle_is_not_its_link
+      description: (review finding) A window relaunched on another host: the hub's answer links, not the listed session with the same label
+      status: passing
+      file: webui/app/src/lib/__tests__/terminal-smart-links.test.ts
+
+*** Outstanding Tasks
+    - Links appear on the real hub once it serves =handle= in list and single-session responses and percent-decodes the path segment before the handle lookup; the hub side moved to the session-handles session (a draft specs/Session-Handles.md, SH-AREQ1 to SH-AREQ6, ids not final). Cite its AREQ ids from TLINK-AREQ9 once confirmed.
+    - Hosted substrates will spell a handle =<qualifier>/<name>= (project, workspace or organization) and list it with =GET /api/v1/sessions?handle==. The terminal matcher recognizes only the home-fleet =<host>:<name>= form; the =/= form needs its own token rule (it collides with relative paths) and a TLINK amendment when that spec is approved.
 
 ** Review findings (adversarial review, 2026-11-05)
    :PROPERTIES:

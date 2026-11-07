@@ -58,6 +58,16 @@ Notes
   - `tmux split-window -v -c "$PWD" "ah tui --follow ${TASK_ID}"`
 - Alternatively use `send-keys 'cmd' C-m` to simulate Enter. [2]
 
+## Replacing a Pane's Process (Respawn)
+
+`respawn_pane` uses `tmux respawn-pane -k [-c dir] [-e K=V]... -t <pane>
+<command>`: tmux ends the pane's process and runs the command in the same
+pane, which keeps its id, position, size and options (`remain-on-exit`
+included). The directory and the environment are passed as for
+`split-window` (the environment through a launcher script when it does not
+fit tmux's command buffer). A crashed viewer reopens this way
+([Live-Upgrades.md § Restart in place](../Live-Upgrades.md#restart-in-place)).
+
 ## Scripting Interactive Answers (Send Keys)
 
 - Use `send-keys -t <target-pane> 'y' C-m` to confirm prompts, or named keys like `Escape`, `C-c`. [2]

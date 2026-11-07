@@ -1,0 +1,60 @@
+#+TITLE: An ah <agent> launch spends seconds to minutes opening the notification store while daemon.sqlite is contended
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: high-mem-server, fleet pin 6zr8x8g9 (ah 0.6.16), =ah claude ... -- --version= probes
+  :area: crates/ah-cli/src/session_progress.rs (opening the notification store at launch), crates/ah-notification-routing (migration lock), crates/ah-local-db
+  :related: [[file:2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced.org][2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced]]
+  :END:
+
+* Observed
+
+  The fleet's main manager reported two =ai --ah-lite claude --resume <id>= launches
+  on high-mem-server at about 01:40Z on 2026-11-07 that hung for over a minute
+  without starting claude, while =ai --no-ah claude --resume= started at once. Those
+  launches never reached the remote LLM proxy (its log has no request from the
+  device in 01:36-01:47Z), and wrote no request-capture directory.
+
+  Probes of the same launch path (=RUST_LOG=debug ah --log-file ... claude
+  --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host
+  -- --version=, in a fresh Git directory) took 12 s to 31 s at 01:59-02:02Z, and
+  one at 01:52Z took about 165 s before its capture session was opened. In the
+  31 s probe, the time before the recorder started went to the device's own
+  =~/.local/share/agent-harbor/daemon.sqlite=:
+
+  #+begin_example
+  01:59:09.045  PRAGMA journal_mode = WAL (notification store)
+  01:59:14.053  WARN ah_cli::session_progress: could not open the notification store; publishing no notifications: ... (code: 5) database is locked
+  01:59:19.059  WARN sqlx::query: slow statement ... INSERT INTO ah_notification_migration_lock (id) ...
+  01:59:19.083  WARN ah_cli::session_progress: could not open the notification store; ... database is locked
+  01:59:24.089  WARN sqlx::query: slow statement ... INSERT INTO ah_notification_migration_lock (id) ...
+  01:59:31.745  session_git: capturing the session's Git baseline
+  #+end_example
+
+  About 22 s of 31 s passed before the agent started, at least 10 s of it in two
+  5-second busy timeouts that end in giving up. =fuser= showed eight long-running
+  =ah claude= / =.ah-wrapped= processes of four different builds holding the
+  database, and from 01:48Z the daemon itself logged =database is locked= every
+  few seconds (operations worker, auto-approval reaper, delivery projection).
+
+* Expected
+
+  Opening the notification store is optional for a launch (it already proceeds
+  without it), so it should not delay the agent's start by more than a bounded,
+  small amount, and a contended database should not add tens of seconds or
+  minutes to a launch. The 2026-11-03 issue covers the related daemon-replacement
+  hang; this one occurs with no daemon replacement in the window.
+
+* Evidence
+
+  Probe logs on high-mem-server: =/tmp/proxy-probe/ah.log= (last probe only; the
+  earlier ones were overwritten). Remote proxy journal on macbook-2012 (unit
+  =agent-harbor-llm-proxy=), read-only.
+
+* Suggested direction
+
+  Open the notification store off the launch's critical path (in the background,
+  publishing once it is open), and find which of the long-running sessions holds
+  the write lock for seconds at a time.

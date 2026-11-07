@@ -23,6 +23,8 @@ import { MemoryRouter, Route, createMemoryHistory, useParams } from '@solidjs/ro
 import { Suspense, createSignal } from 'solid-js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { createSessionListStore } from '../../state/session-list-store';
+import type { ChatHistorySessionItemDto } from '../task-details/history-types';
 import { InboxContext, type InboxContextValue } from '../../contexts/InboxContext';
 import TaskDetailsRoute from '../../routes/(app)/tasks/[id]';
 import { StorybookProviders } from '../../stories/MockProviders';
@@ -71,6 +73,7 @@ function stubInbox(
   return {
     items: () => [],
     current: () => null,
+    degraded: () => [],
     itemFor: () => null,
     position: () => null,
     arrivedByNavigation: () => false,
@@ -95,17 +98,15 @@ async function renderRoute(options: { q?: string } = {}) {
   const navigated: string[] = [];
   const shows: string[] = [];
   const { services: counted, calls } = countedServices(navigated);
-  // The sessions list store is app-wide: record every read any page asks of it.
+  // The sessions list store is app-wide: record every READ it makes of the hub (not every
+  // request for one: a fresh list is not read again).
   const listReads: Array<Record<string, unknown>> = [];
   const services: TaskDetailsServices = {
     ...counted,
-    sessionList: {
-      ...counted.sessionList,
-      refresh: (params, ...rest) => {
-        listReads.push({ ...(params as Record<string, unknown>) });
-        return counted.sessionList.refresh(params, ...rest);
-      },
-    },
+    sessionList: createSessionListStore<ChatHistorySessionItemDto>(async params => {
+      listReads.push({ ...params });
+      return { ok: true, items: [] };
+    }),
   };
   const [nextId, setNextId] = createSignal<string | null>(NEXT);
   const [prevId, setPrevId] = createSignal<string | null>(null);
@@ -184,6 +185,18 @@ describe('task details: the next item is warm', () => {
     expect(listReads.at(-1)).toMatchObject({ q: expect.stringContaining('oauth') });
     for (const read of listReads)
       expect(read).toMatchObject({ q: expect.stringContaining('oauth') });
+  });
+
+  it('plb_history_budget_pressing_next_makes_no_further_history_read', async () => {
+    const { history, listReads, pressNext } = await renderRoute();
+    await waitFor(() => expect(listReads.length).toBeGreaterThan(0));
+    const before = listReads.length;
+    pressNext();
+    history.set({ value: `/tasks/${NEXT}` });
+    await waitFor(() => expect(item(NEXT).hasAttribute('hidden')).toBe(false));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    // The list was read when the first page opened; Next shows another page of the same list.
+    expect(listReads.length).toBe(before);
   });
 
   it('tdp_areq1_choosing_next_only_flips_visibility_and_builds_and_requests_nothing', async () => {

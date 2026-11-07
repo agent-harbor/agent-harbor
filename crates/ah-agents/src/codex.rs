@@ -1097,7 +1097,7 @@ pub struct CodexAgent {
 
 impl CodexAgent {
     pub fn new() -> Self {
-        let resolved = binary_resolver::resolve_preferred_binary("codex", "AH_CODEX_BINARY");
+        let resolved = binary_resolver::resolve_agent_binary(ah_domain_types::AgentSoftware::Codex);
         match resolved.source {
             ResolvedBinarySource::EnvOverride | ResolvedBinarySource::UserPreferred => {
                 info!(binary = %resolved.path, source = ?resolved.source, "Using Codex CLI binary");

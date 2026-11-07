@@ -36,10 +36,22 @@ afterEach(() => cleanup());
 const ids = Array.from({ length: 12 }, (_, index) => `item-${index}`);
 
 /** Renders the route; the returned controls move the inbox and the router like the real ones. */
-async function mount(startAt: string, failures?: 'once' | 'always') {
+async function mount(
+  startAt: string,
+  failures?: 'once' | 'always',
+  details: 'loaded' | 'never' = 'loaded',
+) {
   const fixture = defaultTaskDetailsFixture();
   const base = createMockTaskDetailsServices(fixture, []);
   let thrown = 0;
+  // The session's details never arrive: every REST read stays pending, as on a slow hub.
+  if (details === 'never') {
+    for (const key of Object.keys(base.api) as Array<keyof typeof base.api>) {
+      if (typeof base.api[key] === 'function') {
+        (base.api as unknown as Record<string, unknown>)[key] = () => new Promise(() => undefined);
+      }
+    }
+  }
   // A page whose data layer throws while it renders (the operator's crash, whatever its cause).
   const services: typeof base = failures
     ? {
@@ -67,6 +79,7 @@ async function mount(startAt: string, failures?: 'once' | 'always') {
   const inbox = {
     items: () => [],
     current: () => null,
+    degraded: () => [],
     itemFor: () => null,
     position: () => null,
     arrivedByNavigation: () => false,
@@ -230,6 +243,20 @@ describe('task details: swapping warm pages never throws', () => {
     await waitFor(() => expect(screen.getByTestId('task-details-page-failed')).toBeTruthy());
     expect(screen.getByTestId('task-details-page-retry')).toBeTruthy();
     expect(screen.queryByTestId('boundary')).toBeNull();
+    page.done();
+  });
+
+  it('tdp_areq1_next_from_the_home_page_with_session_details_that_have_not_loaded_reads_nothing_undefined', async () => {
+    const page = await mount('/', undefined, 'never');
+    page.setOpening(ids[0]!);
+    page.setNext(ids[1]!);
+    page.go(`/tasks/${ids[0]}`);
+    await waitFor(() => expect(screen.getAllByTestId('warm-item').length).toBeGreaterThan(0));
+    await settle();
+    await settle();
+    expect(page.errors).toEqual([]);
+    expect(screen.queryByTestId('boundary')).toBeNull();
+    expect(screen.queryByTestId('task-details-page-failed')).toBeNull();
     page.done();
   });
 });

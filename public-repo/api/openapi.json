@@ -16321,6 +16321,10 @@
         "type": "object",
         "description": "Event-derived session metadata shared by show, list and REST clients.",
         "properties": {
+          "agent_upgrade_pending": {
+            "type": "boolean",
+            "description": "The session is `running`, and a new launch of its agent would run\nanother executable than the one it runs (usually a newer build): an\nagent upgrade is pending.\nThe new version is not carried (the daemon judges this without\nrunning anything the session recorded); clients show it as `pending\nagent <reported version>→?`. Absent (false) otherwise, when nothing\ntells what the session's agent runs, and from servers that predate it."
+          },
           "awaiting_input": {
             "type": "boolean",
             "description": "Whether the session is waiting for user input."
@@ -16371,7 +16375,7 @@
           },
           "reconnecting": {
             "type": "boolean",
-            "description": "The session is `running`, but the daemon that answered restarted and\nhas not heard from the session's recorder since: the recorder still\nruns and is expected to reconnect (`specs/Live-Upgrades.md` § Display,\nOD-5). Clients show it as `reconnecting`, never as `stopped`. It is a\nfield beside the status rather than a `SessionStatus`, because older\nclients and servers reject a status they do not know. Absent (false)\notherwise, and from servers that predate it."
+            "description": "The session is `running`, but the daemon that answered restarted and\nhas not heard from the session's recorder since: the recorder still\nruns and is expected to reconnect. Clients show it as `reconnecting`,\nnever as `stopped`. It is a field beside the status rather than a\n`SessionStatus`, because older clients and servers reject a status they\ndo not know. Absent (false) otherwise, and from servers that predate\nit."
           },
           "reported_outcome": {
             "type": [
@@ -16379,6 +16383,10 @@
               "null"
             ],
             "description": "The `outcome:` the session's own report states — `done`, `partial`,\n`blocked` or `failed` — once it has settled with one\n(`specs/Sub-Session-Reporting.md` § \"How the result reaches the\nparent\": \"Triage without opening every report\"). The agent's claim,\nvalidated against that closed vocabulary; `ah session report <id>` has\nAgent Harbor's annotations on it."
+          },
+          "runner_behind": {
+            "type": "boolean",
+            "description": "The session is `running`, and its runner (the process that owns the\nagent's terminal) is on an older Agent Harbor build than the one\ninstalled on its host. This is information, not a pending upgrade:\nan Agent Harbor update alone never restarts an agent, so the runner\nmoves to the installed build the next time its agent restarts anyway.\nClients show it as `runner behind`. Absent (false) otherwise, when the\nhost has no installed version to compare with, and from servers that\npredate it."
           }
         }
       },

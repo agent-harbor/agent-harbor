@@ -245,7 +245,7 @@ CARGO_BUILD_AH_REMOTE_SESSION_DAEMON := "-p ah-remote-session-daemon"
 # `account-limits-test-support` (crates/ah-cli/Cargo.toml): the test `ah` is
 # built as `cargo test -p ah-cli` builds it, so its daemon account limits
 # collectors never call a real provider (Account Limits AL25).
-CARGO_BUILD_AH_CLI := "-p ah-cli --features ah-cli/account-limits-test-support"
+CARGO_BUILD_AH_CLI := "-p ah-cli --features ah-cli/account-limits-test-support,ah-cli/attach-tui-seam"
 # The standalone plain Git project materializer and its fault-injecting
 # fixture are spawned by the ah-cli and ah-git-materializer WA2 tests, and the
 # conformance runner of ah-project-materializer by the ah-git-materializer ones.
@@ -2400,6 +2400,19 @@ capture-agent-request-fixtures:
     {{CARGO_DEBUG_ENV}} cargo run -p llm-api-proxy --bin capture-agent-request-fixtures -- \
         --corpus "{{root-dir}}/crates/llm-api-proxy/tests/fixtures/recorded-agent-requests" \
         --out "{{root-dir}}/agent-requests"
+
+# Enabled-Practices EP3: refresh the pinned snapshot of the Metacraft branching
+# policy (fixtures/metacraft-branching-policy/) from a metacraft-dev-guidelines
+# checkout on `latest`, rewriting SOURCE.toml (repository URL, branch, commit,
+# SHA-256 per file). Refuses a dirty or non-`latest` checkout. The
+# agents-branch-workflow practice's agreement test reads only the snapshot, so a
+# refresh is a reviewed change: a policy change fails that test until the
+# practice's fragment follows it (specs/Enabled-Practices.md, "Branching
+# practices").
+[doc('Refresh fixtures/metacraft-branching-policy from a metacraft-dev-guidelines checkout on latest')]
+[positional-arguments]
+refresh-branching-policy-snapshot checkout="../metacraft-dev-guidelines":
+    "{{root-dir}}/scripts/refresh-branching-policy-snapshot.sh" "$1"
 
 # Multi-Version-Agent-Compatibility M5: canonicalise the recorded tool
 # definitions of one specific agent version into

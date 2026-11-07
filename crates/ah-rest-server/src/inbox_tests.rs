@@ -45,6 +45,63 @@ fn status(offset: u64, status: SessionStatus) -> SessionEvent {
     SessionEvent::status(status, at(offset))
 }
 
+/// NI-M3: a `session.activity.state` other than `waiting_on_operator`
+/// releases a park; `waiting_on_operator` and an unreadable payload do not,
+/// and a later park opens a new wait
+/// (`specs/Session-Activity-States.md` § Where the state is computed and how
+/// it travels).
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#where-the-state-is-computed-and-how-it-travels
+#[test]
+fn test_ni_m3_a_published_state_other_than_waiting_on_operator_releases_the_park() {
+    let state = |offset: u64, state: &str| {
+        SessionEvent::session_activity_observation(
+            ah_agent_activity::STATE_EVENT,
+            format!(
+                r#"{{"state":"{state}","source":"claude-task-ledger","since":{}}}"#,
+                at(offset)
+            ),
+            at(offset),
+        )
+    };
+    for released in ["working", "waiting_on_background", "idle", "ended"] {
+        let events = [parked(10), state(11, released)];
+        assert!(WaitFold::of(&events).waiting().is_none(), "{released}");
+        assert!(WaitFold::is_relevant(&events[1]));
+    }
+    let held = [
+        state(9, "waiting_on_operator"),
+        parked(10),
+        state(11, "waiting_on_operator"),
+    ];
+    assert_eq!(
+        WaitFold::of(&held).waiting().map(|w| w.since),
+        Some(time(10))
+    );
+    let garbled = SessionEvent::session_activity_observation(
+        ah_agent_activity::STATE_EVENT,
+        "not json",
+        at(11),
+    );
+    assert!(WaitFold::of(&[parked(10), garbled]).waiting().is_some());
+    // Another observation is not the state.
+    let other = SessionEvent::session_activity_observation(
+        ah_agent_activity::SNAPSHOT_EVENT,
+        r#"{"state":"working"}"#,
+        at(11),
+    );
+    assert!(!WaitFold::is_relevant(&other));
+    assert!(WaitFold::of(&[parked(10), other]).waiting().is_some());
+    // A park after the release is a new wait.
+    let again = [parked(10), state(11, "working"), parked(20)];
+    assert_eq!(
+        WaitFold::of(&again).waiting().map(|w| w.since),
+        Some(time(20))
+    );
+}
+
 /// Each park starts a wait at its time, each release ends it, and a wait
 /// keeps its start while later reports make it more specific.
 ///
