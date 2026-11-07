@@ -578,7 +578,7 @@ async fn a_reverse_stream_closed_at_once_is_reopened_after_a_growing_backoff() {
 /// backoff: a stream that ends after 300 ms is reopened about every 300 ms.
 #[tokio::test(flavor = "current_thread")]
 async fn a_healthy_reverse_stream_that_ends_is_reopened_at_once() {
-    let _log = TestLog::new("channel-healthy-then-ends");
+    let log = TestLog::new("channel-healthy-then-ends");
     let tmp = tempfile::tempdir().unwrap();
     let hub = Hub::start(ChannelBehaviour::ClosesAfter(Duration::from_millis(300))).await;
     let pool = pool_for(Some(hub.url.as_str()));
@@ -605,6 +605,18 @@ async fn a_healthy_reverse_stream_that_ends_is_reopened_at_once() {
     );
     upstream.shutdown();
     pool.shutdown();
+    // Each end is logged at DEBUG as `upstream_reverse_stream_closed` with how
+    // long the stream lived and why it ended (Fleet-Observability.md § 3.2).
+    let closed = log.lines_with(&[
+        "DEBUG",
+        "event=\"upstream_reverse_stream_closed\"",
+        "reason=\"eof\"",
+    ]);
+    assert!(
+        closed.len() >= 2 && closed.iter().all(|line| line.contains("lived_ms=")),
+        "each end is logged with its lifetime and reason; log: {}",
+        log.path.display()
+    );
 }
 
 /// Two catalog entries that name one server (here the same URL under two
