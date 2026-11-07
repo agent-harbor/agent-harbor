@@ -101,7 +101,7 @@ already present.
 When a user invokes `ah` with an interactive user-facing entrypoint:
 
 - `ah` (no subcommand — default `tui` or `webui` entrypoint),
-- `ah tui`, or
+- `ah tui` (without a subcommand), or
 - `ah webui`,
 
 and **all** of the following hold:
@@ -121,7 +121,9 @@ requiring the user to re-run `ah`. If the user cancels the onboarding wizard (`E
 > `ah server`, `ah daemon`, `ah config`, `ah lint`, `ah credentials`, etc.) and any invocation with
 > `--non-interactive`, `--json`, or non-TTY stdio **never** auto-trigger the interactive onboarding
 > wizard, ensuring scripts, CI harnesses, and remote daemon spawns never hang waiting for terminal
-> input.
+> input. The `ah tui` subcommands (`ah tui dashboard`, `ah tui acp-client`) are direct subcommands
+> too: Agent Harbor runs them inside multiplexer panes (an agent launch spawns `ah tui acp-client`),
+> where a wizard would stand in front of the dashboard or agent the user started.
 
 ### Automatic Desktop App & WebUI Trigger
 
