@@ -59,6 +59,7 @@ pub mod policy_decision_log;
 pub mod prompt_snapshots;
 pub mod quarantine;
 pub mod rate_limit_parking;
+pub mod recording_generations;
 pub mod resource_intents;
 pub mod safety_action_store;
 pub mod scheduled_tasks;
@@ -315,6 +316,7 @@ pub use imported_sessions::{
     IMPORT_PARENT_RELATIONS, ImportKey, ImportProvenanceFields, ImportedSessionRecord,
     ImportedSessions, NativeFileState, NewImportedSession,
 };
+pub use recording_generations::RecordingGenerations;
 pub use session_delivery_operations::{
     NewSessionDelivery, SessionDeliveryAuditEvent, SessionDeliveryClaim, SessionDeliveryCompletion,
     SessionDeliveryEvent, SessionDeliveryFinalization, SessionDeliveryOperation,

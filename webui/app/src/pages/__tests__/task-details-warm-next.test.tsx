@@ -73,6 +73,7 @@ function stubInbox(
   return {
     items: () => [],
     current: () => null,
+    degraded: () => [],
     itemFor: () => null,
     position: () => null,
     arrivedByNavigation: () => false,

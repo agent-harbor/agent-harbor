@@ -114,6 +114,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         terminal_config,
         // The mock dashboard has no account limits source: no "Limits" button.
         account_limits: None,
+        // Nor a server inbox: the dashboard keeps its own order.
+        inbox: None,
     };
 
     // Run the dashboard (handles its own signal/panic handling)

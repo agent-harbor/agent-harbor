@@ -802,6 +802,10 @@ fn validate_daemon_binary_runs(daemon_bin: &Path) -> Result<()> {
     }
     let mut probe = StdCommand::new(daemon_bin);
     probe.arg("--version");
+    // The probed build may be an older one (the rollback's): it starts outside
+    // any session this activation runs in, as the daemon it vets will
+    // (specs/Live-Upgrades.md § Running an older build).
+    ah_core::session_shim_environment::remove_session_shim_environment(&mut probe);
     // Bounded: a binary that never answers must fail the activation (and let
     // the rollback proceed), not hang it.
     let output = ah_proc_contain::bounded_output::probe_output(

@@ -182,6 +182,9 @@ OPTIONS
   --all                       Request the full unbounded session list
   --runner-behind             Only running sessions whose runner is on an older
                               Agent Harbor build (Live-Upgrades.md § Display)
+  --upgrade-pending           Only running sessions with an agent upgrade pending
+                              (Live-Upgrades.md § Display)
+                              (with --runner-behind: only those marked both)
   --workspace <...>           Filter by workspace
   --repo <...>                Filter by repository
   --server <NAME|URL>         Target server (catalog name or URL); wins over --remote-server
@@ -211,7 +214,8 @@ SESSION IDENTIFIERS:
   foreground launcher sessions that have durable daemon event recordings.
 - Each row is the session's short id and status, then, when known,
   `reconnecting`, the agent's reported outcome, whether it awaits input,
-  `runner behind` (Live-Upgrades.md § Display), `host: <name>` when the
+  the `UPGRADE` state (`pending agent 2.1.312→?`, `runner behind`;
+  Live-Upgrades.md § Display), `host: <name>` when the
   session names the machine it runs on, and the session's `--description`;
   `--json` carries them as `workspace.host` and `description`.
 - **Sub-sessions fold under their parent.** A session whose parent

@@ -820,7 +820,10 @@ As implemented (M15): fleet sessions in the local WebUI.
   credential). While the panel is open the session is raised to its full
   event and PTY stream (Federated-Remote-Daemon M2's elevation lease), held
   until the socket closes, normally or not, and closing it lets the session
-  fall back to lifecycle tracking. The panel's
+  fall back to lifecycle tracking. The daemon pings the panel every 20 s and
+  ends the relay, releasing the lease, after 45 s in which the panel sent
+  nothing, not even a Pong, so a half-open connection does not hold the
+  session raised. The panel's
   **Watch only** toggle reopens it as an observer (`mode=observer`), which the
   daemon, the hub and the executor each enforce. An ended fleet session has
   no live terminal: its panel plays the hub's `/pty` stream, which the daemon

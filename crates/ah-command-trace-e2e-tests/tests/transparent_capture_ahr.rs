@@ -454,6 +454,7 @@ async fn no_monitoring_ahr_records_degraded_capability_without_llm_events() {
     };
 
     let mut cmd = Command::new(ah);
+    clear_enclosing_session_env(&mut cmd);
     cmd.arg("agent")
         .arg("record")
         .arg("--headless")
@@ -491,6 +492,14 @@ async fn no_monitoring_ahr_records_degraded_capability_without_llm_events() {
     assert_eq!(monitoring["enabled"], false);
     assert_eq!(monitoring["llm_request_capture"], false);
     assert_eq!(monitoring["event_fusion"], "session-files-only");
+    // LLM-Traffic-Sources M3: the launch declares that it records nothing by
+    // design, so a reader may say "none" (`recording_off`).
+    let declaration = sources_declaration(&events);
+    assert_eq!(declaration.recording, "off");
+    assert_eq!(
+        declaration.off_reason.as_deref(),
+        Some("monitoring_disabled")
+    );
 }
 
 /// A stand-in agent for the host-home launch composition, launched through its
@@ -679,6 +688,7 @@ async fn run_recorded_launch(
 
     let ahr_path = temp.path().join("session.ahr");
     let mut cmd = Command::new(ah);
+    clear_enclosing_session_env(&mut cmd);
     cmd.arg(agent.launcher);
     if !sandboxed {
         cmd.arg("--no-sandbox");
@@ -815,6 +825,14 @@ fn assert_uncaptured_recording(launch: &HostHomeLaunch, agent: &StandInAgent, la
         "the agent must not be told that its requests are captured: {context}"
     );
     assert_eq!(launch.agent_capabilities["enabled"], true, "{context}");
+    // LLM-Traffic-Sources M3: with no wrapper to declare, the recorder
+    // declares that capture did not run (`capture_off`), never local capture.
+    let declaration = sources_declaration(&launch.events);
+    assert_eq!(declaration.recording, "on", "{context}");
+    assert_eq!(
+        declaration.session_events.capture, "none",
+        "an uncaptured launch declares capture none: {context}"
+    );
 }
 
 /// HL3 (G2): when `llm-api-proxy` cannot be found, the launch fails open and
@@ -892,6 +910,73 @@ async fn capture_wrapper_unavailable_records_degraded_capability() {
     )
     .await;
     assert_uncaptured_recording(&launch, &STAND_IN_CLAUDE, "configured-proxy-missing");
+}
+
+/// An `AH_BIN` this test process inherited (as every test run from inside an
+/// `ah` session does: the Nix wrapper exports it, specs/Live-Upgrades.md
+/// § Daemon identity) must not reach the `ah` under test. `ah <agent>`
+/// re-launches itself through the program `AH_BIN` names, so an inherited one
+/// silently swaps the build under test for the installed one, which is how
+/// `capture_wrapper_unavailable_records_degraded_capability` came to see
+/// capture its helper-less `ah` cannot run (issue
+/// 2026-11-06-transparent-capture-tests-inherit-an-enclosing-sessions-ah-bin-so-the-ah-under-test-hands-its-launch-to-the-installed-one).
+///
+/// The inherited `AH_BIN` names a stand-in that records that it ran and then
+/// runs the real `ah` with `AH_BIN` cleared, so the launch succeeds either
+/// way and only the record decides.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_ah_under_test_never_runs_an_inherited_ah_bin() {
+    /// Sets an environment variable of this test process and restores it on
+    /// drop. nextest runs every test in its own process; the restore keeps a
+    /// plain `cargo test` run, which shares one, from leaking it afterwards,
+    /// though tests running beside this one there inherit it meanwhile.
+    struct InheritedEnv {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+    impl Drop for InheritedEnv {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+
+    let temp = tempdir().expect("tempdir");
+    let marker = temp.path().join("inherited-ah-bin-ran");
+    let inherited_ah = temp.path().join("inherited-ah");
+    ah_test_process_tree::write_executable(
+        &inherited_ah,
+        format!(
+            "#!/bin/sh\nset -e\n: > '{marker}'\nunset AH_BIN\nexec '{ah}' \"$@\"\n",
+            marker = marker.display(),
+            ah = ah_path().display(),
+        ),
+    )
+    .expect("write the inherited ah stand-in");
+    let _inherited = InheritedEnv {
+        key: "AH_BIN",
+        previous: std::env::var_os("AH_BIN"),
+    };
+    std::env::set_var("AH_BIN", &inherited_ah);
+
+    run_recorded_host_home_launch(
+        &ah_path(),
+        &STAND_IN_CLAUDE,
+        "inherited-ah-bin",
+        &[],
+        &[],
+        None,
+    )
+    .await;
+    assert!(
+        !marker.exists(),
+        "the ah under test handed its launch to the AH_BIN this test inherited \
+         ({}); the launch harness must clear an enclosing session's launch variables",
+        inherited_ah.display()
+    );
 }
 
 /// HL3 (G4): an amp launch reports its capture capability truthfully. HL3's
@@ -1069,6 +1154,18 @@ async fn default_capture_ahr_records_llm_request_without_opt_in_env() {
         launch.agent_capabilities["llm_request_capture"], true,
         "the agent is told that its requests are captured; {context}"
     );
+    // LLM-Traffic-Sources M3: the capture wrapper declares the launch's
+    // sources, and records no bodies without the opt-in.
+    let declaration = sources_declaration(&launch.events);
+    assert_eq!(declaration.recording, "on", "{context}");
+    assert_eq!(
+        declaration.session_events.capture, "local-mitm",
+        "the capture wrapper declares local capture; {context}"
+    );
+    assert!(
+        !declaration.session_events.bodies,
+        "no bodies without record-llm-traffic-in-ahr; {context}"
+    );
 }
 
 /// A **sandboxed** launch's captured requests reach the recorder
@@ -1159,6 +1256,13 @@ async fn sandboxed_capture_reaches_the_recorder_through_the_notification_sink() 
     assert_eq!(monitoring["event_fusion"], "full", "{context}");
     assert_eq!(
         monitoring["transport"], "transparent-mitm-or-proxy",
+        "{context}"
+    );
+    // LLM-Traffic-Sources M3: the wrapper's declaration reaches the recorder
+    // through the sink too.
+    assert_eq!(
+        sources_declaration(&launch.events).session_events.capture,
+        "local-mitm",
         "{context}"
     );
 }
@@ -1290,6 +1394,7 @@ async fn run_transparent_ahr_case(
     );
 
     let mut cmd = Command::new(ah);
+    clear_enclosing_session_env(&mut cmd);
     cmd.arg("agent")
         .arg("record")
         .arg("--headless")

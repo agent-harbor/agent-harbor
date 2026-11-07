@@ -1,0 +1,74 @@
+#+TITLE: cargo run by an agent under the 0.6.16 command-trace shim can hang holding the target lock
+* Issue
+  :PROPERTIES:
+  :status: open (UX hunt, 2026-11-06); fixed on agents, waiting for the fleet pin
+  :recorded: 2026-11-06
+  :observed_in: fleet hosts on the 0.6.16 shim (pin 12); agent-harbor @ origin/agents da2df00f596
+  :area: crates/ah-command-trace-shim (fork window, waitpid hook); the fleet pin
+  :END:
+
+* Observed
+
+  Three hangs of cargo on fleet hosts running the 0.6.16 command-trace
+  shim, which preloads into every command an agent runs, show two
+  signatures.
+
+  1. Commit hook, 2026-11-04 (issue closed in 4b8f9883fd; its text is at
+     =git show 4b8f9883fd^:issues/2026-11-04-a-commit-hook-hangs-on-a-cargo-chain-orphaned-by-a-killed-hook.org=):
+     the hook's =cargo check= sat in =futex_do_wait= holding
+     =debug/.cargo-lock=. Every =clippy-driver= it had spawned had exited
+     and was defunct, and a second =cargo check= waited on the lock in
+     =locks_lock_inode_wait=. The parent never reaped exited children:
+     the waitpid-hook signature.
+  2. Commit hook, 2026-11-05 (recorded in 1b74c0a937, closed in
+     56ad9f5aee): a "nested cargo" with the same argv as the hook's cargo,
+     a direct child of it, 0 CPU, while the parent held the flock and had
+     no rustc children. A child with its parent's argv that never ran
+     anything is a fork that never reached exec: the fork-window
+     signature. No wchan was captured for that child; a =futex= wchan
+     would confirm it, and =locks_lock_inode_wait= would refute it.
+  3. Plain =cargo build=, 2026-11-06, run by a session outside any hook: it
+     hung for 2 hours. Its rustc child had exited, cargo never reaped it,
+     and cargo kept the target lock. That is the waitpid-hook signature
+     again.
+
+  The two causes, both in the shim and both fixed on =agents=:
+
+  - Fork window (6b0c64351b): a process forked by a multi-threaded parent
+    inherits a shim mutex locked by another thread, and blocks on it
+    before it can exec.
+  - The waitpid hook (27b83fd013): the shim allocated, locked and
+    connected on the wait path, in SIGCHLD context, so the parent
+    deadlocked there and stopped reaping its children.
+
+  Either one leaves cargo holding the target directory's lock, so every
+  later cargo on that target waits forever. A private =CARGO_TARGET_DIR=
+  avoids only a stuck holder left behind by an earlier run.
+
+* Is the hooks stopgap enough until the fix reaches the fleet?
+
+  For the commit and push hooks, yes. Since 6c47c1f31a the clippy hooks
+  re-run themselves with the shim removed from =LD_PRELOAD= and
+  =DYLD_INSERT_LIBRARIES= and with =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1=.
+  So neither cargo nor anything it spawns loads the shim, and neither
+  cause can occur inside a hook. This was verified under the real 0.6.16
+  shim on Linux; the macOS path is being verified separately.
+
+  For cargo run outside the hooks, no. When an agent runs =cargo build=,
+  =cargo test= or =just ...= in its session, cargo still loads the shim,
+  which is case 3. Until every host runs a pin that carries both
+  6b0c64351b and 27b83fd013, sessions should run cargo as
+  =env -u LD_PRELOAD cargo ...= when command tracing of the build is not
+  needed. If a build hangs with a defunct rustc child or a same-argv cargo
+  child at 0 CPU, they should kill that cargo chain to release the lock.
+
+  The same shim also cuts =ssh= sessions off after a few seconds ("closed
+  by remote host"; 3 of 3 on 0.6.16, 0 of 5 with a shim built from
+  =agents=). =env -u LD_PRELOAD ssh= is the workaround.
+
+* Expected
+
+  cargo never hangs because of the shim. This issue closes when the fleet
+  pin carries 6b0c64351b and 27b83fd013 and is deployed on every host.
+  The hooks stopgap is removed then too (see the comment in
+  =.pre-commit-config.yaml=).

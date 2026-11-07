@@ -532,3 +532,70 @@ fn llm_traffic_sources_redact_planted_credentials() {
     }
     assert!(list.exchanges[0].redactions > 0);
 }
+
+/// The declarations the device writes for a launch without a relay
+/// (`specs/LLM-Traffic-Sources.md` § "The sources declaration", M3), built with
+/// the contract's own constructors, settle availability as the reason table
+/// says. A launch's recorder also writes a monitoring record that claims
+/// capture whenever anything bound its notification socket, the relay
+/// included; the declaration, not that claim, decides.
+#[test]
+fn llm_traffic_own_capture_declarations_settle_availability() {
+    use ah_rest_api_contract::llm_traffic_sources::{
+        CAPTURE_LOCAL_MITM, CAPTURE_NONE, OFF_CAPTURE_NOT_REQUESTED, OFF_MONITORING_DISABLED,
+    };
+    let declared =
+        |declaration: SourcesDeclaration| event(TrafficSourceEvent::Sources(declaration));
+    let claims_capture = monitoring(serde_json::json!({
+        "enabled": true, "llm_request_capture": true,
+    }));
+
+    for (declaration, expected) in [
+        (
+            SourcesDeclaration::recording_off(OFF_MONITORING_DISABLED),
+            reason::RECORDING_OFF,
+        ),
+        (
+            SourcesDeclaration::recording_off(OFF_CAPTURE_NOT_REQUESTED),
+            reason::CAPTURE_OFF,
+        ),
+        (
+            SourcesDeclaration::own_capture(CAPTURE_NONE, false),
+            reason::CAPTURE_OFF,
+        ),
+        (
+            SourcesDeclaration::own_capture(CAPTURE_LOCAL_MITM, false),
+            reason::NO_REQUESTS,
+        ),
+    ] {
+        let report = availability(
+            &[claims_capture.clone(), declared(declaration.clone())],
+            true,
+        );
+        assert_eq!(report.state, AvailabilityState::None, "{declaration:?}");
+        assert_eq!(report.reason, expected, "{declaration:?}");
+    }
+
+    // A local capture that has not reported while the session runs is
+    // pending, never none.
+    let running = availability(
+        &[declared(SourcesDeclaration::own_capture(
+            CAPTURE_LOCAL_MITM,
+            true,
+        ))],
+        false,
+    );
+    assert_eq!(running.state, AvailabilityState::Unknown);
+    assert_eq!(running.reason, reason::SOURCE_PENDING);
+
+    // Its requests make it metadata.
+    let captured = availability(
+        &[
+            declared(SourcesDeclaration::own_capture(CAPTURE_LOCAL_MITM, false)),
+            llm_request(),
+        ],
+        true,
+    );
+    assert_eq!(captured.state, AvailabilityState::Metadata);
+    assert_eq!(captured.reason, reason::METADATA_ONLY);
+}

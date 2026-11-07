@@ -845,6 +845,16 @@ fn registered_daemon(primary: bool) -> ah_rest_api_contract::DirectSessionDaemon
 /// through them the whole `ah` command dispatch — would otherwise carry that
 /// state in its own frame, on the 16 MiB entrypoint stack every `ah` command
 /// runs on (`ah_core::async_entrypoint`).
+/// The daemon database this server opens, as an absolute path: the REST
+/// server's database and the pid file's `database` both come from here, so
+/// `ah server set-password` writes beside the file the server reads even when
+/// `AH_DAEMON_DB_PATH` or `AH_HOME` was relative to the server's own working
+/// directory (<https://doc.rust-lang.org/std/path/fn.absolute.html>).
+fn opened_daemon_database() -> std::path::PathBuf {
+    let database = ah_server::recorder::default_daemon_db_path();
+    std::path::absolute(&database).unwrap_or(database)
+}
+
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     Box::pin(run_unified_server_inner(config)).await
 }
@@ -1295,7 +1305,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         // default is `:memory:`, which is fine for tests but wrong for a
         // long-running daemon — channel registrations and chat history
         // would vanish on every restart.
-        let daemon_db_path = ah_server::recorder::default_daemon_db_path();
+        let daemon_db_path = opened_daemon_database();
         if let Some(parent) = daemon_db_path.parent() {
             if let Err(err) = std::fs::create_dir_all(parent) {
                 warn!(?parent, ?err, "failed to ensure daemon DB parent directory");
@@ -2940,10 +2950,10 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             None => aggregator,
         };
         // The running sessions whose runner is on an older build than the
-        // installed one, shown `runner behind` over REST
+        // installed one, or with an agent upgrade pending, shown over REST
         // (`specs/Live-Upgrades.md` § Display).
         if let Some(state) = direct_upstream_state.as_ref() {
-            state.runner_builds.install(crate::upgrade_cmd::runner_behind_source(
+            state.upgrade_marks.install(crate::upgrade_cmd::upgrade_marks_source(
                 pid_file_path.clone(),
             ));
         }
@@ -3041,6 +3051,9 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         fleet: None,
         acp_sock: acp_sock_path.clone(),
         task_manager_sock: task_manager_sock_path.clone(),
+        // The database the REST server opened, from the same function, so a
+        // command acting on this server writes beside it (SETPW-AREQ1).
+        database: Some(opened_daemon_database()),
         // The daemon records its own channel and checkout id, which clients
         // compare with theirs in the handshake (Local-State-Channels.md
         // § Runtime endpoints and the handshake).
@@ -4229,6 +4242,7 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            database: None,
             build: None,
             commit: None,
             log_file: None,

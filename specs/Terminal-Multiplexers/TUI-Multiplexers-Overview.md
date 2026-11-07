@@ -69,6 +69,11 @@ pub trait Multiplexer {
     /// Send literal text to a pane (including newlines). Optional to implement; may return NotAvailable.
     fn send_text(&self, pane: &PaneId, text: &str) -> Result<(), MuxError> { let _ = (pane, text); Err(MuxError::NotAvailable(self.id())) }
 
+    /// Replace the process in a pane with `cmd`, in place (same pane id,
+    /// position and size). Optional; may return NotAvailable. A crashed viewer
+    /// reopens this way (Live-Upgrades.md § Restart in place).
+    fn respawn_pane(&self, pane: &PaneId, cmd: &str, opts: &CommandOptions) -> Result<(), MuxError> { let _ = (pane, cmd, opts); Err(MuxError::NotAvailable(self.id())) }
+
     /// Focus a window or pane.
     fn focus_window(&self, window: &WindowId) -> Result<(), MuxError>;
     fn focus_pane(&self, pane: &PaneId) -> Result<(), MuxError>;
@@ -111,6 +116,7 @@ Design choices and rationale
 - AH‑agnostic surface: No task IDs, pane roles, or AH layouts leak into the trait. Callers work with generic windows/panes, titles, and commands.
 - Common denominators only: The methods reflect capabilities present across tmux/wezterm/kitty/iTerm2/Tilix/Vim/Emacs, enabling portable automation.
 - Optional `send_text`: Some backends provide reliable text injection (tmux/wezterm/kitty). Others may only support initial commands; making this optional preserves portability.
+- Optional `respawn_pane`: replacing a pane's process in place needs a backend primitive (`tmux respawn-pane -k`; the native multiplexer kills the pane's process and spawns in the same `AhPane`, through `AhMultiplexer::respawn_pane`, since its trait methods cannot mutate it). Each backend's page records its primitive or why it has none; a backend without one returns NotAvailable and its caller reopens the viewer in a new window. `run_command` is no substitute: it types into the pane's shell.
 - Discovery is best‑effort: Not all backends have robust enumeration APIs. We expose list methods with minimal filters and rely on higher layers to track handles/titles.
 - Sync Result API: Keeps CLI/TUI code straightforward. Implementations internally enforce timeouts and non‑blocking behavior.
 

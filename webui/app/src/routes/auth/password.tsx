@@ -54,6 +54,10 @@ function PasswordSignInForm() {
   // Until the hub has answered, the form is shown; a hub that offers no password
   // (`passkey` mode) replaces it with the link to the passkey page.
   const passwordOffered = () => methods()?.password !== false;
+  // The passkey is an alternative only when it signs in alone: in
+  // `password+passkey` mode it is the second factor, not another way in.
+  const passkeyAlternative = () =>
+    methods()?.passkey === true && methods()?.mode !== 'password+passkey';
   const wait = createThrottleWait(() => setMessage(null));
 
   onMount(() => {
@@ -132,6 +136,7 @@ function PasswordSignInForm() {
       insecureOrigin={insecure()}
       passwordOffered={passwordOffered()}
       passkeyHref="/auth/passkey"
+      passkeyAlternative={passkeyAlternative()}
       onSubmit={() => void onSubmit()}
     />
   );

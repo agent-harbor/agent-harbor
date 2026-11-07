@@ -4350,8 +4350,9 @@ pub async fn list_sessions(
     // daemon started (`specs/Live-Upgrades.md` OD-5).
     state.reconnect_window.attach(&mut filtered_sessions);
     // The running sessions whose runner is on an older build than the
-    // installed one (`specs/Live-Upgrades.md` § Display, `runner behind`).
-    state.runner_builds.attach(&mut filtered_sessions).await;
+    // installed one, or with an agent upgrade pending
+    // (`specs/Live-Upgrades.md` § Display).
+    state.upgrade_marks.attach(&mut filtered_sessions).await;
 
     let response_total = session_list_response_total(total)?;
     Ok(Json(SessionListResponse {
@@ -4812,10 +4813,10 @@ pub async fn get_session(
     state
         .reconnect_window
         .attach(std::slice::from_mut(&mut internal_session.session));
-    // Whether its runner is on an older build than the installed one
-    // (`specs/Live-Upgrades.md` § Display, `runner behind`).
+    // Whether its runner is on an older build than the installed one, or an
+    // agent upgrade is pending (`specs/Live-Upgrades.md` § Display).
     state
-        .runner_builds
+        .upgrade_marks
         .attach(std::slice::from_mut(&mut internal_session.session))
         .await;
     // Expose the authoritative Live/Dormant/Resuming liveness alongside the
@@ -9252,7 +9253,17 @@ pub async fn update_session(
 ) -> ServerResult<Json<SessionView>> {
     // Authorization first: a caller who may not see the session learns
     // nothing about which bodies it would have accepted.
-    require_tenant_session(&state, &tenant_ctx, &session_id).await?;
+    let fleet = match require_tenant_session(&state, &tenant_ctx, &session_id).await {
+        Ok(_) => None,
+        // Self-Hosted-Fleet M15: a session of one of the daemon's connected
+        // servers changes on that server (`specs/Inbox-Prioritization.md`
+        // § "A fleet's inbox through the local daemon", acting on an item).
+        Err(ServerError::SessionNotFound(missing)) => match fleet_session_of(&state, &session_id) {
+            Some(found) => Some(found),
+            None => return Err(ServerError::SessionNotFound(missing)),
+        },
+        Err(error) => return Err(error),
+    };
     // axum answers a body it cannot deserialize with 422; this endpoint's
     // contract is 400 for an unknown level, the same as every other invalid
     // request here.
@@ -9262,6 +9273,14 @@ pub async fn update_session(
             "nothing to update: the body names no field (supported: priority)".to_string(),
         ));
     };
+
+    if let Some((upstream, entry)) = fleet {
+        let mut session = upstream
+            .update_session_priority(&entry.server, &entry.session_id, priority)
+            .await?;
+        crate::handlers::fleet_sessions::set_origin_labels(&mut session.task.labels, &entry);
+        return Ok(Json(SessionView::new(session)));
+    }
 
     let previous = state
         .session_store

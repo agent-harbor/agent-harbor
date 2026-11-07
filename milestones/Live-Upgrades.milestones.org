@@ -221,16 +221,32 @@
       the fallback to the previous build.
     - [ ] The =--check-viewer= pre-flight before the =execve=, and the wait
       while the session reports =RunnerReplacing=.
+    - [ ] Running an older build outside the newer session (§ Running an
+      older build).
+      - [X] The one variable list (=ah_core::session_shim_environment=),
+        applied to the auto-spawned daemon, every activation hand-over (the
+        daemon rollback included) and the activation's version probe;
+        verified by =upgrade_apply_hands_an_older_daemon_over_to_the_installed_version=.
+      - [ ] The viewer fallback and the agent rollback, when they exist
+        (=rollback_launch_has_no_shim_environment=).
     - [ ] A respawn operation on the =Multiplexer= trait, used for crashed
       viewers only (upgrades stay on =execve=): tmux =respawn-pane -k=,
       kill-then-spawn in the same =AhPane=, and zellij, screen, WezTerm and
       kitty wherever their control interface allows, each backend's spec
       recording its primitive or why it has none.
+      - [X] =Multiplexer::respawn_pane= (=NotAvailable= by default), tmux
+        =respawn-pane -k= (=respawn_pane_replaces_the_process_in_place= in
+        =ah-mux=, which runs only with =CI= unset, as every tmux runtime
+        test there), and the native =AhMultiplexer::respawn_pane= /
+        =AhPane::respawn= (=respawn_replaces_the_process_in_place=).
+      - [ ] zellij, screen, WezTerm and kitty; the crash detection that calls
+        it (needs LU-M3's viewer); the named =crashed_viewer_is_respawned_in_place_<backend>= tests.
 
 *** Verification
     - =viewer_upgrade_in_place_tmux=, =viewer_upgrade_in_place_native=,
       =viewer_upgrade_falls_back_to_previous_build=,
-      =crashed_viewer_is_respawned_in_place_<backend>=. (=viewer_and_agent_upgrade_at_once=
+      =crashed_viewer_is_respawned_in_place_<backend>=,
+      =rollback_launch_has_no_shim_environment=. (=viewer_and_agent_upgrade_at_once=
       needs LU-M6 and is verified there.)
 
 *** Hand-off to the LU-M4 session (written 2026-11-07 by lu-m3)
@@ -383,13 +399,19 @@
         =resolve_agent_binary=), and the same resolution from given inputs
         for a daemon (=resolve_launch_executable=). Antigravity's entry is
         its launch's: =AH_ANTIGRAVITY_BINARY= as written, then =PATH=.
-      - [ ] The runner manifest's =agent= object, filled by the launcher
-        (the runner is often handed =ah= itself), with the file identity
-        that tells an in-place install; the manifest at its default path for
-        every recorded session (the launchers pass none today, so only tests
-        and package hooks get one); the daemon's recomputation (on a
-        current-version change and every 10 minutes); and the pending state
-        in =ah upgrade status= and the =UPGRADE= column.
+      - [X] The agent record (=ah_agents::agent_record=), with the file
+        identity that tells an in-place install, written by the launch that
+        resolves the agent (the inner =ah <agent>=, through
+        =AH_RUNNER_AGENT_FILE=) or by the runner when it spawns the agent
+        itself; every recorded session's manifest at its default path,
+        removed with the agent file when the runner exits; the policy and
+        =pending agent <from>→<to>= in =ah upgrade status=.
+      - [X] The pending state on the daemon's session rows
+        (=agent_upgrade_pending=) and in the =UPGRADE= column (=pending
+        agent <reported>→?=, =--upgrade-pending=), from the daemon's recheck
+        on a current-version change and every 10 minutes, which runs nothing
+        a record names (the spec's security requirement, a manager decision
+        of 2026-11-06).
       - [X] =runner behind= (LU-M7, 6874e72a5).
     - [ ] =[upgrades]= configuration: =agent-policy= (=new-sessions=, the
       default, and =eager=) and =wait-for-background=. No runner policy: an
@@ -429,6 +451,22 @@
       =upgrade_with_two_viewers=; =viewer_and_agent_upgrade_at_once=;
       =draft_survives_the_restart_<agent>=;
       =upgrade_waits_for_background_up_to_the_bound=.
+    - test_name: an_agent_launch_claims_its_runners_record
+      file: crates/ah-cli/tests/agent_record_launch.rs
+      description: A real ah agent start with a stand-in claude writes its runner's empty agent-file claim with the executable its own resolution chose; a second launch leaves the record.
+      status: passing (failed with the launch hook disabled, 2026-11-06)
+    - test_name: upgrade_status_reports_a_pending_agent_upgrade
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
+      description: Against a real daemon and runner, once the recorded profile link names a newer build, the daemon's row reads pending agent ?→?, --upgrade-pending lists it, and ah upgrade status probes pending agent ?→2.1.320.
+      status: passing (failed with detection disabled, 2026-11-06)
+    - test_name: the_recheck_never_runs_what_the_record_names
+      file: crates/ah-agents/src/agent_record.rs
+      description: The security requirement — with every executable on the recorded PATH leaving a mark when run, the daemon's recheck finds the Codex upgrade pending against the first codex on PATH and leaves no mark; the ranked resolution does run them.
+      status: passing (failed with the recheck on the ranked resolution, 2026-11-06)
+    - test_name: the_daemons_agent_recheck_runs_nothing_and_rechecks_on_schedule
+      file: crates/ah-cli/src/upgrade_cmd.rs
+      description: The daemon's recheck marks the pending session, runs nothing, keeps its judgement for 10 minutes, and judges again once the interval passes or the installed version changes.
+      status: passing (2026-11-06)
 
 ** LU-M7: `ah upgrade` and the fleet procedure
    :PROPERTIES:

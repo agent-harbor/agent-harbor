@@ -535,6 +535,54 @@ pub fn socket_dir() -> std::path::PathBuf {
     base_dir
 }
 
+/// The directory runners write their manifests to by default
+/// (`specs/Daemon-Hot-Upgrades.md` § Session Runner Manifest:
+/// `${XDG_RUNTIME_DIR}/ah/runners`, `AH_SOCKET_DIR` overriding the base),
+/// without creating it.
+pub fn runner_manifests_dir() -> std::path::PathBuf {
+    configured_socket_dir().join("runners")
+}
+
+/// The file name of `session_id`'s runner manifest in
+/// [`runner_manifests_dir`]: the id with every byte outside
+/// `[A-Za-z0-9_-]` written `%XX`: an id with a `/` stays one file, no id
+/// names a hidden file or a parent, and with every `.` encoded no manifest
+/// name (`<id>.json`) is another session's agent file (`<id>.agent.json`).
+pub fn runner_manifest_file_name(session_id: &str) -> String {
+    let mut name = String::with_capacity(session_id.len() + 5);
+    for byte in session_id.bytes() {
+        let plain = byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-');
+        if plain {
+            name.push(char::from(byte));
+        } else {
+            name.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    name.push_str(".json");
+    name
+}
+
+/// `session_id`'s agent file: `{session_id}.agent.json` in
+/// [`runner_manifests_dir`], wherever its manifest is, so a daemon finds it
+/// by the session id alone (`specs/Live-Upgrades.md` § Detecting a pending
+/// upgrade).
+pub fn runner_agent_file(session_id: &str) -> std::path::PathBuf {
+    runner_agent_file_for_manifest(
+        &runner_manifests_dir().join(runner_manifest_file_name(session_id)),
+    )
+}
+
+/// The agent file beside the runner manifest at `manifest`
+/// (`{session_id}.agent.json`, `specs/Live-Upgrades.md` § Detecting a pending
+/// upgrade).
+pub fn runner_agent_file_for_manifest(manifest: &std::path::Path) -> std::path::PathBuf {
+    let stem = manifest
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    manifest.with_file_name(format!("{stem}.agent.json"))
+}
+
 /// Resolve the configured socket directory without creating or modifying it.
 ///
 /// Scoped socket allocation needs this side-effect-free form so it can decide
@@ -1419,6 +1467,23 @@ pub fn task_manager_socket_path() -> std::path::PathBuf {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A session id is one file name in the runners directory whatever it
+    /// holds, and the agent file sits beside its manifest.
+    #[test]
+    fn runner_manifest_names_are_one_file_per_session() {
+        assert_eq!(runner_manifest_file_name("01JZABC"), "01JZABC.json");
+        assert_eq!(
+            runner_manifest_file_name("demo-repo/feature"),
+            "demo-repo%2Ffeature.json"
+        );
+        assert_eq!(runner_manifest_file_name("../x"), "%2E%2E%2Fx.json");
+        assert_eq!(runner_manifest_file_name("x.agent"), "x%2Eagent.json");
+        assert_eq!(
+            runner_agent_file_for_manifest(std::path::Path::new("/run/ah/runners/s1.json")),
+            std::path::Path::new("/run/ah/runners/s1.agent.json")
+        );
+    }
     #[cfg(unix)]
     use std::os::unix::ffi::{OsStrExt, OsStringExt};
     #[cfg(unix)]

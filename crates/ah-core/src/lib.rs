@@ -67,6 +67,7 @@ pub mod fleet_target;
 pub mod scratch_workspace;
 pub mod session_identity;
 pub mod session_report_file;
+pub mod session_shim_environment;
 pub mod session_writer;
 pub mod shim_event_adapter;
 pub mod slack_channel;

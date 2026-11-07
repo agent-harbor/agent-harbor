@@ -54,8 +54,14 @@ export interface PasswordSignInViewProps {
   insecureOrigin: boolean;
   /** `false` when the hub signs in with a passkey alone. */
   passwordOffered: boolean;
-  /** The passkey page, for the passkey-only notice. */
+  /** The passkey page, for the passkey-only notice and the alternative link. */
   passkeyHref?: string;
+  /**
+   * The hub also signs in with a passkey alone, so the page offers it as the
+   * alternative under the form (WSIGN-AREQ2), as the passkey page offers the
+   * password. Never in `password+passkey` mode, where both are required.
+   */
+  passkeyAlternative?: boolean;
   /** The line under the heading. */
   context?: string;
   onSubmit: () => void;
@@ -120,6 +126,17 @@ export function PasswordSignInView(props: PasswordSignInViewProps): JSX.Element 
             disabled={waiting()}
           />
         </form>
+      </Show>
+      <Show when={props.passwordOffered && props.passkeyAlternative && !props.passkeyPending}>
+        <p class="text-center text-sm text-text-secondary">
+          <a
+            href={props.passkeyHref ?? '/auth/passkey'}
+            class="font-medium text-brand underline-offset-2 hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-brand/60"
+            data-testid="sign-in-passkey-alternative"
+          >
+            Use a passkey instead
+          </a>
+        </p>
       </Show>
       <Show when={props.passkeyPending}>
         <SignInMessage tone="info" role="status" testId="sign-in-passkey-pending">

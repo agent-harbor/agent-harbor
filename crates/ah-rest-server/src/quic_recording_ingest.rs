@@ -26,14 +26,17 @@
 //! to its peer with the same value the HTTP path emits in
 //! `RecordingAppendResponse`.
 //!
-//! ## Imported sessions are refused
+//! ## Sessions under recording generations are refused
 //!
-//! An imported session's upload must name its recording generation and run
-//! under the session's events lock (Fleet-Session-Archive.md §3, "Recording
-//! generation"), which only the HTTP routes implement. A stream carries no
-//! generation, so before reading a frame the ingest refuses a session that
-//! is imported in the caller's tenant, and a frame of a superseded upload
-//! cannot reach a re-imported recording through this path either.
+//! The upload of a session whose recording only its origin node uploads,
+//! under recording generations (`sessions.recording_generation` is set;
+//! Fleet-Session-Archive.md §3 "Session properties" and "Recording
+//! generation"; today an imported session), must name its generation and
+//! run under the session's events lock, which only the HTTP routes
+//! implement. A stream carries no generation, so before reading a frame the
+//! ingest refuses a session of the caller's tenant that has one, and a frame
+//! of a superseded upload cannot reach a truncated recording through this
+//! path either.
 
 use std::sync::Arc;
 
@@ -61,9 +64,9 @@ pub struct QuicIngestSummary {
 /// `ServerConfig::recordings_dir`; the helper resolves the canonical
 /// `events.ahr` path the same way the HTTP handler does.
 ///
-/// `tenant` is the tenant the stream's peer was authenticated for. An
-/// imported session of that tenant is refused before anything is read or
-/// written (see the module docs).
+/// `tenant` is the tenant the stream's peer was authenticated for. A
+/// session of that tenant under recording generations is refused before
+/// anything is read or written (see the module docs).
 pub async fn ingest_recording_stream<R>(
     db: Arc<Database>,
     registry: Arc<AhrEventWriterRegistry>,
@@ -75,19 +78,18 @@ pub async fn ingest_recording_stream<R>(
 where
     R: AsyncRead + Unpin,
 {
-    let imported =
-        crate::handlers::recording::imported_session_recording_generation(&db, tenant, session_id)
-            .await
-            .map_err(|error| anyhow::anyhow!("classifying the session: {error}"))?;
-    if imported.is_some() {
+    let generation = crate::handlers::recording::recording_generation_on(&db, tenant, session_id)
+        .await
+        .map_err(|error| anyhow::anyhow!("classifying the session: {error}"))?;
+    if generation.is_some() {
         warn!(
             component = "quic-recording-ingest",
             session_id = %session_id,
-            "refusing an imported session's recording on the QUIC stream"
+            "refusing a recording under recording generations on the QUIC stream"
         );
         anyhow::bail!(
-            "session {session_id} is an imported session; its recording is uploaded only through \
-             the HTTP recording routes, which check its recording generation"
+            "session {session_id} is under recording generations; its recording is uploaded \
+             only through the HTTP recording routes, which check its recording generation"
         );
     }
     let events_path = events_ahr_path(recordings_dir, session_id);

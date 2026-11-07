@@ -572,6 +572,16 @@ impl Importer {
         register(h, &self.auth, &self.body(body)).await
     }
 
+    /// The session's recording generation, read from its session row as the
+    /// projection reads it (`SessionStore::recording_generation`).
+    async fn recording_generation(&self, h: &Harness, session_id: &str) -> Option<i64> {
+        let tenant = TenantContext::new(TenantId::new(self.org.clone()).expect("org"));
+        SessionStore::for_database(&h.db, &tenant)
+            .recording_generation(session_id)
+            .await
+            .expect("read the recording generation")
+    }
+
     async fn imported(&self, h: &Harness, session_id: &str) -> ah_local_db::ImportedSessionRecord {
         let mut tx = h.db.begin_tenant_tx(&self.org).await.expect("tx");
         let row = ImportedSessions::get(tx.as_mut(), &self.org, session_id)
@@ -623,6 +633,8 @@ async fn lifecycle(h: &Harness, imp: &Importer, log: &mut TestLog) -> String {
     assert_eq!(stored.origin_host.as_deref(), Some("test-host"));
     assert_eq!(stored.agent_version.as_deref(), Some("2.1.0"));
     assert_eq!(stored.native_sha256, sha256_hex(&v1.bytes));
+    // FSA10: the registration's one session property, on the session row.
+    assert_eq!(imp.recording_generation(h, &session_id).await, Some(1));
 
     // Upload, retransmit (dropped at or below the ack), finalize.
     let (status, ack) = append(h, &imp.auth, &session_id, 1, "v1", 1, 3).await;
@@ -686,6 +698,7 @@ async fn lifecycle(h: &Harness, imp: &Importer, log: &mut TestLog) -> String {
         grown["recording_generation"], 2,
         "an append supersedes the earlier upload's requests"
     );
+    assert_eq!(imp.recording_generation(h, &session_id).await, Some(2));
     let (status, refused) = append(h, &imp.auth, &session_id, 1, "v1", 4, 5).await;
     assert_eq!(
         status,
@@ -1302,6 +1315,68 @@ async fn live_session_uploads_are_unaffected_by_recording_generations() {
     assert_eq!(recorded(&h, "live-upload"), messages("live", 1, 3));
 }
 
+/// FSA10: the upload rules follow the session property, not how the session
+/// was created. A session with no `imported_sessions` row whose row is put
+/// under recording generations (as a registration would) needs the header,
+/// is refused for another generation, and is accepted for its own; the QUIC
+/// ingest refuses it too.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_recording_generation_property_alone_gates_uploads() {
+    use ah_rest_server::quic_recording_ingest::ingest_recording_stream;
+
+    let mut log = TestLog::new("property-gates-uploads");
+    let h = spawn_server(DeploymentMode::SingleUser).await;
+    let owner = Auth::ApiKey(OWNER_KEY);
+    let org = default_org();
+    ah_local_db::test_insert_minimal_session_row(h.db.pool(), "property-only", &org)
+        .await
+        .expect("session row");
+    let mut tx = h.db.begin_tenant_tx(&org).await.expect("tx");
+    ah_local_db::RecordingGenerations::start(tx.as_mut(), &org, "property-only")
+        .await
+        .expect("start");
+    assert_eq!(
+        ah_local_db::RecordingGenerations::advance(tx.as_mut(), &org, "property-only")
+            .await
+            .expect("advance"),
+        Some(2)
+    );
+    let no_registration =
+        ImportedSessions::get(tx.as_mut(), &org, "property-only").await.expect("read");
+    tx.commit().await.expect("commit");
+    assert!(no_registration.is_none(), "no imported_sessions row");
+
+    let (status, body) = append_request(&h, &owner, "property-only", None, "p", 1, 2).await;
+    log.record(format!("without a generation: {status} {body}"));
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, body) = append(&h, &owner, "property-only", 1, "p", 1, 2).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["recording_generation"], 2, "{body}");
+    let (status, body) = append(&h, &owner, "property-only", 2, "p", 1, 2).await;
+    assert_eq!(
+        (status, body["acknowledged_seq"].clone()),
+        (StatusCode::OK, json!(2)),
+        "{body}"
+    );
+
+    let mut reader: &[u8] = &[];
+    let refused = ingest_recording_stream(
+        Arc::clone(&h.db),
+        Arc::clone(&h.writers),
+        &h.recordings_dir,
+        &TenantContext::default(),
+        "property-only",
+        &mut reader,
+    )
+    .await;
+    let refused = refused.expect_err("the QUIC ingest refuses it");
+    assert!(
+        refused.to_string().contains("under recording generations"),
+        "the refusal names the property: {refused}"
+    );
+    assert_eq!(recorded(&h, "property-only"), messages("p", 1, 2));
+}
+
 /// The QUIC ingest path carries no recording generation, so it refuses an
 /// imported session of its tenant before writing anything: the recording
 /// and its high-water mark are those of the HTTP upload
@@ -1334,7 +1409,7 @@ async fn quic_ingest_refused(h: &Harness, imp: &Importer, log: &mut TestLog) {
     log.record(format!("QUIC ingest of an imported session: {result:?}"));
     let error = result.expect_err("an imported session is refused on the QUIC path");
     assert!(
-        error.to_string().contains("imported session"),
+        error.to_string().contains("under recording generations"),
         "the refusal names why: {error}"
     );
     assert_eq!(recorded(h, &session_id), messages("old", 1, 2));
@@ -2109,13 +2184,13 @@ async fn postgres_store_operations() {
     );
     // A re-import raises the recording generation, in its tenant only.
     assert_eq!(
-        ImportedSessions::advance_recording_generation(tx.as_mut(), &org_a, &parent)
+        ah_local_db::RecordingGenerations::advance(tx.as_mut(), &org_a, &parent)
             .await
             .expect("advance"),
         Some(2)
     );
     assert_eq!(
-        ImportedSessions::advance_recording_generation(tx.as_mut(), &org_b, &parent)
+        ah_local_db::RecordingGenerations::advance(tx.as_mut(), &org_b, &parent)
             .await
             .expect("advance in another tenant"),
         None

@@ -2149,7 +2149,7 @@ async fn upgrade_status_reports_the_daemon_and_each_runner_against_the_installed
         has_line(
             "lu-status-behind\t",
             &old_root.display().to_string(),
-            "\trunner behind"
+            "\trunner behind\tnew-sessions\t-"
         ),
         "{stdout}"
     );
@@ -2157,7 +2157,7 @@ async fn upgrade_status_reports_the_daemon_and_each_runner_against_the_installed
         has_line(
             "lu-status-current\t",
             &new_root.display().to_string(),
-            "\tcurrent"
+            "\tcurrent\tnew-sessions\t-"
         ),
         "{stdout}"
     );
@@ -2428,7 +2428,40 @@ async fn upgrade_apply_hands_an_older_daemon_over_to_the_installed_version() -> 
     let mut daemon_n = spawn_daemon(&env, &identity_n, None, None, None)?;
     let pid_n = wait_for_pid(&env, &identity_n, None).await?;
 
-    let handed = apply("apply-older-daemon").await?;
+    // Run as from inside a session: the successor starts outside it, with
+    // none of its command-trace or session variables
+    // (`specs/Live-Upgrades.md` § Running an older build; the rollback to an
+    // older build starts through the same spawn).
+    let session_shim_env = [
+        // Empty: a preload variable is withheld whatever it names.
+        ("LD_PRELOAD", ""),
+        ("AH_CMDTRACE_SOCKET", "/nonexistent/cmdtrace.sock"),
+        ("AH_CMDTRACE_LOG", "0"),
+        ("STACKABLE_HOOKS_LOG", "0"),
+        ("AH_SESSION_ID", "lu-inside-a-session"),
+        ("AH_RECORDER_IPC_SOCKET", "/nonexistent/recorder.sock"),
+        ("AH_RUNNER_AGENT_FILE", "/nonexistent/s.agent.json"),
+        ("AH_DAEMON_SPAWN_SOCKET", "/nonexistent/spawn.sock"),
+        ("AH_NOTIFICATION_SOCKET", "/nonexistent/notify.sock"),
+        ("AH_BRANCH_ID", "lu-outer-branch"),
+    ];
+    let handed = {
+        let mut cmd = env.command();
+        cmd.args(["upgrade", "apply"])
+            .envs(session_shim_env)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = cmd.output().await.context("running ah upgrade apply")?;
+        std::fs::write(
+            env.evidence_dir.join("apply-older-daemon.stdout.log"),
+            &output.stdout,
+        )?;
+        std::fs::write(
+            env.evidence_dir.join("apply-older-daemon.stderr.log"),
+            &output.stderr,
+        )?;
+        output
+    };
     let handed_stdout = String::from_utf8_lossy(&handed.stdout).into_owned();
     assert!(
         handed.status.success(),
@@ -2456,8 +2489,18 @@ async fn upgrade_apply_hands_an_older_daemon_over_to_the_installed_version() -> 
         "{handed_stdout}"
     );
 
-    // The successor runs with the pin the activation recorded.
+    // The successor runs with the pin the activation recorded, and with none
+    // of the session variables the activation ran with.
     let environ = std::fs::read(format!("/proc/{}/environ", successor.pid))?;
+    for (key, _) in session_shim_env {
+        let prefix = format!("{key}=");
+        assert!(
+            !environ
+                .split(|byte| *byte == 0)
+                .any(|entry| entry.starts_with(prefix.as_bytes())),
+            "the successor inherited {key}"
+        );
+    }
     let pin_entry = format!("AH_RUNTIME_GC_ROOT={}", runtime_pin.display());
     assert!(
         environ.split(|byte| *byte == 0).any(|entry| entry == pin_entry.as_bytes()),
@@ -2485,5 +2528,136 @@ async fn upgrade_apply_hands_an_older_daemon_over_to_the_installed_version() -> 
     assert_eq!(read_pid_file(&env.pid_file)?.pid, successor.pid);
 
     let _ = unsafe { libc::kill(successor.pid as libc::pid_t, libc::SIGTERM) };
+    Ok(())
+}
+
+/// A pending agent upgrade (`specs/Live-Upgrades.md` § Detecting a pending
+/// upgrade, § Display) against a real daemon and runner: the session's
+/// runner names its agent file in the runners directory, the launch's record
+/// names the file a profile link resolved to, and once the link names a
+/// newer build the daemon's row reads `pending agent ?→?` (judged without
+/// running the new build; the session reported no version), `ah session
+/// list --upgrade-pending` lists it, and `ah upgrade status` probes the new
+/// version, `pending agent ?→2.1.320`, under the default policy. The file
+/// still being the recorded one reads as no upgrade in the unit tests
+/// (`ah_agents::agent_record`, `upgrade_cmd`).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn upgrade_status_reports_a_pending_agent_upgrade() -> Result<()> {
+    let test_name = "upgrade_status_reports_a_pending_agent_upgrade";
+    let env = M3Env::new(test_name)?;
+    std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
+
+    let daemon = spawn_daemon(&env, "pending-agent", None, None, None)?;
+    wait_for_pid(&env, "pending-agent", None).await?;
+    let runner = spawn_runner(&env, "lu-pending-agent", "pending-agent")?;
+    wait_for_events(&env, "lu-pending-agent", 1).await?;
+
+    // The launch's record: the agent a profile link resolved to.
+    let home = env.root.join("home");
+    let profile_bin = env.root.join("profile-bin");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&profile_bin)?;
+    let old = env.root.join("store-claude-old");
+    let new = env.root.join("store-claude-new");
+    ah_test_process_tree::write_executable(&old, "#!/bin/sh\necho '2.1.312 (Claude Code)'\n")?;
+    // The new build leaves a mark when run: the daemon's recheck must not
+    // run it (`specs/Live-Upgrades.md` § Detecting a pending upgrade, the
+    // security requirement); `ah upgrade status` does, to probe its version.
+    let ran = env.root.join("new-build-ran");
+    ah_test_process_tree::write_executable(
+        &new,
+        format!(
+            "#!/bin/sh\necho ran >> '{}'\necho '2.1.320 (Claude Code)'\n",
+            ran.display()
+        ),
+    )?;
+    let link = profile_bin.join("claude");
+    std::os::unix::fs::symlink(&old, &link)?;
+    let record = ah_agents::agent_record::AgentRecord::resolve(
+        ah_domain_types::AgentSoftware::Claude,
+        ah_agents::agent_record::ResolutionInputs {
+            override_value: None,
+            home: Some(home.clone()),
+            path: Some(profile_bin.clone().into_os_string()),
+        },
+        None,
+    )
+    .context("a record of the old build")?;
+    let agent_file = env.runtime_dir.join("runners").join("lu-pending-agent.agent.json");
+    assert!(
+        agent_file.parent().is_some_and(Path::is_dir),
+        "the runner settled its runners directory"
+    );
+    record.write(&agent_file)?;
+
+    // A newer build behind the same profile link, before anything lists the
+    // session: the daemon keeps a judgement for 10 minutes, so the first one
+    // it makes is the one this test reads.
+    std::fs::remove_file(&link)?;
+    std::os::unix::fs::symlink(&new, &link)?;
+
+    let run = |args: &'static [&'static str], label: &'static str| {
+        let mut cmd = env.command();
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let evidence_dir = env.evidence_dir.clone();
+        async move {
+            let output = cmd.output().await.with_context(|| format!("running {label}"))?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stdout.log")),
+                &output.stdout,
+            )?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stderr.log")),
+                &output.stderr,
+            )?;
+            anyhow::Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+    };
+    let row = |stdout: &str| {
+        stdout
+            .lines()
+            .find(|line| line.starts_with("lu-pending-agent\t"))
+            .map(str::to_string)
+    };
+
+    // The daemon's row: pending, judged without running the new build, so
+    // with no new version (and the test session reported none).
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let listed = loop {
+        let stdout = run(&["session", "list", "--status", "running"], "session-list").await?;
+        if let Some(row) = row(&stdout) {
+            break row;
+        }
+        if Instant::now() >= deadline {
+            bail!("the session was never listed: {stdout}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(
+        listed.starts_with("lu-pending-agent\trunning\tpending agent ?→?"),
+        "{listed}"
+    );
+    let filtered = run(
+        &["session", "list", "--upgrade-pending"],
+        "session-list-pending",
+    )
+    .await?;
+    let ids: Vec<&str> = filtered.lines().filter_map(|line| line.split('\t').next()).collect();
+    assert_eq!(ids, ["lu-pending-agent"], "{filtered}");
+    assert!(!ran.exists(), "the daemon's recheck ran the new build");
+
+    // `ah upgrade status` probes the new build for its version.
+    let status = run(&["upgrade", "status"], "upgrade-status").await?;
+    let status_row = row(&status).context("the session is listed")?;
+    assert!(
+        status_row.ends_with("\tnew-sessions\tpending agent ?→2.1.320"),
+        "{status_row}"
+    );
+    assert!(ran.exists(), "ah upgrade status probes the new build");
+
+    drop(runner);
+    daemon.stop().await;
     Ok(())
 }

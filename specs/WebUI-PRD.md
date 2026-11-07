@@ -1769,7 +1769,13 @@ the one page that looks nothing like the product.
     reads as a forgotten password. The `429` body's message states the wait
     the same way (taken from webui-term's handoff draft, 2026-11-06);
   - the alternative method as a secondary link under the form ("Use a passkey
-    instead" / "Use a password instead") only when the hub offers it;
+    instead" / "Use a password instead") only when the hub offers it. The
+    passkey page offers the password in `password` mode (where that page
+    enrols a passkey). The password page offers a passkey only when the
+    hub's sign-in methods answer reports a passkey that signs in alone
+    alongside the password, which none of today's modes does (in
+    `password+passkey` the passkey is the second factor); it follows the
+    rule for a mode that would;
   - keyboard: Tab order label, field, toggle, checkbox, button; Enter submits;
     focus starts in the first field; no animation beyond the focus ring and the
     busy state (R26: nothing infinite).

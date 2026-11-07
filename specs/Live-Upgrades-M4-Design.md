@@ -1,6 +1,6 @@
 ---
 title: LU-M4 design — viewers upgrade in place behind an "upgrading" placeholder
-status: Proposal for review by ah-live-upgrades (not yet part of Live-Upgrades.md)
+status: Folded into Live-Upgrades.md § Viewer Upgrades by ah-live-upgrades (2026-11-06); kept for its test list and history
 last_updated: 2026-11-06
 ---
 
@@ -54,8 +54,9 @@ is the placeholder, not the agent's screen.
 ## Respawn (crashed viewer)
 
 A viewer that is gone is not an upgrade: the session keeps running. Reopening it
-in the same pane needs a respawn operation on the `Multiplexer` trait
-(`crates/ah-mux-core/src/lib.rs`), which has `run_command` but no respawn today.
+in the same pane uses the `Multiplexer` trait's `respawn_pane`
+(`crates/ah-mux-core/src/lib.rs`), added for this (tmux and the native
+multiplexer so far).
 
 - tmux: `respawn-pane -k -t <pane> <command>`.
 - native multiplexer: kill the pane's process, then spawn in the same pane slot.
@@ -86,9 +87,13 @@ The tests are written and ignored until the path exists, in
 - `crashed_viewer_is_respawned_in_place_native`
 - `rollback_launch_has_no_shim_environment`
 
-## Open questions for ah-live-upgrades
+## Open questions for ah-live-upgrades (answered 2026-11-06)
 
 1. Whether the state file path is under the session's run dir (proposed) or the
-   daemon's state directory.
+   daemon's state directory. **The session's run dir**, one file per viewer
+   (`viewer-restart-<pid>.json`), as § Restart in place now says.
 2. Whether `--check-viewer` may reuse the `--launched` duty's socket, or needs its
-   own.
+   own. **Neither**: it connects as an ordinary follower and takes no duty (§
+   Failure).
+
+The rollback constraint is now § Running an older build.

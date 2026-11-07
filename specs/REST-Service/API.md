@@ -2186,7 +2186,7 @@ them identically:
 
   Optional request headers:
   - `X-AH-Frame-Count`: integer count of frames in this batch. Used as a sanity check; the server may reject mismatched batches with `400 Bad Request`.
-  - `X-AH-Recording-Generation`: required for an _imported_ session (`POST /api/v1/sessions/import` below), ignored for any other: the `recording_generation` of the registration the upload belongs to. Without it the append is `400`; naming another generation than the stored one (an upload a re-import superseded) it is `409 Conflict` with `{"error": "stale recording generation", "recording_generation": <stored>, "received_recording_generation": <sent>}`, and nothing is written. The client registers again. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Recording generation", has the serialization with the re-import's truncation.
+  - `X-AH-Recording-Generation`: required for a session whose recording only its origin uploads, under recording generations (`sessions.recording_generation` set, [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow) "Session properties"; today an _imported_ session, `POST /api/v1/sessions/import` below), ignored for any other (live, direct and continuation sessions): the `recording_generation` of the registration the upload belongs to. Without it the append is `400`; naming another generation than the stored one (an upload a re-import superseded) it is `409 Conflict` with `{"error": "stale recording generation", "recording_generation": <stored>, "received_recording_generation": <sent>}`, and nothing is written. The client registers again. [Fleet-Session-Archive.md §3](../Fleet-Session-Archive.md#3-import-flow), "Recording generation", has the serialization with the re-import's truncation.
 
   Earlier drafts of this endpoint accepted a JSON body with `frames` (base64-encoded) and `lastEventSeq` fields. That encoding has been retired in favor of the raw binary upload because (a) AHR frames are already a binary format on disk, so base64 inflates the upload by ~33% with no benefit, and (b) the JSON envelope forces both leader and server to allocate the entire batch in memory before parsing. Servers MAY accept the legacy JSON body indefinitely for backward compatibility — when received, it MUST behave identically to a binary upload of the decoded `frames` bytes with `lastEventSeq` moved into the `X-AH-Last-Event-Seq` header.
 
@@ -2216,7 +2216,7 @@ them identically:
   { "finalizedAt": "2026-04-25T12:30:00Z" }
   ```
 
-  The handler also flushes any registered AHR event writer for the session. Response `501 Not Implemented` if the server has no recordings directory configured. An imported session's finalize carries `X-AH-Recording-Generation` as its appends do, with the same `400` and `409`.
+  The handler also flushes any registered AHR event writer for the session. Response `501 Not Implemented` if the server has no recordings directory configured. The finalize of a session under recording generations carries `X-AH-Recording-Generation` as its appends do, with the same `400` and `409`.
 
 - `PUT /api/v1/sessions/{id}/direct`
 
@@ -2323,7 +2323,7 @@ them identically:
 
 - `GET /api/v1/search/sessions?q=<query>&limit=<n>&agent=<agent>&stream=<bool>`
 
-  Search the server's session index (every recorded session, live or imported, indexed in full: messages, tool calls and inputs, bounded tool output, metadata and URLs) for the caller's tenant, and rank what matched; the index, its ranking and its bounds are [Fleet-Session-Archive.md §4](../Fleet-Session-Archive.md#4-index), the hit schema [Federated-Session-Search.md §5](../Federated-Session-Search.md#5-hit-classification--data-schema). `q` is required (`400` without it); `limit` is 1 to 100 (default 20); `agent` keeps one agent's sessions. A hit names only a session the caller may address (its tenant, and its team where teams scope sessions).
+  Search the server's session index (every recorded session, live or imported, indexed in full: messages, tool calls and inputs, bounded tool output, metadata and URLs) for the caller's tenant, and rank what matched; the index, its ranking and its bounds are [Fleet-Session-Archive.md §4](../Fleet-Session-Archive.md#4-index), the hit schema [Federated-Session-Search.md §5](../Federated-Session-Search.md#5-hit-classification--data-schema). A hit carries the session's provenance (`node_hostname`, `native_session_id`, `native_file_path`) where it has one, and `has_filesystem_snapshots` from the session's own snapshot state; since FSA10 it has no `imported` field. `q` is required (`400` without it); `limit` is 1 to 100 (default 20); `agent` keeps one agent's sessions. A hit names only a session the caller may address (its tenant, and its team where teams scope sessions).
 
   Response `200 OK`:
 
@@ -2344,7 +2344,6 @@ them identically:
         "matched_snippet": "…The ledger flush now retries with jittered backoff after a lease conflict…",
         "score": 0.96,
         "has_filesystem_snapshots": false,
-        "imported": true,
         "native_session_id": "c3c3…",
         "native_file_path": "/home/u/.claude/projects/-work-ledger/c3c3….jsonl",
         "node_hostname": "build-03",
@@ -3673,6 +3672,9 @@ Endpoints for querying registered executor hosts and fleet availability.
     on its server, which the daemon opens with the catalog entry's credential
     (the transport `ah session attach` uses through the daemon); the session
     is raised to its full event and PTY stream while the socket is open.
+    The daemon sends a WebSocket Ping every 20 s and closes a socket that
+    has sent nothing (a Pong included) for 45 s, so a half-open connection
+    does not keep the session raised.
     `mode=observer` is passed on and enforced by the daemon too. Both
     framings are served (the JSON envelope the WebUI panel reads, and
     `framing=binary`). A failure to open is answered before the upgrade

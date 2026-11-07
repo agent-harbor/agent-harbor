@@ -1,0 +1,57 @@
+#+TITLE: The inbox lists sessions that GET /sessions/<id> answers 404 for, and Next lands on "Task not found"
+
+* Issue
+  :PROPERTIES:
+  :status: open (cause routed to hub-session-identity; whether Next should skip such items is an operator decision)
+  :recorded: 2026-11-06
+  :observed_in: the operator's local daemon (REST on 127.0.0.1:3001, ah 0.6.16, release channel) whose inbox mirrors the fleet; headless Chromium, read-only (every non-GET request aborted)
+  :area: =GET /api/v1/inbox= versus =GET /api/v1/sessions/{id}=; WebUI task page, header Next and Prev
+  :owner: webui-taskpage (symptom); hub-session-identity (cause)
+  :milestone: milestones/2026-11-05-WebUI-Task-Details-Page.milestones.org M5
+  :END:
+
+* Observed
+
+  The inbox held 137 items. Reading =GET /api/v1/sessions/{id}= for the session of
+  every item gave 200 for most and 404 for 28:
+
+  - 23 sessions of host =m4=, among them =586a200d-f2f7-4f24-bff1-c4d9406c7e4c=
+    and =fc255d74-8dbc-411d-a9a0-56035be0d80e=;
+  - 2 of =gpu-server-001=;
+  - 1 each of =nixos-ci-bare-002=, =nixos-ci-bare-003= and =arch=.
+
+  Sessions of the same hosts that are not among those answer 200, so the
+  host alone does not decide it. A 404 is answered in about 2 ms (the other
+  reads take 80 to 100 ms).
+
+  In the task page, Next (and the warm page behind it) onto such an item shows
+  the full-page "Task not found, The requested task could not be loaded."
+  and nothing else; the page behind it, and the Next button with it, is gone,
+  so the operator must go back by hand. The same happens on the build in
+  =agents= (e9028bc9000 and later) as on the daemon's own bundle.
+
+* Expected
+
+  An item the inbox offers is a session the page can open. Either the inbox
+  lists only sessions its own server can serve (=specs/Inbox-Prioritization.md=
+  candidate rules), or the page says what is wrong and keeps its Next and Prev.
+
+* Not established
+
+  - Why those sessions 404 here: this daemon relays fleet sessions it knows,
+    and those it does not know it may not serve (macos-app's finding on hub
+    sessions, TDP/PLB-AREQ7: the daemon does not relay several reads). The
+    hub on macbook-2012 may serve them; it has not been read (it needs the
+    operator's sign-in).
+  - Whether Next should skip an unopenable item. That is an operator decision;
+    this issue does not change Next's order (Inbox-Prioritization.md).
+
+* Reproduction
+
+  #+begin_example
+  curl -s http://127.0.0.1:3001/api/v1/inbox > inbox.json
+  # for every "session":{"id":"<id>"} in it:
+  curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:3001/api/v1/sessions/<id>
+  #+end_example
+
+  Then open an item before a 404 one in the task page and press Next.

@@ -32,9 +32,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ah_rest_api_contract::llm_traffic_sources::{
-    ProxyCaptureSource, ProxyRequestsBatch, RelayTunnelsBatch, RelayTunnelsSource,
-    SOURCE_PROXY_CAPTURE, SOURCES_SCHEMA, SessionEventsSource, SourceStatus, SourcesDeclaration,
-    TrafficSourceEvent,
+    CAPTURE_REMOTE_RELAY, ProxyCaptureSource, ProxyRequestsBatch, RelayTunnelsBatch,
+    RelayTunnelsSource, SOURCE_PROXY_CAPTURE, SOURCES_SCHEMA, SessionEventsSource, SourceStatus,
+    SourcesDeclaration, TrafficSourceEvent,
 };
 use tokio::sync::broadcast;
 use tokio_util::task::TaskTracker;
@@ -148,6 +148,9 @@ pub struct TrafficReporter {
     tx: broadcast::Sender<ExpectedEventRequest>,
     /// `None` for a guest relay, which reads no proxy log.
     reader: Option<CaptureRecordsReader>,
+    /// Whether the proxy's log is a source (a reader was given); kept apart
+    /// from `reader`, which a report takes while it reads.
+    reads_proxy_log: bool,
     tunnel_log: Arc<TunnelLog>,
     /// The capture session (the launch) the records belong to.
     capture_session_id: String,
@@ -170,6 +173,7 @@ impl TrafficReporter {
     ) -> Self {
         Self {
             tx,
+            reads_proxy_log: reader.is_some(),
             reader,
             tunnel_log,
             capture_session_id,
@@ -202,10 +206,10 @@ impl TrafficReporter {
             recording: "on".to_string(),
             off_reason: None,
             session_events: SessionEventsSource {
-                capture: "remote-relay".to_string(),
+                capture: CAPTURE_REMOTE_RELAY.to_string(),
                 bodies: false,
             },
-            proxy_capture: self.reader.as_ref().map(|_| ProxyCaptureSource {
+            proxy_capture: self.reads_proxy_log.then(|| ProxyCaptureSource {
                 origin: self.origin.clone(),
                 capture_session_id: self.capture_session_id.clone(),
             }),
@@ -231,19 +235,45 @@ impl TrafficReporter {
     }
 
     async fn report_proxy(&mut self, is_final: bool) {
-        let Some(reader) = self.reader.as_ref() else {
+        // Taken for the report, so the cursor can move while it reads.
+        let Some(reader) = self.reader.take() else {
             return;
         };
+        self.report_proxy_with(&reader, is_final).await;
+        self.reader = Some(reader);
+    }
+
+    async fn report_proxy_with(&mut self, reader: &CaptureRecordsReader, is_final: bool) {
         let mut records = Vec::new();
         let mut failure: Option<RecordsReadError> = None;
         for _ in 0..MAX_PAGES_PER_REPORT {
-            match reader.read_after(self.after).await {
+            match reader.read_after(&self.capture_session_id, self.after).await {
                 Ok(page) => {
                     let full = page.records.len() >= super::capture::MAX_REQUEST_RECORDS_PER_PAGE;
                     self.after = page.next.max(self.after);
                     records.extend(page.records);
-                    if !full {
-                        break;
+                    if full {
+                        continue;
+                    }
+                    // LRC-AREQ5: once every record of a session the proxy
+                    // closed is read, the session that replaced it is read
+                    // from its first record, declared as a source of its own.
+                    let next = reader.session_after(&self.capture_session_id);
+                    match next {
+                        Some(next) if page.closed => {
+                            self.follow(next, std::mem::take(&mut records));
+                        }
+                        _ => break,
+                    }
+                }
+                // A session the proxy no longer knows has no records left to
+                // read; the one that replaced it has.
+                Err(RecordsReadError::Refused { status, ref code })
+                    if super::relay::refusal_names_an_unusable_capture_session(status, code)
+                        && reader.session_after(&self.capture_session_id).is_some() =>
+                {
+                    if let Some(next) = reader.session_after(&self.capture_session_id) {
+                        self.follow(next, std::mem::take(&mut records));
                     }
                 }
                 Err(error) => {
@@ -278,6 +308,21 @@ impl TrafficReporter {
             self.send_proxy_batch(records, is_final);
         }
         self.failing = false;
+    }
+
+    /// Move the cursor to `next`, the session that replaced the one read
+    /// so far (LRC-AREQ5): the old session's last `records` go out as its
+    /// final batch, since nothing more is served under it, and `next` is
+    /// declared and read from its first record.
+    fn follow(
+        &mut self,
+        next: String,
+        records: Vec<ah_rest_api_contract::llm_traffic_sources::ProxyRequestRecord>,
+    ) {
+        self.send_proxy_batch(records, true);
+        self.capture_session_id = next;
+        self.after = 0;
+        self.declare();
     }
 
     fn send_proxy_batch(

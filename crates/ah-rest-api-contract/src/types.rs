@@ -3306,6 +3306,16 @@ pub struct SessionActivity {
     // specs/Live-Upgrades.md § Display, § Detecting a pending upgrade (OD-14).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub runner_behind: bool,
+    /// The session is `running`, and a new launch of its agent would run
+    /// another executable than the one it runs (usually a newer build): an
+    /// agent upgrade is pending.
+    /// The new version is not carried (the daemon judges this without
+    /// running anything the session recorded); clients show it as `pending
+    /// agent <reported version>→?`. Absent (false) otherwise, when nothing
+    /// tells what the session's agent runs, and from servers that predate it.
+    // specs/Live-Upgrades.md § Detecting a pending upgrade, § Display.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub agent_upgrade_pending: bool,
 }
 
 /// The state of a session's prompt-cache warmth estimate.
