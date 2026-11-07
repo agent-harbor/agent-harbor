@@ -79,6 +79,30 @@
      path a reserved budget, so that a renewal cannot fail behind session
      traffic.
 
+* The failed request is not in the hub's log
+
+  The launch's 500 cannot be matched to a log line. Searching the hub log
+  for nixos-ci-bare-002's launch (llm-proxy device afc43a6b, before
+  21:45Z) finds:
+
+  - no line for a request answered =5xx= (the only =tower_http … on_failure=
+    of the evening is the 18:49Z SVID renewal), and no =PoolTimedOut=: sqlx
+    logs only an acquire that eventually succeeds slowly, never one that
+    times out;
+  - authentication audit lines that carry neither a device nor an address
+    (=client_ip=unknown=), so a request cannot be attributed to a device.
+
+  The likeliest window is 20:56Z, but this is inferred, not verified:
+
+  - 20:55:49Z: the device's session 73a07373 is reported =completed=;
+  - 20:56:08Z: four pool acquires succeed after 13.3–15.0 s, the evening's
+    longest waits;
+  - 20:57:33Z: the device registers a new session, 2b6aecc9.
+
+  A 5xx should be logged with its route, the status, the cause
+  (=PoolTimedOut=) and the authenticated device, so that a launch failure
+  reported by a device can be found on the server.
+
 * Evidence
 
   - =crates/ah-rest-server/src/error.rs=, =ServerError::Database(err)= →
