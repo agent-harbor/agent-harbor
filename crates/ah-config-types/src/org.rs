@@ -96,8 +96,9 @@ pub struct OrgConfig {
 }
 
 /// A `[[org.roles]]` entry: a role and the request-category grants it confers,
-/// optionally scoped to a set of projects.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// optionally scoped to a set of projects. `Eq` is not derived because the
+/// optional `budget` carries USD amounts as `f64`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 #[serde(deny_unknown_fields)]
@@ -117,6 +118,13 @@ pub struct OrgRole {
     /// `None` means the grants apply to every project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub projects: Option<Vec<String>>,
+
+    /// The role's spend caps: a `budget` table on this entry, written as
+    /// `[org.roles.budget]` directly after the `[[org.roles]]` header (or as an
+    /// inline table). Unknown keys inside it are rejected. See
+    /// [`crate::spend::RoleBudgetConfig`] and `specs/Spend-Circuit-Breakers.md`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<crate::spend::RoleBudgetConfig>,
 }
 
 /// A `[[org.people]]` entry: a person, the roles they hold, the external

@@ -1036,7 +1036,8 @@ OUTPUT
   of the proxy (decision Q95) also carries health: the record as the proxy
   stored it ({account_id, state, first_failure_at_ms, last_failure_at_ms,
   failures, failure_class, window_ms, min_failures, unhealthy_at_ms?,
-  cause? (persisted | second_channel_confirmed), second_channel? {outcome,
+  cause? (persisted | second_channel_confirmed | organization_refused),
+  second_channel? {outcome,
   at_ms, method, detail?}, recovered? {cause, at_ms}}) with state as of now
   and why, the human view's explanation. It is added by the command from
   this host's store, not served by the daemon; --watch --json does not
