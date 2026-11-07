@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Public telemetry badge storage (`specs/Public-Telemetry-Badges.md`;
-//! migration `20261105000100_telemetry_badges`): the settings store, the
-//! per-user deduplication ledger and the materialized rollup.
+//! migrations `20261105000100_telemetry_badges` and
+//! `20261107000200_telemetry_badge_orgs`): the settings store, the per-user
+//! deduplication ledger, the materialized rollup, the organization opt-out,
+//! the organization each ledger row is counted under, and the sessions a
+//! badge owner owns (the local owner of a single-user installation included).
 //!
 //! # Mocks
 //!
@@ -20,15 +23,31 @@ mod test_log;
 use std::path::Path;
 
 use ah_domain_types::telemetry_badge::{
-    BadgeCommitObservation, BadgePullRequestAction, BadgePullRequestObservation,
-    BadgePullRequestStatus, BadgeTheme, BadgeWindow, TelemetryBadgeConfig,
+    BadgeCommitObservation, BadgeOrgExclusions, BadgePullRequestAction,
+    BadgePullRequestObservation, BadgePullRequestStatus, BadgeTheme, BadgeWindow,
+    TelemetryBadgeConfig,
 };
 use ah_local_db::{
-    BadgeLedgerStore, BadgeUserRollupStore, CommitLedgerOutcome, Database, Error,
+    BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeOwnedSession,
+    BadgeUserRollupStore, CommitLedgerOutcome, DEFAULT_TENANT_ID, Database, Error,
     MaterializedBadgeRollup, PoolConfig, PostgresConfig, PullRequestLedgerOutcome, SslMode,
     TelemetryBadgeConfigStore,
 };
 use test_log::TestLog;
+
+/// No organization is excluded: every observation of the single-tenant
+/// scenarios below is the default organization's.
+static NO_EXCLUSIONS: std::sync::LazyLock<BadgeOrgExclusions> =
+    std::sync::LazyLock::new(BadgeOrgExclusions::default);
+
+/// `user` observing in the default organization, nothing excluded.
+fn by(user: &str) -> BadgeObserver<'_> {
+    BadgeObserver {
+        user_id: user,
+        org_id: DEFAULT_TENANT_ID,
+        exclusions: &NO_EXCLUSIONS,
+    }
+}
 
 fn user() -> String {
     format!("user-{}", uuid::Uuid::new_v4().simple())
@@ -214,12 +233,12 @@ async fn commit_ledger(log: &mut TestLog, db: &Database) {
     // session, a replay) records the same id.
     let first = commit("s1", 'a', '1', Some('p'), (10, 3), 1_000);
     assert_eq!(
-        ledger.record_commit(&alice, &first).await.unwrap(),
+        ledger.record_commit(&by(&alice), &first).await.unwrap(),
         CommitLedgerOutcome::Counted
     );
     let again = commit("s2", 'a', '1', Some('p'), (10, 3), 900);
     assert_eq!(
-        ledger.record_commit(&alice, &again).await.unwrap(),
+        ledger.record_commit(&by(&alice), &again).await.unwrap(),
         CommitLedgerOutcome::SameCommit
     );
 
@@ -227,34 +246,34 @@ async fn commit_ledger(log: &mut TestLog, db: &Database) {
     // (whitespace the patch id ignores) and must not replace the counts.
     let rebased = commit("s3", 'a', '2', Some('p'), (11, 4), 2_000);
     assert_eq!(
-        ledger.record_commit(&alice, &rebased).await.unwrap(),
+        ledger.record_commit(&by(&alice), &rebased).await.unwrap(),
         CommitLedgerOutcome::SameChange
     );
     // A late replay of the pre-rebase id: still one commit, and the row
     // keeps the more recently observed id.
     let late = commit("s4", 'a', '1', Some('p'), (10, 3), 1_500);
     assert_eq!(
-        ledger.record_commit(&alice, &late).await.unwrap(),
+        ledger.record_commit(&by(&alice), &late).await.unwrap(),
         CommitLedgerOutcome::SameChange
     );
 
     // The same change cherry-picked into another repository counts there.
     let other_repo = commit("s5", 'b', '3', Some('p'), (10, 3), 2_500);
     assert_eq!(
-        ledger.record_commit(&alice, &other_repo).await.unwrap(),
+        ledger.record_commit(&by(&alice), &other_repo).await.unwrap(),
         CommitLedgerOutcome::Counted
     );
     // Commits without a patch id never match each other by change.
     for (id, at) in [('4', 3_000), ('5', 3_100)] {
         let merge = commit("s5", 'a', id, None, (0, 0), at);
         assert_eq!(
-            ledger.record_commit(&alice, &merge).await.unwrap(),
+            ledger.record_commit(&by(&alice), &merge).await.unwrap(),
             CommitLedgerOutcome::Counted
         );
     }
     // Another user's ledger is separate.
     assert_eq!(
-        ledger.record_commit(&bob, &first).await.unwrap(),
+        ledger.record_commit(&by(&bob), &first).await.unwrap(),
         CommitLedgerOutcome::Counted
     );
 
@@ -297,40 +316,83 @@ async fn late_patch_id(log: &mut TestLog, db: &Database) {
     let alice = user();
     let bare = commit("s1", 'a', '1', None, (10, 3), 1_000);
     assert_eq!(
-        ledger.record_commit(&alice, &bare).await.unwrap(),
+        ledger.record_commit(&by(&alice), &bare).await.unwrap(),
         CommitLedgerOutcome::Counted
     );
     let with_patch = commit("s1", 'a', '1', Some('p'), (10, 3), 1_000);
     assert_eq!(
-        ledger.record_commit(&alice, &with_patch).await.unwrap(),
+        ledger.record_commit(&by(&alice), &with_patch).await.unwrap(),
         CommitLedgerOutcome::SameCommit
     );
     let rebased = commit("s2", 'a', '2', Some('p'), (10, 3), 2_000);
     assert_eq!(
-        ledger.record_commit(&alice, &rebased).await.unwrap(),
+        ledger.record_commit(&by(&alice), &rebased).await.unwrap(),
         CommitLedgerOutcome::SameChange,
         "the late patch id was kept, so the rebase is the same change"
     );
 
-    // A patch id another row of the repository already holds is not copied
-    // onto a second row, which the unique index would refuse.
-    let other = commit("s3", 'a', '3', None, (1, 0), 3_000);
+    // A commit recorded before patch ids existed (session s3's row has none)
+    // that is later observed with the patch id another row of the repository
+    // holds (s2's rebase of the same change): the two rows are one change
+    // counted twice, and they merge. The merged row keeps the first observed
+    // form's lines and first session (s1's commit, observed at 1 000), the
+    // earliest and latest observation times, and the most recently observed
+    // id.
+    let unpatched = commit("s3", 'a', '3', None, (7, 7), 500);
     assert_eq!(
-        ledger.record_commit(&alice, &other).await.unwrap(),
-        CommitLedgerOutcome::Counted
+        ledger.record_commit(&by(&alice), &unpatched).await.unwrap(),
+        CommitLedgerOutcome::Counted,
+        "an old recording: no patch id, so no match by change"
     );
-    let clash = commit("s3", 'a', '3', Some('p'), (1, 0), 3_000);
     assert_eq!(
-        ledger.record_commit(&alice, &clash).await.unwrap(),
-        CommitLedgerOutcome::SameCommit
+        ledger.commits(&alice).await.unwrap().len(),
+        2,
+        "counted twice"
+    );
+    let reobserved = commit("s4", 'a', '3', Some('p'), (7, 7), 3_000);
+    assert_eq!(
+        ledger.record_commit(&by(&alice), &reobserved).await.unwrap(),
+        CommitLedgerOutcome::SameChange,
+        "the re-observed commit gains its patch id and folds into the holder"
     );
     let rows = ledger.commits(&alice).await.unwrap();
     log.record(format!("late patch id ledger: {rows:#?}"));
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 1, "one change, one row: {rows:#?}");
+    let merged = &rows[0];
+    assert_eq!(merged.patch_id_sha256, Some(hex('p')));
+    assert_eq!(merged.commit_sha, sha('3'), "the most recently observed id");
     assert_eq!(
-        rows.iter().filter(|row| row.patch_id_sha256 == Some(hex('p'))).count(),
-        1
+        (merged.lines_added, merged.lines_removed),
+        (7, 7),
+        "the lines of the earliest observed form (s3's, at 500)"
     );
+    assert_eq!(merged.first_session_id, "s3");
+    assert_eq!(
+        (merged.first_observed_at, merged.last_observed_at),
+        (500, 3_000)
+    );
+    // Observed again under either id: still one row, nothing more counts.
+    for id in ['1', '2', '3'] {
+        let again = commit("s5", 'a', id, Some('p'), (1, 1), 3_100);
+        assert_ne!(
+            ledger.record_commit(&by(&alice), &again).await.unwrap(),
+            CommitLedgerOutcome::Counted
+        );
+    }
+    assert_eq!(ledger.commits(&alice).await.unwrap().len(), 1);
+
+    // The patch holder is an unrelated row: a commit without a patch id whose
+    // re-observation carries none merges with nothing.
+    let merge_commit = commit("s6", 'a', '9', None, (0, 0), 4_000);
+    assert_eq!(
+        ledger.record_commit(&by(&alice), &merge_commit).await.unwrap(),
+        CommitLedgerOutcome::Counted
+    );
+    assert_eq!(
+        ledger.record_commit(&by(&alice), &merge_commit).await.unwrap(),
+        CommitLedgerOutcome::SameCommit
+    );
+    assert_eq!(ledger.commits(&alice).await.unwrap().len(), 2);
 }
 
 /// The request ledger: opened then merged folds into one row; an update of a
@@ -342,7 +404,7 @@ async fn request_ledger(log: &mut TestLog, db: &Database) {
 
     assert_eq!(
         ledger
-            .record_pull_request(&alice, &request("s1", 7, Updated, Some('9'), 50))
+            .record_pull_request(&by(&alice), &request("s1", 7, Updated, Some('9'), 50))
             .await
             .unwrap(),
         PullRequestLedgerOutcome::Ignored,
@@ -357,7 +419,7 @@ async fn request_ledger(log: &mut TestLog, db: &Database) {
         request("s4", 7, Opened, None, 400),
         request("s4", 8, Merged, Some('8'), 500),
     ] {
-        ledger.record_pull_request(&alice, &observation).await.unwrap();
+        ledger.record_pull_request(&by(&alice), &observation).await.unwrap();
     }
     let rows = ledger.pull_requests(&alice).await.unwrap();
     log.record(format!("requests: {rows:#?}"));
@@ -388,44 +450,334 @@ async fn request_ledger(log: &mut TestLog, db: &Database) {
     );
 }
 
-/// A user's sessions are the sessions of the tasks they created.
-async fn user_sessions(db: &Database) {
-    let ledger = BadgeLedgerStore::new(db.pool());
-    let alice = user();
-    let suffix = uuid::Uuid::new_v4().simple().to_string();
-    for (task, owner) in [
-        (format!("t1-{suffix}"), Some(alice.as_str())),
-        (format!("t2-{suffix}"), None),
-    ] {
+/// Insert a task (with its creator, or none) in `org` and two sessions of it.
+async fn task_with_sessions(db: &Database, task: &str, owner: Option<&str>, org: &str) {
+    // `org_id` is a UUID column on PostgreSQL and text on SQLite.
+    let org_param = match db.backend() {
+        ah_local_db::DatabaseBackend::Postgres => "CAST(? AS UUID)",
+        _ => "?",
+    };
+    // The organization row tasks reference (a foreign key on PostgreSQL).
+    let sql = ah_local_db::dialect::portable(
+        db.pool(),
+        &format!(
+            "INSERT INTO orgs (id, name, slug, status) VALUES ({org_param}, 'o', ?, 'active') \
+             ON CONFLICT DO NOTHING"
+        ),
+    )
+    .await
+    .unwrap();
+    sqlx::query(&sql)
+        .bind(org)
+        .bind(format!("badge-{org}"))
+        .execute(db.pool())
+        .await
+        .unwrap();
+    let sql = ah_local_db::dialect::portable(
+        db.pool(),
+        &format!(
+            "INSERT INTO tasks (id, prompt, created_by_user_id, org_id) \
+             VALUES (?, 'p', ?, {org_param})"
+        ),
+    )
+    .await
+    .unwrap();
+    sqlx::query(&sql)
+        .bind(task)
+        .bind(owner)
+        .bind(org)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    for n in 0..2 {
         let sql = ah_local_db::dialect::portable(
             db.pool(),
-            "INSERT INTO tasks (id, prompt, created_by_user_id) VALUES (?, 'p', ?)",
+            &format!(
+                "INSERT INTO sessions (id, task_id, status, started_at, org_id) \
+                 VALUES (?, ?, 'completed', '2026-11-05T00:00:00Z', {org_param})"
+            ),
         )
         .await
         .unwrap();
-        sqlx::query(&sql).bind(&task).bind(owner).execute(db.pool()).await.unwrap();
-        for n in 0..2 {
-            let sql = ah_local_db::dialect::portable(
-                db.pool(),
-                "INSERT INTO sessions (id, task_id, status, started_at) \
-                 VALUES (?, ?, 'completed', '2026-11-05T00:00:00Z')",
-            )
+        sqlx::query(&sql)
+            .bind(format!("{task}-s{n}"))
+            .bind(task)
+            .bind(org)
+            .execute(db.pool())
             .await
             .unwrap();
-            sqlx::query(&sql)
-                .bind(format!("{task}-s{n}"))
-                .bind(&task)
-                .execute(db.pool())
-                .await
-                .unwrap();
-        }
     }
+}
+
+/// A user's sessions are the sessions of the tasks they created, with their
+/// organizations; the local owner of a single-user installation also owns
+/// the sessions of tasks with no recorded creator; nobody else does.
+async fn owned_sessions(db: &Database) {
+    let ledger = BadgeLedgerStore::new(db.pool());
+    let alice = user();
+    let suffix = uuid::Uuid::new_v4().simple().to_string();
+    let other_org = uuid::Uuid::new_v4().to_string();
+    task_with_sessions(db, &format!("t1-{suffix}"), Some(&alice), DEFAULT_TENANT_ID).await;
+    task_with_sessions(db, &format!("t2-{suffix}"), None, DEFAULT_TENANT_ID).await;
+    task_with_sessions(db, &format!("t3-{suffix}"), Some(&alice), &other_org).await;
+    let session = |task: &str, n: u8, org: &str| BadgeOwnedSession {
+        session_id: format!("{task}-{suffix}-s{n}"),
+        org_id: org.to_string(),
+    };
+    let alices = vec![
+        session("t1", 0, DEFAULT_TENANT_ID),
+        session("t1", 1, DEFAULT_TENANT_ID),
+        session("t3", 0, &other_org),
+        session("t3", 1, &other_org),
+    ];
     assert_eq!(
-        ledger.user_session_ids(&alice).await.unwrap(),
-        vec![format!("t1-{suffix}-s0"), format!("t1-{suffix}-s1")],
-        "only the sessions of alice's task"
+        ledger.owned_sessions(&alice, false).await.unwrap(),
+        alices,
+        "only the sessions of alice's tasks, in every organization"
     );
-    assert!(ledger.user_session_ids(&user()).await.unwrap().is_empty());
+    assert!(ledger.owned_sessions(&user(), false).await.unwrap().is_empty());
+    // The local owner: alice's sessions and the unattributed ones. Other
+    // tests' unattributed sessions share the database, so look only at this
+    // test's.
+    let local: Vec<BadgeOwnedSession> = ledger
+        .owned_sessions(&alice, true)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|owned| owned.session_id.contains(&suffix))
+        .collect();
+    let mut expected = alices.clone();
+    expected.extend([
+        session("t2", 0, DEFAULT_TENANT_ID),
+        session("t2", 1, DEFAULT_TENANT_ID),
+    ]);
+    expected.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+    assert_eq!(
+        local, expected,
+        "the local owner also owns unattributed sessions"
+    );
+    let orgs = ledger.owner_org_ids(&alice, false).await.unwrap();
+    let mut wanted = vec![DEFAULT_TENANT_ID.to_string(), other_org.clone()];
+    wanted.sort();
+    assert_eq!(orgs, wanted, "every organization alice's sessions ran in");
+}
+
+/// Each ledger row records the organization it is counted under. A row
+/// whose organization no longer feeds the badge (opted out or hidden), or
+/// that an older build wrote without one, moves to the organization of the
+/// next feeding session that observes it; a row only an excluded
+/// organization observed keeps that organization.
+async fn ledger_organizations(log: &mut TestLog, db: &Database) {
+    let ledger = BadgeLedgerStore::new(db.pool());
+    let alice = user();
+    let org_a = uuid::Uuid::new_v4().to_string();
+    let org_b = uuid::Uuid::new_v4().to_string();
+    let none = BadgeOrgExclusions::default();
+    let a_excluded = BadgeOrgExclusions::new([org_a.as_str()], []);
+    let record =
+        |org: &str, exclusions: &BadgeOrgExclusions, observation: BadgeCommitObservation| {
+            let alice = alice.clone();
+            let org = org.to_string();
+            let exclusions = exclusions.clone();
+            async move {
+                BadgeLedgerStore::new(db.pool())
+                    .record_commit(
+                        &BadgeObserver {
+                            user_id: &alice,
+                            org_id: &org,
+                            exclusions: &exclusions,
+                        },
+                        &observation,
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+    // Commit 1 seen in org A, then (A since hidden) in org B: B takes it.
+    // Commit 2 seen only in org A: stays A's. Commit 3 seen in A then in B
+    // while A still feeds: stays A's (the first observer's).
+    record(
+        &org_a,
+        &none,
+        commit("s1", 'a', '1', Some('1'), (1, 0), 100),
+    )
+    .await;
+    record(
+        &org_a,
+        &none,
+        commit("s1", 'a', '2', Some('2'), (1, 0), 100),
+    )
+    .await;
+    record(
+        &org_a,
+        &none,
+        commit("s1", 'a', '3', Some('3'), (1, 0), 100),
+    )
+    .await;
+    record(
+        &org_b,
+        &none,
+        commit("s2", 'a', '3', Some('3'), (1, 0), 200),
+    )
+    .await;
+    record(
+        &org_b,
+        &a_excluded,
+        commit("s3", 'a', '1', Some('1'), (1, 0), 300),
+    )
+    .await;
+    // A rebase (same change, new id) observed in B also takes the row over.
+    record(
+        &org_a,
+        &none,
+        commit("s1", 'b', '4', Some('4'), (1, 0), 100),
+    )
+    .await;
+    record(
+        &org_b,
+        &a_excluded,
+        commit("s3", 'b', '5', Some('4'), (1, 0), 300),
+    )
+    .await;
+
+    let rows = ledger.commits(&alice).await.unwrap();
+    log.record(format!("organizations: {rows:#?}"));
+    let org_of = |repo: char, id: char| {
+        rows.iter()
+            .find(|row| row.repo_fingerprint == hex(repo) && row.commit_sha == sha(id))
+            .unwrap_or_else(|| panic!("row {repo}/{id}"))
+            .org_id
+            .clone()
+    };
+    assert_eq!(
+        org_of('a', '1'),
+        Some(org_b.clone()),
+        "taken over by the feeding org"
+    );
+    assert_eq!(
+        org_of('a', '2'),
+        Some(org_a.clone()),
+        "only the excluded org saw it"
+    );
+    assert_eq!(
+        org_of('a', '3'),
+        Some(org_a.clone()),
+        "the first observer keeps it"
+    );
+    assert_eq!(org_of('b', '5'), Some(org_b.clone()), "the rebase moved it");
+
+    // A row an older build wrote has no organization; the next observation
+    // gives it the observer's.
+    let sql = ah_local_db::dialect::portable(
+        db.pool(),
+        "UPDATE badge_attributed_commits SET org_id = NULL \
+         WHERE user_id = ? AND commit_sha = ?",
+    )
+    .await
+    .unwrap();
+    sqlx::query(&sql).bind(&alice).bind(sha('2')).execute(db.pool()).await.unwrap();
+    assert_eq!(
+        ledger
+            .commits(&alice)
+            .await
+            .unwrap()
+            .iter()
+            .find(|r| r.commit_sha == sha('2'))
+            .unwrap()
+            .org_id,
+        None
+    );
+    record(
+        &org_b,
+        &none,
+        commit("s4", 'a', '2', Some('2'), (1, 0), 400),
+    )
+    .await;
+    assert_eq!(
+        ledger
+            .commits(&alice)
+            .await
+            .unwrap()
+            .iter()
+            .find(|r| r.commit_sha == sha('2'))
+            .unwrap()
+            .org_id,
+        Some(org_b.clone())
+    );
+
+    // Requests: opened in A, merged in B after A was hidden: B's; an update
+    // alone in B while A still feeds leaves it A's.
+    let request_by = |org: &str, exclusions: &BadgeOrgExclusions, observation| {
+        let alice = alice.clone();
+        let org = org.to_string();
+        let exclusions = exclusions.clone();
+        async move {
+            BadgeLedgerStore::new(db.pool())
+                .record_pull_request(
+                    &BadgeObserver {
+                        user_id: &alice,
+                        org_id: &org,
+                        exclusions: &exclusions,
+                    },
+                    &observation,
+                )
+                .await
+                .unwrap()
+        }
+    };
+    use BadgePullRequestAction::{Merged, Opened, Updated};
+    request_by(&org_a, &none, request("s1", 1, Opened, Some('1'), 100)).await;
+    request_by(&org_a, &none, request("s1", 2, Opened, Some('1'), 100)).await;
+    request_by(&org_b, &none, request("s2", 2, Updated, Some('2'), 200)).await;
+    request_by(&org_b, &a_excluded, request("s3", 1, Merged, None, 300)).await;
+    let requests = ledger.pull_requests(&alice).await.unwrap();
+    log.record(format!("request organizations: {requests:#?}"));
+    assert_eq!(requests[0].org_id, Some(org_b.clone()));
+    assert_eq!(requests[0].status, BadgePullRequestStatus::Merged);
+    assert_eq!(requests[1].org_id, Some(org_a.clone()));
+    assert_eq!(requests[1].latest_head_sha, Some(sha('2')));
+}
+
+/// An organization's opt-out defaults off, round-trips, lists the
+/// organizations that opted out, and drops every user's materialized rollup
+/// in the same transaction. A user's hidden organizations round-trip
+/// normalized (trimmed, sorted, deduplicated).
+async fn organization_settings(db: &Database) {
+    let orgs = BadgeOrgSettingsStore::new(db.pool());
+    let rollups = BadgeUserRollupStore::new(db.pool());
+    let configs = TelemetryBadgeConfigStore::new(db.pool());
+    let org = uuid::Uuid::new_v4().to_string();
+    assert!(!orgs.opted_out(&org).await.unwrap(), "default: takes part");
+    let (alice, bob) = (user(), user());
+    let materialized = MaterializedBadgeRollup {
+        bucket_start: 300,
+        config_revision: 0,
+        rollup: "{}".to_string(),
+    };
+    rollups.put(&alice, &materialized).await.unwrap();
+    rollups.put(&bob, &materialized).await.unwrap();
+    orgs.save(&org, true).await.unwrap();
+    assert!(orgs.opted_out(&org).await.unwrap());
+    assert!(orgs.opted_out_org_ids().await.unwrap().contains(&org));
+    assert_eq!(rollups.get(&alice).await.unwrap(), None, "invalidated");
+    assert_eq!(rollups.get(&bob).await.unwrap(), None, "every user's");
+    orgs.save(&org, false).await.unwrap();
+    assert!(!orgs.opted_out(&org).await.unwrap());
+    assert!(!orgs.opted_out_org_ids().await.unwrap().contains(&org));
+    assert!(
+        orgs.save("  ", true).await.is_err(),
+        "an organization is required"
+    );
+
+    let config = TelemetryBadgeConfig {
+        hidden_org_ids: vec![" b ".into(), "a".into(), String::new(), "b".into()],
+        ..TelemetryBadgeConfig::default()
+    };
+    configs.save(&alice, &config).await.unwrap();
+    assert_eq!(
+        configs.get(&alice).await.unwrap().config.hidden_org_ids,
+        vec!["a".to_string(), "b".to_string()]
+    );
 }
 
 /// Concurrent writers (two replicas materializing the same user, or a
@@ -450,7 +802,7 @@ async fn concurrent_commit_writers(log: &mut TestLog, db: &Database) {
             4_000 + writer,
         );
         writers.push(tokio::spawn(async move {
-            BadgeLedgerStore::new(db.pool()).record_commit(&alice, &observation).await
+            BadgeLedgerStore::new(db.pool()).record_commit(&by(&alice), &observation).await
         }));
     }
     let mut outcomes = Vec::new();
@@ -484,7 +836,9 @@ async fn all(log: &mut TestLog, db: &Database) {
     late_patch_id(log, db).await;
     concurrent_commit_writers(log, db).await;
     request_ledger(log, db).await;
-    user_sessions(db).await;
+    owned_sessions(db).await;
+    ledger_organizations(log, db).await;
+    organization_settings(db).await;
 }
 
 #[tokio::test]

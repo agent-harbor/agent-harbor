@@ -414,8 +414,11 @@ pub use session_workspace_cleanups::{
 /// settings, the per-user deduplicated commit / request ledger, and the
 /// materialized per-user rollup.
 pub use telemetry_badges::{
-    BadgeLedgerStore, BadgeUserRollupStore, CommitLedgerOutcome, MaterializedBadgeRollup,
-    PullRequestLedgerOutcome, StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore,
+    BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeOwnedSession,
+    BadgeUserRollupStore, CommitLedgerOutcome, HOSTED_BADGE_RELATIONS, HOSTED_BADGE_SERVICE_POLICY,
+    HostedBadgeRelation, HostedBadgeScope, MaterializedBadgeRollup, PullRequestLedgerOutcome,
+    StoredTelemetryBadgeConfig, TelemetryBadgeConfigStore, connect_badge_service_pool,
+    hosted_badge_service_role,
 };
 
 /// Admission control + per-workload connection budgets (Durable-Execution-

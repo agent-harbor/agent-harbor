@@ -5,11 +5,10 @@
 -- file for the model. Integers are `bigint` so both backends decode every
 -- count and flag as i64.
 --
--- Hosted posture (Hosted-Tenant-Isolation.md): the relations are keyed by
--- user, with no tenant column, so they fall outside the tenant-column
--- predicate. No hosted serving path reads or writes them in this version:
--- the badge endpoints that will (badge milestone M4) must converge them as
--- user-scoped relations before they are mounted on the hosted plane.
+-- Hosted posture (Hosted-Tenant-Isolation.md, class B): the relations are
+-- user-scoped data that crosses tenants, reachable only through the badge
+-- service role; ah-migrate converges that posture (`converge_badge_service`),
+-- and migration 20261107000200 gives the ledger its `org_id`.
 
 CREATE TABLE user_telemetry_badge_configs (
     user_id                        text NOT NULL,
