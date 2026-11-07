@@ -1095,11 +1095,29 @@ n / (n + 1.2)) / 8`, in `[0, 1)`, so occurrences never lift a session past a
   title, snippet, working directory, native path and pull-request URLs,
   and an excerpt's title and every turn's text. The session's other routes
   (`/events`, `/conversation`, `/recording`, …) are not data endpoints and
-  keep the tenant-zero path. A multi-tenant server keeps its tenant
+  keep the tenant-zero path.
+- **Access on a multi-tenant server (FSA11).** The two routes are
+  `session-history` data endpoints there too, since a program that mines
+  recorded sessions through the API is the same risk on the hosted platform
+  (operator direction, 2026-11-06). The server keeps its tenant
   authentication and scoping above (as on every data endpoint there, the
-  local daemon's session and UI tokens are refused) and neither charges,
-  masks nor audits these reads: its one REST-credential principal is shared
-  by every tenant, so a budget would let one tenant exhaust another's.
+  local daemon's session and UI tokens are refused), and every read is
+  charged, masked and audited as on a single-user server, per caller
+  ([Sensitive-Data-Sources.md § "Read budgets on a multi-tenant server"](Sensitive-Data-Sources.md#read-budgets-on-a-multi-tenant-server)):
+  - the budget is one ledger per (organization, user): the user is the
+    platform user the tenant middleware authenticated (a JWT's `sub`, or
+    the hosted browser session's user); callers that name no user (an
+    `AhSdkToken`) share one ledger per organization. Over budget is
+    `429 read-budget-exhausted`;
+  - the ledger is in the server process's memory, bounded (10,000
+    principals, the least recently used evicted when full) and reset on a
+    restart. It holds per process: several replicas behind one endpoint
+    would each keep their own, and a shared store is needed only then;
+  - hits and excerpts are always masked: hosted has no step-up;
+  - each read, admitted or refused, is recorded in the organization's
+    `policy_decision_log` chain, in its signed tenant transaction, under the
+    user's tenant-scoped pseudonym; a read that cannot be recorded is not
+    served.
 - **CLI.** `ah search --sessions <query>` (options `--server <name|url>`,
   `--agent`, `--limit`, `--format text|table|json`) asks one server (the one
   `--server` names, else this machine's daemon) and prints a table, one row
@@ -1812,7 +1830,10 @@ names what does not exist yet and the milestone that builds it.
   as `session-history` data endpoints by `is_session_search_route` in
   `crates/ah-rest-server/src/data_auth.rs`, and charged, masked and audited
   by `begin_session_history_read`, `mask_hit` and `mask_excerpt` in
-  `handlers/session_search.rs`. The server's key
+  `handlers/session_search.rs`; on a multi-tenant server the caller is
+  attributed by `DataPrincipal::attributed_to_tenant` and budgeted under
+  `BudgetKey::TenantUser` (`crates/ah-rest-server/src/data_access/budget.rs`,
+  FSA11). The server's key
   source is `AppState::chat_history_keys`; the `events.ahr` readers are in
   `crates/ah-rest-server/src/ahr_events.rs`. _Not there:_ the federated
   fan-out to executors (Federated-Session-Search.md §3.3 item 2) and the
