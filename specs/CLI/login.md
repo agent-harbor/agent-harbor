@@ -6,10 +6,15 @@
 
 ## Planned Changes
 
-☐ Planned. Operator decision of 2026-11-04: `ah enroll` is retired and folded
-into `ah login`, so one command connects a machine to a server, whether a
-person signs in or an operator enrolls a host unattended. Plan:
+◐ Partly implemented. Operator decision of 2026-11-04: `ah enroll` is retired
+and folded into `ah login`, so one command connects a machine to a server,
+whether a person signs in or an operator enrolls a host unattended. Plan:
 [2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org](../../milestones/2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org).
+Every `ah login` form in the right-hand column below is implemented
+([§ Unattended enrollment and enrollment management](#unattended-enrollment-and-enrollment-management),
+[§ ah logout](#ah-logout)) and runs the code `ah enroll` runs; `ah enroll`
+itself still works until its removal, together with the move of the NixOS
+module and the `--hub` rename, which are still planned.
 
 Nothing `ah enroll` does is lost:
 
@@ -24,6 +29,9 @@ Nothing `ah enroll` does is lost:
 | `ah enroll pause`, `resume`, `set-default`, `reload`, `share --team`                    | `ah login pause`, `resume`, `set-default`, `reload`, `share --team`                                                                                |
 | `ah enroll uninstall` (wipes the identity)                                              | `ah logout --enrollment <NAME>` (removes that operator enrollment and wipes its identity; plain `ah logout` keeps removing only the automatic one) |
 | `ah enroll daemon enable\|disable\|status\|restart\|set`                                | `ah login service enable\|disable\|status\|restart\|set`                                                                                           |
+| `ah enroll install --name <ID>`, `--default`                                            | `ah login --enrollment <NAME>`, `ah login --default`                                                                                               |
+| `ah enroll --state-dir`, `--control-socket`                                             | the same options on `ah login` (and its subcommands) and on `ah logout --enrollment`                                                               |
+| `AH_EXECUTOR_BOOTSTRAP_TOKEN`                                                           | read by the unattended form of `ah login` only, when neither token option is given                                                                 |
 | the `ah-enroll-admin` Unix group                                                        | unchanged: it gates the operator forms of `ah login`                                                                                               |
 
 The names in the right-hand column are this spec's proposal; the decision is
@@ -37,7 +45,8 @@ The semantics stay [Executor-Enrollment.md](../Executor-Enrollment.md)'s
 (§ 2.3, § 2.4). `ah login status` also reports each enrollment's dialed
 address, connection attempt and identity expiry
 ([Fleet-Observability.md](../Fleet-Observability.md) § 4.2). The NixOS
-`ah-enrollment-daemon` module moves to `ah login` in the same change.
+`ah-enrollment-daemon` module moves to `ah login` in the same change as the
+removal of `ah enroll`.
 
 ## Authentication Commands (`ah login`, `ah logout`)
 
@@ -120,26 +129,137 @@ the command fails with a message that says to run
 - **Fleet-Wide Tray Indicator:** The menu-bar/tray status switches from local sessions to "agents running anywhere in my fleet".
 - **Credential Synchronization:** Vault secrets and organization credentials sync according to policy.
 
-`--no-sync` stops after authentication (no vault enrollment). It does **not** disable fleet enrollment; use `ah enroll pause <name>` for that, or stay signed out. If the tenant's policy does not grant `executor.self_enroll`, login succeeds and reports that this machine cannot join the fleet.
+`--no-sync` stops after authentication (no vault enrollment). It does **not** disable fleet enrollment; use `ah login pause <name>` for that, or stay signed out. If the tenant's policy does not grant `executor.self_enroll`, login succeeds and reports that this machine cannot join the fleet.
 
 Signing in is optional. Every Agent Harbor feature that does not inherently require a remote machine works fully signed out.
+
+#### Unattended enrollment and enrollment management
+
+```text
+ah login --bootstrap-token <TOKEN> | --bootstrap-token-file <PATH> | --identity-provider <spiffe|files|vault|exec> [...]
+         [--server <NAME|URL>] [--fleet-url <URL>] [--unless-enrolled]
+         [--enrollment <NAME>] [--default]
+         [--identity-spiffe-socket <PATH>] [--identity-cert <PATH> --identity-key <PATH>]
+         [--identity-vault-addr <URL> --identity-vault-role <ROLE> --identity-vault-token <TOKEN> [--identity-vault-mount <PATH>]]
+         [--identity-exec-command <CMD>]
+         [--state-dir <PATH>] [--control-socket <PATH>]
+
+ah login [--state-dir <PATH>] [--control-socket <PATH>] <SUBCOMMAND>
+
+SUBCOMMANDS
+  list                         One row per enrollment: state, source, server
+  status [<NAME>] [--json]     Each enrollment's connection (see below)
+  pause <NAME>                 Keep the enrollment's configuration, disconnect
+  resume <NAME>                Resume a paused enrollment
+  set-default <NAME>           Mark which enrollment local sessions use by default
+  reload                       Make the enrollment-agent re-read the registry now
+  share --team <ID> [--name <NAME>] [--executor <ID>]
+                               Widen an owner-scoped automatic enrollment to a team
+  service enable|disable|status|restart
+                               The enrollment service unit (systemd/launchd/SCM)
+  service set --idle-shutdown <SPEC>
+                               Persist an enrollment-service setting
+```
+
+The **unattended form** writes an operator enrollment for the hub
+([Executor-Enrollment.md](../Executor-Enrollment.md) §2.3) and signs nobody
+in: it reads and writes no session, runs no browser or device grant, and
+needs no terminal. Any of `--bootstrap-token`, `--bootstrap-token-file`, the
+`--identity-*` options, `--fleet-url` or `--unless-enrolled` selects it. It
+refuses the sign-in options (`--browser`, `--device-code`, `--no-sync`,
+`--api-key-file`, `--passphrase-file`, `--device-name`, `--unlock`, `--json`),
+and `--enrollment` or `--default` without one of the selecting options is an
+error rather than a sign-in. The options mean what they mean on `ah enroll
+install` ([server.md § ah enroll](server.md#ah-enroll)): the hub is `--server`
+resolved as for a sign-in (a catalog name or a raw URL) and is the origin the
+token is redeemed against; `--fleet-url` is the QUIC gateway dialed with the
+redeemed SVID; `--unless-enrolled` leaves an enrollment of that name that
+already holds an SVID untouched, without reading the token.
+`AH_EXECUTOR_BOOTSTRAP_TOKEN` supplies the token when neither token option is
+given, and only in this form, so an ambient token never turns a person's
+`ah login` into an operator enrollment.
+
+The enrollment is named `--enrollment`, else the hub's host. That is also the
+name of the automatic enrollment signing in to that hub makes, so the
+unattended form against a hub this machine is signed in to **promotes** the
+automatic enrollment to an operator one in place
+([Executor-Enrollment.md](../Executor-Enrollment.md) §2.4.4), keeping its
+SVID. When the automatic enrollment already holds an SVID, a bootstrap token
+given with the promotion is not used, and the command says so: staging it
+would replace the executor identity the SVID was issued to. The daemon that
+ran the automatic enrollment is told to let it go (it is never started for
+this), and the enrollment-agent takes it over.
+
+Signing in and enrolling unattended are two forms of one command, not one form
+with two halves: a subcommand takes no sign-in or unattended option before it.
+
+**`ah login status`** prints one line per enrollment, or with `--json` an
+array with one object per enrollment. Each enrollment is answered by the
+daemon that runs it: an operator enrollment by `ah server enrollment-agent`
+(its control socket), an automatic one by the per-user daemon
+(`GetFleetEnrollments` on its control socket;
+[Fleet-Observability.md](../Fleet-Observability.md) §4.2). Neither daemon is
+started for this. An object carries the daemon's fields — `name`,
+`remote_server`, `state` (`active` or `paused`), `source` (`auto` or
+`operator`), `is_default`, `spawned_secs`, `last_error`, `remint_attempts`,
+`remints_succeeded` — and:
+
+- `connection`: `connecting`, `connected` (the QUIC connection is up),
+  `degraded` (it ended and the loop is reconnecting), `lost` (the last
+  attempt failed and the loop is backing off) or `paused`;
+- `dialed_address`: the endpoint the loop dials, the enrollment's fleet URL
+  else its server, without userinfo, query or fragment;
+- `connecting_since`: RFC 3339 time the current connecting episode began,
+  absent while connected;
+- `attempt`: the number of the connection attempt in progress, or last made,
+  in the current episode (1 for the first);
+- `not_after` and `expired`: the RFC 3339 expiry of the identity certificate
+  and whether it has passed, when the identity is a certificate on this host
+  (the `spiffe` bootstrap path and the `files` provider; absent for `vault`
+  and `exec`, which fetch theirs on every connect).
+
+An enrollment no daemon reports is printed from the registry with the fields
+the registry and the certificate on disk know (`dialed_address`, `not_after`,
+`expired`, and an automatic enrollment's recorded `last_error`) and
+`no_live_status`: `daemon_offline` when its daemon did not answer, or
+`not_running` when its daemon answered and does not run it (an automatic
+enrollment whose self-enrollment failed, for one). The text form prints the
+same fields as `connection=`, `dialed=`, `connecting-since=` with `attempt=`,
+`identity-not-after=` with `identity-expired=`, and `(daemon offline)` or
+`(no live status; its daemon is not running it)`.
+
+The operator forms (the unattended form, `pause`, `resume`, `set-default`,
+`reload`, `service`, `ah logout --enrollment`) are gated by the
+`ah-enroll-admin` Unix group as `ah enroll` is: the registry and the
+enrollment-agent's control socket are group-owned by it (§2.3.1), so a caller
+outside the group can neither write the one nor reach the other.
 
 ### ah logout
 
 ```text
 ah logout [--server <NAME|URL>] [--forget-device] [--wipe] [--all] [--json]
+ah logout --enrollment <NAME> [--state-dir <PATH>] [--control-socket <PATH>] [--json]
 
 DESCRIPTION
   Revoke the local platform session and lock the local vault. Tears down the automatic
   enrollment for that server and wipes its identity material, so the machine leaves
-  the fleet. Operator-installed enrollments (`ah enroll install`) on the same host
-  are untouched.
+  the fleet. Operator enrollments (`ah login --bootstrap-token[-file]`,
+  `ah enroll install`) on the same host are untouched and stay connected.
+
+  With --enrollment, removes that operator enrollment and wipes its identity
+  instead, and signs nothing out. An automatic enrollment is refused with the
+  `ah logout --server` that removes it: while its session lasts, the daemon
+  would only enroll the machine again.
 
 OPTIONS
   --server <NAME|URL>          Target server to log out from (default: active server)
   --forget-device              De-enroll and unregister the device from the platform
   --wipe                       Delete local synced ciphertext objects
   --all                        Attempt best-effort remote sign-out across all servers
+  --enrollment <NAME>          Remove this operator enrollment and wipe its identity
+                               (not with --server, --forget-device, --wipe or --all)
+  --state-dir <PATH>           Override the enrollment state directory
+  --control-socket <PATH>      Override the enrollment-agent's control socket
   --json                       Emit machine-readable JSON status
 ```
 

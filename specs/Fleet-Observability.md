@@ -519,10 +519,14 @@ Serves [FOBS-AREQ6](#fobs-areq6-sessions-are-listed-by-ah-sessions-connections-b
   it, and the lifecycle sync status `GetRemoteSessions` already computes
   (`live`, `cursor`, `full_resyncs`, `last_error`). It names no session.
 - **`ah login status`** reports each enrollment of this machine, with
-  `dialed_address`, `connecting_since`, `attempt`, and its identity's
-  `not_after` and `expired`. Automatic enrollments are answered by the
-  daemon that owns them. (`ah enroll` folds into `ah login`;
-  [CLI/login.md](CLI/login.md).)
+  `connection`, `dialed_address`, `connecting_since`, `attempt`, and its
+  identity's `not_after` and `expired`. Automatic enrollments are answered by the
+  daemon that owns them: the per-user daemon answers `GetFleetEnrollments`
+  on its control socket, beside `GetServerConnections`, and
+  `ah server enrollment-agent` answers its `status` verb for the operator
+  ones. (`ah enroll` folds into `ah login`;
+  [CLI/login.md](CLI/login.md) § Unattended enrollment and enrollment
+  management.) ✓
 
 ### 4.3 Hub
 

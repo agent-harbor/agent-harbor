@@ -878,6 +878,10 @@ ah enroll [GLOBAL OPTIONS] <SUBCOMMAND>
 DESCRIPTION
   Management of the per-host enrollment-daemon's enrollment registry.
 
+  Every form is also available as `ah login` (CLI/login.md § Planned Changes,
+  which maps each one), through the same implementation; `ah enroll` is to be
+  removed.
+
   NOTE: You do not need `ah enroll` to use your own machine with Agent Harbor.
   Signing in with `ah login` enrolls this host automatically for as long as the
   server runs, and `ah server autostart enable` is the whole of the "keep it
