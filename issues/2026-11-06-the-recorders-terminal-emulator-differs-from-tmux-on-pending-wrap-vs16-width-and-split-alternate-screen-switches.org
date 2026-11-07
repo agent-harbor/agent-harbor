@@ -1,0 +1,104 @@
+#+TITLE: The recorder's terminal emulator differs from tmux on pending wrap, VS16 width and split alternate-screen switches
+* Issue
+  :PROPERTIES:
+  :status: fixed (UX hunt, 2026-11-06; found while reproducing the scattered-letters issue)
+  :recorded: 2026-11-06
+  :observed_in: origin/agents f3532c2d60, vt100 fork 2a2fc6a7, tmux 3.6a
+  :area: crates/ah-recorder terminal_state (TerminalState), crates/ah-tui view/session_viewer
+  :related: issues/2026-11-06-the-live-viewer-shows-scattered-letters-and-shifted-wrapped-lines-after-claude-repaints-a-long-scrollback-pane.org
+  :END:
+
+* Observed
+
+  The live viewer draws the agent's screen from TerminalState's vt100
+  parser. The same bytes, fed to the parser and to a tmux 3.6 pane, give
+  different screens in three cases:
+
+  1. *Vertical move after a last-column character.* On a 20-column screen,
+     =ESC[3;1H= and 20 characters, then =ESC[1B= and =Y=: tmux prints =Y=
+     in the last column of row 4. The parser keeps the cursor past the last
+     column through the move, so =Y= wraps to column 1 of row 5. With
+     =ESC[1A=, tmux prints =Y= in the last column of row 2, and the parser
+     wraps it onto column 1 of row 3, over the row just written.
+  2. *VS16 width.* =⚠= U+26A0 followed by U+FE0F, then =X=: tmux, Claude
+     Code and =unicode-width= (the width ratatui lays the viewer out with)
+     make the sign two columns wide and put =X= in column 3. The parser gives
+     it the width of its first code point, one column, and puts =X= in
+     column 2. The viewer drew the sign without its selector, one column wide
+     in tmux. The same holds for =✔️=, =☑️=, =❤️=, =⏱️=, =©️= and the other
+     emoji bases.
+  3. *Alternate-screen switch cut between reads.* TerminalState strips the
+     switches (=CSI ? 1049 h= and its variants) so the agent's frames stay on
+     its one screen. It recognised them one PTY read at a time, so a switch
+     cut between two reads reached the parser, which switched to its own
+     alternate grid: the agent's frames stopped reaching the frame scrollback
+     and the leave did not redraw the saved main screen.
+
+  A renderer that rewrites only the cells that changed since its last frame
+  (Claude Code 2.1's fullscreen renderer) leaves every cell the model
+  places differently wrong until that cell changes again. Claude Code
+  2.1.312 always writes a carriage return before a vertical move and places
+  the word after an emoji with CHA, so in the sessions examined neither
+  divergence produced stale text. Another agent, or another Claude version,
+  may not.
+
+* Expected
+
+  specs/ah-agent-record.md § 7.2: the viewer draws the agent's screen as
+  the agent's own terminal shows it; "Where the parser follows xterm" now
+  states both rules, and "Alternate screen" states that a switch is
+  recognised wherever the reads cut it.
+
+* Fix
+
+  - =TerminalState= scans the bytes it feeds the parser across reads
+    (=DivergenceScan=, following the parser's escape, CSI and string
+    states). After a plain =CSI A= or =CSI B= that leaves the cursor past
+    the last column, it moves the cursor to the last column (=CHA=). After a
+    U+FE0F printed as text that makes the character before the cursor two
+    columns wide in =unicode-width=, it prints a blank into that
+    character's second column, over whatever the cell held, so a cursor in
+    the second-to-last column ends in a pending wrap as in tmux. In the last
+    column, where there is no second column, it ends the pending wrap with
+    the cursor on the character (=CHA=), as tmux 3.6 does: the next
+    character is printed over it.
+  - The start of an alternate-screen switch at the end of a read (=ESC=
+    through =ESC [ ? 104=) is held back until the next read completes it or
+    shows it is something else.
+  - The viewer (=ansi_content_to_spans=) keeps U+FE0F with the character it
+    follows and does not draw the cell after a widened character; in the
+    last column it draws the character without its selector. When the
+    program has written over the widened character's second column, the
+    viewer draws a blank for the character, as tmux does.
+
+  Tests: =crates/ah-recorder/src/terminal_state.rs=
+  =a_vertical_move_ends_the_pending_wrap_in_the_last_column=,
+  =a_character_with_vs16_takes_two_columns=,
+  =alternate_screen_switches_cut_between_reads_are_recognised=;
+  =crates/ah-tui/tests/live_recorder_repaint.rs=
+  =the_viewer_draws_a_character_with_vs16_two_columns_wide=.
+
+* Open questions
+
+  - The corrections live in TerminalState because the vt100 parser is a
+    fork outside this repository (blocksense-network/vt100-rust,
+    =agent-harbor= branch). Should they move into the fork's =cuu=, =cud=
+    and =text=?
+  - tmux 3.6 also makes a base with no emoji presentation two columns wide
+    with U+FE0F (=a= U+FE0F). =unicode-width= and the recorder keep it one
+    column. Should the recorder follow tmux there?
+  - Other moves after a last-column character, against tmux 3.6a with
+    the same bytes on a 20-column screen: =VPA= (=CSI d=), =VPR= (=CSI e=),
+    =LF= and =RI= place the next character as tmux does. =IND= (=ESC D=)
+    does not: the parser ends the pending wrap and prints the next
+    character at column 1 of the row below; tmux keeps the wait, and the
+    character wraps one row further. Should =IND= get a correction?
+  - Clusters the corrections do not cover, measured against tmux 3.6a: a
+    base with a combining mark before U+FE0F (=U+26A0 U+0301 U+FE0F=) is two
+    columns in tmux and one in =unicode-width= and the recorder; a ZWJ
+    sequence that starts with an emoji and U+FE0F (=U+2764 U+FE0F U+200D
+    U+1F525=) is two columns in tmux and four in the recorder (three before
+    this fix); a U+FE0F with no character before it on the row takes a
+    column of its own in tmux and none in the recorder.
+  - The headless mirror (=--no-viewer=) and terminal followers keep their
+    own parsers and filters, and none of these corrections apply to them.
