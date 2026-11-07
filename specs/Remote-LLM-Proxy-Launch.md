@@ -684,6 +684,12 @@ Once the agent runs, each tunnel the relay opens to the proxy is repeated in
 the same way within a budget of its own, and a failed lookup falls back to the
 proxy's last working address
 ([§ Transient failures while the agent runs](#transient-failures-while-the-agent-runs-decision-q112)).
+When the proxy closes the launch's capture session while the agent runs
+(`403` `remote_proxy_capture_session_expired`, or `..._rejected` for a
+session it no longer knows), the relay opens a new one with the launch's
+own capture-session request and repeats the refused tunnel once, recording
+it in the tunnel log
+([LLM-Request-Capture.md § LRC-AREQ5](LLM-Request-Capture.md#lrc-areq5)).
 
 Remote mode applies with or without `--no-monitoring`. It refuses, with a
 diagnostic, the launches it cannot route: a devcontainer or VM guest without a

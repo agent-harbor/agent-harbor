@@ -1348,8 +1348,14 @@ fn bound_session(
         });
     };
     shared.capture_sessions.bind(session_id, device).map_err(|error| {
+        // The id, so the refusal can be matched to the session's close; only
+        // in canonical form, since the device chose these bytes.
+        let capture_session_id = uuid::Uuid::parse_str(session_id)
+            .map(|id| id.hyphenated().to_string())
+            .unwrap_or_else(|_| "<not a capture session id>".to_string());
         tracing::info!(
             device_id = %device.identity.device_id,
+            %capture_session_id,
             code = error.code(),
             "refused a request naming an unusable capture session"
         );

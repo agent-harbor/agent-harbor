@@ -2105,6 +2105,7 @@ mod session_metadata_tests {
             url: "https://proxy.example.com:18443".to_string(),
             capture_session_id: "0190f1d2-3a4b-7c5d-8e6f-0123456789ab".to_string(),
             placeholder: None,
+            capture_request: None,
         };
         args.llm_proxy = Some(recorded.to_env_value());
         let payload = payload_of(&args);
@@ -2138,6 +2139,35 @@ mod session_metadata_tests {
             payload["llm_proxy"].get("placeholder").is_none()
                 && !payload.to_string().contains("grok-oidc"),
             "the placeholder is not recorded: {payload}; {}",
+            log_failure_hint(&log)
+        );
+        // LRC-AREQ5: the capture-session request travels to the inner launch
+        // the same way, and is not recorded either; a non-object is refused.
+        let with_request = RecordedLlmProxy {
+            capture_request: Some(
+                serde_json::json!({ "ah_session_id": "agent-start-x", "agent": "claude" }),
+            ),
+            ..recorded.clone()
+        };
+        assert_eq!(
+            RecordedLlmProxy::parse(&with_request.to_env_value()).as_ref(),
+            Some(&with_request),
+            "the capture-session request round-trips; {}",
+            log_failure_hint(&log)
+        );
+        args.llm_proxy = Some(with_request.to_env_value());
+        let payload = payload_of(&args);
+        assert!(
+            !payload.to_string().contains("agent-start-x"),
+            "the capture-session request is not recorded: {payload}; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            RecordedLlmProxy::parse(
+                r#"{"url":"https://proxy.example.com","capture_session_id":"abc","capture_request":"x"}"#
+            ),
+            None,
+            "a capture-session request that is not an object is refused; {}",
             log_failure_hint(&log)
         );
         // A placeholder that is not a small object is refused whole.
@@ -6790,6 +6820,12 @@ pub struct RecordedLlmProxy {
     /// session metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<serde_json::Value>,
+    /// The capture-session request body the session was opened with, handed
+    /// to the inner launch so its relay opens a replacement with exactly the
+    /// same request when the proxy closes this session (LRC-AREQ5 of
+    /// `specs/LLM-Request-Capture.md`). Not recorded in the session metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_request: Option<serde_json::Value>,
 }
 
 impl RecordedLlmProxy {
@@ -6819,7 +6855,12 @@ impl RecordedLlmProxy {
         let placeholder_ok = parsed.placeholder.as_ref().is_none_or(|placeholder| {
             placeholder.is_object() && placeholder.to_string().len() <= 1024
         });
-        if url_ok && id_ok && placeholder_ok {
+        // The proxy accepts at most 64 KiB of capture-session request.
+        let request_ok = parsed
+            .capture_request
+            .as_ref()
+            .is_none_or(|request| request.is_object() && request.to_string().len() <= 64 * 1024);
+        if url_ok && id_ok && placeholder_ok && request_ok {
             Some(parsed)
         } else {
             warn!(
@@ -6835,6 +6876,9 @@ impl RecordedLlmProxy {
             serde_json::json!({ "url": self.url, "capture_session_id": self.capture_session_id });
         if let Some(placeholder) = &self.placeholder {
             value["placeholder"] = placeholder.clone();
+        }
+        if let Some(request) = &self.capture_request {
+            value["capture_request"] = request.clone();
         }
         value.to_string()
     }
