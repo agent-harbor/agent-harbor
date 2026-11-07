@@ -39,9 +39,11 @@ use ah_rest_api_contract::{
     BadgeForgeKind, BadgePullRequestState, CreateTaskRequest, DeepResearchProvider, SessionEvent,
     SessionLlmRequestEvent, SessionStatus, TokenUsage, TokenUsageSource,
 };
+use ah_rest_server::DeploymentMode;
 use ah_rest_server::models::{DatabaseSessionStore, SessionStore};
 use ah_rest_server::telemetry_badges::{
-    public_user_badge_rollup, save_telemetry_badge_config, user_badge_rollup,
+    BadgeOwner, badge_org_inclusions, public_user_badge_rollup, save_org_badge_opt_out,
+    save_telemetry_badge_config, user_badge_rollup,
 };
 use serde_json::json;
 use std::io::Write;
@@ -51,6 +53,12 @@ use std::sync::Arc;
 /// A 5-minute bucket boundary well after every event below.
 const NOW: u64 = 1_800_000_000;
 const ALICE: &str = "user-alice";
+
+/// Alice's badge: a user of the installation who is not its local owner, so
+/// her badge counts only the sessions of the tasks she created.
+fn alice() -> BadgeOwner {
+    BadgeOwner::for_user(DeploymentMode::SingleUser, ALICE)
+}
 
 struct TestLog {
     path: PathBuf,
@@ -308,7 +316,9 @@ async fn test_telemetry_badge_config_default_off_and_category_redaction() {
 
     // ── default off: nothing is exposed, nothing is even computed ──
     assert_eq!(
-        public_user_badge_rollup(&database, &store, ALICE, NOW).await.expect("public"),
+        public_user_badge_rollup(&database, &store, &alice(), NOW)
+            .await
+            .expect("public"),
         None,
         "an unsaved config is disabled; {}",
         log.hint()
@@ -321,7 +331,7 @@ async fn test_telemetry_badge_config_default_off_and_category_redaction() {
     );
 
     // ── the unredacted rollup ──
-    let rollup = user_badge_rollup(&database, &store, ALICE, NOW + 10).await.expect("rollup");
+    let rollup = user_badge_rollup(&database, &store, &alice(), NOW + 10).await.expect("rollup");
     log.line(format!("rollup: {rollup:#?}"));
     let week = rollup.window(BadgeWindow::Days7);
     assert_eq!(
@@ -355,7 +365,7 @@ async fn test_telemetry_badge_config_default_off_and_category_redaction() {
         .add_session_event(&second, llm(5, 0, 0, at + 120))
         .await
         .expect("late event");
-    let cached = user_badge_rollup(&database, &store, ALICE, NOW + 200).await.expect("cached");
+    let cached = user_badge_rollup(&database, &store, &alice(), NOW + 200).await.expect("cached");
     assert_eq!(
         cached, rollup,
         "the same bucket is served from the materialized row"
@@ -369,7 +379,7 @@ async fn test_telemetry_badge_config_default_off_and_category_redaction() {
         None,
         "the save invalidated it at once"
     );
-    let fresh = user_badge_rollup(&database, &store, ALICE, NOW + 210).await.expect("fresh");
+    let fresh = user_badge_rollup(&database, &store, &alice(), NOW + 210).await.expect("fresh");
     assert_eq!(
         fresh.window(BadgeWindow::Days7).tokens.input,
         1_005,
@@ -377,7 +387,7 @@ async fn test_telemetry_badge_config_default_off_and_category_redaction() {
     );
 
     // ── everything on: every category is exposed ──
-    let public = public_user_badge_rollup(&database, &store, ALICE, NOW + 220)
+    let public = public_user_badge_rollup(&database, &store, &alice(), NOW + 220)
         .await
         .expect("public")
         .expect("enabled");
@@ -429,7 +439,7 @@ async fn test_telemetry_badge_config_default_off_and_category_redaction() {
         let mut config = everything_on();
         clear(&mut config.visibility);
         save_telemetry_badge_config(&database, ALICE, &config).await.expect("save");
-        let public = public_user_badge_rollup(&database, &store, ALICE, NOW + 230)
+        let public = public_user_badge_rollup(&database, &store, &alice(), NOW + 230)
             .await
             .expect("public")
             .expect("still enabled");
@@ -462,7 +472,7 @@ async fn test_telemetry_badge_config_default_off_and_category_redaction() {
     .await
     .expect("disable");
     assert_eq!(
-        public_user_badge_rollup(&database, &store, ALICE, NOW + 240)
+        public_user_badge_rollup(&database, &store, &alice(), NOW + 240)
             .await
             .expect("public"),
         None
@@ -538,4 +548,270 @@ async fn analytics_endpoint_counts_a_session_s_badge_attribution() {
     assert_eq!(counter("lines_removed"), 2, "{}", log.hint());
     assert_eq!(counter("deep_research_briefs"), 1, "{}", log.hint());
     harness.shutdown();
+}
+
+/// Move `session_id` (and its task) into organization `org`, as a session of
+/// that organization's tenant is stored.
+async fn move_to_org(database: &Database, session_id: &str, task_id: &str, org: &str) {
+    for (table, id) in [("sessions", session_id), ("tasks", task_id)] {
+        let sql = ah_local_db::dialect::portable(
+            database.pool(),
+            &format!("UPDATE {table} SET org_id = ? WHERE id = ?"),
+        )
+        .await
+        .expect("portable");
+        sqlx::query(&sql)
+            .bind(org)
+            .bind(id)
+            .execute(database.pool())
+            .await
+            .expect("move to org");
+    }
+}
+
+/// Create a task with `creator` (or none) and return its id.
+async fn task_of(database: &Database, task_id: &str, creator: Option<&str>) -> String {
+    TaskStore::new(database.pool(), &TenantContext::default())
+        .create(&CreateTaskParams {
+            id: Some(TaskId(task_id.to_string())),
+            prompt: "badge scope".to_string(),
+            workspace_path: None,
+            created_by_user_id: creator.map(str::to_string),
+        })
+        .await
+        .expect("task");
+    task_id.to_string()
+}
+
+/// **M2 follow-up** — whose sessions a badge counts, and which
+/// organizations feed it (`specs/Public-Telemetry-Badges.md` §2 "Who the
+/// user is" and § "Badge Scope Across Organizations"), over the production
+/// stores and real recorded events, nothing mocked:
+///
+/// - the local owner of a single-user installation (the deployment owner the
+///   CLI and WebUI sign in as) owns the sessions of tasks with no recorded
+///   creator; another user does not, and a multi-tenant request without a
+///   user has no badge;
+/// - a user's badge spans every organization their sessions ran in;
+/// - an organization's opt-out removes its sessions (tokens, commits) from
+///   every badge and invalidates the materialized rollups at once, while a
+///   commit that a feeding organization's session also observed keeps
+///   counting;
+/// - a user's hidden organizations are removed from their badge, and saving
+///   them invalidates the rollup;
+/// - the included-organizations list shows each organization's state, and no
+///   organization id reaches the public rollup;
+/// - an opt-out that commits while a rollup is being computed does not leave
+///   that rollup materialized (a SQLite trigger reproduces the interleaving).
+#[tokio::test]
+async fn badge_scope_local_owner_org_opt_out_and_hidden_orgs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut log = TestLog::new(
+        dir.path(),
+        "badge_scope_local_owner_org_opt_out_and_hidden_orgs",
+    );
+    let database = Arc::new(Database::open_in_memory().await.expect("database"));
+    let store = DatabaseSessionStore::new(Arc::clone(&database));
+    let at = NOW - 3_600;
+    let widgets = fingerprints('a');
+
+    // ── the local owner of a single-user installation ──
+    let unattributed = task_of(&database, "task-unattributed", None).await;
+    let local_session = session_with_events(
+        &store,
+        Some(&unattributed),
+        SessionStatus::Completed,
+        |id| {
+            vec![
+                commit_event(id, &widgets, &commit('7', '7', (3, 1)), at),
+                patch_id_event(id, &widgets, &commit('7', '7', (3, 1)), at),
+                llm(42, 0, 0, at),
+            ]
+        },
+    )
+    .await;
+    let owner = BadgeOwner::for_principal(DeploymentMode::SingleUser, None)
+        .expect("a single-user installation always has its owner");
+    assert!(owner.owns_unattributed_sessions);
+    assert_eq!(
+        BadgeOwner::for_principal(DeploymentMode::SingleUser, Some(&owner.user_id)),
+        Some(owner.clone()),
+        "the CLI's `ah login` session names the same owner"
+    );
+    assert_eq!(
+        BadgeOwner::for_principal(DeploymentMode::MultiTenant, None),
+        None,
+        "a multi-tenant request without a user has no badge"
+    );
+    let local = user_badge_rollup(&database, &store, &owner, NOW).await.expect("owner rollup");
+    log.line(format!("local owner {local_session}: {local:#?}"));
+    let week = local.window(BadgeWindow::Days7);
+    assert_eq!(
+        (week.git.commits, week.tokens.input),
+        (1, 42),
+        "the unattributed session is the local owner's; {}",
+        log.hint()
+    );
+    let not_owner = user_badge_rollup(&database, &store, &alice(), NOW).await.expect("alice");
+    assert_eq!(
+        not_owner.window(BadgeWindow::Days7).tokens.input,
+        0,
+        "another user does not own unattributed sessions"
+    );
+
+    // ── one user across three organizations ──
+    let (org_a, org_b) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    let task_a = task_of(&database, "task-alice-a", Some(ALICE)).await;
+    let task_b = task_of(&database, "task-alice-b", Some(ALICE)).await;
+    // Org A: commits 1 and 3, 100 input tokens. Org B: commit 2, commit 1
+    // again (the same commit observed there too), 50 input tokens.
+    let in_a = session_with_events(&store, Some(&task_a), SessionStatus::Completed, |id| {
+        vec![
+            commit_event(id, &widgets, &commit('1', 'd', (10, 0)), at),
+            patch_id_event(id, &widgets, &commit('1', 'd', (10, 0)), at),
+            commit_event(id, &widgets, &commit('3', 'f', (1, 0)), at),
+            patch_id_event(id, &widgets, &commit('3', 'f', (1, 0)), at),
+            llm(100, 0, 0, at),
+        ]
+    })
+    .await;
+    move_to_org(&database, &in_a, &task_a, &org_a).await;
+    let in_b = session_with_events(&store, Some(&task_b), SessionStatus::Completed, |id| {
+        vec![
+            commit_event(id, &widgets, &commit('2', 'e', (5, 0)), at + 60),
+            patch_id_event(id, &widgets, &commit('2', 'e', (5, 0)), at + 60),
+            commit_event(id, &widgets, &commit('1', 'd', (10, 0)), at + 60),
+            patch_id_event(id, &widgets, &commit('1', 'd', (10, 0)), at + 60),
+            llm(50, 0, 0, at + 60),
+        ]
+    })
+    .await;
+    move_to_org(&database, &in_b, &task_b, &org_b).await;
+    let bucket = NOW + 300;
+    let everything = user_badge_rollup(&database, &store, &alice(), bucket).await.expect("all");
+    let week = everything.window(BadgeWindow::Days7);
+    log.line(format!("every organization: {week:#?}"));
+    assert_eq!(
+        (week.git.commits, week.git.lines_added, week.tokens.input),
+        (3, 16, 150),
+        "every organization feeds the badge, commit 1 once; {}",
+        log.hint()
+    );
+
+    // ── org A opts out: invalidated at once; its sessions feed nothing, but
+    // commit 1, which org B's session also observed, still counts ──
+    let rollups = BadgeUserRollupStore::new(database.pool());
+    assert!(rollups.get(ALICE).await.expect("get").is_some());
+    save_org_badge_opt_out(&database, &org_a, true).await.expect("opt out");
+    assert_eq!(
+        rollups.get(ALICE).await.expect("get"),
+        None,
+        "the opt-out invalidated the materialized rollup"
+    );
+    let opted_out =
+        user_badge_rollup(&database, &store, &alice(), bucket).await.expect("opted out");
+    let week = opted_out.window(BadgeWindow::Days7);
+    log.line(format!("org A opted out: {week:#?}"));
+    assert_eq!(
+        (week.git.commits, week.git.lines_added, week.tokens.input),
+        (2, 15, 50),
+        "org A's tokens and its own commit 3 are gone; commit 1 counts through org B; {}",
+        log.hint()
+    );
+    let listed = badge_org_inclusions(&database, &alice()).await.expect("inclusions");
+    log.line(format!("inclusions (A opted out): {listed:#?}"));
+    let state = |org: &str| {
+        listed
+            .iter()
+            .find(|entry| entry.org_id == org)
+            .map(|entry| (entry.opted_out, entry.hidden, entry.included()))
+    };
+    assert_eq!(state(&org_a), Some((true, false, false)));
+    assert_eq!(state(&org_b), Some((false, false, true)));
+
+    // ── org A back in; alice hides org B: invalidated by the save ──
+    save_org_badge_opt_out(&database, &org_a, false).await.expect("opt back in");
+    let _ = user_badge_rollup(&database, &store, &alice(), bucket)
+        .await
+        .expect("rematerialize");
+    let hide_b = TelemetryBadgeConfig {
+        hidden_org_ids: vec![org_b.clone()],
+        ..everything_on()
+    };
+    save_telemetry_badge_config(&database, ALICE, &hide_b).await.expect("hide B");
+    assert_eq!(
+        rollups.get(ALICE).await.expect("get"),
+        None,
+        "the save invalidated it"
+    );
+    let hidden = user_badge_rollup(&database, &store, &alice(), bucket).await.expect("hidden");
+    let week = hidden.window(BadgeWindow::Days7);
+    log.line(format!("org B hidden: {week:#?}"));
+    assert_eq!(
+        (week.git.commits, week.git.lines_added, week.tokens.input),
+        (2, 11, 100),
+        "org B's tokens and its own commit 2 are gone; commit 1 counts through org A; {}",
+        log.hint()
+    );
+    let listed = badge_org_inclusions(&database, &alice()).await.expect("inclusions");
+    log.line(format!("inclusions (B hidden): {listed:#?}"));
+    assert!(listed.iter().any(|e| e.org_id == org_b && e.hidden && !e.included()));
+    assert!(listed.iter().any(|e| e.org_id == org_a && e.included()));
+
+    // ── no organization id in the public output ──
+    let public = public_user_badge_rollup(&database, &store, &alice(), bucket)
+        .await
+        .expect("public")
+        .expect("enabled");
+    let json = serde_json::to_string(&public).expect("json");
+    for secret in [org_a.as_str(), org_b.as_str()] {
+        assert!(
+            !json.contains(secret),
+            "the public rollup leaks an organization id"
+        );
+    }
+
+    // ── an opt-out that commits while a rollup is being computed ──
+    // The opt-out's own delete has then already run, so the rollup stored
+    // after it was computed under the old setting. A trigger stands in for
+    // that interleaving deterministically: it opts org A out the moment the
+    // rollup row is written, without deleting anything (the delete is the
+    // part that already ran). A real database, a real trigger; nothing in
+    // the service is replaced.
+    rollups.invalidate(ALICE).await.expect("start from no rollup");
+    sqlx::raw_sql(&format!(
+        "CREATE TRIGGER opt_out_during_materialization AFTER INSERT ON badge_user_rollups \
+         BEGIN UPDATE org_telemetry_badge_settings SET badges_opt_out = 1 \
+         WHERE org_id = '{org_a}'; END"
+    ))
+    .execute(database.pool())
+    .await
+    .expect("install the interleaving trigger");
+    let raced = user_badge_rollup(&database, &store, &alice(), bucket).await.expect("raced");
+    log.line(format!(
+        "computed before the opt-out landed: {:#?}",
+        raced.window(BadgeWindow::Days7)
+    ));
+    sqlx::raw_sql("DROP TRIGGER opt_out_during_materialization")
+        .execute(database.pool())
+        .await
+        .expect("drop the trigger");
+    assert_eq!(
+        rollups.get(ALICE).await.expect("get"),
+        None,
+        "a rollup computed under the old opt-out must not stay materialized; {}",
+        log.hint()
+    );
+    let after = user_badge_rollup(&database, &store, &alice(), bucket).await.expect("after");
+    let week = after.window(BadgeWindow::Days7);
+    log.line(format!("org A opted out, org B hidden: {week:#?}"));
+    assert_eq!(
+        (week.git.commits, week.tokens.input),
+        (0, 0),
+        "with org A opted out and org B hidden nothing feeds the badge; {}",
+        log.hint()
+    );
 }

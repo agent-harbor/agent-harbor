@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: fixed
+  :status: open
   :recorded: 2026-11-07
   :observed_in: fleet remote proxy on macbook-2012 (agent-harbor-cli 0.6.16, pin 13), sessions on nixos-ci-bare-003 and other devices
   :area: crates/llm-api-proxy/src/remote/injection.rs (decide_replay), crates/ah-credentials/src/limit_reset.rs (ACCOUNT_403_BODY_MARKERS), crates/ah-credentials/src/account_health.rs
@@ -87,3 +87,46 @@
   - A held login is still refreshed once by the =401= form before the
     account is marked (the status observer has no body).
   - A refusal answered to a WebSocket upgrade is not recognised.
+
+* Reopened 2026-11-07: the fix never fires on a compressed refusal
+
+  The fleet proxy on macbook-2012 runs pin 16, whose binary carries the fix
+  (it contains =oauth_org_not_allowed=). Even so, three Claude accounts have
+  answered every =/v1/messages= with =403= since their organizations turned
+  subscription access off, and they are still selected:
+
+  | account (proxy pool)         | last =200=        | =403= since       |
+  |------------------------------+-------------------+-------------------|
+  | =samiulkaramfilov-gmail-com= | 2026-11-02 12:27Z | 2026-11-06 21:59Z |
+  | =simeon-paunov=              | 2026-11-04 14:22Z | 2026-11-06 22:02Z |
+  | =nedymd-metacraft-labs-com=  | 2026-11-07 15:08Z | 2026-11-07 15:10Z |
+
+  The proxy's =/status= reports all 29 Claude accounts =healthy= with 0
+  failures, so none was ever marked. At 20:57Z a fresh Claude Code launch on
+  nixos-ci-bare-002 started on the weekly-limited default account, was
+  switched through nine more weekly-limited accounts on =rate_limit=, and
+  stopped on =nedymd-metacraft-labs-com=, whose =403= reached the agent:
+  "Your organization has disabled Claude subscription access". Launches that
+  land on =simeon-paunov= show the same thing.
+
+  Cause: the fault body is classified as the raw bytes upstream sent.
+  =buffer_fault_body= (=mitm.rs=) reads the body without decoding it, and the
+  agent's own =Accept-Encoding= is forwarded upstream, so =reqwest= does not
+  decompress it either (it decodes only when it set the header itself, and
+  the workspace enables only its =gzip= codec). Anthropic compresses even a
+  small error with brotli when =br= is offered:
+  =curl -X POST https://api.anthropic.com/v1/messages -H 'Accept-Encoding:
+  gzip, deflate, br, zstd'= answers =401= with =content-encoding: br=, while
+  =gzip, deflate= and =identity= get it uncompressed. The captured =403=s are
+  195–199 bytes for the same message, consistent with a compressed body.
+  =is_organization_refusal= then finds no JSON and no phrase, and the
+  account stays healthy. The tests that verified the fix send an
+  uncompressed body.
+
+  The same gap applies to every decision that reads a fault body: the
+  account-level =401=/=403= markers (=ACCOUNT_403_BODY_MARKERS=), and any
+  limit or overload classification that reads the body rather than headers.
+
+  Expected: a fault body is classified on its decoded content, for every
+  =Content-Encoding= the agent may offer (=gzip=, =deflate=, =br=, =zstd=),
+  and the response passed on to the agent is unchanged.

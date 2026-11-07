@@ -374,7 +374,10 @@ impl OnboardArgs {
         info!("Running tool detection for onboarding");
 
         let multiplexers = detection::detect_multiplexers();
-        let agents = detection::detect_agents().await;
+        // Detection reads the registry and vault this configuration names, the
+        // ones the wizard's sign-in sync and imports write.
+        let credentials = crate::credentials::commands::credentials_config_for(config)?;
+        let agents = detection::detect_agents_in(&credentials).await;
 
         // Check preconditions: at least one multiplexer must be installed.
         let has_available_mux = multiplexers.iter().any(|m| m.available);
@@ -438,8 +441,6 @@ impl OnboardArgs {
                 unavailable_modes()
             }
         };
-
-        let credentials = crate::credentials::commands::credentials_config_for(config)?;
 
         // ---- Run interactive wizard ----
         let selections = wizard::run_wizard(

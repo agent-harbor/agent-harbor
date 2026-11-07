@@ -179,6 +179,28 @@ re-binds it. The binding is durable on the proxy host:
   `account_switched`, `waiting_for_limit_reset` and `limit_wait_completed`
   with the accounts, the reason and the reset time: switches are reported
   against the capture session id.
+- **The operator's log.** An operator must be able to tell from the logs
+  alone which account a device's launch got, without the session files.
+  The proxy logs, at `info`, one `issued capture session` line per capture
+  session, with the `device_id`, the `ah_session_id`, the
+  `capture_session_id`, the `agent`, the `account` label and the
+  `selection_reason`. Every account event above is logged as it is written
+  (`capture session account event`), with the same three ids and its
+  `account`, `from_account` and `reason`. A capture session the proxy
+  refuses is logged with the device id and the refusal code, and with the
+  AH session id once the request was read; so are a request refused for
+  want of a credential and the `no permitted alternate account` line that
+  says why a fault reached the agent. On the device, the launch logs one
+  line when its capture session is opened:
+  `the remote LLM proxy bound the launch to an account`. It names the
+  `ah_session_id`, the `capture_session_id`, the `agent`, the `account`
+  label, the `selection_reason` and the proxy. It goes to the launching
+  `ah` process's log (`agent-harbor.log`); the resident daemon's
+  `daemon.log` does not see launches. A capture session the relay reopens
+  mid-launch (its old one expired or was evicted) is recorded in the
+  relay's tunnel log and, as an `issued capture session` line under the
+  same AH session id, in the proxy's log. None of these lines carries a
+  credential, a placeholder's value or a token.
 
 The device records the answered account as the session row's
 `associated_account` when the row has none (lineage reason `initial`). The
@@ -527,7 +549,11 @@ and, on its **first** occurrence:
   on its own account. With no alternate (a named session, a single
   permitted account) the refusal goes to the agent: the proxy cannot park
   the device's session (decision Q37), and the mark is what the operator
-  acts on;
+  acts on. A refusal of a WebSocket upgrade reaches the agent too: an
+  upgrade is neither recognised nor replayed. In a session whose credential shim carries the
+  switch ([Credential-Switching-Shim.md](3rd-Party-Agents/Credential-Switching-Shim.md)),
+  the switch is ordered through the shim and the agent retries on the
+  alternate, instead of the proxy replaying the request;
 - holds the account back from selection, more firmly than another unhealthy
   account: it is never the load fallback and no affinity or associated-account
   hint binds a session to it, because unlike a limited account it never

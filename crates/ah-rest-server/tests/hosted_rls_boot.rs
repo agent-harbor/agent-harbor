@@ -3170,6 +3170,256 @@ async fn hosted_server_refuses_drifted_vault_relations() {
     );
 }
 
+/// The public telemetry badge relations (`specs/Hosted-Tenant-Isolation.md`
+/// class B, `specs/Public-Telemetry-Badges.md` § "Badge Scope Across
+/// Organizations") on the real `full-current` catalog:
+///
+/// * the request login, which every other request path runs on, holds
+///   nothing on any of the five relations: each read is refused with
+///   "permission denied", whatever it would have matched;
+/// * the badge service path (`ah_local_db::connect_badge_service_pool`, the
+///   request login assuming the badge role) records and reads one user's
+///   ledger across two organizations, another user's apart, the settings,
+///   the organization opt-out (which drops every materialized rollup) and
+///   the materialized rollup;
+/// * the real hosted boot accepts that posture, and refuses, naming the
+///   relation or the role, each drift that would open the relations to
+///   ordinary request statements or widen the service: a request SELECT, a
+///   PUBLIC SELECT, the badge membership made inheritable, the service
+///   policy widened to every role, RLS no longer forced, a worker grant.
+///   The reverted catalog boots again.
+#[tokio::test]
+async fn hosted_badge_relations_are_reachable_only_through_the_badge_service_role() {
+    use ah_domain_types::telemetry_badge::{
+        BadgeCommitObservation, BadgeOrgExclusions, TelemetryBadgeConfig,
+    };
+    use ah_local_db::{
+        BadgeLedgerStore, BadgeObserver, BadgeOrgSettingsStore, BadgeUserRollupStore,
+        CommitLedgerOutcome, MaterializedBadgeRollup, TelemetryBadgeConfigStore,
+    };
+
+    let mut log = FailureLog::new("badge-service-isolation");
+    let admin_url = admin_postgres_url().expect(
+        "DATABASE_URL must name the real ephemeral PostgreSQL from `just \
+         test-hosted-serving-split-pg`; refusing a vacuous pass",
+    );
+    let dbname = format!("rlsboot_badge_{}", uniq());
+    let db_url = create_test_database(&admin_url, &dbname).await;
+    let names = PgNames::with_suffix(&uniq());
+    let mut fixture = guard_hosted_fixture(&admin_url, &dbname, &names);
+    let (serving_url, worker_url, maintenance_url) = prepare_hosted_database(&db_url, &names).await;
+    let badge_role =
+        ah_local_db::hosted_badge_service_role(&names.request).expect("derive badge role");
+
+    // ── an ordinary request statement reaches nothing ──
+    ensure_drivers();
+    let request_pool = AnyPoolOptions::new()
+        .max_connections(1)
+        .connect(&serving_url)
+        .await
+        .expect("request login");
+    let mut request_refusals = Vec::new();
+    for relation in ah_local_db::HOSTED_BADGE_RELATIONS {
+        let refused = sqlx::query(&format!("SELECT * FROM public.{} LIMIT 1", relation.table))
+            .fetch_optional(&request_pool)
+            .await
+            .err()
+            .map(|error| error.to_string());
+        log.record(format!("request read of {}: {refused:?}", relation.table));
+        request_refusals.push((relation.table, refused));
+    }
+    request_pool.close().await;
+
+    // ── the badge service path: one user's ledger across organizations ──
+    let badge_pool = ah_local_db::connect_badge_service_pool(&serving_url, &badge_role, 2)
+        .await
+        .expect("badge service pool");
+    let current_role: String = sqlx::query_scalar("SELECT current_user::text")
+        .fetch_one(&badge_pool)
+        .await
+        .expect("current role");
+    let ledger = BadgeLedgerStore::new(&badge_pool);
+    let (org_a, org_b) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    let none = BadgeOrgExclusions::default();
+    let commit = |id: char, at: u64| BadgeCommitObservation {
+        session_id: format!("s-{id}"),
+        repo_fingerprint: "a".repeat(64),
+        project_fingerprint: "f".repeat(64),
+        commit_sha: std::iter::repeat_n(id, 40).collect(),
+        patch_id_sha256: Some(std::iter::repeat_n(id, 64).collect()),
+        lines_added: 3,
+        lines_removed: 1,
+        doc_lines_delta: 0,
+        observed_at: at,
+    };
+    let mut outcomes = Vec::new();
+    for (user, org, id) in [
+        ("alice", &org_a, '1'),
+        ("alice", &org_b, '2'),
+        ("bob", &org_a, '3'),
+    ] {
+        let observer = BadgeObserver {
+            user_id: user,
+            org_id: org,
+            exclusions: &none,
+        };
+        outcomes.push(ledger.record_commit(&observer, &commit(id, 100)).await.expect("record"));
+    }
+    let alices = ledger.commits("alice").await.expect("alice's ledger");
+    let bobs = ledger.commits("bob").await.expect("bob's ledger");
+    log.record(format!("alice={alices:?} bob={bobs:?}"));
+    let configs = TelemetryBadgeConfigStore::new(&badge_pool);
+    let revision = configs
+        .save(
+            "alice",
+            &TelemetryBadgeConfig {
+                enabled: true,
+                handle: Some("alice-badge".into()),
+                hidden_org_ids: vec![org_b.clone()],
+                ..TelemetryBadgeConfig::default()
+            },
+        )
+        .await
+        .expect("save settings");
+    let handle_owner = configs.user_for_handle("alice-badge").await.expect("handle");
+    let rollups = BadgeUserRollupStore::new(&badge_pool);
+    rollups
+        .put(
+            "alice",
+            &MaterializedBadgeRollup {
+                bucket_start: 300,
+                config_revision: revision,
+                rollup: "{}".into(),
+            },
+        )
+        .await
+        .expect("materialize");
+    let orgs = BadgeOrgSettingsStore::new(&badge_pool);
+    orgs.save(&org_a, true).await.expect("opt out");
+    let opted_out = orgs.opted_out_org_ids().await.expect("opted out");
+    let after_opt_out = rollups.get("alice").await.expect("rollup");
+    badge_pool.close().await;
+
+    // ── the real hosted boot: accepts the posture, refuses each drift ──
+    let request = &names.request;
+    let worker = &names.worker;
+    let config = || hosted_config(&serving_url, &worker_url, &maintenance_url, &names);
+    let clean = Server::new(config()).await;
+    let clean_error = clean.as_ref().err().map(ToString::to_string);
+    drop(clean);
+    log.record(format!("clean boot: {clean_error:?}"));
+    // (what the refusal names, drift, exact revert)
+    let drifts = [
+        (
+            "badge relation `badge_attributed_commits`".to_string(),
+            format!("GRANT SELECT ON TABLE public.badge_attributed_commits TO {request}"),
+            format!("REVOKE SELECT ON TABLE public.badge_attributed_commits FROM {request}"),
+        ),
+        (
+            "badge relation `user_telemetry_badge_configs`".to_string(),
+            "GRANT SELECT ON TABLE public.user_telemetry_badge_configs TO PUBLIC".to_string(),
+            "REVOKE SELECT ON TABLE public.user_telemetry_badge_configs FROM PUBLIC".to_string(),
+        ),
+        (
+            format!("badge service role `{badge_role}`"),
+            format!("GRANT {badge_role} TO {request} WITH INHERIT TRUE"),
+            format!("GRANT {badge_role} TO {request} WITH INHERIT FALSE"),
+        ),
+        (
+            "badge relation `badge_user_rollups`".to_string(),
+            "DROP POLICY ah_badge_service ON public.badge_user_rollups; \
+             CREATE POLICY ah_badge_service ON public.badge_user_rollups \
+               USING (true) WITH CHECK (true)"
+                .to_string(),
+            format!(
+                "DROP POLICY ah_badge_service ON public.badge_user_rollups; \
+                 CREATE POLICY ah_badge_service ON public.badge_user_rollups TO {badge_role} \
+                   USING (true) WITH CHECK (true)"
+            ),
+        ),
+        (
+            "badge relation `org_telemetry_badge_settings`".to_string(),
+            "ALTER TABLE public.org_telemetry_badge_settings NO FORCE ROW LEVEL SECURITY"
+                .to_string(),
+            "ALTER TABLE public.org_telemetry_badge_settings FORCE ROW LEVEL SECURITY".to_string(),
+        ),
+        (
+            "badge relation `badge_attributed_prs`".to_string(),
+            format!("GRANT SELECT ON TABLE public.badge_attributed_prs TO {worker}"),
+            format!("REVOKE SELECT ON TABLE public.badge_attributed_prs FROM {worker}"),
+        ),
+    ];
+    let mut refusals = Vec::new();
+    for (named, drift, revert) in &drifts {
+        let admin = admin_pool(&db_url).await;
+        sqlx::raw_sql(drift)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("seed drift `{drift}`: {error}"));
+        let result = Server::new(config()).await;
+        let error = result.as_ref().err().map(ToString::to_string);
+        drop(result);
+        log.record(format!("drift={drift} boot_result={error:?}"));
+        sqlx::raw_sql(revert)
+            .execute(&admin)
+            .await
+            .unwrap_or_else(|error| panic!("revert drift `{drift}`: {error}"));
+        admin.close().await;
+        refusals.push((named.clone(), drift.clone(), error));
+    }
+    let restored = Server::new(config()).await;
+    let restored_error = restored.as_ref().err().map(ToString::to_string);
+    drop(restored);
+    log.record(format!("restored boot: {restored_error:?}"));
+    // The release drops the badge role with the fixture's other
+    // cluster-global roles (`test_support::hosted_fixture_role_names`).
+    fixture.release().await;
+
+    for (table, refused) in &request_refusals {
+        let refused = refused
+            .as_deref()
+            .unwrap_or_else(|| panic!("the request login must not read {table}"));
+        assert!(refused.contains("permission denied"), "{table}: {refused}");
+    }
+    assert_eq!(
+        current_role, badge_role,
+        "the service pool runs as the badge role"
+    );
+    assert_eq!(
+        outcomes,
+        vec![CommitLedgerOutcome::Counted; 3],
+        "the badge path writes the ledger"
+    );
+    let org_of = |rows: &[ah_domain_types::telemetry_badge::BadgeLedgerCommit]| {
+        rows.iter().map(|row| row.org_id.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(alices.len(), 2, "alice's ledger spans both organizations");
+    let mut alice_orgs = org_of(&alices);
+    alice_orgs.sort();
+    let mut expected = vec![Some(org_a.clone()), Some(org_b.clone())];
+    expected.sort();
+    assert_eq!(alice_orgs, expected);
+    assert_eq!(org_of(&bobs), vec![Some(org_a.clone())], "bob's is apart");
+    assert_eq!(handle_owner.as_deref(), Some("alice"));
+    assert!(opted_out.contains(&org_a));
+    assert_eq!(
+        after_opt_out, None,
+        "the opt-out dropped the materialized rollup"
+    );
+    assert_eq!(clean_error, None, "the converged badge posture must boot");
+    for (named, drift, error) in refusals {
+        let error = error.unwrap_or_else(|| panic!("drift `{drift}` must refuse hosted startup"));
+        assert!(
+            error.contains(&named) && error.contains("refusing production startup"),
+            "refusal for `{drift}` must name {named}: {error}"
+        );
+    }
+    assert_eq!(restored_error, None, "the reverted catalog must boot");
+}
+
 /// `executor_features` (the executor capability inventory) is forced-RLS by
 /// ah-migrate convergence only, keyed by `org_id` (the org of each executor's
 /// issued SVID), with request SELECT alone, and a cross-org write policy plus
@@ -4303,7 +4553,7 @@ async fn aborted_hosted_rls_fixture_does_not_poison_the_shared_crypto_executor()
     assert!(
         recorded.iter().any(|line| line.starts_with("pre_abort_roles=")
             && aborted_roles.iter().all(|role| line.contains(role))),
-        "the doomed fixture must really have created all seven cluster-global roles; \
+        "the doomed fixture must really have created every cluster-global role; \
          evidence={recorded:?}; log={}",
         log.path.display()
     );
