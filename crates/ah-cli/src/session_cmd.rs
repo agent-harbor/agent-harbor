@@ -2295,6 +2295,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             server = %server,
             "attached through the local daemon to a session on a connected server"
         );
+        let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
         let exit = run_attached_terminal(
             stream,
             args.read_only,
@@ -2303,6 +2304,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             // The terminal crosses the network behind the daemon.
             crate::show_execution::PredictionTransport::RemoteViaDaemon,
             Some(stop_on_close(&session_id)),
+            snapshots,
         )
         .await?;
         report_attach_exit(&session_id, exit);
@@ -2329,6 +2331,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         AttachRoute::Local { .. } => {
             let socket = local_socket.context("local route without a resolved socket")?;
             let stream = crate::session_attach_terminal::connect_local(&socket).await?;
+            let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
             run_attached_terminal(
                 stream,
                 args.read_only,
@@ -2336,11 +2339,22 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                 prediction_threshold,
                 crate::show_execution::PredictionTransport::Local,
                 Some(stop_on_close(&session_id)),
+                snapshots,
             )
             .await?
         }
         AttachRoute::Fleet { session_id, server } => {
             let close_target = session_id.clone();
+            // The server that holds the session answers for its snapshot mode.
+            let snapshot_client = match &fleet_client {
+                Some(client) => Some(client.clone()),
+                None => args
+                    .rest
+                    .client_for_base_url(&server)
+                    .ok()
+                    .map(|target| target.rest_client().clone()),
+            };
+            let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, snapshot_client, &session_id);
             let (cols, rows) = crate::session_attach_terminal::current_viewport();
             let stream = crate::session_attach::connect_within(
                 crate::session_attach::AttachRequest {
@@ -2369,6 +2383,7 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
                     crate::show_execution::PredictionTransport::RemoteViaDaemon
                 },
                 Some(stop_on_close(&close_target)),
+                snapshots,
             )
             .await?
         }
@@ -3288,7 +3303,15 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     // up from history and then followed live. Both come from the REST server
     // the follower already talks to, and both are best effort — the terminal
     // view does not depend on them.
-    let agent_display_name = session_agent_display_name(&client, &args.session_id).await;
+    let agent = session_agent_software(&client, &args.session_id).await;
+    let agent_display_name = agent.map(|software| software.short_display_name().to_string());
+    // The status row's gutter follows the agent and its changes segment the
+    // session's snapshot mode (`specs/Session-Viewer-Status-Bar.md`
+    // SVSB-AREQ1, SVSB-AREQ5); best effort like the rest.
+    let status_row_facts = ah_tui::session_viewer_deps::SessionStatusRowFacts {
+        agent_software: agent,
+        fs_snapshot_mode: session_fs_snapshot_mode(&client, &args.session_id).await,
+    };
     let (event_tx, event_rx) = crossbeam_channel::unbounded::<ah_core::SessionEvent>();
     let event_feed = tokio::spawn(feed_session_view_events(
         client.as_ref().clone(),
@@ -3307,6 +3330,7 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
         backlog_floor_rx,
     );
     deps.agent_display_name = agent_display_name;
+    deps.status_row_facts = status_row_facts;
     deps.live_session_event_rx = Some(event_rx);
     deps.follower_updates_rx = Some(updates_rx);
     let result = ah_tui::agent_session_loop::run_session_viewer(deps).await;
@@ -3319,20 +3343,96 @@ async fn handle_session_view_usual(config: &Config, args: SessionViewArgs) -> Re
     result
 }
 
-/// The concise display name of `session_id`'s agent (e.g. `Claude`), from the
-/// session record — the form the recorder's own viewer names it in
-/// (`AgentSoftware::short_display_name`). `None` when the server cannot say.
-async fn session_agent_display_name(
+/// `session_id`'s agent, from the session record; the viewer names it by its
+/// concise display name (`AgentSoftware::short_display_name`, e.g. `Claude`),
+/// the form the recorder's own viewer uses. `None` when the server cannot say.
+async fn session_agent_software(
     client: &ah_rest_client::RestClient,
     session_id: &str,
-) -> Option<String> {
+) -> Option<ah_domain_types::AgentSoftware> {
     match client.get_session(session_id).await {
-        Ok(session) => Some(session.agent.agent.software.short_display_name().to_string()),
+        Ok(session) => Some(session.agent.agent.software),
         Err(error) => {
             tracing::debug!(%error, "session view: the session record names no agent");
             None
         }
     }
+}
+
+/// Whether `session_id` takes filesystem snapshots, from the server's answer
+/// to `GET /api/v1/sessions/{id}/fs-snapshots` (`snapshotsDisabled`, set for a
+/// session launched with `--fs-snapshots disable`). Asks for no snapshot
+/// rows, only the flag. A server that cannot say leaves the default: a
+/// session that takes them.
+async fn session_fs_snapshot_mode(
+    client: &ah_rest_client::RestClient,
+    session_id: &str,
+) -> ah_tui::view_model::FsSnapshotMode {
+    let query = ListSessionFsSnapshotsQuery {
+        branchable: None,
+        limit: Some(0),
+    };
+    match client.list_session_fs_snapshots(session_id, Some(&query)).await {
+        Ok(response) => {
+            ah_tui::view_model::FsSnapshotMode::from_disabled(response.snapshots_disabled)
+        }
+        Err(error) => {
+            tracing::debug!(%error, "session view: the server cannot say whether the session takes snapshots");
+            ah_tui::view_model::FsSnapshotMode::default()
+        }
+    }
+}
+
+/// How long `ah session attach` keeps asking for the snapshot mode. The
+/// answer only trims the palette, so it is never waited for: until it
+/// arrives, and when it does not, the palette lists every command.
+const ATTACH_SNAPSHOT_MODE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Ask, in the background, whether the session `ah session attach` attaches to
+/// takes filesystem snapshots, and return the cell the answer lands in; the
+/// attached viewer's palette reads it when it opens
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
+///
+/// The server asked is `client` when the attach already holds one (a fleet
+/// server, or this machine's daemon on the daemon route), otherwise this
+/// machine's daemon if its pid file names a running one. The daemon is never
+/// started, probed or restarted for this: the local route is answered without
+/// it, and an attach must not wait for or disturb anything to trim a palette.
+/// A server that cannot say within [`ATTACH_SNAPSHOT_MODE_TIMEOUT`] leaves the
+/// cell empty, which reads as a session that takes snapshots.
+fn spawn_attach_fs_snapshot_mode(
+    rest: &crate::rest_cli::RestTargetArgs,
+    client: Option<ah_rest_client::RestClient>,
+    session_id: &str,
+) -> crate::session_attach_terminal::SnapshotModeCell {
+    let cell = crate::session_attach_terminal::SnapshotModeCell::default();
+    let client = client.or_else(|| {
+        let pid_file = crate::daemon::resolve_active_pid_file_path();
+        let base_url = crate::rest_cli::local_daemon_rest_base_url_from_pid_file(&pid_file).ok()?;
+        rest.client_for_base_url(&base_url)
+            .ok()
+            .map(|target| target.rest_client().clone())
+    });
+    let Some(client) = client else {
+        tracing::debug!("session attach: no server to ask for the snapshot mode");
+        return cell;
+    };
+    let answer = std::sync::Arc::clone(&cell);
+    let session_id = session_id.to_string();
+    tokio::spawn(async move {
+        match tokio::time::timeout(
+            ATTACH_SNAPSHOT_MODE_TIMEOUT,
+            session_fs_snapshot_mode(&client, &session_id),
+        )
+        .await
+        {
+            Ok(mode) => {
+                let _ = answer.set(mode);
+            }
+            Err(_) => tracing::debug!("session attach: the snapshot mode did not arrive in time"),
+        }
+    });
+    cell
 }
 
 /// Feed `ah session view`'s Agent Activity view: the session's event stream

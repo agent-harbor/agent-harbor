@@ -2105,6 +2105,7 @@ mod session_metadata_tests {
             url: "https://proxy.example.com:18443".to_string(),
             capture_session_id: "0190f1d2-3a4b-7c5d-8e6f-0123456789ab".to_string(),
             placeholder: None,
+            capture_request: None,
         };
         args.llm_proxy = Some(recorded.to_env_value());
         let payload = payload_of(&args);
@@ -2138,6 +2139,35 @@ mod session_metadata_tests {
             payload["llm_proxy"].get("placeholder").is_none()
                 && !payload.to_string().contains("grok-oidc"),
             "the placeholder is not recorded: {payload}; {}",
+            log_failure_hint(&log)
+        );
+        // LRC-AREQ5: the capture-session request travels to the inner launch
+        // the same way, and is not recorded either; a non-object is refused.
+        let with_request = RecordedLlmProxy {
+            capture_request: Some(
+                serde_json::json!({ "ah_session_id": "agent-start-x", "agent": "claude" }),
+            ),
+            ..recorded.clone()
+        };
+        assert_eq!(
+            RecordedLlmProxy::parse(&with_request.to_env_value()).as_ref(),
+            Some(&with_request),
+            "the capture-session request round-trips; {}",
+            log_failure_hint(&log)
+        );
+        args.llm_proxy = Some(with_request.to_env_value());
+        let payload = payload_of(&args);
+        assert!(
+            !payload.to_string().contains("agent-start-x"),
+            "the capture-session request is not recorded: {payload}; {}",
+            log_failure_hint(&log)
+        );
+        assert_eq!(
+            RecordedLlmProxy::parse(
+                r#"{"url":"https://proxy.example.com","capture_session_id":"abc","capture_request":"x"}"#
+            ),
+            None,
+            "a capture-session request that is not an object is refused; {}",
             log_failure_hint(&log)
         );
         // A placeholder that is not a small object is refused whole.
@@ -6238,10 +6268,29 @@ impl Drop for LiveMouseMirrorGuard {
 /// `--agent-software`, naming the destination TUI in the Agent Activity view's
 /// footer switch affordance; `None` (⇒ "Switch to Native TUI") when unknown.
 fn recorded_agent_short_name(args: &RecordArgs) -> Option<String> {
+    recorded_agent_software(args).map(|software| software.short_display_name().to_string())
+}
+
+/// The recorded agent, from `--agent-software`; `None` when unknown.
+fn recorded_agent_software(args: &RecordArgs) -> Option<AgentSoftware> {
     args.agent_software
         .as_deref()
         .and_then(|value| value.parse::<AgentSoftware>().ok())
-        .map(|software| software.short_display_name().to_string())
+}
+
+/// What the status row needs to know about this recording: its agent, whose
+/// row inset the native views match (SVSB-AREQ5), and whether it takes
+/// snapshots, from the `--fs-snapshots` it was launched with (SVSB-AREQ1)
+/// (`specs/Session-Viewer-Status-Bar.md`).
+fn recorded_status_row_facts(
+    args: &RecordArgs,
+) -> crate::session_viewer_deps::SessionStatusRowFacts {
+    crate::session_viewer_deps::SessionStatusRowFacts {
+        agent_software: recorded_agent_software(args),
+        fs_snapshot_mode: crate::view_model::session_indicators::FsSnapshotMode::from_selector(
+            args.fs_snapshots.as_deref(),
+        ),
+    }
 }
 
 /// Whether this recording is non-interactive, logged once with the reason.
@@ -6771,6 +6820,12 @@ pub struct RecordedLlmProxy {
     /// session metadata.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placeholder: Option<serde_json::Value>,
+    /// The capture-session request body the session was opened with, handed
+    /// to the inner launch so its relay opens a replacement with exactly the
+    /// same request when the proxy closes this session (LRC-AREQ5 of
+    /// `specs/LLM-Request-Capture.md`). Not recorded in the session metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_request: Option<serde_json::Value>,
 }
 
 impl RecordedLlmProxy {
@@ -6800,7 +6855,12 @@ impl RecordedLlmProxy {
         let placeholder_ok = parsed.placeholder.as_ref().is_none_or(|placeholder| {
             placeholder.is_object() && placeholder.to_string().len() <= 1024
         });
-        if url_ok && id_ok && placeholder_ok {
+        // The proxy accepts at most 64 KiB of capture-session request.
+        let request_ok = parsed
+            .capture_request
+            .as_ref()
+            .is_none_or(|request| request.is_object() && request.to_string().len() <= 64 * 1024);
+        if url_ok && id_ok && placeholder_ok && request_ok {
             Some(parsed)
         } else {
             warn!(
@@ -6816,6 +6876,9 @@ impl RecordedLlmProxy {
             serde_json::json!({ "url": self.url, "capture_session_id": self.capture_session_id });
         if let Some(placeholder) = &self.placeholder {
             value["placeholder"] = placeholder.clone();
+        }
+        if let Some(request) = &self.capture_request {
+            value["capture_request"] = request.clone();
         }
         value.to_string()
     }
@@ -12776,7 +12839,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
         // The live viewer co-owns the native view and the Agent Activity view
         // (`specs/ah-agent-record.md` §6.0.2 / §6.0.4).
-        let switchable = build_live_switchable_session(
+        let mut switchable = build_live_switchable_session(
             view_model,
             &viewer_config,
             &deps.settings,
@@ -12785,6 +12848,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             live_config,
             recorded_agent_short_name(&args),
         );
+        // The status row's gutter matches the agent's own rows and its
+        // changes segment follows the launch's snapshot mode
+        // (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1, SVSB-AREQ5).
+        let facts = recorded_status_row_facts(&args);
+        switchable.set_status_row_agent(facts.agent_software);
+        switchable.set_fs_snapshot_mode(facts.fs_snapshot_mode);
 
         Some((switchable, viewer_config, terminal))
     } else {
@@ -15166,6 +15235,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // "Claude"); `None` ⇒ "Switch to Native TUI". Uses the concise
             // form so the label plus the trailing footer status both fit.
             agent_display_name: recorded_agent_short_name(&args),
+            status_row_facts: recorded_status_row_facts(&args),
             // Post-record playback is not attached to a live in-process follower.
             live_pty_rx: None,
             keystroke_tx: None,
@@ -16577,7 +16647,11 @@ mod esc_action_tests {
             followers.iter().any(|f| f == "F10 Close session"),
             "{followers:?}"
         );
-        let close = palette_entries(&keymap, false)
+        let available = crate::live_keys::LiveCommandAvailability {
+            inbox: false,
+            recorded_changes: true,
+        };
+        let close = palette_entries(&keymap, available)
             .into_iter()
             .find(|e| e.operation == KeyboardOperation::CloseSessionToDashboard)
             .expect("the palette lists close session");

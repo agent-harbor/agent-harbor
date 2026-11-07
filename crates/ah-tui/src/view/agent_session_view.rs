@@ -1822,48 +1822,72 @@ pub fn render_agent_session(
     if vm.search_active() {
         render_search_footer(frame, footer_area, vm, theme);
     } else {
-        // The unified footer spine (shared with the native SessionViewer): the
-        // health indicators on the left, `Context: N%` + the switch-affordance
-        // slot on the right. The right-side slot has two mutually-exclusive
-        // occupants:
+        // The status row shared with the native views, in the Agent Activity
+        // view's default template (`specs/Session-Viewer-Status-Bar.md`
+        // § Layout): `{halts} {changes} {spacer} {context} {switch} {acp}`,
+        // with the default gutter (§ Gutters). The view has no inbox source
+        // yet, and the cost, spending-rate, runway and shared widgets are not
+        // built yet. The switch affordance and the ACP label are mutually
+        // exclusive:
         //  (a) the interactive runtime UI-switch affordance
-        //      (Session-Viewer-UI-Extensions M2) — a clickable
-        //      "<key> Switch to <Agent> TUI" segment drawn WITH a `SwitchUi` hit
-        //      zone (record/replay sessions that have a native view); or
-        //  (b) a passive ` <Agent> (ACP) ` label naming the bridged ACP agent,
+        //      (Session-Viewer-UI-Extensions M2), a clickable
+        //      "<key> Switch to <Agent> TUI" with a `SwitchUi` hit zone
+        //      (record/replay sessions that have a native view); or
+        //  (b) a passive `<Agent> (ACP)` label naming the bridged ACP agent,
         //      drawn WITHOUT any hit zone (structured-only ACP sessions).
-        let (slot_label, slot_clickable): (&str, bool) = if vm.show_switch_affordance() {
-            (vm.switch_affordance_label(), true)
-        } else if !vm.acp_info_label().is_empty() {
-            (vm.acp_info_label(), false)
-        } else {
-            ("", false)
+        use crate::view::status_bar::{
+            DEFAULT_STATUS_ROW_INSET, StatusRow, StatusWidget, render_relay_notice,
+            render_status_row,
         };
 
+        // The row spans the whole screen width: its gutter is counted from the
+        // screen's edges, not from the view's content margin, so it is the
+        // default inset of 1 (§ Gutters), like a native view of an agent with
+        // that inset.
+        let footer_area = Rect {
+            x: area.x,
+            width: area.width,
+            ..footer_area
+        };
         // The live recorder's relay notice, while its relay is degraded,
         // takes the left edge (`specs/ah-agent-record.md` § "Relay guarantees").
         let footer_area = match vm.relay_notice() {
             Some(notice) => {
-                crate::view::status_bar::render_relay_notice(frame, footer_area, notice, theme)
+                render_relay_notice(frame, footer_area, notice, theme, DEFAULT_STATUS_ROW_INSET)
             }
             None => footer_area,
         };
         let indicators = vm.footer_indicators();
-        let slot_rect = crate::view::status_bar::render_unified_status_bar(
-            frame,
-            footer_area,
-            theme,
-            &indicators,
-            vm.context_percent_opt(),
-            slot_label,
-            slot_clickable,
+        let switch = vm
+            .show_switch_affordance()
+            .then(|| {
+                StatusWidget::switch(
+                    vm.switch_affordance_label(),
+                    vm.switch_affordance_short(),
+                    theme,
+                    AgentSessionMouseAction::SwitchUi,
+                )
+            })
+            .flatten();
+        let acp = (!vm.show_switch_affordance())
+            .then(|| StatusWidget::acp(vm.acp_info_label(), theme))
+            .flatten();
+        let row = StatusRow::new(
+            DEFAULT_STATUS_ROW_INSET,
+            [
+                Some(StatusWidget::halts(&indicators, theme)),
+                StatusWidget::changes(&indicators, theme),
+            ],
+            [
+                vm.context_percent_opt().map(|percent| StatusWidget::context(percent, theme)),
+                switch,
+                acp,
+            ],
         );
-
-        // Only the interactive switch affordance registers a hit zone; the passive
-        // ACP label is never clickable (the renderer returns `None` for it).
-        if let Some(rect) = slot_rect {
-            if let Some(h) = hits.as_deref_mut() {
-                h.register(rect, AgentSessionMouseAction::SwitchUi);
+        let hits_drawn = render_status_row(frame, footer_area, theme, &row);
+        if let Some(h) = hits.as_deref_mut() {
+            for (action, rect) in hits_drawn {
+                h.register(rect, action);
             }
         }
     }

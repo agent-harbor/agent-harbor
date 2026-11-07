@@ -1162,6 +1162,20 @@ enum Commands {
         )]
         remote_proxy_credential_fifo: Option<PathBuf>,
 
+        /// The launch's capture-session replay: the JSON body `ah` opened the
+        /// capture session with and the placeholder descriptor the proxy
+        /// answered (`{"request", "placeholder"}`). The relay sends the request
+        /// again to open a new session when the remote proxy closes or no
+        /// longer knows the one on the credential pipe (LRC-AREQ5 of `specs/LLM-Request-Capture.md`).
+        /// Read once, before the agent starts; it holds no secret. Without it
+        /// the relay keeps presenting the closed session.
+        #[arg(
+            long = "remote-proxy-capture-session-request",
+            value_name = "FILE",
+            requires = "remote_proxy"
+        )]
+        remote_proxy_capture_session_request: Option<PathBuf>,
+
         /// Open the TCP connection to the remote proxy at this address
         /// (`IP:PORT`) instead of the `--remote-proxy` URL's host and port.
         /// The TLS handshake still verifies the URL's host against
@@ -1547,6 +1561,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             remote_proxy_ca,
             remote_proxy_ca_sha256,
             remote_proxy_credential_fifo,
+            remote_proxy_capture_session_request,
             remote_proxy_dial,
             remote_proxy_session_hosts,
             remote_proxy_credential_shim_root,
@@ -1569,6 +1584,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ca: remote_proxy_ca,
                         ca_sha256: remote_proxy_ca_sha256,
                         credential_fifo: remote_proxy_credential_fifo,
+                        capture_session_request: remote_proxy_capture_session_request,
                         dial: remote_proxy_dial,
                         session_hosts: remote_proxy_session_hosts,
                         credential_shim: CredentialShimCliArgs {
@@ -2744,6 +2760,8 @@ struct RemoteRelayCliArgs {
     ca: Option<PathBuf>,
     ca_sha256: Option<String>,
     credential_fifo: Option<PathBuf>,
+    /// `--remote-proxy-capture-session-request` (LRC-AREQ5).
+    capture_session_request: Option<PathBuf>,
     dial: Option<SocketAddr>,
     session_hosts: Vec<String>,
     credential_shim: CredentialShimCliArgs,
@@ -2856,6 +2874,13 @@ async fn run_remote_relay_launch(
     // without consuming the pipe.
     let placeholder: SocketAddr = SocketAddr::new(listen, 0);
     expand_child_env_templates(&child_env_templates, placeholder)?;
+    // LRC-AREQ5: read before the credential too, so a bad file fails the
+    // launch without consuming the pipe.
+    let capture_session_replay = args
+        .capture_session_request
+        .as_deref()
+        .map(relay::read_capture_session_replay)
+        .transpose()?;
 
     #[cfg(unix)]
     let credential = relay::read_credential_fifo(
@@ -2882,6 +2907,10 @@ async fn run_remote_relay_launch(
             "remote_relay_unsupported_on_platform: the device relay takes its credential on a \
              named pipe, which this build supports on Unix and Windows only",
         )));
+    };
+    let credential = match capture_session_replay {
+        Some(replay) => credential.with_capture_session_replay(replay),
+        None => credential,
     };
 
     let exit_code = relay::run_launch(relay::RelayLaunch {
