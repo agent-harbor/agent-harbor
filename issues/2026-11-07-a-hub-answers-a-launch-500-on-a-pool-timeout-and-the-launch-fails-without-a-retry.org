@@ -1,0 +1,91 @@
+#+TITLE: A hub under write contention answers a launch 500 on a connection-pool timeout, and the launch fails, because Q103 never repeats a 5xx
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: the fleet hub on macbook-2012 (=ah server start=, the home-profile ah /nix/store/6zr8x8g9…-agent-harbor-cli-0.6.16, running since 2026-11-07 11:55 EET); an =ai --ah-lite claude --resume= launch from nixos-ci-bare-002 (session zfs-snapshot-leak)
+  :area: crates/ah-rest-server/src/error.rs (=ServerError::Database= → 500), crates/ah-local-db (pool and connection budgets), crates/ah-rest-server/src/session_index.rs, crates/ah-cli/src/connect_retry.rs, crates/ah-cli/src/agent/remote_llm_proxy.rs
+  :spec: specs/Remote-LLM-Proxy-Launch.md § Transient connection failures (decision Q103)
+  :related: [[file:2026-11-07-a-launch-waits-on-daemon-sqlite-for-the-notification-store.org][2026-11-07-a-launch-waits-on-daemon-sqlite-for-the-notification-store]] (the same =daemon.sqlite= contention, seen from a launching client)
+  :END:
+
+* Observed
+
+  The launch failed before its agent started (the message as relayed, abridged):
+
+  #+begin_example
+  the remote LLM proxy <the hub, macbook-2012.home.arpa:39030> cannot be used, so the agent is not started
+  (there is no fallback to direct provider access for this failure): … 500 … Database operation failed:
+  pool timed out while waiting for an open connection
+  #+end_example
+
+  Repeating the same launch by hand a little later worked.
+
+  The hub's database is under steady write contention from its own writers.
+  It is the only process with =daemon.sqlite= open, and it held 62 session
+  recordings open at the time. Its log
+  (=~/.local/share/agent-harbor/acp-access-point.log*=, 18:10–21:25 UTC)
+  shows:
+
+  - =sqlx::pool::acquire: acquired connection, but time to acquire exceeded slow threshold=,
+    1531 times: 49 in the 18:00 UTC hour, 793 at 19:00, 566 at 20:00 and 123 at
+    21:00. The waits were up to about 6 s.
+  - =session index: appending events failed … (code: 5) database is locked=,
+    83 times.
+  - =SVID renewal failed error=Database error: … database is locked= at
+    18:49:32Z, with the evening's only =tower_http … response failed … 500=.
+    The access point's fleet connection then failed with =invalid peer
+    certificate: certificate expired= (not valid after 18:08:45Z) about 800
+    times until 19:28Z, when a later renewal succeeded. The hub's own
+    executor was disconnected for about 80 minutes.
+
+  The hub had not restarted (=NRestarts=0= since 11:55 EET) and migrations run
+  only when the database is opened, so no migration or backfill was running.
+  The launch's 500 itself is not in the retained log.
+
+* Expected
+
+  - *The server.* =error.rs= maps every =ServerError::Database= to
+    =500 Database Error=, including =sqlx::Error::PoolTimedOut=. A pool
+    timeout happens before the handler touches the database, so nothing was
+    applied. The answer should say so: a status the client can tell apart
+    from a failed write, such as =503= with =Retry-After=, as the server
+    already answers for other temporary unavailability (=503
+    origin_unreachable=, =session_signing_unavailable=). The SVID renewal is
+    a control path, and it should not lose to session-index appends
+    (=admission.rs= already reserves budgets per workload).
+  - *The launch.* Q103 repeats only failures "while connecting" and never
+    "every answer from the server … =5xx=", because a repeated =POST= could
+    be applied twice. That is right for a 500 the client cannot interpret.
+    But a hub at its pool limit is a transient condition that an immediate
+    retry serves, and the launch fails today. Whether the launch should
+    repeat an answer that the server marks as not applied (the =503=
+    above), within Q103's same 3.75 s budget, is a spec decision: it widens
+    Q103 and needs a human's approval.
+
+* Suggested direction
+
+  1. Server: answer =PoolTimedOut= (and =PoolClosed=) with =503= and
+     =Retry-After=, with a body naming the condition, and keep =500= for
+     database errors whose effect is unknown. Add a test that a saturated
+     pool yields =503=.
+  2. Spec (needs approval): extend Q103 so that a =503= carrying
+     =Retry-After= from the server or the proxy is repeated within the
+     launch's existing budget, because it states that nothing was applied.
+  3. Hub contention: find which writers hold the SQLite write lock long
+     enough that =session_index= appends see =SQLITE_BUSY= under a 60 s
+     =busy_timeout= and pool acquires reach 6 s. Give the enrollment/SVID
+     path a reserved budget, so that a renewal cannot fail behind session
+     traffic.
+
+* Evidence
+
+  - =crates/ah-rest-server/src/error.rs=, =ServerError::Database(err)= →
+    =StatusCode::INTERNAL_SERVER_ERROR=, ="Database operation failed: {}"=.
+  - =specs/Remote-LLM-Proxy-Launch.md= § Transient connection failures (Q103),
+    "Never repeated: … every answer from the server or the proxy whatever its
+    status (… =5xx=)".
+  - =crates/ah-cli/src/connect_retry.rs= =transient_connect_failure=: only
+    =reqwest= connect errors and transient I/O.
+  - The hub log counts above (macbook-2012, read-only).

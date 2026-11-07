@@ -939,4 +939,35 @@ mod tests {
             "only a boolean completes"
         );
     }
+
+    /// The select-tools rule on a config an earlier onboarding wrote before
+    /// the completion record existed: the legacy rule already counts it as
+    /// onboarded, so a mid-wizard save adds no record and the user is not
+    /// sent back into the wizard. The file on disk is the evidence.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_mid_wizard_save_on_a_legacy_onboarded_config_writes_no_record() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[general]\nagents = [\"codex\"]\n").unwrap();
+        let pins = system_pins(dir.path(), "");
+        let selections = UserSelections {
+            multiplexer: "tmux".to_string(),
+            agents: vec!["gemini".to_string()],
+        };
+
+        persist_selections_at(&path, &selections, &pins, false).expect("persist");
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let table: toml::Table = content.parse().unwrap();
+        assert!(
+            table.get("onboarding").is_none(),
+            "a legacy onboarded config must not gain a record:\n{content}"
+        );
+        assert!(content.contains("\"gemini\""), "{content}");
+        assert!(
+            onboarding_completed_in(&table),
+            "the save must leave the config onboarded:\n{content}"
+        );
+    }
 }
