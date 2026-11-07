@@ -178,8 +178,11 @@
 *** Deliverables
     - [X] The foreground launch starts the runner detached and execs
       =ah session attach --launched <id>= in the same terminal (03e88e29f).
-    - [ ] The runner serves a session socket whose snapshot carries the
-      cursor and terminal modes.
+    - [X] The runner serves a session socket whose snapshot carries the
+      cursor and terminal modes (9fed8f1834): a private, owner-only
+      =ah-sess/<short-id>/runner.sock=, painted from a terminal model on the
+      viewer's =RequestScreenBacklog=
+      (=specs/Live-Upgrades-M3-Snapshot-Attach-Design.md=).
     - [X] The launch's exit status is the agent's (03e88e29f).
     - [X] Closing the pane leaves the session running detached (OD-1,
       03e88e29f).
@@ -203,6 +206,10 @@
       file: crates/ah-cli/tests/live_upgrades_m3.rs
       description: Killing the pane of a foreground launch leaves the agent running and its session attachable.
       status: passing (2026-11-03, reported by lu-m3)
+    - test_name: late_attach_after_eviction_shows_the_current_screen
+      file: crates/ah-cli/tests/live_upgrades_m3.rs
+      description: A viewer attaching after 4.5 MB of output evicted the agent's hide-cursor sequence shows the current screen with the cursor hidden.
+      status: passing (2026-11-07, nixos-ci-bare-002, 9fed8f1834; with the 14 other live_upgrades_m3 tests)
 
 ** LU-M4: Viewers upgrade in place behind an "upgrading" placeholder
    :PROPERTIES:
@@ -266,26 +273,26 @@
       =crashed_viewer_is_respawned_in_place_native=,
       =rollback_launch_has_no_shim_environment=). Each =panic!=s with an LU-M4
       message until implemented; remove the =#[ignore]= with the implementation.
-    - OPEN QUESTION, resolve first: which server the foreground viewer's socket
-      reaches. Evidence (lu-m3, 2026-11-07): the attach viewer writes
-      =RequestScreenBacklog= (verified by trace), but neither
-      =discover_session_socket= (session_cmd.rs) nor =SessionSocket::start=
-      (passthrough_recorder.rs) ran in the failing test, so the viewer's
-      socket is not the recorder bound by this build. Leading suspect: the
-      launch's runner is spawned by a daemon with its own =ah= binary, not the
-      test build. Check the runner's executable path (=/proc/<pid>/exe=) during
-      =late_attach_after_eviction_shows_the_current_screen=. Do not design the
-      hand-over on the assumption that the viewer talks to =serve_follower=.
+    - RESOLVED (2026-11-07, LU-M4 session): which server the foreground
+      viewer's socket reaches. Every process of the late-attach test ran the
+      test build (runner =ah claude --no-sandbox …= under =systemd --user=);
+      the guess about a daemon with its own =ah= was wrong. The runner, which
+      records through =ah_tui::record::execute=, bound no follower socket
+      (=session_socket: None=), so viewers attached through the daemon's
+      terminal WebSocket, which replays retained frames and drops the
+      viewer's request. Since 9fed8f1834 the runner serves
+      =ah-sess/<short-id>/runner.sock= and viewers take the local route to
+      it; the hand-over can build on =serve_follower=-style followers of the
+      runner (ah-tui's follower socket and the passthrough recorder's now
+      share ah-recorder's backlog and snapshot helpers).
     - Viewer/runner split to build on: viewer = =ah session attach --launched=
       (session_cmd.rs =run_attached_terminal=, session_attach_terminal.rs);
       follower = show_execution.rs =run_follower_with_options=; wire =
       ah-passthrough-protocol FollowerToServer / ServerToFollower over the
-      recorder session socket (passthrough_recorder.rs =serve_follower_inner=).
+      runner's follower socket (ah-tui record.rs =setup_session_socket=).
       Exit status: =FollowerOptions::exit_status_tx=.
-    - Uncommitted, not green: the screen-snapshot change for the cursor check
-      (=ScreenBacklogRequest=, retained frames then a swapped-in snapshot).
-      The red tests are committed at =d84964f71=. The late-attach cursor check
-      still fails on 001 (cursor_flag 1); see the lu-m3 status message.
+    - Done: the screen-snapshot change for the cursor check (9fed8f1834,
+      on top of the red tests of =d84964f71=).
 
 
 ** LU-M5: The activity record, safe checkpoints and the restart capture
