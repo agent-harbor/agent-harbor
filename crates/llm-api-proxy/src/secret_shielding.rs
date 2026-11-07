@@ -972,6 +972,158 @@ pub fn encoded_variants(value: &str) -> Vec<String> {
     out
 }
 
+// ---------------------------------------------------------------------------
+// Telemetry shielding (OpenTelemetry Observability Export, milestone M1)
+// ---------------------------------------------------------------------------
+//
+// `specs/OpenTelemetry-Observability-Export.md` § "Outbound Secret Shielding
+// Guarantee": every exported span passes through
+// `ah_otel::scrub_telemetry_attributes` before it is queued. The proxy owns
+// the session's known secret values and the pattern detectors, so it supplies
+// the scanner the scrubber runs ([`telemetry_shield`]); and it owns the
+// response stream, so it supplies the pre-rehydration tap
+// ([`ResponseContentTap`]) that completion content is captured from.
+
+/// The proxy's [`ah_otel::SecretScanner`]: the session's known values,
+/// replaced by the **same placeholder the provider saw**, then the shared
+/// signature/entropy detectors (`ah_credentials::secret_patterns`), replaced
+/// by [`ah_otel::shield::REDACTED`].
+///
+/// The pattern pass always runs for telemetry, whatever the session's
+/// `patterns` flag: that flag trades request fidelity against detection, and
+/// an observability export has no fidelity to protect. Spans inside an
+/// existing `[AH_TKN_…]` placeholder are left alone so the placeholder
+/// survives as the evidence that shielding happened.
+#[derive(Debug)]
+pub struct TelemetrySecretScanner {
+    known: crate::request_shield::RequestShielder,
+}
+
+/// The placeholder token shape (`[AH_TKN_<12 hex>]`), compiled once.
+fn placeholder_regex() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| regex::Regex::new(r"\[AH_TKN_[0-9a-f]{12}\]").expect("valid regex"))
+}
+
+/// Replace every signature/entropy hit in `text` with
+/// [`ah_otel::shield::REDACTED`], skipping hits inside a placeholder.
+fn redact_pattern_spans(text: &str) -> Option<(String, usize)> {
+    let spans = ah_credentials::secret_patterns::find_secret_spans(text);
+    if spans.is_empty() {
+        return None;
+    }
+    let protected: Vec<(usize, usize)> =
+        placeholder_regex().find_iter(text).map(|m| (m.start(), m.end())).collect();
+    let mut out = String::new();
+    let mut last = 0;
+    let mut count = 0;
+    for span in spans {
+        if protected.iter().any(|(s, e)| span.start < *e && *s < span.end) {
+            continue;
+        }
+        out.push_str(&text[last..span.start]);
+        out.push_str(ah_otel::shield::REDACTED);
+        last = span.end;
+        count += 1;
+    }
+    if count == 0 {
+        return None;
+    }
+    out.push_str(&text[last..]);
+    Some((out, count))
+}
+
+impl ah_otel::SecretScanner for TelemetrySecretScanner {
+    fn scrub(&self, text: &str) -> Option<(String, usize)> {
+        let (current, mut count) = match self.known.shield_text(text) {
+            Some((replaced, n)) => (Some(replaced), n),
+            None => (None, 0),
+        };
+        let input = current.as_deref().unwrap_or(text);
+        match redact_pattern_spans(input) {
+            Some((redacted, n)) => {
+                count += n;
+                Some((redacted, count))
+            }
+            None => current.map(|replaced| (replaced, count)),
+        }
+    }
+}
+
+/// The telemetry shield for a session with `resolved` secrets (`None`: the
+/// session declares none, and only the pattern and URL scanners run).
+///
+/// **Fail-closed**: a session that declares known values whose matcher cannot
+/// be built gets [`ah_otel::TelemetryShield::Failed`], so its spans carry no
+/// content and are stamped `ah.secret_shield.content_suppressed = true`. (The
+/// request path degrades the same failure to a no-op shielder; telemetry
+/// refuses to, because a span is not something the agent needs to work.)
+pub fn telemetry_shield(resolved: Option<&ResolvedSecrets>) -> ah_otel::TelemetryShield {
+    let empty;
+    let resolved = match resolved {
+        Some(resolved) => resolved,
+        None => {
+            empty = ResolvedSecrets::resolve(&SecretShieldingConfig::default());
+            &empty
+        }
+    };
+    let known = crate::request_shield::RequestShielder::from_resolved(resolved);
+    if known.is_noop() && resolved.known_values().iter().any(|kv| !kv.value.is_empty()) {
+        return ah_otel::TelemetryShield::failed(
+            "the known-value matcher for the session's secrets could not be built",
+        );
+    }
+    ah_otel::TelemetryShield::ready(vec![std::sync::Arc::new(TelemetrySecretScanner { known })])
+}
+
+/// Default cap on content captured by a [`ResponseContentTap`] (64 KiB):
+/// telemetry needs a readable completion, not an archive of the stream.
+pub const DEFAULT_CONTENT_TAP_LIMIT: usize = 64 * 1024;
+
+/// Captures a provider response's bytes for telemetry **before** response
+/// rehydration (`response_rehydrate.rs`).
+///
+/// The tap sees exactly what the provider sent: in a trusted session that is
+/// the tokenized stream, where secrets are still `[AH_TKN_…]` placeholders.
+/// Tapping after rehydration would capture the restored plaintext secrets
+/// that only the local agent may see. The capture is bounded; bytes past the
+/// limit are dropped and reported as truncated.
+#[derive(Debug, Default)]
+pub struct ResponseContentTap {
+    captured: Vec<u8>,
+    limit: usize,
+    truncated: bool,
+}
+
+impl ResponseContentTap {
+    /// A tap keeping at most `limit` bytes.
+    pub fn new(limit: usize) -> Self {
+        Self {
+            captured: Vec::new(),
+            limit,
+            truncated: false,
+        }
+    }
+
+    /// Record provider bytes (pre-rehydration).
+    pub fn observe(&mut self, provider_bytes: &[u8]) {
+        let room = self.limit.saturating_sub(self.captured.len());
+        if provider_bytes.len() > room {
+            self.truncated = true;
+        }
+        self.captured
+            .extend_from_slice(&provider_bytes[..provider_bytes.len().min(room)]);
+    }
+
+    /// The captured text (lossy UTF-8) and whether it was truncated.
+    pub fn into_text(self) -> (String, bool) {
+        (
+            String::from_utf8_lossy(&self.captured).into_owned(),
+            self.truncated,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1369,5 +1521,314 @@ mod tests {
         assert_eq!(explicit.introducing_scope, None);
 
         std::env::remove_var(&env_var);
+    }
+}
+
+#[cfg(test)]
+mod otel_export_tests {
+    //! OpenTelemetry export M1: the telemetry shield and the pre-rehydration
+    //! completion tap (`specs/OpenTelemetry-Observability-Export.md`
+    //! § "Outbound Secret Shielding Guarantee").
+    //!
+    //! Mocks, and why: the one stand-in is
+    //! `ah_otel::test_support::OtlpHttpReceiver`, an in-process OTLP/HTTP
+    //! collector that keeps every request body byte for byte — the assertion
+    //! that a secret's byte sequence appears zero times has to be made on what
+    //! actually crossed the wire, and no collector is reachable from tests.
+    //! The provider's SSE response is literal test input fed through the MITM's
+    //! real agent-facing transform (`mitm::AgentFacingTransform`), with the
+    //! real request shield and the real trusted-session rehydrator; nothing on
+    //! the shielding or export path is stubbed.
+    use super::*;
+    use crate::mitm::AgentFacingTransform;
+    use crate::otel::ProxyTelemetry;
+    use crate::request_shield::{RequestShieldRuntime, ShieldDecision};
+    use crate::response_rehydrate::ResponseRehydrator;
+    use ah_config_types::secret_shielding::SecretSource;
+    use ah_otel::proto::tonic::trace::v1::Span;
+    use ah_otel::test_support::{
+        OtlpHttpReceiver, TestLog, span_int_attribute, span_string_attribute,
+    };
+    use ah_otel::{
+        ContentPolicy, ExportPipeline, ExporterSettings, SpanKind, SpanRecord, TelemetryEmitter,
+    };
+
+    /// The project secret the session declares.
+    const SECRET: &str = "sk-proj-OTELcanary-7fQ2xZ9wLm4KpR8tVb3N";
+    /// A credential the model invents (never declared): only the pattern
+    /// backstop of the telemetry scanner can catch it.
+    const ECHOED_TOKEN: &str = "ghp_Zx8Qw2Lm4Np6Rt8Vb0Cd2Ef4Gh6Jk8Lm0Pq2";
+
+    fn resolved() -> ResolvedSecrets {
+        ResolvedSecrets::resolve(&SecretShieldingConfig {
+            mode: Some(SecretShieldMode::On),
+            patterns: None,
+            secrets: vec![SecretSource {
+                values: vec![SECRET.to_string()],
+                ..Default::default()
+            }],
+        })
+    }
+
+    fn pipeline(receiver: &OtlpHttpReceiver) -> std::sync::Arc<ExportPipeline> {
+        ExportPipeline::start(ExporterSettings {
+            protocol: ah_config_types::telemetry::OtelProtocol::OtlpHttp,
+            endpoint: receiver.endpoint().to_string(),
+            headers: Vec::new(),
+            service_name: "agent-harbor".into(),
+            environment: None,
+            max_queue_size: 64,
+            max_export_batch_size: 64,
+            scheduled_delay: std::time::Duration::from_millis(50),
+            export_timeout: std::time::Duration::from_secs(5),
+        })
+        .unwrap()
+    }
+
+    fn occurrences(haystack: &[u8], needle: &str) -> usize {
+        haystack.windows(needle.len()).filter(|w| *w == needle.as_bytes()).count()
+    }
+
+    fn event_text<'a>(span: &'a Span, event: &str, key: &str) -> Option<&'a str> {
+        span.events.iter().find(|e| e.name == event).and_then(|e| {
+            e.attributes.iter().find(|kv| kv.key == key).and_then(|kv| {
+                match kv.value.as_ref()?.value.as_ref()? {
+                    ah_otel::proto::tonic::common::v1::any_value::Value::StringValue(s) => {
+                        Some(s.as_str())
+                    }
+                    _ => None,
+                }
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn test_otel_exporter_scrubs_secrets_and_taps_pre_rehydrated_response() {
+        let mut log = TestLog::new("otel-pre-rehydration-tap");
+        let receiver = OtlpHttpReceiver::start().await;
+        let resolved = resolved();
+        let placeholder = resolved.placeholders().get_placeholder(SECRET).unwrap().to_string();
+
+        // Request path: the prompt carries the secret; the shield tokenizes it.
+        let runtime = RequestShieldRuntime::from_resolved(&resolved);
+        let request = serde_json::json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [{"role": "user", "content": format!("deploy with OPENAI_KEY={SECRET}")}]
+        });
+        let ShieldDecision::Forward {
+            bytes: shielded, ..
+        } = runtime.shield_outbound(&serde_json::to_vec(&request).unwrap())
+        else {
+            panic!("on-mode request must be forwarded")
+        };
+        let shielded = String::from_utf8(shielded).unwrap();
+        assert!(shielded.contains(&placeholder) && !shielded.contains(SECRET));
+
+        // Response path of a trusted session: the provider echoes the
+        // placeholder (split across SSE frames) and invents a token; the
+        // rehydrator restores the secret for the agent.
+        let class = ah_config_types::session_trust::SessionTrustClass::for_session(
+            ah_config_types::session_trust::ThirdPartyGrantPresence::Absent,
+        );
+        let rehydrator = ResponseRehydrator::for_trusted_local(
+            class.trusted_local().expect("trusted-local"),
+            runtime.shared_map(),
+        );
+        let provider_text = format!(
+            "data: {{\"delta\":{{\"text\":\"export OPENAI_KEY={placeholder} and GH={ECHOED_TOKEN}\"}}}}\n\n"
+        );
+        let split = provider_text.find(&placeholder).unwrap() + 9;
+        let chunks = [
+            &provider_text.as_bytes()[..split],
+            &provider_text.as_bytes()[split..],
+        ];
+        let mut tap = ResponseContentTap::new(DEFAULT_CONTENT_TAP_LIMIT);
+        let mut agent_bytes = Vec::new();
+        {
+            let mut transform =
+                AgentFacingTransform::new(None, Some(&rehydrator)).with_content_tap(Some(&mut tap));
+            for chunk in chunks {
+                agent_bytes.extend(transform.push(chunk).await);
+            }
+            agent_bytes.extend(transform.finish().await.0);
+        }
+        let agent_text = String::from_utf8(agent_bytes).unwrap();
+        log.record(
+            "agent-facing stream",
+            "(contains the restored secret; not logged)",
+        );
+        // Vacuity: the agent really received the plaintext secret, so a tap on
+        // the agent-facing side would have had it to leak.
+        assert!(agent_text.contains(SECRET), "rehydration did not run");
+        let (tapped, truncated) = tap.into_text();
+        assert!(!truncated);
+        assert_eq!(
+            tapped, provider_text,
+            "the tap must see exactly the provider's bytes"
+        );
+        assert!(!tapped.contains(SECRET));
+
+        // Export with include_prompts and include_command_args.
+        let pipeline = pipeline(&receiver);
+        let session = ah_otel::SessionTraceIds::derive("campaign", "session").session;
+        let telemetry = ProxyTelemetry::new(
+            TelemetryEmitter::new(
+                std::sync::Arc::clone(&pipeline),
+                telemetry_shield(Some(&resolved)),
+                ContentPolicy {
+                    include_prompts: true,
+                    include_command_args: true,
+                    ..Default::default()
+                },
+            ),
+            Some(session.clone()),
+        );
+        let mut llm = telemetry.start_llm_span(Some(&session), "chat", Some("claude-sonnet-4-5"));
+        llm.set_attribute("gen_ai.usage.input_tokens", 1234_i64);
+        llm.set_attribute("gen_ai.usage.output_tokens", 56_i64);
+        llm.set_attribute("ah.proxy.model_wait_ms", 420_i64);
+        telemetry.add_prompt(&mut llm, &shielded);
+        telemetry.add_completion(&mut llm, &tapped);
+        let llm_report = telemetry.emit(llm);
+        let mut command = SpanRecord::child_of(&session, "ah.command_exec", SpanKind::Internal);
+        command.set_attribute(
+            ah_otel::shield::ATTR_COMMAND_ARGS,
+            vec!["deploy".to_string(), format!("--token={SECRET}")],
+        );
+        command.set_attribute("process.executable.name", "deploy");
+        telemetry.emit(command);
+        assert!(pipeline.flush(std::time::Duration::from_secs(10)).await);
+
+        // The raw batch: no secret byte sequence, placeholders present.
+        let raw: Vec<u8> = receiver.raw_trace_bodies().concat();
+        assert!(!raw.is_empty());
+        assert_eq!(
+            occurrences(&raw, SECRET),
+            0,
+            "plaintext secret reached the collector"
+        );
+        assert_eq!(
+            occurrences(&raw, ECHOED_TOKEN),
+            0,
+            "echoed credential reached the collector"
+        );
+        assert!(
+            occurrences(&raw, &placeholder) >= 3,
+            "prompt, completion and argv placeholders"
+        );
+
+        let spans = receiver.spans();
+        log.record("exported spans", &spans);
+        let llm = spans.iter().find(|s| s.name == "chat claude-sonnet-4-5").unwrap();
+        let command = spans.iter().find(|s| s.name == "ah.command_exec").unwrap();
+        let completion = event_text(
+            llm,
+            ah_otel::shield::EVENT_CONTENT_COMPLETION,
+            ah_otel::shield::ATTR_COMPLETION,
+        )
+        .expect("completion event exported");
+        assert!(
+            completion.contains(&format!("OPENAI_KEY={placeholder}")),
+            "{completion}"
+        );
+        assert!(
+            completion.contains(&format!("GH={}", ah_otel::shield::REDACTED)),
+            "{completion}"
+        );
+        let prompt = event_text(
+            llm,
+            ah_otel::shield::EVENT_CONTENT_PROMPT,
+            ah_otel::shield::ATTR_PROMPT,
+        )
+        .expect("prompt event exported");
+        assert!(prompt.contains(&placeholder));
+        // The pre-rehydration tap leaves the scrubber exactly one thing to do
+        // on this span — the model-invented token. A tap after rehydration
+        // hands it the restored secret as well, and this count changes.
+        assert_eq!(llm_report.redactions, 1);
+        assert_eq!(
+            span_int_attribute(llm, ah_otel::shield::ATTR_REDACTIONS_APPLIED),
+            Some(1)
+        );
+        assert_eq!(
+            span_int_attribute(command, ah_otel::shield::ATTR_REDACTIONS_APPLIED),
+            Some(1)
+        );
+
+        // Negative control: non-secret model metadata passes through unaltered.
+        assert_eq!(
+            span_string_attribute(llm, "gen_ai.request.model"),
+            Some("claude-sonnet-4-5")
+        );
+        assert_eq!(
+            span_int_attribute(llm, "gen_ai.usage.input_tokens"),
+            Some(1234)
+        );
+        assert_eq!(
+            span_int_attribute(llm, "gen_ai.usage.output_tokens"),
+            Some(56)
+        );
+        assert_eq!(span_int_attribute(llm, "ah.proxy.model_wait_ms"), Some(420));
+        assert_eq!(
+            span_string_attribute(command, "process.executable.name"),
+            Some("deploy")
+        );
+        assert_eq!(pipeline.stats().redactions_applied, 2);
+    }
+
+    /// Fail-closed: a session whose shield cannot initialize exports no
+    /// content and flags every span.
+    #[tokio::test]
+    async fn test_otel_exporter_fail_closed_suppresses_content_when_shield_cannot_initialize() {
+        let mut log = TestLog::new("otel-fail-closed");
+        let receiver = OtlpHttpReceiver::start().await;
+        let pipeline = pipeline(&receiver);
+        let telemetry = ProxyTelemetry::new(
+            TelemetryEmitter::new(
+                std::sync::Arc::clone(&pipeline),
+                ah_otel::TelemetryShield::failed("matcher could not be built"),
+                ContentPolicy {
+                    include_prompts: true,
+                    ..Default::default()
+                },
+            ),
+            None,
+        );
+        let mut llm = telemetry.start_llm_span(None, "chat", Some("gpt-4o"));
+        telemetry.add_prompt(&mut llm, &format!("use {SECRET}"));
+        telemetry.add_completion(&mut llm, &format!("ok {SECRET}"));
+        telemetry.emit(llm);
+        assert!(pipeline.flush(std::time::Duration::from_secs(10)).await);
+        let raw: Vec<u8> = receiver.raw_trace_bodies().concat();
+        assert_eq!(occurrences(&raw, SECRET), 0);
+        let spans = receiver.spans();
+        log.record("exported spans", &spans);
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].events.is_empty(), "content must be suppressed");
+        assert!(matches!(
+            ah_otel::test_support::span_attribute(
+                &spans[0],
+                ah_otel::shield::ATTR_CONTENT_SUPPRESSED
+            ),
+            Some(ah_otel::proto::tonic::common::v1::any_value::Value::BoolValue(true))
+        ));
+        assert_eq!(
+            span_string_attribute(&spans[0], "gen_ai.request.model"),
+            Some("gpt-4o")
+        );
+    }
+
+    /// `telemetry_shield` maps declared values to their session placeholders
+    /// and leaves placeholders already present alone.
+    #[test]
+    fn telemetry_scanner_maps_known_values_to_session_placeholders() {
+        let resolved = resolved();
+        let placeholder = resolved.placeholders().get_placeholder(SECRET).unwrap().to_string();
+        let shield = telemetry_shield(Some(&resolved));
+        assert!(shield.is_ready());
+        let (out, n) = shield.scrub_text(&format!("a={SECRET} b={placeholder}"));
+        assert_eq!(out.unwrap(), format!("a={placeholder} b={placeholder}"));
+        assert_eq!(n, 1);
+        assert_eq!(shield.scrub_text("plain words only").1, 0);
     }
 }

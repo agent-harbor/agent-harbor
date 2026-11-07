@@ -878,6 +878,10 @@ ah enroll [GLOBAL OPTIONS] <SUBCOMMAND>
 DESCRIPTION
   Management of the per-host enrollment-daemon's enrollment registry.
 
+  Every form is also available as `ah login` (CLI/login.md § Planned Changes,
+  which maps each one), through the same implementation; `ah enroll` is to be
+  removed.
+
   NOTE: You do not need `ah enroll` to use your own machine with Agent Harbor.
   Signing in with `ah login` enrolls this host automatically for as long as the
   server runs, and `ah server autostart enable` is the whole of the "keep it
@@ -943,9 +947,14 @@ SUBCOMMANDS
                        logged; a refused or unanswered mint (60 s) fails the
                        install and writes nothing. With --unless-enrolled, an
                        enrollment that already holds an SVID makes no mint
-                       request. Mutually exclusive with --bootstrap-token and
+                       request, and neither does a promotion of an `auto` row
+                       that already holds an SVID (Executor-Enrollment.md
+                       §2.4.4). Mutually exclusive with --bootstrap-token and
                        --bootstrap-token-file; requires
-                       `--identity-provider spiffe`.
+                       `--identity-provider spiffe`. The unattended form of
+                       `ah login` takes the same flag with the same meaning
+                       (CLI/login.md § Unattended enrollment and enrollment
+                       management).
 
                        --unless-enrolled leaves an enrollment of this name that
                        already holds an SVID untouched (the token is not even
