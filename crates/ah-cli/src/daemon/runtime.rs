@@ -391,11 +391,8 @@ fn resolve_local_session_socket(
     session_id: &str,
     execution_id: &str,
 ) -> std::result::Result<PathBuf, String> {
-    let short = crate::session_id_resolve::short_session_id(session_id);
-    let runtime_base = std::env::var("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"));
-    let candidate = runtime_base.join("ah-sess").join(short).join(format!("{execution_id}.sock"));
+    let candidate = crate::session_cmd::local_session_socket_dir(session_id)
+        .join(format!("{execution_id}.sock"));
     if candidate.exists() {
         Ok(candidate)
     } else {

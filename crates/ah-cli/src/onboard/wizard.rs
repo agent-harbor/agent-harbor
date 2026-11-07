@@ -13,14 +13,14 @@
 use super::config_writer::OnboardSelections;
 use super::detection::{
     BrowserMigrationResult, DetectedAgent, DetectedBrowserProfile, DetectedMultiplexer,
-    migrate_browser_cookies,
 };
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use crate::login::device_flow as ah_cli_device_flow;
-use ah_core::onboard::connection::PlatformConnectionStatus;
+use ah_core::onboard::connection::{PlatformConnectionStatus, VaultSyncSummary};
 use ah_core::resident::{ModeStatus, ModeUnavailable, ResidentMode, ResidentModes};
+use ah_credentials::CredentialsConfig;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use ratatui::prelude::*;
@@ -45,6 +45,9 @@ pub struct WizardInputs {
     pub modes: ResidentModes,
     /// Where the session the connect step writes lives.
     pub credentials_dir: PathBuf,
+    /// The credential store the connect step's vault pull materializes into,
+    /// and the browser step's migration seals from.
+    pub credentials: CredentialsConfig,
     /// Whether a previous run already asked about signing in and was skipped.
     ///
     /// User-Onboarding.md §Step 4: the wizard records the skip so it does not
@@ -71,6 +74,9 @@ pub struct WizardOutcome {
     /// `None` when they were already signed in or chose to skip — in both
     /// cases this run has no new server to record.
     pub signed_in_to: Option<String>,
+    /// Whether the browser step sealed migrated cookies into the vault, so
+    /// the caller pushes them once the wizard has released the terminal.
+    pub sealed_into_vault: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -195,6 +201,10 @@ pub struct WizardState {
     sign_in_skipped: bool,
     /// Where the session this step writes lives.
     credentials_dir: PathBuf,
+    /// The credential store the vault pull and the cookie seal use.
+    credentials: CredentialsConfig,
+    /// Whether the browser step sealed the managed profile into the vault.
+    sealed_into_vault: bool,
     connection: PlatformConnectionStatus,
     modes: ResidentModes,
     /// Which run-modes checkbox the cursor is on.
@@ -238,6 +248,7 @@ impl WizardState {
             connection,
             modes,
             credentials_dir,
+            credentials,
             sign_in_previously_skipped,
         } = inputs;
         // Pre-select the default multiplexer if it exists and is available.
@@ -285,6 +296,8 @@ impl WizardState {
             server_input: None,
             sign_in_skipped: false,
             credentials_dir,
+            credentials,
+            sealed_into_vault: false,
             connection,
             modes,
             modes_cursor,
@@ -430,6 +443,7 @@ fn run_event_loop(
                     mode_answers,
                     sign_in_skipped: state.sign_in_skipped,
                     signed_in_to,
+                    sealed_into_vault: state.sealed_into_vault,
                 }));
             }
             continue;
@@ -626,13 +640,20 @@ fn handle_browser_key(state: &mut WizardState, key: KeyEvent) {
                 .collect();
 
             for path in &selected_paths {
-                match migrate_browser_cookies(path) {
-                    Ok(result) => {
+                // The migrated cookies are sealed into the vault as well; the
+                // push waits until the wizard has released the terminal.
+                match crate::onboard::backend::migrate_browser_cookies_and_seal(
+                    &state.credentials,
+                    path,
+                ) {
+                    Ok((result, sealed)) => {
                         debug!(
                             source = %result.source,
                             written = result.cookies_written,
+                            sealed,
                             "Browser cookie migration succeeded"
                         );
+                        state.sealed_into_vault |= sealed;
                         state.migration_results.push(result);
                     }
                     Err(e) => {
@@ -1061,8 +1082,12 @@ enum ConnectProgress {
         verification_uri_complete: Option<String>,
         user_code: String,
     },
-    /// Signed in; `account` is whatever the token could be read for.
-    Succeeded { account: Option<String> },
+    /// Signed in; `account` is whatever the token could be read for, and
+    /// `vault_sync` is what the vault pull right after sign-in brought down.
+    Succeeded {
+        account: Option<String>,
+        vault_sync: Option<VaultSyncSummary>,
+    },
     /// The flow failed. Not fatal: the step can be retried or skipped.
     Failed(String),
 }
@@ -1091,7 +1116,12 @@ impl ah_cli_device_flow::DeviceFlowReporter for WizardReporter {
 ///
 /// Spawned rather than awaited because the wizard's loop is synchronous: it
 /// keeps drawing (and keeps the code on screen) while the grant is pending.
-fn spawn_sign_in(progress: Arc<Mutex<ConnectProgress>>, server: String, credentials_dir: PathBuf) {
+fn spawn_sign_in(
+    progress: Arc<Mutex<ConnectProgress>>,
+    server: String,
+    credentials_dir: PathBuf,
+    credentials: CredentialsConfig,
+) {
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         if let Ok(mut slot) = progress.lock() {
             *slot = ConnectProgress::Failed("no async runtime available".to_owned());
@@ -1115,20 +1145,39 @@ fn spawn_sign_in(progress: Arc<Mutex<ConnectProgress>>, server: String, credenti
         // the user exactly what to do, on screen, which is what this step needs.
         let outcome =
             crate::login::sign_in(&server, device_name, &credentials_dir, false, &reporter).await;
-        if let Ok(mut slot) = shared.lock() {
-            *slot = match outcome {
-                Ok(_) => {
-                    let account = crate::login::session::SessionStore::load(
-                        &crate::login::session::SessionStore::path_in(&credentials_dir),
-                    )
-                    .ok()
-                    .and_then(|store| store.get(&server).map(|e| e.access_token.clone()))
-                    .as_deref()
-                    .and_then(crate::onboard::backend::account_from_access_token);
-                    ConnectProgress::Succeeded { account }
+        let progress = match outcome {
+            Ok(_) => {
+                let token = crate::login::session::SessionStore::load(
+                    &crate::login::session::SessionStore::path_in(&credentials_dir),
+                )
+                .ok()
+                .and_then(|store| store.get(&server).map(|e| e.access_token.clone()));
+                let account =
+                    token.as_deref().and_then(crate::onboard::backend::account_from_access_token);
+                // Pull the account's vault before the wizard asks about
+                // credentials, so what is already synced is not asked about
+                // again. A failed pull is reported in the summary, never as a
+                // failed sign-in.
+                let vault_sync = match token {
+                    Some(token) => Some(
+                        crate::onboard::backend::sync_account_vault_after_sign_in(
+                            &credentials,
+                            &server,
+                            &token,
+                        )
+                        .await,
+                    ),
+                    None => None,
+                };
+                ConnectProgress::Succeeded {
+                    account,
+                    vault_sync,
                 }
-                Err(error) => ConnectProgress::Failed(format!("{error:#}")),
-            };
+            }
+            Err(error) => ConnectProgress::Failed(format!("{error:#}")),
+        };
+        if let Ok(mut slot) = shared.lock() {
+            *slot = progress;
         }
     });
 }
@@ -1157,6 +1206,7 @@ fn handle_connect_key(state: &mut WizardState, key: KeyEvent) {
                     Arc::clone(&state.connect),
                     server,
                     state.credentials_dir.clone(),
+                    state.credentials.clone(),
                 );
             }
             _ => {}
@@ -1190,6 +1240,7 @@ fn handle_connect_key(state: &mut WizardState, key: KeyEvent) {
                 Arc::clone(&state.connect),
                 state.connection.server.clone(),
                 state.credentials_dir.clone(),
+                state.credentials.clone(),
             ),
             1 => state.server_input = Some(state.connection.server.clone()),
             _ => {
@@ -1212,13 +1263,17 @@ fn settle_connect(state: &mut WizardState) {
     let finished = {
         let progress = state.connect.lock().expect("connect progress");
         match &*progress {
-            ConnectProgress::Succeeded { account } => Some(account.clone()),
+            ConnectProgress::Succeeded {
+                account,
+                vault_sync,
+            } => Some((account.clone(), vault_sync.clone())),
             _ => None,
         }
     };
-    if let Some(account) = finished {
+    if let Some((account, vault_sync)) = finished {
         state.connection.signed_in = true;
         state.connection.account = account;
+        state.connection.vault_sync = vault_sync;
 
         // The modes were probed before the wizard started, when this machine
         // was signed out — so remote-tasks came back `not-signed-in`. The user
@@ -1794,6 +1849,10 @@ mod tests {
             connection,
             modes,
             credentials_dir: test_credentials_dir(),
+            credentials: CredentialsConfig {
+                storage_path: Some(test_credentials_dir()),
+                ..CredentialsConfig::default()
+            },
             sign_in_previously_skipped: false,
         }
     }
@@ -2989,6 +3048,7 @@ mod tests {
         let mut state = signed_out_state();
         *state.connect.lock().unwrap() = ConnectProgress::Succeeded {
             account: Some("user@example.com".into()),
+            vault_sync: None,
         };
 
         settle_connect(&mut state);

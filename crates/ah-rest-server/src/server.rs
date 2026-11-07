@@ -2955,6 +2955,10 @@ impl Server {
                 post(handlers::onboard::import_credentials),
             )
             .route(
+                "/onboard/reauth-provider",
+                post(handlers::onboard::reauth_provider),
+            )
+            .route(
                 "/onboard/browser-profiles",
                 get(handlers::onboard::get_browser_profiles),
             )

@@ -182,18 +182,32 @@ pub async fn detect_agents() -> Vec<DetectedAgent> {
     detected
 }
 
+/// The onboarding agent ids and the software kind each one stands for.
+const ONBOARD_AGENT_SOFTWARE: &[(&str, AgentSoftware)] = &[
+    ("claude-code", AgentSoftware::Claude),
+    ("codex", AgentSoftware::Codex),
+    ("copilot", AgentSoftware::Copilot),
+    ("gemini", AgentSoftware::Gemini),
+    ("amp", AgentSoftware::Amp),
+    ("opencode", AgentSoftware::Opencode),
+];
+
 /// The software kind of an onboarding agent id, or `None` for an id Agent
 /// Harbor has no software kind for.
-fn software_for(agent_id: &str) -> Option<AgentSoftware> {
-    match agent_id {
-        "claude-code" => Some(AgentSoftware::Claude),
-        "codex" => Some(AgentSoftware::Codex),
-        "copilot" => Some(AgentSoftware::Copilot),
-        "gemini" => Some(AgentSoftware::Gemini),
-        "amp" => Some(AgentSoftware::Amp),
-        "opencode" => Some(AgentSoftware::Opencode),
-        _ => None,
-    }
+pub fn software_for(agent_id: &str) -> Option<AgentSoftware> {
+    ONBOARD_AGENT_SOFTWARE
+        .iter()
+        .find(|(id, _)| *id == agent_id)
+        .map(|(_, software)| *software)
+}
+
+/// The onboarding agent id of a software kind, or `None` when onboarding does
+/// not offer that kind. The inverse of [`software_for`].
+pub fn onboard_agent_id(software: AgentSoftware) -> Option<&'static str> {
+    ONBOARD_AGENT_SOFTWARE
+        .iter()
+        .find(|(_, kind)| *kind == software)
+        .map(|(id, _)| *id)
 }
 
 /// What Agent Harbor already holds: the credential registry's accounts and the
@@ -365,6 +379,27 @@ fn managed_chromium_profile_dir() -> anyhow::Result<PathBuf> {
         .join("browsers")
         .join("chromium")
         .join("Default"))
+}
+
+/// The AI services whose sessions a set of cookie domains covers, in the order
+/// [`AI_SERVICE_DOMAINS`] lists them. A domain must name a service's domain
+/// exactly, so a cookie for an unrelated site never reports a service synced;
+/// only the leading dot of a domain cookie (`.claude.ai` against the host-only
+/// `claude.ai`) is ignored, as browsers store both forms.
+pub fn services_for_cookie_domains<'a>(
+    domains: impl IntoIterator<Item = &'a str> + Clone,
+) -> Vec<&'static str> {
+    let bare = |domain: &str| domain.trim_start_matches('.').to_ascii_lowercase();
+    AI_SERVICE_DOMAINS
+        .iter()
+        .filter(|(_, service_domains)| {
+            domains
+                .clone()
+                .into_iter()
+                .any(|domain| service_domains.iter().any(|service| bare(service) == bare(domain)))
+        })
+        .map(|(service_name, _)| *service_name)
+        .collect()
 }
 
 /// The AI services whose session cookies the managed profile at `managed_dir`
@@ -852,5 +887,19 @@ mod tests {
         assert!(!copilot.available);
         assert_eq!(copilot.credential_source, CredentialSource::None);
         assert!(!copilot.already_synced);
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn services_for_cookie_domains_names_only_the_services_the_domains_cover() {
+        assert_eq!(
+            services_for_cookie_domains([".claude.ai", "chatgpt.com"]),
+            vec!["ChatGPT", "Claude"],
+            "listed in service order, host-only and domain cookies alike"
+        );
+        assert!(
+            services_for_cookie_domains(["evil-claude.ai", ".example.com"]).is_empty(),
+            "a domain that only resembles a service's covers nothing"
+        );
     }
 }

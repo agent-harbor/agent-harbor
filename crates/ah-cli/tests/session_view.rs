@@ -121,13 +121,18 @@ async fn follower_forwards_keystrokes_to_recorder() {
     let tmp = tempfile::tempdir().unwrap();
     let sock = tmp.path().join("session.sock");
 
-    let (got_tx, got_rx) = tokio::sync::oneshot::channel::<FollowerToServer>();
+    let (got_tx, got_rx) = tokio::sync::oneshot::channel::<(FollowerToServer, FollowerToServer)>();
     let listener = UnixListener::bind(&sock).unwrap();
     tokio::spawn(async move {
         if let Ok((stream, _)) = listener.accept().await {
             let (mut r, _w) = tokio::io::split(stream);
-            if let Ok(frame) = FollowerToServer::read_from(&mut r).await {
-                let _ = got_tx.send(frame);
+            // The view asks for the screen first (it paints from its own
+            // model), then forwards what is typed.
+            if let (Ok(first), Ok(second)) = (
+                FollowerToServer::read_from(&mut r).await,
+                FollowerToServer::read_from(&mut r).await,
+            ) {
+                let _ = got_tx.send((first, second));
             }
         }
     });
@@ -152,10 +157,15 @@ async fn follower_forwards_keystrokes_to_recorder() {
     // The TUI's native-key path would push these encoded bytes; simulate that.
     keystroke_tx.send(b"ls -la\r".to_vec()).unwrap();
 
-    let frame = tokio::time::timeout(Duration::from_secs(5), got_rx)
+    let (first, frame) = tokio::time::timeout(Duration::from_secs(5), got_rx)
         .await
-        .expect("recorder received a follower frame in time")
+        .expect("recorder received the follower's frames in time")
         .expect("oneshot delivered");
+    assert_eq!(
+        first,
+        FollowerToServer::RequestScreenBacklog,
+        "the view must ask for the screen snapshot before anything else"
+    );
     assert_eq!(
         frame,
         FollowerToServer::Keystrokes(b"ls -la\r".to_vec()),
