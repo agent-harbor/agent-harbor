@@ -253,6 +253,13 @@ started for an agent-harbor checkout, never the checkout's path. A server can
 then tell a session recorded by an old or isolated daemon from one recorded by
 the primary daemon.
 
+Decision of the `agent-upgrades` manager, 2026-11-06, under the operator's
+request R32 ([Session-Handles.md](Session-Handles.md)): the record also
+carries the session's name, and the launch's `--replace` when it was given.
+The server stores the name in its own scope, the host the registration
+names, and answers with the name it gave the session (SH-AREQ5). The name is
+the identifier people quote. The description stays the free-text label.
+
 - _Rationale:_ with several sessions running, a manager on another machine
   must tell them apart without opening each one's logs, and the working
   directory, prompt and repository stay on this machine (§ Daemon as local

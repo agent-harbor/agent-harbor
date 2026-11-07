@@ -62,7 +62,7 @@ export function terminalLinkLookups(
         const session = await api.getSession(encodeURIComponent(id));
         if (!session.id) return null;
         const label = session.description?.trim();
-        const handle = session.handle?.trim();
+        const handle = session.handle?.display.trim();
         return { id: session.id, ...(label ? { label } : {}), ...(handle ? { handle } : {}) };
       } catch (error) {
         // `409 ambiguous_handle`: two live sessions claim the handle, so it

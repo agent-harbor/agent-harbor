@@ -69,6 +69,7 @@ pub mod session_delivery_operations;
 pub mod session_events;
 pub mod session_fence;
 pub mod session_git_state;
+pub mod session_handles;
 pub mod session_obligations;
 pub mod session_parentage;
 pub mod session_suggestions;
@@ -126,6 +127,19 @@ pub enum Error {
     /// set; `disjoint-data-source-policy`). Nothing was written.
     #[error("{0}")]
     DataSourcePolicy(ah_domain_types::DisjointDataSourcePolicy),
+
+    /// Session-Handles.md SH-AREQ5: the name is held by another live session
+    /// of the same scope, and the claim did not ask to take it over. Nothing
+    /// was written.
+    #[error(
+        "session name {name} is held by live session {holder_session_id}; pass --replace to take it over"
+    )]
+    SessionNameHeld {
+        /// The name asked for.
+        name: String,
+        /// The live session holding it.
+        holder_session_id: String,
+    },
 }
 
 impl Error {

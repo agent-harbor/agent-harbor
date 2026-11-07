@@ -2573,8 +2573,8 @@ Depends on, without duplicating: the hub carrying every running session with its
 executor and a display name
 ([issue](../issues/2026-10-27-a-session-launched-directly-on-a-fleet-host-never-reaches-the-fleet-hub.org),
 [issue](../issues/2026-11-02-a-direct-session-on-the-hub-has-no-label-without-description-and-no-branch-or-commit.org)
-and the hub-session-identity work); aliases
-([CLI/session.md](CLI/session.md#planned-changes-session-aliases-descriptions-and-questions))
+and the hub-session-identity work); session handles
+([CLI/session.md](CLI/session.md#planned-changes-session-names-descriptions-and-questions))
 as how a manager is named (until they ship, its id); the capability-token daemon
 route of § Architecture, point 5, which does not exist today.
 

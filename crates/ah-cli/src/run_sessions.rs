@@ -76,6 +76,20 @@ use tracing::warn;
 /// The status a run's session row carries while it is going.
 const STATUS_RUNNING: &str = "running";
 
+/// The name a launch asks its session to be given (`--name`, with
+/// `--replace`; `specs/Session-Handles.md` SH-AREQ1, SH-AREQ5).
+///
+/// One value rather than a name and a flag, because `--replace` means nothing
+/// without a name (clap refuses it alone) and carrying them apart along the
+/// launch route would let a caller drop one of the two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestedName {
+    /// The name, already checked against the SH-AREQ2 grammar.
+    pub name: ah_domain_types::session_handle::SessionName,
+    /// Take the name over from the live session holding it.
+    pub replace: bool,
+}
+
 /// One reviewer's child session id, derived from the run id and the role name.
 ///
 /// Derived rather than minted so it survives a restart and so a reader can tell
@@ -146,6 +160,12 @@ pub struct LaunchRunDescriptor<'a> {
     /// configuration (`description`), where `ah session list` and `show` read
     /// it and the daemon finds it to register with its servers.
     pub description: Option<&'a str>,
+    /// The launch's `--name` and `--replace`, stored in the row's runtime
+    /// configuration (`ah_local_db::session_handles::RUNTIME_CONFIG_NAME_KEY`,
+    /// `RUNTIME_CONFIG_REPLACE_KEY`), from which the store claims the
+    /// session's handle in the same transaction as the row. `None` gives the
+    /// session a generated name.
+    pub name: Option<&'a RequestedName>,
 }
 
 /// How long a launch waits for another process's migration of the daemon
@@ -293,6 +313,7 @@ impl RunSessions {
             // `ah review` takes no `--priority`; its run starts at the default.
             priority: ah_domain_types::SessionPriority::default(),
             description: None,
+            name: None,
         })
         .await;
     }
@@ -315,6 +336,43 @@ impl RunSessions {
     /// [`Self::register_reviewers`] and [`Self::register_reviewer`], where one
     /// method writes a reviewer row and two callers supply what they know.
     pub async fn register_launch(&self, descriptor: &LaunchRunDescriptor<'_>) {
+        if let Err(error) = self.try_register_launch(descriptor).await {
+            Self::complain(format_args!("{error:#}"));
+        }
+    }
+
+    /// [`Self::register_launch`] for a launch that must not start when its
+    /// session cannot have the name it asked for (`--name`;
+    /// `specs/Session-Handles.md` SH-AREQ5).
+    ///
+    /// Best-effort like [`Self::register_launch`] in everything but that: a
+    /// row that cannot be written is still reported and never fatal. A name
+    /// held by a live session of the same scope, without `--replace`, fails
+    /// with [`ah_local_db::Error::SessionNameHeld`] (whose message names the
+    /// holder) and records nothing — checked first, before the task row is
+    /// written, and again by the store in the row's own transaction, which is
+    /// what decides a race between two launches asking for one name.
+    pub async fn try_register_launch(
+        &self,
+        descriptor: &LaunchRunDescriptor<'_>,
+    ) -> anyhow::Result<()> {
+        let runtime_config = run_runtime_config(descriptor);
+        if let Some(requested) = descriptor.name {
+            self.refuse_a_held_name(&runtime_config, requested).await?;
+        }
+        self.write_launch_rows(descriptor, &runtime_config).await
+    }
+
+    /// The rows of [`Self::try_register_launch`], past its check of the name:
+    /// the `tasks` row, the session row with `runtime_config`, and the launch
+    /// parameters. When the store refuses the session row's name (taken since
+    /// the check), the task row this call created goes too, and the refusal
+    /// is returned.
+    async fn write_launch_rows(
+        &self,
+        descriptor: &LaunchRunDescriptor<'_>,
+        runtime_config: &str,
+    ) -> anyhow::Result<()> {
         let repo_root = descriptor.workspace_path;
         let reviewers = descriptor.workers;
         let agent = descriptor.agent;
@@ -379,11 +437,25 @@ impl RunSessions {
             status: STATUS_RUNNING.to_string(),
             workspace_path: Some(repo_root.to_string_lossy().to_string()),
             agent_config: agent.and_then(agent_config_json),
-            runtime_config: Some(run_runtime_config(descriptor)),
+            runtime_config: Some(runtime_config.to_string()),
             priority: descriptor.priority,
             ..blank_record(&self.run_id)
         };
-        self.upsert(&record, "the run's parent session").await;
+        if let Err(error) = self.write_session(&record, "the run's parent session").await {
+            // The name was taken between the check above and this write. The
+            // store wrote no session row; the task row this registration
+            // created for it goes too, so a refused launch leaves nothing.
+            if !already_recorded && has_task {
+                if let Err(cleanup) = tasks.delete(&TaskId::from_string(self.run_id.clone())).await
+                {
+                    Self::complain(format_args!(
+                        "could not remove the task row of the refused launch {}: {cleanup:#}",
+                        self.run_id
+                    ));
+                }
+            }
+            return Err(error);
+        }
 
         // The REST session projection reads a session's prompt out of the
         // *legacy* task-launch-params table, not out of `tasks`
@@ -425,6 +497,7 @@ impl RunSessions {
                 );
             }
         }
+        Ok(())
     }
 
     /// Register every reviewer of a run as a child of it.
@@ -1028,17 +1101,33 @@ impl RunSessions {
     }
 
     async fn upsert(&self, record: &SessionRecord, what: &str) {
+        if let Err(error) = self.write_session(record, what).await {
+            Self::complain(format_args!("{error:#}"));
+        }
+    }
+
+    /// [`Self::upsert`], failing (with nothing written) only when the store
+    /// refuses the row's handle: the name it asks for is held by a live
+    /// session ([`ah_local_db::Error::SessionNameHeld`],
+    /// `specs/Session-Handles.md` SH-AREQ5). Every other failure is reported
+    /// and the registration goes on, as it always has.
+    async fn write_session(&self, record: &SessionRecord, what: &str) -> anyhow::Result<()> {
         if let Err(error) = self.db.create_session(record).await {
-            Self::complain(format_args!(
-                "could not register {what} ({}): {error:#}",
-                record.id
-            ));
+            match error {
+                ah_core::Error::Database(held @ ah_local_db::Error::SessionNameHeld { .. }) => {
+                    return Err(held.into());
+                }
+                error => Self::complain(format_args!(
+                    "could not register {what} ({}): {error:#}",
+                    record.id
+                )),
+            }
         }
         let tenant = match self.session_tenant(&record.id).await {
             Ok(tenant) => tenant,
             Err(error) => {
                 Self::complain(format_args!("could not resolve capture tenant: {error:#}"));
-                return;
+                return Ok(());
             }
         };
         if let Some(workspace) = record.workspace_path.as_deref() {
@@ -1052,6 +1141,107 @@ impl RunSessions {
                 Self::complain(format_args!(
                     "could not record the session's Git baseline: {error:#}"
                 ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse a launch's `requested` name, before the launch does anything,
+    /// when a live session other than `session_id` (the session whose row the
+    /// launch will register) holds it without `--replace` (SH-AREQ5): the
+    /// check [`Self::try_register_launch`] makes, made early, so a launch can
+    /// refuse before it prepares anything the refusal would have to undo.
+    ///
+    /// A machine with no session database yet has no session holding any
+    /// name, and none is created for the check. One that cannot be opened is
+    /// reported and passes, as the registration's own check does.
+    pub async fn refuse_a_held_launch_name(
+        session_id: &str,
+        requested: &RequestedName,
+    ) -> anyhow::Result<()> {
+        if requested.replace {
+            return Ok(());
+        }
+        match ah_local_db::Database::default_daemon_path() {
+            Ok(path) if path.exists() => {}
+            _ => return Ok(()),
+        }
+        let Some(sessions) = Self::open(session_id).await else {
+            return Ok(());
+        };
+        // The scope a launcher's row is claimed in, read from the same keys
+        // `run_runtime_config` writes (a launcher's row names no host of its
+        // own, so the scope is this host's).
+        let mut runtime_config = serde_json::Map::new();
+        insert_requested_name(&mut runtime_config, requested);
+        sessions
+            .refuse_a_held_name(
+                &serde_json::Value::Object(runtime_config).to_string(),
+                requested,
+            )
+            .await
+    }
+
+    /// Refuse `requested` when a live session of the scope this launch's
+    /// `runtime_config` names already holds it and `--replace` was not given
+    /// (`specs/Session-Handles.md` SH-AREQ5), with
+    /// [`ah_local_db::Error::SessionNameHeld`], whose message names the
+    /// holder and `--replace`.
+    ///
+    /// The scope is read the way the store reads it when the row is written
+    /// ([`ah_local_db::session_handles::HandleRequest::from_runtime_config`]),
+    /// so the check and the claim agree on which sessions compete for the
+    /// name. A check that cannot be made is reported and passes: the store
+    /// applies the same rule again in the row's transaction.
+    async fn refuse_a_held_name(
+        &self,
+        runtime_config: &str,
+        requested: &RequestedName,
+    ) -> anyhow::Result<()> {
+        if requested.replace {
+            return Ok(());
+        }
+        // A launch whose row already exists has started: a detached child
+        // re-running its launcher's registration, or a row this session wrote
+        // before. Its name is decided by its binding history (the store keeps
+        // a superseded session's later writes off the name), and refusing it
+        // now would fail a launch that is already running.
+        let tenant = TenantContext::default();
+        if let Ok(Some(_)) = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant)
+            .get(&self.run_id)
+            .await
+        {
+            return Ok(());
+        }
+        let request =
+            ah_local_db::session_handles::HandleRequest::from_runtime_config(Some(runtime_config));
+        let holder = match self.db.database().pool().acquire().await {
+            Ok(mut conn) => {
+                ah_local_db::session_handles::SessionHandles::live_holder(
+                    &mut conn,
+                    tenant.org_id().as_str(),
+                    &self.run_id,
+                    &request,
+                    &requested.name,
+                )
+                .await
+            }
+            Err(error) => Err(error.into()),
+        };
+        match holder {
+            Ok(None) => Ok(()),
+            Ok(Some(holder_session_id)) => Err(ah_local_db::Error::SessionNameHeld {
+                name: requested.name.to_string(),
+                holder_session_id,
+            }
+            .into()),
+            Err(error) => {
+                Self::complain(format_args!(
+                    "could not check whether session name {} is held; the session database \
+                     checks it again as the row is written: {error:#}",
+                    requested.name
+                ));
+                Ok(())
             }
         }
     }
@@ -1218,6 +1408,25 @@ pub(crate) fn clone_dataset_from_cleanup_token(token: &str) -> Option<String> {
     None
 }
 
+/// Write a launch's `--name` and `--replace` into its row's runtime
+/// configuration, where `ah_local_db::session_handles::HandleRequest::
+/// from_runtime_config` reads them back when the row is inserted.
+fn insert_requested_name(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    requested: &RequestedName,
+) {
+    map.insert(
+        ah_local_db::session_handles::RUNTIME_CONFIG_NAME_KEY.to_string(),
+        serde_json::Value::String(requested.name.to_string()),
+    );
+    if requested.replace {
+        map.insert(
+            ah_local_db::session_handles::RUNTIME_CONFIG_REPLACE_KEY.to_string(),
+            serde_json::Value::Bool(true),
+        );
+    }
+}
+
 fn run_runtime_config(descriptor: &LaunchRunDescriptor<'_>) -> String {
     let mut map = serde_json::Map::new();
     map.insert(
@@ -1243,6 +1452,9 @@ fn run_runtime_config(descriptor: &LaunchRunDescriptor<'_>) -> String {
             "description".to_string(),
             serde_json::Value::String(description.to_string()),
         );
+    }
+    if let Some(requested) = descriptor.name {
+        insert_requested_name(&mut map, requested);
     }
     if let Some(provider) = descriptor.workspace_provider {
         // The shape `parse_persisted_runtime_config` reads back as the REST
@@ -1774,6 +1986,7 @@ mod tests {
             workers: &[],
             priority: ah_domain_types::SessionPriority::default(),
             description: None,
+            name: None,
         })
         .await;
         let logged = std::fs::read_to_string(&log).unwrap();
@@ -2399,6 +2612,162 @@ mod tests {
             read(reviewer_child_session_id(run_id, "idioms")).await.0,
             idioms,
             "a reviewer that reported keeps its verdict"
+        );
+    }
+
+    /// A launch descriptor for `requested` in `workspace`, as
+    /// `crate::detach::register_launch_session` builds one.
+    fn named_launch<'a>(
+        workspace: &'a Path,
+        requested: &'a RequestedName,
+    ) -> LaunchRunDescriptor<'a> {
+        LaunchRunDescriptor {
+            unit: "claude",
+            role: "launch",
+            worker_noun: "workers",
+            prompt: "say something".to_string(),
+            workspace_path: workspace,
+            workspace_provider: None,
+            agent: Some(AgentSoftware::Claude),
+            workers: &[],
+            priority: ah_domain_types::SessionPriority::default(),
+            description: None,
+            name: Some(requested),
+        }
+    }
+
+    fn requested_name(name: &str, replace: bool) -> RequestedName {
+        RequestedName {
+            name: ah_domain_types::session_handle::SessionName::parse(name).expect("a valid name"),
+            replace,
+        }
+    }
+
+    /// The ids of the `tasks` rows in the database at `path`.
+    async fn task_ids(path: &Path) -> Vec<String> {
+        let db = ah_local_db::Database::open_sqlite_path(path, &ah_local_db::PoolConfig::default())
+            .await
+            .expect("reopen the database");
+        let mut conn = db.pool().acquire().await.expect("acquire a connection");
+        sqlx::query("SELECT id FROM tasks ORDER BY id")
+            .fetch_all(&mut *conn)
+            .await
+            .expect("list tasks")
+            .iter()
+            .map(|row| sqlx::Row::try_get::<String, _>(row, "id").expect("id"))
+            .collect()
+    }
+
+    /// SH-AREQ5, the race: a name taken by another live session after the
+    /// launch's own check passed is refused by the store as the row is
+    /// written, and the registration removes the task row it wrote for the
+    /// refused session, so the refused launch leaves nothing behind.
+    ///
+    /// The race is made deterministic by binding the name first and then
+    /// entering the registration past its check
+    /// ([`RunSessions::write_launch_rows`]), which is exactly the state a
+    /// second launch that lost the race reaches.
+    ///
+    /// Fails if the write is not refused with `SessionNameHeld` naming the
+    /// holder, or if the refused session's task (or session) row survives.
+    ///
+    /// @tag ah-cli
+    /// @tag unit
+    /// @spec specs/Session-Handles.md
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn sh_areq5_a_name_taken_in_the_race_refuses_the_write_and_leaves_no_task_row() {
+        let directory = tempfile::tempdir().expect("a temp dir for the session database");
+        let path = directory.path().join("daemon.sqlite");
+        let requested = requested_name("raced@agent-upgrades", false);
+        let holder_id = "6f1e5b0e-0000-4000-8000-0000000000a1";
+        let loser_id = "6f1e5b0e-0000-4000-8000-0000000000a2";
+
+        let holder = RunSessions::with_database_path(&path, holder_id).await.expect("open");
+        holder
+            .try_register_launch(&named_launch(directory.path(), &requested))
+            .await
+            .expect("premise: the holder takes the free name");
+
+        let loser = RunSessions::with_database_path(&path, loser_id).await.expect("open");
+        let descriptor = named_launch(directory.path(), &requested);
+        let error = loser
+            .write_launch_rows(&descriptor, &run_runtime_config(&descriptor))
+            .await
+            .expect_err("a held name is refused as the row is written");
+        match error.downcast_ref::<ah_local_db::Error>() {
+            Some(ah_local_db::Error::SessionNameHeld {
+                holder_session_id, ..
+            }) => assert_eq!(holder_session_id, holder_id),
+            _ => panic!("expected SessionNameHeld, got {error:#}"),
+        }
+
+        assert_eq!(
+            task_ids(&path).await,
+            vec![holder_id.to_string()],
+            "the refused launch's task row was left behind"
+        );
+        let tenant = TenantContext::default();
+        assert!(
+            ah_local_db::SessionStore::new(loser.db.database().pool(), &tenant)
+                .get(loser_id)
+                .await
+                .expect("read the sessions table")
+                .is_none(),
+            "the refused launch's session row was written"
+        );
+    }
+
+    /// SH-AREQ5 is a refusal of a launch that has not started: a launch whose
+    /// row already exists registers again (a detached child re-runs its
+    /// launcher's registration) without being refused, even after another
+    /// session took its name over with `--replace`.
+    ///
+    /// Fails if the second registration of the superseded session is refused,
+    /// or if it takes the name back from the session that replaced it.
+    ///
+    /// @tag ah-cli
+    /// @tag unit
+    /// @spec specs/Session-Handles.md
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn sh_areq5_a_registered_launch_registers_again_after_its_name_moves() {
+        let directory = tempfile::tempdir().expect("a temp dir for the session database");
+        let path = directory.path().join("daemon.sqlite");
+        let name = "moved@agent-upgrades";
+        let first_id = "6f1e5b0e-0000-4000-8000-0000000000b1";
+        let second_id = "6f1e5b0e-0000-4000-8000-0000000000b2";
+
+        let first = RunSessions::with_database_path(&path, first_id).await.expect("open");
+        let asked = requested_name(name, false);
+        first
+            .try_register_launch(&named_launch(directory.path(), &asked))
+            .await
+            .expect("premise: the first launch takes the free name");
+        let second = RunSessions::with_database_path(&path, second_id).await.expect("open");
+        let replacing = requested_name(name, true);
+        second
+            .try_register_launch(&named_launch(directory.path(), &replacing))
+            .await
+            .expect("premise: --replace takes the name over");
+
+        first
+            .try_register_launch(&named_launch(directory.path(), &asked))
+            .await
+            .expect("an already registered launch is not refused when it registers again");
+
+        let mut conn = first.db.database().pool().acquire().await.expect("connection");
+        let current = ah_local_db::session_handles::SessionHandles::current_for(
+            &mut conn,
+            TenantContext::default().org_id().as_str(),
+            second_id,
+        )
+        .await
+        .expect("read the replacement's binding");
+        assert_eq!(
+            current.map(|binding| binding.handle.name.to_string()),
+            Some(name.to_string()),
+            "the replacement keeps the name"
         );
     }
 }
