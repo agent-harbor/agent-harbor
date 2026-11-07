@@ -17,7 +17,9 @@
 //!   session this server placed or imported itself — is `409`. The row names
 //!   its origin's host and description and lists what that machine withholds
 //!   (working directory, prompt, repository), which reads back empty rather
-//!   than as a placeholder (`runtime_config` below).
+//!   than as a placeholder (`runtime_config` below). Each registration is
+//!   recorded in the session lifecycle feed (`publish_lifecycle`), which
+//!   the rows written here would otherwise bypass.
 //! * **Uploads.** The recording routes of a direct session admit only its
 //!   origin ([`require_direct_upload_origin`]).
 //! * **Reverse stream.** The daemon's `GET /api/v1/daemon-channel` carries the
@@ -533,8 +535,15 @@ pub async fn register_direct_session(
                     .map_err(IntoResponse::into_response)?
                 {
                     Some(row) if row.origin_device_id == origin => {
-                        update_registered(&state, &tenant_ctx, &session_id, &origin, &registration)
-                            .await?;
+                        let previous = update_registered(
+                            &state,
+                            &tenant_ctx,
+                            &session_id,
+                            &origin,
+                            &registration,
+                        )
+                        .await?;
+                        publish_lifecycle(&state, &tenant_ctx, &session_id, Some(previous)).await;
                         registered(&state, &tenant_ctx, StatusCode::OK, &session_id, &origin).await
                     }
                     Some(row) => {
@@ -576,15 +585,68 @@ pub async fn register_direct_session(
             true
         }
     };
-    if !created {
-        update_registered(&state, &tenant_ctx, &session_id, &origin, &registration).await?;
-    }
+    // `None` for a creation, else the status the row held before.
+    let previous = if created {
+        None
+    } else {
+        Some(update_registered(&state, &tenant_ctx, &session_id, &origin, &registration).await?)
+    };
+    publish_lifecycle(&state, &tenant_ctx, &session_id, previous).await;
     let status = if created {
         StatusCode::CREATED
     } else {
         StatusCode::OK
     };
     registered(&state, &tenant_ctx, status, &session_id, &origin).await
+}
+
+/// Record a registration in the session store's lifecycle journal, the
+/// source of `GET /api/v1/session-lifecycle/events`: a first registration
+/// as the session's creation (`previous` is `None`), a re-registration as
+/// its current status, `previous` being the status the row held before it
+/// (`Some(None)` when that did not parse). A re-registration that leaves the
+/// row's status as it was publishes nothing, and the journal drops one that
+/// repeats the status it last published: so the re-registrations a daemon
+/// sends on each connection publish nothing, after a server restart too.
+///
+/// The registration writes the row itself rather than through the store's
+/// writes, which journal every other session's changes, so without this a
+/// daemon following this server would learn of a direct session only at its
+/// next resync, while this server's inbox already serves it. Only the
+/// journal is written: no event reaches the session's recording, which is
+/// its origin's. A failed read only leaves the change to the next resync.
+async fn publish_lifecycle(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+    previous: Option<Option<SessionStatus>>,
+) {
+    let Some(journal) = state.session_store.session_lifecycle() else {
+        return;
+    };
+    // Direct sessions are served by single-user servers only, which also
+    // serve the sessions recorded without a tenant.
+    match state
+        .session_store
+        .get_session_for_tenant(session_id, tenant.org_id().as_str(), true)
+        .await
+    {
+        // The team scope is left to the feed, which asks the store.
+        Ok(Some(internal)) => match &previous {
+            None => journal.session_created(&internal.session, None),
+            // Not even handed to the journal: one it records as published
+            // would make it drop the creation of a registration racing this
+            // one that has not published yet.
+            Some(Some(previous)) if *previous == internal.session.status => {}
+            Some(previous) => journal.session_updated(&internal.session, previous.as_ref(), None),
+        },
+        Ok(None) => {}
+        Err(error) => warn!(
+            session_id = %loggable_id(session_id),
+            error = %format!("{error:#}"),
+            "could not publish a direct session's lifecycle change; a resync will list it"
+        ),
+    }
 }
 
 /// The answer of a registration, with the handle this server gave the
@@ -619,7 +681,7 @@ async fn update_registered(
     session_id: &str,
     origin: &str,
     registration: &DirectSessionRegistration,
-) -> Result<(), Response> {
+) -> Result<Option<SessionStatus>, Response> {
     let org_id = tenant.org_id().as_str();
     let mut tx = state.db.begin_tenant_tx(org_id).await.map_err(internal)?;
     DirectSessions::touch(
@@ -671,7 +733,8 @@ async fn update_registered(
             writers.finalize_session(session_id);
         }
     }
-    Ok(())
+    // The status the row held before, for the lifecycle journal.
+    Ok(stored.and_then(|record| SessionStatus::from_wire_str(&record.status)))
 }
 
 /// Log a re-registration against what the hub held before it

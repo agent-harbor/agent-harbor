@@ -28,11 +28,11 @@ use std::sync::Arc;
 use ah_domain_types::{AgentSoftware, SessionPriority};
 use ah_rest_api_contract::{
     CreateTaskRequest, CreateTaskResponse, ExecutorInventory, FleetServer, InboxResponse,
-    SessionEvent,
+    SessionEvent, SessionStatus,
 };
 use ah_rest_server::ServerConfig;
 use ah_rest_server::config::AcpConfig;
-use ah_rest_server::fleet_upstream::{FleetUpstream, FleetUpstreamError};
+use ah_rest_server::fleet_upstream::{FleetSession, FleetUpstream, FleetUpstreamError};
 use ah_rest_server::models::SessionStore as _;
 use async_trait::async_trait;
 use common::rest_harness::RestHarness;
@@ -75,10 +75,13 @@ impl Drop for TestLog {
 }
 
 /// The daemon's connection to one server, `name` at `url` (see the module
-/// docs for why this stands in for the connection pool).
+/// docs for why this stands in for the connection pool), with the daemon's
+/// index of that server's sessions: the ids in `indexed`, which the pool's
+/// lifecycle sync keeps in the real daemon.
 struct OneServer {
     name: String,
     url: String,
+    indexed: Vec<String>,
 }
 
 #[async_trait]
@@ -93,6 +96,23 @@ impl FleetUpstream for OneServer {
 
     async fn executors(&self, server: &str) -> Result<ExecutorInventory, FleetUpstreamError> {
         Err(FleetUpstreamError::UnknownServer(server.to_string()))
+    }
+
+    fn sessions(&self) -> Vec<FleetSession> {
+        self.indexed
+            .iter()
+            .map(|session_id| FleetSession {
+                server: self.name.clone(),
+                session_id: session_id.clone(),
+                executor: None,
+                status: SessionStatus::Running,
+                agent: Some("claude".to_string()),
+                repo: None,
+                created_at: None,
+                updated_at: None,
+                ended_at: None,
+            })
+            .collect()
     }
 
     async fn create_task(
@@ -210,6 +230,7 @@ async fn e2e_daemon_inbox_merges_the_hub_inbox() {
     slot.install(Arc::new(OneServer {
         name: "hub".to_string(),
         url: hub.rest_url.clone(),
+        indexed: vec![hub_urgent.clone(), hub_old.clone(), hub_new.clone()],
     }));
     let merged = inbox(&http, &daemon.rest_url, &mut log).await;
     let hub_name = Some("hub".to_string());
@@ -256,4 +277,74 @@ async fn e2e_daemon_inbox_merges_the_hub_inbox() {
     assert_eq!(degraded.len(), 1, "{without}");
     assert_eq!(degraded[0]["server"], "hub");
     assert!(degraded[0]["reason"].as_str().is_some_and(|reason| !reason.is_empty()));
+}
+
+/// The daemon serves only the fleet items it can open. The hub's inbox reads
+/// the hub's own database, while the daemon opens a fleet session through its
+/// index of the hub's sessions (`GET /api/v1/sessions/{id}`); a session the
+/// hub registered that has not reached the index yet (a direct session of a
+/// third machine, before the lifecycle feed carried registrations) is an item
+/// whose page answers 404, and Next landed on "Task not found". It is left
+/// out of the merge until the index lists it, then served.
+///
+/// @tag inbox-prioritization
+/// @tag rest
+/// @spec specs/Inbox-Prioritization.md#a-fleets-inbox-through-the-local-daemon
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn e2e_daemon_inbox_serves_no_fleet_item_it_cannot_open() {
+    let mut log = TestLog::new("unindexed");
+    let http = Client::new();
+
+    let hub = RestHarness::start_with_config(Arc::new(TestTaskController::new()), config()).await;
+    let indexed = waiting(&hub, SessionPriority::Normal, 120_000).await;
+    let unindexed = waiting(&hub, SessionPriority::Urgent, 60_000).await;
+
+    let daemon_config = config();
+    let slot = daemon_config.fleet_upstream.clone();
+    let daemon =
+        RestHarness::start_with_config(Arc::new(TestTaskController::new()), daemon_config).await;
+    slot.install(Arc::new(OneServer {
+        name: "hub".to_string(),
+        url: hub.rest_url.clone(),
+        indexed: vec![indexed.clone()],
+    }));
+
+    let status_of = |id: &str| {
+        let url = format!("{}/api/v1/sessions/{id}", daemon.rest_url);
+        let http = http.clone();
+        async move { http.get(url).send().await.expect("GET session").status() }
+    };
+    // The precondition the fleet showed: the hub serves both, the daemon can
+    // open only the indexed one.
+    assert_eq!(status_of(&indexed).await, StatusCode::OK);
+    assert_eq!(status_of(&unindexed).await, StatusCode::NOT_FOUND);
+
+    let merged = inbox(&http, &daemon.rest_url, &mut log).await;
+    let hub_name = Some("hub".to_string());
+    assert_eq!(
+        order(&merged),
+        [(hub_name.clone(), indexed.clone())],
+        "the daemon serves no item whose session it answers 404 for; log: {}",
+        log.path.display()
+    );
+    assert_eq!(merged["items"][0]["position"], 1, "{merged}");
+    assert!(
+        merged.get("degraded").is_none(),
+        "the hub was read: {merged}"
+    );
+
+    // Once the index lists it, the item is served and opens.
+    slot.install(Arc::new(OneServer {
+        name: "hub".to_string(),
+        url: hub.rest_url.clone(),
+        indexed: vec![indexed.clone(), unindexed.clone()],
+    }));
+    assert_eq!(status_of(&unindexed).await, StatusCode::OK);
+    let later = inbox(&http, &daemon.rest_url, &mut log).await;
+    assert_eq!(
+        order(&later),
+        [(hub_name.clone(), unindexed), (hub_name, indexed)],
+        "log: {}",
+        log.path.display()
+    );
 }

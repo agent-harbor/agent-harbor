@@ -502,6 +502,15 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   for two items of one server with "the older first" across servers could
   loop). `position` is renumbered over the merged list, and `nextChangeAt` is
   the earliest of the servers'.
+- **Only items the daemon can open.** The daemon opens a server's session
+  through its index of the fleet's sessions (the lifecycle feed of
+  [Remote-Mode.md §3.2](Remote-Mode.md#32-adaptive-traffic-throttling-smart-subscriptions)), while
+  the server's inbox reads the server's own database. An item whose session
+  the index does not list yet would open as "not found", so it is left out
+  until the index lists it. The response does not count such items yet
+  (`degraded` names a server that could not be read, which this one was);
+  `issues/2026-11-06-the-daemon-inbox-serves-hub-items-whose-session-it-answers-404-for.org`
+  records the open question.
 - **An unreachable server.** Its items are left out and the response lists it
   in `degraded` (`{ "server": "<name>", "reason": "..." }`), so a client can
   say that the inbox is incomplete instead of showing the items as answered.
