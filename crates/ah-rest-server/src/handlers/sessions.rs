@@ -8667,7 +8667,8 @@ async fn run_durable_inspection_blocking<T>(
 where
     T: Send + 'static,
 {
-    tokio::task::spawn_blocking(operation).await.map_err(|error| {
+    // `blocking_read` keeps a relayed read relayed on the blocking thread (PLB-AREQ7).
+    crate::session_git::blocking_read(operation).await.map_err(|error| {
         ServerError::Internal(format!(
             "durable terminal inspection response task failed: {error}"
         ))

@@ -50,6 +50,30 @@ use tokio::sync::{mpsc, oneshot};
 /// How long the server waits for a daemon to answer a request.
 pub const DAEMON_ANSWER_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long the server waits for a daemon to answer a panel read: the diff,
+/// participants, file list, file metadata, per-file diff and snapshot list the
+/// task page shows beside its activity. The page does not hold anything for
+/// them (specs/WebUI-Task-Page-Load-Budget.md, PLB-AREQ7), so a machine that
+/// does not answer within this window is reported at once as
+/// `origin_no_answer` and the panel says to retry. A healthy daemon answers in
+/// milliseconds; a slow first capture is the case this bounds.
+pub const DAEMON_PANEL_ANSWER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The answer timeout for one request. Panel reads get the short
+/// [`DAEMON_PANEL_ANSWER_TIMEOUT`]; logs and file content, whose bodies can be
+/// large, keep the full [`DAEMON_ANSWER_TIMEOUT`].
+fn answer_timeout(request: &DaemonChannelRequest) -> Duration {
+    match request {
+        DaemonChannelRequest::Diff { .. }
+        | DaemonChannelRequest::Participants { .. }
+        | DaemonChannelRequest::FsSnapshots { .. }
+        | DaemonChannelRequest::Files { .. }
+        | DaemonChannelRequest::FileMetadata { .. }
+        | DaemonChannelRequest::FileDiff { .. } => DAEMON_PANEL_ANSWER_TIMEOUT,
+        _ => DAEMON_ANSWER_TIMEOUT,
+    }
+}
+
 /// The largest attach answer (the JSON `AttachOk`/`AttachErr`) accepted.
 const MAX_ATTACH_ANSWER_BYTES: usize = 64 * 1024;
 
@@ -491,12 +515,14 @@ impl DaemonChannels {
                 reply,
             },
         );
-        let sent = self.send_to(&origin, build(id.clone()));
+        let request = build(id.clone());
+        let timeout = answer_timeout(&request);
+        let sent = self.send_to(&origin, request);
         if !sent {
             self.lock().pending.remove(&id);
             return Err(ChannelError::OriginUnreachable);
         }
-        let outcome = tokio::time::timeout(DAEMON_ANSWER_TIMEOUT, answer).await;
+        let outcome = tokio::time::timeout(timeout, answer).await;
         self.lock().pending.remove(&id);
         match outcome {
             Ok(Ok(answer)) => Ok(answer),
@@ -994,5 +1020,50 @@ mod tests {
         assert!(channels.answer_attach("org", "dev", &id, AttachDelivery { body, done }).is_ok());
         let leading = opener.await.unwrap().ok().expect("attached");
         assert_eq!(leading, b"front");
+    }
+
+    /// PLB-AREQ7: a panel read whose origin never answers fails at the short panel
+    /// timeout, not the 30 s one, so the page can show "machine not answering" at once.
+    /// Real time: the crate's tokio build has no paused clock, so this takes about 5 s.
+    #[tokio::test]
+    async fn plb_areq7_silent_origin_fails_a_panel_read_in_five_seconds() {
+        let channels = Arc::new(DaemonChannels::default());
+        let _opened = channels.open("org", "dev");
+        let started = tokio::time::Instant::now();
+        let outcome = channels
+            .request_files("org", "dev", "s", &ListSessionFilesQuery::default())
+            .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(outcome, Err(ChannelError::NoAnswer));
+        assert!(
+            elapsed >= DAEMON_PANEL_ANSWER_TIMEOUT,
+            "answered before the panel timeout: {elapsed:?}"
+        );
+        assert!(
+            elapsed < DAEMON_PANEL_ANSWER_TIMEOUT + Duration::from_secs(3),
+            "took {elapsed:?}, not the {DAEMON_PANEL_ANSWER_TIMEOUT:?} panel timeout"
+        );
+    }
+
+    /// PLB-AREQ7: logs keep the full answer timeout, so a slow log read is not cut short.
+    #[test]
+    fn plb_areq7_logs_keep_the_full_answer_timeout() {
+        let logs = DaemonChannelRequest::Logs {
+            id: "r".into(),
+            session_id: "s".into(),
+            query: LogQuery {
+                tail: None,
+                level: None,
+                since: None,
+            },
+        };
+        assert_eq!(answer_timeout(&logs), DAEMON_ANSWER_TIMEOUT);
+        let files = DaemonChannelRequest::Files {
+            id: "r".into(),
+            session_id: "s".into(),
+            query: ListSessionFilesQuery::default(),
+        };
+        assert_eq!(answer_timeout(&files), DAEMON_PANEL_ANSWER_TIMEOUT);
     }
 }

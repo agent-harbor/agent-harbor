@@ -4147,7 +4147,7 @@ finished within the answer deadline (10 s by default) is answered `503` with a
 `Retry-After` header and problem type
 `https://docs.example.com/errors/inspection-in-progress`, extended with `code:
 "inspection_in_progress"` and `retryAfterSeconds`; the capture continues and a
-retry is answered from it. Capture and retention rules, and the answer deadline,
+retry is answered from it. A read the hub relays for a daemon (the diff, participants, snapshot list, file list, file metadata and per-file diff) is not held for the answer deadline: while a capture runs, the daemon answers its `503 inspection_in_progress` at once and the hub relays it, so the hub's 5 s relay timeout never ends a read that a running capture would answer later (PLB-AREQ7 in `WebUI-Task-Page-Load-Budget.md`). Capture and retention rules, and the answer deadline,
 are specified in [Session CLI](../CLI/session.md#ah-session-filesfilediff).
 
 Endpoints for TaskDetails page file browsing and diff viewing:
