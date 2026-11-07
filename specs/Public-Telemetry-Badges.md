@@ -1,7 +1,7 @@
 ---
 title: Public Telemetry Badges
 status: Draft
-last_updated: 2026-11-05
+last_updated: 2026-11-07
 ---
 
 # Public Telemetry Badges
@@ -265,10 +265,22 @@ or `/finalize`:
      recording `first_session_id`, `latest_head_sha`, `status` (`opened` | `merged`), and
      `forge_verified` (`bool`).
    - **Who the user is**: a session belongs to the user who created its task
-     (`tasks.created_by_user_id`, the per-user attribution key). A session of a task with no
-     recorded creator belongs to no user's ledger or badge.
+     (`tasks.created_by_user_id`, the per-user attribution key). On a single-user installation a
+     session of a task with no recorded creator belongs to the installation's **local owner**:
+     the deployment owner, the one principal the CLI's `ah login` session and the WebUI sign-in
+     authenticate as ([Self-Hosted-Fleet.md](Self-Hosted-Fleet.md) §3.1, "the deployment's
+     fixed owner id"; the same principal self-enrollment anchors a machine to). A task that an
+     `[auth.api_keys]` key attributed to a named user ([Remote-Mode.md](Remote-Mode.md)) stays
+     that user's. On a multi-tenant deployment a session of a task with no recorded creator
+     belongs to no user's ledger or badge.
    - **Commit ledger rules**: a commit id already in the user's ledger for that repository only
-     widens the row's first and last observation times. Otherwise a row with the same
+     widens the row's first and last observation times, and gives the row the observation's
+     patch id when the row has none (a commit first recorded before patch ids existed, or
+     replayed before its `SessionGitCommitPatchId` event). When another row of the repository
+     already holds that patch id, the two rows are one change counted twice and merge into one:
+     the merged row keeps the line counts, first session and organization of the form observed
+     first, the earliest first and latest last observation times, and the id observed most
+     recently. Otherwise a row with the same
      `patch_id_sha256` in the same repository is the same change under a new id: nothing more
      counts, and the row's `commit_sha` becomes the id observed most recently (by the event
      `timestamp`), so replaying sessions in any order leaves the same row. Otherwise the commit
@@ -280,6 +292,13 @@ or `/finalize`:
      `merged` is final, the earliest opening and merge times are kept, and `latest_head_sha`
      is the most recently observed non-empty head. An `updated` observation only refreshes the
      head of a request already in the ledger: the ledger admits no request on an update alone.
+   - **Organization of a row**: each commit and request row records the organization it is
+     counted under (`org_id`): that of the session that first observed it. A row whose
+     organization no longer feeds the user's badge (§ "Badge Scope Across Organizations"), or
+     that a build before the column existed wrote without one, moves to the organization of the
+     next feeding session that observes the same commit, change or request; until then it does
+     not count. So a commit that sessions of two organizations observed keeps counting when one
+     of them opts out or is hidden, and one only an excluded organization observed does not.
 3. **Optional Forge Webhook Verification**:
    When a repository has the Agent Harbor GitHub App or GitLab webhook configured, an incoming
    `pull_request` (`action = closed`, `merged = true`) or `push` event computes
@@ -364,6 +383,42 @@ self-hosted installation), and every `visibility` flag defaults to `false`: a
 category the user has not explicitly opted into is hidden. A user who never saved a
 configuration has the default one.
 
+### Badge Scope Across Organizations
+
+A badge is **one user's**, and by default it aggregates the user's Agent Harbor sessions in
+**every organization** they ran in: their ledger (§2) and rollup span organizations. Two
+controls narrow it:
+
+1. **Organization opt-out.** An organization can opt out of badges
+   (`org_telemetry_badge_settings.badges_opt_out`, set by an administrator of that
+   organization). None of its sessions then feeds any user's badge: their tokens, runs,
+   recoveries, briefs and inventory are not replayed, and ledger rows counted under it do not
+   count. An organization without a setting takes part.
+2. **Hidden organizations.** A user can hide chosen organizations from their own badge
+   (`TelemetryBadgeConfig.hidden_org_ids`); a hidden organization is excluded from that user's
+   badge exactly as an opted-out one is from every badge.
+
+A session feeds a badge only when its organization (`sessions.org_id`) neither opted out nor
+is hidden by the badge's owner. Changing an organization's opt-out deletes every
+materialized rollup in the same transaction; saving a user's configuration (its hidden
+organizations included) deletes that user's (§ "Rate Limiting & Pre-Computed
+Materialization").
+
+The badge settings (the configuration endpoints, `ah profile badge` and the WebUI settings
+page) show the user the **included-organizations list**: every organization their sessions
+ran in or their ledger counts under, and every organization they hid, each marked as
+included, hidden by the user, or opted out by the organization, with the option to hide or
+show it. An opted-out organization cannot be shown by the user. Organization ids and names
+appear only in this authenticated, owner-only list, never on the badge or in
+`telemetry-badge.json`.
+
+On the hosted platform the badge relations (`user_telemetry_badge_configs`,
+`badge_attributed_commits`, `badge_attributed_prs`, `badge_user_rollups` and
+`org_telemetry_badge_settings`) are user-scoped data that crosses tenants: one user's badge
+spans organizations, and a public badge is resolved from a handle, not from a signed user.
+Only the dedicated badge service path reads or writes them
+([Hosted-Tenant-Isolation.md](Hosted-Tenant-Isolation.md), class B).
+
 ### Configuration Schema (`TelemetryBadgeConfig`)
 
 Stored in `user_telemetry_badge_configs` (`ah-local-db`) and configurable via REST
@@ -386,9 +441,13 @@ Stored in `user_telemetry_badge_configs` (`ah-local-db`) and configurable via RE
     "expose_deep_research": true,
     "expose_git_throughput": true,
     "expose_codebase_totals": true
-  }
+  },
+  "hidden_org_ids": ["6f1c2a9e-0b7d-4c55-9a43-2d8e7b1f0c3a"]
 }
 ```
+
+`hidden_org_ids` lists the organizations the user hid from their badge (§ "Badge Scope
+Across Organizations"); it defaults to empty and is stored sorted and without duplicates.
 
 ### Privacy & Redaction Rules
 
@@ -414,6 +473,7 @@ Stored in `user_telemetry_badge_configs` (`ah-local-db`) and configurable via RE
    - Commit SHAs, commit messages, or branch names
    - Prompt text, model responses, or session IDs
    - Subscription account names, email addresses, or dollar costs
+   - Organization names or ids (the included-organizations list is the owner's alone)
 4. **Fingerprints Are Not Anonymous** (operator constraint, 2026-11-04):
    `project_fingerprint` and `repo_fingerprint` are unsalted SHA-256 digests of names an
    attacker can guess (a canonical remote such as `github.com/org/repo`), so hashing candidate
@@ -486,6 +546,10 @@ reported one. When the total is unknown (no repository reported a count) both fi
 
 Authenticated endpoints allowing the logged-in user to read and update their `TelemetryBadgeConfig`,
 preview their live SVG, or immediately flush their materialized badge cache.
+`GET` also returns the user's included-organizations list (§ "Badge Scope Across
+Organizations"); `PUT` accepts `hidden_org_ids`. An organization administrator sets the
+organization's opt-out through an authenticated organization-scoped endpoint of the same
+milestone.
 
 ---
 

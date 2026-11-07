@@ -9,7 +9,7 @@
 // Re-export types and functions from ah-core
 pub use ah_core::onboard::{
     BrowserMigrationResult, DetectedAgent, DetectedBrowserProfile, DetectedMultiplexer,
-    detect_agents, detect_browser_profiles, detect_multiplexers, migrate_browser_cookies,
+    detect_agents, detect_browser_profiles, detect_multiplexers,
 };
 
 // Re-exported for use in wizard tests.

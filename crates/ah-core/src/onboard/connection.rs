@@ -93,6 +93,29 @@ impl EnrollmentSummary {
     }
 }
 
+/// What the immediate post-sign-in vault pull brought onto this machine.
+///
+/// Sign-in never fails because of the vault: an unreachable relay, a locked
+/// vault, or a vault awaiting approval from another device is reported in
+/// [`Self::error`], and onboarding falls back to importing locally. Names are
+/// onboarding ids (`claude-code`, `codex`), browser profile names and AI
+/// service names (`ChatGPT`, `Claude`), never secrets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultSyncSummary {
+    /// The pull and the materialization both ran. False when they did not
+    /// (see `error`).
+    pub synced: bool,
+    /// Agents whose credential the pull wrote into the local registry.
+    pub synced_agents: Vec<String>,
+    /// Managed browser profiles the pull wrote onto this machine.
+    pub synced_browser_profiles: Vec<String>,
+    /// AI services with an active session in a synced browser profile.
+    pub synced_services: Vec<String>,
+    /// Why the sync was incomplete, in the user's terms.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 /// Whether a platform session exists and what fleet it connects to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PlatformConnectionStatus {
@@ -106,6 +129,10 @@ pub struct PlatformConnectionStatus {
     /// Human-readable name this machine advertises to the fleet.
     pub device_name: String,
     pub enrollment: EnrollmentSummary,
+    /// The result of the last vault pull after sign-in, or `None` when none
+    /// has run in this process.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vault_sync: Option<VaultSyncSummary>,
 }
 
 impl PlatformConnectionStatus {
@@ -120,6 +147,7 @@ impl PlatformConnectionStatus {
             account: None,
             device_name: device_name.into(),
             enrollment: EnrollmentSummary::none(),
+            vault_sync: None,
         }
     }
 
@@ -205,6 +233,43 @@ pub trait OnboardingBackend: Send + Sync {
     /// Returns every mode's resolved state rather than just the one that
     /// changed, so a partially-applied change is visible rather than assumed.
     async fn set_mode(&self, mode: ResidentMode, enabled: bool) -> anyhow::Result<ResidentModes>;
+
+    /// Import this machine's local credential for `agent` into the registry as
+    /// `account_name`. The credential is sealed into the vault and pushed when
+    /// signed in, so the user's other machines receive it.
+    ///
+    /// The default refuses: a backend that cannot touch the credential store
+    /// must say so rather than report an import that did not happen.
+    async fn import_credentials(&self, agent: &str, account_name: &str) -> anyhow::Result<()> {
+        let _ = (agent, account_name);
+        anyhow::bail!("this onboarding backend cannot import credentials")
+    }
+
+    /// Re-authenticate `account_name` for `agent` through the provider's web
+    /// login, inside the managed browser profile `browser_profile`. The
+    /// resulting credential is sealed into the vault and pushed when signed in.
+    async fn reauth_provider(
+        &self,
+        agent: &str,
+        account_name: &str,
+        browser_profile: &str,
+        timeout_seconds: u64,
+    ) -> anyhow::Result<()> {
+        let _ = (agent, account_name, browser_profile, timeout_seconds);
+        anyhow::bail!("this onboarding backend cannot re-authenticate providers")
+    }
+
+    /// Copy the AI service cookies of the browser profile at `source` into the
+    /// managed agent browser profile.
+    ///
+    /// The default performs the copy only. A backend with a vault seals the
+    /// managed profile afterwards, so the cookies reach the user's other machines.
+    async fn migrate_browser_cookies(
+        &self,
+        source: &std::path::Path,
+    ) -> anyhow::Result<crate::onboard::BrowserMigrationResult> {
+        crate::onboard::migrate_browser_cookies(source)
+    }
 }
 
 #[cfg(test)]

@@ -3481,7 +3481,19 @@ impl AgentLaunch {
             daemon_unreachable_after: None,
             passthrough: false,
             cmd: None,
-            session_socket: None,
+            // The runner serves its viewers a follower socket whose snapshot
+            // carries the screen, cursor and modes (`specs/Live-Upgrades.md` §
+            // The runner's duties, duty 3), so a viewer attaching late, or
+            // after a viewer upgrade, repaints exactly. It is private: the
+            // agent is not told about it. Unix only: a Windows named pipe
+            // leaves no file for `ah session attach` to discover, and there
+            // an unattested peer may steer it (LU-W1 owns that platform).
+            session_socket: cfg!(unix).then(|| {
+                crate::session_cmd::launch_runner_session_socket(&session_id)
+                    .display()
+                    .to_string()
+            }),
+            private_session_socket: true,
             parent_recorder_socket: None,
             runner_manifest: None,
             notification_socket,

@@ -1731,7 +1731,15 @@ async fn handle_svid_renewal(
         }
         return response;
     }
-    match rotate_svid_for_identity(&service, &proof.org_id, &serial_hex, Some(&spiffe_id)).await {
+    match rotate_svid_for_identity(
+        &service,
+        &proof.org_id,
+        &serial_hex,
+        Some(&spiffe_id),
+        "renewal",
+    )
+    .await
+    {
         Ok((svid, row)) => {
             info!(
                 target: "ah_audit",
@@ -2347,6 +2355,13 @@ async fn issue_scoped_svid(
         serial = %issued.serial_hex,
         "issued SVID for cloud-VM enrollment"
     );
+    log_svid_issued(
+        "enrollment",
+        vm_id,
+        org_id,
+        &issued.serial_hex,
+        issued.not_after_unix,
+    );
 
     let body = EnrollResponse {
         spiffe_id,
@@ -2540,7 +2555,7 @@ pub async fn rotate_svid_by_serial(
     tenant: &str,
     serial_hex: &str,
 ) -> Result<Arc<crate::enrollment::svid::IssuedSvid>, RotationError> {
-    rotate_svid_for_identity(service, tenant, serial_hex, None)
+    rotate_svid_for_identity(service, tenant, serial_hex, None, "rotation")
         .await
         .map(|(svid, _)| svid)
 }
@@ -2553,6 +2568,8 @@ async fn rotate_svid_for_identity(
     tenant: &str,
     serial_hex: &str,
     expected_spiffe_id: Option<&str>,
+    // How the new SVID is logged: `rotation` or `renewal` (`log_svid_issued`).
+    how: &'static str,
 ) -> Result<(Arc<crate::enrollment::svid::IssuedSvid>, IssuedSvidRow), RotationError> {
     let mut tx = service
         .db
@@ -2646,6 +2663,15 @@ async fn rotate_svid_for_identity(
         .await
         .map_err(|e| RotationError::Internal(e.to_string()))?;
     tx.commit().await.map_err(|e| RotationError::Internal(e.to_string()))?;
+    // Logged once the new identity is committed, as a rotation or a renewal
+    // (which also logs `executor_svid_renewed` with the old serial).
+    log_svid_issued(
+        how,
+        &row.vm_id,
+        &row.tenant,
+        &svid.serial_hex,
+        svid.not_after_unix,
+    );
     Ok((svid, row))
 }
 
@@ -2752,6 +2778,31 @@ pub async fn heartbeat(
             presence,
         }),
     )
+}
+
+/// Log `executor_svid_issued` (specs/Fleet-Observability.md § 3.4) for an SVID
+/// handed to an executor: `how` it was issued (`enrollment`, `rotation` or
+/// `renewal`), whose it is and until when it is valid. The certificate and its
+/// key are never logged; the serial names it.
+fn log_svid_issued(
+    how: &'static str,
+    executor_id: &str,
+    org_id: &str,
+    serial_hex: &str,
+    not_after_unix: i64,
+) {
+    let not_after = chrono::DateTime::<chrono::Utc>::from_timestamp(not_after_unix, 0)
+        .map_or_else(|| "not reported".to_string(), |at| at.to_rfc3339());
+    info!(
+        target: "ah_audit",
+        event = "executor_svid_issued",
+        executor_id = %executor_id,
+        how,
+        org_id = %org_id,
+        serial = %serial_hex,
+        not_after = %not_after,
+        "issued an executor SVID"
+    );
 }
 
 #[cfg(test)]
@@ -3009,5 +3060,54 @@ mod byo_tests {
         );
         assert_eq!(org_b_row.source, EnrollmentProvenance::Operator);
         assert_eq!(registry.snapshots_of_executor(executor_id).await.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod svid_logging_tests {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("captured").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// An issued SVID is logged at INFO as `executor_svid_issued` with the
+    /// executor, how it was issued and its expiry as an RFC 3339 time.
+    #[test]
+    fn an_issued_svid_is_logged_with_its_expiry() {
+        let captured = Captured::default();
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            super::log_svid_issued("renewal", "exec-1", "org-a", "0a1b", 1_794_067_200);
+        });
+        let text = String::from_utf8_lossy(&captured.0.lock().expect("captured")).into_owned();
+        let issued: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains("event=\"executor_svid_issued\""))
+            .collect();
+        assert_eq!(issued.len(), 1, "{text}");
+        for field in [
+            " INFO ",
+            "executor_id=exec-1",
+            "how=\"renewal\"",
+            "org_id=org-a",
+            "serial=0a1b",
+            "not_after=2026-11-07T16:00:00+00:00",
+        ] {
+            assert!(issued[0].contains(field), "{field} missing: {}", issued[0]);
+        }
     }
 }

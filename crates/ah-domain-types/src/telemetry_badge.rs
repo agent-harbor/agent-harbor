@@ -16,6 +16,10 @@
 //!   `ah-analytics` from the session's events and fed to the per-user ledger.
 //! - [`BadgeLedgerCommit`] and [`BadgeLedgerPullRequest`]: the deduplicated
 //!   per-user ledger rows (§ "Server-Side Verification & Deduplication").
+//! - [`BadgeOrgExclusions`] and [`BadgeOrgInclusion`]: which organizations
+//!   feed a user's badge (§ "Badge Scope Across Organizations"): every
+//!   organization the user's sessions ran in, except those that opted out of
+//!   badges and those the user hid from their badge.
 //!
 //! **Privacy.** The observation and ledger types carry `repo_fingerprint` and
 //! `project_fingerprint`. Those are unsalted hashes of guessable names
@@ -24,6 +28,7 @@
 //! any public output.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 
 /// Seconds in a day, the unit of the badge's rolling windows.
 pub const SECONDS_PER_DAY: u64 = 86_400;
@@ -151,6 +156,29 @@ pub struct TelemetryBadgeConfig {
     pub require_forge_verified_commits: bool,
     /// The per-category opt-ins.
     pub visibility: TelemetryBadgeVisibility,
+    /// Organizations the user hid from their badge (§ "Badge Scope Across
+    /// Organizations"): sessions of a hidden organization never feed the
+    /// badge. Empty by default (every organization the user worked in feeds
+    /// it unless that organization opted out). Kept sorted and without
+    /// duplicates by [`Self::normalized_hidden_org_ids`]. Private: never part
+    /// of any public output.
+    pub hidden_org_ids: Vec<String>,
+}
+
+impl TelemetryBadgeConfig {
+    /// [`Self::hidden_org_ids`] trimmed, without blanks, sorted and
+    /// deduplicated: the form the store saves, so two saves of the same set
+    /// compare equal.
+    pub fn normalized_hidden_org_ids(&self) -> Vec<String> {
+        self.hidden_org_ids
+            .iter()
+            .map(|id| id.trim())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    }
 }
 
 impl Default for TelemetryBadgeConfig {
@@ -162,6 +190,7 @@ impl Default for TelemetryBadgeConfig {
             default_theme: BadgeTheme::Dark,
             require_forge_verified_commits: false,
             visibility: TelemetryBadgeVisibility::default(),
+            hidden_org_ids: Vec::new(),
         }
     }
 }
@@ -236,6 +265,13 @@ pub struct BadgePullRequestObservation {
 /// A deduplicated commit of one user's ledger (`badge_attributed_commits`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BadgeLedgerCommit {
+    /// The organization of the session whose observation the row is counted
+    /// under: the first observing session's, moved to a later observer's
+    /// when the recorded one no longer feeds the badge (§ "Badge Scope
+    /// Across Organizations"). `None` for a row an older build wrote, which
+    /// counts nowhere until a session of a feeding organization observes it
+    /// again. Private.
+    pub org_id: Option<String>,
     /// 64 lowercase hex characters. Private (module documentation).
     pub repo_fingerprint: String,
     /// 64 lowercase hex characters. Private (module documentation).
@@ -292,6 +328,9 @@ impl BadgePullRequestStatus {
 /// A deduplicated request of one user's ledger (`badge_attributed_prs`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BadgeLedgerPullRequest {
+    /// The organization the row is counted under, as on
+    /// [`BadgeLedgerCommit::org_id`]. Private.
+    pub org_id: Option<String>,
     /// 64 lowercase hex characters. Private (module documentation).
     pub repo_fingerprint: String,
     /// The forge (`github`, `gitlab`, `gitea`, `other`).
@@ -310,6 +349,60 @@ pub struct BadgeLedgerPullRequest {
     pub opened_at: Option<u64>,
     /// When a session first merged it, Unix seconds.
     pub merged_at: Option<u64>,
+}
+
+/// The organizations whose sessions do not feed one user's badge (§ "Badge
+/// Scope Across Organizations"): those that opted out of badges, and those
+/// the user hid from their badge.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BadgeOrgExclusions {
+    org_ids: BTreeSet<String>,
+}
+
+impl BadgeOrgExclusions {
+    /// The union of the organizations that opted out and the ones the user
+    /// hid.
+    pub fn new<'a>(
+        opted_out: impl IntoIterator<Item = &'a str>,
+        hidden: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        Self {
+            org_ids: opted_out.into_iter().chain(hidden).map(str::to_string).collect(),
+        }
+    }
+
+    /// Whether sessions and ledger rows of `org_id` feed the badge. A row
+    /// with no recorded organization (`None`) feeds nothing: it cannot be
+    /// shown to belong to a feeding organization.
+    pub fn feeds(&self, org_id: Option<&str>) -> bool {
+        org_id.is_some_and(|org| !self.org_ids.contains(org))
+    }
+
+    /// The excluded organizations, sorted.
+    pub fn org_ids(&self) -> impl Iterator<Item = &str> {
+        self.org_ids.iter().map(String::as_str)
+    }
+}
+
+/// One organization in the list a user's badge settings show (§ "Badge Scope
+/// Across Organizations", "included organizations"): whether its sessions
+/// feed the badge, and if not, why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BadgeOrgInclusion {
+    /// The organization. Private: shown only to the user, never publicly.
+    pub org_id: String,
+    /// The organization opted out of badges: none of its sessions feed any
+    /// badge, whatever the user chooses.
+    pub opted_out: bool,
+    /// The user hid it from their badge.
+    pub hidden: bool,
+}
+
+impl BadgeOrgInclusion {
+    /// Whether the organization's sessions feed the user's badge.
+    pub fn included(&self) -> bool {
+        !self.opted_out && !self.hidden
+    }
 }
 
 #[cfg(test)]
@@ -333,6 +426,34 @@ mod tests {
         assert!(parsed.enabled);
         assert!(parsed.visibility.expose_deep_research);
         assert!(!parsed.visibility.expose_git_throughput);
+        assert!(parsed.hidden_org_ids.is_empty(), "no organization hidden");
+    }
+
+    #[test]
+    fn org_exclusions_and_hidden_org_normalization() {
+        let exclusions = BadgeOrgExclusions::new(["org-opted-out"], ["org-hidden"]);
+        assert!(exclusions.feeds(Some("org-a")));
+        assert!(!exclusions.feeds(Some("org-opted-out")));
+        assert!(!exclusions.feeds(Some("org-hidden")));
+        assert!(
+            !exclusions.feeds(None),
+            "an unrecorded organization feeds nothing"
+        );
+        assert_eq!(
+            exclusions.org_ids().collect::<Vec<_>>(),
+            vec!["org-hidden", "org-opted-out"]
+        );
+        let config = TelemetryBadgeConfig {
+            hidden_org_ids: vec![" b ".into(), "a".into(), "".into(), "b".into()],
+            ..TelemetryBadgeConfig::default()
+        };
+        assert_eq!(config.normalized_hidden_org_ids(), vec!["a", "b"]);
+        let listed = BadgeOrgInclusion {
+            org_id: "a".into(),
+            opted_out: false,
+            hidden: true,
+        };
+        assert!(!listed.included());
     }
 
     #[test]

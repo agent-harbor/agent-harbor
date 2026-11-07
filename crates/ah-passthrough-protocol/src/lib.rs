@@ -168,6 +168,7 @@ impl FollowerToServer {
             TaskManagerMessage::InjectInput(bytes) => FollowerToServer::Keystrokes(bytes),
             TaskManagerMessage::PtyResize((cols, rows)) => FollowerToServer::Resize { cols, rows },
             TaskManagerMessage::PassthroughPing(id) => FollowerToServer::Ping(id),
+            TaskManagerMessage::ScreenBacklogRequest(_) => FollowerToServer::RequestScreenBacklog,
             other => FollowerToServer::Other(Box::new(other)),
         }
     }
@@ -190,23 +191,6 @@ impl FollowerToServer {
     {
         let framed = self.to_length_prefixed_bytes();
         writer.write_all(&framed).await
-    }
-}
-
-/// Reads follower frames from a socket. A read that is cancelled (a timeout
-/// around the wait for a viewer's first frame, say) must not lose the bytes it
-/// already took off the socket, so the partial frame is kept here for the next
-/// read.
-#[derive(Default)]
-pub struct FollowerFrameReader;
-
-impl FollowerFrameReader {
-    /// Read the next follower frame.
-    pub async fn read_from<R>(&mut self, reader: &mut R) -> Result<FollowerToServer, ProtocolError>
-    where
-        R: AsyncRead + Unpin,
-    {
-        FollowerToServer::read_from(reader).await
     }
 }
 
@@ -605,34 +589,5 @@ mod tests {
         let mut reader = &bytes[..];
         let decoded = FollowerToServer::read_from(&mut reader).await.expect("read request");
         assert_eq!(decoded, request);
-    }
-
-    /// A cancelled read keeps the bytes it took: a viewer that waits for its
-    /// first frame with a timeout must not lose a frame that arrives in pieces.
-    #[tokio::test]
-    async fn follower_frame_reader_survives_a_cancelled_read() {
-        let bytes = FollowerToServer::Keystrokes(b"hello".to_vec()).to_length_prefixed_bytes();
-        let (mut peer, mut server) = duplex(1024);
-        peer.write_all(&bytes[..3]).await.expect("first piece");
-        let mut frames = FollowerFrameReader;
-        let early = tokio::time::timeout(
-            std::time::Duration::from_millis(50),
-            frames.read_from(&mut server),
-        )
-        .await;
-        assert!(
-            early.is_err(),
-            "a partial frame is not a complete frame yet"
-        );
-        peer.write_all(&bytes[3..]).await.expect("rest of the frame");
-        // Bounded, so a reader that lost bytes fails here instead of waiting forever.
-        let decoded = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            frames.read_from(&mut server),
-        )
-        .await
-        .expect("the frame arrives")
-        .expect("the frame decodes");
-        assert_eq!(decoded, FollowerToServer::Keystrokes(b"hello".to_vec()));
     }
 }

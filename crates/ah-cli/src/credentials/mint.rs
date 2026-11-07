@@ -403,7 +403,10 @@ pub async fn run_mint(config: &CredentialsConfig, args: MintArgs) -> Result<()> 
     let credential = match provider {
         MintProvider::Claude => mint_claude_setup_token(&args).await?,
         MintProvider::Codex if args.device_code => {
-            crate::credentials::device_code::sign_in(&mut std::io::stderr().lock()).await?
+            // The handle, not a lock guard: a `StderrLock` is not `Send`, and it
+            // would be held across this await, which the onboarding backend's
+            // `Send` futures cannot accept.
+            crate::credentials::device_code::sign_in(&mut std::io::stderr()).await?
         }
         MintProvider::Codex | MintProvider::Gemini => {
             mint_via_provider_login(config, provider, &args).await?
@@ -664,7 +667,9 @@ async fn mint_via_provider_login(
             if let Some(browser) = &args.browser_cmd {
                 options.env_overrides.push(("BROWSER".to_string(), browser.clone()));
             }
-            let mut err = std::io::stderr().lock();
+            // The handle, not a lock guard: the guard is not `Send`, and the
+            // compiler keeps it live across the `run_acquisition` await.
+            let mut err = std::io::stderr();
             let result = match provider {
                 MintProvider::Codex => {
                     writeln!(
@@ -672,7 +677,6 @@ async fn mint_via_provider_login(
                         "Running `codex login` in an isolated CODEX_HOME (your ~/.codex is not \
                          touched). Complete the ChatGPT sign-in in the browser it opens."
                     )?;
-                    drop(err);
                     run_acquisition(&CodexAgent::new(), options).await
                 }
                 MintProvider::Gemini => {
@@ -682,7 +686,6 @@ async fn mint_via_provider_login(
                          touched). Choose \"Login with Google\", finish the browser consent, \
                          then type /quit to return here."
                     )?;
-                    drop(err);
                     run_acquisition(&GeminiAgent::new(), options).await
                 }
                 MintProvider::Claude => unreachable!("claude mints via setup-token"),

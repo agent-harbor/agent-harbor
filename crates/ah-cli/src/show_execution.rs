@@ -159,7 +159,9 @@ pub struct FollowerOptions {
     pub resize_sink: Option<ResizeSink>,
     /// Live-Upgrades LU-M3: ask the recorder for a screen snapshot of the session
     /// instead of its retained frames. The request is the first frame written,
-    /// before any other, so the recorder can paint this follower from its model.
+    /// before any other: the recorder sends the retained frames at connect and
+    /// repaints this follower from its terminal model when the request arrives,
+    /// so the earlier it arrives the less of the retained frames is drawn.
     pub request_screen_backlog: bool,
 }
 
@@ -316,6 +318,15 @@ where
     I: AsyncRead + Unpin + Send + 'static,
     O: AsyncWrite + Unpin + Send + 'static,
 {
+    // The screen request goes first, before the latency probe and before any
+    // input, so the recorder swaps this follower onto its screen snapshot as
+    // early as it can (`specs/Live-Upgrades-M3-Snapshot-Attach-Design.md`).
+    if options.request_screen_backlog {
+        FollowerToServer::RequestScreenBacklog
+            .write_to(&mut stream)
+            .await
+            .context("failed to ask the recorder for the screen snapshot")?;
+    }
     let (measured_rtt, buffered_frames) = if options.prediction_mode == PredictionMode::Auto
         && options.prediction_transport == PredictionTransport::RemoteViaDaemon
     {
@@ -570,7 +581,7 @@ mod tests {
     use std::time::Duration;
 
     /// A viewer that asks for the screen writes that request before anything
-    /// else, so the recorder can read it before it sends any backlog.
+    /// else, so the recorder repaints it from its model as early as it can.
     #[tokio::test]
     async fn viewer_asks_for_the_screen_before_anything_else() {
         let (client, mut server) = tokio::io::duplex(4096);

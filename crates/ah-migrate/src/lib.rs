@@ -711,8 +711,11 @@ const WORKSPACE_FEED_SWEEP_PRIVILEGES: [(&str, &str); 2] = [
 /// The [`UNSERVED_TENANT_TABLES`] whose `id` is drawn from an owned serial
 /// sequence. Nothing hosted inserts into them, so convergence strips every
 /// non-owner grantee from the sequence, including the request USAGE/SELECT
-/// the platform's schema-wide pass grants.
-const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 2] = ["agents", "runtimes"];
+/// the platform's schema-wide pass grants. `session_handles` (a `bigserial`
+/// id, migration `20261107000300_session_handles`) is one of them: without it
+/// the request role kept USAGE on `session_handles_id_seq` and the hosted
+/// boot check refused every hosted server.
+const UNSERVED_TENANT_ID_SEQUENCE_TABLES: [&str; 3] = ["agents", "runtimes", "session_handles"];
 
 /// Request-role privileges on `share_grants` (Session-Sharing permalink
 /// capability grants). `ShareGrantStore` mints (INSERT), lists and checks
@@ -1093,6 +1096,130 @@ fn product_login_role_sql(
          END $ah_product_role$; \
          ALTER ROLE {role} LOGIN {inherit}{grant_parent}"
     )
+}
+
+/// SQL converging the hosted badge service role
+/// (`specs/Hosted-Tenant-Isolation.md`, class B;
+/// [`ah_local_db::hosted_badge_service_role`]).
+///
+/// The role is NOLOGIN and NOINHERIT with every privileged attribute
+/// disabled, and its memberships are owned completely: it has no parent
+/// role, and its only member is the request role, through an edge with SET
+/// but neither INHERIT nor ADMIN. So the request login holds none of the
+/// badge role's privileges until a statement path assumes it explicitly with
+/// `SET ROLE` (the badge service's own pool,
+/// [`ah_local_db::connect_badge_service_pool`]); every other request
+/// statement gets "permission denied" on the badge relations. As for the
+/// product logins ([`product_login_role_sql`]), an existing role with a
+/// privileged bit is refused before any membership changes, and PostgreSQL
+/// 16's implicit creator edge (ADMIN only, granted by a bootstrap superuser)
+/// is the one other member edge left in place.
+///
+/// `role_name` is the bare name; `role` and `request` are quoted identifiers.
+fn badge_service_role_sql(role_name: &str, role: &str, request: &str) -> String {
+    format!(
+        "DO $ah_badge_role$ \
+         DECLARE related_role name; role_is_safe boolean; \
+         BEGIN \
+           IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles \
+                          WHERE rolname = '{role_name}') THEN \
+             CREATE ROLE {role} NOLOGIN NOSUPERUSER NOCREATEDB \
+               NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS; \
+           END IF; \
+           SELECT NOT rolsuper AND NOT rolcreatedb AND NOT rolcreaterole \
+                    AND NOT rolreplication AND NOT rolbypassrls \
+             INTO role_is_safe \
+             FROM pg_catalog.pg_roles \
+             WHERE rolname = '{role_name}'; \
+           IF role_is_safe IS DISTINCT FROM TRUE THEN \
+             RAISE EXCEPTION 'unsafe badge service role' \
+               USING ERRCODE = '42501'; \
+           END IF; \
+           FOR related_role IN \
+             SELECT parent.rolname FROM pg_catalog.pg_auth_members membership \
+             JOIN pg_catalog.pg_roles parent ON parent.oid = membership.roleid \
+             WHERE membership.member = '{role}'::regrole \
+           LOOP \
+             EXECUTE pg_catalog.format( \
+               'REVOKE %I FROM {role}', related_role); \
+           END LOOP; \
+           FOR related_role IN \
+             SELECT member.rolname FROM pg_catalog.pg_auth_members membership \
+             JOIN pg_catalog.pg_roles member ON member.oid = membership.member \
+             JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
+             WHERE membership.roleid = '{role}'::regrole \
+               AND NOT (membership.admin_option \
+                        AND NOT membership.inherit_option \
+                        AND NOT membership.set_option \
+                        AND grantor.rolsuper) \
+           LOOP \
+             EXECUTE pg_catalog.format( \
+               'REVOKE {role} FROM %I', related_role); \
+           END LOOP; \
+         END $ah_badge_role$; \
+         ALTER ROLE {role} NOLOGIN NOINHERIT; \
+         GRANT {role} TO {request} WITH ADMIN FALSE, INHERIT FALSE, SET TRUE"
+    )
+}
+
+/// Converge the badge relations ([`ah_local_db::HOSTED_BADGE_RELATIONS`],
+/// `specs/Hosted-Tenant-Isolation.md` class B): user-scoped data that crosses
+/// tenants (one user's badge spans every organization they work in) and that
+/// only the badge service reads or writes.
+///
+/// Each relation takes the forced floor of its scope (the tenant floor on
+/// `org_id` for the ledger and the organization opt-out, the user floor for
+/// the settings and the materialized rollups), which revokes every grant the
+/// platform's schema-wide request grant gave, so the request role holds
+/// nothing at all. The badge service role then gets one constant-`true`
+/// policy scoped to it, `ah_badge_service`, and exactly its table
+/// privileges; maintenance keeps its gated SELECT. As for the executor
+/// gateway, the badge role has no EXECUTE on `current_org_id()` or
+/// `current_user_id()`: PostgreSQL folds `floor_predicate OR true` before
+/// execution, so the PUBLIC floor's call is never initialised for it, and a
+/// non-constant badge policy would fail every badge statement.
+///
+/// `schema`, `security_schema`, `maintenance` and `badge` must already be
+/// quoted identifiers.
+async fn converge_badge_service(
+    connection: &mut sqlx::PgConnection,
+    schema: &str,
+    security_schema: &str,
+    maintenance: &str,
+    badge: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(&format!("GRANT USAGE ON SCHEMA {schema} TO {badge}"))
+        .execute(&mut *connection)
+        .await?;
+    for relation in ah_local_db::HOSTED_BADGE_RELATIONS {
+        let table = format!("{schema}.\"{}\"", relation.table);
+        match relation.scope {
+            ah_local_db::HostedBadgeScope::Org => {
+                converge_forced_tenant_isolation(
+                    connection,
+                    &table,
+                    "org_id",
+                    security_schema,
+                    maintenance,
+                )
+                .await?;
+            }
+            ah_local_db::HostedBadgeScope::User => {
+                converge_forced_user_isolation(connection, &table, security_schema, maintenance)
+                    .await?;
+            }
+        }
+        sqlx::raw_sql(&format!(
+            "CREATE POLICY {policy} ON {table} TO {badge} USING (true) WITH CHECK (true); \
+             GRANT {privileges} ON TABLE {table} TO {badge}; \
+             GRANT SELECT ON TABLE {table} TO {maintenance}",
+            policy = ah_local_db::HOSTED_BADGE_SERVICE_POLICY,
+            privileges = relation.service_privileges,
+        ))
+        .execute(&mut *connection)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Converge one product-owned tenant relation to the common hosted tenant
@@ -1905,6 +2032,10 @@ async fn converge_session_delivery_policy(
         .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
     let maintenance = quote_ident(&names.maintenance)
         .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
+    let badge_name = ah_local_db::hosted_badge_service_role(&names.request)
+        .map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
+    let badge =
+        quote_ident(&badge_name).map_err(|error| platform_migration_failure(IDENTIFIERS, error))?;
     let table = format!("{schema}.\"session_delivery_operations\"");
 
     let connect_options = PgConnectOptions::from_str(migration_database_url)
@@ -2019,6 +2150,12 @@ async fn converge_session_delivery_policy(
                 ))
                 .execute(transaction.as_mut())
                 .await?;
+                // The badge service role (class B): NOLOGIN, assumed by the
+                // request login only through an explicit SET ROLE. Its
+                // privileges are converged below by `converge_badge_service`.
+                sqlx::raw_sql(&badge_service_role_sql(&badge_name, &badge, &request))
+                    .execute(transaction.as_mut())
+                    .await?;
 
                 // PostgreSQL policy expressions require schema USAGE when they
                 // are parsed. The platform deliberately revoked it from the
@@ -2498,6 +2635,17 @@ async fn converge_session_delivery_policy(
                     &security_schema,
                     &request,
                     &maintenance,
+                )
+                .await?;
+
+                // The public telemetry badge relations (class B): only the
+                // badge service role reaches them.
+                converge_badge_service(
+                    transaction.as_mut(),
+                    &schema,
+                    &security_schema,
+                    &maintenance,
+                    &badge,
                 )
                 .await?;
 
