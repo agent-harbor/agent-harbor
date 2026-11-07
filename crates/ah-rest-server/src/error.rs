@@ -367,6 +367,17 @@ impl ServerError {
                 detail: detail.clone(),
                 errors: Default::default(),
             },
+            // Session-Handles.md SH-AREQ5: the name a launch asked for is held
+            // by a live session of its scope; the detail names that session.
+            ServerError::Database(err @ ah_local_db::Error::SessionNameHeld { .. }) => {
+                ProblemDetails {
+                    problem_type: "https://docs.example.com/errors/session-name-held".to_string(),
+                    title: "Session Name Held".to_string(),
+                    status: Some(StatusCode::CONFLICT.as_u16()),
+                    detail: err.to_string(),
+                    errors: Default::default(),
+                }
+            }
             ServerError::Database(err) => ProblemDetails {
                 problem_type: "https://docs.example.com/errors/database".to_string(),
                 title: "Database Error".to_string(),

@@ -44,7 +44,7 @@ export function directoryEntryOf(session: Session): SessionDirectoryEntry {
   if (label) entry.label = label;
   const host = session.workspace?.host?.trim();
   if (host) entry.host = host;
-  const handle = session.handle?.trim();
+  const handle = session.handle?.display.trim();
   if (handle) entry.handle = handle;
   return entry;
 }

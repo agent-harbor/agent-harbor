@@ -39,6 +39,7 @@ fn item(session: &str, position: u32, server: Option<&str>) -> InboxItem {
             agent: ah_domain_types::AgentSoftware::Claude,
             status: SessionStatus::Running,
             label: String::new(),
+            handle: None,
         },
         priority: SessionPriority::Normal,
         effective_priority: SessionPriority::Normal,

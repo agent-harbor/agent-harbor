@@ -28,6 +28,7 @@ import { TerminalPanel } from '../../components/task-details/TerminalPanel';
 import { InboxItemStrip } from '../../components/task-details/InboxItemStrip';
 import { TaskPriorityLight } from '../../components/task-details/TaskPriorityLight';
 import { HamburgerMenu } from '../../components/layout/HamburgerMenu';
+import { SessionHandleChip } from '@agent-harbor/webui-shared/components/task-details/SessionHandleChip';
 import { InboxNavigation } from '../../components/common/InboxNavigation';
 import { InstructionsCard } from '../../components/task-details/InstructionsCard';
 import { FileDiff } from '../../components/task-details/FileDiff';
@@ -342,6 +343,7 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
     filteredCodingTaskHistoryItems,
     filteredModifiedFiles,
     focusedAgentLabel,
+    focusedSessionHandle,
     focusedSessionId,
     focusedSessionIsTerminal,
     focusedSessionStatus,
@@ -609,6 +611,11 @@ export function TaskDetailsPageView(props: { vm: TaskDetailsPageVM }) {
                 <span class="text-muted">Agent</span>
                 <span class="text-primary">{focusedAgentLabel()}</span>
               </span>
+            </Show>
+
+            {/* WSID-AREQ1: the handle the server sent, beside the agent label. */}
+            <Show when={focusedSessionHandle()}>
+              {handle => <SessionHandleChip handle={handle()} />}
             </Show>
 
             {/* Live Upgrades: the upgrade state and `reconnecting`, as the

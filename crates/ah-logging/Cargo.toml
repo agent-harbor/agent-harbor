@@ -22,6 +22,8 @@ exec-test-bins = []
 # does not depend on this one.
 ah-rest-api-contract = { workspace = true }
 anyhow = { workspace = true }
+# The timestamp of a panic record (`record_panic`).
+chrono = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 dirs = "5.0"
 fs2 = { workspace = true }

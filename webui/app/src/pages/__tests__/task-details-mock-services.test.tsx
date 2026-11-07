@@ -102,6 +102,53 @@ describe('TaskDetailsPageView over fake services', () => {
     );
   });
 
+  it('wsid_areq1_the_header_shows_the_handle_the_server_sent_and_none_without_one', async () => {
+    const base = defaultTaskDetailsFixture();
+    renderPage({
+      ...base,
+      session: {
+        ...base.session,
+        handle: {
+          scope: 'host',
+          qualifier: 'nixos-ci-bare-001',
+          name: 'webui-taskpage',
+          display: 'nixos-ci-bare-001:webui-taskpage',
+        },
+      },
+    });
+    const header = await screen.findByTestId('task-details-header');
+    await waitFor(() =>
+      expect(within(header).getByTestId('task-details-handle').textContent).toBe(
+        'nixos-ci-bare-001:webui-taskpage',
+      ),
+    );
+    // The chip sits in the info row, beside the agent label, not in the title row.
+    expect(
+      within(screen.getByTestId('task-details-header-info')).getByTestId('task-details-handle'),
+    ).toBeTruthy();
+    // The focused session's row in the sidebar shows it as its second line.
+    await waitFor(() =>
+      expect(
+        within(screen.getByTestId('task-details-task-list-panel')).getByTestId(
+          `task-list-item-handle-${base.session.id}`,
+        ).textContent,
+      ).toBe('nixos-ci-bare-001:webui-taskpage'),
+    );
+    // The breadcrumb's current segment stays what it was.
+    expect(within(header).getByTestId('session-breadcrumbs').textContent).not.toContain(
+      'nixos-ci-bare-001:webui-taskpage',
+    );
+  });
+
+  it('wsid_areq1_a_session_without_a_handle_shows_no_chip_and_not_its_id', async () => {
+    renderPage();
+    const header = await screen.findByTestId('task-details-header');
+    await waitFor(() =>
+      expect(within(header).getByTestId('task-details-agent-badge')).toBeTruthy(),
+    );
+    expect(within(header).queryByTestId('task-details-handle')).toBeNull();
+  });
+
   it('wta_areq5_nothing_reaches_the_network_and_no_unprovided_call_is_made', async () => {
     const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
     renderPage();
