@@ -402,7 +402,17 @@ struct State {
     /// whose body contains the text
     /// ([`RotatingProviderSim::limit_family_requests_containing`]).
     limited_only_containing: HashMap<usize, String>,
+    /// Families whose model requests are answered with Anthropic's
+    /// organization refusal, with the status it comes as
+    /// ([`RotatingProviderSim::refuse_family_organization`]).
+    organization_refused: HashMap<usize, u16>,
 }
+
+/// What Anthropic answers to a subscription login of an organization whose
+/// admin turned off Claude Code's subscription access (Claude Code shows it
+/// as "Your organization has disabled Claude subscription access").
+pub const ORGANIZATION_REFUSAL_MESSAGE: &str =
+    "OAuth authentication is currently not allowed for this organization.";
 
 /// One request to the simulated OpenCode gateway (`opencode.ai/zen/...`,
 /// `opencode.ai/inference/...`), to the simulated Gemini API, or to the
@@ -869,6 +879,15 @@ impl RotatingProviderSim {
         let mut state = State::lock(&self.state);
         state.limited_families.insert(family, resets_in_seconds);
         state.limited_only_containing.insert(family, marker.to_string());
+    }
+
+    /// Answer every model request presenting an access token of `family`
+    /// with [`ORGANIZATION_REFUSAL_MESSAGE`] as `status` (`401` or `403`;
+    /// Claude Code recognises it on either), as Anthropic answers a login
+    /// whose organization disabled its subscription access. Its other
+    /// requests (profile, usage) are still served, as Anthropic's are.
+    pub fn refuse_family_organization(&self, family: usize, status: u16) {
+        State::lock(&self.state).organization_refused.insert(family, status);
     }
 
     /// Serve `family`'s model requests again.
@@ -1442,8 +1461,15 @@ impl RotatingProviderSim {
                         String::from_utf8_lossy(&request.body).contains(marker.as_str())
                     })
             });
+        let refused = model_request
+            .then(|| {
+                token_family.and_then(|family| state.organization_refused.get(&family).copied())
+            })
+            .flatten();
         let status = if upgrade {
             426
+        } else if let Some(refused) = refused.filter(|_| valid && forced.is_none()) {
+            refused
         } else if valid && forced.is_none() && limited.is_some() {
             429
         } else if valid && forced.is_none() {
@@ -1461,6 +1487,19 @@ impl RotatingProviderSim {
             path: path.to_string(),
         });
         match status {
+            // The organization refusal, in Anthropic's error envelope.
+            status if refused == Some(status) => (
+                status,
+                "application/json",
+                serde_json::json!({
+                    "type": "error",
+                    "error": {
+                        "type": if status == 401 { "authentication_error" } else { "permission_error" },
+                        "message": ORGANIZATION_REFUSAL_MESSAGE,
+                    }
+                })
+                .to_string(),
+            ),
             429 => (
                 429,
                 "application/json",

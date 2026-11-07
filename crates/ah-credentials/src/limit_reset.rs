@@ -222,7 +222,11 @@ pub fn classify_upstream_fault(
     match status {
         401 => UpstreamFault::AuthFailure { status },
         403 => {
-            if ACCOUNT_403_BODY_MARKERS.iter().any(|marker| lower_body.contains(marker)) {
+            // The organization refusal names none of the markers, and is an
+            // account-level failure all the same.
+            if ACCOUNT_403_BODY_MARKERS.iter().any(|marker| lower_body.contains(marker))
+                || crate::account_health::is_organization_refusal(status, body.as_bytes())
+            {
                 UpstreamFault::AuthFailure { status }
             } else {
                 UpstreamFault::Other
@@ -621,6 +625,17 @@ mod tests {
         assert_eq!(
             classify_upstream_fault(403, &headers(&[]), "forbidden model", NOW_MS, None),
             UpstreamFault::Other
+        );
+        // The organization refusal names none of the account-level markers.
+        assert_eq!(
+            classify_upstream_fault(
+                403,
+                &headers(&[]),
+                r#"{"type":"error","error":{"type":"permission_error","message":"OAuth authentication is currently not allowed for this organization."}}"#,
+                NOW_MS,
+                None
+            ),
+            UpstreamFault::AuthFailure { status: 403 }
         );
         assert_eq!(
             classify_upstream_fault(429, &headers(&[]), "quota exceeded", NOW_MS, None),

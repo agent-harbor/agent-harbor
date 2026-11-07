@@ -1104,6 +1104,13 @@ impl Server {
                 "/config/reload",
                 post(handlers::config_reload::config_reload),
             )
+            // Hierarchical spend policy: the effective ceilings and the layer
+            // that pins each one (GET), and an admin-only validation of an org or
+            // team policy (PUT, not persisted until M2). See `budget.rs`.
+            .route(
+                "/spend/policies",
+                get(crate::budget::get_spend_policies).put(crate::budget::put_spend_policies),
+            )
             // POST /tasks - create a simple task (single session) or long-horizon task (with loop_type)
             .route("/tasks", post(handlers::tasks::create_task))
             // GET /tasks - list tasks with optional filtering
@@ -1626,6 +1633,12 @@ impl Server {
             .route(
                 "/sessions/:id/recording",
                 get(handlers::sessions::download_session_recording),
+            )
+            // Session-Handles.md SH-AREQ7: a handle, id or id prefix read
+            // into one session, or every candidate.
+            .route(
+                "/sessions/resolve",
+                get(handlers::sessions::resolve_session_reference),
             )
             .route("/sessions/:id", get(handlers::sessions::get_session))
             .route(
@@ -3231,6 +3244,20 @@ impl Server {
                     handlers::hosted_platform::hosted_webui_access_middleware,
                 )));
             }
+        }
+
+        // Session-Handles.md SH-AREQ7: every `/api/v1/sessions/{id}/…` route
+        // takes a handle or an id prefix where it takes a session id. The
+        // reference is resolved before routing, so the layer wraps the whole
+        // application as its fallback service: a route's `{id}` capture is
+        // fixed once the router has matched it. Single-user servers only (see
+        // `resolve_session_path_reference`).
+        if !matches!(config.deployment_mode, crate::DeploymentMode::MultiTenant) {
+            let resolver = axum::middleware::from_fn_with_state(
+                webui_state.clone(),
+                crate::session_handles::resolve_session_path_reference,
+            );
+            app = Router::new().fallback_service(tower::Layer::layer(&resolver, app));
         }
 
         // REAL-HOSTED surface: merge the DB-backed `platform_router` (from the

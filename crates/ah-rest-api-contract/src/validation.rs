@@ -925,6 +925,8 @@ mod tests {
             parent_session_id: None,
             parent_session_ids: vec![],
             continues_from: None,
+            name: None,
+            replace: false,
         };
 
         // Verify serialization includes taskExecutor

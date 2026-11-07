@@ -1269,7 +1269,21 @@ impl RecordingAggregator {
             generation: 0,
             last_status: None,
         });
-        state.last_status = Some(status);
+        if state.last_status.as_ref() == Some(&status) {
+            return;
+        }
+        let previous = state.last_status.replace(status.clone());
+        drop(guard);
+        // A recorder resends its status after a reconnect; only a change is
+        // logged (specs/Fleet-Observability.md § 3.2).
+        let previous = previous.map_or_else(|| "not reported".to_string(), |s| s.to_string());
+        info!(
+            event = "local_session_status_changed",
+            session_id = %session_id,
+            status = %status,
+            previous_status = %previous,
+            "session status changed"
+        );
     }
 
     /// On `RegisterSession`, reconcile the recorder's claimed `last_event_seq`

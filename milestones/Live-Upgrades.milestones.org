@@ -510,10 +510,17 @@
         activation the current pointer records, which now records its
         runtime pin; steps (2) and (3) print =not available in this build=
         until LU-M4 and LU-M6.
-      - [ ] Steps (2) and (3) of =apply=, =--policy=, the agent forms, the
-        agent upgrade states in the column, =--upgrade-pending=, and the
-        WebUI and hub fields (the hub needs the state uploaded with the
-        session row).
+      - [X] The WebUI badges: the session list's cards and the session
+        page's header show =reconnecting= and the =UPGRADE= state
+        (=pending agent <reported>→?=, else =runner behind=) of a running
+        session, from the same fields the CLI reads (=session-upgrade-state-vm=).
+      - [X] The hub fields: a session's registration with each connected
+        server carries =runnerBehind= and =agentUpgradePending= as its daemon
+        judges them, and a change of either registers it again; the hub
+        stores them and lists them while the session runs, judging nothing
+        itself (§ Display; REST-Service/API.md =PUT /api/v1/sessions/{id}/direct=).
+      - [ ] Steps (2) and (3) of =apply=, =--policy=, the agent forms, and the
+        agent upgrade states in the column (the ones a policy acting gives).
     - [ ] dotfiles: the per-user activation on =home-switch= (once the pin has
       LU-M1 and LU-M2), then =ah upgrade apply=.
     - [ ] The fleet procedure in dotfiles =docs/agent-harbor-deployment.md=.
@@ -541,6 +548,26 @@
       file: crates/ah-cli/src/session_cmd.rs
       description: ah session list prints reconnecting after the unchanged status and show prints a Recorder: line.
       status: passing (failed with the fix disabled, 2026-11-05)
+    - test_name: the_hub_lists_the_upgrade_state_a_direct_sessions_daemon_reports
+      file: crates/ah-rest-server/tests/direct_session_upgrade_marks.rs
+      description: A hub with a marks source of its own lists and shows the marks each direct session's daemon registered, never asks its source about them, replaces them on re-registration, and shows none once the session ended.
+      status: passing (failed with the reported marks unstored, and with the hub judging direct sessions itself, 2026-11-07)
+    - test_name: a_session_is_registered_again_when_its_upgrade_state_changes
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      description: The daemon sends a session's marks only when set and registers it again when either changes, and not otherwise.
+      status: passing (failed with the marks left out of the re-registration key, 2026-11-07)
+    - test_name: sessionUpgradeState (7 cases)
+      file: webui/shared/src/viewmodel/session-upgrade-state-vm.test.ts
+      description: The WebUI reads the UPGRADE state as the CLI prints it: pending agent <reported>→? (? for none or a stand-in) wins over runner behind, reconnecting beside either, nothing for a session that is not running.
+      status: passing (failed before the change, 2026-11-07)
+    - test_name: SessionCard ViewModel Tests > Upgrade state; M7 Session Card Component Tests > Upgrade state
+      file: webui/app/src/viewmodel/__tests__/session-card-vm.test.ts, webui/app/src/components/task-feed/session/SessionCard.test.tsx
+      description: The card carries the state of a running session by its live status, and the rendered card shows the reconnecting and upgrade badges in its status line.
+      status: passing (each failed before the change, the render test with the card's badge removed, 2026-11-07)
+    - test_name: the_header_shows_a_running_sessions_upgrade_state; the_header_drops_reconnecting_once_the_recorder_is_back; the_header_drops_the_upgrade_state_once_the_session_ends
+      file: webui/app/src/pages/__tests__/task-details-mock-services.test.tsx
+      description: The real session page over fake services shows the upgrade and reconnecting badges in its header, reads the session again while it shows reconnecting until the recorder is back, and drops the badges when its stream reports the end.
+      status: passing (failed before the change, and the last two with the re-read or the end check disabled, 2026-11-07)
 
 ** LU-W1: Windows: the agent's ConPTY under a headless runner, the console as a follower
    :PROPERTIES:

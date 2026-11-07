@@ -157,7 +157,7 @@ The operator, 2026-11-06, reproducing on the hub: "GET
 30 s on the hub … then return 503 `{code: origin_no_answer, 'the machine running
 this session did not answer'}`. The page waits on them."
 
-- _Relay timeout:_ the hub waits **5 s** for a panel read: `request_diff`,
+- _Relay timeout:_ the hub waits **5 s** for a panel read. This is safe because a daemon answers a relayed panel read during a live capture at once with `503 inspection_in_progress` (`session_git::relayed`), never holding it for the 10 s answer deadline; the capture-in-progress answer therefore arrives well inside 5 s during a live capture (not for a finished session, whose diff is computed in full and can exceed 5 s; see the trade-off below). Daemons older than this change still hold a relayed read for the full 10 s deadline, so the hub would answer `origin_no_answer` while they capture: the fix needs the daemon upgrade. The reads are: `request_diff`,
   `request_participants`, `request_fs_snapshots`, `request_files`,
   `request_file_metadata` and `request_file_diff` (constant
   `DAEMON_PANEL_ANSWER_TIMEOUT`, `crates/ah-rest-server/src/daemon_channel.rs`).
@@ -166,6 +166,7 @@ this session did not answer'}`. The page waits on them."
   not 30 s. The relay is the daemon channel, introduced by commit `b774f8b1c`
   (Self-Hosted-Fleet M20); its author is the hub maintainer, so the change is
   made there and this spec is the place the value is stated.
+- _Trade-off (open, for the operator):_ the 5 s hub timeout also bounds a finished session's diff, which is computed in full on each read and can exceed 5 s for a large change. Such a read answers `origin_no_answer` and the retry is likely to fail the same way. The fix is a cached result for a finished session (not yet built); until then a large finished diff may need the operator to choose a longer timeout for that one read.
 - _Fleet sessions:_ the changed files of a session that runs on another machine of the
   fleet (task label `agentHarbor.server`) are not relayed by the daemon the WebUI talks
   to, and `GET /sessions/{id}/files` answers 404. The Modified Files panel then says

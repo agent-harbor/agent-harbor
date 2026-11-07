@@ -443,3 +443,39 @@ async fn a_revival_after_a_restart_is_logged() {
         "the log names the working directory"
     );
 }
+
+/// A session's status change is logged once as `local_session_status_changed`
+/// with the new and the previous status (specs/Fleet-Observability.md § 3.2);
+/// the same status recorded again is not a change, and a status the daemon
+/// only seeds for a session it adopts (`record_session_status_if_unknown`) is
+/// not logged as one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_status_change_is_logged_once_with_the_previous_status() {
+    let log = TestLog::new("status-changed");
+    let tmp = tempfile::tempdir().unwrap();
+    let agg = RecordingAggregator::new(tmp.path().to_path_buf());
+
+    agg.record_session_status_if_unknown("sess-a", SessionStatus::Running);
+    agg.record_session_status("sess-b", SessionStatus::Running);
+    agg.record_session_status("sess-b", SessionStatus::Running);
+    agg.record_session_status("sess-b", SessionStatus::Completed);
+
+    let changes = log.lines("INFO", "event=\"local_session_status_changed\"");
+    assert_eq!(changes.len(), 2, "{}", log.text());
+    assert_fields(
+        &changes[0],
+        &[
+            "session_id=sess-b",
+            "status=running",
+            "previous_status=not reported",
+        ],
+    );
+    assert_fields(
+        &changes[1],
+        &[
+            "session_id=sess-b",
+            "status=completed",
+            "previous_status=running",
+        ],
+    );
+}

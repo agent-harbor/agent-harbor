@@ -674,9 +674,10 @@ The Manager's name is the leader token of
 first (for example "Vega, run the tests", for a user who named it Vega) to
 address the Manager, outside a call in always-on mode and in speech generally.
 The user chooses it in onboarding, in a step that cannot be skipped: the user
-always picks a suggested name or types one. No name is preselected, and there
-is no default name, neither a configuration default, a fallback, nor a value
-used before onboarding has run. A name used as an example in this or any other
+always picks a suggested name or types one. The step opens with a suggested
+name already selected (MN-Q18), which the user confirms or changes; that
+selection is not a default name. There is no configuration default, no
+fallback, and no value used before the user has confirmed a name. A name used as an example in this or any other
 spec is only an example. The name is activation metadata and is stripped before
 Manager Agent delivery, as that section already requires.
 
@@ -847,9 +848,66 @@ Synthetic voices are more consistent than people, so the numbers are
 optimistic, and a pool name still goes through the say-it check. "Harbor" fails
 the bar (5 false alarms on real speech, 10/16 heard) and MUST NOT be suggested.
 
-The admitted pool holds 20 names (2026-11-04). The list, with each
-name's measurements, is "Admitted suggestion pool" in
-`PoC/voice-mode/wake-and-voice-id/name-selection.md`. Twenty names are more
+The admitted pool holds 20 names (2026-11-04), listed below by the category
+onboarding shows them under. _Detected_ is out of 24 synthetic clips and
+_heard_ out of 16, one value per ranking run that measured the name. _Real
+speech_ is the false alarms on the developer's 41 recordings; "not measured"
+marks the names first ranked in November 2026, without real recordings. No
+admitted name had a false alarm on other names' clips. The prototype's
+`PoC/voice-mode/wake-and-voice-id/name-selection.md` keeps the raw reports and
+the commands that reproduce them.
+
+<!-- cspell:words Electra Draco Argus Caspian Marbles Rufus Cedric Leopold Silas Sparrow Sprocket Biscuit Jasper Nestor Lyra Darwin Faraday Volta Fermi Turing Gauss Selene Pallas Ceres Talos Tycho -->
+
+| Category               | Name    | Syllables | Detected     | Heard        | Real speech  |
+| ---------------------- | ------- | --------- | ------------ | ------------ | ------------ |
+| Classical and stars    | Apollo  | 3         | 21/24        | 16/16        | not measured |
+| Classical and stars    | Argus   | 2         | 21/24        | 16/16        | not measured |
+| Classical and stars    | Caspian | 3         | 19/24        | 16/16        | not measured |
+| Classical and stars    | Draco   | 2         | 24/24        | 16/16        | not measured |
+| Classical and stars    | Electra | 3         | 24/24        | 16/16        | not measured |
+| Classical and stars    | Hermes  | 2         | 21/24        | 16/16        | none         |
+| Classical and stars    | Onyx    | 2         | 21/24        | 16/16        | none         |
+| Classical and stars    | Rigel   | 2         | 20/24        | 16/16        | none         |
+| Classical and stars    | Vega    | 2         | 19/24, 24/24 | 15/16, 16/16 | none         |
+| Pets and playful       | Marbles | 2         | 19/24        | 15/16        | none         |
+| Pets and playful       | Rufus   | 2         | 24/24        | 16/16        | not measured |
+| Pets and playful       | Wiggles | 2         | 24/24        | 16/16        | none         |
+| Helpers and scientists | Alfred  | 2         | 24/24        | 16/16        | none         |
+| Helpers and scientists | Cedric  | 2         | 24/24        | 16/16        | not measured |
+| Helpers and scientists | Leopold | 3         | 21/24        | 16/16        | not measured |
+| Helpers and scientists | Magnus  | 2         | 21/24        | 16/16        | not measured |
+| Helpers and scientists | Silas   | 2         | 21/24        | 16/16        | not measured |
+| Maritime               | Bonny   | 2         | 22/24        | 16/16        | none         |
+| Maritime               | Morgan  | 2         | 24/24        | 16/16        | none         |
+| Maritime               | Sparrow | 2         | 24/24        | 16/16        | none         |
+
+Names measured and kept out, with the reason, so that they are not proposed
+again without new evidence:
+
+- **Below the bar on detection:** repeated syllables (Kiki 4/24, Zuzu 1/24)
+  and long or vowel-heavy names (Orion 9/24, Athena 12/24, Polaris 0/24).
+  Sprocket and Biscuit (24/24 detected) were heard as the name in only 13 and
+  14 of 16 clips.
+- **Heard as another word:** Euler ("spoiler", 1/16), Altair ("alter", 4/16),
+  Bowser ("Bosa", 3/16), Ceres ("series", 0/16), Pallas ("palace", 2/16),
+  Selene ("Celine", 4/16).
+- **Failed in a later run:** Lyra passed its first run (21/24, 16/16) and
+  failed its second (12/24, 13/16, heard as "Lara"). A name measured more than
+  once must meet the bar in every run.
+- **False alarms:** Rackham fired 9 times and Galleon 3 times on other names'
+  clips; "Harbor" fired 5 times on real speech and was heard as the name in
+  10/16 clips.
+- **Scientists:** Faraday, Volta, Fermi, Turing, Edison and Gauss all failed
+  the bar, so the helpers and scientists category has no scientist yet.
+- **Left out by rule 1 although they met the bar:** Drake (an ordinary word
+  and a widely discussed performer's name) and Darwin (the name of macOS's
+  kernel, common in a developer's conversation).
+- **Letter names:** "PA" was heard 6/6 by Whisper but caught 0/6 by the
+  word-piece spotter and 4/6 by the phone spotter only with a hand-written
+  letter pronunciation (vetting rule 3).
+
+Twenty names are more
 than the handful first recommended, but they are not yet the large set the
 operator asked for: they give 3 to 9 names per style, and no scientist met the
 bar. The pool grows by further ranking runs, each of which needs the
@@ -1084,7 +1142,8 @@ by Zahary Karadjov.
   re-ranked with real recordings
   ([What is suggested now](#the-pool-before-onboarding-ships)). This no longer
   blocks VMP-M9.
-- MN-Q10, MN-Q11, MN-Q13 and MN-Q15 are recorded in
+- MN-Q10, MN-Q11, MN-Q13, MN-Q15 and MN-Q18 (the category and name dropdowns
+  with a default selection) are recorded in
   [User-Onboarding.md → Decisions for this step](User-Onboarding.md#manager-name-onboarding-decisions).
 
 ## Transcription Pipeline

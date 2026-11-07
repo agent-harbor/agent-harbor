@@ -118,7 +118,12 @@ describe('terminal link REST lookups', () => {
             return {
               id: identity,
               description: 'Hub session identity',
-              handle: 'nixos-ci-bare-002:hub-session-identity@agent-upgrades',
+              handle: {
+                scope: 'host',
+                qualifier: 'nixos-ci-bare-002',
+                name: 'hub-session-identity@agent-upgrades',
+                display: 'nixos-ci-bare-002:hub-session-identity@agent-upgrades',
+              },
             } as unknown as Session;
           }
           if (id === 'nixos-ci-bare-004%3Atwin') {

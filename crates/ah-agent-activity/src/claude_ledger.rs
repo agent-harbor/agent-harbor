@@ -81,6 +81,17 @@ impl ClaudeTaskLedger {
         }
     }
 
+    /// The signals of one raw transcript line, as a session-file watcher
+    /// reads it from the main or a sub-agent transcript: a sub-agent's lines
+    /// carry `isSidechain: true`. A line that is not JSON gives none.
+    pub fn raw_line_signals(&mut self, raw: &str, now_ms: u64) -> Vec<Signal> {
+        let Ok(line) = serde_json::from_str::<Value>(raw) else {
+            return Vec::new();
+        };
+        let sidechain = line.get("isSidechain").and_then(Value::as_bool).unwrap_or(false);
+        self.signals(&line, sidechain, now_ms)
+    }
+
     /// The signals one transcript line gives. `sidechain` is true for a line
     /// of a sub-agent's transcript; `now_ms` is the runner's clock, used when
     /// the line has no `timestamp`.

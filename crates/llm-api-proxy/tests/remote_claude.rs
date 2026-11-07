@@ -799,3 +799,131 @@ async fn a_held_claude_login_needs_a_ca_that_permits_its_token_host() {
     );
     log.check(sim.grants().is_empty(), "nothing was refreshed");
 }
+
+/// Spec § The organization refusal (`Remote-LLM-Proxy-Account-Selection.md`),
+/// with the fleet's kind of account: held Claude logins, which the proxy
+/// refreshes, so a `401` would otherwise be passed on for the agent to retry
+/// (Q21). The default login's organization refuses its subscription access,
+/// as a `401` and, in a second proxy, as a `403`; on the first refusal:
+///
+/// 1. the agent gets the spare login's answer to the same request, not the
+///    refusal Claude Code cannot get past ("Your organization has disabled
+///    Claude subscription access for Claude Code");
+/// 2. the session is switched (`account_switched`, `account_unhealthy`) and
+///    the refused login marked unhealthy at once (`organization_refused`);
+/// 3. its next request and a new session's go to the spare login, though
+///    the refused one is the host's default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_login_its_organization_refuses_is_marked_and_the_session_moves() {
+    for status in [401_u16, 403] {
+        let name = format!("held_login_organization_refusal_{status}");
+        let mut log = TestLog::new(&name);
+        let work = tempfile::tempdir().expect("tempdir");
+        let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
+        let mut setup = claude_setup(work.path(), &sim).await;
+        let refused = sim.new_login(Style::Claude);
+        let spare = sim.new_login(Style::Claude);
+        add_held(&setup, "org-refused", refused.claude_credentials_json()).await;
+        add_held(&setup, "spare", spare.claude_credentials_json()).await;
+        setup.set_default_account("claude", "org-refused");
+        sim.refuse_family_organization(refused.family, status);
+        let proxy = setup.start(&mut log, &name).await;
+        let ca_pem = setup.ca_pem();
+
+        let (first, auth) = open(
+            &proxy,
+            &ca_pem,
+            &mut log,
+            VALID_TOKEN,
+            None,
+            &format!("org-{status}-1"),
+        )
+        .await;
+        log.check(
+            first["account"] == "org-refused",
+            format!("{status}: bound to the default: {first}"),
+        );
+        let response = tunnel(&proxy, &ca_pem, ANTHROPIC_HOST, &auth, &messages_request()).await;
+        log.check(
+            response.status == 200 && !response.body_text().contains(ORGANIZATION_REFUSAL_MESSAGE),
+            format!(
+                "{status}: the agent gets the spare's answer, not the refusal: {} {}",
+                response.status,
+                response.body_text()
+            ),
+        );
+        let statuses: Vec<u16> = sim
+            .inferences()
+            .iter()
+            .filter(|request| request.path.starts_with("/v1/messages"))
+            .map(|request| request.status)
+            .collect();
+        log.check(
+            statuses == [status, 200],
+            format!("{status}: one refused attempt, then the replay on the spare: {statuses:?}"),
+        );
+        let session_id = first["capture_session_id"].as_str().expect("capture_session_id");
+        let events = std::fs::read_to_string(
+            setup.state_dir.join("capture-sessions").join(session_id).join("events.jsonl"),
+        )
+        .unwrap_or_default();
+        log.line(format!("events: {events}"));
+        log.check(
+            events.contains("\"account_switched\"") && events.contains("\"account_unhealthy\""),
+            format!("{status}: the session switched because the login is unhealthy"),
+        );
+        let health_path =
+            setup.credentials_dir.join(ah_credentials::account_health::ACCOUNT_HEALTH_FILE);
+        let deadline = std::time::Instant::now() + STEP_TIMEOUT;
+        let record = loop {
+            let record = std::fs::read(&health_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+                .and_then(|file| {
+                    file["accounts"]
+                        .as_array()?
+                        .iter()
+                        .find(|record| {
+                            record["account_id"] == "claude:org-refused"
+                                && record["state"] == "unhealthy"
+                        })
+                        .cloned()
+                });
+            if let Some(record) = record {
+                break record;
+            }
+            if std::time::Instant::now() > deadline {
+                log.fail(format!(
+                    "{status}: the refused login is never marked unhealthy"
+                ));
+            }
+            sleep(Duration::from_millis(50)).await;
+        };
+        log.line(format!("health: {record}"));
+        log.check(
+            record["cause"] == "organization_refused"
+                && record["failure_class"] == "oauth_org_not_allowed",
+            format!("{status}: marked at its first refusal, needing an operator: {record}"),
+        );
+        let next = tunnel(&proxy, &ca_pem, ANTHROPIC_HOST, &auth, &messages_request()).await;
+        let (fresh, _) = open(
+            &proxy,
+            &ca_pem,
+            &mut log,
+            VALID_TOKEN,
+            None,
+            &format!("org-{status}-2"),
+        )
+        .await;
+        log.check(
+            next.status == 200
+                && sim.inferences().iter().filter(|request| request.status == status).count() == 1,
+            format!("{status}: the session's next request costs the refused login nothing"),
+        );
+        log.check(
+            fresh["account"] == "spare",
+            format!("{status}: a new session is not given the refused default: {fresh}"),
+        );
+        assert_no_issued_token(&mut log, "device", &response.body_text(), &sim);
+    }
+}

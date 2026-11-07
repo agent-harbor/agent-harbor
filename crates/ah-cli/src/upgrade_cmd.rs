@@ -530,6 +530,33 @@ pub fn render_apply(report: &ApplyReport) -> String {
         pending(report.agents)
     )
 }
+/// `runner behind` as the daemon marks it, from one read of the activation
+/// store to the next: judged against the installed version
+/// ([`sessions_with_runner_behind`]), none while there is no installed
+/// version, and the last judgment kept while the current pointer cannot be
+/// read (an activation replacing it as it is read). A read that cannot judge
+/// is not a judgment that nothing is behind: the marks go to every hub the
+/// daemon registers its sessions with (`specs/Live-Upgrades.md` § Display),
+/// and a mark dropped for one read would be withdrawn there and sent again.
+#[derive(Debug, Default)]
+pub(crate) struct RunnerBehindMarks {
+    last: HashSet<String>,
+}
+
+impl RunnerBehindMarks {
+    pub(crate) fn judge(
+        &mut self,
+        lookup: &CurrentLookup,
+        runners: &[LiveReference],
+    ) -> HashSet<String> {
+        match lookup {
+            CurrentLookup::Unreadable(_) => {}
+            _ => self.last = sessions_with_runner_behind(lookup, runners),
+        }
+        self.last.clone()
+    }
+}
+
 /// The sessions whose runner is behind the installed version, judged as
 /// [`compose_status`] judges a runner build: each session's newest live
 /// runner reference ([`runner_of`]) names a root outside it. With no
@@ -574,6 +601,21 @@ pub(crate) fn sessions_with_runner_behind(
 /// and whenever the installed version changes).
 const AGENT_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
 
+/// How long a session's last judgement is kept to stand in for a recheck
+/// under way: a few intervals, so a session that is no longer asked about
+/// (it ended) is forgotten.
+const AGENT_RECHECK_KEEP: std::time::Duration =
+    std::time::Duration::from_secs(3 * AGENT_RECHECK_INTERVAL.as_secs());
+
+/// One judgement of a session's agent ([`AgentRecheck`]).
+#[derive(Debug, Clone)]
+struct Verdict {
+    at: std::time::Instant,
+    /// The installed root it was made under.
+    installed: Option<PathBuf>,
+    pending: bool,
+}
+
 /// The daemon's recheck of each session's agent: whether a new launch would
 /// run another file, judged without running anything the session's record
 /// names ([`ah_agents::agent_record::AgentRecord::new_launch_without_running`],
@@ -581,10 +623,15 @@ const AGENT_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_se
 /// [`AGENT_RECHECK_INTERVAL`] or until the installed version changes.
 #[derive(Default)]
 pub(crate) struct AgentRecheck {
-    /// The installed root the entries were judged under.
-    installed: Option<PathBuf>,
-    /// Per session: when it was judged and whether an upgrade was pending.
-    judged: std::collections::HashMap<String, (std::time::Instant, bool)>,
+    /// Per session, its last judgement ([`Verdict`]). One that is due again
+    /// (older than the interval, or made under another installed root) is
+    /// rechecked, and stands while that recheck runs: a read that cannot
+    /// judge a session is no judgement that its upgrade went away, and the
+    /// mark goes on to every hub the daemon registers the session with
+    /// (`specs/Live-Upgrades.md` § Display), where dropping it for a read
+    /// would withdraw it and send it again. Forgotten after
+    /// [`AGENT_RECHECK_KEEP`].
+    judged: std::collections::HashMap<String, Verdict>,
     /// The sessions a read is judging now. Another read does not judge them
     /// again: a judgement that hangs (a filesystem the agent controls,
     /// stalling a `stat` on its recorded `PATH`) then costs one blocking
@@ -606,52 +653,68 @@ impl AgentRecheck {
     ) -> HashSet<String> {
         let (mut pending, stale) = self.split(session_ids, installed, now);
         let judged = judge_agent_upgrades(&stale);
-        pending.extend(judged.iter().filter(|(_, pending)| *pending).map(|(id, _)| id.clone()));
-        self.store(judged, now);
+        for (session_id, verdict) in &judged {
+            if *verdict {
+                pending.insert(session_id.clone());
+            } else {
+                pending.remove(session_id);
+            }
+        }
+        self.store(judged, installed, now);
         pending
     }
 
-    /// Of `session_ids`, the ones judged pending within the interval under
-    /// `installed`, and the ones to judge again. A judgement is forgotten when
-    /// it is older than the interval or the installed root changes; asking
-    /// about some sessions (one session's detail, one page of a list) keeps
-    /// the others'.
+    /// Of `session_ids`, the ones pending, and the ones to judge again. A
+    /// judgement is due again when it is older than the interval or was made
+    /// under another installed root; until the new one is stored, the last
+    /// one stands, for this read and for any other that asks meanwhile. A
+    /// session with no judgement yet reads unmarked while another read
+    /// judges it. Asking about some sessions (one session's detail, one page
+    /// of a list) keeps the others'.
     pub(crate) fn split(
         &mut self,
         session_ids: &[String],
         installed: Option<&Path>,
         now: std::time::Instant,
     ) -> (HashSet<String>, Vec<String>) {
-        if self.installed.as_deref() != installed {
-            self.installed = installed.map(Path::to_path_buf);
-            self.judged.clear();
-        }
         self.judged
-            .retain(|_, (at, _)| now.duration_since(*at) < AGENT_RECHECK_INTERVAL);
+            .retain(|_, verdict| now.duration_since(verdict.at) < AGENT_RECHECK_KEEP);
         let mut pending = HashSet::new();
         let mut stale = Vec::new();
         for session_id in session_ids {
-            match self.judged.get(session_id) {
-                Some((_, true)) => {
-                    pending.insert(session_id.clone());
-                }
-                Some((_, false)) => {}
-                // Being judged by another read: unmarked until it is stored.
-                None if self.in_flight.contains(session_id) => {}
-                None => {
-                    self.in_flight.insert(session_id.clone());
-                    stale.push(session_id.clone());
-                }
+            let verdict = self.judged.get(session_id);
+            if verdict.is_some_and(|verdict| verdict.pending) {
+                pending.insert(session_id.clone());
+            }
+            let current = verdict.is_some_and(|verdict| {
+                verdict.installed.as_deref() == installed
+                    && now.duration_since(verdict.at) < AGENT_RECHECK_INTERVAL
+            });
+            if !current && self.in_flight.insert(session_id.clone()) {
+                stale.push(session_id.clone());
             }
         }
         (pending, stale)
     }
 
-    /// Keep `judged`, made at `now`.
-    pub(crate) fn store(&mut self, judged: Vec<(String, bool)>, now: std::time::Instant) {
+    /// Keep `judged`, made at `now` for a [`Self::split`] that asked under
+    /// `installed`.
+    pub(crate) fn store(
+        &mut self,
+        judged: Vec<(String, bool)>,
+        installed: Option<&Path>,
+        now: std::time::Instant,
+    ) {
         for (session_id, pending) in judged {
             self.in_flight.remove(&session_id);
-            self.judged.insert(session_id, (now, pending));
+            self.judged.insert(
+                session_id,
+                Verdict {
+                    at: now,
+                    installed: installed.map(Path::to_path_buf),
+                    pending,
+                },
+            );
         }
     }
 }
@@ -689,21 +752,26 @@ pub(crate) fn upgrade_marks_source(
     pid_file: PathBuf,
 ) -> impl Fn(&[String]) -> ah_rest_server::upgrade_marks::UpgradeMarkSets {
     let recheck = std::sync::Mutex::new(AgentRecheck::default());
+    let runner_marks = std::sync::Mutex::new(RunnerBehindMarks::default());
     move |session_ids| {
         let lookup = CurrentBuild::lookup_for_daemon(&pid_file);
         let installed = match &lookup {
             CurrentLookup::Current(build) => Some(build.root().to_path_buf()),
             _ => None,
         };
-        let runner_behind = if installed.is_some() {
+        let runners = if installed.is_some() {
             let (runners, unreadable) = runner_references();
             if let Some(unreadable) = unreadable {
                 tracing::debug!(%unreadable, "some runner references could not be read");
             }
-            sessions_with_runner_behind(&lookup, &runners)
+            runners
         } else {
-            HashSet::new()
+            Vec::new()
         };
+        let runner_behind = runner_marks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .judge(&lookup, &runners);
         // The files are read with the lock released: a slow one holds up
         // only this read, not every other one.
         let now = std::time::Instant::now();
@@ -712,12 +780,18 @@ pub(crate) fn upgrade_marks_source(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .split(session_ids, installed.as_deref(), now);
         let judged = judge_agent_upgrades(&stale);
-        agent_upgrade_pending
-            .extend(judged.iter().filter(|(_, pending)| *pending).map(|(id, _)| id.clone()));
-        recheck
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .store(judged, now);
+        for (session_id, pending) in &judged {
+            if *pending {
+                agent_upgrade_pending.insert(session_id.clone());
+            } else {
+                agent_upgrade_pending.remove(session_id);
+            }
+        }
+        recheck.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).store(
+            judged,
+            installed.as_deref(),
+            now,
+        );
         ah_rest_server::upgrade_marks::UpgradeMarkSets {
             runner_behind,
             agent_upgrade_pending,
@@ -1208,6 +1282,33 @@ mod tests {
             sessions_with_runner_behind(&CurrentLookup::Unreadable("bad".to_string()), &runners)
                 .is_empty()
         );
+
+        // The daemon's marks keep the last judgment through a pointer that
+        // cannot be read, and drop it once there is no installed version.
+        let mut marks = RunnerBehindMarks::default();
+        assert_eq!(marks.judge(&lookup, &runners), printed_behind);
+        assert!(
+            !printed_behind.is_empty(),
+            "the fixture has a session behind"
+        );
+        assert_eq!(
+            marks.judge(
+                &CurrentLookup::Unreadable("switching".to_string()),
+                &runners
+            ),
+            printed_behind,
+            "an unreadable pointer is not a judgment"
+        );
+        assert!(marks.judge(&CurrentLookup::None, &runners).is_empty());
+        assert!(
+            marks
+                .judge(
+                    &CurrentLookup::Unreadable("switching".to_string()),
+                    &runners
+                )
+                .is_empty(),
+            "what is kept is the last judgment, which found none"
+        );
     }
 
     /// `apply`'s daemon step hands over a daemon that is `behind`, or
@@ -1444,7 +1545,10 @@ mod tests {
 
     /// A session another read is judging is not judged again until that
     /// judgement is stored, so a judgement that hangs holds one thread, not
-    /// one per read; it reads unmarked meanwhile.
+    /// one per read. It reads unmarked meanwhile if it was never judged, and
+    /// by its last judgement if that is only due again (the interval passed,
+    /// or another version was installed): a recheck under way is no
+    /// judgement that the upgrade went away.
     #[test]
     #[serial_test::parallel(env)]
     fn a_session_being_judged_is_not_judged_twice() {
@@ -1456,10 +1560,43 @@ mod tests {
         assert_eq!(stale, ids);
         let (pending, stale) = recheck.split(&ids, None, now);
         assert!(pending.is_empty() && stale.is_empty(), "already in flight");
-        recheck.store(vec![("s".to_string(), true)], now);
+        recheck.store(vec![("s".to_string(), true)], None, now);
         let (pending, stale) = recheck.split(&ids, None, now);
         assert_eq!(pending, HashSet::from(["s".to_string()]));
         assert!(stale.is_empty());
+
+        for (installed, at, why) in [
+            (None, now + AGENT_RECHECK_INTERVAL, "the interval passed"),
+            (Some(Path::new("/v2")), now, "another version was installed"),
+        ] {
+            let mut recheck = AgentRecheck::default();
+            recheck.store(vec![("s".to_string(), true)], None, now);
+            let (pending, stale) = recheck.split(&ids, installed, at);
+            assert_eq!(stale, ids, "{why}: rechecked");
+            assert_eq!(
+                pending,
+                HashSet::from(["s".to_string()]),
+                "{why}: stands meanwhile"
+            );
+            let (pending, stale) = recheck.split(&ids, installed, at);
+            assert!(stale.is_empty(), "{why}: not judged twice");
+            assert_eq!(
+                pending,
+                HashSet::from(["s".to_string()]),
+                "{why}: still stands"
+            );
+            recheck.store(vec![("s".to_string(), false)], installed, at);
+            let (pending, stale) = recheck.split(&ids, installed, at);
+            assert!(
+                pending.is_empty() && stale.is_empty(),
+                "{why}: the new judgement holds"
+            );
+        }
+        // A judgement is forgotten after a few intervals.
+        let mut recheck = AgentRecheck::default();
+        recheck.store(vec![("s".to_string(), true)], None, now);
+        let (pending, _) = recheck.split(&ids, None, now + AGENT_RECHECK_KEEP);
+        assert!(pending.is_empty(), "forgotten");
     }
 
     /// A source that could not be read is printed after the sessions.
