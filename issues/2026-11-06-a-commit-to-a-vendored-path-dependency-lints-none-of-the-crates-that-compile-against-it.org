@@ -1,0 +1,66 @@
+#+TITLE: A commit to a vendored path dependency lints none of the crates that compile against it
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-06)
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor @ origin/agents 568d3c608e
+  :area: .pre-commit-config.yaml (clippy hook files/exclude), scripts/hooks/clippy-scope.py (_in_foreign_package)
+  :END:
+
+* Observed
+
+  The workspace patches =agent-client-protocol-schema= to the path
+  =vendor/agent-client-protocol-schema= (root =Cargo.toml=, =[patch]=). It
+  is not a workspace member, but five members compile against it:
+  =ah-rest-server=, =ah-tui=, =mock-agent=, =acp-client-runs-scenario= and
+  =agent-matrix-stuck-commands=. Recent fixes land there directly (for
+  example 104eb988f1 and 70cfb73d16).
+
+  Those five depend on it directly. The patch also redirects the git
+  crate =agent-client-protocol= (=acp-rust-sdk=), which depends on it, so
+  =Cargo.lock= has 37 of the 276 members compiling it, counting those that
+  reach it through =agent-client-protocol= or through other members.
+
+  A commit that changes only files under that directory lints nothing at
+  pre-commit, for two reasons:
+
+  - The =clippy= and =clippy-workspace= hooks exclude =^vendor/=, so prek
+    does not run the hook at all.
+  - So does the configuration's top-level =exclude: ^vendor/=
+    (.pre-commit-config.yaml, since 892c9281ae0, for formatting and
+    licensing), which applies to every hook: removing the hooks' own
+    =exclude= alone still passes the =clippy= hook no vendored path.
+  - Even when the paths reach it, =clippy-scope.py= finds the nearest
+    non-root =Cargo.toml= (=_in_foreign_package=), treats the file as
+    belonging to a crate outside the workspace, and selects nothing. Since
+    =clippy-workspace= became =always_run= (a46aeedd4e), the pre-push gate
+    reads the pushed range from git and reaches the selector, which then
+    reads a vendored-only push as changing nothing a member compiles and
+    skips the lint.
+
+  So a change to the vendored crate that breaks a lint in one of its five
+  dependents passes the commit. It is caught only by the full-workspace
+  clippy at pre-push or in CI, which is the slow feedback the scoped hook
+  is meant to avoid.
+
+* Expected
+
+  docs/contributors/how-to-fix-pre-commit-issues.md ("Clippy: what each
+  stage lints") says the commit lints the touched packages plus everything
+  that depends on them. A path dependency outside the workspace that
+  members compile against is one of those packages: a change to it lints
+  the members that depend on it, directly or through other path
+  dependencies, and their reverse dependencies. The pre-push run must also
+  see such a change. Crates that no member depends on (=PoC/=,
+  =[workspace].exclude=) still select nothing.
+
+* Decision (manager, 2026-11-06)
+
+  - Lint the dependent members, as above.
+  - In the same change: when the selection reaches 50% or more of the
+    workspace members, lint the whole workspace instead. Narrow runs that
+    large cost more than the full run, because they rebuild dependencies
+    with different feature sets (measured on 3833a27ae9: 769 s narrow
+    against 719 s for the whole workspace, warm).
+  - A lock change that reaches only crates excluded from clippy
+    (=agent-client-protocol=) lints nothing; that stays as it is.
