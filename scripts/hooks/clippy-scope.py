@@ -57,8 +57,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import posixpath
 import re
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -664,14 +666,113 @@ def staged_deletions(root: Path) -> list[str]:
     return [path for path in output.split("\0") if path]
 
 
+class MetadataError(RuntimeError):
+    """`cargo metadata` failed; ``hint`` says what to do about it in one line."""
+
+    def __init__(self, returncode: int, stderr: str, hint: str) -> None:
+        super().__init__(f"cargo metadata exited with {returncode}: {hint}")
+        self.returncode = returncode
+        self.stderr = stderr
+        self.hint = hint
+
+
+def _gitlinks(root: Path) -> list[tuple[str, str]]:
+    """The index's submodules as (path, recorded commit), or none when git cannot list them."""
+
+    result = subprocess.run(["git", "ls-files", "--stage", "-z"], cwd=root, capture_output=True, check=False)
+    if result.returncode != 0:
+        return []
+    links = []
+    for record in result.stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if record.startswith("160000 "):
+            header, _, path = record.partition("\t")
+            links.append((path, header.split(" ")[1]))
+    return links
+
+
+def _submodule_in_sync(root: Path, path: str, commit: str) -> bool:
+    """Whether the submodule at ``path`` is checked out at its recorded ``commit``."""
+
+    directory = root / path
+    if not (directory / ".git").exists():
+        return False
+    # Without GIT_DIR and the like, which a hook inherits and which name the
+    # superproject whatever `-C` says.
+    env = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    result = subprocess.run(
+        ["git", "-C", str(directory), "rev-parse", "--verify", "--quiet", "HEAD"],
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+    return result.returncode == 0 and result.stdout.decode().strip() == commit
+
+
+def _relative_to_root(root: Path, path: str) -> str:
+    """``path`` as cargo printed it, relative to the checkout when it lies inside.
+
+    Compared canonically: cargo prints paths below its working directory,
+    which may name the checkout through another spelling than ``root``.
+    """
+
+    path = path.replace("\\", "/")
+    for base, candidate in ((str(root), path), (os.path.realpath(root), os.path.realpath(path))):
+        base = base.replace("\\", "/").rstrip("/") + "/"
+        candidate = candidate.replace("\\", "/")
+        if candidate.startswith(base):
+            return candidate[len(base):]
+    return path
+
+
+def metadata_failure_hint(root: Path, stderr: str) -> str:
+    """One actionable line for a failed `cargo metadata`, from its stderr.
+
+    The common cause in this repository is a checkout without the `platform`
+    submodule: the root manifest lists members inside it, so cargo cannot
+    read their manifests. A submodule is named when cargo's error quotes a
+    path inside it that is missing (its directory is empty, or its checkout
+    lacks the manifest cargo needs) and the submodule is not checked out at
+    the commit the index records; the hint is then the command that checks
+    it out. Any other failure, a path missing from a submodule that is
+    checked out as recorded among them, is described by cargo's first error
+    line.
+    """
+
+    quoted = [
+        _relative_to_root(root, path)
+        for path in re.findall(r"`([^`\n]+)`", stderr)
+        # A glob (`referenced via `platform/crates/*``) is no path to test.
+        if not any(c in path for c in "*?[")
+    ]
+    missing = [path for path in quoted if not posixpath.isabs(path) and not (root / path).exists()]
+    blamed = [
+        link
+        for link, commit in _gitlinks(root)
+        if any(path == link or path.startswith(link + "/") for path in missing)
+        and not _submodule_in_sync(root, link, commit)
+    ]
+    if blamed:
+        noun = "submodule" if len(blamed) == 1 else "submodules"
+        command = " ".join(shlex.quote(link) for link in blamed)
+        return f"initialise the {', '.join(blamed)} {noun}: git submodule update --init {command}"
+    lines = [line.strip() for line in stderr.splitlines() if line.strip()]
+    first = next((line for line in lines if line.startswith("error")), lines[0] if lines else None)
+    return f"cargo metadata failed: {first}" if first else "cargo metadata failed with no error output"
+
+
 def cargo_metadata(root: Path) -> dict[str, object]:
-    output = subprocess.run(
+    """``cargo metadata --no-deps`` for ``root``; raises ``MetadataError`` with a hint on failure."""
+
+    result = subprocess.run(
         ["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"],
         cwd=root,
-        check=True,
-        stdout=subprocess.PIPE,
-    ).stdout
-    return json.loads(output)
+        check=False,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        stderr = result.stderr.decode("utf-8", "replace")
+        raise MetadataError(result.returncode, stderr, metadata_failure_hint(root, stderr))
+    return json.loads(result.stdout)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -696,7 +797,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.metadata_json is not None:
         metadata = json.loads(args.metadata_json.read_text(encoding="utf-8"))
     else:
-        metadata = cargo_metadata(ROOT)
+        try:
+            metadata = cargo_metadata(ROOT)
+        except MetadataError as error:
+            sys.stderr.write(error.stderr)
+            print(f"clippy-scope: {error.hint}", file=sys.stderr)
+            return 1
     packages = packages_from_metadata(metadata)
     if not packages:
         # Every path would read as foreign and the hook would lint nothing.
