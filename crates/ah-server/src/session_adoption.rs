@@ -162,8 +162,10 @@ pub fn recording_awaits_its_recorder(recordings_dir: &Path, session_id: &str) ->
 /// rows whose recording under `recordings_dir` awaits its recorder: the
 /// recording aggregator's grace-aware reconciliation decides those, and stops
 /// them, row included, only if no recorder returns. Without `recordings_dir`
-/// (the daemon runs no aggregator) every `running` row is stopped. Answers
-/// the ids of the rows it stopped, in id order.
+/// (the daemon runs no aggregator) every `running` row is stopped, except
+/// those of `live_runner_sessions`, whose runner process lives
+/// (`specs/Live-Upgrades.md` § Daemon replacement). Answers the ids of the
+/// rows it stopped, in id order.
 ///
 /// Only the recordings of `running` rows are read: this runs before the
 /// daemon serves anything, and the recordings directory also holds every
@@ -178,10 +180,11 @@ pub async fn stop_persisted_running_sessions(
     pool: &ah_local_db::AnyPool,
     tenant: &ah_local_db::TenantContext,
     recordings_dir: Option<&Path>,
+    live_runner_sessions: &HashSet<String>,
     ended_at: &str,
 ) -> ah_local_db::Result<Vec<String>> {
     let sessions = ah_local_db::SessionStore::new(pool, tenant);
-    let mut spared = HashSet::new();
+    let mut spared = live_runner_sessions.clone();
     if let Some(recordings_dir) = recordings_dir {
         let direct: HashSet<String> =
             ah_local_db::DirectSessions::all_session_ids(pool).await?.into_iter().collect();
