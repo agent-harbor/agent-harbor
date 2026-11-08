@@ -179,6 +179,16 @@ builds abort, see [Panics](#panics)), the reservation never ends: the hook
 writes the kept notices and its own at once, before the abort
 ([LLM-Request-Capture.md § The wrapper's own log](LLM-Request-Capture.md#the-wrappers-own-log)).
 
+A stop (`SIGTERM`, `SIGINT`, `SIGHUP`) while stderr is reserved means the
+terminal is being shut down or interrupted, so the kept notices go to the log
+file instead: a reservation ended with `StderrReservation::end_into_log_file`
+writes them there, and a process that the signal is about to end, whose
+reservation never ends, writes them with
+`ah_logging::write_kept_notices_to_log_file`. Each notice becomes one WARN
+record of target `ah_logging` in the log's own format, written synchronously
+through the same writer rules as the panic record (bounded by the same 2 s
+wait), and scrubbed of secrets. Without a log file they go to stderr.
+
 ## Default Log Levels
 
 ### Development Environment

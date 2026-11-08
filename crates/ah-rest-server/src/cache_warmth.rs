@@ -43,8 +43,8 @@ use std::sync::{Arc, Mutex, RwLock, Weak};
 use ah_domain_types::AgentSoftware;
 use ah_llm_cost::{
     ActivityAnchor, AuthMode, CacheObservation, CacheWarmth, GapSample, ObservedRequest, PlanState,
-    PriceTable, ReachMargin, SessionContext, SessionObservations, SurfaceCatalog, TimerClass,
-    UsageBreakdown, WarmthConfidence, WarmthSource, WarmthState,
+    PriceTable, ReachMargin, SessionChange, SessionChangeKind, SessionContext, SessionObservations,
+    SurfaceCatalog, TimerClass, UsageBreakdown, WarmthConfidence, WarmthSource, WarmthState,
 };
 use ah_rest_api_contract::{
     CacheWarmthConfidence, CacheWarmthSource, CacheWarmthState, Session, SessionCacheWarmth,
@@ -64,6 +64,10 @@ const UPDATE_CAPACITY: usize = 256;
 /// The most requests kept per session. The anchor is the last session-tied
 /// request; older ones only serve as delta-encoding bases and gap samples.
 const MAX_REQUESTS_PER_SESSION: usize = 1_000;
+
+/// The model selections kept per session (the newest; older ones only told
+/// what an anchor long past ran).
+const MAX_MODEL_SELECTIONS_PER_SESSION: usize = 64;
 
 /// The most learned-lifetime samples kept (and loaded) per organization.
 /// The fit needs 20 of one surface and model; the newest are the relevant
@@ -594,7 +598,9 @@ impl SessionProfile {
             // A placeholder such as "test" is no version at all.
             agent_version: ah_llm_cost::surfaces::AgentVersion::parse(version)
                 .map(|_| version.to_string()),
-            model: Some(session.agent.model.trim().to_string()).filter(|model| !model.is_empty()),
+            // A stand-in such as `default` names no model.
+            model: ah_rest_api_contract::reported_agent_detail(&session.agent.model)
+                .map(str::to_string),
             configured_host,
             explicit_api_endpoint: session.llm_provider.is_some(),
         }
@@ -625,6 +631,8 @@ struct TrackedSession {
     plan_state: PlanState,
     /// The last agent activity event (the activity-only anchor).
     activity_at: Option<DateTime<Utc>>,
+    /// The models the session selected (`model_selected`), oldest first.
+    model_selections: Vec<(DateTime<Utc>, String)>,
     /// What was last broadcast for the session.
     published: Option<SessionCacheWarmth>,
     /// The session's one pending wake-up.
@@ -639,6 +647,39 @@ struct TrackedSession {
 }
 
 impl TrackedSession {
+    /// The model the session ran at `at`: the last it selected at or before
+    /// then, else its configured model, else the first it selected after. A
+    /// native agent's selection is the model its transcript shows on a turn's
+    /// first answer (Claude Code's, read by the recorder), so a session that
+    /// named no model at launch reports the model of its first turn only once
+    /// that turn is under way.
+    fn model_at(&self, at: DateTime<Utc>) -> Option<String> {
+        self.model_selections
+            .iter()
+            .rev()
+            .find(|(selected_at, _)| *selected_at <= at)
+            .map(|(_, model)| model.clone())
+            .or_else(|| self.profile.model.clone())
+            .or_else(|| self.model_selections.first().map(|(_, model)| model.clone()))
+    }
+
+    /// Record a selection of `model` at `at`, kept in time order (a history
+    /// replay can deliver them out of order, and twice).
+    fn select_model(&mut self, at: DateTime<Utc>, model: String) {
+        let selection = (at, model);
+        if self.model_selections.contains(&selection) {
+            return;
+        }
+        let at = selection.0;
+        let index = self.model_selections.partition_point(|(selected_at, _)| *selected_at <= at);
+        let model = selection.1;
+        self.model_selections.insert(index, (at, model));
+        if self.model_selections.len() > MAX_MODEL_SELECTIONS_PER_SESSION {
+            let excess = self.model_selections.len() - MAX_MODEL_SELECTIONS_PER_SESSION;
+            self.model_selections.drain(..excess);
+        }
+    }
+
     /// Whether anything was observed to estimate from.
     fn has_material(&self) -> bool {
         !self.observations.requests.is_empty()
@@ -693,12 +734,29 @@ fn is_agent_activity(event: &SessionEvent) -> bool {
     )
 }
 
+/// The model a `model_selected` event names: the model an ACP agent
+/// acknowledged, or the one a native agent's transcript reports
+/// (`specs/Auto-Daemonization.md` § AHR streaming upstream, step 0). `None`
+/// for any other event and for a stand-in such as `default`.
+fn selected_model(event: &SessionEvent) -> Option<String> {
+    let SessionEvent::Orchestration(orchestration) = event else {
+        return None;
+    };
+    if orchestration.kind.as_slice() != b"model_selected" {
+        return None;
+    }
+    let payload: serde_json::Value =
+        serde_json::from_slice(orchestration.payload.as_deref()?).ok()?;
+    ah_rest_api_contract::reported_agent_detail(payload["model"].as_str()?).map(str::to_string)
+}
+
 /// Whether the tracker acts on `event` at all.
 fn is_relevant(event: &SessionEvent) -> bool {
     matches!(
         event,
         SessionEvent::LlmRequest(_) | SessionEvent::Status(_) | SessionEvent::AgentCacheReport(_)
     ) || is_agent_activity(event)
+        || selected_model(event).is_some()
 }
 
 /// Whether `host` is the bare loopback name a capture reports for Agent
@@ -1170,8 +1228,19 @@ impl Inner {
         };
         tracked.observations.activity = tracked
             .activity_at
-            .zip(tracked.profile.model.clone())
-            .map(|(at, model)| ActivityAnchor { at, model });
+            .and_then(|at| tracked.model_at(at).map(|model| ActivityAnchor { at, model }));
+        // Each selection is a change of the model the next turn uses, which
+        // makes a cache stored on another model cold
+        // (`specs/Inbox-Prioritization.md` § Invalidation); one of the model
+        // already in use changes nothing.
+        tracked.observations.changes = tracked
+            .model_selections
+            .iter()
+            .map(|(at, model)| SessionChange {
+                at: *at,
+                kind: SessionChangeKind::Model(model.clone()),
+            })
+            .collect();
         tracked.observations.gap_samples = self.org_samples(&tracked.profile.org_id);
         tracked.observations.reach_margin = self.reach_margin;
         Some(ah_llm_cost::warmth(
@@ -1222,6 +1291,12 @@ impl Inner {
         if is_agent_activity(event) {
             if let Some(at) = event_time(event) {
                 tracked.activity_at = Some(tracked.activity_at.map_or(at, |last| last.max(at)));
+            }
+            return None;
+        }
+        if let Some(model) = selected_model(event) {
+            if let Some(at) = event_time(event) {
+                tracked.select_model(at, model);
             }
             return None;
         }

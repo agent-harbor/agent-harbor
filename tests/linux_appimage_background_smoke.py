@@ -25,6 +25,15 @@ bundled CLI fails, which is how the musl socket-pin defect (BPP-M2e) surfaced.
 The GUI's login registration (`ah-background install --binary ...`) must land
 in the private XDG_CONFIG_HOME, point at the packaged launcher, and leave the
 real user's systemd directory untouched.
+
+After the GUI quits, two login starts are run for real (specs/Agent-Harbor-GUI.md
+§ "Background Process Login Start From an AppImage", Tests). Under appimage-run
+the registration stays the extracted launcher (rule 2), so its ExecStart= must
+start a new Active tray item. Then `appimage-run <image> --background-process`,
+the start an AppImage registers on a host with FUSE, must start one from the
+image's own helper, through AppRun and the dispatcher, with no Electron process
+and no GUI window for 10 s. home-pc cannot run the image's own type-2 runtime,
+so the runtime's mount itself is not exercised here.
 """
 
 from __future__ import annotations
@@ -374,6 +383,105 @@ def run_desktop(image: Path | None, scratch: Path, logs: Path, helper_package: P
             raise RuntimeError("resident process unexpectedly died with the GUI")
         os.kill(pid, signal.SIGTERM)
         wait_for("test resident to exit", lambda: pid not in marked_processes(marker), timeout=10)
+        if image:
+            def tray_items():
+                return property_value(WATCHER, "/StatusNotifierWatcher", WATCHER, "RegisteredStatusNotifierItems")
+
+            def electron_processes():
+                found = []
+                for candidate in owned_processes():
+                    try:
+                        executable = Path(os.readlink(f"/proc/{candidate}/exe"))
+                    except OSError:
+                        continue
+                    # The Electron executable is agent-harbor-gui.bin after the
+                    # dispatcher change and agent-harbor-gui before it.
+                    if executable.parent == app_directory and executable.name.startswith("agent-harbor-gui"):
+                        found.append((candidate, str(executable)))
+                return found
+
+            def gui_windows_now():
+                found = []
+                for node in windows(sway("", "get_tree")):
+                    try:
+                        executable = Path(os.readlink(f"/proc/{node.get('pid')}/exe"))
+                    except OSError:
+                        continue
+                    if executable.parent == app_directory:
+                        found.append({"pid": node.get("pid"), "name": node.get("name"), "executable": str(executable)})
+                return found
+
+            def login_start(command: list[str], name: str, require_dispatch: bool) -> dict:
+                """Start one login command and require a new tray item from the packaged helper."""
+                wait_for("the previous tray item to leave the private tray", lambda: not tray_items(), timeout=15)
+                process = start(command, name)
+
+                def started():
+                    if require_dispatch:
+                        if electron_processes():
+                            raise RuntimeError(f"--background-process started Electron: {electron_processes()}")
+                        if gui_windows_now():
+                            raise RuntimeError(f"--background-process opened the GUI: {gui_windows_now()}")
+                    if process.poll() is not None:
+                        output = (logs / f"{name}.log").read_text(errors="replace")
+                        # Lines only the Electron main process prints.
+                        if require_dispatch and "[main] " in output:
+                            raise RuntimeError(f"--background-process reached Electron, which exited with "
+                                               f"{process.returncode}; see {logs / (name + '.log')}")
+                        raise RuntimeError(f"{name} exited with {process.returncode}; see {logs / (name + '.log')}")
+                    return tray_items()
+
+                found = wait_for(f"a new tray item from {name}", started, timeout=60)
+                if len(found) != 1:
+                    raise RuntimeError(f"expected exactly one tray item from {name}, found {found}")
+                item_service, item_slash, item_suffix = found[0].partition("/")
+                item_owner = dbus("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                  "GetNameOwner", "(s)", (item_service,))[0]
+                owner_pid = dbus("org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+                                 "GetConnectionUnixProcessID", "(s)", (item_owner,))[0]
+                if owner_pid not in owned_processes():
+                    raise RuntimeError(f"the tray item from {name} does not belong to this run")
+                item_properties = dbus(item_service, "/" + item_suffix if item_slash else "/StatusNotifierItem",
+                                       "org.freedesktop.DBus.Properties", "GetAll", "(s)",
+                                       ("org.kde.StatusNotifierItem",))[0]
+                if item_properties.get("Status") != "Active":
+                    raise RuntimeError(f"the tray item from {name} is not Active: {item_properties.get('Status')}")
+                mapped = sorted({line.split()[-1] for line in Path(f"/proc/{owner_pid}/maps").read_text().splitlines()
+                                 if line.split()[-1].endswith("/lib/ah-background/ah-background")})
+                expected_elf = str(app_directory / "resources/lib/ah-background/ah-background")
+                if mapped != [expected_elf]:
+                    raise RuntimeError(f"the tray owner from {name} maps {mapped}, not {expected_elf}")
+                observed = {"command": command, "launcher_pid": process.pid, "tray_owner_pid": owner_pid,
+                            "tray_item": found[0], "tray_status": item_properties["Status"], "mapped_elf": mapped[0]}
+                if require_dispatch:
+                    # For 10 s the image must stay Electron-free and windowless.
+                    deadline = time.monotonic() + 10
+                    while time.monotonic() < deadline:
+                        started()
+                        time.sleep(0.2)
+                    observed["electron_free_seconds"] = 10
+                    owner_environment = marked_processes(marker).get(owner_pid, {})
+                    observed["background_environment"] = owner_environment
+                    if owner_environment.get("AH_BACKGROUND_APP_BIN") != str(image):
+                        raise RuntimeError(f"the dispatcher did not pass the image path: {owner_environment}")
+                    if owner_environment.get("AH_BACKGROUND_AH_BIN") != str(app_directory / "resources/cli/ah"):
+                        raise RuntimeError(f"the dispatcher did not pass the image's own ah: {owner_environment}")
+                os.kill(owner_pid, signal.SIGTERM)
+                wait_for(f"the tray owner from {name} to exit", lambda: owner_pid not in owned_processes(), timeout=10)
+                wait_for(f"{name} to exit", lambda: process.poll() is not None, timeout=10)
+                return observed
+
+            # The same device-free namespace the GUI ran in (see above).
+            isolated = ["bwrap", "--ro-bind", "/", "/", "--dev", "/dev", "--dev-bind-try", "/dev/zfs", "/dev/zfs",
+                        "--proc", "/proc", "--bind", str(scratch), str(scratch), "--bind", str(logs), str(logs), "--"]
+            # Rule 2: what this registration starts at the next login.
+            evidence["login_start_registered_exec_start"] = login_start(
+                [*isolated, *shlex.split(exec_start)], "registered-exec-start", require_dispatch=False)
+            # Option 1: what an AppImage on its runtime's mount registers,
+            # through the same AppRun and dispatcher (appimage-run on home-pc).
+            evidence["login_start_background_process_flag"] = login_start(
+                [*isolated, "appimage-run", str(image), "--background-process"],
+                "appimage-background-process", require_dispatch=True)
         evidence["status"] = "passing"
     finally:
         if "SWAYSOCK" in environment:

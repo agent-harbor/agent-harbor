@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: CONFIRMED deterministic -- 3 attempts, same sha: attempt 1 warm and green, attempts 2 and 3 cold and identically red
+  :status: FIXED and verified in CI -- a cold install now completes with zero build failures
   :recorded: 2026-11-08
   :observed_in: =Deploy sites= run 42459344766 attempt 2, on promotion sha 897c19db38
   :area: .github/workflows/reusable-deploy-site.yml (Install JS deps), electron + keytar postinstall on NixOS runners
@@ -113,3 +113,32 @@
 
   So the fix is not optional and it is not a retry. It is declining a download
   the host cannot use, which =release.yml= has done at line 92 all along.
+
+* Verified, 2026-11-08: a cold install now succeeds
+
+  =Deploy WebUI Storybook= on =f87f021eed= attempt 2, the first deploy job to
+  reach =Install JS deps= with the fix in place:
+
+  | signal                      | before (3 attempts) | now                |
+  |-----------------------------+---------------------+--------------------|
+  | =ELECTRON_SKIP_BINARY_DOWNLOAD= | unset           | *1*                |
+  | build state                 | cold                | cold               |
+  | =YN0009= (a build failed)   | electron, *fatal*   | *zero occurrences* |
+  | =Install JS deps=           | failure             | *success*          |
+  | the site build after it     | never reached       | *success*          |
+
+  The build state matters: =YN0007: electron@npm:33.4.11 must be built= appears
+  in the successful run too, so this was a cold install -- the exact condition
+  that failed three times -- and it completed in 38 seconds with no build
+  failure of any kind.
+
+  So the diagnosis holds end to end: electron's postinstall was the fatal
+  failure, declining its download removes it, and =keytar='s failure really was
+  tolerated (it does not appear either, because the whole postinstall set now
+  runs clean).
+
+  The larger remedy in this file is *not* obsolete. A focused install
+  (=yarn workspaces focus=) would still avoid 1.47 GiB and every other
+  workspace's postinstalls, and these jobs still install the entire monorepo to
+  build one static site each. It is no longer urgent, which is the only thing
+  this verification changes.

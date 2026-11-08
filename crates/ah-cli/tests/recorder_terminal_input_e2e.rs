@@ -1005,8 +1005,12 @@ fn capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal() 
         eprintln!("SKIP {name}: tmux is not installed");
         return;
     }
-    if ah_test_paths::find_executable("llm-api-proxy").is_none() || command_trace_shim().is_none() {
-        eprintln!("SKIP {name}: llm-api-proxy or the command-trace shim is not built");
+    let Some(proxy) = ah_test_paths::find_executable("llm-api-proxy") else {
+        eprintln!("SKIP {name}: llm-api-proxy is not built");
+        return;
+    };
+    if command_trace_shim().is_none() {
+        eprintln!("SKIP {name}: the command-trace shim is not built");
         return;
     }
     let mut log = TestLog::new(name);
@@ -1186,7 +1190,13 @@ fn capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal() 
             .push("the log file records the notification client's disconnect at DEBUG".to_string());
     }
     if !panic_lines.iter().any(|line| line.contains("ERROR")) {
-        failures.push("the log file records the wrapper's panic".to_string());
+        // The panic trigger is compiled only into a build with debug
+        // assertions: a release `llm-api-proxy` never panics here.
+        failures.push(format!(
+            "the log file records the wrapper's panic (the test hook needs {} built with \
+             debug assertions)",
+            proxy.display()
+        ));
     }
     assert!(
         failures.is_empty(),

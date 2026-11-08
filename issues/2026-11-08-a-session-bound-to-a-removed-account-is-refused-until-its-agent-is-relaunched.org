@@ -233,3 +233,45 @@
     the refused accounts (the related issue).
   - Agents already stranded before a relay-side fix is deployed (option A
     alone): they need one relaunch.
+
+* Fix
+
+  Decision Q118 (decided by the fleet's main-manager on 2026-11-08): option
+  B, plus the relay's handling of a refused re-registration. Disabled
+  accounts are included. The status stays open until the fleet runs it.
+
+  - *Spec.* [[file:../specs/Remote-LLM-Proxy-Account-Selection.md][Remote-LLM-Proxy-Account-Selection.md]]
+    has a new section, "A session whose account leaves the pool". The
+    runtime-switching and account-health sections refer to it, and Q118 is
+    in § Decisions. LRC-AREQ5 of
+    [[file:../specs/LLM-Request-Capture.md][LLM-Request-Capture.md]] covers
+    the relay's back-off and the cause it passes on. Q118 is also a row of
+    § Decisions in [[file:../specs/Remote-LLM-Proxy.md][Remote-LLM-Proxy.md]],
+    and that spec's switching counters gain two reasons.
+  - *Proxy.* =RemoteAccounts::bound_credential= (=injection.rs=) resolves a
+    session's bound account. On =account_not_found= or =account_inactive=,
+    an unnamed session is re-bound to the account that scored selection
+    picks for its policy, leaving out the lost account and the affinity
+    hint (=rebind_lost=). A limited account may be picked. The re-binding
+    happens under the selection lock and is recorded as =account_switched=
+    with reason =account_removed= or =account_inactive=. It applies on the
+    =CONNECT= (=credential_for=), on a connection whose session another
+    connection switched (=current_credential=), and on auth hosts
+    (=AuthHostHooks= now resolves through =RemoteAccounts=). When no account
+    is left, the proxy answers =403= =remote_proxy_no_account=, naming the
+    lost account (=InjectionError::BoundAccountLost=). A named session keeps
+    its own refusal.
+  - *Relay.* =reopen_after= (=relay.rs=) passes the proxy's refusal of its
+    capture-session request on to the agent, and repeats it until the next
+    request. The relay backs off between requests (=ReopenBackoff=: 10 s,
+    doubling after each failure up to 5 min, back to 10 s once a tunnel
+    opens). =remote_proxy_account_not_found= does not trigger a
+    re-registration.
+  - *Tests.* =crates/llm-api-proxy/tests/remote_account_loss.rs= runs the
+    real =serve-remote= with the production relay in front of it, and
+    covers a removed account, an inactive account, a named session, and the
+    case where no account is left: the cause the agent gets, the spacing of
+    the back-off, and its reset. There are also unit tests in
+    =injection.rs= and =relay.rs=, and
+    =device_relay_passes_the_refusal_on_when_no_new_capture_session_opens=
+    is updated for the new cause.

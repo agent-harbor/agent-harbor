@@ -286,9 +286,15 @@ async fn e2e_rest_inbox_orders_sessions() {
 
     let warm_item = item(&inbox, &warm);
     // The server names the session for every client: a local session with a
-    // prompt is labelled by its title.
-    assert!(warm_item["session"]["title"].is_string(), "{warm_item}");
-    assert_eq!(warm_item["session"]["label"], warm_item["session"]["title"]);
+    // prompt is labelled by its handle and its title (`<display> · <title>`,
+    // REST-Service/API.md, the inbox item's `label`).
+    let title = warm_item["session"]["title"].as_str().expect("a title");
+    let handle = warm_item["session"]["handle"]["display"].as_str().expect("a handle");
+    assert_eq!(
+        warm_item["session"]["label"].as_str(),
+        Some(format!("{handle} · {title}").as_str()),
+        "{warm_item}"
+    );
     assert_eq!(warm_item["kind"], "ended_turn");
     assert_eq!(warm_item["priority"], "normal");
     assert_eq!(warm_item["effectivePriority"], "high");

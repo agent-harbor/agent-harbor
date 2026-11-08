@@ -157,6 +157,50 @@ aside and the choice repeats; when none can be, the last refusal is
 answered. An agent with no active account at all is `remote_proxy_no_account`
 (the only code `llm-proxy.unserved-agents = "direct"` falls back on, Q31).
 
+<a id="a-session-whose-account-leaves-the-pool"></a>
+
+**A session whose account leaves the pool (decision Q118).** The proxy
+resolves a session's bound account again for every `CONNECT`, every
+request on a connection whose session another connection switched, and
+every answer of an auth host. When the account is then gone from the proxy
+host's registry (`remote_proxy_account_not_found`, an operator's
+`ah credentials remove`) or not active (`remote_proxy_account_inactive`: a
+status other than active, a credential another device now holds, an
+interrupted handover), the proxy does not refuse a session that did not name
+it. It moves the session before it answers:
+
+- the account is chosen as for a new unnamed session of the same agent
+  under the session's policy (steps 4 and 5), without the lost account and
+  without the affinity record and hint, which named it. Unlike a runtime
+  switch's alternate, a limited account may be chosen: the session has no
+  account to stay on, and a limited one serves it after its reset. The
+  normal limit handling then applies to it as to any bound account
+  ([§ Runtime switching](#runtime-switching-and-wait-out)): a request on it
+  while it is known limited is switched before sending to a permitted
+  alternate that is not limited (`known_limited`) when the wait-out rules
+  call for a switch and one exists, and a limit it meets is held, switched or answered `429` as for any
+  other account;
+- the session, its affinity record and its `session.json` are re-bound to
+  it, and the move is the event `account_switched` with `from_account` the
+  lost account and reason `account_removed` or `account_inactive`, logged
+  and counted like every switch;
+- connections of one session that meet the loss together move it once, and
+  a move counts in the live load of the next selection;
+- with no account left (none permitted, or none that can be presented
+  now), the request is refused `403` `remote_proxy_no_account`, with a
+  message that names the lost account and what happened to it; a policy
+  that admits no account names its own cause
+  (`disjoint-repository-llm-policy`). The binding is kept, so the session
+  moves once an account is added back.
+
+A named session (step 1) is never moved: its refusal stays
+`remote_proxy_account_not_found` or `remote_proxy_account_inactive`. Nor is
+a session over any other refusal of its account (locked, unsupported, a
+held login's own failure): those keep their codes. A tunnel already open
+keeps the credential it was opened with until it closes; the next `CONNECT`
+moves the session. The device's relay needs no new session for any of
+this, so relays built before Q118 recover as soon as the proxy runs it.
+
 ## Affinity
 
 Serves: RAR-AREQ6.
@@ -318,6 +362,11 @@ reset). It then decides with `decide_rate_limit_action`:
   (`request_detoured`) and the session stays where it is; to an unhealthy
   one, the session is switched as above (`account_switched`, reason
   `account_unhealthy`);
+- an account removed from the pool or made inactive moves an unnamed session
+  as [§ A session whose account leaves the pool](#a-session-whose-account-leaves-the-pool)
+  says (`account_switched`, reason `account_removed` or `account_inactive`,
+  decision Q118), when the proxy next needs the account's credential, with
+  no fault from the provider;
 - a fault to a request sent on the account the session has since left (another
   connection switched it) is replayed at once on the session's current
   account, when that one is not limited and this request has not been sent
@@ -561,6 +610,13 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   way. An unhealthy account names no reset in the agent's last `429`
   (Q94): it is left out of the earliest release. A named session is never
   switched.
+- **Removed or inactive** (not a health state, decision Q118): an account
+  the operator removed from the pool, or that is not active, serves nothing
+  at all; an unnamed session bound to it is moved when its next `CONNECT`
+  resolves it, before anything reaches the provider
+  ([§ A session whose account leaves the pool](#a-session-whose-account-leaves-the-pool)).
+  An unhealthy account's `CONNECT` is still answered, and its session moves
+  at its first request, as above.
 
 ### The organization refusal
 
@@ -1122,3 +1178,32 @@ hi claude` started on an account `ah credentials status` showed at 100 %
   classifier fed the raw bytes missed the organization refusal on every
   production request. Decoding only for the decision, rather than stripping
   `Accept-Encoding` upstream, leaves the agent's traffic as it was.
+- **Q118. A session whose account leaves the pool moves to another
+  account.** _Resolved (2026-11-08, decided by the fleet's main-manager,
+  fleet issue
+  [2026-11-08 a session bound to a removed account is refused until its agent is relaunched](../issues/2026-11-08-a-session-bound-to-a-removed-account-is-refused-until-its-agent-is-relaunched.org)):_
+  when the account an unnamed session is bound to is removed from the proxy
+  host's registry (`remote_proxy_account_not_found`) or not active
+  (`remote_proxy_account_inactive`, including a credential another device
+  now holds), the proxy re-binds the session, wherever it resolves the
+  account (`CONNECT`, a connection whose session another switched, an auth
+  host), to the account a new unnamed session of the agent would get under
+  its policy without the lost one (a limited account allowed), and records
+  `account_switched` with reason `account_removed` or `account_inactive`.
+  With no account left it refuses `403` `remote_proxy_no_account`, naming
+  the lost account. A named session is never moved (step 1, Q37). The
+  device's relay passes on the proxy's refusal of its own capture-session
+  request, and spaces those requests 10 s apart, doubling after each
+  failure to at most 5 minutes
+  ([LLM-Request-Capture.md LRC-AREQ5](LLM-Request-Capture.md#lrc-areq5)).
+  Rationale: Q111 made these refusals final because retrying cannot change
+  them until an operator acts; removing the account _is_ the operator's act,
+  and an unnamed session was never tied to that account by anyone's choice,
+  so the refusal is final for the binding, not the session. Before Q118
+  every `CONNECT` of such a session was refused until its agent was
+  relaunched (777 refusals over 4 sessions on 3 devices in the incident),
+  because the unhealthy switch runs on a forwarded request and a removed
+  account never reaches one. Doing it on the proxy rather than by relay
+  re-registration covers relays already deployed, guest relays, held-login
+  sessions (whose relay would refuse a new session bound to a login of
+  another shape) and the in-tunnel and auth-host paths the relay cannot see.

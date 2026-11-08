@@ -525,9 +525,9 @@ struct Shared {
     second_ca: Option<ProxyCa>,
     settings: Settings,
     verifier: Arc<dyn DeviceTokenVerifier>,
-    credentials: Arc<dyn UpstreamCredentialSource>,
     capture_sessions: Arc<CaptureSessions>,
-    /// Account selection and runtime switching (`super::selection`).
+    /// Account selection and runtime switching (`super::selection`), and
+    /// the credential source they resolve accounts with.
     accounts: Arc<RemoteAccounts>,
     current: RwLock<Arc<Generation>>,
     /// Told the CA the listener serves (see
@@ -805,7 +805,6 @@ impl RemoteProxyServer {
                 second_ca,
                 settings,
                 verifier: config.verifier,
-                credentials: config.credentials,
                 capture_sessions,
                 accounts,
                 current: RwLock::new(Arc::new(generation)),
@@ -1397,7 +1396,7 @@ async fn connection_hooks(
         let session = bound_session(shared, device)?;
         return Ok(Arc::new(AuthHostHooks::new(
             session,
-            shared.credentials.clone(),
+            shared.accounts.clone(),
             device.identity.device_id.clone(),
             shared.settings.issuers.clone(),
         )));

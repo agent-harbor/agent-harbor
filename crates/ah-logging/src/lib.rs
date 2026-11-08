@@ -86,6 +86,10 @@ fn stderr_state() -> std::sync::MutexGuard<'static, StderrState> {
 /// library's message. When the last reservation ends, the kept notices are
 /// written, in order (specs/Logging-Guidelines.md § "A terminal another
 /// program draws on"). Records go to the log file as always.
+/// A process told to stop ends its reservation with
+/// [`StderrReservation::end_into_log_file`] instead, and one that a stop
+/// signal is about to end writes the kept notices with
+/// [`write_kept_notices_to_log_file`]: both send them to the log file.
 pub fn reserve_stderr() -> StderrReservation {
     stderr_state().reservations += 1;
     StderrReservation { _private: () }
@@ -117,6 +121,53 @@ impl Drop for StderrReservation {
     }
 }
 
+impl StderrReservation {
+    /// End this reservation because the process was told to stop (`SIGTERM`,
+    /// `SIGINT`, `SIGHUP`): the terminal is being shut down or interrupted,
+    /// so when this is the last reservation, the kept notices go to the log
+    /// file ([`write_kept_notices_to_log_file`]) rather than to stderr.
+    pub fn end_into_log_file(self) {
+        let last = {
+            let mut state = stderr_state();
+            state.reservations = state.reservations.saturating_sub(1);
+            state.reservations == 0
+        };
+        // Ended above; dropping it would end it a second time.
+        std::mem::forget(self);
+        if last {
+            write_kept_notices_to_log_file();
+        }
+    }
+}
+
+/// Write the notices kept while stderr is reserved to the log file now,
+/// whether or not a reservation is still held: for a process that a stop
+/// signal is about to end, whose reservation therefore never ends
+/// (specs/Logging-Guidelines.md  "A terminal another program draws on").
+///
+/// Each notice becomes one WARN record of target `ah_logging` in the log's
+/// own format, written synchronously like the panic record ([`record_panic`]),
+/// so that the process may end right after. A process without a log file
+/// writes them to stderr, as the end of the reservation would.
+pub fn write_kept_notices_to_log_file() {
+    let (deferred, omitted) = take_deferred_notices(&mut stderr_state());
+    if deferred.is_empty() && omitted == 0 {
+        return;
+    }
+    let Some(path) = CURRENT_LOG_FILE_PATH.get() else {
+        write_deferred_notices(deferred, omitted);
+        return;
+    };
+    let mut notices = deferred;
+    if omitted != 0 {
+        notices.push(dropped_notices_notice(omitted));
+    }
+    let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    write_record_now(path.clone(), move |format| {
+        notices.iter().map(|notice| notice_record(format, &timestamp, notice)).collect()
+    });
+}
+
 fn take_deferred_notices(state: &mut StderrState) -> (Vec<String>, usize) {
     (
         std::mem::take(&mut state.deferred),
@@ -129,10 +180,12 @@ fn write_deferred_notices(deferred: Vec<String>, omitted: usize) {
         write_stderr_line(&notice);
     }
     if omitted != 0 {
-        write_stderr_line(&format!(
-            "ah-logging: {omitted} more notices were dropped while stderr was reserved"
-        ));
+        write_stderr_line(&dropped_notices_notice(omitted));
     }
+}
+
+fn dropped_notices_notice(omitted: usize) -> String {
+    format!("ah-logging: {omitted} more notices were dropped while stderr was reserved")
 }
 
 /// Install the panic hook of a process that logs to a file: the panic is
@@ -1070,7 +1123,7 @@ pub mod test_utils {
 }
 
 /// The format and limits the process's file log was set up with, for
-/// [`record_panic`], which writes to it without the logging pipeline.
+/// [`write_record_now`], which writes to it without the logging pipeline.
 static CURRENT_LOG_FILE_SETUP: OnceLock<(LogFormat, file_logging::FileLoggingConfig)> =
     OnceLock::new();
 
@@ -1092,7 +1145,7 @@ const LOG_WRITER_THREAD: &str = "ah-log-writer";
 /// the process. It is written only when the process logs to a file; a
 /// process that logs to stderr has the standard library's message there. A
 /// panic on the log-writer thread itself is not recorded: that thread may
-/// hold the log's lock. The hook waits at most [`PANIC_RECORD_DEADLINE`] for
+/// hold the log's lock. The hook waits at most [`SYNC_RECORD_DEADLINE`] for
 /// the record, so a log locked by a stopped process does not keep this one
 /// from aborting. Every failure is ignored: a panic hook has nowhere to report
 /// one. A build that unwinds (development, tests) records every panic too,
@@ -1102,16 +1155,12 @@ pub fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
     let thread_name = thread.name().unwrap_or("unnamed");
     // The log writer may hold the log's lock; a panic on the helper below
     // would only start another.
-    if thread_name == LOG_WRITER_THREAD || thread_name == PANIC_RECORD_THREAD {
+    if thread_name == LOG_WRITER_THREAD || thread_name == SYNC_RECORD_THREAD {
         return;
     }
     let Some(path) = CURRENT_LOG_FILE_PATH.get() else {
         return;
     };
-    let (format, config) = CURRENT_LOG_FILE_SETUP.get().cloned().unwrap_or((
-        LogFormat::Plaintext,
-        file_logging::FileLoggingConfig::default(),
-    ));
     let payload = info.payload();
     let message = payload
         .downcast_ref::<String>()
@@ -1132,34 +1181,68 @@ pub fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
     let timestamp = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
     let (message, location, thread_name) = (message.to_string(), location, thread_name.to_string());
     let pid = std::process::id();
-    let path = path.clone();
-    // Written by a helper thread the hook waits for a bounded time: the log is
-    // shared with other processes, and one stopped while it holds the log's
-    // lock must not keep this process from aborting. The scrubbing runs there
-    // too, so a scrubber that cannot finish on this thread (its patterns
-    // being built when the panic struck) holds up only the helper.
+    write_record_now(path.clone(), move |format| {
+        panic_record(format, &timestamp, &message, &location, &thread_name, pid)
+    });
+}
+
+/// Write the records `records` builds, in the log's format, to the log file
+/// at `path` before returning, waiting at most [`SYNC_RECORD_DEADLINE`]; for
+/// a process that may end right after ([`record_panic`],
+/// [`write_kept_notices_to_log_file`]). Every failure is ignored.
+///
+/// Written by a helper thread waited for a bounded time: the log is shared
+/// with other processes, and one stopped while it holds the log's lock must
+/// not keep this one from ending. `records` runs there too, so a scrubber
+/// that cannot finish on this thread (its patterns being built when a panic
+/// struck) holds up only the helper.
+fn write_record_now(path: PathBuf, records: impl FnOnce(LogFormat) -> String + Send + 'static) {
+    let (format, config) = CURRENT_LOG_FILE_SETUP.get().cloned().unwrap_or((
+        LogFormat::Plaintext,
+        file_logging::FileLoggingConfig::default(),
+    ));
     let (done, finished) = std::sync::mpsc::channel();
     let helper =
-        std::thread::Builder::new()
-            .name(PANIC_RECORD_THREAD.to_string())
-            .spawn(move || {
-                let record =
-                    panic_record(format, &timestamp, &message, &location, &thread_name, pid);
-                if let Ok(mut writer) = file_logging::SecureFileWriter::new(&path, config, format) {
-                    let _ = std::io::Write::write_all(&mut writer, record.as_bytes());
-                }
-                let _ = done.send(());
-            });
+        std::thread::Builder::new().name(SYNC_RECORD_THREAD.to_string()).spawn(move || {
+            let records = records(format);
+            if let Ok(mut writer) = file_logging::SecureFileWriter::new(&path, config, format) {
+                let _ = std::io::Write::write_all(&mut writer, records.as_bytes());
+            }
+            let _ = done.send(());
+        });
     if helper.is_ok() {
-        let _ = finished.recv_timeout(PANIC_RECORD_DEADLINE);
+        let _ = finished.recv_timeout(SYNC_RECORD_DEADLINE);
     }
 }
 
-/// How long a panic hook waits for its record to be written ([`record_panic`]).
-const PANIC_RECORD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long [`write_record_now`] waits for its records to be written.
+const SYNC_RECORD_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// The thread [`record_panic`] writes its record from.
-const PANIC_RECORD_THREAD: &str = "ah-panic-record";
+/// The thread [`write_record_now`] writes from.
+const SYNC_RECORD_THREAD: &str = "ah-log-sync-record";
+
+/// One of ah-logging's own notices as a WARN record of target `ah_logging`,
+/// in the log's own format, scrubbed of secrets like every record.
+fn notice_record(format: LogFormat, timestamp: &str, notice: &str) -> String {
+    let notice = ah_rest_api_contract::redaction::redact_secret_tokens(notice);
+    match format {
+        LogFormat::Plaintext => {
+            let notice = notice.escape_debug();
+            format!("{timestamp}  WARN ah_logging: {notice}\n")
+        }
+        LogFormat::Json => {
+            let mut line = serde_json::json!({
+                "timestamp": timestamp,
+                "level": "WARN",
+                "target": "ah_logging",
+                "fields": { "message": notice },
+            })
+            .to_string();
+            line.push('\n');
+            line
+        }
+    }
+}
 
 /// One panic record in the log's own format: a line like the plaintext
 /// formatter's, or one JSON object like the JSON formatter's. The message and

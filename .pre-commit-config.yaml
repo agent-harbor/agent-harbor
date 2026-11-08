@@ -678,6 +678,23 @@ repos:
         require_serial: true
         types: [file]
 
+      # A rebase or pull that moves the `platform` pin leaves the checkout at
+      # the old commit unless submodule.recurse is set (the hook installer
+      # sets it). clippy-workspace then lints the old platform sources, lints
+      # the whole workspace and records nothing, and prek shows none of that
+      # on a passing push. This hook says so, with the command that fixes it,
+      # and never fails the push: `verbose` is what makes a passing hook's
+      # warning visible. It runs before clippy-workspace, so the warning
+      # comes before the long lint.
+      - id: submodule-checkout-current
+        name: warn when a submodule is not checked out at the commit HEAD pins
+        entry: python3 scripts/hooks/clippy-push-gate.py warn-stale-submodules
+        language: system
+        always_run: true
+        pass_filenames: false
+        verbose: true
+        stages: [pre-push]
+
       - id: clippy-workspace
         name: clippy (whole workspace)
         entry: *clippy-entry
