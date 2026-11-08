@@ -372,8 +372,15 @@ relay, the limit recorder), at the wrapper's own filter
 `info,llm_api_proxy=debug`. The file ignores an inherited `RUST_LOG`: under a
 recorder that is `error`, the quiet default the recorder gives its child for
 the terminal (`ah_recorder::pty::apply_recorded_child_logging_defaults`), not a
-choice for the file. A launch that logs to its stdout or stderr still follows
-`RUST_LOG`.
+choice for the file. The file's filter is set instead by `AH_LLM_API_PROXY_LOG`,
+which the wrapper inherits like any variable of its caller's: an `EnvFilter`
+directive string in `RUST_LOG`'s syntax (`trace`,
+`info,llm_api_proxy=trace`) that replaces the default. An empty value is the
+same as none. A value that does not parse leaves the default in force, and the
+log file's first records include a warning naming the variable, the value and
+the parse error. Whatever the filter, the credential-bearing targets stay
+capped. A launch that logs to its stdout or stderr still follows `RUST_LOG`
+and ignores `AH_LLM_API_PROXY_LOG`.
 
 While the agent runs, nothing of the wrapper's reaches stderr either. It
 reserves its stderr from the agent's start to its exit
@@ -394,8 +401,9 @@ Without `--inherit-child-stdio` the agent's output goes to the launch
 directory, and the wrapper keeps logging to its own stdout (stderr for the
 relay), which is its caller's; the `[llm-api-proxy]` status lines a launch
 prints are suppressed with `--inherit-child-stdio`.
-(`a_launch_sharing_the_agents_terminal_logs_to_a_file` and
-`the_file_log_filter_ignores_an_inherited_rust_log` in `llm-api-proxy`;
+(`a_launch_sharing_the_agents_terminal_logs_to_a_file`,
+`the_file_log_filter_ignores_an_inherited_rust_log` and
+`the_file_log_filter_follows_ah_llm_api_proxy_log` in `llm-api-proxy`;
 `ah-logging/tests/stderr_reservation.rs`;
 `capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal`
 in `ah-cli/tests/recorder_terminal_input_e2e.rs`, which makes the wrapper

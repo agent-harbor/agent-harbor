@@ -2244,24 +2244,50 @@ impl LogDestination {
     }
 }
 
-/// The wrapper's own filter when `RUST_LOG` names none.
+/// The variable that sets the log file's filter: an `EnvFilter` directive
+/// string, as `RUST_LOG` takes, in place of [`DEFAULT_LOG_FILTER`].
+const PROXY_LOG_ENV: &str = "AH_LLM_API_PROXY_LOG";
+
+/// The wrapper's own filter when `RUST_LOG` (on stdout or stderr) or
+/// `AH_LLM_API_PROXY_LOG` (in a log file) names none.
 const DEFAULT_LOG_FILTER: &str = "info,llm_api_proxy=debug";
 
-/// The log filter for `destination`. A log on stdout or stderr follows
-/// `RUST_LOG` (`rust_log`) when it parses, else [`DEFAULT_LOG_FILTER`]. A log
-/// file always uses [`DEFAULT_LOG_FILTER`]: a launch logs to a file because
-/// its stdio is the agent's terminal, and the `RUST_LOG` it inherits there is
-/// the recorder's quiet default for that terminal (`error`,
+/// The log filter for `destination`, and a note for the log when a filter it
+/// was given does not parse. A log on stdout or stderr follows `RUST_LOG`
+/// (`rust_log`) when it parses, else [`DEFAULT_LOG_FILTER`]. A log file
+/// ignores `RUST_LOG`: a launch logs to a file because its stdio is the
+/// agent's terminal, and the `RUST_LOG` it inherits there is the recorder's
+/// quiet default for that terminal (`error`,
 /// `ah_recorder::pty::apply_recorded_child_logging_defaults`), not a choice
-/// for the file. Either way the credential-bearing targets are capped.
-fn log_filter(destination: &LogDestination, rust_log: Option<&str>) -> EnvFilter {
-    let inherited = match destination {
-        LogDestination::File(_) => None,
+/// for the file. Its filter is `AH_LLM_API_PROXY_LOG` (`proxy_log`) instead,
+/// when set and not empty; one that does not parse leaves
+/// [`DEFAULT_LOG_FILTER`] and is noted. Either way the credential-bearing
+/// targets are capped.
+fn log_filter(
+    destination: &LogDestination,
+    rust_log: Option<&str>,
+    proxy_log: Option<&str>,
+) -> (EnvFilter, Option<String>) {
+    let mut note = None;
+    let chosen = match destination {
+        LogDestination::File(_) => match proxy_log.filter(|directives| !directives.is_empty()) {
+            None => None,
+            Some(directives) => match EnvFilter::try_new(directives) {
+                Ok(filter) => Some(filter),
+                Err(error) => {
+                    note = Some(format!(
+                        "{PROXY_LOG_ENV}={directives:?} is not a log filter ({error}); this \
+                         log keeps the default filter {DEFAULT_LOG_FILTER}"
+                    ));
+                    None
+                }
+            },
+        },
         LogDestination::Stdout | LogDestination::Stderr => {
             rust_log.and_then(|directives| EnvFilter::try_new(directives).ok())
         }
     };
-    let mut env_filter = inherited.unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER));
+    let mut env_filter = chosen.unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER));
     // The directives are constants checked by
     // `credential_bearing_log_targets_parse`; a failed parse is impossible.
     for directive in CREDENTIAL_BEARING_LOG_TARGETS {
@@ -2269,7 +2295,7 @@ fn log_filter(destination: &LogDestination, rust_log: Option<&str>) -> EnvFilter
             env_filter = env_filter.add_directive(directive);
         }
     }
-    env_filter
+    (env_filter, note)
 }
 
 /// Install the log subscriber at `destination`. Every record passes
@@ -2281,7 +2307,11 @@ fn log_filter(destination: &LogDestination, rust_log: Option<&str>) -> EnvFilter
 /// line written to stderr, before the agent starts. A process that logs to a
 /// file also records its panics there (`ah_logging::install_panic_hook`).
 fn init_tracing(destination: LogDestination) -> Option<ah_logging::LoggingGuard> {
-    let env_filter = log_filter(&destination, std::env::var("RUST_LOG").ok().as_deref());
+    let (env_filter, note) = log_filter(
+        &destination,
+        std::env::var("RUST_LOG").ok().as_deref(),
+        std::env::var(PROXY_LOG_ENV).ok().as_deref(),
+    );
 
     match destination {
         LogDestination::File(path) => {
@@ -2293,6 +2323,9 @@ fn init_tracing(destination: LogDestination) -> Option<ah_logging::LoggingGuard>
             ) {
                 Ok(guard) => {
                     ah_logging::install_panic_hook();
+                    if let Some(note) = note {
+                        tracing::warn!("{note}");
+                    }
                     Some(guard)
                 }
                 Err(error) => {
@@ -12296,9 +12329,6 @@ timeline:
         );
     }
 
-    /// `serve-remote` requires its listener options, and `serve-remote
-    /// rotate-ca` needs only the state directory and public names (and
-    /// refuses listener options).
     /// A launch that logs to a file uses the wrapper's own filter, whatever
     /// `RUST_LOG` it inherited (under a recorder, `error`); a log on stdout or
     /// stderr follows `RUST_LOG`.
@@ -12306,17 +12336,66 @@ timeline:
     fn the_file_log_filter_ignores_an_inherited_rust_log() {
         use super::{LogDestination, log_filter};
         let file = LogDestination::File(PathBuf::from("/var/log/ah/session.log"));
-        let to_file = log_filter(&file, Some("error")).to_string();
+        let to_file = log_filter(&file, Some("error"), None).0.to_string();
         assert!(to_file.contains("llm_api_proxy=debug"), "{to_file}");
         assert!(
             !to_file.split(',').any(|directive| directive == "error"),
             "{to_file}"
         );
         for terminal in [LogDestination::Stdout, LogDestination::Stderr] {
-            let filter = log_filter(&terminal, Some("error")).to_string();
+            let filter = log_filter(&terminal, Some("error"), None).0.to_string();
             assert!(!filter.contains("llm_api_proxy=debug"), "{filter}");
-            let unset = log_filter(&terminal, None).to_string();
+            let unset = log_filter(&terminal, None, None).0.to_string();
             assert!(unset.contains("llm_api_proxy=debug"), "{unset}");
+        }
+    }
+
+    /// `AH_LLM_API_PROXY_LOG` sets the log file's filter in place of the
+    /// default, whatever `RUST_LOG` says, and keeps the credential-bearing
+    /// caps. An empty value is unset; one that does not parse leaves the
+    /// default and a note for the log file that names it. A log on stdout or
+    /// stderr follows `RUST_LOG` and ignores it.
+    #[test]
+    fn the_file_log_filter_follows_ah_llm_api_proxy_log() {
+        use super::{LogDestination, log_filter};
+        let file = LogDestination::File(PathBuf::from("/var/log/ah/session.log"));
+
+        let (raised, note) = log_filter(&file, Some("error"), Some("trace"));
+        let raised = raised.to_string();
+        assert!(
+            raised.split(',').any(|directive| directive == "trace"),
+            "{raised}"
+        );
+        assert!(!raised.contains("llm_api_proxy=debug"), "{raised}");
+        assert!(
+            raised.contains("tungstenite::handshake::client=debug"),
+            "the credential-bearing caps stay: {raised}"
+        );
+        assert_eq!(note, None);
+
+        let (empty, note) = log_filter(&file, None, Some(""));
+        assert!(empty.to_string().contains("llm_api_proxy=debug"));
+        assert_eq!(note, None, "an empty value is unset");
+
+        let (fallback, note) = log_filter(&file, None, Some("llm_api_proxy=verbose"));
+        assert!(
+            fallback.to_string().contains("llm_api_proxy=debug"),
+            "an invalid value leaves the default: {fallback}"
+        );
+        let note = note.expect("an invalid value is noted");
+        assert!(
+            note.contains("AH_LLM_API_PROXY_LOG") && note.contains("llm_api_proxy=verbose"),
+            "{note}"
+        );
+
+        for terminal in [LogDestination::Stdout, LogDestination::Stderr] {
+            let (filter, note) = log_filter(&terminal, Some("error"), Some("trace"));
+            let filter = filter.to_string();
+            assert!(
+                !filter.split(',').any(|directive| directive == "trace"),
+                "{filter}"
+            );
+            assert_eq!(note, None);
         }
     }
 
@@ -12345,6 +12424,9 @@ timeline:
         }
     }
 
+    /// `serve-remote` requires its listener options, and `serve-remote
+    /// rotate-ca` needs only the state directory and public names (and
+    /// refuses listener options).
     #[test]
     fn serve_remote_cli_parses_the_token_verifier_choice() {
         let base = [
