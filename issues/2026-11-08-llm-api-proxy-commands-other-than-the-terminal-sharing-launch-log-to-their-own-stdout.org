@@ -40,3 +40,26 @@
   it (=serve-remote=, =proxy= run by hand) unless a file is named. Decide the
   ANSI question for =ah= and the proxy together (=with_ansi(false)= on file
   layers in =ah_logging::init_with_filter_and_writer=).
+
+* Resolution (implemented, awaiting review)
+
+  Decision F. Every =llm-api-proxy= command takes =ah_logging::CliLoggingArgs=
+  (=--log-file=, =--log-dir=, =--log-level=, =--log-format=), flattened on
+  =Cli= and made global so the flags may follow the subcommand. Where a command
+  logs (=LogDestination::resolve=): a file named by =--log-file= / =--log-dir=,
+  for every command and winning over =AH_LOG_FILE=; else =AH_LOG_FILE=, only
+  for the commands =ah= starts (=LogDestination::started_by_ah=, an explicit
+  allowlist: =raw-tls-mitm-launch --inherit-child-stdio=, spawned by
+  =ah-cli= =agent_launchers::wrap_command_with_transparent_request_capture_backend=,
+  =CollectionCapturePlan::wrapper_args= and =agent::remote_llm_proxy::wrap_in_relay=);
+  else the standard file for the terminal-sharing launch; else stdout (the relay
+  without inherited stdio: stderr). The suggested direction's "let
+  =AH_LOG_FILE= select a file for every command" was not taken: an agent's
+  shell inherits =ah='s =AH_LOG_FILE=, and a =proxy= run there by hand must not
+  log into =ah='s file. =--log-level= sets the filter and wins over the
+  destination's variable (=AH_LLM_API_PROXY_LOG= for a file, =RUST_LOG= for a
+  terminal), which replaces the default filter only without the flag
+  (Logging-Guidelines.md § Environment Variable Integration: the CLI takes
+  precedence over =RUST_LOG=). ANSI codes in file logs are unchanged.
+  Specs: LLM-Request-Capture.md § "The wrapper's own log",
+  Logging-Guidelines.md § "=AH_LOG_FILE= in a helper =ah= starts".
