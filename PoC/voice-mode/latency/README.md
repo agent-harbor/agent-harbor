@@ -134,8 +134,18 @@ VMP-M2 baseline taken there for comparisons. In this mode:
   rule, and print a `NOTE` with the attempts that rule set aside only for
   gpu-server-002's load (33: 15 in the baseline, 18 in VMP-M3; the other 11
   were for a talker still recovering from an out-of-memory, which the
-  current rule rejects too). Whether those should have counted is the
-  plan's item (f), open;
+  current rule rejects too). The operator accepted that they were run
+  again, and the replacement of the STT prompt bench's first run (Q6,
+  decided 2026-11-08 by Zahary Karadjov); the `NOTE` keeps the count as the
+  record of what the earlier rule set aside;
+- in a comparison (`check_results.py --baseline`) the leading silence must
+  be shorter than the baseline's by its median over the cases and in a
+  strict majority of them (`check_results.judge_shorter`; the operator's
+  answer to Q4, decided 2026-11-08 by Zahary Karadjov), not in every case
+  as on m4: on m1-mini the measure includes the loaded desktop's playback
+  path. Each case that is not shorter is printed as an `OUTLIER` line with
+  its baseline and current medians, and recorded with its cause in the
+  section on the run; on m4 every case must still be shorter;
 - in the turn-end bench a disagreement between the two runs of a
   configuration counts only when a measured event-loop stall explains it
   (the operator's answer to Q1, decided 2026-11-07 by Zahary Karadjov;
@@ -170,7 +180,8 @@ Status of the m1-mini runs (2026-11-08): all measured except the VMP-M5
 brain bench. The turn-end bench: "Turn end on m1-mini" below; its check
 passes under Q1. The m1-mini
 VMP-M2 baseline and the VMP-M3 rerun, which alternate the two talker
-deploys repeat by repeat (A/B), are complete (5 of 5 repeats each): "Talker
+deploys repeat by repeat (A/B), are complete (5 of 5 repeats each), and
+the comparison's check passes under Q4 with one outlier recorded: "Talker
 reply on m1-mini (VMP-M3)" below. The STT prompt rerun: "STT prompt on
 m1-mini" below. The VMP-M5 brain bench was not run there: the operator
 allowed its Claude Code sessions on m1-mini (Q3), but driven over ssh
@@ -527,10 +538,15 @@ tables are in the two exports.
 
 - The change is the talker's: the stages before response.created are equal
   (paired medians 0.000-0.002 s), and the gain is in the two talker stages.
-- The check fails on one case, `incremental/incremental/question`: its
+- The check passes (exit 0) under the m1-mini median-and-majority rule
+  (Q4, decided 2026-11-08 by Zahary Karadjov): the median leading silence
+  over the cases fell 0.31 → 0.15 s, shorter in 35 of 36 cases (and end of
+  speech → first audible 1.78 → 1.45 s, shorter in 34). Under the
+  every-case rule it failed (exit 1) on its one outlier, which it now
+  prints beside the result: `incremental/incremental/question`, whose
   leading silence is 0.16 s on the VMP-M2 talker and 0.20 s on the VMP-M3
-  one. The talker trimmed 0.205-0.215 s in each of its 5 runs; what varies
-  is m1-mini's playback side (per run 0.12-0.46 s against 0.06-0.29 s). Its
+  one (+0.04 s). Its cause: the talker trimmed 0.205-0.215 s in each of
+  its 5 runs, so what varies is m1-mini's playback side (per run 0.12-0.46 s against 0.06-0.29 s). Its
   end of speech → first audible is still 0.25 s shorter (1.52 → 1.27 s).
   The leading silence measured here includes the loaded desktop's playback
   path: 0.15 s median after the trim, against 0.07-0.08 s on m4.
@@ -552,7 +568,8 @@ CI jobs held it at load 30-140, longest during VMP-M3's repeat 5 (its last
 gpu-server-002's load). These runs kept gpu-server-002's limit; the operator
 has since dropped it in m1-mini mode (Q2, decided 2026-11-07 by Zahary
 Karadjov), under which the 33 attempts rejected for its load alone would
-have counted. Whether they should count now is the plan's item (f), open.
+have counted. The operator accepted that they were run again (Q6, decided
+2026-11-08 by Zahary Karadjov).
 
 ## Brain: first useful event (VMP-M5)
 
@@ -730,8 +747,8 @@ python3 check_stt_prompt_results.py results/2026-11-05-m1-mini-stt-prompt.json -
   outright. It was replaced by the run above, not reported beside it: the
   second run wrote its export over the first one's, so the first run's
   per-request latencies were not kept (its console log keeps the loads and
-  the WER). Whether that replacement is allowed under "discard only runs
-  that fail outright" awaits the operator (plan, next steps, item (f)).
+  the WER). The operator accepted the replacement (Q6, decided 2026-11-08
+  by Zahary Karadjov; plan, next steps, item (f)).
 
 ## Context limit (VMP-M6a, 2026-11-03)
 
