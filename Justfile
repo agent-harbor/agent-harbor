@@ -6725,6 +6725,56 @@ test-tpwi-m29-c2: clean-ci-skipped-tests
     "{{root-dir}}/scripts/run-test-suite.sh" "{{root-dir}}/scripts/with-ephemeral-postgres.sh" -- "{{root-dir}}/scripts/rust-test-binary-env.sh" bash -c 'CI_SKIP_TRACKER_WORKSPACE_ROOT="{{root-dir}}" {{CARGO_DEBUG_ENV}} cargo nextest run -p acp-client-runs-scenario --test scenario_session_through_the_real_relay_m29 --profile single'
 
 # ----------------------------------------------------------------------------
+# TPWI M29 C3: the embed SDK on our own origin
+# ----------------------------------------------------------------------------
+# The only Phase C row that is not a Rust harness run: its subject is the
+# browser. `@agent-harbor/embed` and `@agent-harbor/embed-protocol` are loaded
+# from their SHIPPED `dist/` into a real Chromium, in a page served over TLS
+# from `https://ide.codetracer.test`, and every vector in
+# `js-libs/embed-protocol/src/generated/manifest-vectors.ts` is run through the
+# manifest parser IN THE PAGE. The page is handed `{ id, input }` only; the
+# expected outcomes stay on the Node side.
+#
+# Three things this recipe does that `yarn ... run test` would not:
+#
+#  - it BUILDS both packages first, in dependency order. `embed` resolves
+#    `embed-protocol` through its `dist/`, and the test refuses a `dist/` older
+#    than its own `src/` — the row's subject is the *shipped* parser, so a stale
+#    emit would make the whole measurement be about the wrong bytes. This is
+#    `js-libs-embed-check`'s build order and the reason it exists.
+#  - it selects the row through its own vitest configuration. The file is
+#    excluded from the package's default `vitest run`, because it needs a
+#    browser and the installed dev certificate, and `just js-libs-embed-check`
+#    has to stay runnable without either. Excluded rather than self-skipping: a
+#    test that skips when a precondition is missing reports `ok` and exits 0.
+#  - it invokes vitest through `yarn … exec` rather than adding a
+#    `package.json` script. `nix/webui-csr.nix` fingerprints EVERY workspace
+#    member's `package.json` in full — `scripts` included, because the hash is
+#    over the file text rather than over its dependency fields — so a script
+#    entry here moves `dependencyManifestFingerprint` and every Nix build that
+#    reaches the WebUI (`nix build .#ah` among them) then fails at evaluation
+#    until `just repin-webui-deps` runs. A test entry point is not worth a
+#    dependency repin, so the invocation lives in this recipe instead.
+#  - nothing here supplies a certificate. The test reads
+#    `/etc/mcl-dev-certs/codetracer.test/{fullchain.pem,key.pem}` and
+#    `/etc/mcl-dev-certs/root-ca.crt` from those literal paths, per
+#    `metacraft-dev-guidelines/policies/environment-domains-and-dev-certificates.md`
+#    §5 — no CA of its own, no path from the environment. A missing leaf FAILS
+#    the run and names the path; it never skips. That is M29 unit A2's
+#    deliverable, and A2 is infra's work, not this repository's.
+#
+# No resolution change is needed and none is wanted: the hostname is mapped per
+# connection, with Chromium's `--host-resolver-rules` and with SNI on the Node
+# client, exactly as the M29 plan's A2 records for this lane.
+test-tpwi-m29-c3:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    cd "{{root-dir}}"
+    yarn workspace @agent-harbor/embed-protocol run build
+    yarn workspace @agent-harbor/embed run build
+    yarn workspace @agent-harbor/embed-protocol exec vitest run --config vitest.tpwi-m29-c3.config.ts
+
+# ----------------------------------------------------------------------------
 # Edition-split CI: durable-HA *_pg tests against a REAL Postgres
 # ----------------------------------------------------------------------------
 # Audit-gap G6: no CI job used to provision Postgres, so the large `*_pg` test
