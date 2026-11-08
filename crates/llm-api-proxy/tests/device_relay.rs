@@ -1607,9 +1607,8 @@ async fn device_relay_passes_a_stop_on_to_the_agent_and_exits_with_its_code() {
     // The agent is running and has its trap set.
     let deadline = std::time::Instant::now() + RELAY_DEADLINE;
     let agent_pid: libc::pid_t = loop {
-        if let Some(pid) = std::fs::read_to_string(&ready)
-            .ok()
-            .and_then(|text| text.trim().parse().ok())
+        if let Some(pid) =
+            std::fs::read_to_string(&ready).ok().and_then(|text| text.trim().parse().ok())
         {
             break pid;
         }
