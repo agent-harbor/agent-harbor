@@ -883,9 +883,14 @@ impl RelayInner {
             return gate.refusal.clone().map_or(Reopened::Stands, Reopened::Refused);
         }
         let backoff = replay.backoff;
+        // The gate counts the next wait from `sent_at`; the record carries
+        // the same instant on the wall clock (`sent`), since the line's
+        // `time` is written only once the proxy has answered.
         let sent_at = tokio::time::Instant::now();
+        let sent = chrono::Utc::now();
         let mut record = super::relay_log::CaptureSessionReopen {
             target: self.proxy_authority.clone(),
+            sent,
             status: 0,
             trigger_code: code.to_string(),
             previous_capture_session_id: refused.capture_session_id.clone(),
