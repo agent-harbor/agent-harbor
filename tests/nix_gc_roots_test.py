@@ -83,7 +83,21 @@ while :; do
 done
 echo "$output" >>"$AH_TEST_RECORD"
 # The collection the release run met: after the build returned, before the copy.
-"$AH_TEST_NIX_STORE" --delete "$output" >/dev/null 2>&1 || true
+# A caller that rooted its output has this refused. When it is NOT refused the
+# caller's root did not hold, and the only symptom the caller can report is a
+# missing file several steps later ("Missing executable .../bin/ah"), which says
+# nothing about why. So say it here, where the state still exists.
+if "$AH_TEST_NIX_STORE" --delete "$output" >/dev/null 2>&1; then
+  {
+    echo "stub: --delete SUCCEEDED on $output -- the caller's root did not hold"
+    echo "stub: AH_NIX_GC_ROOTS_DIR=${AH_NIX_GC_ROOTS_DIR:-<unset>}"
+    if [[ -n "${AH_NIX_GC_ROOTS_DIR:-}" && -d "${AH_NIX_GC_ROOTS_DIR}" ]]; then
+      ls -l "${AH_NIX_GC_ROOTS_DIR}" 2>&1 | sed 's/^/stub:   /'
+    else
+      echo "stub:   (no roots directory: ah_nix_gc_roots_begin not run, or not inherited)"
+    fi
+  } >&2
+fi
 echo "$output"
 """
 
