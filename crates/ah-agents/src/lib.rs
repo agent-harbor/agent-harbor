@@ -423,10 +423,10 @@ pub use message_detector_integration::{
 
 // Re-export session watcher types
 pub use session_watchers::{
-    ClaudeCodeSessionWatcher, CodexSessionWatcher, CopilotSessionWatcher, GooseSessionWatcher,
-    IncrementalJsonlParser, SessionEntryType, SessionFileEvent, SessionFileWatcher,
-    SessionWatcherError, SessionWatcherResult, WatchStart, content_hash, create_watcher_for_path,
-    infer_agent_type_from_path,
+    ClaudeCodeSessionWatcher, ClaudeReportedModel, CodexSessionWatcher, CopilotSessionWatcher,
+    GooseSessionWatcher, IncrementalJsonlParser, SessionEntryType, SessionFileEvent,
+    SessionFileWatcher, SessionWatcherError, SessionWatcherResult, WatchStart, content_hash,
+    create_watcher_for_path, infer_agent_type_from_path,
 };
 
 // Re-export recorder-side native session-file ingestion helpers (FM1).

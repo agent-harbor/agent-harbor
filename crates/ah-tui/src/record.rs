@@ -1111,6 +1111,35 @@ fn write_session_metadata_event(session: &RecordingSession, args: &RecordArgs) -
     Ok(())
 }
 
+/// What reads the model a native session's transcript reports, for a launch
+/// that named none: only a Claude Code session's has one
+/// ([`ah_agents::ClaudeReportedModel`]). A launch that named its model keeps
+/// it; the `default` stand-in names none.
+fn agent_reported_model_reader(
+    launch_model: Option<&str>,
+    agent: Option<&ah_core::observed_events::AgentType>,
+) -> Option<ah_agents::ClaudeReportedModel> {
+    let launch_named_one =
+        launch_model.and_then(ah_rest_api_contract::reported_agent_detail).is_some();
+    (!launch_named_one && agent == Some(&ah_core::observed_events::AgentType::ClaudeCode))
+        .then(ah_agents::ClaudeReportedModel::default)
+}
+
+/// The `model_selected` event (the one ACP sessions emit for an acknowledged
+/// selection) for the model a native session's transcript reports. The
+/// daemon keeps it as the session's model and registers the session again
+/// with the servers it is owed to (`specs/Auto-Daemonization.md` § AHR
+/// streaming upstream, step 0).
+fn agent_reported_model_event(session_id: Option<&str>, model: &str) -> SessionEvent {
+    SessionEvent::orchestration(
+        "model_selected".to_owned(),
+        session_id.map(str::to_owned),
+        Some("Agent reported its model in its session transcript".to_owned()),
+        Some(serde_json::json!({ "model": model }).to_string()),
+        recorder_event_timestamp(),
+    )
+}
+
 // ── FM1: Recorder → EventFusionBuffer session-event wiring ─────────────────────
 //
 // `ah agent record` owns the recorded agent's PTY child, so it is the correct
@@ -1772,6 +1801,32 @@ async fn feed_direct_session_file_event(
     }
 }
 
+/// Record and send the `model_selected` event for the model `event` reports,
+/// when `reader` reads a new one from it ([`agent_reported_model_reader`]).
+async fn report_agent_model(
+    session: &RecordingSession,
+    client: &mut impl SessionEventSink,
+    event_idx: &mut u32,
+    reader: Option<&mut ah_agents::ClaudeReportedModel>,
+    session_id: Option<&str>,
+    event: &ah_agents::SessionFileEvent,
+) {
+    let Some(model) = reader.and_then(|reader| reader.observe(event)) else {
+        return;
+    };
+    info!(%model, "Native session transcript reports the session's model");
+    let selected = agent_reported_model_event(session_id, &model);
+    if let Err(error) =
+        write_session_event_record(session, &selected, *event_idx, EVENT_TAG_SESSION_INFO)
+    {
+        warn!(%error, "Failed to record the agent's reported model");
+    }
+    *event_idx = event_idx.saturating_add(1);
+    if let Err(error) = send_sse_event(client, selected).await {
+        warn!(%error, "Failed to forward the agent's reported model");
+    }
+}
+
 #[cfg(test)]
 mod session_metadata_tests {
     use super::{
@@ -1784,6 +1839,28 @@ mod session_metadata_tests {
     use clap::Parser;
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    /// Only a Claude Code launch that named no model (or the `default`
+    /// stand-in) reads its model from the transcript; one that named a model
+    /// keeps it, and an agent without a transcript model reads none.
+    #[test]
+    fn only_a_claude_launch_without_a_model_reads_the_transcript_model() {
+        use ah_core::observed_events::AgentType;
+        let claude = Some(&AgentType::ClaudeCode);
+        assert!(super::agent_reported_model_reader(None, claude).is_some());
+        assert!(super::agent_reported_model_reader(Some("default"), claude).is_some());
+        assert!(super::agent_reported_model_reader(Some("fable"), claude).is_none());
+        assert!(super::agent_reported_model_reader(None, Some(&AgentType::Codex)).is_none());
+        assert!(super::agent_reported_model_reader(None, None).is_none());
+        let event = super::agent_reported_model_event(Some("s-1"), "claude-test-model");
+        let SessionEvent::Orchestration(event) = event else {
+            panic!("an orchestration event");
+        };
+        assert_eq!(event.kind, b"model_selected");
+        let payload: serde_json::Value =
+            serde_json::from_slice(event.payload.as_deref().unwrap()).unwrap();
+        assert_eq!(payload["model"], "claude-test-model");
+    }
 
     pub(super) fn write_test_log(test_name: &str, contents: &str) -> PathBuf {
         let now = SystemTime::now()
@@ -10000,6 +10077,12 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         .as_deref()
         .and_then(|value| value.parse::<AgentSoftware>().ok())
         .and_then(agent_software_to_watcher_agent_type);
+    // The model the agent's transcript reports, for a launch that named none.
+    let reported_model_reader = agent_reported_model_reader(
+        args.agent_model.as_deref(),
+        recorder_watcher_agent_type.as_ref(),
+    );
+    let reported_model_session_id = args.session_id.clone();
     let remote_command_socket = remote_command_exec_socket();
     let session_watcher_active = remote_command_socket.is_none()
         && !args.no_monitoring
@@ -10463,6 +10546,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                     let mut settle = (structured_agent_type
                         == ah_core::observed_events::AgentType::Codex)
                         .then(NativeTurnSettle::default);
+                    let mut reported_model = reported_model_reader;
                     let mut tick = tokio::time::interval(Duration::from_millis(250));
                     loop {
                         let ev = tokio::select! {
@@ -10533,6 +10617,24 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                             .await
                             {
                                 warn!(%error, "Failed to forward native turn resume");
+                            }
+                        }
+                        if let Some(model) =
+                            reported_model.as_mut().and_then(|reader| reader.observe(&ev))
+                        {
+                            info!(%model, "Native session transcript reports the session's model");
+                            if let Err(error) = forward_passthrough_session_event(
+                                &feed_tx,
+                                structured_event_tx.as_ref(),
+                                agent_reported_model_event(
+                                    reported_model_session_id.as_deref(),
+                                    &model,
+                                ),
+                                EVENT_TAG_SESSION_INFO,
+                            )
+                            .await
+                            {
+                                warn!(%error, "Failed to forward the agent's reported model");
                             }
                         }
                         let Some((event, tag, tool_use_id, expects_snapshot)) =
@@ -12920,6 +13022,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     let mut direct_api_projector = ah_agents::NativeSessionApiProjector::default();
     let use_settle_heuristic = args.agent_software.as_deref() == Some("codex");
     let mut turn_settle = NativeTurnSettle::default();
+    let mut reported_model = agent_reported_model_reader(
+        args.agent_model.as_deref(),
+        recorder_watcher_agent_type.as_ref(),
+    );
     // The session's activity record, fed by the heuristic settle and the question pipe (LU-M5).
     // NI-M3: Claude Code's state, from its hooks and its transcript ledger.
     let mut state_feed =
@@ -14248,6 +14354,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             }
                         }
                     }
+                    report_agent_model(
+                        &session,
+                        &mut daemon_client,
+                        &mut agent_event_idx,
+                        reported_model.as_mut(),
+                        args.session_id.as_deref(),
+                        &ev,
+                    ).await;
                     feed_direct_session_file_event(
                         &mut session,
                         &mut fusion_tool_names,
@@ -15433,6 +15547,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             while std::time::Instant::now() < drain_deadline {
                 match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
                     Ok(Some(ev)) => {
+                        report_agent_model(
+                            &session,
+                            &mut daemon_client,
+                            &mut agent_event_idx,
+                            reported_model.as_mut(),
+                            args.session_id.as_deref(),
+                            &ev,
+                        )
+                        .await;
                         feed_direct_session_file_event(
                             &mut session,
                             &mut fusion_tool_names,

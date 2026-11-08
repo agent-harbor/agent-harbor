@@ -1422,7 +1422,16 @@ AD-AREQ5):
    only when known, never a launch-time stand-in such as `latest` or
    `default` — with its status and times; the daemon registers it again
    whenever any of these changes (a model the agent selected after launch,
-   say), not only its status.
+   say), not only its status. The model has two sources. The launch's is
+   the one the agent CLI is given: a model chosen in the arguments after
+   `--` (which suppresses `ah`'s own `--model`,
+   [CLI/direct-launchers.md](CLI/direct-launchers.md) § "Arguments after
+   `--`"), else `ah`'s `--model`. The agent's report is the session's
+   `model_selected` event: an ACP agent's acknowledged selection, or, for a
+   native Claude Code session that names no model at launch, the
+   `message.model` of its transcript's first main-thread assistant record,
+   and again whenever that model changes; a sub-agent's model and Claude
+   Code's `<synthetic>` stand-in are never reported.
 1. As `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize`
    records arrive on `task_manager_sock`, the daemon writes them
    locally (to its own `recordings_dir/{session_id}/events.ahr`)
