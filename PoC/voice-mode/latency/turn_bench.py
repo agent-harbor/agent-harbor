@@ -555,6 +555,169 @@ def determinism(runs_by_config: dict) -> dict:
     return out
 
 
+# A measured stall counts as one when it is longer than the feed lag m4's
+# idle rule allows (guard.IdleThreshold.feed_lag_max): below it, the feeding
+# kept real time by the definition every m4 run is held to.
+STALL_MIN_SECS = guard.IdleThreshold().feed_lag_max
+
+
+def _stale_verdicts(rec: dict) -> dict:
+    """seq -> (judging event, verdict event, the "resumed" event between
+    them) for each verdict of a record that went stale because speech resumed
+    before it arrived."""
+    events = rec.get("events") or []
+    out = {}
+    for i, e in enumerate(events):
+        if e.get("kind") != "verdict" or not str(e.get("outcome", "")).startswith("stale: speech resumed"):
+            continue
+        judging = next((x for x in events[:i] if x.get("kind") == "judging" and x.get("seq") == e.get("seq")), None)
+        if judging is None:
+            continue
+        j = events.index(judging)
+        resumed = next((x for x in events[j:i] if x.get("kind") in ("resumed", "retracted")
+                        and (x.get("kind") == "resumed" or x.get("how") == "speech resumed")), None)
+        out[e["seq"]] = (judging, e, resumed)
+    return out
+
+
+def _pause_of(pos, pauses):
+    """The labelled pause a position belongs to (analyze()'s attribution)."""
+    starts = [i for i, p in enumerate(pauses) if p["start"] <= pos]
+    return starts[-1] if starts else None
+
+
+def explain_by_stall(runs: list[dict], utt: str, labels: dict) -> dict:
+    """Whether a disagreement between the runs of one configuration on one
+    utterance is explained by a measured event-loop stall (the operator's
+    answer to Q1, decided 2026-11-07 by Zahary Karadjov; m1-mini mode only).
+
+    It is, exactly when every condition below holds, from what each run's
+    record carries (its events with their wall times and frame numbers, its
+    feed lag and its loop lag during inference):
+    1. Smart Turn said the same thing in every run: the same verdicts (seq,
+       complete or not) at the same audio positions, and, up to the last
+       verdict that went stale, the same probability (to 3 decimals): the
+       model got the same audio and gave the same answer; only when it
+       arrived differs. A later verdict's probability may differ, because a
+       pause held instead of cut leaves more of the turn in the audio the
+       next judgement gets; its outcome (complete or not) may not.
+    2. The runs split into stalled runs and the rest. In a stalled run one or
+       more verdicts went stale because speech resumed before they arrived,
+       where the same verdict was applied in the other runs; the other runs
+       (at least one) agree with each other exactly.
+    3. Each stalled run differs from the others only at the pauses those
+       stale verdicts judged (the same end, the same retractions).
+    4. For each stale verdict:
+       a. the run's event loop stalled: the loop lag measured during this
+          utterance's judgements, and the utterance's feed lag, both exceed
+          STALL_MIN_SECS (m4's feed lag limit);
+       b. the stall falls in this verdict's window: between the judgement's
+          submission and the resumed speech, frame feeding fell behind real
+          time by more than STALL_MIN_SECS (wall time elapsed minus the
+          frames fed × 20 ms; frames are fed every 20 ms while the loop keeps
+          up). The loop's lag samples are not timestamped in the export, so
+          this is the evidence that places the stall inside the window;
+       c. the verdict missed by less than the stall: it arrived after speech
+          resumed by less than the measured loop stall;
+       d. without the stall it would have been in time: in every other run
+          the same judgement took less time (submission to arrival) than
+          speech took to resume in the stalled run.
+    Anything else (a different verdict, a difference elsewhere, a stall too
+    short or outside the window, no stall recorded) is unexplained, and the
+    determinism rule fails as before.
+
+    Returns {"explained": bool, "why": [reasons it is not], "stalls": [one
+    per stale verdict: run, seq, pause, its numbers]}."""
+    why, stalls = [], []
+    recs = {r["name"]: next((x for x in r.get("records") or [] if x.get("utt") == utt), None) for r in runs}
+    analyses = {r["name"]: next((a for a in r.get("analyses") or [] if a["utt"] == utt), None) for r in runs}
+    if any(v is None for v in recs.values()) or any(v is None for v in analyses.values()):
+        return {"explained": False, "why": [f"{utt}: not in every run"], "stalls": []}
+
+    stale = {n: _stale_verdicts(recs[n]) for n in recs}
+    last_stale = max((s for st in stale.values() for s in st), default=0)
+
+    def verdicts(a):
+        return [(v["seq"], v["complete"], v["pos"], (None if v["p"] is None else round(v["p"], 3))
+                 if v["seq"] <= last_stale else "after") for v in a["verdicts"]]
+
+    first = next(iter(analyses.values()))
+    if any(verdicts(a) != verdicts(first) for a in analyses.values()):
+        why.append(f"{utt}: Smart Turn's verdicts differ between the runs (not only their timing)")
+    stalled = {n: {s: v for s, v in st.items() if any(s not in stale[m] for m in recs if m != n)}
+               for n, st in stale.items()}
+    stalled = {n: st for n, st in stalled.items() if st}
+    others = [n for n in recs if n not in stalled]
+    if not stalled:
+        why.append(f"{utt}: no run had a verdict go stale that the other runs applied")
+    if not others:
+        why.append(f"{utt}: no run without a stale verdict to compare with")
+    if why:
+        return {"explained": False, "why": why, "stalls": []}
+    ref = signature(analyses[others[0]])
+    for n in others[1:]:
+        if signature(analyses[n]) != ref:
+            why.append(f"{utt}: the runs without a stale verdict ({others[0]}, {n}) disagree too")
+    pauses = labels["pauses"]
+    for n, st in stalled.items():
+        rec, sig = recs[n], signature(analyses[n])
+        judged = {_pause_of(next(v["pos"] for v in analyses[n]["verdicts"] if v["seq"] == s), pauses) for s in st}
+        if sig["end"] != ref["end"] or sig["retractions"] != ref["retractions"]:
+            why.append(f"{n}/{utt}: the end or the retractions differ, not only the judged pauses")
+        diff = {i for i, (a, b) in enumerate(zip(sig["pauses"], ref["pauses"])) if a != b}
+        if len(sig["pauses"]) != len(ref["pauses"]) or not diff <= judged:
+            why.append(f"{n}/{utt}: pauses {sorted(diff - judged)} differ, which no stale verdict judged")
+        stall, feed = rec.get("loop_lag_max_inference"), rec.get("feed_lag")
+        for s, (judging, verdict, resumed) in sorted(st.items()):
+            where = f"{n}/{utt} verdict {s}"
+            if resumed is None or not all(isinstance(x, (int, float)) for x in
+                                          (verdict.get("submitted"), verdict.get("arrived"), resumed.get("t"))):
+                why.append(f"{where}: the resumed speech or the verdict's times are not recorded")
+                continue
+            to_resume = resumed["t"] - verdict["submitted"]
+            late = verdict["arrived"] - resumed["t"]
+            behind = to_resume - (resumed["frame"] - judging["frame"]) * FRAME_SECS
+            other_steps = []
+            for m in others:
+                v = next((x for x in recs[m]["events"] if x.get("kind") == "verdict" and x.get("seq") == s), None)
+                if v is not None and isinstance(v.get("arrived"), (int, float)) and isinstance(v.get("submitted"),
+                                                                                              (int, float)):
+                    other_steps.append(round(v["arrived"] - v["submitted"], 4))
+            item = {"run": n, "seq": s, "pause": _pause_of(next(v["pos"] for v in analyses[n]["verdicts"]
+                                                                if v["seq"] == s), pauses),
+                    "loop_stall": stall, "feed_lag": feed, "feed_behind_in_window": round(behind, 4),
+                    "step": round(verdict["arrived"] - verdict["submitted"], 4), "speech_resumed_after": round(to_resume, 4),
+                    "late_by": round(late, 4), "inference_secs": verdict.get("secs"), "other_runs_steps": other_steps}
+            stalls.append(item)
+            if not (isinstance(stall, (int, float)) and stall > STALL_MIN_SECS
+                    and isinstance(feed, (int, float)) and feed > STALL_MIN_SECS):
+                why.append(f"{where}: no event-loop stall over {STALL_MIN_SECS} s recorded (loop lag {stall}, "
+                           f"feed lag {feed})")
+                continue
+            if behind <= STALL_MIN_SECS:
+                why.append(f"{where}: feeding fell only {behind:.3f} s behind between the judgement and the resumed "
+                           "speech, so the stall is not shown inside this verdict's window")
+            if not 0 < late < stall:
+                why.append(f"{where}: the verdict was {late:.3f} s late, not less than the {stall:.3f} s stall")
+            if not other_steps or max(other_steps) >= to_resume:
+                why.append(f"{where}: the other runs' step for this judgement ({other_steps}) would not have been in "
+                           f"time either (speech resumed {to_resume:.3f} s after it)")
+    return {"explained": not why, "why": why, "stalls": stalls}
+
+
+def stall_explanations(runs: list[dict], determinism_table: dict, utterances: list[dict]) -> dict:
+    """explain_by_stall for every utterance whose decisions differ, per
+    configuration (runs with their analyses). {config: {utt: explanation}}."""
+    labels = {u["id"]: u["labels"] for u in utterances if "labels" in u}
+    out = {}
+    for name, d in determinism_table.items():
+        rs = [r for r in runs if r.get("config") == name]
+        for utt in d.get("differing_utterances") or []:
+            out.setdefault(name, {})[utt] = (explain_by_stall(rs, utt, labels[utt]) if utt in labels else
+                                            {"explained": False, "why": [f"{utt}: no labels"], "stalls": []})
+    return out
+
+
 # --------------------------------------------------------------------------
 # validity and the export
 # --------------------------------------------------------------------------
