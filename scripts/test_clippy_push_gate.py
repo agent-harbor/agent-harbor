@@ -70,6 +70,7 @@ ALL = {"alpha", "beta", "gamma", *SPARES}
 HOOK_SCRIPTS = (
     "scripts/hooks/clippy-scope.py",
     "scripts/hooks/clippy-push-gate.py",
+    "scripts/hooks/cargo_disk_guard.py",
     "scripts/check-cargo-subcommand-toolchain.sh",
     "dev-bin/cargo",
 )
@@ -923,6 +924,7 @@ class PushGateTests(unittest.TestCase):
         for relative in (
             ".pre-commit-config.yaml",
             "scripts/hooks/clippy-push-gate.py",
+            "scripts/hooks/cargo_disk_guard.py",
             "scripts/hooks/clippy-scope.py",
             "scripts/check-cargo-subcommand-toolchain.sh",
             "dev-bin/cargo",

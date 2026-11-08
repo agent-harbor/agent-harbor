@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (fix on branch prek-hook-guard)
+  :status: fixed (2026-11-08, see * Fix)
   :recorded: 2026-11-08
   :observed_in: a commit in the manager's =~/ah/dev= checkout on m4 (macOS), reported by the fleet manager; the hook text is as on agents @ 8bb78baaeb2
   :area: =.pre-commit-config.yaml= (=milestone-lint=, =milestone-status-gate=, =clippy=, =clippy-workspace=), =tests/milestone_hook_target_contract.py=
@@ -71,8 +71,7 @@
 
   One script both hooks run, with the disk check as a library the clippy entry
   calls too. For a docs-only commit it lints with an already-built =ah= only
-  when that binary is newer than the newest commit that touched anything
-  non-docs, and otherwise says plainly that the lint was deferred to CI. The
+  when that binary is newer than every tracked file that is not docs, and otherwise says plainly that the lint was deferred to CI. The
   alternative, never linting on a docs-only commit, is simpler and drops the
   gate for everybody who has a fresh binary.
 
@@ -82,3 +81,23 @@
   - =docs/contributors/how-to-fix-pre-commit-issues.md=
   - The pre-push whole-workspace clippy (about 15 minutes, and pushes lose the
     race when =agents= moves) is context for this report, not part of it.
+
+* Fix
+
+  =scripts/hooks/ah_lint_gate.py= replaces the two inline bash entries. A
+  commit that stages only docs builds nothing: it lints with the =ah= in the
+  target directory when that binary is newer than every tracked file
+  that is not docs (file times: a commit date misses a pull), and otherwise defers the lint to CI with a message. Every
+  other run (code staged, or nothing staged as in CI) builds =ah= first,
+  unconditionally and =--locked=. =scripts/hooks/cargo_disk_guard.py= refuses
+  (exit 78) below 15 GiB on Linux and 42 GiB on macOS (Nix's =min-free= of 32
+  plus 10 for the build), =AH_HOOK_MIN_FREE_DISK_GB= moving the floor; both
+  milestone hooks and the clippy entry call it before cargo starts.
+
+  Tests: =scripts/test_ah_lint_gate.py= (=just test-ah-lint-gate=) runs the real
+  hook entries in synthetic repositories with stub =cargo=, =ah= and =df=. The
+  always-build contract =tests/milestone_hook_target_contract.py= was rewritten
+  for the new entry shape and keeps every protection it had.
+
+  Measured here only on Linux. The macOS floor is a default plus a unit test;
+  the =df= parse is the POSIX one, which macOS shares, but no Mac ran it.
