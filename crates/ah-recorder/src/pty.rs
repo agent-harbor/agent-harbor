@@ -1424,7 +1424,7 @@ impl RecordingSession {
     pub fn visible_text(&self) -> String {
         self.recording_terminal_state
             .as_ref()
-            .map(|state| state.borrow().parser().screen().contents())
+            .map(|state| state.borrow().visible_text())
             .unwrap_or_default()
     }
 

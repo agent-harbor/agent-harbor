@@ -2956,6 +2956,13 @@ impl TerminalState {
         (size.0, size.1) // Return (rows, cols) standard order
     }
 
+    /// The text the terminal shows now, one line per row, without formatting or
+    /// scrollback. The activity record reads the idle prompt from it
+    /// (Live-Upgrades.md § Generic signals).
+    pub fn visible_text(&self) -> String {
+        self.parser.screen().contents()
+    }
+
     /// Get the underlying vt100 parser (for advanced operations)
     pub fn parser(&self) -> &vt100::Parser<TermCallbacks> {
         &self.parser
