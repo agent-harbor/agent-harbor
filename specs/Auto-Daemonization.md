@@ -695,6 +695,30 @@ from a terminal; sessions the daemon launched itself through its REST
 executor are bound to its lifetime and end with any daemon exit, graceful,
 watchdog-cut or forced.
 
+### Descriptor limit at startup
+
+The daemon holds a descriptor for each SQLite connection (two while the WAL is
+open) and for each socket, so a low open-file limit ends it. A macOS login
+starts it with a soft `RLIMIT_NOFILE` of 256, and on 2026-11-08 a daemon at
+that limit stopped accepting IPC connections with `Too many open files` and
+could not write its own log.
+
+- At startup, before it opens any descriptor, the daemon raises the soft limit
+  to the hard limit, capped at `OPEN_MAX` (10240) on macOS and at 2^20 elsewhere
+  so an unlimited hard limit does not become an unlimited soft limit inherited by
+  its children, and logs the limit before and after. A failed raise is logged and the daemon runs at the limit
+  it was given.
+- The ten opens of the daemon's own database inside `run_unified_server_inner`
+  use a bounded pool (four connections), not the library default of ten. The
+  daemon's other opens of the same file, in the account-limits workers, keep
+  the default and are a known gap. Sharing one pool across all the opens is the
+  further step.
+
+Implemented in `crates/ah-cli/src/daemon/nofile.rs` and the daemon's database
+opens in `crates/ah-cli/src/daemon/runtime.rs`. Issue
+`2026-11-07-a-launch-waits-on-daemon-sqlite-for-the-notification-store` records
+the evidence.
+
 ### Test-run binding
 
 A daemon started on demand is detached and, by default, effectively never

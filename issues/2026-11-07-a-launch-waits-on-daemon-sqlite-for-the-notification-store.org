@@ -143,3 +143,56 @@
   - The scenario test covers only the current-schema open under a held lock. A
     non-current open under the same lock, and the timeout branch's stderr line,
     have no test yet.
+
+* Status against the three parts of the scope (2026-11-08)
+
+  1. *Viewers stop writing daemon.sqlite; the daemon is the only writer.* Not met.
+     No writer has been moved behind the daemon's API or IPC. What changed is
+     that a viewer's notification-store open takes no write lock when the schema
+     is current. Viewers still write the file directly. The writers still in
+     place, grouped by what they write:
+     - notification channel and session events: =session_progress.rs= (publish,
+       mirror to the workspace feed), =agent/monitor.rs=, =agent/start.rs=,
+       =supervisor_notify.rs=, and =ah-notification-routing= callers;
+     - run registration: =run_sessions.rs= (session rows), =review/run.rs=,
+       =detach.rs=, =session_priority.rs=, =agent/start.rs=;
+     - session, cost, report and history reads and writes: =session_cost.rs=,
+       =session_report.rs=, =agent/session_affinity.rs=, =agent/prompt_assembly.rs=,
+       =workspace_db_layer.rs=, =workspace_enrollment.rs=, =workspace_migrate.rs=,
+       =sub_session_reporting.rs=, =branch_context.rs=, =sandbox_jobs.rs=;
+     - account limits: =credentials/usage_refresh.rs=, =agent/limit_rollover.rs=,
+       =daemon/account_limits_import.rs=, =daemon/account_limits_sync.rs=,
+       =daemon/account_limits_scheduler.rs=;
+     - other: =agent/launch_wait=, =server/enrollment_pool.rs=, =detach.rs=.
+     Moving any group needs a route for that write kind, a decision a human
+     should make, and a pinned-viewer rule for the rollout.
+
+  2. *A launch times out with a named cause.* Partly met. The notification-store
+     open is bounded at =LAUNCH_DATABASE_LOCK_WAIT= and names its cause on the
+     terminal and in the log. The session registration in =RunSessions::open=
+     is bounded only by its migration-lock wait, and its connection busy handler
+     still waits up to 60 s; a timeout there was written, then reverted because
+     it had no regression test. The launch's later session and event writes are
+     not bounded at all.
+
+  3. *The daemon raises RLIMIT_NOFILE at startup and bounds its SQLite pool.*
+     Met in code, with tests for the raise. The raise runs at daemon startup
+     and logs both values (=daemon/nofile.rs=, =daemon/runtime.rs=). The
+     daemon's own database opens (ten sites) use a four-connection pool instead
+     of the library default of ten. One shared pool is the further step. A
+     daemon-level test that the daemon survives a low inherited limit is not
+     written: the raise is tested as a function, and the daemon's behaviour
+     under a low limit is not run.
+
+* Residual after the descriptor-limit change (adversarial review, 2026-11-08)
+
+  - The admission budget for =state.db= in =runtime.rs= is still sized from the
+    library default of ten connections, while the daemon's ten opens now use four.
+    Not a regression, but the budget does not model the real count.
+  - The account-limits workers open the daemon database with the default pool
+    (=daemon/account_limits_*.rs=); the four-connection bound does not reach them.
+  - On macOS, the 10240 ceiling is taken from =OPEN_MAX= and was not checked on a
+    Mac. If =setrlimit= rejects it, the raise fails, the daemon logs that, and it
+    runs at 256. No downward retry exists yet.
+  - The bounded =RunSessions::open= (launch registration) was written, reverted for
+    lack of a regression test, and is still to do.

@@ -886,6 +886,24 @@ fn opened_daemon_database() -> std::path::PathBuf {
     std::path::absolute(&database).unwrap_or(database)
 }
 
+/// The connection pool every daemon-side open of the daemon's own database
+/// uses.
+///
+/// The daemon opens its database about ten times, each open with its own
+/// pool, and the library default is ten connections per pool. Each connection
+/// holds a descriptor for the database and one for its WAL, so the default
+/// lets one file reach dozens of descriptors. The daemon's own work is not
+/// that parallel, so four connections per pool bound the total without
+/// starving a request, and the pool's own `connect_timeout` still bounds a
+/// request that waits for a connection. Sharing one pool across the opens is
+/// the further step; this bound applies to the opens as they are.
+fn daemon_database_pool() -> ah_local_db::PoolConfig {
+    ah_local_db::PoolConfig {
+        max_connections: 4,
+        ..Default::default()
+    }
+}
+
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     Box::pin(run_unified_server_inner(config)).await
 }
@@ -897,6 +915,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // before slow startup steps finish. On Unix we catch SIGTERM/SIGINT;
     // on Windows we catch the console control events (see `ShutdownSignals`).
     let mut shutdown_signals = ShutdownSignals::install()?;
+    // Before any descriptor is opened: the daemon holds one per SQLite
+    // connection and per socket, and a macOS login starts it with a soft limit
+    // of 256 (`daemon::nofile`). A failed raise is logged, not fatal: the
+    // daemon runs at the limit it was given, as it did before.
+    #[cfg(unix)]
+    match super::nofile::raise_soft_nofile_limit() {
+        Ok(limits) => info!(
+            soft_before = limits.before,
+            soft_after = limits.after,
+            hard = limits.hard,
+            "raised the daemon's open-file soft limit"
+        ),
+        Err(error) => warn!(
+            error = %error,
+            "could not raise the daemon's open-file soft limit; running at the inherited limit"
+        ),
+    }
     // The activation store's runtime-root pin is part of the Unix packaging /
     // hot-upgrade story (live references + Nix GC roots), which has no Windows
     // counterpart. Skipping it there costs nothing: `AH_ACTIVATION_STORE` is
@@ -1099,7 +1134,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         .into_owned();
                     match ah_local_db::Database::open(
                         &format!("sqlite:{upgrade_db_path}"),
-                        &Default::default(),
+                        &daemon_database_pool(),
                     )
                     .await
                     {
@@ -1379,9 +1414,11 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         startup.step("marking stale persisted sessions stopped");
         if let Some(live_runners) = startup_reconciliation.as_ref() {
             let db_url = format!("sqlite:{database_path}");
-            let db = ah_local_db::Database::open(&db_url, &Default::default()).await.with_context(
-                || format!("opening daemon DB for session reconciliation at {db_url}"),
-            )?;
+            let db = ah_local_db::Database::open(&db_url, &daemon_database_pool())
+                .await
+                .with_context(|| {
+                    format!("opening daemon DB for session reconciliation at {db_url}")
+                })?;
             let ended_at = Utc::now().to_rfc3339();
             let (failed_vm_sessions, stopped_sessions) = {
                 let tenant = ah_local_db::TenantContext::default();
@@ -1895,7 +1932,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         > = {
             match ah_local_db::Database::open(
                 &format!("sqlite:{lease_db_path}"),
-                &Default::default(),
+                &daemon_database_pool(),
             )
             .await
             {
@@ -2084,7 +2121,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             let presence = state.executor_presence.clone();
             match ah_local_db::Database::open(
                 &format!("sqlite:{lease_db_path}"),
-                &Default::default(),
+                &daemon_database_pool(),
             )
             .await
             {
@@ -2133,7 +2170,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         {
             match ah_local_db::Database::open(
                 &format!("sqlite:{lease_db_path}"),
-                &Default::default(),
+                &daemon_database_pool(),
             )
             .await
             {
@@ -2188,7 +2225,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         {
             match ah_local_db::Database::open(
                 &format!("sqlite:{lease_db_path}"),
-                &Default::default(),
+                &daemon_database_pool(),
             )
             .await
             {
@@ -2263,7 +2300,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let presence = state.executor_presence.clone();
                 match ah_local_db::Database::open(
                     &format!("sqlite:{lease_db_path}"),
-                    &Default::default(),
+                    &daemon_database_pool(),
                 )
                 .await
                 {
@@ -2339,7 +2376,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             let presence = state.executor_presence.clone();
             match ah_local_db::Database::open(
                 &format!("sqlite:{lease_db_path}"),
-                &Default::default(),
+                &daemon_database_pool(),
             )
             .await
             {
@@ -2439,7 +2476,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     };
                     let db = match ah_local_db::Database::open(
                         &format!("sqlite:{prewarm_db_path}"),
-                        &Default::default(),
+                        &daemon_database_pool(),
                     )
                     .await
                     {
@@ -2502,7 +2539,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         if let Some(controller) = safety_controller.clone() {
             match ah_local_db::Database::open(
                 &format!("sqlite:{lease_db_path}"),
-                &Default::default(),
+                &daemon_database_pool(),
             )
             .await
             {
