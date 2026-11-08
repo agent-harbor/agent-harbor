@@ -13,11 +13,10 @@
 //! wrapper's own log").
 //!
 //! Where the wrapper passes stops on to the agent and outlives them (the local
-//! launch on Linux, [`run_agent_as_stand_in`]), it ends the reservation after
-//! the agent's exit, into the log file only when it exits because of a stop
-//! ([`exits_because_of_a_stop`]). Where it does not (the device relay, issue
-//! `2026-11-08-the-linux-device-relay-does-not-pass-stop-signals-on-to-the-agent`;
-//! the local launch on other Unix platforms, issue
+//! launch and the device relay on Linux, [`run_agent_as_stand_in`]), it ends
+//! the reservation after the agent's exit, into the log file only when it
+//! exits because of a stop ([`exits_because_of_a_stop`]). Where it does not
+//! (both on other Unix platforms, issue
 //! `2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent`),
 //! the stop ends the wrapper at once: [`KeptNoticesOnStop`] writes the notices
 //! first.

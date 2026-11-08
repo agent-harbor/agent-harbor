@@ -408,8 +408,10 @@ wrapper exits (`llm_api_proxy::terminal_reservation`,
 outlives is not one: when the agent survives it (an interactive agent reads
 Ctrl-C as "interrupt the turn") and later exits normally, the kept notices go
 to stderr after the agent's exit, as without a signal.
-On Linux the local launch passes the stop on to the agent and outlives it
-(see above), then exits with the agent's code: it exits because of the stop
+On Linux the local launch and the device relay pass the stop on to the agent
+and outlive it (see above), then exit with the agent's code; the relay runs
+its clean-up after the agent's exit (the final traffic report, the
+refused-tunnel summary) after a stop too. The wrapper exits because of the stop
 when it received one while the agent ran
 (`forward_signals::termination_signals_received_while_forwarding`) and the
 agent ended on a stop too, so that the wrapper exits with `128 + N` for
@@ -420,11 +422,9 @@ another stop came before it (a Ctrl-C the agent survived): the `SIGTERM`
 was escalated, as a supervisor does with an agent that does not end on it.
 After only a `SIGINT` or `SIGHUP`, or with no stop received, 137 is an exit
 like any other. Only then does the reservation end into the
-log file. The device relay (on Linux, issue
-`2026-11-08-the-linux-device-relay-does-not-pass-stop-signals-on-to-the-agent`)
-and every launch on other Unix platforms (issue
-`2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent`)
-do not pass stops on, so the signal ends the wrapper at once: there it always
+log file. Every launch on other Unix platforms, local or relay (issue
+`2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent`),
+does not pass stops on, so the signal ends the wrapper at once: there it always
 exits because of the stop. While the agent runs, such a wrapper handles the
 three signals (`KeptNoticesOnStop`): it writes the kept
 notices to the log file (`ah_logging::write_kept_notices_to_log_file`), then
