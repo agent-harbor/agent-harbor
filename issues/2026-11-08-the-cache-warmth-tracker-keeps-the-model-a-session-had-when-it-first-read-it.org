@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open (masked today: the estimate that reads it also needs the auth mode, which a direct registration does not carry)
+  :status: resolved (still masked for direct sessions until they carry an auth mode)
   :recorded: 2026-11-08
   :observed_in: agent-harbor agents @ beadf4785 with 7fba961a2 (code read)
   :area: crates/ah-rest-server/src/cache_warmth.rs (=SessionProfile=, =install=)
@@ -49,3 +49,38 @@
   and on a direct session's re-registration, then recompute the estimate.
   Test: a session hydrated with no model, then a =model_selected=, then
   activity, gets the row the model selects.
+
+* Resolution
+
+  The tracker now keeps every =model_selected= of a session with its time
+  (=TrackedSession::model_selections=; a stand-in such as =default= is not a
+  model, at launch or in a selection). The activity-only anchor's model is
+  the one the session ran at its last activity: the last selection at or
+  before it, else the configured model, else the first selection after it
+  (a Claude Code launch that named no model reports its model once its first
+  turn is under way). Each selection is also a timed model change, so a
+  switch to another model after the anchor makes the cache cold
+  (§ Invalidation, which the tracker had not fed before) and a selection of
+  the model in use changes nothing. The profile is still read once (the
+  suggested re-read on re-registration was not needed): the selections,
+  live or replayed by a hydration, carry what changes.
+
+  Review found two ways a warm cache would read as switched:
+  - =surface_model_id= (crates/ah-llm-cost/src/surfaces.rs) kept only the
+    last =/= segment, so =gpt-5.2-codex/high= compared as =high=. It now
+    drops a reasoning-effort suffix first, and a Bedrock cross-region
+    profile's region (=us.anthropic.claude-…=), which names no other model.
+  - The recorder stamped a transcript-reported =model_selected= when it
+    emitted it, after the activity of its own record. It is now stamped
+    with the record's =detected_at=, as that activity is
+    (crates/ah-tui/src/record.rs, =agent_reported_model_event=).
+
+  Still masked for direct sessions: a Claude Code surface needs the auth
+  mode, which a direct registration does not carry (the decision is with
+  the operator).
+
+  Tests (=crates/ah-rest-server/src/cache_warmth_tests.rs=), both red
+  before the change: =test_warmth_store_takes_a_model_the_session_reports_later=
+  and =test_warmth_store_follows_a_model_switch=.
+  Inbox-Prioritization.md § How the REST server does it, "Surface
+  identification inputs", says where the activity anchor's model comes from.

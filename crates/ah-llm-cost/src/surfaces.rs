@@ -438,11 +438,43 @@ fn lists_overlap<T: PartialEq>(a: &[T], b: &[T]) -> bool {
     a.is_empty() || b.is_empty() || a.iter().any(|x| b.contains(x))
 }
 
-/// The model spelling the catalog matches against: the price table's
-/// normalisation, so `anthropic.claude-opus-4-5-20251101-v1:0` and
-/// `claude-opus-4-5` are one model on both sides.
+/// The reasoning-effort variants an OpenAI model id may carry as a slash
+/// suffix (`gpt-5.2-codex/high`, as Codex ACP advertises them; the list is
+/// `ah_agents::codex::normalize_model_id_for_launch`'s, plus `max`).
+const REASONING_EFFORT_SUFFIXES: [&str; 7] =
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The model spelling the catalog matches against, and that a model change
+/// compares: the price table's normalisation, so
+/// `anthropic.claude-opus-4-5-20251101-v1:0` and `claude-opus-4-5` are one
+/// model on both sides, without the decorations that name no other model.
+/// A reasoning-effort suffix goes first (the price table's normalisation
+/// keeps the last `/` segment, which would make `gpt-5.2-codex/high` the
+/// model `high`): an effort change is not a model switch. So does a Bedrock
+/// cross-region inference profile's region (`us.anthropic.claude-…`), which
+/// serves the same model as `claude-…`.
 pub(crate) fn surface_model_id(model: &str) -> String {
-    base_model_id(model)
+    let model = model.trim();
+    let model = match model.rsplit_once('/') {
+        Some((head, effort))
+            if !head.is_empty()
+                && REASONING_EFFORT_SUFFIXES
+                    .iter()
+                    .any(|known| effort.eq_ignore_ascii_case(known)) =>
+        {
+            head
+        }
+        _ => model,
+    };
+    let id = base_model_id(model);
+    match id.split_once(".anthropic.") {
+        Some((region, rest))
+            if !region.is_empty() && region.chars().all(|c| c.is_ascii_alphabetic()) =>
+        {
+            rest.to_string()
+        }
+        _ => id,
+    }
 }
 
 impl MatchRule {

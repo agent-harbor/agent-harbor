@@ -1129,14 +1129,22 @@ fn agent_reported_model_reader(
 /// selection) for the model a native session's transcript reports. The
 /// daemon keeps it as the session's model and registers the session again
 /// with the servers it is owed to (`specs/Auto-Daemonization.md` § AHR
-/// streaming upstream, step 0).
-fn agent_reported_model_event(session_id: Option<&str>, model: &str) -> SessionEvent {
+/// streaming upstream, step 0). It is stamped when the watcher read the
+/// transcript record, as that record's activity events are
+/// (`fusion_feed_from_session_file_event`): a later stamp would place the
+/// model after its own turn's activity, which a warmth estimate reads as a
+/// switch of model while the session waits.
+fn agent_reported_model_event(
+    session_id: Option<&str>,
+    model: &str,
+    detected_at: chrono::DateTime<chrono::Utc>,
+) -> SessionEvent {
     SessionEvent::orchestration(
         "model_selected".to_owned(),
         session_id.map(str::to_owned),
         Some("Agent reported its model in its session transcript".to_owned()),
         Some(serde_json::json!({ "model": model }).to_string()),
-        recorder_event_timestamp(),
+        u64::try_from(detected_at.timestamp_millis()).unwrap_or_default(),
     )
 }
 
@@ -1815,7 +1823,7 @@ async fn report_agent_model(
         return;
     };
     info!(%model, "Native session transcript reports the session's model");
-    let selected = agent_reported_model_event(session_id, &model);
+    let selected = agent_reported_model_event(session_id, &model, event.detected_at);
     if let Err(error) =
         write_session_event_record(session, &selected, *event_idx, EVENT_TAG_SESSION_INFO)
     {
@@ -1852,7 +1860,10 @@ mod session_metadata_tests {
         assert!(super::agent_reported_model_reader(Some("fable"), claude).is_none());
         assert!(super::agent_reported_model_reader(None, Some(&AgentType::Codex)).is_none());
         assert!(super::agent_reported_model_reader(None, None).is_none());
-        let event = super::agent_reported_model_event(Some("s-1"), "claude-test-model");
+        // Stamped when the transcript record was read, as its activity is.
+        let read_at = chrono::DateTime::from_timestamp_millis(1_800_000_000_123).unwrap();
+        let event = super::agent_reported_model_event(Some("s-1"), "claude-test-model", read_at);
+        assert_eq!(event.timestamp(), 1_800_000_000_123);
         let SessionEvent::Orchestration(event) = event else {
             panic!("an orchestration event");
         };
@@ -10629,6 +10640,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                                 agent_reported_model_event(
                                     reported_model_session_id.as_deref(),
                                     &model,
+                                    ev.detected_at,
                                 ),
                                 EVENT_TAG_SESSION_INFO,
                             )
