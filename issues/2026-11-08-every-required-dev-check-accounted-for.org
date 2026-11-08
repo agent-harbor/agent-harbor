@@ -104,3 +104,29 @@
   three of its causes are already known to be fixed and three were transient,
   so the expectation is a materially shorter list. That is an expectation, not
   a result.
+
+* Updated, 2026-11-08: the run on =98f281bf29=
+
+  | required context                      | then      | now        |
+  |---------------------------------------+-----------+------------|
+  | Build devshell \vert x86_64-linux     | success   | success    |
+  | Build devshell \vert aarch64-darwin   | success   | success    |
+  | webui                                 | failure   | *success*  |
+  | Deploy WebUI                          | failure   | *success*  |
+  | Deploy Website                        | failure   | *success*  |
+  | Build package \vert aarch64-darwin    | failure   | *success*  |
+  | Deploy Docs site                      | failure   | failure (fixed on =agents=, not in this run) |
+  | lint                                  | failure   | failure (*different cause*: the GC-root contract) |
+  | Build package \vert x86_64-linux      | cancelled | in flight  |
+  | Rust tests                            | failure   | in flight  |
+
+  Four checks went green untouched, which is what the accounting predicted for
+  three of them (=webui= on the =TS2300= fix; the two deploys on the 504s
+  clearing). The fourth, =Build package | aarch64-darwin=, was *not* predicted:
+  this file called it one of "the two that are genuinely this repository's to
+  fix", and it passed with =aws-lc-sys= unchanged. That correction is in
+  [[file:2026-11-08-aws-lc-sys-breaks-the-darwin-package-build-and-has-form-on-linux.org]].
+
+  =lint= fails again but on a *different* cause -- =test-nix-gc-roots=, not the
+  =TS2300= -- so the docs-site and TypeScript fixes both hold and a new item
+  takes their place.
