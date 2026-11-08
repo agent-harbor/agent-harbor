@@ -4776,6 +4776,13 @@ test-arm64-yarn-failure-diagnostics-contract:
 test-migration-range-check:
     cd "{{root-dir}}" && python3 -m unittest -q scripts.test_check_migrations_append_only
 
+# The milestone hooks build `ah` only for a commit that stages code, and every
+# cargo-starting hook refuses below a free-disk floor
+# (scripts/hooks/ah_lint_gate.py, cargo_disk_guard.py). Synthetic repositories,
+# stub cargo/ah/df: nothing builds and no disk is filled.
+test-ah-lint-gate:
+    cd "{{root-dir}}" && python3 -m unittest -q scripts.test_ah_lint_gate
+
 # The installed git hooks enter the dev shell when run outside it
 # (scripts/install-git-hooks.sh): re-entry happens once, not inside the shell,
 # and a shell that cannot be entered is reported as such. Stub prek and stub

@@ -5651,7 +5651,7 @@ fn keyed_answer(
     let json_answer = |status: u16, body: Value| support::SimResponse {
         status,
         headers: vec![("content-type".into(), "application/json".into())],
-        body: body.to_string(),
+        body: body.to_string().into_bytes(),
     };
     if !keys.contains(&record.credential) {
         return json_answer(401, json!({ "error": { "message": "invalid key" } }));
@@ -5662,7 +5662,7 @@ fn keyed_answer(
     let event_stream = |events: Vec<String>| support::SimResponse {
         status: 200,
         headers: vec![("content-type".into(), "text/event-stream".into())],
-        body: events.concat(),
+        body: events.concat().into_bytes(),
     };
     if record.method == "POST" && record.path.ends_with("/chat/completions") {
         let usage = json!({ "prompt_tokens": 5, "completion_tokens": 5, "total_tokens": 10 });

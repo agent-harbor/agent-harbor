@@ -959,7 +959,11 @@ class ClippyHookTests(unittest.TestCase):
             path = self.repo / relative
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(text)
-        for relative in ("scripts/hooks/clippy-scope.py", "scripts/check-cargo-subcommand-toolchain.sh"):
+        for relative in (
+            "scripts/hooks/clippy-scope.py",
+            "scripts/hooks/cargo_disk_guard.py",
+            "scripts/check-cargo-subcommand-toolchain.sh",
+        ):
             (self.repo / relative).parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / relative, self.repo / relative)
         (self.repo / ".pre-commit-config.yaml").write_text(self.clippy_config())
