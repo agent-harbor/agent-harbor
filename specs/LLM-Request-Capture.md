@@ -356,6 +356,34 @@ launches and the recording reports the degraded profile. The installed
 shim in `lib/`, next to `ah`, so the default also works outside a development
 tree.
 
+#### The wrapper's own log
+
+The wrapper shares the agent's terminal: with `--inherit-child-stdio` its
+stdin, stdout and stderr are the ones it hands the agent, in a recorded launch
+the recorder's PTY on which the agent's TUI is drawn. So its log never goes to
+them. `raw-tls-mitm-launch --inherit-child-stdio`, local or device relay
+(`--remote-proxy`), logs to the file named by `AH_LOG_FILE` (`ah agent start`
+passes the file it logs to itself) and, when that is unset, to the standard
+`llm-api-proxy.log` beside Agent Harbor's own log, through the same bounded,
+owner-only, credential-redacting writer as `ah`
+(`ah_logging::init_to_file_with_filter`). This covers every in-process
+component of the wrapper (the MITM, the notification socket, the device
+relay, the limit recorder), at the wrapper's usual filter: `RUST_LOG` when
+set, else `info,llm_api_proxy=debug`. Under a recorder that is `error`, the
+default the recorder gives its child
+(`ah_recorder::pty::apply_recorded_child_logging_defaults`). A file that cannot be opened
+leaves the launch without a log, said in one line on stderr before the agent
+starts; it never falls back to the terminal. Without `--inherit-child-stdio`
+the agent's output goes to the launch directory, and the wrapper keeps
+logging to its own stdout (stderr for the relay), which is its caller's. The
+`[llm-api-proxy]` status lines a launch prints are already suppressed with
+`--inherit-child-stdio`, and the relay's refused-tunnel summary after the
+agent exits ([Remote-mode launch](#remote-mode-launch-device-relay)) is the one
+deliberate exception. (`a_launch_sharing_the_agents_terminal_logs_to_a_file`
+in `llm-api-proxy`;
+`capture_wrapper_logs_reach_the_log_file_not_the_agents_terminal` in
+`ah-cli/tests/recorder_terminal_input_e2e.rs`.)
+
 ## Process-Scoped Trust Injection
 
 Agent Harbor should prefer per-process trust configuration over global trust
@@ -613,6 +641,13 @@ the explicit proxy path:
 
 Capturing plaintext files alone is not sufficient. The recorder and AHR fusion
 layer operate on semantic notifications, not only on decoded HTTP artifacts.
+
+Clients connect to the notification socket and go away at will, the recorder
+among them. A write that finds its client gone (`EPIPE`, a reset or aborted
+connection, a socket no longer connected, an end of stream) ends that
+client's delivery and is logged at `debug`, never as an error of the proxy's;
+any other failure of a client's delivery is an error
+(`notification_socket::is_client_disconnect`).
 
 The request-capture layer is responsible for provider-specific parsing:
 

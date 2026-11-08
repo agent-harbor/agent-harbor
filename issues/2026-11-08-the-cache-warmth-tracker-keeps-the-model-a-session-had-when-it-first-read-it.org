@@ -1,0 +1,51 @@
+#+TITLE: The cache-warmth tracker keeps the model a session had when it first read it
+
+* Issue
+  :PROPERTIES:
+  :status: open (masked today: the estimate that reads it also needs the auth mode, which a direct registration does not carry)
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor agents @ beadf4785 with 7fba961a2 (code read)
+  :area: crates/ah-rest-server/src/cache_warmth.rs (=SessionProfile=, =install=)
+  :milestone: milestones/2026-10-14-Inbox-Prioritization.milestones.org M2
+  :END:
+
+* Observed
+
+  The tracker builds a session's =SessionProfile= (agent, version, model,
+  configured host, explicit endpoint) once, in =install=, when it first
+  hydrates the session. Nothing updates it afterwards: =tracked.profile= is
+  assigned only there.
+
+  Since 7fba961a2 a direct Claude Code session that named no model
+  registers none at launch and reports its model with =model_selected= on
+  its first assistant message, then on each change. The hub registers the
+  session again with the model, but a tracker that hydrated the session
+  before that (any inbox or session read at its start) keeps =model: None=,
+  and a later =/model= switch is never seen.
+
+* Expected
+
+  [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]] § Cache
+  Warmth, "Surface identification inputs": the surface is identified from
+  the session's model, among other inputs. A model the session reports
+  later is its model from then on. The activity-only source in particular
+  reads the model only from the profile: a captured request carries its
+  own model.
+
+* Why it shows nothing yet
+
+  Every Claude Code row of =crates/ah-llm-cost/data/cache-surfaces.toml=
+  keys on =auth=, and a direct session's auth mode comes only from the
+  serving account of a captured request. A session with no captured
+  request (remote mode, issues/2026-11-05-fleet-sessions-have-no-cache-warmth-on-the-hub.org
+  gap 1) matches no row whatever its model, until the decision in
+  issues/2026-11-05-the-hub-cannot-identify-a-direct-sessions-warmth-surface-because-registrations-carry-no-auth-mode.org
+  is made. Once it is, this defect makes the model stale.
+
+* Suggested fix
+
+  Refresh the profile when the session record changes: on a
+  =model_selected= event (already one of the events the store publishes)
+  and on a direct session's re-registration, then recompute the estimate.
+  Test: a session hydrated with no model, then a =model_selected=, then
+  activity, gets the row the model selects.

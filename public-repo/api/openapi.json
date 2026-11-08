@@ -8836,7 +8836,7 @@
               "string",
               "null"
             ],
-            "description": "Provenance of the enrollment that put this executor in the fleet:\n`\"operator\"` for a row a human installed with `ah enroll install`\n(Executor-Enrollment.md §2.3), `\"auto\"` for one the signed-in user's\nper-user daemon enrolled on their behalf (§2.4).\n\n§2.4.4 makes the distinction load-bearing for display: an `auto`\nexecutor going offline is the expected outcome of closing a laptop,\nwhile an `operator` executor's disappearance is an operator alert. A\nfleet view that cannot tell them apart cannot present either honestly.\n\nAbsent when the server has no durable evidence either way (the\nin-memory host-registry rows, which predate enrollment provenance)."
+            "description": "Provenance of the enrollment that put this executor in the fleet:\n`\"operator\"` for a row a human installed with the unattended `ah login`\n(Executor-Enrollment.md §2.3), `\"auto\"` for one the signed-in user's\nper-user daemon enrolled on their behalf (§2.4).\n\n§2.4.4 makes the distinction load-bearing for display: an `auto`\nexecutor going offline is the expected outcome of closing a laptop,\nwhile an `operator` executor's disappearance is an operator alert. A\nfleet view that cannot tell them apart cannot present either honestly.\n\nAbsent when the server has no durable evidence either way (the\nin-memory host-registry rows, which predate enrollment provenance)."
           },
           "tenantId": {
             "type": [

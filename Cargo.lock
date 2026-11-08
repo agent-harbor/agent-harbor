@@ -840,9 +840,11 @@ dependencies = [
 name = "ah-active-proxy"
 version = "0.6.17"
 dependencies = [
+ "ah-active-proxy",
  "ah-config-types",
  "ah-domain-types",
  "ah-llm-cost",
+ "ah-otel",
  "anthropic-ai-sdk",
  "async-openai",
  "blake3",
@@ -1683,6 +1685,7 @@ dependencies = [
  "ah-local-db",
  "ah-recorder",
  "ah-rest-api-contract",
+ "ah-safety-harness",
  "ah-test-paths",
  "ah-test-process-tree",
  "anyhow",
@@ -2839,6 +2842,7 @@ dependencies = [
 name = "ah-logging"
 version = "0.6.17"
 dependencies = [
+ "ah-domain-types",
  "ah-rest-api-contract",
  "anyhow",
  "chrono",
@@ -4169,6 +4173,7 @@ dependencies = [
  "ah-domain-types",
  "ah-ipc",
  "ah-local-db",
+ "ah-logging",
  "ah-passthrough-protocol",
  "ah-proc-contain",
  "ah-proc-inspect",
@@ -18090,6 +18095,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 name = "stackable-hooks"
 version = "0.6.17"
 dependencies = [
+ "cc",
  "ctor 0.2.9",
  "detours-rs",
  "exec-image-compat",

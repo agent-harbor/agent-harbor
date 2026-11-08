@@ -1427,7 +1427,7 @@ a mode of it**, and packaging owns only the first half.
 | Artifact                                                      | Scope              | Shipped state                                                                                       |
 | ------------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------- |
 | `ah-fs-snapshots-daemon` (LaunchDaemon / systemd system unit) | System             | Installed; enabled where the platform requires it for sandboxing                                    |
-| Enrollment-daemon unit (`ah-enrollment-daemon`)               | System             | Installed **dormant** — activated by `ah enroll daemon enable`                                      |
+| Enrollment-daemon unit (`ah-enrollment-daemon`)               | System             | Installed **dormant** — activated by `ah login service enable`                                      |
 | VM-image units (`ah-bootstrap`, TTL guard)                    | System             | Image-only; see [Cloud-VM-Base-Images.md](Cloud-VM-Base-Images.md)                                  |
 | Unified server plist (`com.agent-harbor.server`)              | System or per-user | Installed by `ah server install` for shared/production hosts                                        |
 | Per-user startup service (see below)                          | Per-user           | Installed **and registered to start at login**; it starts a daemon only when _run at startup_ is on |

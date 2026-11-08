@@ -17,8 +17,8 @@
 //!   `POST /api/v1/executors/self-enroll` route over real HTTP, redeemed at the
 //!   real `POST /api/v1/executors/enroll`, and the resulting SVID is used for a
 //!   real mTLS QUIC handshake against the real fleet listener.
-//! * `ah login`, `ah logout`, `ah enroll install` and `ah enroll status` are the
-//!   real binary.
+//! * `ah login` (signing in, its unattended form and `ah login status`) and
+//!   `ah logout` are the real binary.
 //!
 //! **The one stand-in, stated plainly.** `ah login` speaks the RFC 8628
 //! device-authorization grant, and those endpoints
@@ -726,11 +726,12 @@ async fn proxy_to_upstream(State(state): State<ProxyState>, req: Request) -> Res
 /// recorder.
 ///
 /// The recorder is not incidental: `e2e_login_enrolls_machine_without_ah_enroll`
-/// has to assert that **no** `ah enroll` ran, and "the test did not type it" is
-/// not that assertion — the daemon, or any child it spawns, could. Every `ah`
-/// invocation in these tests goes through [`UserHost::shim`], a tiny script that
-/// appends its argv and `exec`s the real binary, and the daemon spawner is
-/// pointed at the same shim via `AH_BIN`, so a `ah enroll` from anywhere in the
+/// has to assert that **no** enrollment by hand ran ([`is_enrollment_by_hand`]),
+/// and "the test did not type it" is not that assertion — the daemon, or any
+/// child it spawns, could. Every `ah` invocation in these tests goes through
+/// [`UserHost::shim`], a tiny script that appends its argv and `exec`s the
+/// real binary, and the daemon spawner is
+/// pointed at the same shim via `AH_BIN`, so such an `ah` from anywhere in the
 /// process tree lands in the log.
 pub struct UserHost {
     pub ah_home: PathBuf,
@@ -767,23 +768,28 @@ impl UserHost {
     /// under `%APPDATA%/agent-harbor`. A single hardcoded layout is wrong on
     /// every other platform — the previous `Library/Logs` spelling could never
     /// observe a Linux daemon.
+    ///
+    /// In dev mode (the dev shell exports `AH_DEV_MODE=1`, and the host does
+    /// not scrub it) the log moves into the worktree's namespace below that
+    /// directory (`ah_logging::log_dir_for`), as the daemon's state does. The
+    /// namespace is the one this test process resolves, which is the `ah`
+    /// child's only for a host without [`Self::with_workspace`] (the child
+    /// then runs in this process's working directory).
     pub fn daemon_log_path(&self) -> PathBuf {
+        assert!(
+            self.workspace.is_none(),
+            "daemon_log_path resolves the dev-mode namespace of this process's working directory"
+        );
         #[cfg(target_os = "macos")]
-        {
-            self.home.join("Library").join("Logs").join("daemon.log")
-        }
+        let primary = self.home.join("Library").join("Logs");
         #[cfg(target_os = "linux")]
-        {
-            self.home.join(".local").join("share").join("agent-harbor").join("daemon.log")
-        }
+        let primary = self.home.join(".local").join("share").join("agent-harbor");
         #[cfg(target_os = "windows")]
-        {
-            self.appdata.join("agent-harbor").join("daemon.log")
-        }
+        let primary = self.appdata.join("agent-harbor");
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            self.home.join("agent-harbor.log")
-        }
+        let primary = self.home.clone();
+        ah_logging::log_dir_for(&primary, ah_domain_types::get_worktree_suffix().as_deref())
+            .join("daemon.log")
     }
 }
 
@@ -940,7 +946,71 @@ impl UserHost {
     }
 }
 
-/// Assert that nothing in the process tree ran `ah enroll`.
+/// The `ah login` options that select its unattended (operator) form
+/// (CLI/login.md § Unattended enrollment and enrollment management).
+const UNATTENDED_LOGIN_OPTIONS: &[&str] = &[
+    "--bootstrap-token",
+    "--bootstrap-token-file",
+    "--identity-provider",
+    "--identity-spiffe-socket",
+    "--identity-cert",
+    "--identity-key",
+    "--identity-vault-addr",
+    "--identity-vault-mount",
+    "--identity-vault-role",
+    "--identity-vault-token",
+    "--identity-exec-command",
+    "--fleet-url",
+    "--unless-enrolled",
+    "--enrollment",
+    "--default",
+];
+
+/// The `ah login` subcommands that manage enrollments.
+const LOGIN_SUBCOMMANDS: &[&str] = &[
+    "list",
+    "status",
+    "pause",
+    "resume",
+    "set-default",
+    "reload",
+    "share",
+    "service",
+];
+
+/// The `ah login` subcommand a walk may use to observe what the daemon did.
+/// Only `status`, which is all the walks have ever been allowed.
+const READ_ONLY_LOGIN_SUBCOMMANDS: &[&str] = &["status"];
+
+/// Whether one recorded invocation (its argv joined by spaces, subcommand
+/// first) enrolls or manages an enrollment by hand rather than by signing in:
+/// the retired `ah enroll`, the unattended form of `ah login`
+/// (`--bootstrap-token[-file]`, the identity-provider options, `--fleet-url`,
+/// `--unless-enrolled`, `--enrollment`, `--default`), or an `ah login`
+/// enrollment subcommand. With `allow_read_only`, `ah login status`, the query
+/// a test may legitimately make, is not counted.
+pub fn is_enrollment_by_hand(invocation: &str, allow_read_only: bool) -> bool {
+    let words: Vec<&str> = invocation.split_whitespace().collect();
+    match words.first().copied() {
+        Some("enroll") => true,
+        Some("login") => {
+            let unattended = words.iter().any(|word| {
+                let flag = word.split('=').next().unwrap_or(word);
+                UNATTENDED_LOGIN_OPTIONS.contains(&flag)
+            });
+            let subcommand =
+                words.iter().skip(1).copied().find(|word| LOGIN_SUBCOMMANDS.contains(word));
+            let manages = subcommand.is_some_and(|sub| {
+                !(allow_read_only && READ_ONLY_LOGIN_SUBCOMMANDS.contains(&sub))
+            });
+            unattended || manages
+        }
+        _ => false,
+    }
+}
+
+/// Assert that nothing in the process tree enrolled this machine by hand: no
+/// `ah enroll`, no unattended `ah login`, no `ah login` enrollment subcommand.
 pub fn assert_no_enroll_invocation(user: &UserHost, log: &TestLog) {
     let invocations = user.invocations();
     assert!(
@@ -949,14 +1019,13 @@ pub fn assert_no_enroll_invocation(user: &UserHost, log: &TestLog) {
          (otherwise its negative assertion proves nothing); recorded={invocations:?}; {}",
         log.context()
     );
-    let enroll: Vec<&String> = invocations
-        .iter()
-        .filter(|line| line.split_whitespace().next() == Some("enroll"))
-        .collect();
+    let enroll: Vec<&String> =
+        invocations.iter().filter(|line| is_enrollment_by_hand(line, false)).collect();
     assert!(
         enroll.is_empty(),
-        "signing in must be the whole act: no `ah enroll` may run anywhere in the \
-         process tree, but these did: {enroll:?}; {}",
+        "signing in must be the whole act: no enrollment by hand (`ah enroll`, an \
+         unattended `ah login` or an `ah login` enrollment subcommand) may run \
+         anywhere in the process tree, but these did: {enroll:?}; {}",
         log.context()
     );
 }

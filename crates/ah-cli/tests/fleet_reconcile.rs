@@ -9,7 +9,7 @@
 //!
 //! These drive `ah_cli::fleet`'s reconciliation pass directly — the layer where
 //! the §2.4.4 ownership rule and the `daemon.accept-remote-tasks` mode are
-//! actually decided — plus the real `ah enroll install` binary for the
+//! actually decided — plus the real `ah login --bootstrap-token-file` binary for the
 //! concurrency entry.
 //!
 //! * `test_reconcile_leaves_operator_rows_untouched`
@@ -688,7 +688,7 @@ fn ah_bin() -> PathBuf {
 
 /// Fleet Connect M2 verification entry.
 ///
-/// A concurrent reconciliation and `ah enroll install` leave a well-formed
+/// A concurrent reconciliation and `ah login --bootstrap-token-file` leave a well-formed
 /// registry containing both rows, under the atomic lock-guarded upsert.
 ///
 /// Both writers perform a read-modify-write of the whole file, so without the
@@ -700,7 +700,7 @@ fn ah_bin() -> PathBuf {
 /// **Why the opportunistic race is not the whole test.** Running the two writers
 /// concurrently and checking the result is necessary but not sufficient: a
 /// reconciliation that takes no lock at all still passes it, because
-/// `reconcile_once` finishes in milliseconds while `ah enroll install` is a
+/// `reconcile_once` finishes in milliseconds while `ah login --bootstrap-token-file` is a
 /// process spawn, so the two read-modify-write windows never actually overlap.
 /// (Measured: with the reconciler's lock deleted, twelve rounds still passed.)
 /// The first phase below is therefore a *deterministic* serialization check —
@@ -720,7 +720,10 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
     // enrollments.toml lock" a measured fact rather than an inspected one.
     const GRACE: Duration = Duration::from_millis(750);
 
-    for (who, blocked) in [("reconcile_once", true), ("ah enroll install", true)] {
+    for (who, blocked) in [
+        ("reconcile_once", true),
+        ("ah login --bootstrap-token-file", true),
+    ] {
         let host = Host::new();
         let (addr, _counter, server) = start_mint_counter().await;
         let platform = format!("http://{addr}");
@@ -740,16 +743,16 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
             } else {
                 tokio::task::spawn_blocking(move || {
                     std::process::Command::new(ah_bin())
-                        .arg("enroll")
+                        .arg("login")
                         .arg("--state-dir")
                         .arg(&state_dir)
                         .arg("--control-socket")
                         .arg(&control_socket)
-                        .arg("install")
-                        .arg("--remote-server")
+                        .arg("--server")
                         .arg("https://operator.example")
-                        .arg("--name")
+                        .arg("--enrollment")
                         .arg("phase1-operator")
+                        .args(["--identity-provider", "spiffe"])
                         .output()
                         .map(|_| ())
                         .map_err(|err| err.to_string())
@@ -803,16 +806,16 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
         let operator_for_child = operator_name.clone();
         let install = tokio::task::spawn_blocking(move || {
             std::process::Command::new(ah_bin())
-                .arg("enroll")
+                .arg("login")
                 .arg("--state-dir")
                 .arg(&state_dir)
                 .arg("--control-socket")
                 .arg(&control_socket)
-                .arg("install")
-                .arg("--remote-server")
+                .arg("--server")
                 .arg("https://operator.example")
-                .arg("--name")
+                .arg("--enrollment")
                 .arg(&operator_for_child)
+                .args(["--identity-provider", "spiffe"])
                 .output()
         });
 
@@ -826,7 +829,7 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
         ));
         assert!(
             install_output.status.success(),
-            "round {round}: ah enroll install must succeed; {}",
+            "round {round}: ah login --bootstrap-token-file must succeed; {}",
             log.context()
         );
 
@@ -842,7 +845,7 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
 
         let operator = after.get(&operator_name).unwrap_or_else(|| {
             panic!(
-                "round {round}: the operator row `ah enroll install` wrote must survive the \
+                "round {round}: the operator row `ah login --bootstrap-token-file` wrote must survive the \
                  concurrent reconciliation; rows={:?}; {}",
                 after.enrollments.iter().map(|r| &r.name).collect::<Vec<_>>(),
                 log.context()
@@ -858,7 +861,7 @@ async fn test_reconcile_and_enroll_install_do_not_tear_registry() -> Result<()> 
         let auto = after.get(&auto_name).unwrap_or_else(|| {
             panic!(
                 "round {round}: the auto row reconciliation wrote must survive the concurrent \
-                 `ah enroll install`; rows={:?}; {}",
+                 `ah login --bootstrap-token-file`; rows={:?}; {}",
                 after.enrollments.iter().map(|r| &r.name).collect::<Vec<_>>(),
                 log.context()
             )

@@ -5,7 +5,7 @@
 //!
 //! M9 shipped the skeleton: bind the control socket, read the
 //! enrollments registry, log each entry, and serve the control-socket
-//! protocol so `ah enroll {reload,status,pause,resume,…}` can drive
+//! protocol so `ah login {reload,status,pause,resume,…}` can drive
 //! the running daemon over Unix-domain IPC.
 //!
 //! M10 replaces the placeholder per-name TaskHandle with a real
@@ -76,7 +76,7 @@ pub struct EnrollmentAgentArgs {
     /// human-readable duration (`500ms`, `2s`, `5m`) or the literal
     /// `never` to disable the idle-shutdown ticker. When present this
     /// takes precedence over the persistent `config.toml` knob set
-    /// by `ah enroll daemon set --idle-shutdown ...`. Hidden because
+    /// by `ah login service set --idle-shutdown ...`. Hidden because
     /// the production knob is the persistent config file; this flag
     /// exists for the LR1 integration tests so they don't have to
     /// stage a config file just to drive a tight window.
@@ -85,7 +85,7 @@ pub struct EnrollmentAgentArgs {
 
     /// M12: publish a PID file at this path while the daemon is up and
     /// remove it on a clean exit. The OS-service definitions written by
-    /// `ah enroll daemon enable` always pass it (systemd reads it as
+    /// `ah login service enable` always pass it (systemd reads it as
     /// `PIDFile=`, and it is how an operator — and the M12 E2E — tell a
     /// drained daemon from a killed one). Left unset the daemon
     /// publishes nothing, which keeps the M9/M10/M14 integration tests
@@ -100,7 +100,7 @@ pub struct EnrollmentAgentArgs {
     /// of running as an ordinary console process. The value is the SCM
     /// service name this process was registered under. Set
     /// automatically in the `ImagePath` written by
-    /// `ah enroll daemon enable`; passing it by hand fails with
+    /// `ah login service enable`; passing it by hand fails with
     /// `ERROR_FAILED_SERVICE_CONTROLLER_CONNECT`.
     #[arg(long = "windows-service", hide = true, value_name = "SERVICE_NAME")]
     pub windows_service: Option<String>,
@@ -308,7 +308,7 @@ impl EnrollmentAgentArgs {
         // M14: real production connector — files-based identity provider
         // (SPIFFE wiring lands alongside M15's pull-RPC work). Tasks whose
         // identity material is missing still surface a clear error in
-        // `ah enroll status`; the daemon stays up so siblings continue
+        // `ah login status`; the daemon stays up so siblings continue
         // to heartbeat.
         let mut pool_config = PoolConfig::new(Arc::new(ProductionConnector::new()));
         // Account Limits AL17: a fleet executor reports the limit
@@ -406,7 +406,7 @@ impl EnrollmentAgentArgs {
             .with_context(|| format!("bind router socket at {}", router_socket_path.display()))?;
 
         // M11: chgrp `enrollments.toml` (if it already exists from a
-        // prior `ah enroll install`) and pre-mint per-enrollment state
+        // prior `ah login --bootstrap-token-file`) and pre-mint per-enrollment state
         // dirs with the daemon-only perms.
         #[cfg(unix)]
         if let Some(g) = &groups {
@@ -704,8 +704,8 @@ async fn run_idle_ticker(
 /// Fleet Connect M2 splits enrollment ownership by provenance rather than by
 /// file: `source = "auto"` rows are minted, connected and torn down by the
 /// per-user daemon (§2.4), and `source = "operator"` rows by this one. The
-/// registry stays a single file — `ah enroll list` still shows both, and
-/// `ah enroll install` still promotes an auto row in place — but exactly one
+/// registry stays a single file — `ah login list` still shows both, and
+/// `ah login --bootstrap-token-file` still promotes an auto row in place — but exactly one
 /// process dials for any given row.
 ///
 /// The registry's `default` is carried through unchanged: it names the

@@ -13,7 +13,7 @@
  *
  * Everything is real (`../shf-m14/fleet-harness.ts`): an `ah server start`
  * hub, an `ah server enrollment-agent` executor enrolled through
- * `ah enroll install`, and the workstation's `ah daemon serve` whose catalog
+ * `ah login --bootstrap-token-file`, and the workstation's `ah daemon serve` whose catalog
  * names the hub, serving the CSR WebUI this test drives. The session is
  * created at the hub directly, so the workstation learns of it only from the
  * hub; the browser talks to the workstation daemon only. The stand-in agent

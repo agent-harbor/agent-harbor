@@ -6,7 +6,7 @@
 #![allow(clippy::print_stderr)]
 #![cfg(unix)]
 
-//! Login-First-Onboarding M6, phase A: `ah enroll` folded into `ah login`
+//! Login-First-Onboarding M6: `ah enroll` folded into `ah login`
 //! (`specs/CLI/login.md` § Planned Changes,
 //! `milestones/2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org`).
 //!
@@ -38,6 +38,9 @@
 //!   enrollment's dialed address and its identity certificate's expiry, read
 //!   from the registry and the certificate on disk, and says why there is no
 //!   live status; an expired certificate is reported as expired.
+//! * `test_login_m6_ah_enroll_is_unknown` — `ah enroll`, in every form, fails
+//!   as an unknown command and writes nothing, and `ah --help` names
+//!   `ah login` for enrollment.
 //!
 //! Nothing is mocked or faked. The hubs are real `ah server start` processes
 //! (REST + fleet QUIC over one database, API-key authenticated, real SVID CA);
@@ -1085,6 +1088,122 @@ fn test_login_m6_status_reports_identity_and_dial_target_offline() -> Result<()>
         registry.get("valid").is_none() && registry.get("fleet").is_some(),
         "only the named operator row is removed: {:?}; {}",
         registry.enrollments,
+        log.context()
+    );
+    Ok(())
+}
+
+// =============================================================================
+// test_login_m6_ah_enroll_is_unknown
+// =============================================================================
+
+/// Phase B: `ah enroll` is gone. Every form of it — the bare command, the
+/// unattended `install` a declarative deployment ran, and a management verb —
+/// fails as an unknown command and writes nothing, and `ah --help` sends the
+/// reader to `ah login` for enrollment instead.
+#[test]
+fn test_login_m6_ah_enroll_is_unknown() -> Result<()> {
+    let mut log =
+        fleet_connect_harness::TestLog::create(SUITE, "test_login_m6_ah_enroll_is_unknown")?;
+    let tmp = tempfile::tempdir().context("tempdir")?;
+    let home = tmp.path().join("home");
+    let state = tmp.path().join("enrollment-daemon");
+    std::fs::create_dir_all(&home)?;
+    let token_file = tmp.path().join("token");
+    write_secret(&token_file, "not-a-real-token")?;
+    let run = |args: &[&str], log: &mut fleet_connect_harness::TestLog| -> Result<Output> {
+        let output = Command::new(fleet_connect_harness::ah_bin())
+            .args(args)
+            .env("HOME", &home)
+            .env("AH_HOME", &home)
+            .env("XDG_STATE_HOME", tmp.path().join("xdg-state"))
+            .env("XDG_RUNTIME_DIR", tmp.path().join("xdg-runtime"))
+            .env("AH_DAEMON_PID_FILE", tmp.path().join("no-daemon.pid"))
+            .env_remove("AH_EXECUTOR_BOOTSTRAP_TOKEN")
+            .stdin(Stdio::null())
+            .output()
+            .context("run ah")?;
+        log.record(format!(
+            "$ ah {}\nstatus={:?}\nstdout={}\nstderr={}",
+            args.join(" "),
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        Ok(output)
+    };
+
+    let token = token_file.to_string_lossy().into_owned();
+    let state_dir = state.to_string_lossy().into_owned();
+    let retired: [&[&str]; 4] = [
+        &["enroll"],
+        &[
+            "enroll",
+            "--state-dir",
+            &state_dir,
+            "install",
+            "--remote-server",
+            "https://hub.example",
+            "--name",
+            "hub",
+            "--bootstrap-token-file",
+            &token,
+            "--unless-enrolled",
+        ],
+        &["enroll", "list"],
+        &["enroll", "daemon", "status"],
+    ];
+    for args in retired {
+        let output = run(args, &mut log)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        ensure!(
+            output.status.code() == Some(2),
+            "`ah {}` must fail as a usage error (exit 2); {}",
+            args.join(" "),
+            log.context()
+        );
+        ensure!(
+            stderr.contains("unrecognized subcommand 'enroll'"),
+            "`ah {}` must be refused as an unknown command, not parsed further; {}",
+            args.join(" "),
+            log.context()
+        );
+    }
+    ensure!(
+        !state.exists() && find_files(tmp.path(), "enrollments.toml").is_empty(),
+        "a refused `ah enroll install` must write no enrollment; {}",
+        log.context()
+    );
+
+    // `ah --help` lists no `enroll` command, and its `login` entry names
+    // enrollment.
+    let output = run(&["--help"], &mut log)?;
+    ensure!(output.status.success(), "ah --help; {}", log.context());
+    let help = String::from_utf8_lossy(&output.stdout).to_string();
+    let command_names: Vec<&str> = help
+        .lines()
+        .filter_map(|line| line.strip_prefix("  "))
+        .filter(|line| !line.starts_with(' ') && !line.starts_with('-'))
+        .filter_map(|line| line.split_whitespace().next())
+        .collect();
+    ensure!(
+        command_names.contains(&"login") && !command_names.contains(&"enroll"),
+        "`ah --help` must list `login` and no `enroll` command: {command_names:?}; {}",
+        log.context()
+    );
+    let login_entry = help
+        .lines()
+        .skip_while(|line| line.split_whitespace().next() != Some("login"))
+        .take_while(|line| {
+            line.split_whitespace().next() == Some("login") || line.starts_with("     ")
+        })
+        .flat_map(str::split_whitespace)
+        .collect::<Vec<_>>()
+        .join(" ");
+    ensure!(
+        login_entry.contains("enroll this host")
+            && login_entry.contains("ah login --bootstrap-token-file"),
+        "`ah --help` must name `ah login` for enrollment; its login entry is {login_entry:?}; {}",
         log.context()
     );
     Ok(())

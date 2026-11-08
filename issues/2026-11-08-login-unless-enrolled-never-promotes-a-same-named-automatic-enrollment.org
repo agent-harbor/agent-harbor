@@ -1,0 +1,122 @@
+#+TITLE: ah login --unless-enrolled never promotes a same-named automatic enrollment, so ah logout removes the declarative enrollment and a spent bootstrap token cannot restore it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor @ fac91e3fab9 (onboarding-enroll, even with agents), code reading only; not reproduced
+  :area: crates/ah-cli/src/enroll/mod.rs (install_operator_enrollment, the --unless-enrolled guard), crates/ah-cli/src/logout.rs (automatic-enrollment teardown), nix/nixos-modules/ah-enrollment-daemon.nix
+  :needs: a human decision (see Expected)
+  :END:
+
+* Observed
+
+  *Code reading, not a reproduction.* Found while finishing
+  Login-First-Onboarding M6 (=ah enroll= folded into =ah login=). No
+  behaviour was changed.
+
+  The unattended =ah login= (formerly =ah enroll install=) returns before it
+  looks at the row's source when =--unless-enrolled= is given and the row
+  already holds identity material
+  (=install_operator_enrollment= in =crates/ah-cli/src/enroll/mod.rs=):
+
+  #+begin_example
+  if args.unless_enrolled
+      && registry.get(&name).is_some()
+      && crate::fleet::has_identity_material(paths, &name)
+  { println_line("enrollment '…' already holds an identity; left unchanged");
+    return Ok(InstallOutcome::AlreadyEnrolled); }
+  #+end_example
+
+  The promotion of an =auto= row to =operator= (Executor-Enrollment.md
+  §2.4.4) happens only after that guard, so it never runs for an =auto= row
+  that holds an SVID when =--unless-enrolled= is given.
+
+  The NixOS =ah-enrollment-daemon= module runs
+  =ah login --server … --enrollment <name> --unless-enrolled= with a
+  =bootstrapTokenFile= or an =apiKeyFile= before every start of the unit.
+  The per-user daemon names the automatic enrollment it makes for a hub after
+  the hub's host, and the unattended form defaults =--enrollment= to the same
+  name.
+
+  The two only meet in one registry when the per-user daemon resolves the
+  module's state directory: the module passes =--state-dir= (by default
+  =/var/lib/agent-harbor/enrollment-daemon=), while the per-user daemon reads
+  =[enrollment] state-dir= and otherwise uses its own XDG state directory
+  (=EnrollmentPaths::resolve_for_host= in
+  =crates/ah-cli/src/enroll/paths.rs=). On a host that sets
+  =[enrollment] state-dir= to the module's directory, as Configuration.md asks
+  of a host that relocates it, and whose declarative enrollment has the hub's
+  name, the sequence that follows from the code is:
+
+  1. A person signs in to the hub with =ah login=. The per-user daemon
+     self-enrolls the host and writes an =auto= row with an SVID under that
+     name.
+  2. On the next start of the enrollment unit, the declarative
+     =ah login … --unless-enrolled= finds that row and its identity, prints
+     "already holds an identity; left unchanged" and exits. The row stays
+     =source = "auto"=, owned by the per-user daemon.
+  3. The person runs =ah logout=. It tears down the automatic enrollment of
+     the hub it signs out of (=fleet_teardown= in =crates/ah-cli/src/logout.rs=:
+     a =fleet::reconcile_once= pass removes the now-orphaned =auto= row, with
+     =fleet::forget_auto_enrollment= as the fallback) and wipes its identity,
+     which is the
+     enrollment the declarative configuration asked for.
+  4. On the next boot the declarative =ah login … --unless-enrolled= finds no
+     row and stages the token again:
+     - with =bootstrapTokenFile=, the token was already redeemed (or has
+       expired: bootstrap tokens are single-use and live at most 15 minutes),
+       so redemption fails and the host stays unenrolled until an operator
+       supplies a fresh token;
+     - with =apiKeyFile=, a fresh token is minted, so the host recovers.
+
+  The other order does not fail: if the declarative row is written first, it
+  is an =operator= row and signing in does not demote it. The failure needs the automatic row to exist before the declarative command
+  first runs with =--unless-enrolled=.
+
+* Expected
+
+  The specs disagree, or rather do not decide the combination:
+
+  - CLI/login.md § Unattended enrollment and enrollment management: "=--unless-enrolled=
+    leaves an enrollment of that name that already holds an
+    SVID untouched, without reading (or minting) the token". Read literally,
+    the code does what it says.
+  - The same section, and Executor-Enrollment.md §2.4.4: the unattended form
+    against a hub this machine is signed in to *promotes* the automatic
+    enrollment to an operator one in place, keeping its SVID.
+  - Executor-Enrollment.md §2.3.2 and Self-Hosted-Fleet.md §3.2 say
+    =--unless-enrolled= exists so that "later starts leave the enrolled
+    identity alone": it guards the identity, not necessarily the row's
+    ownership.
+  - §2.4.4 does not address an =--unless-enrolled= run over an =auto= row.
+
+  *Not specified. Proposed* (needs a human decision): let =--unless-enrolled=
+  skip only the token (and the mint), not the promotion, so that an =auto=
+  row holding an SVID is promoted to =operator= in place, keeping that SVID,
+  exactly as a run without =--unless-enrolled= already does (which stages no
+  token over a kept SVID either). The declarative enrollment would then
+  survive =ah logout=, as an operator enrollment should
+  (CLI/login.md § ah logout: "Operator enrollments … on the same host are
+  untouched"). The alternative is to keep the current behaviour and state in
+  CLI/login.md and §2.4.4 that a declarative enrollment sharing its name with
+  a signed-in hub is owned by the sign-in until a run without
+  =--unless-enrolled= promotes it.
+
+* Evidence
+
+  Code at fac91e3fab9:
+  =crates/ah-cli/src/enroll/mod.rs= (=install_operator_enrollment=: the
+  =--unless-enrolled= guard, then =keeps_auto_identity= and =promoted_from_auto=),
+  =crates/ah-cli/src/logout.rs= (the automatic-enrollment teardown),
+  =crates/ah-cli/src/login/enrollment.rs= (=run_unattended=: the default
+  enrollment name is =derive_name_from_server=),
+  =nix/nixos-modules/ah-enrollment-daemon.nix= (the per-start
+  =ah login … --unless-enrolled=). No host has been observed in this state.
+
+* Related
+
+  - issues/2026-11-02-enroll-install-unless-enrolled-treats-an-expired-svid-as-a-live-identity.org:
+    the same guard, which also decides from file presence alone.
+  - milestones/2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org,
+    M6.

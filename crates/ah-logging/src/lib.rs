@@ -287,7 +287,7 @@ impl CliLoggingArgs {
     /// 2. If `log_file` contains relative path with directory, append to `log_dir`
     /// 3. If `log_file` is just a filename, combine with `log_dir`
     /// 4. If no custom path specified, use platform standard location
-    fn resolve_log_path(&self, component: &str) -> std::path::PathBuf {
+    pub fn resolve_log_path(&self, component: &str) -> std::path::PathBuf {
         if let Some(log_file) = &self.log_file {
             let log_file_path = std::path::Path::new(log_file);
 
@@ -413,8 +413,16 @@ pub fn get_standard_log_path_for_component(component: &str) -> std::path::PathBu
 /// This function provides platform-specific log file paths:
 /// - Windows: %APPDATA%\agent-harbor\agent-harbor.log
 /// - macOS: ~/Library/Logs/agent-harbor.log
-/// - Linux: ~/.local/share/agent-harbor/agent-harbor.log
+/// - Linux: ${XDG_DATA_HOME:-~/.local/share}/agent-harbor/agent-harbor.log
 /// - Other: ~/agent-harbor.log (fallback)
+///
+/// In dev mode (a `dev` build with `AH_DEV_MODE=1` inside a git worktree)
+/// the file moves into the worktree's own directory, named by the same
+/// `{dirname}-{hash}` component that isolates its state
+/// ([`ah_domain_types::get_worktree_suffix`], [`log_dir_for`]). Every
+/// component log lives beside this file
+/// ([`get_standard_log_path_for_component`]), so a worktree's daemon never
+/// writes the user's own daemon's `daemon.log`.
 ///
 /// # Returns
 /// A PathBuf containing the appropriate log file path for the current platform
@@ -432,51 +440,90 @@ pub fn get_standard_log_path_for_component(component: &str) -> std::path::PathBu
 /// }
 /// ```
 pub fn get_standard_log_path() -> PathBuf {
+    let primary =
+        primary_log_dir_with(|key| std::env::var_os(key)).unwrap_or_else(fallback_primary_log_dir);
+    log_dir_for(&primary, ah_domain_types::get_worktree_suffix().as_deref())
+        .join("agent-harbor.log")
+}
+
+/// The directory the user's own (production) Agent Harbor writes its logs
+/// to, resolved from an injected environment; `None` when the variable the
+/// platform's location derives from is unset or empty.
+///
+/// - Linux: `${XDG_DATA_HOME:-$HOME/.local/share}/agent-harbor` (an
+///   `XDG_DATA_HOME` that is not absolute is ignored, as `dirs::data_dir`
+///   does);
+/// - macOS: `$HOME/Library/Logs`;
+/// - Windows: `%APPDATA%\agent-harbor`;
+/// - elsewhere: `$HOME`.
+///
+/// The daemon's default log is `daemon.log` here. The test-harness guard on a
+/// daemon's log (`ah_server::primary_state_guard`) refuses a test daemon whose
+/// log file lies directly in this directory.
+pub fn primary_log_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let non_empty = |key: &str| env(key).filter(|value| !value.is_empty()).map(PathBuf::from);
     #[cfg(target_os = "windows")]
     {
-        // Windows: %APPDATA%\agent-harbor\agent-harbor.log
-        //
-        // Prefer the APPDATA env var over dirs::data_dir() because the latter
-        // calls SHGetKnownFolderPath which can fail when USERPROFILE is
-        // overridden (e.g., in sandbox environments where agent subprocesses
-        // run with an isolated session-home).  When the API fails,
-        // dirs::data_dir() returns None and the old fallback
-        // (C:\Users\Default\AppData\Roaming) is a protected system directory.
-        let mut path = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .or_else(dirs::data_dir)
-            .unwrap_or_else(std::env::temp_dir);
-        path.push("agent-harbor");
-        path.push("agent-harbor.log");
-        path
+        non_empty("APPDATA").map(|appdata| appdata.join("agent-harbor"))
     }
-
     #[cfg(target_os = "macos")]
     {
-        // macOS: ~/Library/Logs/agent-harbor.log
-        let mut path = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
-        path.push("Library");
-        path.push("Logs");
-        path.push("agent-harbor.log");
-        path
+        non_empty("HOME").map(|home| home.join("Library").join("Logs"))
     }
-
     #[cfg(target_os = "linux")]
     {
-        // Linux: ~/.local/share/agent-harbor/agent-harbor.log
-        let mut path = dirs::data_dir()
-            .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp")));
-        path.push("agent-harbor");
-        path.push("agent-harbor.log");
-        path
+        non_empty("XDG_DATA_HOME")
+            .filter(|data| data.is_absolute())
+            .or_else(|| non_empty("HOME").map(|home| home.join(".local").join("share")))
+            .map(|data| data.join("agent-harbor"))
     }
-
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
-        // Fallback for other OSes
-        let mut path = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"));
-        path.push("agent-harbor.log");
-        path
+        non_empty("HOME")
+    }
+}
+
+/// [`primary_log_dir_with`] when the environment names no location: the
+/// platform directory `dirs` finds without it, else a temporary directory.
+fn fallback_primary_log_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        // `dirs::data_dir()` calls SHGetKnownFolderPath, which can fail when
+        // USERPROFILE is overridden (sandboxed agent subprocesses run with an
+        // isolated session-home); `APPDATA` is preferred above for that reason.
+        dirs::data_dir().unwrap_or_else(std::env::temp_dir).join("agent-harbor")
+    }
+    #[cfg(target_os = "macos")]
+    {
+        dirs::home_dir()
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("Library")
+            .join("Logs")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        dirs::data_dir()
+            .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp")))
+            .join("agent-harbor")
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    {
+        dirs::home_dir().unwrap_or_else(|| PathBuf::from("/tmp"))
+    }
+}
+
+/// The log directory for a worktree namespace: `primary` itself without one;
+/// with one, the namespace below Agent Harbor's own directory of `primary`.
+/// That is `<primary>/<suffix>` where `primary` is already Agent Harbor's
+/// (Linux, Windows), and `<primary>/agent-harbor/<suffix>` on macOS, whose
+/// `~/Library/Logs` is shared with every other program — the directory the
+/// `ah-fs-snapshots-daemon` of the same worktree logs to
+/// (`ah_domain_types::workspace::DaemonPaths::log_dir`).
+pub fn log_dir_for(primary: &std::path::Path, worktree_suffix: Option<&str>) -> PathBuf {
+    match worktree_suffix.filter(|suffix| !suffix.is_empty()) {
+        None => primary.to_path_buf(),
+        Some(suffix) if cfg!(target_os = "macos") => primary.join("agent-harbor").join(suffix),
+        Some(suffix) => primary.join(suffix),
     }
 }
 
@@ -573,6 +620,21 @@ pub fn init_to_file_with_config(
     log_path: &std::path::Path,
     config: FileLoggingConfig,
 ) -> anyhow::Result<LoggingGuard> {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(default_env_filter_directive(default_level, component)));
+    init_to_file_with_filter(filter, format, log_path, config)
+}
+
+/// [`init_to_file_with_config`] for a process that builds its own filter
+/// (`llm-api-proxy`, whose default directives and credential-bearing target
+/// caps are its own): the same bounded, private, redacted file writer, and the
+/// same guard to keep alive.
+pub fn init_to_file_with_filter(
+    filter: EnvFilter,
+    format: LogFormat,
+    log_path: &std::path::Path,
+    config: FileLoggingConfig,
+) -> anyhow::Result<LoggingGuard> {
     let writer = file_logging::SecureFileWriter::new(log_path, config, format)?;
     let (nonblocking, worker) = tracing_appender::non_blocking::NonBlockingBuilder::default()
         .buffered_lines_limit(8_192)
@@ -581,7 +643,7 @@ pub fn init_to_file_with_config(
         .finish(writer);
     let dropped_lines = nonblocking.error_counter();
 
-    init_with_writer(component, default_level, format, nonblocking)?;
+    init_with_filter_and_writer(filter, format, nonblocking)?;
 
     // Store the path only after all fallible initialization has succeeded.
     let canonical_path = if log_path.is_absolute() {
@@ -641,6 +703,17 @@ where
 {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(default_env_filter_directive(default_level, component)));
+    init_with_filter_and_writer(filter, format, writer)
+}
+
+fn init_with_filter_and_writer<W>(
+    filter: EnvFilter,
+    format: LogFormat,
+    writer: W,
+) -> anyhow::Result<()>
+where
+    W: for<'writer> tracing_subscriber::fmt::MakeWriter<'writer> + Send + Sync + 'static,
+{
     // Every record is scrubbed of credentials on its way to the writer
     // (specs/Fleet-Observability.md FOBS-AREQ4), so error text another
     // process sent cannot leak a token whichever call site logs it.
@@ -1043,6 +1116,124 @@ mod tests {
     fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    /// Defect A of `issues/2026-11-05-leaked-test-daemons-poll-host-zfs-and-melt-the-host.org`:
+    /// a dev-mode daemon of a worktree kept its state in the worktree's
+    /// namespace but wrote the user's own daemon's `daemon.log`. In dev mode
+    /// the default daemon log is in the same `{dirname}-{hash}` namespace as
+    /// the state; the user's own log is never the answer.
+    #[test]
+    fn a_dev_mode_daemon_log_is_namespaced_like_its_state() {
+        let _guard = env_lock().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let root = tempfile::tempdir().expect("tempdir");
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = [
+            "AH_DEV_MODE",
+            "HOME",
+            "XDG_DATA_HOME",
+            AH_LOG_FILE_ENV,
+            "AH_INSTANCE_NAME",
+        ]
+        .into_iter()
+        .map(|key| (key, std::env::var_os(key)))
+        .collect();
+        std::env::set_var("AH_DEV_MODE", "1");
+        std::env::set_var("HOME", root.path());
+        std::env::set_var("XDG_DATA_HOME", root.path().join("data"));
+        std::env::remove_var(AH_LOG_FILE_ENV);
+        std::env::remove_var("AH_INSTANCE_NAME");
+
+        // The test runs in this crate's directory, inside the checkout.
+        let suffix = ah_domain_types::get_worktree_suffix();
+        let daemon_log = get_standard_log_path_for_component("daemon");
+
+        for (key, value) in saved {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        let suffix = suffix.expect("a dev build in dev mode inside a worktree has a namespace");
+        let primary = if cfg!(target_os = "macos") {
+            root.path().join("Library/Logs")
+        } else {
+            root.path().join("data/agent-harbor")
+        };
+        assert_ne!(
+            daemon_log,
+            primary.join("daemon.log"),
+            "a dev-mode daemon must not log to the user's own daemon.log"
+        );
+        let namespace = if cfg!(target_os = "macos") {
+            primary.join("agent-harbor").join(&suffix)
+        } else {
+            primary.join(&suffix)
+        };
+        assert_eq!(daemon_log, namespace.join("daemon.log"));
+    }
+
+    /// Production (no namespace) logs to the primary location; a namespace
+    /// goes below Agent Harbor's own log directory.
+    #[test]
+    fn the_log_dir_is_the_primary_without_a_namespace_and_below_it_with_one() {
+        let primary = std::path::Path::new("/u/logs");
+        assert_eq!(log_dir_for(primary, None), primary);
+        assert_eq!(log_dir_for(primary, Some("")), primary);
+        let expected = if cfg!(target_os = "macos") {
+            primary.join("agent-harbor/wt-0123abcd")
+        } else {
+            primary.join("wt-0123abcd")
+        };
+        assert_eq!(log_dir_for(primary, Some("wt-0123abcd")), expected);
+    }
+
+    /// The primary log directory is read from the user's environment.
+    #[test]
+    fn the_primary_log_dir_follows_the_platform_resolution() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| std::ffi::OsString::from(value))
+            }
+        };
+        let home_only = primary_log_dir_with(env(&[("HOME", "/u")]));
+        let with_data = primary_log_dir_with(env(&[("HOME", "/u"), ("XDG_DATA_HOME", "/x")]));
+        let relative_data = primary_log_dir_with(env(&[("HOME", "/u"), ("XDG_DATA_HOME", "x")]));
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                home_only,
+                Some(PathBuf::from("/u/.local/share/agent-harbor"))
+            );
+            assert_eq!(with_data, Some(PathBuf::from("/x/agent-harbor")));
+            assert_eq!(
+                relative_data, home_only,
+                "a relative XDG_DATA_HOME is ignored"
+            );
+        }
+        if cfg!(target_os = "macos") {
+            assert_eq!(home_only, Some(PathBuf::from("/u/Library/Logs")));
+            assert_eq!(with_data, home_only);
+        }
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert_eq!(primary_log_dir_with(env(&[])), None);
+        }
+    }
+
+    /// An explicit `--log-file` is the log, whatever the mode.
+    #[test]
+    fn an_explicit_log_file_is_honoured() {
+        let args = CliLoggingArgs {
+            log_level: None,
+            log_format: None,
+            log_dir: None,
+            log_file: Some("/explicit/daemon.log".to_string()),
+        };
+        assert_eq!(
+            args.resolve_log_path("agent-harbor"),
+            PathBuf::from("/explicit/daemon.log")
+        );
     }
 
     /// Verifies that redact() masks sensitive data in Display and Debug.

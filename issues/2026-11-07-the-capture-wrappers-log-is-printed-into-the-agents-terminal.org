@@ -1,0 +1,62 @@
+#+TITLE: The capture wrapper's log is printed into the agent's terminal, and a notification client's disconnect is logged as an ERROR
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: agent-harbor @ c63b6252a82 (origin/agents), on a fleet host
+  :area: crates/llm-api-proxy/src/main.rs (init_tracing), crates/llm-api-proxy/src/notification_socket.rs
+  :END:
+
+* Observed
+
+  In an =ai --ah-lite= Claude Code session on a fleet host, this line was
+  printed twice into the agent's terminal, on top of Claude Code's TUI and
+  interleaved with its prompt line:
+
+  #+begin_example
+  2026-11-07T20:25:55.369764Z ERROR llm_api_proxy::notification_socket: Error handling notification client: Broken pipe (os error 32)
+  #+end_example
+
+  Two defects meet in that line.
+
+  1. The log goes to the agent's terminal. A recorded launch runs
+     =ah agent start= in the recorder's PTY, and =ah agent start= runs the
+     agent under the transparent-capture wrapper
+     =llm-api-proxy raw-tls-mitm-launch --inherit-child-stdio -- <agent>=, whose
+     stdin, stdout and stderr are that PTY and which the agent inherits.
+     =ah agent start= logs to its file and passes the path to the wrapper in
+     =AH_LOG_FILE= (crates/ah-cli/src/agent/start.rs, the wrapper command
+     builder), but the wrapper ignores it: =main= installs its subscriber with
+     =init_tracing=, which writes to stdout, or to stderr for the device relay
+     (=--remote-proxy=); both are the PTY. The recorder starts its child with
+     =RUST_LOG=error= unless the launch names one
+     (=ah_recorder::pty::apply_recorded_child_logging_defaults=), and the
+     wrapper inherits it, so every =ERROR= record of the wrapper process, from
+     any of its in-process components (the MITM, the notification socket, the
+     device relay, the limit recorder, ...), lands in the agent's terminal;
+     with any other =RUST_LOG= (the wrapper's own default is
+     =info,llm_api_proxy=debug=) more of them do.
+
+  2. A notification client that goes away is logged as an error.
+     =NotificationSocketServer::run= logs any error of a client's handler at
+     =ERROR= unless its kind is =ConnectionReset=. A client that closes before
+     the server's next write, its greeting included, makes that write fail
+     with =EPIPE= (=BrokenPipe=), which is logged as
+     =Error handling notification client=. =attach_outbound= and the shutdown
+     drain have the same =ConnectionReset=-only check.
+
+* Expected
+
+  The wrapper's log goes to the log file whenever its stdio is the agent's
+  terminal, never to that terminal; and a client disconnecting from the
+  notification socket is not an error.
+
+* Suggested direction
+
+  Install the wrapper's subscriber on a file for =raw-tls-mitm-launch
+  --inherit-child-stdio= (local and relay): =AH_LOG_FILE= when set, else the
+  standard =llm-api-proxy= log file, through ah-logging's bounded, private,
+  redacting file writer. Classify =BrokenPipe=, =ConnectionReset=,
+  =ConnectionAborted=, =NotConnected= and =UnexpectedEof= on a client's socket
+  as a disconnect, logged at =DEBUG=.

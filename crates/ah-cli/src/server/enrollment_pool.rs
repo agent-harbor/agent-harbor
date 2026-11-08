@@ -8,7 +8,7 @@
 //! task drives one [`ConnectionContext`]: identity-provider load →
 //! QUIC connect → `Hello` → heartbeat loop. Failures (disconnect,
 //! identity error, panic) are isolated to the affected task and
-//! surfaced via the shared [`Status`] map so `ah enroll status` shows
+//! surfaced via the shared [`Status`] map so `ah login status` shows
 //! per-enrollment health asymmetrically.
 //!
 //! ## Connector indirection
@@ -50,7 +50,7 @@ use crate::enroll::control_protocol::{
 use ah_connectivity::control_messages::ControlMessage;
 use ah_enroll_config::{EnrollmentEntry, EnrollmentRegistry, EnrollmentState};
 
-/// Per-enrollment runtime telemetry surfaced via `ah enroll status`
+/// Per-enrollment runtime telemetry surfaced via `ah login status`
 /// and the four M10 integration tests. Cheap to clone (everything
 /// is small POD).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,13 +91,13 @@ pub struct EnrollmentRuntimeStatus {
     ///
     /// It is also the rate limiter's counter, and it is carried out
     /// through [`crate::enroll::control_protocol::EnrollmentStatus`]
-    /// to `ah enroll status`, so a user looking at a machine that is
+    /// to `ah login status`, so a user looking at a machine that is
     /// not connecting can tell a re-mint that is being backed off from
     /// one that has not been attempted at all.
     pub remint_attempts: u32,
     /// Fleet Connect M3: re-mints that actually produced a fresh
     /// capability. Monotonic for the life of the task, and likewise
-    /// reported by `ah enroll status`: `attempts` without `succeeded`
+    /// reported by `ah login status`: `attempts` without `succeeded`
     /// is a mint the server keeps refusing.
     pub remints_succeeded: u64,
     /// Login-First-Onboarding M6: when the current connecting episode began
@@ -116,7 +116,7 @@ pub struct EnrollmentRuntimeStatus {
 impl EnrollmentRuntimeStatus {
     /// Record why the last attempt failed. The text often comes from the
     /// hub (a refusal) and may quote the credential it was sent, so it is
-    /// scrubbed before it reaches `ah enroll status` and the daemon's status
+    /// scrubbed before it reaches `ah login status` and the daemon's status
     /// (specs/Fleet-Observability.md FOBS-AREQ4); the explanation is kept.
     fn record_error(&mut self, text: impl AsRef<str>) {
         self.last_error = Some(ah_rest_api_contract::redaction::redact_secrets(
@@ -151,7 +151,7 @@ pub enum RuntimeState {
     /// We have given up on the current backoff round; will retry on
     /// the next attempt boundary.
     Lost,
-    /// Operator paused this enrollment via `ah enroll pause`.
+    /// Operator paused this enrollment via `ah login pause`.
     Paused,
 }
 
@@ -198,7 +198,7 @@ pub struct LiveConnection {
 /// connection driver each need all four, and a seven- or eight-parameter
 /// signature is where a mis-ordered `Arc` stops being a compile error.
 pub struct TaskChannels {
-    /// Runtime telemetry surfaced by `ah enroll status`.
+    /// Runtime telemetry surfaced by `ah login status`.
     pub status: Arc<RwLock<EnrollmentRuntimeStatus>>,
     /// Poked by [`EnrollmentPool::reload`] and [`EnrollmentPool::set_state`].
     pub notify_reload: Arc<Notify>,
@@ -307,7 +307,7 @@ pub trait RevocationRecovery: Send + Sync + 'static {
 /// later attempt might fix — offline, a 5xx, a 429, an expired login — is
 /// [`RemintRefusal::Transient`] and keeps the existing rate-limited retry.
 /// A `403 self_enroll_forbidden` is [`RemintRefusal::PolicyDenied`]: the episode
-/// ends, the policy's name is recorded where `ah enroll status` will read it,
+/// ends, the policy's name is recorded where `ah login status` will read it,
 /// and the mint endpoint is left alone.
 #[derive(Debug)]
 pub enum RemintRefusal {
@@ -1533,7 +1533,7 @@ async fn recover_refused_identity(
             // §2.4.5's fail-closed exit. The tenant withholds the verb, so the
             // next request would be refused for the same reason by the same
             // policy; the episode stops and the diagnostic names the policy, on
-            // the row `ah enroll status` reads.
+            // the row `ah login status` reads.
             Err(RemintRefusal::PolicyDenied { policy, detail }) => {
                 warn!(
                     component = "ah-enrollment-pool",
@@ -2869,7 +2869,7 @@ mod report_answer_tests {
 ///    (either a SPIFFE socket or `identity-cert` / `identity-key` PEM
 ///    paths). Bootstrap-token redemption — the optional step when no
 ///    identity material has been minted yet — is a documented operator
-///    workflow (`ah enroll install --bootstrap-token …`) that runs out
+///    workflow (`ah login --bootstrap-token …`) that runs out
 ///    of band; the daemon's per-enrollment task only ever dials with
 ///    existing material.
 ///
@@ -3080,7 +3080,7 @@ pub mod production_connector {
                 IdentityProviderKind::Vault => {
                     // SC20 Phase 3.E: dispatch to the Vault PKI provider.
                     // The entry must carry the four `identity-vault-*`
-                    // fields written by `ah enroll install
+                    // fields written by `ah login
                     // --identity-provider vault` (see
                     // crates/ah-enroll-config/src/lib.rs).
                     use ah_identity_provider::vault_provider::{
@@ -3698,7 +3698,7 @@ pub mod production_connector {
             // umask publishes the directory that holds the executor's
             // private key as world-traversable `0755`. Tighten it to `0700`
             // while it is still empty — before any key material lands in it
-            // — matching the mode `ah enroll` already gives its
+            // — matching the mode the unattended `ah login` already gives its
             // per-enrollment state dirs (see `enroll::write_bootstrap_source`
             // and `fleet::write_bootstrap_source`).
             tokio::fs::set_permissions(identity_dir, std::fs::Permissions::from_mode(0o700))

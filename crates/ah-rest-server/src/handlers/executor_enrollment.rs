@@ -101,7 +101,7 @@ pub struct EnrollErrorBody {
     ///
     /// It is a field rather than a phrase inside `detail` because a daemon has
     /// to put the name in front of a human — on the enrollment row and in
-    /// `ah enroll status` — and scraping it back out of an English sentence
+    /// `ah login status` — and scraping it back out of an English sentence
     /// would make that diagnostic depend on the sentence's wording.
     /// `skip_serializing_if` keeps every body that has no policy behind it
     /// byte-identical to what this route returned before.
@@ -702,7 +702,7 @@ async fn deny_in_tx(
 /// * **Scope** — the resulting executor is owner-scoped: the owner rides on the
 ///   minted token and is written onto `issued_svids` at redemption, and
 ///   placement only considers the executor for that user's own sessions until
-///   `ah enroll share --team <id>` widens it.
+///   `ah login share --team <id>` widens it.
 /// * **Identity** — the `executor_id` is derived from `(tenant, device_id)`, so
 ///   a reaped machine coming back binds to its existing row.
 /// * **Idempotency** — a second mint while a valid SVID is outstanding is
@@ -1081,7 +1081,7 @@ pub struct ShareExecutorResponse {
 ///
 /// Widen an owner-scoped enrollment so placement will also consider it for
 /// sessions requested by live members of `team_id` (§2.4.5's
-/// `ah enroll share --team <id>`).
+/// `ah login share --team <id>`).
 ///
 /// Two independent checks, both against live state rather than a cached claim
 /// (§3.4.1 "evaluated on the receiving server against current DB membership +

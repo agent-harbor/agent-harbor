@@ -555,7 +555,7 @@ multiplexes enrollments per
   long-lived process handles every enrollment in the host's
   enrollment registry. At first boot the registry has exactly
   one entry (seeded from the cloud-init payload); operators MAY
-  add more later via `ah enroll install` without rebuilding the
+  add more later via the unattended `ah login` without rebuilding the
   image.
 
 **Phase 1 — bootstrap script `ah-bootstrap.service`** _(oneshot,

@@ -1,8 +1,11 @@
 // Copyright 2025 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `ah enroll` — user-facing management of the enrollment-daemon's
-//! enrollment registry (M9). Mutating subcommands write
+//! The enrollment-registry operations behind the enrollment forms of
+//! `ah login` and `ah logout --enrollment` (`login::enrollment`; CLI/login.md
+//! § Unattended enrollment and enrollment management). `ah enroll`, which
+//! used to expose them, was folded into `ah login` (Login-First-Onboarding
+//! M6). Mutating subcommands write
 //! `$STATE/agent-harbor/enrollment-daemon/enrollments.toml` atomically
 //! and (best-effort) signal the running daemon's control socket so it
 //! hot-reloads its connection pool.
@@ -50,87 +53,8 @@ impl From<CliIdentityProvider> for IdentityProviderKind {
     }
 }
 
-#[derive(Debug, Clone, Args)]
-pub struct EnrollArgs {
-    /// Override the state-directory root used by the registry +
-    /// per-enrollment subdirs. Defaults to
-    /// `$XDG_STATE_HOME/agent-harbor/enrollment-daemon`.
-    #[arg(long = "state-dir", global = true)]
-    pub state_dir: Option<PathBuf>,
-
-    /// Override the daemon's control-socket path. Defaults to
-    /// `$XDG_RUNTIME_DIR/agent-harbor/enrollment-daemon.ctl.sock`.
-    #[arg(long = "control-socket", global = true)]
-    pub control_socket: Option<PathBuf>,
-
-    #[command(subcommand)]
-    pub command: EnrollCommands,
-}
-
-#[derive(Debug, Clone, Subcommand)]
-pub enum EnrollCommands {
-    /// Add or update an enrollment row in enrollments.toml.
-    Install(Box<InstallArgs>),
-    /// Print one row per enrollment with status + last connect.
-    List,
-    /// Detailed status for one or all enrollments.
-    Status(StatusArgs),
-    /// Pause an enrollment — keep config, disconnect.
-    Pause(PauseArgs),
-    /// Resume a paused enrollment.
-    Resume(ResumeArgs),
-    /// Mark which enrollment local sessions use by default.
-    SetDefault(SetDefaultArgs),
-    /// Remove an enrollment + wipe its identity material.
-    Uninstall(UninstallArgs),
-    /// Widen an owner-scoped (self-enrolled) enrollment to a team.
-    Share(ShareArgs),
-    /// Force the daemon to re-read enrollments.toml right now.
-    Reload,
-    /// OS-service lifecycle subgroup (`enable`, `disable`, `status`, `restart`).
-    Daemon(DaemonArgs),
-}
-
-#[derive(Debug, Clone, Args)]
-pub struct InstallArgs {
-    /// HTTPS browser/API origin used to redeem the bootstrap token.
-    #[arg(long)]
-    pub remote_server: String,
-
-    /// Logical name for this enrollment. Defaults to the URL host.
-    #[arg(long)]
-    pub name: Option<String>,
-
-    /// Mark this enrollment as the default for local sessions.
-    #[arg(long)]
-    pub default: bool,
-
-    #[command(flatten)]
-    pub operator: OperatorEnrollmentArgs,
-
-    /// Mint the bootstrap token at install time with the API key in this file
-    /// (surrounding whitespace trimmed), authenticating to `--remote-server`
-    /// as `Authorization: ApiKey <key>`, exactly as `ah executors mint-token`
-    /// does. Lets a headless host hold a long-lived, revocable key instead of
-    /// a single-use token that expires within minutes (Self-Hosted-Fleet.md
-    /// §3.2). With `--unless-enrolled`, an enrollment that already holds an
-    /// SVID makes no mint request at all. The executor id is this host's
-    /// hostname, and the minted `fleet_url` is used when `--fleet-url` is
-    /// absent. Neither the key nor the minted token is printed or logged.
-    //
-    // Not part of `OperatorEnrollmentArgs`: `ah login` declares its own
-    // `--api-key-file` (an OSS sign-in, or this mint in its unattended form;
-    // CLI/login.md) and hands it to `install_operator_enrollment` itself.
-    #[arg(
-        long = "api-key-file",
-        value_name = "PATH",
-        conflicts_with_all = ["bootstrap_token", "bootstrap_token_file"]
-    )]
-    pub api_key_file: Option<PathBuf>,
-}
-
 /// The options an operator enrollment is made with, shared by
-/// `ah enroll install` and the unattended form of `ah login`
+/// the unattended form of `ah login`
 /// (CLI/login.md § Planned Changes), so the two parse — and are validated —
 /// by one definition.
 ///
@@ -230,7 +154,7 @@ impl OperatorEnrollmentArgs {
     }
 }
 
-/// `ah enroll share --team <id>` — widen an owner-scoped enrollment.
+/// `ah login share --team <id>` — widen an owner-scoped enrollment.
 ///
 /// A self-enrolled executor is owner-scoped: placement only considers it for
 /// its enrolling user's own sessions (Executor-Enrollment.md §2.4.5). This
@@ -281,11 +205,6 @@ pub struct SetDefaultArgs {
 }
 
 #[derive(Debug, Clone, Args)]
-pub struct UninstallArgs {
-    pub name: String,
-}
-
-#[derive(Debug, Clone, Args)]
 pub struct DaemonArgs {
     #[command(subcommand)]
     pub command: DaemonCommands,
@@ -315,35 +234,6 @@ pub struct DaemonSetArgs {
     pub idle_shutdown: Option<String>,
 }
 
-impl EnrollArgs {
-    pub async fn run(self, config: &crate::config::ConfigResult) -> Result<()> {
-        // `resolve_for_host`, not `resolve`: `ah enroll` must land on the same
-        // `enrollments.toml` the per-user daemon writes `auto` rows to and the
-        // enrollment-agent reads `operator` rows from, including when an
-        // operator relocated it with `[enrollment] state-dir`. The explicit
-        // flags still win, so a caller pinning a directory keeps doing so.
-        let paths = paths::EnrollmentPaths::resolve_for_host(
-            &config.resolved_json,
-            self.state_dir.as_deref(),
-            self.control_socket.as_deref(),
-        )
-        .context("resolve enrollment-daemon paths")?;
-
-        match self.command {
-            EnrollCommands::Install(args) => run_install(&paths, *args).await,
-            EnrollCommands::List => run_list(&paths).await,
-            EnrollCommands::Status(args) => run_status(&paths, args).await,
-            EnrollCommands::Pause(args) => run_pause(&paths, args).await,
-            EnrollCommands::Resume(args) => run_resume(&paths, args).await,
-            EnrollCommands::SetDefault(args) => run_set_default(&paths, args).await,
-            EnrollCommands::Uninstall(args) => run_uninstall(&paths, args).await,
-            EnrollCommands::Share(args) => run_share(&paths, config, args).await,
-            EnrollCommands::Reload => run_reload(&paths).await,
-            EnrollCommands::Daemon(args) => run_daemon(&paths, args).await,
-        }
-    }
-}
-
 /// The trimmed content of the secret file named by `flag`; an empty file is
 /// an error. The content itself never appears in an error message.
 fn read_secret_file(path: &std::path::Path, flag: &str) -> Result<String> {
@@ -357,9 +247,10 @@ fn read_secret_file(path: &std::path::Path, flag: &str) -> Result<String> {
 }
 
 /// The environment variable that supplies the bootstrap token when neither
-/// `--bootstrap-token` nor `--bootstrap-token-file` does (CLI/server.md
-/// § ah enroll). Read only once an operator enrollment is being made, so an
-/// ambient value never turns a person's `ah login` into one.
+/// `--bootstrap-token` nor `--bootstrap-token-file` does (CLI/login.md
+/// § Unattended enrollment and enrollment management). Read only once an
+/// operator enrollment is being made, so an ambient value never turns a
+/// person's `ah login` into one.
 pub const BOOTSTRAP_TOKEN_ENV: &str = "AH_EXECUTOR_BOOTSTRAP_TOKEN";
 
 /// The bootstrap token named by `--bootstrap-token` or `--bootstrap-token-file`,
@@ -437,29 +328,15 @@ async fn mint_with_api_key_file(
     Ok(minted)
 }
 
-async fn run_install(paths: &paths::EnrollmentPaths, args: InstallArgs) -> Result<()> {
-    let name = derive_name(&args)?;
-    install_operator_enrollment(
-        paths,
-        &name,
-        &args.remote_server,
-        args.default,
-        &args.operator,
-        args.api_key_file.as_deref(),
-    )
-    .await?;
-    Ok(())
-}
-
 /// Write (or promote) the operator enrollment `name` for `remote_server`,
 /// signal the daemons that own the row before and after, and print what
 /// happened.
 ///
-/// The one implementation behind `ah enroll install` and the unattended form
-/// of `ah login` (`--bootstrap-token[-file]`, `--api-key-file`, the
-/// identity-provider options, `--fleet-url`, `--unless-enrolled`;
-/// CLI/login.md § Planned Changes), so a declarative deployment that moves
-/// from one to the other writes the same row.
+/// The implementation of the unattended form of `ah login`
+/// (`--bootstrap-token[-file]`, `--api-key-file`, the identity-provider
+/// options, `--fleet-url`, `--unless-enrolled`; CLI/login.md § Unattended
+/// enrollment and enrollment management), so a declarative deployment that
+/// moved to it from `ah enroll install` writes the same row.
 ///
 /// `api_key_file` is `--api-key-file`: when given, the bootstrap token is
 /// minted against `remote_server` with that key (Self-Hosted-Fleet.md §3.2)
@@ -545,9 +422,10 @@ pub(crate) async fn install_operator_enrollment(
         .map(|token| write_bootstrap_source(paths, &name, token))
         .transpose()?;
 
-    // Executor-Enrollment.md §2.4.4: "`ah enroll install --remote-server <url>`
-    // against a server that already has an `auto` row **promotes** that row to
-    // `operator` in place, **keeping the existing SVID**."
+    // Executor-Enrollment.md §2.4.4: an operator install (the unattended
+    // `ah login`) against a server that already has an `auto` row
+    // **promotes** that row to `operator` in place, **keeping the existing
+    // SVID**.
     //
     // Keeping the SVID is not automatic, and before Fleet Connect M3 it did not
     // happen: the row written below is assembled entirely from the arguments, so
@@ -562,7 +440,7 @@ pub(crate) async fn install_operator_enrollment(
     // wherever the operator did not state a replacement. Only `auto` rows are
     // treated this way: an operator re-installing over their own row is
     // restating a configuration they hold, and silently keeping fields they
-    // omitted would make `ah enroll install` un-idempotent for the flow it was
+    // omitted would make the unattended `ah login` un-idempotent for the flow it was
     // written for.
     let promoted_from_auto = registry.get(&name).is_some_and(|row| row.is_daemon_owned());
     let inherited = promoted_from_auto.then(|| registry.get(&name).cloned()).flatten();
@@ -788,7 +666,7 @@ impl LiveViews {
 }
 
 pub(crate) async fn run_list(paths: &paths::EnrollmentPaths) -> Result<()> {
-    // §2.2 promises "one row in `ah enroll list` output per enrollment", and
+    // §2.2 promises one row in the list output per enrollment (`ah login list`), and
     // after Fleet Connect M2 no single daemon can supply them all. The union
     // of both owners' live views and the registry is what keeps that promise —
     // see `union_rows`, which `status` renders through as well.
@@ -1119,41 +997,21 @@ pub(crate) async fn run_set_default(
     Ok(())
 }
 
-async fn run_uninstall(paths: &paths::EnrollmentPaths, args: UninstallArgs) -> Result<()> {
-    remove_enrollment(paths, &args.name, RemovalScope::AnyRow).await?;
-    println_line(&format!("enrollment '{}' uninstalled", args.name));
-    Ok(())
-}
-
-/// Which rows [`remove_enrollment`] may remove.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RemovalScope {
-    /// Any row (`ah enroll uninstall`, unchanged).
-    AnyRow,
-    /// Operator rows only (`ah logout --enrollment <NAME>`). An automatic row
-    /// belongs to the user's sign-in: removing it here would be undone by the
-    /// next reconcile pass while the session lasts, so the command refuses and
-    /// names the form that does remove it.
-    OperatorOnly,
-}
-
-/// Remove the enrollment `name` and wipe its identity material, then tell the
-/// enrollment-agent to drop its connection.
+/// Remove the operator enrollment `name` and wipe its identity material,
+/// then tell the enrollment-agent to drop its connection: the implementation
+/// of `ah logout --enrollment <NAME>` (CLI/login.md § ah logout).
 ///
-/// The one implementation behind `ah enroll uninstall` and
-/// `ah logout --enrollment <NAME>` (CLI/login.md § Planned Changes).
-pub(crate) async fn remove_enrollment(
-    paths: &paths::EnrollmentPaths,
-    name: &str,
-    scope: RemovalScope,
-) -> Result<()> {
+/// An automatic row is refused. It belongs to the user's sign-in: removing it
+/// here would be undone by the next reconcile pass while the session lasts, so
+/// the command names the form that does remove it.
+pub(crate) async fn remove_enrollment(paths: &paths::EnrollmentPaths, name: &str) -> Result<()> {
     let lock = RegistryLock::acquire(&paths.registry_path())
         .context("acquire the enrollment-registry lock")?;
     let mut registry = EnrollmentRegistry::load_or_default(&paths.registry_path())?;
     let Some(row) = registry.get(name) else {
         bail!("enrollment '{name}' not found");
     };
-    if scope == RemovalScope::OperatorOnly && row.is_daemon_owned() {
+    if row.is_daemon_owned() {
         bail!(
             "enrollment '{name}' is this computer's automatic enrollment for {}; it is \
              removed by signing out: `ah logout --server {}`",
@@ -1185,7 +1043,7 @@ pub(crate) async fn remove_enrollment(
     Ok(())
 }
 
-/// `ah enroll share --team <id>`.
+/// `ah login share --team <id>`.
 ///
 /// Resolves which enrollment to widen, which executor row it holds, and which
 /// platform session authenticates the call, then asks the server to widen it.
@@ -1201,7 +1059,7 @@ pub(crate) async fn run_share(
 ) -> Result<()> {
     let team = args.team.trim();
     if team.is_empty() {
-        bail!("ah enroll share: --team requires a team id");
+        bail!("ah login share: --team requires a team id");
     }
 
     let registry = EnrollmentRegistry::load_or_default(&paths.registry_path())
@@ -1401,7 +1259,7 @@ async fn run_daemon_set(paths: &paths::EnrollmentPaths, args: DaemonSetArgs) -> 
     }
 
     if !touched {
-        bail!("ah enroll daemon set: no knob specified (pass --idle-shutdown=<spec>)");
+        bail!("ah login service set: no knob specified (pass --idle-shutdown=<spec>)");
     }
 
     cfg.save_atomic(&cfg_path)?;
@@ -1413,22 +1271,11 @@ async fn run_daemon_set(paths: &paths::EnrollmentPaths, args: DaemonSetArgs) -> 
     Ok(())
 }
 
-fn derive_name(args: &InstallArgs) -> Result<String> {
-    if let Some(name) = &args.name {
-        if name.is_empty() {
-            bail!("--name must not be empty");
-        }
-        return Ok(name.clone());
-    }
-    derive_name_from_server(&args.remote_server)
-}
-
 /// The enrollment `<name>` a server URL maps to: its host.
 ///
-/// Extracted from [`derive_name`] because the Fleet Connect M2 reconciler must
-/// derive **the same** name from a platform session's server URL that
-/// `ah enroll install --remote-server <same url>` would derive. If the two ever
-/// disagreed, `ah enroll install` against a server the daemon already
+/// The Fleet Connect M2 reconciler and the unattended `ah login` both derive
+/// the enrollment name from the server URL here, so they agree. If the two ever
+/// disagreed, `ah login --bootstrap-token[-file]` against a server the daemon already
 /// auto-enrolled would create a second row instead of performing §2.4.4's
 /// documented in-place promotion — and the daemon would go on reconciling the
 /// orphan.
@@ -1445,7 +1292,7 @@ pub fn derive_name_from_server(remote_server: &str) -> Result<String> {
 /// connected, or `None` when the row looks healthy.
 ///
 /// Operator rows always return `None`: their disconnection is an operator
-/// alert raised elsewhere (§6.7.1), not something `ah enroll status`
+/// alert raised elsewhere (§6.7.1), not something `ah login status`
 /// editorialises about. For auto rows the reason is the daemon's own last
 /// error when it recorded one, and otherwise the state that explains the
 /// absence of a connection — a laptop that is merely paused is not a failure,
@@ -1459,7 +1306,7 @@ fn auto_row_disconnect_reason(st: &control_protocol::EnrollmentStatus) -> Option
     }
     match st.state {
         control_protocol::EnrollmentStatusState::Paused => Some(format!(
-            "paused; run `ah enroll resume {}` to reconnect this device",
+            "paused; run `ah login resume {}` to reconnect this device",
             st.name
         )),
         control_protocol::EnrollmentStatusState::Active if st.spawned_secs == 0 => Some(
@@ -1485,7 +1332,7 @@ fn format_enrollment_list_line(st: &control_protocol::EnrollmentStatus) -> Strin
     line
 }
 
-/// The exact line `ah enroll status` prints for one enrollment.
+/// The exact line `ah login status` prints for one enrollment.
 ///
 /// Public so a test can assert on what a user actually sees rather than on the
 /// struct behind it: every field here exists to be read by a person, and a
@@ -1540,7 +1387,7 @@ fn push_identity_expiry(line: &mut String, not_after: Option<&str>, expired: Opt
     }
 }
 
-/// `ah enroll list` rendering for a row no responding daemon reports: the
+/// `ah login list` rendering for a row no responding daemon reports: the
 /// on-disk registry knows the provenance even though it knows nothing about
 /// connection state, so the source column is still honest here.
 fn format_registry_list_line(
@@ -1568,11 +1415,11 @@ fn format_registry_list_line(
     line
 }
 
-/// `ah enroll status` rendering for a row no responding daemon reports.
+/// `ah login status` rendering for a row no responding daemon reports.
 ///
 /// Mirrors [`format_enrollment_status_line`]'s shape for the fields the
 /// on-disk row actually knows, and carries the recorded reconciliation failure
-/// so `ah enroll status` answers "why is this device not in my fleet?" whether
+/// so `ah login status` answers "why is this device not in my fleet?" whether
 /// the row's owner is down (`DaemonOffline`) or simply is not the daemon that
 /// answered (`NotOwnedByResponder`).
 fn format_registry_status_line(
@@ -1734,8 +1581,8 @@ mod tests {
         );
     }
 
-    /// Fleet Connect M0 verification: "`ah enroll list` output distinguishes
-    /// daemon-managed rows from operator rows, and `ah enroll status` names
+    /// Fleet Connect M0 verification: "`ah login list` output distinguishes
+    /// daemon-managed rows from operator rows, and `ah login status` names
     /// the failure reason on a disconnected auto row."
     ///
     /// Exercises the two renderers `run_list`/`run_status` print through, plus
@@ -1780,19 +1627,19 @@ mod tests {
         log.record(format!("list auto:     {auto_line}"));
         assert!(
             operator_line.contains("source=operator"),
-            "`ah enroll list` must tag operator rows, got: {operator_line}"
+            "`ah login list` must tag operator rows, got: {operator_line}"
         );
         assert!(
             auto_line.contains("source=auto"),
-            "`ah enroll list` must tag daemon-managed rows, got: {auto_line}"
+            "`ah login list` must tag daemon-managed rows, got: {auto_line}"
         );
         assert_ne!(
             operator_line.contains("source=auto"),
             auto_line.contains("source=auto"),
-            "the two row kinds must be distinguishable in `ah enroll list` output"
+            "the two row kinds must be distinguishable in `ah login list` output"
         );
 
-        // `ah enroll status` names *why* a daemon-managed row is not connected.
+        // `ah login status` names *why* a daemon-managed row is not connected.
         let auto_status = format_enrollment_status_line(&auto);
         log.record(format!("status auto: {auto_status}"));
         assert!(
@@ -1830,12 +1677,12 @@ mod tests {
         log.record(format!("status paused auto: {paused_line}"));
         assert!(
             paused_line.contains("not-connected-because=paused")
-                && paused_line.contains("ah enroll resume fleet.example.com"),
+                && paused_line.contains("ah login resume fleet.example.com"),
             "a paused auto row must name the reason and the remedy, got: {paused_line}"
         );
 
         // An operator row that is down is an operator alert (§6.7.1), not
-        // something `ah enroll status` narrates on the daemon's behalf.
+        // something `ah login status` narrates on the daemon's behalf.
         let down_operator = EnrollmentStatus {
             state: EnrollmentStatusState::Paused,
             ..operator.clone()
@@ -1909,54 +1756,55 @@ mod tests {
         }
     }
 
+    /// Parse `ah login <argv>` through the real command tree (`crate::Cli`),
+    /// so what is pinned is what a user's argv reaches.
+    fn parse_login(argv: &[&str]) -> Result<crate::login::LoginArgs, clap::Error> {
+        use clap::Parser as _;
+        let mut full = vec!["ah", "login"];
+        full.extend_from_slice(argv);
+        match crate::Cli::try_parse_from(full)?.command {
+            Some(crate::Commands::Login(args)) => Ok(args),
+            _ => panic!("`ah login` parsed as another command"),
+        }
+    }
+
     /// Self-Hosted-Fleet M3: `--bootstrap-token-file` reads and trims the
     /// token, refuses an empty file, and cannot be combined with the inline
     /// flag.
     #[test]
     #[serial_test::parallel(env)]
     fn bootstrap_token_file_is_read_trimmed_and_exclusive() {
-        use clap::Parser as _;
-
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            install: super::InstallArgs,
-        }
-
         let dir = tempfile::tempdir().unwrap();
         let token_file = dir.path().join("token");
         std::fs::write(&token_file, "\n  header.payload.sig \n").unwrap();
-        let cli = Cli::try_parse_from([
-            "install",
-            "--remote-server",
+        let cli = parse_login(&[
+            "--server",
             "https://hub.example.test",
             "--bootstrap-token-file",
             token_file.to_str().unwrap(),
             "--unless-enrolled",
         ])
         .unwrap();
-        assert!(cli.install.operator.unless_enrolled);
+        assert!(cli.operator.unless_enrolled);
         assert_eq!(
-            super::resolve_bootstrap_token(&cli.install.operator).unwrap().as_deref(),
+            super::resolve_bootstrap_token(&cli.operator).unwrap().as_deref(),
             Some("header.payload.sig")
         );
 
         let empty = dir.path().join("empty");
         std::fs::write(&empty, " \n").unwrap();
-        let cli = Cli::try_parse_from([
-            "install",
-            "--remote-server",
+        let cli = parse_login(&[
+            "--server",
             "https://hub.example.test",
             "--bootstrap-token-file",
             empty.to_str().unwrap(),
         ])
         .unwrap();
-        assert!(super::resolve_bootstrap_token(&cli.install.operator).is_err());
+        assert!(super::resolve_bootstrap_token(&cli.operator).is_err());
 
         assert!(
-            Cli::try_parse_from([
-                "install",
-                "--remote-server",
+            parse_login(&[
+                "--server",
                 "https://hub.example.test",
                 "--bootstrap-token",
                 "t",
@@ -2164,14 +2012,6 @@ mod tests {
     #[test]
     #[serial_test::parallel(env)]
     fn api_key_file_is_exclusive_with_token_flags_and_refuses_an_empty_file() {
-        use clap::Parser as _;
-
-        #[derive(clap::Parser)]
-        struct Cli {
-            #[command(flatten)]
-            install: super::InstallArgs,
-        }
-
         let mut log =
             TestLog::new("api_key_file_is_exclusive_with_token_flags_and_refuses_an_empty_file");
         let dir = tempfile::tempdir().unwrap();
@@ -2179,19 +2019,15 @@ mod tests {
         std::fs::write(&key_file, "\n  ahk_example_key \n").unwrap();
         let key_arg = key_file.to_str().unwrap();
 
-        let cli = Cli::try_parse_from([
-            "install",
-            "--remote-server",
+        let cli = parse_login(&[
+            "--server",
             "https://hub.example.test",
             "--api-key-file",
             key_arg,
             "--unless-enrolled",
         ])
         .unwrap();
-        assert_eq!(
-            cli.install.api_key_file.as_deref(),
-            Some(key_file.as_path())
-        );
+        assert_eq!(cli.api_key_file.as_deref(), Some(key_file.as_path()));
         assert_eq!(
             super::read_secret_file(&key_file, "--api-key-file").unwrap(),
             "ahk_example_key"
@@ -2201,9 +2037,8 @@ mod tests {
             ["--bootstrap-token", "t"],
             ["--bootstrap-token-file", key_arg],
         ] {
-            let parsed = Cli::try_parse_from([
-                "install",
-                "--remote-server",
+            let parsed = parse_login(&[
+                "--server",
                 "https://hub.example.test",
                 "--api-key-file",
                 key_arg,

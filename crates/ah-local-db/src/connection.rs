@@ -2004,17 +2004,25 @@ impl Database {
     }
 }
 
-#[cfg(target_os = "windows")]
+/// The per-user directory under which the daemon database's
+/// `agent-harbor/` directory lives, from the process environment.
 fn daemon_data_dir() -> PathBuf {
-    std::env::var_os("APPDATA")
+    daemon_data_dir_with(|key| std::env::var_os(key))
+}
+
+/// [`daemon_data_dir`] from an injected environment.
+#[cfg(target_os = "windows")]
+fn daemon_data_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    env("APPDATA")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// [`daemon_data_dir`] from an injected environment.
 #[cfg(target_os = "macos")]
-fn daemon_data_dir() -> PathBuf {
-    std::env::var_os("HOME")
+fn daemon_data_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    env("HOME")
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
@@ -2022,18 +2030,28 @@ fn daemon_data_dir() -> PathBuf {
         .join("Application Support")
 }
 
+/// [`daemon_data_dir`] from an injected environment.
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-fn daemon_data_dir() -> PathBuf {
-    std::env::var_os("XDG_DATA_HOME")
+fn daemon_data_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    env("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| {
-            std::env::var_os("HOME")
+            env("HOME")
                 .filter(|path| !path.is_empty())
                 .map(PathBuf::from)
                 .map(|home| home.join(".local").join("share"))
         })
         .unwrap_or_else(|| PathBuf::from(".").join(".local").join("share"))
+}
+
+/// The directory the user's own daemon keeps `daemon.sqlite` in when neither
+/// `AH_DAEMON_DB_PATH` nor `AH_HOME` is set and no worktree suffix applies
+/// ([`Database::default_daemon_path`]), resolved from an injected environment.
+/// The test-harness guard on a daemon's state
+/// (`ah_server::primary_state_guard`) treats it as the primary's.
+pub fn primary_daemon_dir_with(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> PathBuf {
+    daemon_data_dir_with(env).join("agent-harbor")
 }
 
 /// Result of a database health check.

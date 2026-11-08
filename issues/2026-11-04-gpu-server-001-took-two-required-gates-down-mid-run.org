@@ -523,9 +523,9 @@
   mid-job in the tenth entry. m3's free space moved between 11 GiB and 44 GiB
   across this run. Nothing was collected or deleted from here.
 
-* A pattern behind four of this campaign's "flaky" failures
+* A pattern behind six of this campaign's "flaky" failures
 
-  Four assertions have now failed on contended hosts, and they share a shape
+  Six assertions have now failed on contended hosts, and they share a shape
   worth naming, because it says the remedy is not a bigger budget.
 
   | test                                        | the question it means to ask | how it asks                 | observed        |
@@ -534,6 +534,8 @@
   | =hostile_markup_converts_in_linear_time=    | is the algorithm linear?     | =elapsed < 2 s= per case    | 2.364645073 s   |
   | =test_remaining_decreases=                  | does remaining time shrink?  | a wall-clock deadline       | =second.is_some()= false |
   | =a_live_monitor_keeps_warning...=           | does it keep warning?        | log lines within a window   | 0 warnings      |
+  | =test_cpu_delta=                            | did it accrue CPU?           | a 120 ms *wall-clock* loop  | under 80 ms CPU |
+  | =test_detecting_over_long_commands_is_fast= | is the detector linear?      | the clock, per its name      | over budget, loaded host |
 
   Each has a structural answer available -- how many =limactl= invocations
   happened, what the growth rate is across two input sizes, whether the
@@ -639,3 +641,103 @@
 
   Nothing on this tree touches it: the only Windows change in the run is the
   Playwright step's bound, and that step was skipped.
+
+* Fifteenth entry: the Linux leg of run 42443142995 -- seven failures, one already fixed
+
+  =21925 tests run: 21918 passed (8 slow), 7 failed=, in a =library-unit= step
+  of 52.9 minutes.
+
+  | test                                                           | evidence                            | reading |
+  |----------------------------------------------------------------+-------------------------------------+---------|
+  | =prompt_stdin::a_sigterm_to_the_wrapper_reaches_the_backgrounded_agent= | =left: Some(143)= vs =right: Some(42)= | the wrapper was itself killed by SIGTERM (128+15) instead of the agent's TERM handler returning 42: a signal race |
+  | =agent_executor::test_agent_process_normal_exit_preserves_late_output= | =Error: deadline has elapsed=  | timeout |
+  | =agent_executor::test_agent_process_root_exit_retires_inherited_pipe_writers= | =Error: deadline has elapsed= | timeout |
+  | =detection::test_detecting_over_long_commands_is_fast=         | its name states its budget          | the wall-clock pattern above, sixth instance |
+  | =agent::start::sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries= | panic in =start.rs= | *unclassified* |
+  | =agent::start::sandbox_environment_keeps_the_developers_tool_cache_locations= | panic in =start.rs= | *unclassified* |
+  | =model_defaults::default_model_ids_have_one_source_of_truth=    | a platform-independent source scan  | *already fixed* |
+
+** The one that is closed
+
+   =default_model_ids_have_one_source_of_truth= is neither a fleet fault nor
+   open. It failed on the darwin leg of the same run for the same reason, it
+   reproduces anywhere, and its fix landed on =agents= after this run started:
+   two literals the scan cannot ask to be centralised, one a wire identifier and
+   one load-bearing for a build script that =#[path]=-includes its file. It will
+   not recur.
+
+** The two that are honestly unclassified
+
+   The =agent::start= pair. Their panic messages are truncated at the line edge
+   in the job log, and this workspace is aarch64-darwin, so running them was not
+   an option. They did *not* fail on the darwin leg of the same run, so they are
+   Linux-only in manifestation at least. Anyone on Linux can settle them in a
+   minute; guessing from a truncated line would not have been worth the words.
+
+** What this run settles about the aggregate, which is worth knowing first
+
+   =Rust tests= reported =failure= while =windows-x64 (1/3)= was still
+   =in_progress= and 2/3 and 3/3 were still =queued=. The aggregate does not
+   wait for the Windows legs.
+
+   So the Windows shards -- the ones that cannot finish inside two waves, and
+   whose budget arithmetic fills
+   [[file:2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org]] --
+   are *not* what holds this required check from reporting. Linux and darwin
+   decide it. A month of Windows work would not have moved this gate, and that
+   is the first thing to tell anyone about to start some.
+
+* Sixteenth entry, and a correction: the gc-roots stager failure is NOT ambient GC
+
+  =lint= failed on =Verify release builds hold a GC root until their outputs are
+  copied= in both runs 42443142995 and the promotion of 897c19db38. I filed the
+  first as the ambient-collection question of the ninth entry. That is wrong for
+  half of it, and the second run says so by how *fast* it failed.
+
+  | run        | step time | =unrooted_path_is_deleted_rooted_path_is_kept= | =electron_stager_survives_collection= |
+  |------------+-----------+------------------------------------------------+---------------------------------------|
+  | 42443142995| 6.1 min   | FAIL                                           | FAIL                                  |
+  | 897c19db38 | *0.1 min* | *PASS*                                         | FAIL                                  |
+
+  =electron_stager_survives_collection= has now failed twice out of twice, and
+  the second time the whole step took *six seconds*:
+
+  #+begin_example
+  AssertionError: ['bash', 'scripts/stage-electron-linux-portable-cli.sh'] exited 1, expected 0
+  Missing executable /nix/store/wcrdw78s2zha31bnqjgf5pwmi7bg22ak-ah-portable/bin/ah
+  #+end_example
+
+  Nothing is collected in six seconds. A garbage collection racing a copy is a
+  story about a window; this has no window. So the fixture store path the stager
+  is handed does not contain =bin/ah= at the moment it is asked for, which is a
+  contract mismatch, not a race -- and a *deterministic* one, which makes it
+  much cheaper to settle than the ledger's usual fare.
+
+  Its sibling is the opposite: =unrooted_path_is_deleted_rooted_path_is_kept=
+  failed once in two and passed on the slower run, which is the ambient-GC
+  shape the ninth entry describes. The two were failing together and I read them
+  as one thing; they are two.
+
+** Where to look, for whoever is on Linux
+
+   The test seeds three fixtures -- =("ah", "ah-fs-snapshots-daemon",
+   "llm-api-proxy")= as =<binary>-portable= each holding =bin/<binary>= -- and
+   then runs the real stager against them. The failure says the =ah-portable=
+   path exists (it has a hash) but holds no =bin/ah=, so the question is whether
+   the path the stager resolves is the path the fixture wrote: the file's own
+   header mentions a =STUB_NIX= for exactly this seam, and a rename on either
+   side of it would produce precisely this message.
+
+   It reproduces in six seconds on any Linux host, which is the whole reason
+   this entry exists: it is the one item in this ledger that does not need a
+   contended runner or a lucky window to see.
+
+** Why this correction matters more than the entry
+
+   Two of this campaign's failures were first filed as fleet faults and later
+   turned out to be deterministic defects: this one, and the =TS2300= duplicate
+   that looked like three unrelated gate failures. The reverse also happened
+   twice -- =aws-lc-sys= and the =agent::monitor= pair were filed as
+   deterministic and proved intermittent. A first failure gives you the
+   mechanism; only a second tells you which kind of thing you have, and this
+   ledger should be read with that in mind.
