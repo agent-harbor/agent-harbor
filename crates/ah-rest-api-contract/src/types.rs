@@ -3326,6 +3326,18 @@ pub struct SessionActivity {
     /// The classes the agent's signals cannot observe.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state_unobservable: Option<Vec<String>>,
+    /// Why the session is not at a safe checkpoint (`turn_running`,
+    /// `tool_execution`, `sub_agent`, `menu`, `dialog`, `question`,
+    /// `unobservable:<class>`); empty when it is one. Published by every
+    /// runner as `session.activity.checkpoint`
+    /// (`specs/Live-Upgrades.md` § Safe checkpoint). Absent from a runner that
+    /// predates it: the checkpoint is then unknown, never reached.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_blockers: Option<Vec<String>>,
+    /// When the checkpoint condition began to hold, in epoch milliseconds of
+    /// the runner's clock. The 5 s quiet period counts from here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_since: Option<u64>,
     /// The session is `running`, and its runner (the process that owns the
     /// agent's terminal) is on an older Agent Harbor build than the one
     /// installed on its host. This is information, not a pending upgrade:

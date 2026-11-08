@@ -1782,6 +1782,19 @@ impl LegacySessionEventSummary {
             {
                 self.apply_activity_state(&observation.payload);
             }
+            SessionEvent::SessionActivityObservation(observation)
+                if observation.name.as_slice()
+                    == ah_agent_activity::CHECKPOINT_EVENT.as_bytes() =>
+            {
+                // A payload that does not parse changes nothing: the last
+                // report stands, and none at all means the checkpoint is unknown.
+                if let Some(report) =
+                    ah_agent_activity::CheckpointReport::from_payload(&observation.payload)
+                {
+                    self.activity.checkpoint_blockers = Some(report.blockers.clone());
+                    self.activity.checkpoint_since = report.holds_since;
+                }
+            }
             SessionEvent::Error(error) => {
                 self.activity
                     .failure_reason
@@ -1934,6 +1947,22 @@ fn non_blank_legacy_metadata_value(value: Option<String>) -> Option<String> {
     } else {
         Some(trimmed.to_string())
     }
+}
+
+/// The daemon's query of the safe checkpoint (Live-Upgrades.md § Safe
+/// checkpoint): `Some(true)` once the runner's published condition has held for
+/// the quiet period at `now_ms`, `Some(false)` while a blocker stands or the
+/// period has not passed, and `None` when the runner published no report (an
+/// older runner), which an upgrade must read as "not reached".
+pub fn session_checkpoint_reached(
+    activity: &ah_rest_api_contract::SessionActivity,
+    now_ms: u64,
+) -> Option<bool> {
+    let blockers = activity.checkpoint_blockers.clone()?;
+    Some(
+        ah_agent_activity::CheckpointReport::from_parts(blockers, activity.checkpoint_since)
+            .reached(now_ms),
+    )
 }
 
 fn legacy_session_summary_from_events<'a>(
@@ -16176,6 +16205,62 @@ mod tests {
         assert!(
             !session.activity.awaiting_input,
             "a persisted terminal session cannot await input"
+        );
+    }
+
+    /// LU-M5: the checkpoint the runner publishes reaches the session view,
+    /// and the daemon's query answers "reached" only after the quiet period.
+    #[test]
+    fn lu_m5_session_summary_projects_the_checkpoint() {
+        let checkpoint = |payload: serde_json::Value, at: u64| {
+            SessionEvent::session_activity_observation(
+                ah_agent_activity::CHECKPOINT_EVENT,
+                payload.to_string(),
+                at,
+            )
+        };
+        let summary = legacy_session_summary_from_events(&[]);
+        assert_eq!(
+            session_checkpoint_reached(&summary.activity, 1_800_000_100_000),
+            None,
+            "a session that published none has an unknown checkpoint"
+        );
+        let busy = legacy_session_summary_from_events(&[checkpoint(
+            serde_json::json!({"safe": false, "blockers": ["tool_execution"], "holds_since": null}),
+            1_800_000_001_000,
+        )]);
+        let json = serde_json::to_value(&busy.activity).unwrap();
+        assert_eq!(
+            json["checkpoint_blockers"],
+            serde_json::json!(["tool_execution"])
+        );
+        assert_eq!(
+            session_checkpoint_reached(&busy.activity, 1_800_000_100_000),
+            Some(false)
+        );
+        let safe = legacy_session_summary_from_events(&[
+            checkpoint(
+                serde_json::json!({"safe": false, "blockers": ["menu"], "holds_since": null}),
+                1_800_000_001_000,
+            ),
+            checkpoint(
+                serde_json::json!({"safe": true, "blockers": [], "holds_since": 1_800_000_002_000u64}),
+                1_800_000_002_000,
+            ),
+            SessionEvent::session_activity_observation(
+                ah_agent_activity::CHECKPOINT_EVENT,
+                "not json",
+                1_800_000_003_000,
+            ),
+        ]);
+        assert_eq!(safe.activity.checkpoint_since, Some(1_800_000_002_000));
+        assert_eq!(
+            session_checkpoint_reached(&safe.activity, 1_800_000_006_999),
+            Some(false)
+        );
+        assert_eq!(
+            session_checkpoint_reached(&safe.activity, 1_800_000_007_000),
+            Some(true)
         );
     }
 

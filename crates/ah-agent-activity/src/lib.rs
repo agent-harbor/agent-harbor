@@ -12,6 +12,8 @@
 //! - [`RestartCapture`]: the `session.restart.capture` event written before a
 //!   restart, redacted through the secret shielding of
 //!   `ah-credentials::secret_patterns` (LU-AREQ9).
+//! - [`CheckpointPublisher`] / [`CheckpointReport`]: the checkpoint the daemon
+//!   can query, published for every agent as `session.activity.checkpoint`.
 //! - [`reconcile_running`]: an activity discrepancy between the generic
 //!   signals and the agent's report, logged and resolved conservatively.
 //!
@@ -33,6 +35,7 @@
 
 mod capture;
 mod checkpoint;
+mod checkpoint_publisher;
 mod claude_ledger;
 mod declaration;
 mod discrepancy;
@@ -40,6 +43,7 @@ mod draft;
 mod probe;
 mod process_tree;
 mod record;
+mod screen;
 mod snapshot;
 mod state;
 mod subagent;
@@ -52,6 +56,7 @@ pub use capture::{
 pub use checkpoint::{
     Blocker, QUIET_PERIOD_MS, QuietPeriod, checkpoint_blockers, is_safe_checkpoint,
 };
+pub use checkpoint_publisher::{CHECKPOINT_EVENT, CheckpointPublisher, CheckpointReport};
 pub use claude_ledger::{ClaudeTaskLedger, parse_rfc3339_ms};
 pub use declaration::declaration_for_software;
 pub use declaration::{
@@ -64,6 +69,7 @@ pub use probe::{ProbeCache, ProbeCheck, ProbeObservation, ProbeOutcome, ProbeRun
 pub use process_tree::list_descendants;
 pub use process_tree::{ProcessTreeObserver, RELAY_BINARY, TreeProcess, is_relay_argv};
 pub use record::{ActivityItem, ActivityRecord, Draft, Observed, Turn, Ui};
+pub use screen::classify_screen;
 pub use snapshot::{
     CAPTURE_EVENT, DISCREPANCY_EVENT, SNAPSHOT_EVENT, record_from_snapshot, recovery_capture,
     snapshot_json,
