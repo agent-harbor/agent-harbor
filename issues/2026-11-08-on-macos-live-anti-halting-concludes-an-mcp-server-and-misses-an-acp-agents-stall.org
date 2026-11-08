@@ -1,0 +1,62 @@
+#+TITLE: On macOS live anti-halting also concludes the agent's MCP server as stalled, and never delivers an ACP agent's stall to the REST queue
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor 405632a1a1 (agents) plus uncommitted test-only changes, macOS 26 aarch64 (m3), =just test-rust-package-focused ah-cli --test live_anti_halting_record=; Linux not checked
+  :area: crates/ah-cli/tests/live_anti_halting_record.rs, crates/ah-agents/src/command_trace_bridge/live_anti_halting.rs (which processes are monitored)
+  :related: [[file:2026-10-20-macos-withholds-another-process-environment.org][2026-10-20-macos-withholds-another-process-environment]]
+  :END:
+
+* Observed
+
+  =test_executor_launch_shape_monitors_the_agents_commands_only= fails on
+  every run: the stalled =/bin/zsh -c sleep 600; := is concluded, and so is
+  a second process,
+  =<nix>/nodejs-24.14.1/bin/node <tmp>/mcp-project/node_modules/.bin/mcp-test-server=
+  (the agent's MCP server), whose idle =poll= the monitor diagnosed as a
+  stall:
+
+  #+begin_example
+  assertion `left == right` failed: only the stalled command is concluded (not the agent, its launchers or its servers)
+  #+end_example
+
+  The recorder log shows the package-runner shell that started the server
+  correctly skipped ("not monitoring a shell for stalls: it is a package
+  runner's script starting a package's program ... what that program runs is
+  monitored"), and then the program itself monitored as a command.
+
+  =test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape= fails after
+  its 90 s budget: the recorded session's stalled command never reaches the
+  session's queue as =stall.concluded= (the recorder log ends after the
+  monitor starts and the launcher processes are classified).
+
+  Both persisted after the test environment was cleared of the calling agent
+  session's =AH_*= variables (=scripts/run-test-suite.sh=, 2026-11-08).
+
+* Expected
+
+  =specs/Agent-Anti-Halting.md=: the agent's helpers and servers are not the
+  agent's commands, so only the command the agent ran is concluded; and an ACP
+  agent's stalled command reaches its session's queue in the REST shape.
+
+* Evidence
+
+** To reproduce
+
+  #+begin_src sh
+  just test-rust-package-focused ah-cli --test live_anti_halting_record \
+    -E 'test(=test_executor_launch_shape_monitors_the_agents_commands_only) | test(=test_an_acp_agent_s_commands_are_monitored_in_the_rest_shape)'
+  #+end_src
+
+** Analysis so far
+
+  The server is identified as a server on Linux. If that identification reads
+  the process's environment (an =AI_AGENT= or =AH_*= marker), macOS cannot
+  provide it for another process (related issue), which would explain the
+  first failure. Not verified.
+
+* Related
+
+  - [[file:2026-10-20-macos-withholds-another-process-environment.org][2026-10-20-macos-withholds-another-process-environment]]: the suspected cause of the first failure.

@@ -55,6 +55,7 @@ pub fn this_process_exits_after_the_daemon() {
 pub mod footprint;
 pub(crate) mod handover;
 pub mod idle;
+mod live_runners;
 pub mod modes;
 pub mod runtime;
 pub mod serve;

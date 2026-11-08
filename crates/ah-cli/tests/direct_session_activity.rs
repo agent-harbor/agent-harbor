@@ -490,10 +490,12 @@ for line in sys.stdin:
         }
     }
     let _owner = OwnerCleanup(home.join("detached-runs").join(id), log.clone());
+    // The bridge's ACP session exists once the agent has answered
+    // `session/new`; the first prompt below is sent to it.
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let text = std::fs::read_to_string(&trace).unwrap_or_default();
-            if text.contains("session/set_model") {
+            if text.contains("session/new") {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -502,7 +504,7 @@ for line in sys.stdin:
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "known ACP launch must select a model explicitly; log={}",
+            "the ACP launch never opened its agent session; log={}",
             log.display()
         )
     });
@@ -511,13 +513,13 @@ for line in sys.stdin:
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let selection = requests
-        .iter()
-        .find(|request| request["method"] == "session/set_model")
-        .unwrap();
-    assert_eq!(
-        selection["params"]["modelId"],
-        ah_domain_types::model_defaults::provider_model("claude")
+    // No model was requested, so none is selected: the agent keeps its own
+    // default (specs/Model-Selection.md, b21c81ff0f). This test used to wait
+    // for the `session/set_model` the retired quality-first policy sent.
+    assert!(
+        requests.iter().all(|request| request["method"] != "session/set_model"),
+        "a launch that requested no model must not select one; log={}",
+        log.display()
     );
     let prompt = command(&["session", "prompt", id, "First prompt title\nmore detail"])
         .output()
@@ -561,11 +563,11 @@ for line in sys.stdin:
         String::from_utf8_lossy(&show.stderr)
     );
     let show: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
-    assert_eq!(
-        show["agent"]["model"],
-        ah_domain_types::model_defaults::provider_model("claude"),
-        "{show}"
-    );
+    // No model was requested and none was selected. The REST contract shows
+    // that as the sentinel `default` ("The value `default` ... means no
+    // request", specs/Model-Selection.md), never as a model Agent Harbor
+    // picked.
+    assert_eq!(show["agent"]["model"], "default", "{show}");
     let db = ah_local_db::Database::open_sqlite_path(
         &home.join("daemon.sqlite"),
         &ah_local_db::PoolConfig::default(),
@@ -582,8 +584,8 @@ for line in sys.stdin:
         serde_json::from_str(row.agent_config.as_deref().unwrap()).unwrap();
     assert_eq!(
         stored["model"],
-        ah_domain_types::model_defaults::provider_model("claude"),
-        "persisted metadata; log={}",
+        "default",
+        "persisted metadata records the no-request sentinel, not a model; log={}",
         log.display()
     );
     assert_eq!(show["status"], "failed", "{show}");

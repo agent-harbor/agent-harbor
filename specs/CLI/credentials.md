@@ -1640,6 +1640,10 @@ DESCRIPTION
   requested credential was established; on failure the command exits non-zero and keeps
   the factors still missing for a retry. Never prints a seed, key or code.
 
+  AH_MINT_BROWSER_ARGS (env) adds shell-quoted flags to the enrollment browser and to the
+  setup-token mint's browser (for example --no-sandbox in a container); a diagnostic and test
+  knob.
+
   Progress is recorded for the WebUI (`GET /api/v1/login-requests/{id}/enrollment`, factor kinds and
   states only), so the Credentials page shows each credential become "Set up" as this runs.
 ```

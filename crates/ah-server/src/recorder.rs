@@ -83,6 +83,13 @@ const LIVE_RECORDER_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// reachable daemon returns immediately.
 const CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Whether a session's runner process lives, as the daemon's start found it
+/// (the activation store's `Runner` live references). The startup
+/// reconciliation leaves such a session running, as it does one whose
+/// recorded recorder process lives, and stops it once the runner is gone
+/// without its recorder having reconnected.
+pub type LiveRunnerProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// Owns the shared `AhrEventWriterRegistry` and dispatches incoming
 /// `TaskManagerMessage` frames to the per-session AHR writer.
 ///
@@ -114,6 +121,8 @@ pub struct RecordingAggregator {
     /// trackers), told of every event this aggregator writes. See
     /// [`Self::with_session_observers`].
     session_observers: Vec<Arc<dyn ah_rest_server::models::SessionEventObserver>>,
+    /// See [`Self::with_live_runner_probe`].
+    live_runner: Option<LiveRunnerProbe>,
 }
 
 struct RecordingAggregatorInner {
@@ -296,6 +305,7 @@ impl RecordingAggregator {
             direct_upstream: None,
             reconnect_window: ReconnectWindow::default(),
             session_observers: Vec::new(),
+            live_runner: None,
         }
     }
 
@@ -388,6 +398,16 @@ impl RecordingAggregator {
         self
     }
 
+    /// Spare at the startup reconciliation the sessions whose runner
+    /// `probe` says lives, for as long as it does
+    /// (`specs/Live-Upgrades.md` § Daemon replacement, "Restarts keep live
+    /// sessions running").
+    #[must_use]
+    pub fn with_live_runner_probe(mut self, probe: Option<LiveRunnerProbe>) -> Self {
+        self.live_runner = probe;
+        self
+    }
+
     #[doc(hidden)]
     pub fn with_disconnect_grace_for_tests(
         recordings_dir: PathBuf,
@@ -446,12 +466,14 @@ impl RecordingAggregator {
 
     /// [`Self::spawn_startup_stale_recording_reconciliation`], then `after`
     /// with the sessions that still have a connected recorder once the grace
-    /// period has passed. That set is the daemon's answer to "which of the
+    /// period has passed, and those it left running because their recorder
+    /// process or runner lives. That set is the daemon's answer to "which of the
     /// sessions a previous daemon left behind are still running": the cue for
     /// finishing what the predecessor owed to the sessions that did not
     /// survive it, such as the task manager's workspace removals
     /// (Git-Based-Snapshots.md § Cleanup, "Task session worktrees"), without
-    /// touching a session whose recorder reconnected within the grace period.
+    /// touching a session whose recorder reconnected within the grace period
+    /// or still runs.
     pub fn spawn_startup_stale_recording_reconciliation_then<F, Fut>(&self, after: F)
     where
         F: FnOnce(HashSet<String>) -> Fut + Send + 'static,
@@ -469,14 +491,18 @@ impl RecordingAggregator {
             // never "stale" here, and a status event written into it would
             // take the sequence number of the origin's next record.
             let uploaded = this.direct_session_ids().await;
-            let marked = this.mark_stale_recordings_stopped_except(&uploaded).await;
+            let (marked, left_running) = this.mark_stale_recordings_stopped_except(&uploaded).await;
             if marked > 0 {
                 tracing::info!(
                     marked,
                     "marked stale non-terminal recording sessions as stopped on daemon startup"
                 );
             }
-            after(this.sessions_with_active_recorder()).await;
+            // A session left running for its live recorder or runner has not
+            // ended either, though no recorder of it is connected yet.
+            let mut live = this.sessions_with_active_recorder();
+            live.extend(left_running);
+            after(live).await;
         });
     }
 
@@ -490,7 +516,7 @@ impl RecordingAggregator {
     /// [`Self::spawn_startup_stale_recording_reconciliation`] so live recorders
     /// have a reconnect grace period.
     pub async fn reconcile_stale_recordings_on_startup(&self) -> usize {
-        self.mark_stale_recordings_stopped_except(&HashSet::new()).await
+        self.mark_stale_recordings_stopped_except(&HashSet::new()).await.0
     }
 
     /// [`Self::handle_connection_from`] for a connection whose peer the kernel
@@ -1020,9 +1046,17 @@ impl RecordingAggregator {
             .unwrap_or_default()
     }
 
-    async fn mark_stale_recordings_stopped_except(&self, skip: &HashSet<String>) -> usize {
+    /// Stop the startup candidates outside `skip` that no recorder is back
+    /// for and whose recorder and runner are gone. Answers how many it
+    /// stopped and the sessions it left running for a live recorder or
+    /// runner, which it watches until that process exits.
+    async fn mark_stale_recordings_stopped_except(
+        &self,
+        skip: &HashSet<String>,
+    ) -> (usize, Vec<String>) {
         let mut marked = 0;
         let mut recorder_alive = Vec::new();
+        let mut runner_alive = Vec::new();
         for session_id in &self.inner.startup_reconciliation_candidates {
             if skip.contains(session_id) || self.session_has_active_connection(session_id) {
                 continue;
@@ -1038,6 +1072,20 @@ impl RecordingAggregator {
                 recorder_alive.push(session_id.clone());
                 continue;
             }
+            // Its runner, by the activation store's live reference, still
+            // runs: the same rule, for a runner whose recorder process was
+            // never recorded.
+            if self.runner_lives(session_id) {
+                tracing::info!(
+                    event = "daemon_startup_session_left_running",
+                    session_id = %session_id,
+                    pass = "recordings",
+                    reason = "its runner process lives",
+                    "left running a session whose runner process lives; it is stopped only if the runner exits before reconnecting"
+                );
+                runner_alive.push(session_id.clone());
+                continue;
+            }
             if self.mark_stale_recording_stopped(session_id).await {
                 marked += 1;
             }
@@ -1047,13 +1095,24 @@ impl RecordingAggregator {
                 sessions = ?recorder_alive,
                 "left running the sessions whose recorder process lives; each is stopped only if it exits before reconnecting"
             );
-            self.watch_live_recorders(recorder_alive);
         }
-        marked
+        let mut left_running = recorder_alive;
+        left_running.extend(runner_alive);
+        if !left_running.is_empty() {
+            self.watch_live_recorders(left_running.clone());
+        }
+        (marked, left_running)
     }
 
-    /// Stop each of `sessions` once its recorder process exits without having
-    /// reconnected; leave it once a recorder connection is back.
+    /// Whether the daemon's start found a live runner of `session_id`
+    /// ([`Self::with_live_runner_probe`]).
+    fn runner_lives(&self, session_id: &str) -> bool {
+        self.live_runner.as_ref().is_some_and(|probe| probe(session_id))
+    }
+
+    /// Stop each of `sessions` once its recorder process and its runner have
+    /// exited without a recorder having reconnected; leave it once a recorder
+    /// connection is back.
     fn watch_live_recorders(&self, mut sessions: Vec<String>) {
         let this = self.clone();
         tokio::spawn(async move {
@@ -1067,7 +1126,8 @@ impl RecordingAggregator {
                     if crate::session_adoption::recorded_recorder_alive(
                         &this.inner.recordings_dir,
                         &session_id,
-                    ) {
+                    ) || this.runner_lives(&session_id)
+                    {
                         waiting.push(session_id);
                         continue;
                     }
@@ -4540,6 +4600,45 @@ mod tests {
         client.shutdown().await.ok();
         drop(client);
         server.await.unwrap().unwrap();
+    }
+
+    /// A session the start leaves running because its runner lives has not
+    /// ended, so the continuation counts it live with the connected ones: the
+    /// task manager must not remove the worktree its agent works in
+    /// (Git-Based-Snapshots.md § Cleanup, "Task session worktrees").
+    #[tokio::test]
+    async fn startup_reconciliation_reports_a_session_whose_runner_lives_as_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let runner_lives = "sess-startup-runner-lives";
+        let abandoned = "sess-startup-runner-gone";
+        let before_restart = RecordingAggregator::new(tmp.path().to_path_buf());
+        for session_id in [runner_lives, abandoned] {
+            before_restart
+                .write_event(session_id, &SessionEvent::status(SessionStatus::Running, 1));
+            before_restart.registry().flush_session(session_id);
+        }
+        drop(before_restart);
+
+        let restarted = RecordingAggregator::with_disconnect_grace_for_tests(
+            tmp.path().to_path_buf(),
+            Duration::from_millis(80),
+        )
+        .with_live_runner_probe(Some(Arc::new(move |session_id: &str| {
+            session_id == runner_lives
+        })));
+        let (live_tx, live_rx) = tokio::sync::oneshot::channel();
+        restarted.spawn_startup_stale_recording_reconciliation_then(move |live| async move {
+            let _ = live_tx.send(live);
+        });
+        let live = tokio::time::timeout(Duration::from_secs(10), live_rx)
+            .await
+            .expect("the continuation runs once the grace period has passed")
+            .expect("the continuation reports the live sessions");
+        assert_eq!(
+            live,
+            HashSet::from([runner_lives.to_string()]),
+            "a session left running for its live runner is live; the abandoned one is not"
+        );
     }
 
     #[tokio::test]

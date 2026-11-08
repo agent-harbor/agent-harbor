@@ -1891,7 +1891,12 @@ cannot be ordered. "Current" is a separate fact, implemented in LU-M2
     leaves a session whose recorded process still runs `running` past the
     grace, and stops it only when that process exits before reconnecting.
     Foreground launches write no runner manifest, so the manifest the draft
-    named could not serve here.
+    named could not serve here. The runner's `Runner` live reference in the
+    activation store, which names its session and pid, spares that session
+    the same way (`crates/ah-cli/src/daemon/live_runners.rs`); it spares no
+    other session. _Amended 2026-11-05: a start skipped reconciliation for
+    every session while any runner lived (issue
+    `2026-11-05-a-daemon-started-while-any-runner-lives-never-stops-the-sessions-its-predecessor-left-so-the-hub-keeps-them-running`)._
   - _Display:_ the visible `reconnecting` state of
     [OD-5](#od-5-the-status-of-a-session-during-the-reconnect-window)
     (shown as such, never as `stopped`) is part of LU-M7 (§ Display). It

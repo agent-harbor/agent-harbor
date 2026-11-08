@@ -66,6 +66,10 @@ use tempfile::TempDir;
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/isolated_keychain.rs"]
+mod isolated_keychain;
+#[path = "common/source_chrome.rs"]
+mod source_chrome;
 use failure_log::FailureLog;
 
 #[path = "common/mock_vault_relay.rs"]
@@ -98,9 +102,13 @@ impl Device {
             root: TempDir::new().expect("device tempdir"),
         };
         std::fs::create_dir_all(device.home()).expect("mkdir home");
+        // macOS keeps the history key in the login Keychain only; give this
+        // home one of its own (see the module).
+        isolated_keychain::provision(&device.home());
         std::fs::create_dir_all(device.profiles_dir()).expect("mkdir profiles");
-        // A pre-provisioned chat history master key keeps the store off the OS
-        // keychain, which a headless test host may not have.
+        // A pre-provisioned chat history master key: on Linux it keeps the
+        // store off the Secret Service, which a headless test host may not
+        // have; on macOS the first `ah` imports it into the test keychain.
         std::fs::write(
             device.root.path().join("chat-history.master.key"),
             [7u8; 32],
@@ -124,7 +132,7 @@ impl Device {
     /// The `Default` profile of the source "Google Chrome", where
     /// `ah browser-profiles import-cookies` discovers it.
     fn source_chrome_profile(&self) -> PathBuf {
-        self.home().join(".config/google-chrome/Default")
+        source_chrome::default_profile(&self.home())
     }
 
     fn command(&self, args: &[&str]) -> Command {
