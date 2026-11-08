@@ -375,6 +375,32 @@ pub struct GetFleetEnrollmentsResponse {
     pub result_json: Vec<u8>,
 }
 
+/// Daemon-as-single-writer: a viewer asks the daemon to perform one write of the
+/// agent notification channel (`specs/Agent-Notification-Channel.md` § "The
+/// daemon is the single writer").
+///
+/// `payload_json` is a JSON `ah_notification_routing::QueueWriteRequest`. It is
+/// opaque here because the contract lives with the queue, which this crate does
+/// not depend on, and because the framing must stay stable while the operations
+/// grow. Only a peer the kernel attests runs outside every sandbox may send it
+/// (`ah-server`'s steering gate): the write names a session and an
+/// organization, and a sandboxed agent must not append to another session's
+/// queue.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct QueueWriteWireRequest {
+    pub request_id: u64,
+    pub payload_json: Vec<u8>,
+}
+
+/// Reply to [`QueueWriteWireRequest`]: `result_json` is a JSON
+/// `Result<ah_notification_routing::QueueWriteReply, String>`. The `Err` side
+/// is a daemon that could not even look at the request (no queue wired in).
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct QueueWriteWireResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
 /// Federated-Remote-Daemon M2: subscribe to a remote session's fine-grained
 /// event and PTY streams (`specs/Remote-Mode.md` §3.2, "Granular Telemetry
 /// Elevation").
@@ -860,6 +886,8 @@ pub enum ControlRequest {
     DesktopRequestGrant(DesktopRequestGrantRequest),
     // Login-First-Onboarding M6: `ah login status`. Appended.
     GetFleetEnrollments(GetFleetEnrollmentsRequest),
+    // Daemon-as-single-writer: a viewer's queue write. Appended.
+    QueueWrite(QueueWriteWireRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -916,6 +944,8 @@ pub enum ControlResponse {
     DesktopRequestGrant(DesktopRequestGrantResponse),
     // Login-First-Onboarding M6: the reply to `GetFleetEnrollments`. Appended.
     GetFleetEnrollments(GetFleetEnrollmentsResponse),
+    // Daemon-as-single-writer: the reply to `QueueWrite`. Appended.
+    QueueWrite(QueueWriteWireResponse),
 }
 
 impl ControlRequest {
@@ -956,6 +986,7 @@ impl ControlRequest {
             ControlRequest::MintDesktopCapability(r) => r.request_id,
             ControlRequest::DesktopRequestGrant(r) => r.request_id,
             ControlRequest::GetFleetEnrollments(r) => r.request_id,
+            ControlRequest::QueueWrite(r) => r.request_id,
         }
     }
 
@@ -1267,6 +1298,37 @@ mod tests {
         let reply = ControlResponse::GetFleetEnrollments(GetFleetEnrollmentsResponse {
             request_id: 41,
             result_json: br#"{"Ok":[]}"#.to_vec(),
+        });
+        assert_eq!(reply.as_ssz_bytes()[0], previous + 1);
+        round_trip_response(reply).await;
+    }
+
+    /// Daemon-as-single-writer: `QueueWrite` round-trips and is appended after
+    /// `GetFleetEnrollments`, so every earlier union tag is unchanged and an
+    /// older daemon, which does not know this tag, closes the connection on it
+    /// (the viewer then writes directly).
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn queue_write_round_trips_as_the_last_variant() {
+        let previous =
+            ControlRequest::GetFleetEnrollments(GetFleetEnrollmentsRequest { request_id: 1 })
+                .as_ssz_bytes()[0];
+        let request = ControlRequest::QueueWrite(QueueWriteWireRequest {
+            request_id: 52,
+            payload_json: br#"{"version":1}"#.to_vec(),
+        });
+        assert_eq!(request.request_id(), 52);
+        assert_eq!(request.as_ssz_bytes()[0], previous + 1);
+        round_trip_request(request).await;
+
+        let previous = ControlResponse::GetFleetEnrollments(GetFleetEnrollmentsResponse {
+            request_id: 1,
+            result_json: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let reply = ControlResponse::QueueWrite(QueueWriteWireResponse {
+            request_id: 52,
+            result_json: br#"{"Ok":{"outcome":"mirrored"}}"#.to_vec(),
         });
         assert_eq!(reply.as_ssz_bytes()[0], previous + 1);
         round_trip_response(reply).await;

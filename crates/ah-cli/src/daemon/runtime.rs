@@ -2864,6 +2864,12 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             })
         })
     };
+    // Daemon-as-single-writer: viewers' writes of the agent notification channel
+    // arrive as `QueueWrite` requests and are performed here, on this daemon's
+    // database (`specs/Agent-Notification-Channel.md` § "The daemon is the single
+    // writer"). Opened lazily, on the first request.
+    let queue_writer = super::queue_writer::DaemonQueueWriter::new(&opened_daemon_database())
+        .into_control_writer();
     // Session-Sharing M12: serve the M13e2 `OpenSessionSocketTunnel` RPC on the
     // control socket so `ah session view --remote-via-daemon` can tunnel to a
     // local recorder's session socket. The resolver maps
@@ -2888,6 +2894,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let resolver = session_socket_resolver.clone();
                 let fleet = fleet_reconciler.clone();
                 let fleet_status = fleet_status.clone();
+                let queue_writer = queue_writer.clone();
                 let upstream = upstream_for_control.clone();
                 let desktop = desktop_service_for_loop.clone();
                 let (ui_credential_minter, session_capability_minter) =
@@ -2896,7 +2903,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     ah_server::rpc::server::ControlPeer::new(peer, ui_credential_minter)
                         .with_session_capability_minter(session_capability_minter)
                         .with_desktop_service(desktop)
-                        .with_fleet_status(Some(fleet_status));
+                        .with_fleet_status(Some(fleet_status))
+                        .with_queue_writer(Some(queue_writer));
                 async move {
                     if let Err(err) = ah_server::rpc::server::serve_daemon_control_socket(
                         tm,

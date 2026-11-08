@@ -58,11 +58,11 @@ use std::time::{Duration, Instant};
 
 use ah_notification_routing::{
     AdmissionAllowlist, AgentEventQueue, AgentSessionProgress, AntiHaltingChannel, FinishedRun,
-    LandedMilestone, NotificationEvent, NotificationStore, ParkedSafetyPrompt,
-    ResolvedSlowThreshold, Retraction, SLOW_THRESHOLD_ENV, SLOW_THRESHOLD_KEY,
-    SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, VerifiedConfirmation, VerifiedWithdrawal,
-    register_anti_halting_producer, register_issue_confirmed_producer, register_m3_producers,
-    register_proxy_silence_producer, register_safety_prompt_producer,
+    LandedMilestone, NotificationEvent, NotificationStore, ParkedSafetyPrompt, QueueWrite,
+    QueueWriteForwarder, QueueWriteReply, ResolvedSlowThreshold, Retraction, SLOW_THRESHOLD_ENV,
+    SLOW_THRESHOLD_KEY, SLOW_THRESHOLD_PER_COMMAND_KEY, SlowThresholdInputs, VerifiedConfirmation,
+    VerifiedWithdrawal, register_anti_halting_producer, register_issue_confirmed_producer,
+    register_m3_producers, register_proxy_silence_producer, register_safety_prompt_producer,
     register_workflow_milestone_producer, resolve_slow_threshold,
 };
 use tracing::{debug, warn};
@@ -158,6 +158,13 @@ pub struct ProgressChannel {
     /// (EP17, `specs/Coordinator-Agent.md` § "What it is fed"). `None` when
     /// it could not be opened: the channel still works without the mirror.
     feed: Option<Arc<ah_local_db::Database>>,
+    /// The daemon-side writer the channel hands its queue writes and its feed
+    /// mirror to; `None` for a channel built over a queue directly
+    /// ([`Self::with_queue`]).
+    forwarder: Option<Arc<dyn QueueWriteForwarder>>,
+    /// Whether a publish failure caused by the database lock has been said on
+    /// the terminal already, so a run that keeps failing says it once.
+    said_lock_failure: std::sync::atomic::AtomicBool,
 }
 
 /// The [`ah_notification_routing::RateLimitWaitGate`] over the daemon
@@ -197,6 +204,46 @@ impl ah_notification_routing::RateLimitWaitGate for DurableRateLimitWaitGate {
     }
 }
 
+/// The producers every process that publishes to the channel arms, and that
+/// the daemon arms when it publishes for one.
+///
+/// Admission follows a detector (`specs/Agent-Notification-Channel.md` §
+/// "Delivery policy"), and each kind below has its detector in this binary.
+pub fn publisher_allowlist() -> AdmissionAllowlist {
+    let mut allowlist = AdmissionAllowlist::new();
+    register_m3_producers(&mut allowlist);
+    // M6's kind has its own registrar because it has its own detector
+    // (`verify_confirmation`). This process has that detector — the
+    // `ah agent issue` commands are in the same binary — so it arms the
+    // kind here. Omitting this line makes every `issue.confirmed` publish
+    // fail closed at admission, which is the default-deny posture working
+    // as intended and is why the end-to-end cell notices.
+    register_issue_confirmed_producer(&mut allowlist);
+    // M7: the milestone integrity gate (`ah review milestone`, `ah
+    // milestone complete`) runs in this binary, and the Anti-Halting
+    // Monitor (`ah-command-trace-server`), whose conclusions are class 1,
+    // is linked into it; M10 instantiates the monitor in live command
+    // execution and attaches `Self::anti_halting_channel` to it. Each kind
+    // is armed by its own registrar, because admission follows a detector.
+    register_workflow_milestone_producer(&mut allowlist);
+    register_anti_halting_producer(&mut allowlist);
+    // M-S3: the safety-prompt recognizer and the acceptance gate run in
+    // this binary too (`ah agent record`'s question pipe), and a prompt the
+    // gate refuses to answer is the third class-1 kind. Its own registrar
+    // for the same reason as the others, and load-bearing for the same
+    // reason: without this line every park fails closed at admission, so
+    // the halt the notification exists to make visible would be silent.
+    register_safety_prompt_producer(&mut allowlist);
+    // HD-AREQ2: the LLM proxy's session-silence detector raises the
+    // fourth class-1 kind, and the recorder in this binary delivers it
+    // (`specs/Halt-Discovery.md` § "Session silence detection"). Its own
+    // registrar, following its own detector, and load-bearing the same
+    // way: without this line every silence incident fails closed at
+    // admission and the halt stays invisible.
+    register_proxy_silence_producer(&mut allowlist);
+    allowlist
+}
+
 impl ProgressChannel {
     /// Publish into `queue` on behalf of `recipient_session` inside `org_id`.
     ///
@@ -214,6 +261,8 @@ impl ProgressChannel {
             org_id: org_id.into(),
             recipient_session: recipient_session.into(),
             feed: None,
+            forwarder: None,
+            said_lock_failure: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -241,6 +290,36 @@ impl ProgressChannel {
             return;
         };
         let ts = event.ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        if let Some(forwarder) = self.forwarder.as_ref() {
+            let write = QueueWrite::MirrorToFeed {
+                org_id: self.org_id.clone(),
+                recipient_session: self.recipient_session.clone(),
+                event_id: event.id,
+                kind: event.kind.as_str().to_string(),
+                summary: event.summary.clone(),
+                subject: event.correlation_id.clone(),
+                observed_at: ts.clone(),
+            };
+            match forwarder.forward(write).await {
+                Ok(QueueWriteReply::Mirrored) => return,
+                Ok(QueueWriteReply::Refused { kind, message })
+                    if !kind.falls_back_to_direct_write() =>
+                {
+                    warn!(
+                        component = "ah-cli",
+                        operation = "session_progress",
+                        event_id = event.id,
+                        "the daemon could not mirror {} into the workspace feed ({kind:?}): \
+                         {message}",
+                        event.kind.as_str()
+                    );
+                    return;
+                }
+                // Unavailable, or declined as version skew: mirror directly,
+                // as a process with no daemon always has.
+                Ok(_) | Err(_) => {}
+            }
+        }
         let notification = ah_local_db::SessionNotification {
             org_id: &self.org_id,
             recipient_session: &self.recipient_session,
@@ -400,39 +479,21 @@ impl ProgressChannel {
                 return None;
             }
         };
-        let mut allowlist = AdmissionAllowlist::new();
-        register_m3_producers(&mut allowlist);
-        // M6's kind has its own registrar because it has its own detector
-        // (`verify_confirmation`). This process has that detector — the
-        // `ah agent issue` commands are in the same binary — so it arms the
-        // kind here. Omitting this line makes every `issue.confirmed` publish
-        // fail closed at admission, which is the default-deny posture working
-        // as intended and is why the end-to-end cell notices.
-        register_issue_confirmed_producer(&mut allowlist);
-        // M7: the milestone integrity gate (`ah review milestone`, `ah
-        // milestone complete`) runs in this binary, and the Anti-Halting
-        // Monitor (`ah-command-trace-server`), whose conclusions are class 1,
-        // is linked into it; M10 instantiates the monitor in live command
-        // execution and attaches `Self::anti_halting_channel` to it. Each kind
-        // is armed by its own registrar, because admission follows a detector.
-        register_workflow_milestone_producer(&mut allowlist);
-        register_anti_halting_producer(&mut allowlist);
-        // M-S3: the safety-prompt recognizer and the acceptance gate run in
-        // this binary too (`ah agent record`'s question pipe), and a prompt the
-        // gate refuses to answer is the third class-1 kind. Its own registrar
-        // for the same reason as the others, and load-bearing for the same
-        // reason: without this line every park fails closed at admission, so
-        // the halt the notification exists to make visible would be silent.
-        register_safety_prompt_producer(&mut allowlist);
-        // HD-AREQ2: the LLM proxy's session-silence detector raises the
-        // fourth class-1 kind, and the recorder in this binary delivers it
-        // (`specs/Halt-Discovery.md` § "Session silence detection"). Its own
-        // registrar, following its own detector, and load-bearing the same
-        // way: without this line every silence incident fails closed at
-        // admission and the halt stays invisible.
-        register_proxy_silence_producer(&mut allowlist);
-        let queue = AgentEventQueue::new(store.pool().clone(), allowlist);
-        let channel = Self::with_queue(queue, org_id, recipient_session);
+        // Every publishing process arms the same producers, and the daemon arms
+        // them again when it performs the write on a viewer's behalf
+        // (`daemon::queue_writer`), so the list lives in one place.
+        let allowlist = publisher_allowlist();
+        // The daemon owns the file: this process asks it to perform the queue's
+        // writes, and writes them itself only when it cannot be reached
+        // (`specs/Agent-Notification-Channel.md` § "The daemon is the single
+        // writer").
+        let forwarder: Arc<dyn QueueWriteForwarder> = Arc::new(
+            crate::queue_forwarder::DaemonQueueForwarder::for_database(database),
+        );
+        let queue =
+            AgentEventQueue::new(store.pool().clone(), allowlist).with_forwarder(forwarder.clone());
+        let mut channel = Self::with_queue(queue, org_id, recipient_session);
+        channel.forwarder = Some(forwarder);
         // The workspace feed lives in the same file. Opening it is best-effort:
         // a channel without the mirror still delivers to its recipient, so it
         // does not wait long on another process's migration of the file
@@ -458,6 +519,35 @@ impl ProgressChannel {
         }
     }
 
+    /// A publish that failed, logged at `warn` as it always was, and — once per
+    /// channel — said on the terminal when the cause is the daemon database's
+    /// lock or the daemon not answering in time. Those are the failures that
+    /// used to look like a hang: the run waited, then went on without the
+    /// notification and said nothing.
+    fn publish_failed(&self, what: &str, subject: &str, error: &dyn std::fmt::Display) {
+        let text = error.to_string();
+        warn!(
+            component = "ah-cli",
+            operation = "session_progress",
+            subject = %subject,
+            "could not publish {what}: {text}"
+        );
+        let waited_on_the_daemon = ah_local_db::is_lock_timeout_message(&text)
+            || text.contains("the daemon did not perform the write within");
+        if waited_on_the_daemon
+            && !self.said_lock_failure.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            let _ = std::io::Write::write_fmt(
+                &mut std::io::stderr(),
+                format_args!(
+                    "ah: the notification channel could not publish {what} for this run \
+                     because the daemon database (daemon.sqlite) stayed locked by another \
+                     process; the run goes on without it: {text}\n"
+                ),
+            );
+        }
+    }
+
     /// Publish the one `session.finished` for `run`, retracting any standing
     /// `session.slow` for the same subject.
     pub async fn publish_finished(&self, run: &FinishedRun) {
@@ -472,11 +562,10 @@ impl ProgressChannel {
                 );
                 self.mirror(&event).await;
             }
-            Err(error) => warn!(
-                component = "ah-cli",
-                operation = "session_progress",
-                subject = %run.subject_id,
-                "could not publish session.finished: {error:#}"
+            Err(error) => self.publish_failed(
+                "session.finished",
+                &run.subject_id,
+                &format_args!("{error:#}"),
             ),
         }
     }
@@ -503,12 +592,9 @@ impl ProgressChannel {
         {
             Ok(Some(event)) => self.mirror(&event).await,
             Ok(None) => {}
-            Err(error) => warn!(
-                component = "ah-cli",
-                operation = "session_progress",
-                subject = %subject_id,
-                "could not publish session.slow: {error:#}"
-            ),
+            Err(error) => {
+                self.publish_failed("session.slow", subject_id, &format_args!("{error:#}"))
+            }
         }
     }
 

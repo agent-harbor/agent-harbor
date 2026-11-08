@@ -102,6 +102,7 @@ pub mod predictive_echo;
 #[cfg(windows)]
 pub mod private_workload;
 pub(crate) mod provider_discovery;
+pub mod queue_forwarder;
 pub mod record_snapshot_cmd;
 pub mod remote;
 pub mod repo;

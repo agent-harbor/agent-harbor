@@ -481,10 +481,15 @@ pub async fn settle_adopted_session_row(location: &AdoptedRowLocation, end: Adop
 /// it moments after it signalled readiness.)
 async fn join_recording_daemon() {
     let started = std::time::Instant::now();
-    match ah_server::ensure_daemon_running(ah_tui::record::recording_daemon_ensure_options()).await
+    match crate::run_sessions::within_launch_daemon_wait(
+        "joining the daemon this launch's recorder reports to",
+        ah_server::ensure_daemon_running(ah_tui::record::recording_daemon_ensure_options()),
+    )
+    .await
     {
-        Ok(stream) => drop(stream),
-        Err(error) => tracing::warn!(
+        None => {}
+        Some(Ok(stream)) => drop(stream),
+        Some(Err(error)) => tracing::warn!(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "could not reach the daemon this launch's recorder reports to before registering \
              the session row: {error:#}"

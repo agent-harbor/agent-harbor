@@ -58,6 +58,7 @@ pub mod idle;
 mod live_runners;
 pub mod modes;
 pub(crate) mod nofile;
+pub mod queue_writer;
 pub mod runtime;
 pub mod serve;
 pub mod server_pool;
@@ -324,18 +325,7 @@ pub fn resolve_pid_file_path(override_path: Option<&Path>) -> PathBuf {
 /// setups (and the auto-daemonization spawner that forwards env vars
 /// from caller to child) keep working unchanged.
 pub fn resolve_active_pid_file_path() -> PathBuf {
-    if let Ok(p) = std::env::var("AH_DAEMON_PID_FILE") {
-        return PathBuf::from(p);
-    }
-    let new_path = ah_server::paths::default_pid_file_path();
-    if new_path.exists() {
-        return new_path;
-    }
-    let legacy = ah_server::paths::legacy_default_pid_file_path();
-    if legacy.exists() {
-        return legacy;
-    }
-    new_path
+    ah_server::paths::resolve_active_pid_file_path()
 }
 
 /// Resolve the control socket path: explicit override > `AH_DAEMON_CONTROL_SOCK`

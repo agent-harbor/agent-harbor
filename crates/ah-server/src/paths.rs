@@ -256,6 +256,23 @@ pub fn ensure_parent_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The pid file this process's daemon is described by: `AH_DAEMON_PID_FILE`,
+/// else the default location, else the legacy one when only that exists.
+pub fn resolve_active_pid_file_path() -> PathBuf {
+    if let Ok(path) = std::env::var("AH_DAEMON_PID_FILE") {
+        return PathBuf::from(path);
+    }
+    let current = default_pid_file_path();
+    if current.exists() {
+        return current;
+    }
+    let legacy = legacy_default_pid_file_path();
+    if legacy.exists() {
+        return legacy;
+    }
+    current
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
