@@ -2996,6 +2996,19 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             Some(state) => aggregator.with_reconnect_window(state.reconnect_window.clone()),
             None => aggregator,
         };
+        // A recorded launch's events land in its recording, not in the REST
+        // session store whose writes the cache-warmth and inbox trackers
+        // observe; the aggregator tells them directly, so an estimate or an
+        // inbox item the server already holds follows the session
+        // (`specs/Inbox-Prioritization.md` § "Where it lives").
+        let aggregator = match direct_upstream_state.as_ref() {
+            Some(state) => aggregator.with_session_observers(vec![
+                Arc::new(state.cache_warmth.clone())
+                    as Arc<dyn ah_rest_server::models::SessionEventObserver>,
+                Arc::new(state.inbox.clone()),
+            ]),
+            None => aggregator,
+        };
         // The running sessions whose runner is on an older build than the
         // installed one, or with an agent upgrade pending, shown over REST
         // (`specs/Live-Upgrades.md` § Display).

@@ -1,0 +1,67 @@
+#+TITLE: A local daemon session read before its recorder reports anything keeps no cache warmth, whatever its recorder reports later
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (Inbox-Prioritization M3)
+  :recorded: 2026-11-07
+  :observed_in: agent-harbor @ inbox branch (agents 862ef3b11 plus Inbox-Prioritization M3, uncommitted), Linux x86_64 (NixOS), a private local daemon in a temporary AH_HOME
+  :area: crates/ah-rest-server/src/cache_warmth.rs (the tracker's store observer and its install from history); how the local daemon stores a recorded launch's events
+  :END:
+
+* Observed
+
+  An interactive, recorded =ah claude= (real Claude Code 2.1.312 against the
+  LLM API Proxy test server) ran with a private daemon. The test read the
+  session through the daemon (=ah --json session list= and
+  =ah --json session show=) every 2 seconds from the moment the session was
+  listed, for 180 seconds.
+
+  Throughout, the session view carried no =cacheWarmth= at all, although its
+  =recent_events= held =session_awaiting_input=,
+  =session_awaiting_input_kind= and an =agent_cache_report= (=warm: true=,
+  =ttl_secs: 300=, an =expires_at=). Either of them is material for an
+  estimate (the activity fallback, the agent's report).
+
+  Run again, the same launch was read through the daemon only after its
+  recording held the =agent_cache_report=. The first read then returned
+  =cacheWarmth= with =source: agent= and the report's =expires_at= as its
+  deadline.
+
+* Expected
+
+  [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]] § "Where
+  it lives": the server keeps each session's estimate and recomputes it when a
+  relevant event arrives. A session's estimate must not depend on whether a
+  client happened to read the session before its first event.
+
+* Cause
+
+  A recorded launch's events reach the daemon through its recording
+  aggregator (=ah_server::recorder::RecordingAggregator=), which writes them to
+  the session's recording and to the tray metrics, and not through the REST
+  session store. The cache-warmth and inbox trackers learn of events as
+  observers of that store (=watch_store=), so they saw none of a recorded
+  launch's events: they knew the session only from the history they read when
+  they first installed it.
+
+* Fix
+
+  The aggregator tells the REST server's session event observers of every event
+  it writes (=RecordingAggregator::with_session_observers=, wired in the daemon
+  runtime with both trackers). Tests: =written_events_reach_the_session_event_observers=
+  (=crates/ah-server=), and =e2e_claude_code_status_line_feeds_cache_warmth=,
+  which reads the session through the daemon from the moment it is listed.
+
+* Reproduction
+
+  =tests/e2e-tests/launcher-commands/tests/launcher_session_priority.rs=
+  =e2e_claude_code_status_line_feeds_cache_warmth= without the aggregator's
+  observers: it polls =ah --json session show= from the moment the session is
+  listed and never sees =cacheWarmth=.
+
+* Found during
+
+  Inbox-Prioritization M3 (the Claude Code status-line source). An adversarial
+  review of the milestone pointed out that the dashboard and the inbox read a
+  session as soon as it is listed, so without the fix the agent's report would
+  rarely reach anyone.

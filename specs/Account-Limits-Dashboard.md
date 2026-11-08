@@ -332,6 +332,13 @@ unattended probes per device. A repository's configuration cannot raise any
 of these. Every other collector keeps AL-AREQ11 as stated, and every test
 that names it still counts zero inference calls for them.
 
+**The second exception: the organization-refusal re-check (RLP-AREQ7,
+operator decision of 2026-11-08).** The remote proxy re-checks an account
+its provider refuses with one minimal inference request per interval
+([Remote-LLM-Proxy-Account-Selection.md § Tracking a refusal to its resolution](Remote-LLM-Proxy-Account-Selection.md#tracking-a-refusal-to-its-resolution)).
+It is not a collector and reads no limit; it spends quota only on the one
+check that finds the access restored.
+
 <a id="al-areq12"></a>
 
 ### AL-AREQ12: What each plan is worth, from the operator's own traffic

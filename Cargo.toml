@@ -239,6 +239,8 @@ members = [
   "crates/ah-notification-routing",
   # Pure org-context RBAC resolver (.ah/org/org.toml → grants/roles)
   "crates/ah-org-context",
+  # OpenTelemetry export foundation: W3C trace context, OTLP exporter, telemetry scrubber
+  "crates/ah-otel",
   # Output guard for anti-halting system (context overflow prevention)
   "crates/ah-output-guard",
   # Transport-agnostic session-socket protocol (M13e1)
@@ -461,7 +463,7 @@ exclude = ["PoC", "tests/agentharborfs-daemon-backstore-integration", "vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "0.6.16"
+version = "0.6.17"
 # TODO: upgrade to "2024"
 edition = "2021"
 license = "AGPL-3.0-only"
@@ -594,6 +596,7 @@ ah-mux-core = { path = "./crates/ah-mux-core" }
 ah-native-root = { path = "./crates/ah-native-root" }
 ah-notification-routing = { path = "./crates/ah-notification-routing" }
 ah-org-context = { path = "./crates/ah-org-context" }
+ah-otel = { path = "./crates/ah-otel" }
 ah-output-guard = { path = "./crates/ah-output-guard" }
 ah-passthrough-protocol = { path = "./crates/ah-passthrough-protocol" }
 ah-plugin-host = { path = "./crates/ah-plugin-host" }

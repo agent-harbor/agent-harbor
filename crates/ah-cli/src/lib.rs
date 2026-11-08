@@ -745,6 +745,13 @@ pub enum AgentCommands {
     /// `specs/Agent-Notification-Channel.md` § "TUI injection".
     #[command(hide = true)]
     TurnBoundary(agent::turn_boundary::AgentTurnBoundaryArgs),
+    /// The status-line command Agent Harbor launches Claude Code with: it
+    /// forwards the `prompt_cache` report in Claude Code's status-line input
+    /// to the session recorder, then prints the user's own status line. Always
+    /// exits 0. See `specs/Inbox-Prioritization.md` § "Sources, in order of
+    /// precedence".
+    #[command(hide = true)]
+    StatusLine(agent::status_line::AgentStatusLineArgs),
     /// Report, withdraw or read a confirmed defect.
     ///
     /// The push side of the agent notification channel's `issue.confirmed`

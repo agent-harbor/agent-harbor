@@ -913,7 +913,41 @@ pub(crate) async fn with_fleet(state: &AppState, local: InboxResponse) -> InboxR
             (server.name, result)
         }
     });
-    merge_fleet_inboxes(local, futures::future::join_all(reads).await)
+    let mut reads = futures::future::join_all(reads).await;
+    // A server's inbox reads the server's own database, while this daemon
+    // opens a fleet session (`GET /api/v1/sessions/{id}` and every session
+    // route) through its index of the fleet's sessions, which follows the
+    // servers' lifecycle feeds. An item whose session the index does not list
+    // would open as "not found", so it is left out until the index lists it.
+    let openable = openable_fleet_sessions(state);
+    for (server, read) in &mut reads {
+        let Ok(inbox) = read else { continue };
+        let served = inbox.items.len();
+        inbox.items.retain(|item| openable.contains(&item.session.id));
+        let left_out = served - inbox.items.len();
+        if left_out > 0 {
+            tracing::debug!(
+                server = %server,
+                left_out,
+                "inbox: left out items whose session this daemon's fleet index does not list yet"
+            );
+        }
+    }
+    merge_fleet_inboxes(local, reads)
+}
+
+/// The fleet sessions this daemon's session routes resolve: the ones its
+/// index lists, on a server that serves fleet sessions at all
+/// ([`crate::handlers::fleet_sessions::upstream`]).
+fn openable_fleet_sessions(state: &AppState) -> std::collections::HashSet<String> {
+    crate::handlers::fleet_sessions::upstream(state)
+        .map(|upstream| {
+            crate::handlers::fleet_sessions::fleet_sessions(upstream.as_ref())
+                .into_iter()
+                .map(|row| row.session_id)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Merge the daemon's own inbox with its servers' (each in its server's

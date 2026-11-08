@@ -552,7 +552,8 @@ pub(crate) fn event_tokens(event: &SessionEvent) -> u64 {
         | SessionEvent::SessionPullRequestAttributed(_)
         | SessionEvent::SessionRepoInventorySample(_)
         | SessionEvent::SessionGitCommitPatchId(_)
-        | SessionEvent::SessionDeepResearchCompleted(_) => 0,
+        | SessionEvent::SessionDeepResearchCompleted(_)
+        | SessionEvent::AgentCacheReport(_) => 0,
     }
 }
 

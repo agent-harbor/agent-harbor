@@ -6704,6 +6704,33 @@ impl SessionRepoInventorySampleEvent {
     }
 }
 
+/// The agent's own report of its main conversation's prompt cache: Claude
+/// Code's status-line `prompt_cache` object (2.1.251 and later,
+/// <https://code.claude.com/docs/en/statusline#prompt-cache-fields>), as Agent
+/// Harbor's status-line command forwards it. The session's warmth estimate
+/// takes it over every other source while no later main-conversation request
+/// was made.
+#[derive(
+    Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
+)]
+#[cfg_attr(feature = "utoipa", derive(utoipa::ToSchema))]
+pub struct SessionAgentCacheReportEvent {
+    /// `prompt_cache.warm`: the cached prefix is within its lifetime.
+    pub warm: bool,
+    /// `prompt_cache.ttl` in seconds (`"5m"` is 300, `"1h"` 3600).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_secs: Option<u64>,
+    /// `prompt_cache.expires_at`, Unix seconds; absent when the agent's last
+    /// response reported no cache tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<u64>,
+    /// `prompt_cache.recache_tokens_if_cold`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recache_tokens_if_cold: Option<u64>,
+    /// When the agent reported it, Unix milliseconds.
+    pub timestamp: u64,
+}
+
 /// Badge attribution: a deep-research run of the session produced a brief.
 #[derive(
     Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ssz_derive::Encode, ssz_derive::Decode,
@@ -6888,6 +6915,10 @@ pub enum SessionEvent {
     /// union index is unchanged; a reader that does not know it drops it and
     /// keeps the commit.
     SessionGitCommitPatchId(SessionGitCommitPatchIdEvent),
+    /// The agent reported its main conversation's prompt cache (Claude
+    /// Code's status line). Appended last so every earlier SSZ union index
+    /// is unchanged; a reader that does not know it drops it.
+    AgentCacheReport(SessionAgentCacheReportEvent),
 }
 
 /// Reconstruct a session's `associated_account`, account lineage and any
@@ -7011,6 +7042,7 @@ impl SessionEvent {
             SessionEvent::SessionRepoInventorySample(event) => event.timestamp,
             SessionEvent::SessionDeepResearchCompleted(event) => event.timestamp,
             SessionEvent::SessionGitCommitPatchId(event) => event.timestamp,
+            SessionEvent::AgentCacheReport(event) => event.timestamp,
         }
     }
 

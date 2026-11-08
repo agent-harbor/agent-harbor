@@ -191,3 +191,118 @@ async fn the_feed_refuses_an_unauthenticated_caller() {
     }
     harness.shutdown();
 }
+
+/// Register `id` as a direct session of the machine `lifecycle-feed-origin`
+/// on the server at `rest_url` (`PUT /api/v1/sessions/{id}/direct`).
+async fn register_direct(rest_url: &str, id: &str, status: SessionStatus) {
+    use ah_rest_api_contract::{DIRECT_SESSION_ORIGIN_HEADER, DirectSessionRegistration};
+
+    let response = reqwest::Client::new()
+        .put(format!("{rest_url}/api/v1/sessions/{id}/direct"))
+        .header("Authorization", format!("ApiKey {API_KEY}"))
+        .header(DIRECT_SESSION_ORIGIN_HEADER, "lifecycle-feed-origin")
+        .json(&DirectSessionRegistration {
+            agent: Some("claude-code".to_string()),
+            ..DirectSessionRegistration::bare(status)
+        })
+        .send()
+        .await
+        .expect("register");
+    assert!(response.status().is_success(), "{response:?}");
+}
+
+/// A session another machine's daemon registers (`PUT /api/v1/sessions/{id}/direct`)
+/// reaches the feed like any other: its first registration as a creation,
+/// a re-registration that changes its status as that change, and one that
+/// changes nothing as nothing. The registration writes the session's row
+/// itself, not through the session store's writes that record every other
+/// change; before it reached the journal, a daemon following this server
+/// learned of a direct session only at its next resync, while this server's
+/// inbox already served it, so the daemon's merged inbox held items whose
+/// session the daemon answered 404 for.
+///
+/// @tag rest
+/// @spec specs/Remote-Mode.md#32-adaptive-traffic-throttling-smart-subscriptions
+#[tokio::test]
+async fn a_direct_session_registration_reaches_the_feed() {
+    let harness = harness().await;
+    let api = client(&harness, AuthConfig::with_api_key(API_KEY));
+    let mut feed = api.open_event_stream(FEED).await.expect("open the feed");
+    assert_eq!(
+        resync(&next_event(&mut feed).await).reason,
+        SessionLifecycleResyncReason::NoCursor
+    );
+
+    let id = uuid::Uuid::new_v4().to_string();
+    register_direct(&harness.rest_url, &id, SessionStatus::Running).await;
+    let created = lifecycle(&next_event(&mut feed).await);
+    assert_eq!(created.kind, SessionLifecycleKind::SessionCreated);
+    assert_eq!(created.session_id, id);
+    assert_eq!(created.status, SessionStatus::Running);
+
+    // An unchanged re-registration (a daemon re-registers every session on
+    // each new connection) publishes nothing; the completion that follows is
+    // the next frame.
+    register_direct(&harness.rest_url, &id, SessionStatus::Running).await;
+    register_direct(&harness.rest_url, &id, SessionStatus::Completed).await;
+    let completed = lifecycle(&next_event(&mut feed).await);
+    assert_eq!(completed.kind, SessionLifecycleKind::SessionCompleted);
+    assert_eq!(completed.session_id, id);
+    assert_eq!(completed.previous_status, Some(SessionStatus::Running));
+    harness.shutdown();
+}
+
+/// After a server restart its journal has published nothing, so a
+/// re-registration is compared with the status the row held: the daemons
+/// re-registering every session as they reconnect publish nothing for an
+/// unchanged one (they resync from the session list anyway), and a status
+/// that changed while the server was down is published as that change, never
+/// as a second creation.
+///
+/// @tag rest
+/// @spec specs/Remote-Mode.md#32-adaptive-traffic-throttling-smart-subscriptions
+#[tokio::test]
+async fn a_re_registration_after_a_restart_publishes_only_a_changed_status() {
+    let first = harness().await;
+    let unchanged = uuid::Uuid::new_v4().to_string();
+    let changed = uuid::Uuid::new_v4().to_string();
+    register_direct(&first.rest_url, &unchanged, SessionStatus::Running).await;
+    register_direct(&first.rest_url, &changed, SessionStatus::Running).await;
+    let database = Arc::clone(&first.db);
+    first.shutdown();
+
+    let config = ah_rest_server::ServerConfig {
+        bind_addr: "127.0.0.1:0".parse().expect("bind addr"),
+        api_key: Some(API_KEY.to_string()),
+        enable_cors: true,
+        acp: ah_rest_server::config::AcpConfig {
+            enabled: false,
+            bind_addr: "127.0.0.1:0".parse().expect("acp addr"),
+            ..ah_rest_server::config::AcpConfig::default()
+        },
+        ..ah_rest_server::ServerConfig::default()
+    };
+    let second = RestHarness::start_with_config_and_database(
+        Arc::new(TestTaskController::new()),
+        config,
+        database,
+    )
+    .await;
+    let api = client(&second, AuthConfig::with_api_key(API_KEY));
+    let mut feed = api.open_event_stream(FEED).await.expect("open the feed");
+    assert_eq!(
+        resync(&next_event(&mut feed).await).reason,
+        SessionLifecycleResyncReason::NoCursor
+    );
+
+    register_direct(&second.rest_url, &unchanged, SessionStatus::Running).await;
+    register_direct(&second.rest_url, &changed, SessionStatus::Completed).await;
+    let frame = lifecycle(&next_event(&mut feed).await);
+    assert_eq!(
+        frame.session_id, changed,
+        "the unchanged one published: {frame:?}"
+    );
+    assert_eq!(frame.kind, SessionLifecycleKind::SessionCompleted);
+    assert_eq!(frame.previous_status, Some(SessionStatus::Running));
+    second.shutdown();
+}
