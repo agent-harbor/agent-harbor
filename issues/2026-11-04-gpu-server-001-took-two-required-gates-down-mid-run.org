@@ -831,3 +831,36 @@
    evidence for it (three cold attempts, one unqualified =YN0009=) still
    stands, but nobody has yet seen it work. The next deploy run on a cold cache
    is still the test.
+
+** The stall's full cost on run f87f021eed, which is the argument in one run
+
+   One archive that would not transfer took, in a single run:
+
+   | check                        | where it died        | what it would have told us |
+   |------------------------------+----------------------+----------------------------|
+   | =Deploy Docs site=           | =Setup Nix=          | (recovered by re-run: *success*) |
+   | =Deploy Website=             | =Setup Nix=          | (recovered: *success*)     |
+   | =Deploy WebUI=               | =Setup Nix=          | (recovered: *success*)     |
+   | =webui=                      | =Setup Nix=          | nothing yet                |
+   | =Rust tests \vert aarch64-darwin= | =Setup Nix=     | whether three darwin fixes and the lima rewrite work |
+   | =Rust tests \vert x86_64-linux=   | =Setup Nix=     | whether the FSS-AREQ-WARM5 alignment works |
+   | =Commercial platform Postgres tests= | =Setup Nix=  | its ninth consecutive pass |
+
+   Both Rust legs list =Setup Nix= as their first failed step with seven
+   =runquota= mentions each, and then every later step fails for want of a
+   devshell -- =Install Node.js dependencies=, =Build sandbox helper binary=,
+   =Clean CI skipped tests directory=, =Run library-unit tests=. None of those
+   is a real failure; they are one failure reported seven times.
+
+   So this run cost the campaign the test of five fixes, and the three deploys
+   were only recovered because a re-run happened to find a working link. That
+   is the whole case for not fetching on a gate's critical path, measured in a
+   single run rather than argued.
+
+** A note on reading these jobs
+
+   A leg that lists six failed steps has not failed six ways. =Setup Nix=
+   failing means no devshell, and every step after it fails identically for
+   that reason. The first failed step is the only one worth reading, and the
+   size of the log is the quickest tell: this darwin leg's log is 75 KB where a
+   leg that reaches its tests produces 2.5 MB.
