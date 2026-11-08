@@ -25,6 +25,13 @@ everyday load).
   taken under the superseded 2026-11-04 rule is accepted as recorded; Q3,
   the brain bench gets the m1-mini mode (its variants alternate within each
   repeat). In m4 mode each of these is as before.
+- The operator's answers of 2026-11-08 (by Zahary Karadjov): Q4, in m1-mini
+  mode VMP-M3's leading silence must be shorter by its median over the
+  cases and in a strict majority of them (check_results.judge_shorter),
+  each case that is not printed as an OUTLIER line, while m4 keeps "shorter
+  in every case"; Q6, the attempts the superseded rule set aside were run
+  again and the replaced first STT run stands, which the checkers' NOTE
+  lines now say (still counting the attempts).
 
 Doubles, and why each is justified: the exports are synthetic, built by the
 benches' real export functions (bench.export, turn_bench.build_export,
@@ -234,7 +241,10 @@ def _everyday_report(preset, variant, utt, k, cfg):
     return name, report
 
 
-def _results_export(tmp_path, everyday=True, stem="m1-mini-gpu", trim=False):
+def _results_export(tmp_path, everyday=True, stem="m1-mini-gpu", trim=False, longer=()):
+    """An export through the real bench.export. `trim`: the VMP-M3 talker
+    (its deploy recorded, 0.2 s less leading silence); with it, the cases in
+    `longer` get 0.05 s more leading silence instead (outliers)."""
     out = tmp_path / f"cache-{stem}"
     (out / "runs").mkdir(parents=True)
     make = _everyday_report if everyday else tcr.run_report
@@ -247,7 +257,8 @@ def _results_export(tmp_path, everyday=True, stem="m1-mini-gpu", trim=False):
                     "status": "ok", "clients": 0, "started": "2026-11-05T20:00:00Z", "sources": {"server.py": "x"},
                     "settings": {"trim": {"rms": 100.0}}}
                 report["utterances"][0]["talker_timing"].append({"timing": "leading_silence_trimmed", "secs": 0.2})
-                report["utterances"][0]["from_true_end"]["audible_playback"] -= 0.2
+                shift = 0.05 if check_results.group_name(preset, variant, utt) in longer else -0.2
+                report["utterances"][0]["from_true_end"]["audible_playback"] += shift
             (out / "runs" / f"{name}.json").write_text(json.dumps(report))
     threshold = guard.EverydayThreshold() if everyday else guard.IdleThreshold()
     md, js = bench.export(out, tcr.STAMP, tmp_path / "results" / stem, threshold)
@@ -575,7 +586,9 @@ def test_an_export_under_the_superseded_rule_is_accepted_as_recorded_with_a_note
     out = capsys.readouterr().out
     assert "taken under the m1-mini rule of 2026-11-04" in out
     assert "1 of its 2 rejected attempts were set aside only for the talker host's load" in out
-    assert "Q6" in out
+    # Q6 (decided 2026-11-08 by Zahary Karadjov): the re-runs are accepted; the count stays as evidence.
+    assert "they were run again, which the operator accepted (the plan's item (f), Q6, decided 2026-11-08" in out
+    assert "is open" not in out
     # The superseded rule is not an m4 rule.
     assert any("is not guard.IdleThreshold()" in p for p in check_results.check(js, 5, readme))
 
@@ -617,6 +630,25 @@ def test_stt_prompt_m1_mini_accepts_the_superseded_rule_as_recorded():
     export["threshold"] = guard.EverydayThreshold(server_load_fraction=3.0).as_dict()
     assert any("is not guard.EverydayThreshold's" in p for p in stt_checker.check(export, md, tcs.README, tcs.NAME,
                                                                                   "m1-mini"))
+
+
+def test_stt_prompt_note_says_the_replaced_run_was_accepted(tmp_path, capsys):
+    """Q6 (decided 2026-11-08 by Zahary Karadjov): the NOTE for an export
+    under the superseded rule says the replacement of its first run was
+    accepted, no longer that the question is open."""
+    export, md = _stt_export()
+    export["threshold"] = guard.EverydayThreshold(server_load_fraction=1.0).as_dict()
+    js = tmp_path / f"{tcs.NAME}.json"
+    js.write_text(json.dumps(export))
+    js.with_suffix(".md").write_text(md)
+    readme = tmp_path / "README.md"
+    readme.write_text(tcs.README)
+    assert stt_checker.main([str(js), "--readme", str(readme), "--host-mode", "m1-mini"]) == 0
+    out = capsys.readouterr().out
+    assert "taken under the m1-mini rule of 2026-11-04" in out
+    assert ("A run this export replaced is not in it; the operator accepted that replacement (the plan's "
+            "item (f), Q6, decided 2026-11-08 by Zahary Karadjov)") in out
+    assert "open" not in out
 
 
 # --------------------------------------------------------------------------
@@ -931,3 +963,119 @@ def test_m1_mini_brain_mode_needs_the_label_and_both_loads_per_run(tmp_path):
     name = json.loads(js.read_text())["runs"][2]["name"]
     md.write_text("\n".join(ln for ln in text.splitlines() if not ln.startswith(f"| {name} |")))
     assert brain_checker.check(js, 3, readme, "m1-mini") == [f"{md.name}: no row for {name} with both hosts' load"]
+
+
+# --------------------------------------------------------------------------
+# Q4 (decided 2026-11-08 by Zahary Karadjov): VMP-M3's "shorter" on m1-mini
+# --------------------------------------------------------------------------
+
+def _pairs(old, new):
+    return [(f"c{i}", n, o) for i, (o, n) in enumerate(zip(old, new))]
+
+
+def test_m1_mini_passes_on_the_median_and_a_majority_and_keeps_the_outlier():
+    v = check_results.judge_shorter(_pairs([0.3, 0.3, 0.3, 0.16, 0.4], [0.1, 0.1, 0.1, 0.20, 0.2]), "m1-mini")
+    assert v["passed"] and v["problems"] == []
+    assert (v["shorter"], v["cases"], v["median"]) == (4, 5, (0.3, 0.1))
+    assert v["outliers"] == [("c3", 0.20, 0.16)]
+    assert v["rule"] == "median and majority"
+
+
+def test_m1_mini_fails_when_a_majority_is_shorter_but_the_median_is_not():
+    # 3 of 5 shorter, by a little; the other two much longer: the median goes 3 → 4.9.
+    v = check_results.judge_shorter(_pairs([5, 1, 2, 3, 4], [4.9, 0.9, 1.9, 6, 6]), "m1-mini")
+    assert not v["passed"] and v["shorter"] == 3
+    assert v["problems"] == ["median leading silence over the cases 3.00 → 4.90 s is not shorter (m1-mini: the "
+                             "median and a majority of the cases must be shorter)"]
+
+
+@pytest.mark.parametrize("old,new,shorter", [
+    ([1, 1, 1, 1], [0.5, 0.5, 1.0, 1.2], 2),       # exactly half (an equal case is not shorter)
+    ([1, 1, 3, 3, 3], [1, 1, 0.5, 0.5, 3.5], 2),   # a minority, while the median falls 3 → 1
+])
+def test_m1_mini_fails_when_the_median_is_shorter_but_only_half_or_fewer_cases_are(old, new, shorter):
+    v = check_results.judge_shorter(_pairs(old, new), "m1-mini")
+    assert v["median"][1] < v["median"][0]
+    assert not v["passed"]
+    assert v["problems"] == [f"leading silence shorter in {shorter} of {len(old)} cases, not a strict majority "
+                             "(m1-mini: the median and a majority of the cases must be shorter)"]
+
+
+def test_m1_mini_fails_when_the_median_is_equal_though_a_majority_is_shorter():
+    # 3 of 5 shorter, but the median stays 1.00 → 1.00: equal is not shorter, for the median too.
+    v = check_results.judge_shorter(_pairs([3, 3, 1, 1, 1], [1, 1, 0.5, 3, 3]), "m1-mini")
+    assert (v["shorter"], v["cases"], v["median"]) == (3, 5, (1, 1))
+    assert not v["passed"]
+    assert v["problems"] == ["median leading silence over the cases 1.00 → 1.00 s is not shorter (m1-mini: the "
+                             "median and a majority of the cases must be shorter)"]
+
+
+@pytest.mark.parametrize("new,outliers", [
+    ([0.5, 0.5, 0.5, 1.5], [("c3", 1.5, 1)]),                    # 3 of 4: the smallest strict majority of an even count
+    ([0.5, 0.5, 0.5, 1.5, 1.0], [("c3", 1.5, 1), ("c4", 1.0, 1)]),  # 3 of 5, one outlier equal to the baseline
+])
+def test_m1_mini_passes_on_the_smallest_strict_majority_and_lists_every_outlier(new, outliers):
+    v = check_results.judge_shorter(_pairs([1] * len(new), new), "m1-mini")
+    assert v["passed"] and v["problems"] == []
+    assert (v["shorter"], v["cases"]) == (len(new) - len(outliers), len(new))
+    assert v["outliers"] == outliers
+
+
+def test_m4_still_fails_on_a_single_case_that_is_not_shorter():
+    pairs = _pairs([0.3, 0.3, 0.3, 0.16, 0.4], [0.1, 0.1, 0.1, 0.20, 0.2])
+    v = check_results.judge_shorter(pairs, "m4")
+    assert not v["passed"] and v["rule"] == "every case"
+    assert v["problems"] == ["c3: leading silence 0.20 s is not shorter than the baseline's 0.16 s"]
+    assert check_results.judge_shorter(pairs) == v  # m4 is the default
+    # An equal case is not shorter either.
+    assert check_results.judge_shorter(_pairs([0.3, 0.3], [0.1, 0.3]), "m4")["problems"] == [
+        "c1: leading silence 0.30 s is not shorter than the baseline's 0.30 s"]
+    with pytest.raises(ValueError):
+        check_results.judge_shorter(pairs, "m5")
+
+
+OUTLIER_CASE = "incremental/incremental/question"
+
+
+def _comparison_argv(tmp_path, everyday, longer):
+    """argv for check_results.main: a baseline and a VMP-M3 export (the cases
+    in `longer` with more leading silence than the baseline), both READMEs."""
+    mode = "m1-mini" if everyday else "m4"
+    old, readme = _results_export(tmp_path, everyday=everyday, stem=f"{mode}-base")
+    new, readme = _results_export(tmp_path, everyday=everyday, stem=f"{mode}-m3", trim=True, longer=longer)
+    talker = tmp_path / "talker-README.md"
+    talker.write_text(f"[m3](results/{new.with_suffix('.md').name})\n")
+    return [str(new), "--readme", str(readme), "--talker-readme", str(talker), "--baseline", str(old)]
+
+
+def test_an_m1_mini_comparison_passes_with_an_outlier_and_prints_it(tmp_path, capsys):
+    argv = _comparison_argv(tmp_path, True, {OUTLIER_CASE})
+    assert check_results.main(argv + ["--host-mode", "m1-mini"]) == 0
+    out = capsys.readouterr().out
+    outliers = [ln for ln in out.splitlines() if ln.startswith("OUTLIER")]
+    assert len(outliers) == 1, out
+    assert outliers[0].startswith(f"OUTLIER (m1-mini, Q4): {OUTLIER_CASE}: leading silence ")
+    assert "(+0.05), not shorter than the baseline's; end → audible " in outliers[0]
+    assert "shorter in 39 of 40 (m1-mini: median and majority, Q4); 1 outlier(s) listed above" in out
+    assert "FAIL" not in out
+
+
+def test_an_m1_mini_comparison_fails_when_only_half_the_cases_are_shorter(tmp_path, capsys):
+    cases = [check_results.group_name(*g) for g in check_results.required_groups()]
+    argv = _comparison_argv(tmp_path, True, set(cases[::2]))
+    assert check_results.main(argv + ["--host-mode", "m1-mini"]) == 1
+    out = capsys.readouterr().out
+    assert "FAIL leading silence shorter in 20 of 40 cases, not a strict majority" in out
+    assert sum(ln.startswith("OUTLIER") for ln in out.splitlines()) == 20
+
+
+def test_m4_mode_fails_the_same_single_outlier(tmp_path, capsys):
+    """The every-case rule is unchanged on m4: the same pair of exports,
+    taken as m4 exports, fails on its one outlier and prints no OUTLIER."""
+    argv = _comparison_argv(tmp_path, False, {OUTLIER_CASE})
+    assert check_results.main(argv) == 1
+    out = capsys.readouterr().out
+    fails = [ln for ln in out.splitlines() if ln.startswith("FAIL")]
+    assert len(fails) == 1, out
+    assert fails[0] == f"FAIL {OUTLIER_CASE}: leading silence 0.35 s is not shorter than the baseline's 0.30 s"
+    assert "OUTLIER" not in out
