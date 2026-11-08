@@ -671,71 +671,71 @@
     - spec: specs/CLI/login.md
       sections: Planned Changes; ah login; Unattended enrollment and enrollment management; ah logout
       summary: Every ah enroll capability moves to ah login, with a mapping from each old form to its new one. Phase A specified the unattended form, the enrollment subcommands, ah login status and ah logout --enrollment; the merge with the API-key enrollment work added --api-key-file to the unattended form. Phase B2 marks the move implemented (ah enroll removed), keeps the mapping as a migration table, keeps the --server to --hub rename planned, lists every flag and subcommand in the ah login and ah logout synopses, and takes over the option semantics CLI/server.md § ah enroll used to hold.
-      commits: ef995810a6 376f45c89a 91ad0b39fb 8217ebae18
+      commits: ef995810a6 376f45c89a 91ad0b39fb 8217ebae18 5a8c3c818f
       approval: approved 2026-11-04 by operator (decision given in session; the new names are a proposal)
     - spec: specs/CLI/server.md
       sections: ah enroll; ah server remote-tasks; ah server enrollment-agent; ah executors mint-token; ah executor enroll
       summary: ah enroll is noted as available through ah login (phase A), then replaced by a pointer to CLI/login.md (phase B2); the other sections name the ah login forms.
-      commits: 91ad0b39fb
+      commits: 91ad0b39fb 5a8c3c818f
       approval: approved 2026-11-04 by operator (the ah enroll to ah login decision; this applies it)
     - spec: specs/Executor-Enrollment.md
       sections: 2.3 Data-driven enrollment management; 2.3.1; 2.3.2; 2.4.4; 3.7; SPIRE example
       summary: Promotion through ah login, the unused-token rule and the daemon hand-over (phase A, 2.4.4); every operator command is the ah login or ah logout --enrollment form, and § 2.3 is titled for ah login (phase B2).
-      commits: 91ad0b39fb
+      commits: 91ad0b39fb 5a8c3c818f
       approval: approved 2026-11-04 by operator (the ah enroll to ah login decision; this applies it)
     - spec: specs/Fleet-Observability.md
       sections: 4.2
-      summary: ah login status answers automatic enrollments through GetFleetEnrollments and reports the connection field (phase A).
-      commits: 91ad0b39fb
+      summary: ah login status answers automatic enrollments through GetFleetEnrollments and reports the connection field (phase A); the note on ah enroll says it was folded into ah login (phase B2).
+      commits: 91ad0b39fb 5a8c3c818f
       approval: approved 2026-11-04 by operator (Fleet-Observability decisions)
     - spec: specs/Auto-Daemonization.md
       summary: Names ah login status, ah login list and ah login service enable where ah enroll was named (phase B2).
-      commits: (phase B2, not yet committed)
+      commits: 5a8c3c818f
       approval: editorial
     - spec: specs/Self-Hosted-Fleet.md
       sections: 3.2; 3.3
       summary: The operator and declarative enrollment paths run the unattended ah login (phase B2). § 2's dated gap list keeps ah enroll.
-      commits: (phase B2, not yet committed)
+      commits: 5a8c3c818f
       approval: editorial
     - spec: specs/Credentials-Integration-Guide.md
       summary: Every ah enroll install example is the unattended ah login with the same identity options, and ah enroll daemon enable is ah login service enable (phase B2). The examples drop the options neither command ever had (--api-key, --identity-vault-auth-method, --expected-server-id, --trust-bundle, --expected-server-san), the Vault example passes --identity-vault-token, and § 4.3 marks the k8s-projected-token provider planned.
-      commits: (phase B2, not yet committed)
+      commits: 5a8c3c818f
       approval: editorial
     - spec: specs/REST-Service/API.md
       summary: Names ah login service set, the unattended ah login, ah login share and ah server bootstrap-from-carrier where ah enroll was named (phase B2).
-      commits: (phase B2, not yet committed)
+      commits: 5a8c3c818f
       approval: editorial
     - spec: specs/Configuration.md
       summary: ah login service enable, and --state-dir on ah login and ah logout (phase B2).
-      commits: (phase B2, not yet committed)
+      commits: 5a8c3c818f
       approval: editorial
     - spec: specs/Cloud-VM-Base-Images.md
       summary: The access group and post-boot enrollment name the ah login forms (phase B2).
-      commits: (phase B2, not yet committed)
+      commits: 5a8c3c818f
       approval: editorial
     - spec: specs/Cloud-VM-Bootstrap-Wire.md
       summary: More enrollments are added with the unattended ah login (phase B2).
-      commits: (phase B2, not yet committed)
+      commits: 5a8c3c818f
       approval: editorial
     - spec: specs/User-Onboarding.md
       summary: ah login status, and the sign-in test asserts no unattended ah login (phase B2).
-      commits: (phase B2, not yet committed)
+      commits: 5a8c3c818f
       approval: editorial
     - spec: specs/Platform-Login-and-Credential-Sync.md
       summary: Names the unattended ah login where ah enroll was named (phase B2).
-      commits: (phase B2, not yet committed)
+      commits: 5a8c3c818f
       approval: editorial
     - spec: specs/Docs-Site-PRD.md
       summary: The docs site documents ah login (signed in and unattended) instead of ah enroll (phase B2).
-      commits: (phase B2, not yet committed)
+      commits: 5a8c3c818f
       approval: editorial
     - spec: specs/Packaging.md
       summary: The enrollment-daemon unit is activated by ah login service enable (phase B2).
-      commits: (phase B2, not yet committed)
+      commits: 5a8c3c818f
       approval: editorial
     - spec: specs/Repository-Layout.md
       summary: ah-cli has no enroll subcommand; the enroll module backs ah login (phase B2).
-      commits: (phase B2, not yet committed)
+      commits: 5a8c3c818f
       approval: editorial
 
 *** Verification
