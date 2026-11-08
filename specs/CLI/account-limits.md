@@ -234,6 +234,37 @@ in the rows' place (one adaptive layout, Account-Limits-Dashboard.md § WebUI
 dashboard, "One adaptive layout"; before the AL44 addendum of 2026-11-02 the
 line was printed alone). `--json` is unchanged.
 
+☐ **Planned (AL54, AL55).** On a terminal, with `NO_COLOR` unset or empty, the
+share in 5H and WEEKLY (`42% under`) is coloured by severity: green below 75 %,
+amber from 75 % or on a provider `warning`, red from 90 % and for `full`
+(Account-Limits-Dashboard.md § Numeric usage coloured by severity). The cell
+keeps its pace word and draws no bar. Off a terminal or under `NO_COLOR` the
+output is unchanged byte for byte. Dead accounts (retired, or a login expired
+or signed out for 7 days; Account-Limits-Dashboard.md § Dead accounts) are left
+out of the table, and a one-line footer counts them:
+`2 dead accounts not shown; --dead to list them`. `--dead` lists only them with
+a REASON column, `--all` lists every account, and `--json` still carries every
+account as served. Against the hub's fleet view, a retired copy is not told
+apart and an account that no device holds stays listed, until AL55-hub.
+Invented example of `--dead`:
+
+```text
+ACCOUNT          REASON
+codex:lab-old    login expired Oct 21
+claude:ci-tmp-7  signed out, no reading since Oct 28
+```
+
+☐ **Pending (AL55-hub, blocked until the operator assigns its owner).** A dead
+account that no live device holds would be forgotten on the hub, reversibly:
+
+```text
+ah account-limits forget <ACCOUNT> [--undo] [--json]
+```
+
+It would be refused (exit 1) for an account a live device still holds, naming
+the devices and the credential verb to run there. Who may run it is Open
+Question 31 of Account-Limits-Dashboard.md, open with the ownership.
+
 ### One account
 
 The detail lists every window (kind, scope, status, used share and raw numbers,
