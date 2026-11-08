@@ -750,7 +750,8 @@
   |------------------------------------+-------------------------------------------------------+--------------|
   | =Rust tests \vert windows-x64= dev env | =gcc-winlibs@16.1.0= from a GitHub release page        | HTTP *504*   |
   | =Deploy Docs/WebUI/Website=        | =codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz= | HTTP *504*, all mirrors |
-  | =webui=                            | the =runquota= flake input archive                     | 4 retries, all failed |
+  | =webui=                            | the =runquota= flake input archive                     | stalled, <1 B/s |
+  | =Deploy WebUI=                     | the same =runquota= archive, same run                  | stalled, <1 B/s |
 
   The third is run f87f021eed's, where =webui= had been green on the two trees
   before it:
@@ -794,3 +795,36 @@
    All three are the same remedy in different clothes: fetch once into
    infrastructure this fleet controls, then never again from the internet on a
    gate's critical path.
+
+** The runquota instance is a stall, not an HTTP error, and it took two checks
+
+   Run f87f021eed lost *both* =webui= and =Deploy WebUI= in =Setup Nix=, each
+   after five attempts at the same archive:
+
+   #+begin_example
+   unable to download 'https://github.com/metacraft-labs/runquota/archive/bf799831....tar.gz':
+     Timeout was reached (28) Operation too slow. Less than 1 bytes/sec
+     transferred the last 30 seconds; retrying ... (attempt 1/5 .. 4/5)
+   #+end_example
+
+   =metacraft-labs/runquota= is *public* (=gh api /repos/metacraft-labs/runquota=
+   reports =visibility=public=), so this is neither a credential nor a 404. It
+   is a connection that moved under one byte per second for thirty seconds,
+   five times over.
+
+   That makes three instances with three different signatures -- an HTTP 504, a
+   504 from every mirror, and a sub-1-B/s stall -- and one cause. The remedy
+   does not change with the signature, which is rather the point: no retry
+   policy survives a link that delivers nothing, and all three fetches are
+   avoidable.
+
+** It also cost this campaign its only test of a fix
+
+   =Deploy WebUI= on this tree was the first run carrying
+   =ELECTRON_SKIP_BINARY_DOWNLOAD=1= for the deploy install
+   ([[file:2026-11-08-three-required-deploys-pass-only-on-a-warm-yarn-cache.org]]),
+   and it died in =Setup Nix= two steps before =Install JS deps=. So that fix
+   remains *unverified in CI*: the reasoning for it is unchanged and the
+   evidence for it (three cold attempts, one unqualified =YN0009=) still
+   stands, but nobody has yet seen it work. The next deploy run on a cold cache
+   is still the test.
