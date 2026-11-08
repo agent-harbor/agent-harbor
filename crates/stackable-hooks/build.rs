@@ -13,6 +13,27 @@ fn main() {
         // dispatcher resolves the call chain at runtime, so duplicate symbol
         // definitions are intentional.
         println!("cargo:rustc-link-arg=-Wl,--allow-multiple-definition");
+
+        // The C library's exec and spawn wrappers that reach the kernel
+        // through its internal symbols, re-implemented over the hooked ones
+        // (specs/Command-Execution-Tracing.md § 8). Only when the propagation
+        // hooks are built: they are what these wrappers rely on.
+        // `target_env == "gnu"` also matches windows-gnu, which has no
+        // <spawn.h> or <wordexp.h>: Linux only.
+        let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+        if target_os == "linux" && std::env::var_os("CARGO_FEATURE_PROPAGATION_HOOKS").is_some() {
+            println!("cargo:rerun-if-changed=src/exec_wrappers.c");
+            cc::Build::new()
+                .file("src/exec_wrappers.c")
+                .warnings(true)
+                // The dev shell builds with `_FORTIFY_SOURCE`, which glibc only
+                // honours (and otherwise warns about) with optimisation on.
+                .opt_level(2)
+                // Linked whole: nothing in Rust names `execl` or `popen`, and
+                // a member nobody references would otherwise be left out.
+                .link_lib_modifier("+whole-archive")
+                .compile("stackable_hooks_exec_wrappers");
+        }
     }
 
     // Let the library itself know that it should export dispatcher symbols.

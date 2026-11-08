@@ -13,8 +13,10 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::ffi::{CStr, CString};
 
-// External reference to the global environment pointer
+// External reference to the global environment pointer (macOS reads a NULL
+// `envp` as it; see `source_entries`)
 // https://pubs.opengroup.org/onlinepubs/9699919799/functions/environ.html
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 extern "C" {
     #[allow(improper_ctypes)]
     static mut environ: *mut *mut libc::c_char;
@@ -110,8 +112,10 @@ unsafe fn resolve_propagation_registry() -> *mut PropagationRegistry {
 /// Returns a pointer to the shared registry.
 #[cfg(target_env = "gnu")]
 unsafe fn resolve_propagation_registry() -> *mut PropagationRegistry {
-    let sym_name = CString::new("__STACKABLE_PROPAGATION_REGISTRY").unwrap();
-    let ptr = libc::dlsym(libc::RTLD_DEFAULT, sym_name.as_ptr());
+    let ptr = libc::dlsym(
+        libc::RTLD_DEFAULT,
+        c"__STACKABLE_PROPAGATION_REGISTRY".as_ptr(),
+    );
     if ptr.is_null() {
         core::ptr::addr_of_mut!(__STACKABLE_PROPAGATION_REGISTRY)
     } else {
@@ -233,84 +237,27 @@ pub fn disable_auto_propagation() {
     }
 }
 
-/// Get the libraries to propagate to child processes: every registered
-/// library that enabled auto-propagation, in registry order.
-///
-/// Returns an empty list if no library wants propagation.
-fn get_libraries_to_propagate() -> Vec<Vec<u8>> {
-    unsafe {
-        // No lock: see `PropagationRegistry`.
-        let registry = get_propagation_registry();
-        let mut paths: Vec<Vec<u8>> = Vec::new();
-        let mut current = registry_head(registry).load(Ordering::Acquire);
-
-        let mut visited = 0;
-        while !current.is_null() && visited < MAX_REGISTRY_NODES {
-            visited += 1;
-            if (*current).enabled.load(Ordering::Acquire) && !(*current).library_path.is_null() {
-                let path = CStr::from_ptr((*current).library_path).to_bytes();
-                if !paths.iter().any(|existing| existing.as_slice() == path) {
-                    paths.push(path.to_vec());
-                }
-            }
-            current = (*current).next;
+/// Whether two injection entries name the same file: the same device and
+/// inode, read with `stat(2)` through stack buffers, so nothing is allocated
+/// (the rebuild runs in `vfork` children). A path that cannot be read names
+/// nothing.
+fn same_file(entry: &[u8], library: &[u8]) -> bool {
+    fn identity(path: &[u8]) -> Option<(libc::dev_t, libc::ino_t)> {
+        let mut buffer = [0u8; libc::PATH_MAX as usize];
+        if path.is_empty() || path.len() >= buffer.len() || path.contains(&0) {
+            return None;
         }
-
-        paths
-    }
-}
-
-/// The separator written between entries of the injection variable.
-const INJECT_VAR_SEPARATOR: u8 = if cfg!(unix) { b':' } else { b';' };
-
-/// Whether `byte` separates entries of the injection variable as the loader
-/// reads it: glibc's `ld.so` splits `LD_PRELOAD` on colons and spaces, dyld
-/// splits `DYLD_INSERT_LIBRARIES` on colons.
-fn is_inject_var_separator(byte: u8) -> bool {
-    byte == INJECT_VAR_SEPARATOR || (cfg!(target_env = "gnu") && byte == b' ')
-}
-
-/// The injection variable's value for a child: `existing` (the value the
-/// caller passed, `None` when it passed none) with each of `libs` that it
-/// does not already name appended, in order.
-///
-/// The caller's entries are kept exactly as they were, order included: the
-/// child must still load every library its parent asked for (another
-/// tracer, a sanitizer runtime, a filesystem monitor), and a library already
-/// named keeps its place. `same_library(entry, lib)` decides whether an
-/// existing entry that is not `lib` itself is another path to it.
-fn merge_injection_value(
-    existing: Option<&[u8]>,
-    libs: &[Vec<u8>],
-    same_library: impl Fn(&[u8], &[u8]) -> bool,
-) -> Vec<u8> {
-    let existing = existing.unwrap_or_default();
-    let entries: Vec<&[u8]> = existing
-        .split(|byte| is_inject_var_separator(*byte))
-        .filter(|entry| !entry.is_empty())
-        .collect();
-    let mut value = existing.to_vec();
-    for lib in libs {
-        let named = entries.contains(&lib.as_slice())
-            || entries.iter().any(|entry| same_library(entry, lib));
-        if named {
-            continue;
+        buffer[..path.len()].copy_from_slice(path);
+        let mut status = MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: a NUL-terminated path in `buffer`, and room for the result.
+        if unsafe { libc::stat(buffer.as_ptr().cast(), status.as_mut_ptr()) } != 0 {
+            return None;
         }
-        if value.last().is_some_and(|byte| !is_inject_var_separator(*byte)) {
-            value.push(INJECT_VAR_SEPARATOR);
-        }
-        value.extend_from_slice(lib);
+        // SAFETY: stat succeeded and filled it.
+        let status = unsafe { status.assume_init() };
+        Some((status.st_dev, status.st_ino))
     }
-    value
-}
-
-/// Whether the injection-variable entry `entry` is another path to the
-/// library at `lib`: both resolve to the same file.
-fn names_library(entry: &[u8], lib: &[u8]) -> bool {
-    match (realpath_bytes(entry), realpath_bytes(lib)) {
-        (Some(entry), Some(lib)) => entry == lib,
-        _ => false,
-    }
+    matches!((identity(entry), identity(library)), (Some(a), Some(b)) if a == b)
 }
 
 /// Get every stackable-hooks library registered in this process, regardless of
@@ -380,16 +327,12 @@ fn realpath_bytes(path: &[u8]) -> Option<Vec<u8>> {
 /// effectively auto-propagated even though this library did not opt in. Strip
 /// only registered stackable-hooks library paths; unrelated manual preload
 /// entries are preserved.
-unsafe fn disabled_injection_replacement(
-    source_envp: *mut *mut libc::c_char,
-    inject_var_index: isize,
-) -> Option<Option<CString>> {
+unsafe fn disabled_injection_replacement(entry: &[u8]) -> Option<Option<CString>> {
     let registered = get_registered_libraries();
     if registered.is_empty() {
         return None;
     }
 
-    let entry = CStr::from_ptr(*source_envp.offset(inject_var_index)).to_bytes();
     let prefix = format!("{INJECT_VAR_NAME}=");
     let prefix = prefix.as_bytes();
     let value = entry.strip_prefix(prefix)?;
@@ -431,121 +374,131 @@ unsafe fn disabled_injection_replacement(
     CString::new(replacement).ok().map(Some)
 }
 
-/// Modify an environment array to include the library injection variable.
+/// The capacity of the stack buffer the propagated library list is built in.
+/// A list longer than this is truncated at a library boundary, so a library
+/// is never half-named; in practice it holds a few paths.
+const LIBRARY_LIST_CAPACITY: usize = 8192;
+
+/// Write the libraries that opted into propagation into `buffer`, separated
+/// as the injection variable separates them, without allocating (this runs in
+/// exec hooks, including in a `vfork` child). Returns the length written, or
+/// `None` when no library wants propagation.
+fn libraries_to_propagate(buffer: &mut [u8]) -> Option<usize> {
+    let separator = if cfg!(unix) { b':' } else { b';' };
+    let mut used = 0;
+    unsafe {
+        // No lock: see `PropagationRegistry`.
+        let mut current = registry_head(get_propagation_registry()).load(Ordering::Acquire);
+        let mut visited = 0;
+        while !current.is_null() && visited < MAX_REGISTRY_NODES {
+            visited += 1;
+            if (*current).enabled.load(Ordering::Acquire) && !(*current).library_path.is_null() {
+                let path = CStr::from_ptr((*current).library_path).to_bytes();
+                // A library named twice (two copies registering one path)
+                // is listed once.
+                if buffer[..used].split(|byte| *byte == separator).any(|listed| listed == path) {
+                    current = (*current).next;
+                    continue;
+                }
+                let needed = path.len() + usize::from(used > 0);
+                if used + needed <= buffer.len() {
+                    if used > 0 {
+                        buffer[used] = separator;
+                        used += 1;
+                    }
+                    buffer[used..used + path.len()].copy_from_slice(path);
+                    used += path.len();
+                }
+            }
+            current = (*current).next;
+        }
+    }
+    (used > 0).then_some(used)
+}
+
+/// Must a child's environment be rebuilt for its exec to go ahead?
+///
+/// True in an armed process (`crate::latched_env::armed`) that propagates a
+/// library: there a NULL from [`modify_envp_with_injection`] is a failure — the
+/// block could not be mapped, or the environment changed under the rebuild —
+/// and passing the caller's environment instead could start a child without
+/// the hooks or the session's configuration. The exec hooks then refuse with
+/// `ENOMEM` (`specs/Command-Execution-Tracing.md` § 8). Allocates nothing.
+pub fn rebuild_required() -> bool {
+    if !crate::latched_env::armed() {
+        return false;
+    }
+    // No lock: see `PropagationRegistry`.
+    let mut current = unsafe { registry_head(get_propagation_registry()) }.load(Ordering::Acquire);
+    let mut visited = 0;
+    while !current.is_null() && visited < MAX_REGISTRY_NODES {
+        visited += 1;
+        // SAFETY: a published node stays valid for the life of the process.
+        unsafe {
+            if (*current).enabled.load(Ordering::Acquire) {
+                return true;
+            }
+            current = (*current).next;
+        }
+    }
+    false
+}
+
+/// The caller's environment entries. A NULL `envp` is an empty environment on
+/// Linux (execve(2), <https://man7.org/linux/man-pages/man2/execve.2.html>);
+/// on macOS the hooks have always read it as the process environment, and
+/// that is kept.
+unsafe fn source_entries<'a>(envp: *const *mut libc::c_char) -> &'a [*const libc::c_char] {
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    let envp = if envp.is_null() {
+        environ as *const *mut libc::c_char
+    } else {
+        envp
+    };
+    crate::latched_env::entries(envp)
+}
+
+/// Build the child environment for a hooked exec or spawn.
+///
+/// The child receives the caller's environment rebuilt from this library's
+/// latched configuration (`crate::latched_env`): pinned variables at their
+/// values from load, emptied overridable ones restored, `LD_AUDIT` dropped in
+/// an armed process, and the injection variable carrying every propagated
+/// library merged with whatever else the caller listed there. This is what
+/// keeps `env -i`, `env -u LD_PRELOAD`, an empty `envp` or a redirected veto
+/// endpoint from producing a child that has lost the hooks or their
+/// configuration (`specs/Command-Execution-Tracing.md` § 8).
+///
+/// When no library opted into propagation, inherited preload entries for
+/// registered stackable-hooks libraries are stripped instead, so disabled
+/// propagation cannot leak through the raw process environment; unrelated
+/// entries are kept, and NULL is returned when there is nothing to strip.
+///
+/// The result lives in a mapped block, never on the heap: this runs in exec
+/// hooks, including in the child of a `vfork`.
 ///
 /// # Safety
 ///
-/// The caller must ensure that:
-/// - `envp` is either NULL or points to a NULL-terminated array of valid C strings
-/// - The returned pointer must be freed using `free_modified_envp` when no longer needed
-/// - The original `envp` array remains valid during this call
-///
-/// # Returns
-///
-/// Returns a new NULL-terminated array in which the injection variable names
-/// every library that wants propagation, after the entries the caller's
-/// environment already had, which are kept in their order
-/// (`merge_injection_value`); the variable is added when the environment has
-/// none. If no libraries want propagation, returns NULL and leaves the caller's
-/// environment unchanged. When no library opted into propagation, inherited
-/// preload entries for registered stackable-hooks libraries are stripped so
-/// disabled auto-propagation cannot leak through the raw process environment.
-/// Unrelated explicit preload entries are preserved.
-/// Returns NULL only if memory allocation fails.
+/// `envp` must be NULL or a NULL-terminated array of valid C strings that
+/// stays valid during the call. Release the result with
+/// [`free_modified_envp`]. Returns NULL also when the block cannot be built;
+/// the caller then refuses the exec when [`rebuild_required`], and passes its
+/// environment unchanged otherwise.
 pub unsafe fn modify_envp_with_injection(envp: *const *mut libc::c_char) -> *mut *mut libc::c_char {
-    // Get the libraries to propagate
-    let libs_to_inject = get_libraries_to_propagate();
-
-    // Determine the source environment
-    let source_envp = if envp.is_null() {
-        environ
-    } else {
-        envp as *mut *mut libc::c_char
-    };
-
-    // Count existing environment variables and check if injection var already exists
-    let mut count = 0;
-    let mut has_inject_var = false;
-    let mut inject_var_index = 0;
-
-    if !source_envp.is_null() {
-        while !(*source_envp.offset(count)).is_null() {
-            let entry = CStr::from_ptr(*source_envp.offset(count)).to_bytes();
-            if entry.starts_with(INJECT_VAR_NAME.as_bytes())
-                && entry.get(INJECT_VAR_NAME.len()) == Some(&b'=')
-            {
-                has_inject_var = true;
-                inject_var_index = count;
-            }
-            count += 1;
+    let source = source_entries(envp);
+    let mut buffer = [0u8; LIBRARY_LIST_CAPACITY];
+    match libraries_to_propagate(&mut buffer) {
+        Some(len) => crate::latched_env::EnvBuilder {
+            source,
+            inject_var: INJECT_VAR_NAME.as_bytes(),
+            separator: if cfg!(unix) { b':' } else { b';' },
+            libraries: Some(&buffer[..len]),
+            inject_replacement: None,
+            same_library: same_file,
         }
+        .build(),
+        None => strip_from(source),
     }
-
-    if libs_to_inject.is_empty() {
-        return strip_from(source_envp, count, has_inject_var, inject_var_index);
-    }
-
-    // Keep what the caller put in the injection variable and add the
-    // libraries it lacks (`merge_injection_value`); a child whose
-    // environment has no injection variable gets one naming them.
-    let prefix = format!("{INJECT_VAR_NAME}=");
-    let existing = if has_inject_var {
-        CStr::from_ptr(*source_envp.offset(inject_var_index))
-            .to_bytes()
-            .strip_prefix(prefix.as_bytes())
-    } else {
-        None
-    };
-    let mut inject_entry = prefix.into_bytes();
-    inject_entry.extend(merge_injection_value(
-        existing,
-        &libs_to_inject,
-        names_library,
-    ));
-    let inject_cstring = match CString::new(inject_entry) {
-        Ok(s) => s,
-        Err(_) => return std::ptr::null_mut(),
-    };
-
-    // Allocate new environment array
-    let new_size = if has_inject_var {
-        (count + 1) as usize // Replace existing entry
-    } else {
-        (count + 2) as usize // Add new entry + NULL terminator
-    };
-
-    let new_envp = libc::malloc(new_size * core::mem::size_of::<*mut libc::c_char>())
-        as *mut *mut libc::c_char;
-    if new_envp.is_null() {
-        return std::ptr::null_mut();
-    }
-
-    // Copy existing entries, replacing or adding the injection variable
-    let mut dest_idx = 0;
-    let mut src_idx = 0;
-
-    while src_idx < count {
-        if has_inject_var && src_idx == inject_var_index {
-            // Replace the existing injection variable
-            *new_envp.offset(dest_idx) = libc::strdup(inject_cstring.as_ptr());
-        } else {
-            // Copy the existing entry
-            *new_envp.offset(dest_idx) = libc::strdup(*source_envp.offset(src_idx));
-        }
-        dest_idx += 1;
-        src_idx += 1;
-    }
-
-    // If we didn't replace an existing entry, add a new one
-    if !has_inject_var {
-        *new_envp.offset(dest_idx) = libc::strdup(inject_cstring.as_ptr());
-        dest_idx += 1;
-    }
-
-    // NULL terminator
-    *new_envp.offset(dest_idx) = std::ptr::null_mut();
-
-    new_envp
 }
 
 /// An environment array without this process's registered stackable-hooks
@@ -554,102 +507,49 @@ pub unsafe fn modify_envp_with_injection(envp: *const *mut libc::c_char) -> *mut
 /// dropped when nothing else is in it.
 ///
 /// Returns NULL when there is nothing to strip (the caller then passes its
-/// environment unchanged), or when allocation fails.
+/// environment unchanged), or when the mapping fails.
 ///
 /// # Safety
 ///
 /// As [`modify_envp_with_injection`]; free the result with
 /// [`free_modified_envp`].
 pub unsafe fn strip_registered_injection(envp: *const *mut libc::c_char) -> *mut *mut libc::c_char {
-    let source_envp = if envp.is_null() {
-        environ
-    } else {
-        envp as *mut *mut libc::c_char
-    };
-    let mut count = 0;
-    let mut has_inject_var = false;
-    let mut inject_var_index = 0;
-    if !source_envp.is_null() {
-        while !(*source_envp.offset(count)).is_null() {
-            let entry = CStr::from_ptr(*source_envp.offset(count)).to_bytes();
-            if entry.starts_with(INJECT_VAR_NAME.as_bytes())
-                && entry.get(INJECT_VAR_NAME.len()) == Some(&b'=')
-            {
-                has_inject_var = true;
-                inject_var_index = count;
-            }
-            count += 1;
-        }
-    }
-    strip_from(source_envp, count, has_inject_var, inject_var_index)
+    strip_from(source_entries(envp))
 }
 
-/// The environment `source_envp` (of `count` entries) with the registered
-/// libraries removed from the injection variable at `inject_var_index`.
-unsafe fn strip_from(
-    source_envp: *mut *mut libc::c_char,
-    count: isize,
-    has_inject_var: bool,
-    inject_var_index: isize,
-) -> *mut *mut libc::c_char {
-    if !has_inject_var {
+/// `source` with the registered libraries removed from its injection
+/// variable, or NULL when it names none of them. This is the path of a
+/// process that propagates nothing, and it may allocate while deciding.
+unsafe fn strip_from(source: &[*const libc::c_char]) -> *mut *mut libc::c_char {
+    let Some(entry) = source.iter().map(|&raw| CStr::from_ptr(raw).to_bytes()).find(|entry| {
+        entry.starts_with(INJECT_VAR_NAME.as_bytes())
+            && entry.get(INJECT_VAR_NAME.len()) == Some(&b'=')
+    }) else {
         return std::ptr::null_mut();
-    }
-    let replacement = match disabled_injection_replacement(source_envp, inject_var_index) {
-        Some(replacement) => replacement,
-        None => return std::ptr::null_mut(),
     };
-
-    let new_size = if replacement.is_some() {
-        (count + 1) as usize
-    } else {
-        count as usize
-    };
-    let new_envp = libc::malloc(new_size * core::mem::size_of::<*mut libc::c_char>())
-        as *mut *mut libc::c_char;
-    if new_envp.is_null() {
+    let Some(replacement) = disabled_injection_replacement(entry) else {
         return std::ptr::null_mut();
+    };
+    crate::latched_env::EnvBuilder {
+        source,
+        inject_var: INJECT_VAR_NAME.as_bytes(),
+        separator: if cfg!(unix) { b':' } else { b';' },
+        libraries: None,
+        inject_replacement: Some(replacement.as_ref().map(|entry| entry.as_bytes())),
+        same_library: same_file,
     }
-
-    let mut dest_idx = 0;
-    let mut src_idx = 0;
-    while src_idx < count {
-        if src_idx == inject_var_index {
-            if let Some(entry) = replacement.as_ref() {
-                *new_envp.offset(dest_idx) = libc::strdup(entry.as_ptr());
-                dest_idx += 1;
-            }
-        } else {
-            *new_envp.offset(dest_idx) = libc::strdup(*source_envp.offset(src_idx));
-            dest_idx += 1;
-        }
-        src_idx += 1;
-    }
-    *new_envp.offset(dest_idx) = std::ptr::null_mut();
-
-    new_envp
+    .build()
 }
 
-/// Free an environment array created by `modify_envp_with_injection`.
+/// Free an environment array created by `modify_envp_with_injection` or
+/// `strip_registered_injection`.
 ///
 /// # Safety
 ///
-/// The caller must ensure that `envp` was created by `modify_envp_with_injection`
-/// and has not been freed already.
+/// The caller must ensure that `envp` was created by one of them and has not
+/// been freed already.
 pub unsafe fn free_modified_envp(envp: *mut *mut libc::c_char) {
-    if envp.is_null() {
-        return;
-    }
-
-    // Free each string in the array
-    let mut i = 0;
-    while !(*envp.offset(i)).is_null() {
-        libc::free(*envp.offset(i) as *mut libc::c_void);
-        i += 1;
-    }
-
-    // Free the array itself
-    libc::free(envp as *mut libc::c_void);
+    crate::latched_env::release(envp);
 }
 
 /// Initialize the auto-propagation module.
@@ -657,7 +557,85 @@ pub unsafe fn free_modified_envp(envp: *mut *mut libc::c_char) {
 #[ctor::ctor]
 fn init_auto_propagation() {
     unsafe {
+        // Look the shared registry up now, so no exec hook ever has to.
+        let _ = get_propagation_registry();
         register_propagation_node();
+    }
+}
+
+/// The rebuild runs in exec hooks, including in a `vfork` child and in the
+/// child of a `fork` from a multithreaded process, so it must not allocate:
+/// this counts the heap allocations the calling thread makes during one
+/// propagating rebuild through an armed table.
+#[cfg(all(test, target_os = "linux"))]
+mod allocation_tests {
+    use super::*;
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicI64, AtomicUsize};
+
+    struct Counting;
+
+    /// The thread whose allocations are counted (0: none).
+    static COUNTED_THREAD: AtomicI64 = AtomicI64::new(0);
+    static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+
+    fn note() {
+        // SAFETY: gettid has no preconditions and does not allocate.
+        if COUNTED_THREAD.load(Ordering::Relaxed) == i64::from(unsafe { libc::gettid() }) {
+            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    // SAFETY: every call is forwarded to the system allocator unchanged.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            note();
+            System.alloc(layout)
+        }
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            System.dealloc(ptr, layout)
+        }
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            note();
+            System.realloc(ptr, layout, size)
+        }
+    }
+
+    #[global_allocator]
+    static ALLOCATOR: Counting = Counting;
+
+    #[test]
+    fn a_propagating_rebuild_allocates_nothing() {
+        crate::latched_env::declare_pinned_group(&["AH_ALLOCATION_TEST_PINNED"], true);
+        crate::latched_env::declare_overridable(&["AH_ALLOCATION_TEST_OVERRIDABLE"]);
+        enable_auto_propagation();
+        let entries = [
+            CString::new(format!("{INJECT_VAR_NAME}=/tmp/a-users-library.so")).unwrap(),
+            CString::new("AH_ALLOCATION_TEST_PINNED=caller").unwrap(),
+            CString::new("LD_AUDIT=/tmp/an-audit-module.so").unwrap(),
+            CString::new("UNRELATED=1").unwrap(),
+        ];
+        let mut envp: Vec<*mut libc::c_char> =
+            entries.iter().map(|entry| entry.as_ptr() as *mut libc::c_char).collect();
+        envp.push(std::ptr::null_mut());
+
+        // SAFETY: gettid has no preconditions.
+        COUNTED_THREAD.store(i64::from(unsafe { libc::gettid() }), Ordering::SeqCst);
+        // SAFETY: `envp` is NULL-terminated over live C strings.
+        let rebuilt = unsafe { modify_envp_with_injection(envp.as_ptr()) };
+        let required = rebuild_required();
+        COUNTED_THREAD.store(0, Ordering::SeqCst);
+        let allocations = ALLOCATIONS.load(Ordering::SeqCst);
+
+        assert!(!rebuilt.is_null(), "a propagating rebuild produces a block");
+        assert!(
+            required,
+            "an armed, propagating process requires the rebuild"
+        );
+        // SAFETY: the block came from `modify_envp_with_injection`.
+        unsafe { free_modified_envp(rebuilt) };
+        disable_auto_propagation();
+        assert_eq!(allocations, 0, "the rebuild allocated {allocations} times");
     }
 }
 
@@ -675,12 +653,19 @@ mod tests {
         // Can't easily test the atomic bool from outside, but at least it doesn't crash
     }
 
+    /// The merged injection value for `existing` and `libs`, with
+    /// `/alias/shim.so` standing for another path to `/lib/shim.so`.
     fn merged(existing: Option<&str>, libs: &[&str]) -> String {
-        let libs: Vec<Vec<u8>> = libs.iter().map(|lib| lib.as_bytes().to_vec()).collect();
-        let value = merge_injection_value(existing.map(str::as_bytes), &libs, |entry, lib| {
-            entry == b"/alias/shim.so" && lib == b"/lib/shim.so"
-        });
-        String::from_utf8(value).unwrap()
+        let libraries = libs.join(":");
+        let mut parts: [&[u8]; 16] = [&[]; 16];
+        let used = crate::latched_env::merge_injection_parts(
+            existing.map(str::as_bytes),
+            libraries.as_bytes(),
+            b":",
+            |entry, lib| entry == b"/alias/shim.so" && lib == b"/lib/shim.so",
+            &mut parts,
+        );
+        String::from_utf8(parts[..used].concat()).unwrap()
     }
 
     /// A child keeps every library its parent preloaded, in its order, and

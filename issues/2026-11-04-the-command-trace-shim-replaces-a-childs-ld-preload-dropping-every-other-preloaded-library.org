@@ -162,3 +162,27 @@
   =librepro_monitor_shim=, sanitizer and =rr= preload cases, where the
   parent keeps =LD_PRELOAD= and adds its own library.
 
+
+* Decided: an explicit removal does not opt a child out (H1, 2026-11-08)
+
+  The operator settled the open question above on 2026-10-23, for
+  =milestones/2026-10-17-Agent-Safety-Prompts.milestones.org= § H1: the hooks
+  are what keeps the exec-time veto and the other Agent Harbor mechanisms in
+  place, so "there should be no way to escape the hooks with =env= or tricks
+  like this". H1 (=specs/Command-Execution-Tracing.md= § 8) applies it:
+
+  - every exec and spawn entry point, =execv= and =execvp= included, rebuilds
+    the child's environment, so =env -u LD_PRELOAD=, =env -i=, an empty or
+    =NULL= =envp= and =clearenv()= all get the shim back. The only opt-outs
+    are the ones a launcher sets before the shim loads (and, while the veto is
+    armed, not even =AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=);
+  - the caller's =LD_PRELOAD= value is still kept byte for byte with the shim
+    appended (this issue's fix, 5f77d61369), now without allocating, so the
+    rule also holds in a =vfork= child.
+
+  So the =env -u LD_PRELOAD= workaround above no longer opts a command out;
+  tools that preload their own library keep working through the merge, which
+  is what this issue asked for. A command that must run with no shim at all
+  (=credential_free_environment='s allowlisted environment) has to be started
+  outside the session, or declared by its launcher, not stripped by its
+  caller.

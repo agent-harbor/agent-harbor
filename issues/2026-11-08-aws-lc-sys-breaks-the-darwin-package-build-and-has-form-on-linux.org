@@ -1,8 +1,8 @@
-#+TITLE: =aws-lc-sys='s C build breaks =Build package | aarch64-darwin=, and has form on Linux
+#+TITLE: =aws-lc-sys='s C build fails intermittently on both platforms
 
 * Issue
   :PROPERTIES:
-  :status: open -- cause identified, not reproduced locally (deliberately, see below)
+  :status: CORRECTED -- intermittent, not deterministic: the same check PASSED on 98f281bf29 with aws-lc-sys unchanged
   :recorded: 2026-11-08
   :observed_in: CI =Build package | aarch64-darwin (macOS, self-hosted)=, run 42051550984 job 127328658789
   :area: Nix packaging of =.#packages.aarch64-darwin.default= / =aws-lc-sys= vendored C build
@@ -103,3 +103,47 @@
      platform.
 
   (1) answers (2); only measurements decide (3).
+
+* Corrected, 2026-11-08: it is intermittent, and I called it deterministic
+
+  =Build package | aarch64-darwin= *passed* on =98f281bf29=, and
+  =aws-lc-sys= is *still 0.41.0* on that tree -- the same version, the same
+  platform, the same nix cc-wrapper, the opposite result. Nothing was done
+  about the triple mismatch between the two runs.
+
+  So the sentence above, "the two that are genuinely this repository's to fix",
+  was wrong about this one. It is not a deterministic packaging break; it is an
+  *intermittent* failure of a vendored C build.
+
+** What that changes, and what it does not
+
+   It *weakens* the claim that this needs a packaging fix: a check that passes
+   on retry does not block the promotion, and the three remedies listed above
+   are no longer urgent. =CC_aarch64_apple_darwin= is still the right answer if
+   someone wants the warning gone, but nothing is waiting on it.
+
+   It *strengthens* the other observation. Both of this dependency's failures
+   are now known to be intermittent:
+
+   | platform | failure                               | on retry |
+   |----------+---------------------------------------+----------|
+   | linux    | =ld.lld= SIGSEGV, =aws-lc-rs= build   | passed   |
+   | darwin   | cc-rs rejects =arm64-apple-macosx=    | passed   |
+
+   One dependency, two platforms, two different intermittent failures of the
+   same vendored C compile, both of which have taken a required or near-required
+   check down once and then passed untouched. That is a flakiness profile, and
+   it is a better reason to stop vendoring that C build than a deterministic
+   break would have been -- a deterministic break gets fixed once, whereas this
+   will keep costing runs at a low rate forever.
+
+** The lesson for this campaign's method
+
+   A single failing run was enough to identify the *mechanism* (the wrapper's
+   own warning named it) but not enough to classify it. Two runs classified it,
+   and the classification is the part that decides whether anyone should act.
+   The same correction has now happened twice here: the two =agent::monitor=
+   tests were called "reproducible" on two failures and then passed on the
+   third, and this was called deterministic on one failure and passed on the
+   second. The honest default for a first failure is "mechanism known,
+   frequency unknown".

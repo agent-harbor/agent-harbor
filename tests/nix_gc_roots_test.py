@@ -217,6 +217,17 @@ printf '%s' "$AH_NIX_GC_ROOTS_DIR" >"$AH_TEST_ROOTS_RECORD"
 
 
 def electron_stager_survives_collection(sandbox):
+    if platform.system() != "Linux":
+        # `stage-electron-linux-portable-cli.sh` stages
+        # `target/x86_64-unknown-linux-gnu/release` from the musl portable
+        # derivations, and unlike the macOS recipes below it does not refuse to
+        # run elsewhere -- so off Linux it tries to build Linux binaries and
+        # hangs until this test's 1800-second timeout, failing the whole suite.
+        # Skipped symmetrically with `macos_recipes_survive_collection`; the
+        # source scan (`release_sources_have_no_unrooted_build`) still covers
+        # the contract this case checks at runtime.
+        print("  skipped: the Linux portable stager only runs on Linux; the source scan still covers it")
+        return
     binaries = ("ah", "ah-fs-snapshots-daemon", "llm-api-proxy")
     for binary in binaries:
         sandbox.fixture(f"{binary}-portable", f"bin/{binary}")
