@@ -5,7 +5,7 @@
   :next_steps: M1: actionable daemon-not-running error landed, dev-mode-correct, and VERIFIED on m4 (pin 17, 2026-11-08). Remaining is an operator decision: there is no nix-darwin daemon impl and m4 is not infra-managed, so install the launchd service on m4 by manual `sudo ah-fs-snapshots-daemon install` or by implementing the nix-darwin daemon + bringing m4 under infra; FSKit needs the system extension approved on m4 (0 registered).
   :last_updated: 2026-11-06
   :current_milestone: M1
-  :executive_summary: Trial to harden the AgentHarborFS core so AgentHarborFS branches can become a cross-platform default (ZFS/Btrfs are the proven Linux default). Three manager sessions dogfood the shared core on Linux (FUSE), macOS (FSKit/interpose) and Windows (WinFSP). M0 (plan + issues filed) is complete. M1 (macOS daemon lifecycle — the blocking defect) is partially completed: the actionable error landed and is dev-mode-correct; the launchd apply, FSKit selection and full macOS scenario remain for an m4 session. M2 (Linux mount-precondition parity) is planned (scope with operator) and M3 (Windows reachability + WinFSP) is blocked on connectivity.
+  :executive_summary: Trial to harden the AgentHarborFS core so AgentHarborFS branches can become a cross-platform default (ZFS/Btrfs are the proven Linux default). Three manager sessions dogfood the shared core on Linux (FUSE), macOS (FSKit/interpose) and Windows (WinFSP). M0 (plan + issues filed) is complete. M1 (macOS daemon lifecycle — the blocking defect) is partially completed: the actionable error landed and is dev-mode-correct; the launchd apply, FSKit selection and full macOS scenario remain for an m4 session. M2 (Linux mount-precondition parity) is planned (scope with operator). M3 (Windows WinFSP) is in progress: driven from the m4 bastion on eli-pc (eli-gpu-laptop is down), its blocker found and filed — the WinFSP host binary is undiscoverable for an installed ah.
   :status: active
   :END:
 
@@ -194,26 +194,42 @@
 
 ** M3: Windows — reachability from the campaign host, then WinFSP branch-create
    :PROPERTIES:
-   :status: blocked
+   :status: in_progress
    :depends_on: M0
    :complexity: medium
    :END:
-   =eli-gpu-laptop= is up (answers from =m1-mini=) but every name resets from
-   =gpu-server-002= (=eli-gpu-laptop=, =.local= → =192.168.100.31=, =.home.arpa=
-   → =10.100.0.5=): a gpu-server-002 → eli path/ssh-config connectivity issue
-   (recorded against =stow/ssh/.ssh/config=). Drive the Windows WinFSP dogfood
-   from the =m4=/=m1-mini= bastion per main-manager.md §5b, then exercise
-   =ah branch create --fs-snapshots agentharborfs= (WinFSP) there.
+   Driven from the =m4= bastion (operator-approved, 2026-11-08). The originally
+   designated host =eli-gpu-laptop= is unreachable from =m4= too (all names), so
+   it is genuinely down — the leg ran on =eli-pc=, an equivalent reachable Windows
+   host with =ah= installed. The WinFSP branch-create blocker is identified and
+   filed: like macOS/Linux, it is a setup/packaging prerequisite, not a
+   branch-semantics bug.
 
 *** Deliverables
-    - [ ] Reach =eli-gpu-laptop= for the dogfood (from the =m4=/=m1-mini= bastion,
-      per §5b) or resolve the =gpu-server-002 → eli= ssh-config connectivity issue
-      (dotfiles =issues/2026-11-06-eli-gpu-laptop-unreachable-from-gpu-server-002-every-name-and-address-resets.md=).
-    - [ ] Exercise =ah branch create --fs-snapshots agentharborfs= (WinFSP) on the
-      Windows host and record the result in the dogfood-notes channel.
+    - [X] Reach a Windows host for the dogfood from the =m4= bastion. =eli-pc= is
+      reachable from =m4= on =eli-pc= / =.home.arpa= / =.local=; =eli-gpu-laptop=
+      and =win-ci-bare-001= are unreachable from =m4= (eli-gpu-laptop was the
+      originally designated host; it is down, so the leg moved to =eli-pc=).
+    - [X] Exercise =ah branch create --fs-snapshots agentharborfs= (WinFSP) on the
+      Windows host and record the result — done on =eli-pc=; recorded in the
+      dogfood-notes channel and filed as an agent-harbor issue.
+    - [ ] Fix the WinFSP host-binary discovery/packaging defect so an installed
+      =ah= can create an AgentHarborFS/WinFSP branch (issue
+      =issues/2026-11-08-ah-branch-create-agentharborfs-on-windows-cannot-find-the-winfsp-host-binary-because-it-is-searched-only-under-the-branched-repos-target-dir.org=).
 
 *** Verification
-    - [ ] A WinFSP branch-create either succeeds (provider =agentharborfs=, path
-      preserved) or produces a recorded finding/issue.
+    - [X] A WinFSP branch-create produced a recorded finding/issue (2026-11-08,
+      =eli-pc=, =ah 0.6.16-dev=): =ah health= ranks AgentHarborFs primary
+      (score 80, "WinFsp-backed AgentHarborFS available … host lazy-spawned on
+      first use"), but =ah branch create --fs-snapshots agentharborfs= fails with
+      "locating agentharborfs-winfsp-host.exe: … not found under …\<repo>\target …
+      Build it with: cargo build --release -p agentharborfs-winfsp-host".
+      =locate_host_binary()= (=crates/ah-fs-snapshots/src/winfsp_host.rs:862-923=)
+      searches only the *branched repo's* =target/<profile>=, never beside the
+      installed =ah.exe= or on PATH — so an installed =ah= can never find it, and
+      the health "available" is a false positive. Filed; cross-referenced to the
+      macOS daemon + Linux mount siblings.
+    - [ ] A WinFSP branch-create SUCCEEDS (provider =agentharborfs=, path
+      preserved) once the host-binary discovery/packaging is fixed.
     - [ ] Blocked until reachability is established; the connectivity issue is
       filed and linked.
