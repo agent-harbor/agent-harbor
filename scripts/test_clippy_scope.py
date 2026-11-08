@@ -7,12 +7,21 @@
 Two layers. `SelectionTests` pin the rules of scripts/hooks/clippy-scope.py on
 fixture `cargo metadata` documents: which packages a staged path selects, when
 the whole workspace is selected instead, and what selects nothing.
-`LockChangeTests` pin how a staged `Cargo.lock` narrows the selection, on
+`NonMemberPathDependencyTests` pin how a source of a crate outside the
+workspace selects the members that compile against it, through the working
+tree's `Cargo.lock`. `PromotionTests` pin the share of the lintable members at
+which a narrow selection becomes the whole workspace. `HookConfigTests` pin
+that both clippy hooks see a change under `vendor/`. `LockChangeTests` pin how a staged `Cargo.lock` narrows the selection, on
 fixture lock texts and on git fixtures. `ClippyHookTests` run the real `clippy` hook from .pre-commit-config.yaml
 through the real prek and clippy in a throwaway three-crate repository, with
 an isolated HOME and no TMUX, and prove the two properties the selection must
 keep together: a lint in a touched crate, or in a crate that depends on it,
 still blocks the commit, and a lint in an unrelated crate does not.
+
+Every fixture carries a few untouched "spare" members. A selection of half the
+lintable members or more is promoted to the whole workspace, so without them
+a one-crate change in a three-crate fixture would lint everything and the
+tests could no longer tell a narrow selection from a full one.
 """
 
 from __future__ import annotations
@@ -46,6 +55,11 @@ clippy_scope = importlib.util.module_from_spec(SPEC)
 # sys.modules while the class body is being processed.
 sys.modules[SPEC.name] = clippy_scope
 SPEC.loader.exec_module(clippy_scope)
+
+
+#: Members that nothing depends on and no test touches, so that the selections
+#: the tests make stay below the promotion share (see the module docstring).
+SPARES: dict[str, dict[str, object]] = {f"spare{i}": {"dir": f"crates/spare{i}"} for i in range(1, 5)}
 
 
 def fixture_metadata(root: Path, packages: dict[str, dict[str, object]]) -> dict[str, object]:
@@ -115,9 +129,15 @@ class SelectionTests(unittest.TestCase):
                 "outer": {"dir": "crates/outer"},
                 "inner": {"dir": "crates/outer/inner"},
                 "gen": {"dir": "crates/gen", "targets": ["crates/gen/src/lib.rs", "generated/gen/bin.rs"]},
+                **SPARES,
             },
         )
         self.packages = clippy_scope.packages_from_metadata(self.metadata)
+        # The working tree's lock, which a source of a non-member crate is
+        # looked up in; nothing in it reaches `demo`.
+        (self.tmp / "Cargo.lock").write_text(
+            lock_text([member(p.name) for p in self.packages] + [member("demo-unrelated")])
+        )
         # A crate that is not a member of the workspace (cf. PoC/ and
         # [workspace].exclude), present on disk with its own manifest.
         (self.tmp / "PoC" / "demo").mkdir(parents=True)
@@ -183,6 +203,7 @@ class SelectionTests(unittest.TestCase):
         selection = self.select(
             "crates/core/src/lib.rs", "crates/leaf/src/lib.rs", "crates/outer/src/lib.rs",
             "crates/outer/inner/src/lib.rs", "crates/gen/src/lib.rs",
+            *(f"{spec['dir']}/src/lib.rs" for spec in SPARES.values()),
         )
         self.assertEqual(selection.mode, "workspace", selection)
 
@@ -240,6 +261,18 @@ class SelectionTests(unittest.TestCase):
         )
         self.assertEqual(result.stdout.strip(), "-p app -p mid")
         self.assertIn("touched: mid", result.stderr)
+
+    def test_cli_selects_nothing_without_reading_metadata_when_no_path_is_a_rust_input(self) -> None:
+        # The hook runs on every commit (`always_run`), so a commit with no
+        # Rust input must not pay for `cargo metadata`.
+        script, _ = self.write_cli_fixture(self.metadata)
+        result = subprocess.run(
+            [sys.executable, str(script), "--metadata-json", str(self.tmp / "absent.json"),
+             "--", "README.md", "docs/notes.md"],
+            capture_output=True, text=True, env=scrubbed_git_env(),
+        )
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(result.stdout.strip(), "")
 
     def test_cli_fails_when_metadata_lists_no_members(self) -> None:
         # Every path would read as a non-member crate and select nothing.
@@ -316,6 +349,7 @@ class LockChangeTests(unittest.TestCase):
                     "app": {"dir": "bins/app", "deps": ["mid"]},
                     "tool": {"dir": "tools/tool", "deps": ["core"]},
                     "leaf": {"dir": "crates/leaf"},
+                    **SPARES,
                 },
             )
         )
@@ -334,6 +368,7 @@ class LockChangeTests(unittest.TestCase):
                 registry("serde", serde, dependencies=("serde_derive",)),
                 registry("serde_derive", "1.0.0"),
                 member("tool", "anyhow", "core"),
+                *(member(name) for name in SPARES),
                 *extra,
             ],
             version,
@@ -404,6 +439,16 @@ class LockChangeTests(unittest.TestCase):
         self.assertEqual(self.select_lock(self.lock(), self.lock()).mode, "none")
         # ...and leaves the other staged paths to select as usual.
         self.assertPackages(self.select_lock(self.lock(), self.lock(), "crates/leaf/src/lib.rs"), {"leaf"})
+
+    def test_a_lock_change_reaching_half_the_members_selects_the_whole_workspace(self) -> None:
+        # serde reaches core, mid, app and tool (4 of 9); itoa adds leaf.
+        old = self.lock()
+        new = self.lock(serde="1.0.2").replace(
+            'name = "itoa"\nversion = "1.0.0"\nsource = "%s"\nchecksum = "aa"' % CRATES_IO,
+            'name = "itoa"\nversion = "1.0.0"\nsource = "%s"\nchecksum = "cc"' % CRATES_IO,
+        )
+        self.assertPackages(self.select_lock(old, self.lock(serde="1.0.2")), {"core", "mid", "app", "tool"})
+        self.assertWorkspace(self.select_lock(old, new))
 
     def test_a_header_version_change_selects_the_whole_workspace(self) -> None:
         self.assertWorkspace(self.select_lock(self.lock(version=3), self.lock(version=4)))
@@ -520,6 +565,7 @@ class StagedPathTests(unittest.TestCase):
                     "leaf": {"dir": "crates/leaf"},
                     "user": {"dir": "crates/user", "deps": ["core"]},
                     "other": {"dir": "crates/other"},
+                    **SPARES,
                 },
             )
         )
@@ -534,6 +580,33 @@ class StagedPathTests(unittest.TestCase):
         selection = clippy_scope.select(deleted, self.packages, (), self.repo)
         self.assertEqual(set(selection.packages), {"core", "user"}, selection)
 
+    def test_staged_paths_include_what_prek_hides(self) -> None:
+        # The top-level `exclude: ^vendor/` keeps prek from passing these to
+        # the hook at all, so the selector reads every staged path from git.
+        for path in ("vendor/schema/src/lib.rs", "crates/leaf/src/new.rs"):
+            (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / path).write_text("pub fn g() {}\n")
+        self.git("add", "vendor/schema/src/lib.rs", "crates/leaf/src/new.rs")
+        self.git("rm", "-q", "crates/core/src/old.rs")
+        (self.repo / "crates/leaf/src/lib.rs").write_text("pub fn changed() {}\n")  # not staged
+        self.assertEqual(
+            sorted(clippy_scope.staged_paths(self.repo)),
+            ["crates/core/src/old.rs", "crates/leaf/src/new.rs", "vendor/schema/src/lib.rs"],
+        )
+
+    def test_staged_paths_before_the_first_commit_are_every_staged_path(self) -> None:
+        # No HEAD to diff against: every path in the index is new.
+        fresh = self.repo / "fresh"
+        fresh.mkdir()
+        subprocess.run(["git", "init", "-q"], cwd=fresh, env=self.env, check=True, capture_output=True)
+        for path in ("vendor/schema/src/lib.rs", "crates/leaf/src/lib.rs"):
+            (fresh / path).parent.mkdir(parents=True, exist_ok=True)
+            (fresh / path).write_text("pub fn g() {}\n")
+        subprocess.run(["git", "add", "vendor", "crates"], cwd=fresh, env=self.env, check=True, capture_output=True)
+        self.assertEqual(
+            sorted(clippy_scope.staged_paths(fresh)), ["crates/leaf/src/lib.rs", "vendor/schema/src/lib.rs"]
+        )
+
     def test_a_rename_across_crates_selects_both_sides(self) -> None:
         self.git("mv", "crates/core/src/moved.rs", "crates/leaf/src/moved.rs")
         # prek passes the new side; the selector adds the old one itself.
@@ -541,6 +614,204 @@ class StagedPathTests(unittest.TestCase):
         self.assertIn("crates/core/src/moved.rs", paths)
         selection = clippy_scope.select(paths, self.packages, (), self.repo)
         self.assertEqual(set(selection.packages), {"core", "leaf", "user"}, selection)
+
+
+class NonMemberPathDependencyTests(unittest.TestCase):
+    """A source of a crate outside the workspace that members compile against.
+
+    `vendor/agent-client-protocol-schema` is such a crate: excluded from the
+    members, patched in by path, and compiled by five members. Cargo records
+    a path package in the lock as an entry with no `source`, and the lock's
+    graph names every package that depends on it, whether by path, through a
+    `[patch]`, through another path package or through a registry crate.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="clippy-scope-foreign-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.packages = clippy_scope.packages_from_metadata(
+            fixture_metadata(
+                self.tmp,
+                {
+                    "core": {"dir": "crates/core"},
+                    "mid": {"dir": "crates/mid", "deps": ["core"]},
+                    "app": {"dir": "bins/app", "deps": ["mid"]},
+                    "tool": {"dir": "tools/tool", "deps": ["core"]},
+                    "leaf": {"dir": "crates/leaf"},
+                    **SPARES,
+                },
+            )
+        )
+        # core -> schema -> schema-support, both path packages under vendor/;
+        # leaf -> regcrate (crates.io) -> patched, a [patch] to vendor/patched;
+        # thirdparty exists on disk but the lock takes it from crates.io.
+        self.lock_entries = [
+            member("app", "mid"),
+            member("core", "schema"),
+            member("leaf", "regcrate"),
+            member("mid", "core"),
+            member("tool", "core"),
+            *(member(name) for name in SPARES),
+            member("schema", "schema-support", version="0.4.0"),
+            member("schema-support"),
+            member("patched", version="0.2.0"),
+            registry("regcrate", "1.0.0", dependencies=("patched",)),
+            registry("thirdparty", "1.0.0"),
+        ]
+        self.write_lock(lock_text(self.lock_entries))
+        for directory, name, version in (
+            ("vendor/schema", "schema", "0.4.0"),
+            ("vendor/schema-support", "schema-support", "0.1.0"),
+            ("vendor/patched", "patched", "0.2.0"),
+            ("third_party/thirdparty", "thirdparty", "1.0.0"),
+            ("PoC/demo", "demo", "0.1.0"),
+            # Named like a used path package, at a version nothing locks.
+            ("PoC/schema-old", "schema", "0.3.0"),
+        ):
+            (self.tmp / directory).mkdir(parents=True)
+            (self.tmp / directory / "Cargo.toml").write_text(
+                f'[package]\nname = "{name}"\nversion = "{version}"\n'
+            )
+
+    def write_lock(self, text: str) -> None:
+        (self.tmp / "Cargo.lock").write_text(text)
+
+    def select(self, *paths: str):
+        return clippy_scope.select(list(paths), self.packages, (), self.tmp)
+
+    def assertPackages(self, selection, expected: set[str]) -> None:
+        self.assertEqual(selection.mode, "packages", selection)
+        self.assertEqual(set(selection.packages), expected, selection)
+
+    def test_a_path_dependency_selects_the_members_compiling_it_and_their_rdeps(self) -> None:
+        for path in ("vendor/schema/src/lib.rs", "vendor/schema/Cargo.toml", "vendor/schema/rust/deep/mod.rs"):
+            with self.subTest(path=path):
+                self.assertPackages(self.select(path), {"core", "mid", "app", "tool"})
+
+    def test_a_path_dependency_of_a_path_dependency_selects_the_members_reaching_it(self) -> None:
+        self.assertPackages(self.select("vendor/schema-support/src/lib.rs"), {"core", "mid", "app", "tool"})
+
+    def test_a_patched_crate_reached_through_a_registry_crate_selects_its_users(self) -> None:
+        self.assertPackages(self.select("vendor/patched/src/lib.rs"), {"leaf"})
+
+    def test_a_crate_no_member_compiles_selects_nothing(self) -> None:
+        for path in (
+            "PoC/demo/src/main.rs",
+            # Its name is locked only as a crates.io package.
+            "third_party/thirdparty/src/lib.rs",
+            # Its name is locked as a path package, but at another version.
+            "PoC/schema-old/src/lib.rs",
+        ):
+            with self.subTest(path=path):
+                selection = self.select(path)
+                self.assertEqual(selection.mode, "none", selection)
+
+    def test_the_reason_names_the_crate_and_its_users(self) -> None:
+        reasons = "\n".join(self.select("vendor/patched/src/lib.rs").reasons)
+        self.assertIn("vendor/patched", reasons)
+        self.assertIn("leaf", reasons)
+
+    def test_an_unreadable_lock_selects_the_whole_workspace(self) -> None:
+        # Which members compile the crate is unknown, so it must not narrow.
+        for text in (None, "version = 4\n[[package]\n", lock_text(self.lock_entries + [member("core")])):
+            with self.subTest(text=text and text[:20]):
+                if text is None:
+                    (self.tmp / "Cargo.lock").unlink(missing_ok=True)
+                else:
+                    self.write_lock(text)
+                self.assertEqual(self.select("vendor/schema/src/lib.rs").mode, "workspace")
+        # A member's own source never needs the lock.
+        self.assertPackages(self.select("crates/leaf/src/lib.rs"), {"leaf"})
+
+    def test_an_unparsable_non_member_manifest_selects_the_whole_workspace(self) -> None:
+        (self.tmp / "vendor/schema/Cargo.toml").write_text("[package\nname = ")
+        self.assertEqual(self.select("vendor/schema/src/lib.rs").mode, "workspace")
+
+    def test_a_manifest_changing_its_version_selects_the_users_of_the_locked_one(self) -> None:
+        # A version bump the lock does not follow yet: the crate is still the
+        # one the members compile, and `cargo clippy --locked` must get to
+        # refuse the stale lock rather than the hook linting nothing.
+        (self.tmp / "vendor/schema/Cargo.toml").write_text('[package]\nname = "schema"\nversion = "0.5.0"\n')
+        self.assertPackages(self.select("vendor/schema/Cargo.toml"), {"core", "mid", "app", "tool"})
+        # A source of the crate still matches by version: the manifest is unchanged.
+        self.assertEqual(self.select("PoC/schema-old/src/lib.rs").mode, "none")
+
+    def test_a_virtual_manifest_outside_the_workspace_selects_nothing(self) -> None:
+        # A nested workspace's root (no [package]) is no package to depend on.
+        (self.tmp / "PoC/nested").mkdir(parents=True)
+        (self.tmp / "PoC/nested/Cargo.toml").write_text('[workspace]\nmembers = ["a"]\n')
+        self.assertEqual(self.select("PoC/nested/tools/gen.rs").mode, "none")
+
+
+class PromotionTests(unittest.TestCase):
+    """A narrow selection of half the lintable members or more lints them all.
+
+    Narrow runs that large cost more than the whole-workspace run, because
+    cargo unifies features over the selected packages only and rebuilds
+    dependencies with feature sets the full run does not share. The share is
+    of the members the whole-workspace run lints, so the excluded packages
+    count on neither side.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="clippy-scope-promote-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        # 10 members: a <- b, and eight leaves.
+        specs: dict[str, dict[str, object]] = {"a": {"dir": "crates/a"}, "b": {"dir": "crates/b", "deps": ["a"]}}
+        specs.update({f"l{i}": {"dir": f"crates/l{i}"} for i in range(1, 9)})
+        self.packages = clippy_scope.packages_from_metadata(fixture_metadata(self.tmp, specs))
+
+    def select(self, *crates: str, excludes: tuple[str, ...] = ()):
+        return clippy_scope.select([f"crates/{c}/src/lib.rs" for c in crates], self.packages, excludes, self.tmp)
+
+    def test_just_under_half_stays_narrow(self) -> None:
+        selection = self.select("a", "l1", "l2")  # a, b, l1, l2: 4 of 10
+        self.assertEqual(selection.mode, "packages", selection)
+        self.assertEqual(len(selection.packages), 4)
+
+    def test_half_the_members_selects_the_whole_workspace(self) -> None:
+        selection = self.select("a", "l1", "l2", "l3")  # 5 of 10
+        self.assertEqual(selection.mode, "workspace", selection)
+        self.assertEqual(selection.cargo_args(["x"]), ["--workspace", "--exclude", "x"])
+        self.assertTrue(any("whole workspace" in reason for reason in selection.reasons), selection)
+
+    def test_excluded_packages_count_on_neither_side(self) -> None:
+        # 4 of the 8 lintable members. Counting the two excluded ones as
+        # members would make it 4 of 10 and keep it narrow.
+        selection = self.select("a", "l1", "l2", excludes=("l7", "l8"))
+        self.assertEqual(selection.mode, "workspace", selection)
+        # A selected package that is excluded is not counted either: 3 of 8.
+        selection = self.select("a", "l1", "l7", excludes=("l7", "l8"))
+        self.assertEqual(selection.mode, "packages", selection)
+        self.assertEqual(set(selection.packages), {"a", "b", "l1"})
+
+
+class HookConfigTests(unittest.TestCase):
+    """Both clippy hooks see a change to a vendored path dependency."""
+
+    def test_both_clippy_hooks_run_on_a_vendored_change(self) -> None:
+        # A hook runs on a commit or push of vendored files only if prek hands
+        # it one of them (its `files`, its own `exclude` and the top-level
+        # `exclude` all let it through) or it is `always_run`; an
+        # `always_run` hook then reads the change from git itself.
+        config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
+        hooks = {
+            hook["id"]: hook for repo in config["repos"] for hook in repo.get("hooks", [])
+            if hook.get("id") in ("clippy", "clippy-workspace")
+        }
+        self.assertEqual(set(hooks), {"clippy", "clippy-workspace"})
+        for hook_id, hook in hooks.items():
+            for path in (
+                "vendor/agent-client-protocol-schema/rust/acp.rs",
+                "vendor/agent-client-protocol-schema/Cargo.toml",
+            ):
+                with self.subTest(hook=hook_id, path=path):
+                    if hook.get("always_run"):
+                        continue
+                    self.assertRegex(path, hook.get("files", ""))
+                    for exclude in (hook.get("exclude"), config.get("exclude")):
+                        if exclude:
+                            self.assertNotRegex(path, exclude)
 
 
 class IncludeScanTests(unittest.TestCase):
@@ -620,15 +891,20 @@ def _tool(name: str) -> str:
     return path
 
 
+#: Untouched members of the end-to-end fixture (see the module docstring).
+E2E_SPARES = ("delta", "epsilon", "zeta", "eta")
+
+
 class ClippyHookTests(unittest.TestCase):
-    """The real clippy hook, through prek, in a three-crate repository.
+    """The real clippy hooks, through prek, in a seven-crate repository.
 
     `alpha` is the crate a commit touches, `gamma` depends on it, and `beta`
-    is unrelated. Each test commits lints into some of them, stages a change
-    to `alpha`, and runs `prek run clippy` on the staged files.
+    is unrelated; `E2E_SPARES` are further unrelated crates. Each test commits
+    lints into some of them, stages a change, and runs `prek run clippy` on
+    the staged files.
     """
 
-    def make_repo(self, committed: dict[str, str], vendored: bool = False) -> None:
+    def make_repo(self, committed: dict[str, str], vendored: bool = False, path_vendored: bool = False) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="clippy-hook-e2e-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.repo = self.tmp / "repo"
@@ -667,7 +943,16 @@ class ClippyHookTests(unittest.TestCase):
             "crates/alpha/src/lib.rs": CLEAN,
             "crates/beta/src/lib.rs": CLEAN,
             "crates/gamma/src/lib.rs": "pub fn twice() -> i32 {\n    alpha::value() * 2\n}\n",
+            **{
+                path: text
+                for name in E2E_SPARES
+                for path, text in (
+                    (f"crates/{name}/Cargo.toml", f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'),
+                    (f"crates/{name}/src/lib.rs", CLEAN),
+                )
+            },
             **(self.vendored_registry() if vendored else {}),
+            **(self.vendored_path_dependency() if path_vendored else {}),
             **committed,
         }
         for relative, text in files.items():
@@ -710,6 +995,48 @@ class ClippyHookTests(unittest.TestCase):
         return files
 
     @staticmethod
+    def vendored_path_dependency() -> dict[str, str]:
+        """`schema` under vendor/, patched in by path as the workspace does it.
+
+        As with `agent-client-protocol-schema`, `schema` is excluded from the
+        members and replaces the crates.io package through `[patch]`, and it
+        depends on a second non-member, `schema-support`, by path. `alpha`
+        depends on `schema`, so gamma compiles against both; beta does not.
+        """
+
+        return {
+            "Cargo.toml": (
+                '[workspace]\nmembers = ["crates/*"]\nexclude = ["vendor"]\nresolver = "2"\n\n'
+                '[patch.crates-io]\nschema = { path = "vendor/schema" }\n'
+            ),
+            "crates/alpha/Cargo.toml": (
+                '[package]\nname = "alpha"\nversion = "0.1.0"\nedition = "2021"\n\n'
+                '[dependencies]\nschema = "0.4"\n'
+            ),
+            "vendor/schema/Cargo.toml": (
+                '[package]\nname = "schema"\nversion = "0.4.0"\nedition = "2021"\n\n'
+                '[dependencies]\nschema-support = { path = "../schema-support" }\n'
+            ),
+            "vendor/schema/src/lib.rs": "pub use schema_support::id;\n",
+            "vendor/schema-support/Cargo.toml": (
+                '[package]\nname = "schema-support"\nversion = "0.1.0"\nedition = "2021"\n'
+            ),
+            "vendor/schema-support/src/lib.rs": "pub fn id(x: i32) -> i32 {\n    x\n}\n",
+        }
+
+    def commit_vendored_change(self, hook: str = "clippy") -> subprocess.CompletedProcess[str]:
+        """Stage a change to `vendor/schema-support` only and run ``hook`` on it."""
+
+        relative = "vendor/schema-support/src/lib.rs"
+        (self.repo / relative).write_text("pub fn id(x: i32) -> i32 {\n    x\n}\n\npub fn two() -> i32 {\n    2\n}\n")
+        self.run_in_repo("git", "add", relative)
+        staged = self.run_in_repo("git", "diff", "--cached", "--name-only").stdout.split()
+        self.assertEqual(staged, [relative])
+        stage = ["--hook-stage", "pre-push"] if hook == "clippy-workspace" else []
+        # --verbose keeps a passing hook's output, which names what it linted.
+        return self.run_in_repo(self.prek, "run", hook, *stage, "--verbose", "--color", "never", check=False)
+
+    @staticmethod
     def vendored_dep(version: str, checksum: str) -> dict[str, str]:
         base = f"vendor/dep-{version}"
         return {
@@ -731,14 +1058,23 @@ class ClippyHookTests(unittest.TestCase):
         return self.commit_hook({"crates/alpha/src/lib.rs": NEEDLESS_RETURN})
 
     def clippy_config(self) -> str:
-        """The repository's `clippy` hook, alone, exactly as it is configured."""
+        """The repository's two clippy hooks, alone, exactly as they are configured.
+
+        The top-level ``exclude`` is kept: it applies to every hook, and the
+        one this repository sets (``^vendor/``) hides exactly the paths a
+        vendored path dependency changes.
+        """
 
         config = yaml.safe_load((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"))
         hooks = [
-            hook for repo in config["repos"] for hook in repo.get("hooks", []) if hook.get("id") == "clippy"
+            hook for repo in config["repos"] for hook in repo.get("hooks", [])
+            if hook.get("id") in ("clippy", "clippy-workspace")
         ]
-        self.assertEqual(len(hooks), 1, "exactly one `clippy` hook is expected")
-        return yaml.safe_dump({"repos": [{"repo": "local", "hooks": hooks}]}, sort_keys=False)
+        self.assertEqual([hook["id"] for hook in hooks], ["clippy", "clippy-workspace"])
+        document: dict[str, object] = {"repos": [{"repo": "local", "hooks": hooks}]}
+        if "exclude" in config:
+            document = {"exclude": config["exclude"], **document}
+        return yaml.safe_dump(document, sort_keys=False)
 
     def run_in_repo(self, *argv: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         result = subprocess.run(
@@ -799,8 +1135,9 @@ class ClippyHookTests(unittest.TestCase):
     def commit_lock_update(self) -> subprocess.CompletedProcess[str]:
         """Vendor `dep` 1.0.1 and stage the lock update to it.
 
-        The hook excludes `vendor/`, so Cargo.lock is the only path prek
-        passes: nothing but the lock diff can select a package.
+        The vendored registry sources prek also passes belong to no member
+        and no path package, so nothing but the lock diff can select a
+        package.
         """
 
         for relative, text in self.vendored_dep("1.0.1", "2" * 64).items():
@@ -842,6 +1179,49 @@ class ClippyHookTests(unittest.TestCase):
         output = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0, output)
         self.assertIn("crates/gamma/src/lib.rs", output)
+
+    def test_a_lint_in_a_crate_compiling_a_changed_vendored_path_dependency_blocks_the_commit(self) -> None:
+        # gamma compiles schema-support through alpha and schema.
+        self.make_repo(
+            {"crates/gamma/src/lib.rs": "pub fn twice() -> i32 {\n    return alpha::value() * 2;\n}\n"},
+            path_vendored=True,
+        )
+        result = self.commit_vendored_change()
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertRegex(output, LINT)
+        self.assertIn("crates/gamma/src/lib.rs", output)
+
+    def test_a_vendored_path_dependency_change_does_not_lint_an_unrelated_crate(self) -> None:
+        self.make_repo({"crates/beta/src/lib.rs": NEEDLESS_RETURN}, path_vendored=True)
+        result = self.commit_vendored_change()
+        output = result.stdout + result.stderr
+        self.assertNotIn("crates/beta/src/lib.rs", output)
+        self.assertEqual(result.returncode, 0, output)
+        self.assertRegex(output, r"Checking alpha v0\.1\.0")
+        self.assertRegex(output, r"Checking gamma v0\.1\.0")
+
+    def test_the_pre_push_hook_runs_on_a_vendored_path_dependency_change(self) -> None:
+        self.make_repo({"crates/beta/src/lib.rs": NEEDLESS_RETURN}, path_vendored=True)
+        result = self.commit_vendored_change("clippy-workspace")
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("crates/beta/src/lib.rs", output)
+
+    def test_a_selection_of_half_the_members_lints_the_whole_workspace(self) -> None:
+        # alpha, gamma, beta and delta are 4 of 7; the lint is in epsilon.
+        self.make_repo({"crates/epsilon/src/lib.rs": NEEDLESS_RETURN})
+        result = self.commit_hook(
+            {
+                "crates/alpha/src/lib.rs": "pub fn value() -> i32 {\n    2\n}\n",
+                "crates/beta/src/lib.rs": "pub fn value() -> i32 {\n    2\n}\n",
+                "crates/delta/src/lib.rs": "pub fn value() -> i32 {\n    2\n}\n",
+            }
+        )
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("crates/epsilon/src/lib.rs", output)
+        self.assertIn("whole workspace", output)
 
     def test_the_hook_fails_when_the_selection_cannot_be_computed(self) -> None:
         self.make_repo({})

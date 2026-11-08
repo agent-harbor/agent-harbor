@@ -722,14 +722,10 @@ def incoming_selection(passed_tree: str, tree: str, excludes: list[str]):
     )
     if not extra:
         return paths, selection
-    reasons = (*selection.reasons, *extra_reasons)
-    lintable = {p.name for p in packages} - set(excludes)
-    chosen = scope.reverse_closure(set(selection.packages) | extra, packages) & lintable
-    if lintable and lintable <= chosen:
-        return paths, scope.Selection("workspace", reasons=(*reasons, "the selection covers every member -> whole workspace"))
-    if not chosen:
-        return paths, scope.Selection("none", reasons=(*reasons, "every selected package is excluded"))
-    return paths, scope.Selection("packages", tuple(sorted(chosen)), reasons)
+    # `narrowed` applies the selector's own exclusion and promotion rules, so a
+    # widened selection reaching half the lintable members lints them all too.
+    widened = scope.reverse_closure(set(selection.packages) | extra, packages)
+    return paths, scope.narrowed(widened, packages, excludes, (*selection.reasons, *extra_reasons))
 
 
 #: The paths the hook's ``files`` pattern used to match (the pre-commit
