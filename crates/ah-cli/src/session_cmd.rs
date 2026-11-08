@@ -4034,15 +4034,132 @@ impl tokio::io::AsyncWrite for ChunkChannelWriter {
 }
 
 /// The directory a session's follower sockets live in on this machine:
-/// `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/` (`/tmp` without a runtime
-/// directory). Short, to keep socket paths inside the platforms' `sun_path`
-/// limits.
+/// `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/`, or, without a runtime
+/// directory (macOS, a Linux session without one), the per-user
+/// `/tmp/ah-sess-<uid>/<short-session-id>/`. Short, to keep socket paths
+/// inside the platforms' `sun_path` limits (104 bytes on macOS, which a
+/// `$TMPDIR` under `/var/folders/` plus an execution id would exceed).
+///
+/// The fallback is per user because `/tmp` is shared: one `/tmp/ah-sess`
+/// belongs to whichever account created it first, and every other account's
+/// sessions then could not create their sockets there (or would create them
+/// in a directory another account controls). [`ensure_local_session_socket_dir`]
+/// creates it.
 pub fn local_session_socket_dir(session_id: &str) -> PathBuf {
     let short = crate::session_id_resolve::short_session_id(session_id);
-    let runtime_base = std::env::var("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"));
-    runtime_base.join("ah-sess").join(short)
+    local_session_sockets_root().join(short)
+}
+
+/// The parent of every [`local_session_socket_dir`] of this user.
+fn local_session_sockets_root() -> PathBuf {
+    session_sockets_root_in(std::env::var_os("XDG_RUNTIME_DIR"))
+}
+
+/// [`local_session_sockets_root`] for the runtime directory `runtime_dir`
+/// (`$XDG_RUNTIME_DIR`, which an empty value leaves unset).
+fn session_sockets_root_in(runtime_dir: Option<std::ffi::OsString>) -> PathBuf {
+    match runtime_dir.filter(|dir| !dir.is_empty()) {
+        Some(runtime_dir) => PathBuf::from(runtime_dir).join("ah-sess"),
+        None => shared_tmp_session_sockets_root(),
+    }
+}
+
+#[cfg(unix)]
+fn shared_tmp_session_sockets_root() -> PathBuf {
+    PathBuf::from(format!("/tmp/ah-sess-{}", nix::unistd::geteuid().as_raw()))
+}
+
+#[cfg(not(unix))]
+fn shared_tmp_session_sockets_root() -> PathBuf {
+    std::env::temp_dir().join("ah-sess")
+}
+
+/// The directories a viewer looks for `session_id`'s sockets in, in order:
+/// its [`local_session_socket_dir`], then, without a runtime directory, the
+/// shared `/tmp/ah-sess/<short-session-id>/` that builds before the per-user
+/// root used — so a viewer or daemon of this build still finds the sockets
+/// of a session a previous build's runner or access point serves
+/// (`specs/Live-Upgrades.md` § "Compatibility spans one fleet pin"). That
+/// directory is searched only while it belongs to this user: one another
+/// account created is exactly the directory the per-user root exists to
+/// avoid.
+pub fn local_session_socket_dirs_to_search(session_id: &str) -> Vec<PathBuf> {
+    let mut dirs = vec![local_session_socket_dir(session_id)];
+    if let Some(legacy) = legacy_shared_tmp_session_socket_dir(session_id) {
+        dirs.push(legacy);
+    }
+    dirs
+}
+
+#[cfg(unix)]
+fn legacy_shared_tmp_session_socket_dir(session_id: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    if std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| !dir.is_empty()) {
+        // With a runtime directory the location never changed.
+        return None;
+    }
+    let root = std::path::Path::new("/tmp/ah-sess");
+    let metadata = std::fs::symlink_metadata(root).ok()?;
+    (metadata.is_dir() && metadata.uid() == nix::unistd::geteuid().as_raw())
+        .then(|| root.join(crate::session_id_resolve::short_session_id(session_id)))
+}
+
+#[cfg(not(unix))]
+fn legacy_shared_tmp_session_socket_dir(_session_id: &str) -> Option<PathBuf> {
+    None
+}
+
+/// Create `session_id`'s [`local_session_socket_dir`] and return it.
+///
+/// On Unix the per-user root and the session's directory are created `0700`,
+/// and a root that already exists must belong to this user and be closed to
+/// everyone else: under the shared `/tmp` another account could have created
+/// it first, and a socket created in a directory another account controls can
+/// be replaced or listened on by that account.
+pub fn ensure_local_session_socket_dir(session_id: &str) -> std::io::Result<PathBuf> {
+    let root = local_session_sockets_root();
+    create_private_dir(&root)?;
+    let dir = local_session_socket_dir(session_id);
+    create_private_dir(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A missing `$XDG_RUNTIME_DIR` parent: create the chain, then
+            // tighten the leaf below.
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        Err(error) => return Err(error),
+    }
+    // `symlink_metadata`: a symlink planted in `/tmp` is not this user's
+    // directory, wherever it points.
+    let metadata = std::fs::symlink_metadata(dir)?;
+    let own_uid = nix::unistd::geteuid().as_raw();
+    if !metadata.is_dir() || metadata.uid() != own_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a directory owned by this user (uid {own_uid}); refusing to create \
+                 session sockets in it",
+                dir.display()
+            ),
+        ));
+    }
+    if metadata.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
 }
 
 /// The follower socket the runner of an interactive launch (`ah claude`, …)
@@ -4058,28 +4175,36 @@ pub fn launch_runner_session_socket(session_id: &str) -> PathBuf {
 /// is `None`, pick the single socket, or the most-recently-modified one if
 /// several executions are present.
 pub fn discover_session_socket(session_id: &str, execution_id: Option<&str>) -> Result<PathBuf> {
-    let dir = local_session_socket_dir(session_id);
+    let dirs = local_session_socket_dirs_to_search(session_id);
+    let dir = &dirs[0];
 
     if let Some(exec) = execution_id {
-        let candidate = dir.join(format!("{exec}.sock"));
-        if candidate.exists() {
+        if let Some(candidate) = dirs
+            .iter()
+            .map(|dir| dir.join(format!("{exec}.sock")))
+            .find(|candidate| candidate.exists())
+        {
             return Ok(candidate);
         }
         bail!(
             "no session socket for execution {exec} under {} (expected {})",
             dir.display(),
-            candidate.display()
+            dir.join(format!("{exec}.sock")).display()
         );
     }
 
-    let entries = std::fs::read_dir(&dir).with_context(|| {
-        format!(
-            "reading session-socket directory {} (is the session running on this host?)",
-            dir.display()
-        )
-    })?;
+    let mut listings = dirs.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).peekable();
+    if listings.peek().is_none() {
+        // Report the current location's error, not the legacy one's.
+        std::fs::read_dir(dir).with_context(|| {
+            format!(
+                "reading session-socket directory {} (is the session running on this host?)",
+                dir.display()
+            )
+        })?;
+    }
     let mut socks: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
+    for entry in listings.flatten().flatten() {
         let path = entry.path();
         // A socket file no live recorder serves (its runner was killed before
         // it could remove it) is passed over, so the caller falls back to the
@@ -6320,6 +6445,74 @@ fn format_session_timeline(response: &SessionTimelineResponse) -> String {
         ));
     }
     out
+}
+
+/// [`local_session_socket_dir`] and [`ensure_local_session_socket_dir`].
+#[cfg(test)]
+mod local_session_socket_dir_tests {
+    use super::*;
+
+    #[test]
+    fn the_runtime_directory_holds_the_sockets_and_without_one_tmp_holds_a_per_user_root() {
+        assert_eq!(
+            session_sockets_root_in(Some("/run/user/1000".into())),
+            PathBuf::from("/run/user/1000/ah-sess")
+        );
+        let fallback = session_sockets_root_in(None);
+        assert_eq!(session_sockets_root_in(Some("".into())), fallback);
+        #[cfg(unix)]
+        assert_eq!(
+            fallback,
+            PathBuf::from(format!("/tmp/ah-sess-{}", nix::unistd::geteuid().as_raw())),
+            "/tmp is shared: one account's directory there is never another's"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_directory_is_created_owner_only_and_an_open_one_is_closed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let created = tmp.path().join("ah-sess-new");
+        create_private_dir(&created).unwrap();
+        assert_eq!(
+            std::fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let open = tmp.path().join("ah-sess-open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir(&open).unwrap();
+        assert_eq!(
+            std::fs::metadata(&open).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let nested = tmp.path().join("missing-runtime-dir").join("ah-sess");
+        create_private_dir(&nested).unwrap();
+        assert!(nested.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_or_a_file_in_place_of_the_directory_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let planted = tmp.path().join("ah-sess-planted");
+        std::os::unix::fs::symlink(&elsewhere, &planted).unwrap();
+        let error = create_private_dir(&planted).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+
+        let file = tmp.path().join("ah-sess-file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(create_private_dir(&file).is_err());
+    }
 }
 
 /// issues/2026-11-02-ah-session-watch-does-not-accept-server.org: short ids are

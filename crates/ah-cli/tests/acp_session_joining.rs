@@ -316,6 +316,9 @@
 
 #![cfg(unix)]
 
+#[path = "common/first_exec.rs"]
+mod first_exec;
+
 use agent_client_protocol as acp;
 use agent_client_protocol::{Agent, ClientSideConnection};
 use anyhow::{Context, Result, bail};
@@ -740,6 +743,9 @@ impl TestContext {
             mock_log_path.display()
         );
 
+        // The 10 s bound below is about the access point, not about the
+        // system's first look at a freshly built binary (`common/first_exec.rs`).
+        first_exec::warm_up_first_exec(&[&ah_bin, &mock_agent_bin]).await?;
         let mut daemon = Command::new(&ah_bin)
             .arg("agent")
             .arg("access-point")

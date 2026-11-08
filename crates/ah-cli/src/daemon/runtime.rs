@@ -392,10 +392,14 @@ fn resolve_local_session_socket(
     session_id: &str,
     execution_id: &str,
 ) -> std::result::Result<PathBuf, String> {
-    let candidate = crate::session_cmd::local_session_socket_dir(session_id)
-        .join(format!("{execution_id}.sock"));
+    let mut candidates = crate::session_cmd::local_session_socket_dirs_to_search(session_id)
+        .into_iter()
+        .map(|dir| dir.join(format!("{execution_id}.sock")));
+    let candidate = candidates.next().expect("the current location is always searched");
     if candidate.exists() {
         Ok(candidate)
+    } else if let Some(legacy) = candidates.find(|legacy| legacy.exists()) {
+        Ok(legacy)
     } else {
         Err(format!(
             "no session-socket registered for session={session_id} execution={execution_id} \

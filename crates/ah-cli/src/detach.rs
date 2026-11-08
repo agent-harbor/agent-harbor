@@ -491,6 +491,19 @@ pub async fn launch_detached_run(request: DetachedRunRequest<'_>) -> Result<Deta
     args.extend(argv);
 
     let mut env = vec![(OsString::from(DETACHED_CHILD_ENV), OsString::from("1"))];
+    // The session waiting on this run, carried on the supervisor channel.
+    // A detached child starts from the daemon's sanitized environment
+    // (`ah_server::spawn`), which withholds every session variable — among
+    // them `AH_SESSION_ID`, which names the agent session the launch ran
+    // inside — so without this the child's `session.finished` would go to its
+    // own queue, where the agent waiting on it never reads
+    // (`specs/Sub-Session-Reporting.md` § "Which launches are sub-session
+    // launches": `AH_NOTIFY_SESSION_ID`, else an enclosing `AH_SESSION_ID`).
+    env.extend(
+        crate::session_progress::supervisor_channel_env_for_children()
+            .into_iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value))),
+    );
     env.extend(child_env);
 
     let mut child =
@@ -2547,6 +2560,28 @@ fn non_empty(value: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The detached spawn withholds the session variables
+    /// (`ah_core::session_shim_environment`) and keeps the supervisor
+    /// channel, which is how a detached run's `session.finished` still
+    /// reaches the session it was launched inside ([`launch_detached_run`]).
+    #[test]
+    fn the_supervisor_channel_survives_the_detached_spawn_and_the_session_id_does_not() {
+        use ah_core::session_shim_environment::is_session_shim_variable;
+        assert!(is_session_shim_variable(std::ffi::OsStr::new(
+            crate::session_progress::ENV_SESSION_ID
+        )));
+        for carried in [
+            crate::session_progress::ENV_NOTIFY_SESSION_ID,
+            crate::session_progress::ENV_SUPERVISOR_SESSION_ID,
+            crate::session_progress::ENV_SUPERVISOR_DAEMON_DB_PATH,
+        ] {
+            assert!(
+                !is_session_shim_variable(std::ffi::OsStr::new(carried)),
+                "{carried} has to reach a detached child"
+            );
+        }
+    }
 
     /// The innermost process's report is the one taken, causes and all, from
     /// both shapes `ah` prints, and coloured log lines around it neither start
