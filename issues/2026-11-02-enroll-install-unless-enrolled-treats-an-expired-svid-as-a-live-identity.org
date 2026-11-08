@@ -84,3 +84,15 @@
   The fixed =auto=-row defect, closed in aafdf52a3
   (issues/2026-11-02-an-auto-enrollment-whose-svid-expired-never-reconnects.org,
   deleted by that commit)
+
+* Note (2026-11-08): =ah enroll= was removed
+
+  Login-First-Onboarding M6 folded =ah enroll= into =ah login=, and every
+  form of =ah enroll= is now an unknown command. Read the commands above,
+  which record what was observed at the time, as their =ah login= forms
+  (CLI/login.md § Planned Changes maps each one):
+  =ah enroll install … --unless-enrolled= is the unattended
+  =ah login --server … --unless-enrolled=, which runs the same code (the
+  guard is now in =install_operator_enrollment=); the NixOS module runs it
+  before every start. The quoted CLI/server.md text now lives in CLI/login.md
+  § Unattended enrollment and enrollment management.

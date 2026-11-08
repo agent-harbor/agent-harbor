@@ -43,7 +43,7 @@
 
 *** Deliverables
     - [ ] Single host daemon holding N per-enrollment connection loops selected by
-      the record's `enrollment` selector (§2.2); `ah enroll install` adds a
+      the record's `enrollment` selector (§2.2); the unattended `ah login` adds a
       connection loop inside the running daemon rather than spawning a second
       daemon process.
     - [ ] Strict per-enrollment isolation: each enrollment's SVID and key
@@ -68,7 +68,7 @@
 
 *** Verification
     - test_name: enroll_install_adds_connection_loop_not_new_process
-      description: running `ah enroll install` for a second server adds a connection loop inside the running host daemon and does not spawn a second daemon process.
+      description: running the unattended `ah login` for a second server adds a connection loop inside the running host daemon and does not spawn a second daemon process.
       status: pending
     - test_name: per_enrollment_isolation_blocks_cross_enrollment_access
       description: a compromised SVID for one enrollment cannot reach another enrollment's QUIC connection or state within the single host daemon.
@@ -205,11 +205,11 @@
     - [ ] Atomic `enrollments.toml` upsert: adding or updating an enrollment
       record takes a file lock and writes via temp-file + atomic rename, so a
       crash mid-write never leaves a truncated or half-parsed `enrollments.toml`.
-    - [ ] Records keyed by `(name, URL-hash)`: an `ah enroll install` for an
+    - [ ] Records keyed by `(name, URL-hash)`: an unattended `ah login` for an
       already-present `(name, server-URL)` upserts the existing record in place
       instead of appending a duplicate, and a name collision across distinct URLs
       is disambiguated by the URL hash.
-    - [ ] Concurrent upserts from two `ah enroll install` invocations serialize on
+    - [ ] Concurrent upserts from two unattended `ah login` invocations serialize on
       the lock and merge into the record set (last-writer-merges, not
       last-writer-wins-whole-file), so neither invocation loses the other's record.
 
@@ -221,5 +221,5 @@
       description: an enrollment upsert writes via a locked temp-file + atomic rename so a crash mid-write leaves the prior enrollments.toml intact rather than a truncated file.
       status: pending
     - test_name: enroll_install_upserts_by_name_url_hash_no_duplicate
-      description: `ah enroll install` for an already-present (name, server-URL) upserts in place keyed by (name, URL-hash) rather than appending a duplicate record.
+      description: the unattended `ah login` for an already-present (name, server-URL) upserts in place keyed by (name, URL-hash) rather than appending a duplicate record.
       status: pending

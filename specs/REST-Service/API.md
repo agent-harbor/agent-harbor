@@ -278,7 +278,7 @@ for any of them. The dormant systemd unit shipped by M12 and the
 group-based permission model from M11 are the building blocks; M14
 presence transitions ("Lost"/"Reaped") are the trigger for the
 server-side activation. Idle shutdown is opt-out via
-`ah enroll daemon set --idle-shutdown=never`.
+`ah login service set --idle-shutdown never`.
 
 **Multi-server enrollment** is how a workstation joins a wider
 fleet. The same local executor enrolls with additional remote
@@ -287,7 +287,7 @@ servers, and for the user's own machine this happens
 platform session, and the daemon self-enrolls this host with that
 server for as long as it runs (see
 [Executor-Enrollment.md §2.4](../Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)).
-`ah enroll install --remote-server https://team.example.com`
+The unattended `ah login --server https://team.example.com --bootstrap-token-file <PATH>`
 remains available for hosts nobody is interactively signed in to —
 shared build machines, cloud VMs, air-gapped deployments — and for
 promoting an automatic enrollment to an operator-managed one.
@@ -346,7 +346,7 @@ are scoped to the single VM they were issued for:
    one-time `jti`, narrow expiry (≤ 15 min) — and the daemon
    embeds it in the same `user-data` payload at a well-known path
    (e.g. `/var/lib/ah/enrollment.json`). At first boot,
-   `ah enroll install --bootstrap /var/lib/ah/bootstrap.json` (image-baked, run as part of `ah-bootstrap.service` seeding the enrollment registry; the running `ah-enrollment-daemon.service` then performs the JWT redemption)
+   `ah server bootstrap-from-carrier` (run by `ah-bootstrap.service`, which reads the carrier and seeds the enrollment registry; the running `ah-enrollment-daemon.service` then performs the JWT redemption)
    posts the token to `POST /api/v1/executors/enroll` on the named
    server. The server validates the JWT, MUST reject any replay
    of the same `jti`, and either returns a fresh X.509 SVID +
@@ -3575,7 +3575,7 @@ Endpoints for querying registered executor hosts and fleet availability.
     not an administrative act on a shared fleet (§2.4.5).
   - **Scope**: the resulting executor is **owner-scoped**. Placement considers
     it only for sessions whose requesting principal is the enrolling user,
-    until it is widened (`ah enroll share --team <id>`).
+    until it is widened (`ah login share --team <id>`).
   - **Identity**: `executor_id` is derived deterministically from
     `(tenant, device_id)`, so a machine that was reaped and comes back is bound
     to the **same** executor row rather than creating a second fleet entry.
@@ -4760,7 +4760,7 @@ Accepted event types (minimum set):
   - Each entry also carries `capabilities`, the **machine-matchable** projection an agent selects a target with (`ah executor list`, [CLI/executor.md](../CLI/executor.md)): `os`, `arch`, `snapshotProviders`, `sandboxProfiles`, `entitled`, and `entitlementReason` when `entitled` is false. `os` and `arch` are **omitted** here when the server holds no durable evidence of the executor's platform — the display-only `os`/`arch` strings beside them carry the literal `"unknown"` for compatibility, and an absent field is the only rendering of "we do not know" a matcher cannot misread as a value. `entitlementReason` is one of `no-fleet-entitlement`, `other-organization`, `owned-by-another-principal`, so an executor that is visible and unusable says which.
   - The response envelope carries `entitlement`, which makes an empty `items` legible: `{"status": "entitled"}` means the fleet really is that size, and `{"status": "not-entitled", "missingEntitlement": "org.view", "role": "<role>"}` means the caller may not enumerate it and the list says nothing about how many executors exist. `total` is `0` for an unentitled caller, because a count is what the refusal withholds. The two have opposite remedies (enroll a machine, versus obtain membership), and collapsing them to an empty array is what this field exists to prevent.
   - Each entry carries `sessionRoot`, the informational session-root label ([Executor-Enrollment.md §3.1.1](../Executor-Enrollment.md#311-identity-domains)): whether the account the executor runs agent sessions as can become root, as the executor reported it in its `Hello` (`access` is `yes`, `no` or `unknown`, plus `account`, `via` and `detail` when known). An executor that reports nothing, including one that predates the label, reads `{"access": "unknown"}`. It is outside `capabilities` because nothing matches or places on it, and it is the executor's own unverified claim.
-  - Entries backed by a live enrollment also carry `source`: `"operator"` for a host enrolled with `ah enroll install` ([Executor-Enrollment.md §2.3](../Executor-Enrollment.md)), `"auto"` for one the signed-in user's per-user daemon enrolled on their behalf ([§2.4.4](../Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned)). The field is absent when the server holds no durable evidence either way.
+  - Entries backed by a live enrollment also carry `source`: `"operator"` for a host enrolled with the unattended `ah login` ([Executor-Enrollment.md §2.3](../Executor-Enrollment.md)), `"auto"` for one the signed-in user's per-user daemon enrolled on their behalf ([§2.4.4](../Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned)). The field is absent when the server holds no durable evidence either way.
   - Long‑lived executors:
     - Executors register with the Remote Service when `ah serve` starts and send heartbeats including overlay status and addresses (MagicDNS/IP).
     - The `GET /executors` response includes `overlay`: `{ provider, address, magicName, state }` and `controller` hints (typically `server`).

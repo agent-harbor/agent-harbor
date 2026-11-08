@@ -524,7 +524,7 @@ Serves [FOBS-AREQ6](#fobs-areq6-sessions-are-listed-by-ah-sessions-connections-b
   daemon that owns them: the per-user daemon answers `GetFleetEnrollments`
   on its control socket, beside `GetServerConnections`, and
   `ah server enrollment-agent` answers its `status` verb for the operator
-  ones. (`ah enroll` folds into `ah login`;
+  ones. (`ah enroll` was folded into `ah login`;
   [CLI/login.md](CLI/login.md) § Unattended enrollment and enrollment
   management.) ✓
 
