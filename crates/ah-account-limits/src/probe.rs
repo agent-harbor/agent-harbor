@@ -14,9 +14,12 @@
 //! records for the account's own traffic. So the probe sends **one minimal
 //! inference request** and reads those headers through the proxy capture's
 //! own path, [`crate::headers::read_limit_headers`] and
-//! [`crate::headers::HeaderWindow::into_observation`]: its windows are
-//! `proxy_header` observations of the `anthropic-ratelimit-unified` family,
-//! exactly what the proxy would have recorded.
+//! [`crate::headers::HeaderWindow::into_observation_tagged`]: its windows are
+//! `proxy_header` observations of the `anthropic-ratelimit-unified` family
+//! exactly as the proxy would record them, except that their `source_detail`
+//! is [`SETUP_TOKEN_PROBE_SOURCE_DETAIL`], so the probe's calls (the only
+//! quota the dashboard spends) can be counted apart from the account's
+//! traffic.
 //!
 //! It is the one collector that spends model quota (the spec's single,
 //! bounded exception to AL-AREQ11), so:
@@ -56,6 +59,20 @@ use crate::collector::{
 use crate::headers::{HeaderFamily, read_limit_headers};
 use crate::model::{CredentialKindFact, LimitProvider, WindowKind};
 use crate::schedule::parse_retry_after;
+
+/// The `source_detail` of every window the probe records. The probe reads the
+/// proxy's header family through the proxy's own parser, so without a tag of
+/// its own its rows are indistinguishable from the account's real traffic and
+/// its quota spend cannot be counted. The source stays `proxy_header`; the
+/// operator's counting query is in `specs/Account-Limits-Dashboard.md`
+/// § "Counting probe calls". Rows recorded before this tag existed carry the
+/// header family and are not reclassified.
+pub const SETUP_TOKEN_PROBE_SOURCE_DETAIL: &str = "setup-token-probe";
+
+/// Whether a stored `source_detail` is the probe's tag.
+pub fn is_probe_source_detail(source_detail: Option<&str>) -> bool {
+    source_detail == Some(SETUP_TOKEN_PROBE_SOURCE_DETAIL)
+}
 
 /// The `anthropic.unified_probe` collector id.
 pub const ANTHROPIC_UNIFIED_PROBE: CollectorId = CollectorId("anthropic.unified_probe");
@@ -302,7 +319,14 @@ impl AccountLimitCollector for AnthropicUnifiedProbeCollector {
         let windows = reading
             .windows
             .into_iter()
-            .map(|window| window.into_observation(&observed, &ctx.device_id, ctx.now_ms))
+            .map(|window| {
+                window.into_observation_tagged(
+                    &observed,
+                    &ctx.device_id,
+                    ctx.now_ms,
+                    SETUP_TOKEN_PROBE_SOURCE_DETAIL,
+                )
+            })
             .collect();
         Ok(CollectedLimits {
             windows,

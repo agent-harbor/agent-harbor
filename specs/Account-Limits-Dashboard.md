@@ -711,28 +711,28 @@ account selection's decision.
 One row per `(org_id, account_id, window_kind, scope)`. This is what the
 dashboard reads.
 
-| Column           | Type         | Notes                                                                                                     |
-| ---------------- | ------------ | --------------------------------------------------------------------------------------------------------- |
-| `org_id`         | TEXT         |                                                                                                           |
-| `account_id`     | TEXT         | `<agent>:<name>`                                                                                          |
-| `agent`          | TEXT         | The agent's canonical spelling (`AgentSoftware::cli_arg`), as in `account_id`                             |
-| `limit_provider` | TEXT         | See Terminology                                                                                           |
-| `window_kind`    | TEXT         | CHECK against the table above                                                                             |
-| `scope`          | TEXT         | `''` for account-wide                                                                                     |
-| `label`          | TEXT NULL    | Provider's name for the window                                                                            |
-| `used_percent`   | REAL NULL    | 0-100, _used_. A provider that reports remaining is converted (`(1 - remainingFraction) * 100`)           |
-| `used`           | REAL NULL    | In `unit`, when the provider gives counts                                                                 |
-| `limit_value`    | REAL NULL    | In `unit`                                                                                                 |
-| `unit`           | TEXT NULL    | `messages`, `requests`, `tokens`, `credits`, `usd`, `cny`, …                                              |
-| `status`         | TEXT         | `ok`, `warning` (provider-signalled or ≥ 80 %), `limited` (provider says rejected, or ≥ 100 %), `unknown` |
-| `reset_at_ms`    | INTEGER NULL | Absolute reset time                                                                                       |
-| `window_seconds` | INTEGER NULL | Window length when known                                                                                  |
-| `observed_at_ms` | INTEGER      | Skew-corrected observation time (see [Multi-device synchronization](#multi-device-synchronization))       |
-| `source`         | TEXT         | `proxy_header`, `proxy_body`, `provider_api`, `browser_page`, `agent_output`, `legacy_accounts_toml`      |
-| `source_detail`  | TEXT NULL    | Header family, endpoint path or page, with no query string and no identifiers                             |
-| `device_id`      | TEXT         | Device that observed it (see [Multi-device synchronization](#multi-device-synchronization))               |
-| `observation_id` | TEXT         | ULID of the observation that set this row                                                                 |
-| `updated_at_ms`  | INTEGER      |                                                                                                           |
+| Column           | Type         | Notes                                                                                                            |
+| ---------------- | ------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `org_id`         | TEXT         |                                                                                                                  |
+| `account_id`     | TEXT         | `<agent>:<name>`                                                                                                 |
+| `agent`          | TEXT         | The agent's canonical spelling (`AgentSoftware::cli_arg`), as in `account_id`                                    |
+| `limit_provider` | TEXT         | See Terminology                                                                                                  |
+| `window_kind`    | TEXT         | CHECK against the table above                                                                                    |
+| `scope`          | TEXT         | `''` for account-wide                                                                                            |
+| `label`          | TEXT NULL    | Provider's name for the window                                                                                   |
+| `used_percent`   | REAL NULL    | 0-100, _used_. A provider that reports remaining is converted (`(1 - remainingFraction) * 100`)                  |
+| `used`           | REAL NULL    | In `unit`, when the provider gives counts                                                                        |
+| `limit_value`    | REAL NULL    | In `unit`                                                                                                        |
+| `unit`           | TEXT NULL    | `messages`, `requests`, `tokens`, `credits`, `usd`, `cny`, …                                                     |
+| `status`         | TEXT         | `ok`, `warning` (provider-signalled or ≥ 80 %), `limited` (provider says rejected, or ≥ 100 %), `unknown`        |
+| `reset_at_ms`    | INTEGER NULL | Absolute reset time                                                                                              |
+| `window_seconds` | INTEGER NULL | Window length when known                                                                                         |
+| `observed_at_ms` | INTEGER      | Skew-corrected observation time (see [Multi-device synchronization](#multi-device-synchronization))              |
+| `source`         | TEXT         | `proxy_header`, `proxy_body`, `provider_api`, `browser_page`, `agent_output`, `legacy_accounts_toml`             |
+| `source_detail`  | TEXT NULL    | Header family, endpoint path, page or the probe tag `setup-token-probe`, with no query string and no identifiers |
+| `device_id`      | TEXT         | Device that observed it (see [Multi-device synchronization](#multi-device-synchronization))                      |
+| `observation_id` | TEXT         | ULID of the observation that set this row                                                                        |
+| `updated_at_ms`  | INTEGER      |                                                                                                                  |
 
 #### `account_limit_observations`: bounded history
 
@@ -817,6 +817,9 @@ window (the same `used_percent`, `used`, `status` and `reset_at_ms` ±
 60 s, and for the banked-reset row the same `limit_value`) updates `observed_at_ms` of the latest row but is **not** appended to
 history, unless the latest stored history row for that window is older than
 10 minutes. Without this rule, the proxy would write one history row per LLM
+response. A reading whose probe-ness differs from the latest row's (the setup-token probe's
+`source_detail` tag, [Counting probe calls](#counting-probe-calls), against the proxy's) is never a
+duplicate, so every probe call reaches history.
 response.
 The banked-reset count joined the rule with AL27: it changes only in `limit_value`, and rarely,
 and without it a changed count read within ten minutes of the last history row would reach neither
@@ -2937,8 +2940,10 @@ Claude Code, Anthropic's official CLI for Claude.", "messages": [{"role":
 - The answer's headers go through the proxy capture's own path: the header
   table `ah_account_limits::headers::read_limit_headers` and
   `HeaderWindow::into_observation`, so the windows are `proxy_header`
-  observations of the `anthropic-ratelimit-unified` family, exactly what the
-  proxy records for the account's own traffic. A `200` and a `429` are both
+  observations read exactly as the proxy reads the account's own traffic,
+  except that their `source_detail` is `setup-token-probe` rather than the
+  `anthropic-ratelimit-unified` family (see [Counting probe
+  calls](#counting-probe-calls)). A `200` and a `429` are both
   read (a limited account's `429` carries the `rejected` status and the
   reset); `Retry-After` backs the probe off. The response body is drained up
   to 64 KiB and discarded unread; nothing of it, and no header value, is
@@ -2995,6 +3000,70 @@ development machine, AL23):
   under a minute, a `max-per-day` that is not a whole number, and an
   untrusted scope's value are reported by key and scope (never the value)
   and the class default applies, as for the fallback exercise.
+
+**Counting probe calls.** <a id="counting-probe-calls"></a> The probe is the
+one collector that spends model quota, so its calls must be countable. Every
+window it records carries `source = proxy_header` (so every reader that ranks,
+labels or freshness-checks by source treats it as the header reading it is,
+and the CLI and WebUI still say `proxy`) and `source_detail =
+setup-token-probe`; the proxy's own reading of the same headers keeps
+`source_detail = anthropic-ratelimit-unified`. The in-memory per-day count of
+the scheduler (`probe_runs_today`) is reset by every restart and only bounds
+unattended probes, so the stored rows are the record. One call stamps all of
+its windows with the same `observed_at_raw_ms`, so a call is a distinct
+`(device_id, observed_at_raw_ms)`. Calls per account per UTC day, on a device
+(SQLite) or on a hub (PostgreSQL), read-only:
+
+```sql
+-- SQLite
+SELECT account_id, date(observed_at_ms / 1000, 'unixepoch') AS day,
+       COUNT(DISTINCT device_id || ':' || observed_at_raw_ms) AS probe_calls
+FROM account_limit_observations WHERE source_detail = 'setup-token-probe'
+GROUP BY account_id, day ORDER BY account_id, day
+```
+
+```sql
+-- PostgreSQL
+SELECT account_id, to_char(to_timestamp(observed_at_ms / 1000) AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
+       COUNT(DISTINCT device_id || ':' || observed_at_raw_ms) AS probe_calls
+FROM account_limit_observations WHERE source_detail = 'setup-token-probe'
+GROUP BY account_id, day ORDER BY account_id, day
+```
+
+Add `AND org_id = '<org>'` on a multi-tenant hub. Properties the count relies
+on, each pinned by a test:
+
+- **History deduplication does not hide a call.** A reading equal to the
+  latest one inside ten minutes is normally not appended to
+  `account_limit_observations`. A reading whose probe-ness differs from the
+  latest row's (a probe after the proxy, or the proxy after a probe) is never a
+  duplicate, so a probe that reads the values the proxy just recorded still
+  appears once. Two probes whose values are equal and fall within ten minutes of each
+  other are still one history row, so the count is exact only while probes of an
+  account are more than ten minutes apart. With the defaults (`min-interval` of 15
+  minutes or more) one device satisfies that; a `min-interval` configured under ten
+  minutes, or two devices probing one account at once (history deduplication
+  compares against the account's latest row whichever device wrote it), can
+  undercount.
+- **A refused call counts.** A `429` carries the windows and is recorded; a
+  call that fails (`401`, `403`, `5xx`, transport, no headers) records no
+  window and is **not** in this count. The count is of calls that returned
+  readings; a failed call spent no more than the request it made.
+- **Counts thin out with age.** History retention (AL18, above) keeps every row for
+  48 hours, then the last row of each hour per window up to 30 days, then the last
+  row of each day up to 180 days, and it does not favour probe rows: an hour whose
+  last row is a proxy reading loses that hour's probe row. The count is exact for
+  the last 48 hours and a lower bound beyond them, so read it daily and keep the
+  results rather than querying back months.
+- **Raw timestamps are per database.** A row pulled from another device carries the
+  skew-corrected time as `observed_at_raw_ms`, so compare counts, not raw values,
+  across a device's database and the hub's.
+- **A `429` without the unified headers records nothing**, like any other failed
+  call, so such a refused call is not counted either.
+- **No migration.** Rows recorded before the tag existed carry
+  `anthropic-ratelimit-unified` and stay as they are; counts start at the
+  release that carries the tag. Nothing rewrites old rows, and a reader that
+  needs "probe or proxy" before then cannot tell them apart.
 
 **In-flight refreshes.** <a id="in-flight-refreshes"></a> The scheduler keeps, in
 memory, every refresh it is running per account (a scheduled, stale or
@@ -4930,7 +4999,7 @@ So, following
 
 **Secrets.** The response types have no field that can carry a token,
 cookie or seed. `source_detail` is built from a fixed vocabulary
-(header-family names, endpoint paths without query strings), never copied
+(header-family names, the probe tag `setup-token-probe`, endpoint paths without query strings), never copied
 from input. Collector errors are typed codes. Tests scan every response,
 SSE frame and synchronization payload for seeded secret byte strings, as
 `test_credentials_list_returns_per_executor_health_never_plaintext` does
