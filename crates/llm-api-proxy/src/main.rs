@@ -2244,16 +2244,24 @@ impl LogDestination {
     }
 }
 
-/// Install the log subscriber at `destination`. Every record passes
-/// `redact_secrets` on its way out, so an upstream's error text that quotes a
-/// credential is scrubbed (specs/Fleet-Observability.md FOBS-AREQ4).
-///
-/// A log file that cannot be opened leaves the process without a log rather
-/// than falling back to a terminal the agent draws on; the reason is the one
-/// line written to stderr, before the agent starts.
-fn init_tracing(destination: LogDestination) -> Option<ah_logging::LoggingGuard> {
-    let mut env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,llm_api_proxy=debug"));
+/// The wrapper's own filter when `RUST_LOG` names none.
+const DEFAULT_LOG_FILTER: &str = "info,llm_api_proxy=debug";
+
+/// The log filter for `destination`. A log on stdout or stderr follows
+/// `RUST_LOG` (`rust_log`) when it parses, else [`DEFAULT_LOG_FILTER`]. A log
+/// file always uses [`DEFAULT_LOG_FILTER`]: a launch logs to a file because
+/// its stdio is the agent's terminal, and the `RUST_LOG` it inherits there is
+/// the recorder's quiet default for that terminal (`error`,
+/// `ah_recorder::pty::apply_recorded_child_logging_defaults`), not a choice
+/// for the file. Either way the credential-bearing targets are capped.
+fn log_filter(destination: &LogDestination, rust_log: Option<&str>) -> EnvFilter {
+    let inherited = match destination {
+        LogDestination::File(_) => None,
+        LogDestination::Stdout | LogDestination::Stderr => {
+            rust_log.and_then(|directives| EnvFilter::try_new(directives).ok())
+        }
+    };
+    let mut env_filter = inherited.unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER));
     // The directives are constants checked by
     // `credential_bearing_log_targets_parse`; a failed parse is impossible.
     for directive in CREDENTIAL_BEARING_LOG_TARGETS {
@@ -2261,6 +2269,19 @@ fn init_tracing(destination: LogDestination) -> Option<ah_logging::LoggingGuard>
             env_filter = env_filter.add_directive(directive);
         }
     }
+    env_filter
+}
+
+/// Install the log subscriber at `destination`. Every record passes
+/// `redact_secrets` on its way out, so an upstream's error text that quotes a
+/// credential is scrubbed (specs/Fleet-Observability.md FOBS-AREQ4).
+///
+/// A log file that cannot be opened leaves the process without a log rather
+/// than falling back to a terminal the agent draws on; the reason is the one
+/// line written to stderr, before the agent starts. A process that logs to a
+/// file also records its panics there (`ah_logging::install_panic_hook`).
+fn init_tracing(destination: LogDestination) -> Option<ah_logging::LoggingGuard> {
+    let env_filter = log_filter(&destination, std::env::var("RUST_LOG").ok().as_deref());
 
     match destination {
         LogDestination::File(path) => {
@@ -2270,7 +2291,10 @@ fn init_tracing(destination: LogDestination) -> Option<ah_logging::LoggingGuard>
                 &path,
                 ah_logging::FileLoggingConfig::default(),
             ) {
-                Ok(guard) => Some(guard),
+                Ok(guard) => {
+                    ah_logging::install_panic_hook();
+                    Some(guard)
+                }
                 Err(error) => {
                     use std::io::Write as _;
                     let _ = writeln!(
@@ -3904,6 +3928,11 @@ async fn run_raw_tls_mitm_launch(
     // it. On Linux the agent runs as this process's stand-in: termination
     // signals are passed on, the agent dies with this process, and the exit
     // code is the agent's (`ah_proc_contain::forward_signals`).
+    // The agent draws on the terminal this process shares with it: while it
+    // runs, nothing of this process's goes to stderr (its log is a file,
+    // `LogDestination`; ah-logging's own notices and a panic's message wait).
+    let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
+    spawn_test_panic_trigger();
     #[cfg(target_os = "linux")]
     let exit_code = {
         let mut agent = child.into_std();
@@ -3916,6 +3945,7 @@ async fn run_raw_tls_mitm_launch(
     };
     #[cfg(not(target_os = "linux"))]
     let exit_code = child.status().await?.code().unwrap_or(128);
+    drop(stderr_reservation);
     // Graceful shutdown sequence:
     //
     // 1. Stop the accept loop so no new connection can enter the tracker.
@@ -3995,6 +4025,26 @@ async fn run_raw_tls_mitm_launch(
     }
 
     Ok(exit_code)
+}
+
+/// Test hook: with `AH_LLM_API_PROXY_TEST_PANIC_TRIGGER` naming a file, a
+/// thread of this process panics once that file appears, so a test can make
+/// the wrapper panic while the agent runs
+/// (`capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal`
+/// in `ah-cli`). Unset, as in every real launch, it does nothing.
+fn spawn_test_panic_trigger() {
+    let Some(trigger) = std::env::var_os("AH_LLM_API_PROXY_TEST_PANIC_TRIGGER") else {
+        return;
+    };
+    let trigger = PathBuf::from(trigger);
+    let _ = std::thread::Builder::new()
+        .name("test-panic-trigger".to_string())
+        .spawn(move || {
+            while !trigger.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("injected capture-wrapper panic (AH_LLM_API_PROXY_TEST_PANIC_TRIGGER)");
+        });
 }
 
 fn expand_child_env_templates(
@@ -12236,6 +12286,27 @@ timeline:
     /// `serve-remote` requires its listener options, and `serve-remote
     /// rotate-ca` needs only the state directory and public names (and
     /// refuses listener options).
+    /// A launch that logs to a file uses the wrapper's own filter, whatever
+    /// `RUST_LOG` it inherited (under a recorder, `error`); a log on stdout or
+    /// stderr follows `RUST_LOG`.
+    #[test]
+    fn the_file_log_filter_ignores_an_inherited_rust_log() {
+        use super::{LogDestination, log_filter};
+        let file = LogDestination::File(PathBuf::from("/var/log/ah/session.log"));
+        let to_file = log_filter(&file, Some("error")).to_string();
+        assert!(to_file.contains("llm_api_proxy=debug"), "{to_file}");
+        assert!(
+            !to_file.split(',').any(|directive| directive == "error"),
+            "{to_file}"
+        );
+        for terminal in [LogDestination::Stdout, LogDestination::Stderr] {
+            let filter = log_filter(&terminal, Some("error")).to_string();
+            assert!(!filter.contains("llm_api_proxy=debug"), "{filter}");
+            let unset = log_filter(&terminal, None).to_string();
+            assert!(unset.contains("llm_api_proxy=debug"), "{unset}");
+        }
+    }
+
     #[test]
     fn credential_bearing_log_targets_parse() {
         for directive in super::CREDENTIAL_BEARING_LOG_TARGETS {

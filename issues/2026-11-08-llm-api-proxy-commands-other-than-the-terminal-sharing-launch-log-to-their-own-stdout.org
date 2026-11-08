@@ -1,0 +1,42 @@
+#+TITLE: llm-api-proxy commands other than the terminal-sharing launch log to their own stdout and ignore AH_LOG_FILE
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor @ de0480c6a3 (origin/agents, the capture wrapper's log fix)
+  :area: crates/llm-api-proxy/src/main.rs (LogDestination, init_tracing)
+  :END:
+
+* Observed
+
+  Since the fix for
+  issues/2026-11-07-the-capture-wrappers-log-is-printed-into-the-agents-terminal.org,
+  only =llm-api-proxy raw-tls-mitm-launch --inherit-child-stdio= (local or
+  device relay) logs to a file: =AH_LOG_FILE= when set, else the standard
+  =llm-api-proxy.log=. Every other command (=proxy=, =raw-tls-mitm=,
+  =serve-remote=, =raw-tls-mitm-launch= without =--inherit-child-stdio=, the
+  account-cache simulator, ...) still logs to its own stdout (the relay
+  without inherited stdio to stderr) and ignores =AH_LOG_FILE=, unlike =ah=,
+  whose =CliLoggingArgs= logs to a file whenever =AH_LOG_FILE= is set. A
+  caller that starts one of them with =AH_LOG_FILE= set gets no file log, and
+  the proxy has no =--log-file= / =--log-dir= / =--log-level= of the CLI
+  policy in specs/Logging-Guidelines.md § Command-Line Interface Policy.
+
+  The file logs it does write keep ANSI colour codes in the plaintext records
+  (the =fmt= layer's default), as =ah='s own file logs do; this is kept for
+  consistency and is noted here so that a change to it covers both.
+
+* Expected
+
+  specs/Logging-Guidelines.md § Command-Line Interface Policy: binaries take
+  =--log-file= / =--log-dir= and log to a file when given one, and honour
+  =AH_LOG_FILE= across =exec= boundaries.
+
+* Suggested direction
+
+  Give =llm-api-proxy= the =CliLoggingArgs= flags and let =AH_LOG_FILE= select
+  a file for every command, keeping stdout for commands whose operator reads
+  it (=serve-remote=, =proxy= run by hand) unless a file is named. Decide the
+  ANSI question for =ah= and the proxy together (=with_ansi(false)= on file
+  layers in =ah_logging::init_with_filter_and_writer=).

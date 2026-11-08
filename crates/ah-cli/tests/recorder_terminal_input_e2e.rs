@@ -56,10 +56,11 @@
 //!   `--no-viewer` the recorder mirrors the agent's output to the pane, and
 //!   a stand-in's leave from the alternate screen redraws the main screen
 //!   there (HL19), so its sign-in interstitial is not left on the pane.
-//! * `capture_wrapper_logs_reach_the_log_file_not_the_agents_terminal`: the
-//!   capture wrapper, which shares the agent's terminal, logs to a file, and
-//!   notification clients that disconnect leave nothing on the pane and no
-//!   `ERROR` in the log (`specs/LLM-Request-Capture.md` § "The wrapper's own
+//! * `capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal`:
+//!   the capture wrapper, which shares the agent's terminal, logs to a file at
+//!   its own filter; notification clients that disconnect and a panic of the
+//!   wrapper leave nothing on the pane, the disconnect is a `DEBUG` record and
+//!   the panic is in the log (`specs/LLM-Request-Capture.md` § "The wrapper's own
 //!   log").
 //! * `recorder_mirrors_the_agents_cursor`: the pane's cursor is the agent's
 //!   (position, visibility, shape), the command palette owns it while open,
@@ -987,17 +988,19 @@ fn log_files_under(dir: &Path) -> Vec<(PathBuf, String)> {
 ///
 /// The launch is the `--ah-lite` composition in a private tmux pane. Notification
 /// clients connect to the wrapper's socket and close at once, so the wrapper's
-/// greeting goes to a closed peer (`EPIPE`). The wrapper, whose stdout is the
-/// agent's terminal, logs to a file under the test's own data directory;
-/// nothing of its log is on the pane, and no log file has the disconnect as an
-/// `ERROR` (at the recorder's `RUST_LOG=error` the `DEBUG` record is filtered
-/// out; with no `RUST_LOG` it must be in the file).
+/// greeting goes to a closed peer (`EPIPE`); then a thread of the wrapper
+/// panics (the test hook `AH_LLM_API_PROXY_TEST_PANIC_TRIGGER`). The wrapper,
+/// whose stdout is the agent's terminal, logs to a file under the test's own
+/// data directory, at its own filter whatever `RUST_LOG` it inherited: the
+/// file has the disconnect at `DEBUG` (not `ERROR`) and the panic, and the
+/// pane has neither.
 ///
 /// Stand-in, and why: the agent only has to report the socket's path and stay
 /// running; the wrapper, the recorder and `ah agent start` are the real ones.
+/// A real panic of the wrapper has no reliable trigger, hence the hook.
 #[test]
-fn capture_wrapper_logs_reach_the_log_file_not_the_agents_terminal() {
-    let name = "capture_wrapper_logs_reach_the_log_file_not_the_agents_terminal";
+fn capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal() {
+    let name = "capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal";
     if !tmux_available() {
         eprintln!("SKIP {name}: tmux is not installed");
         return;
@@ -1014,6 +1017,7 @@ fn capture_wrapper_logs_reach_the_log_file_not_the_agents_terminal() {
         .expect("chmod stand-in");
     let socket_report = world.root.path().join("socket-path");
     let done = world.root.path().join("log-leak-done");
+    let panic_trigger = world.root.path().join("panic-now");
     // The logs land under the test's own data directory, never the caller's.
     let data_home = world.root.path().join("xdg-data");
     let script = world.launch_script(
@@ -1024,6 +1028,10 @@ fn capture_wrapper_logs_reach_the_log_file_not_the_agents_terminal() {
             ("AH_CLAUDE_BINARY", agent.display().to_string()),
             ("LOG_LEAK_SOCKET", socket_report.display().to_string()),
             ("LOG_LEAK_DONE", done.display().to_string()),
+            (
+                "AH_LLM_API_PROXY_TEST_PANIC_TRIGGER",
+                panic_trigger.display().to_string(),
+            ),
             ("XDG_DATA_HOME", data_home.display().to_string()),
             (
                 "XDG_STATE_HOME",
@@ -1092,9 +1100,11 @@ fn capture_wrapper_logs_reach_the_log_file_not_the_agents_terminal() {
         stdout_target.display()
     ));
 
-    // Give the wrapper time to log the disconnects (its file writer is
-    // asynchronous) and the pane time to show anything it printed.
-    std::thread::sleep(Duration::from_secs(3));
+    // A thread of the wrapper panics while the agent runs.
+    std::fs::write(&panic_trigger, "").expect("trigger the wrapper's panic");
+    // Give the wrapper time to log the disconnects and the panic (its file
+    // writer is asynchronous) and the pane time to show anything it printed.
+    std::thread::sleep(Duration::from_secs(4));
     let screen = tmux.screen();
     log.line(format!("== the pane\n{screen}"));
     let log_files = log_files_under(world.root.path());
@@ -1110,64 +1120,80 @@ fn capture_wrapper_logs_reach_the_log_file_not_the_agents_terminal() {
                 .collect::<Vec<_>>()
         })
         .collect();
+    let panic_lines: Vec<String> = log_files
+        .iter()
+        .flat_map(|(path, text)| {
+            text.lines()
+                .filter(|line| line.contains("injected capture-wrapper panic"))
+                .map(|line| format!("{}: {line}", path.display()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
     for (path, text) in &log_files {
         log.line(format!("== {} ({} bytes)", path.display(), text.len()));
     }
+    log.line(format!("== panic records\n{}", panic_lines.join("\n")));
     log.line(format!(
         "== disconnect records\n{}",
         disconnect_lines.join("\n")
     ));
     std::fs::write(&done, "").expect("signal the stand-in");
 
-    assert!(
-        cmdline.contains("raw-tls-mitm-launch") && cmdline.contains("--inherit-child-stdio"),
-        "the stand-in runs under the capture wrapper, on its stdio; log: {}",
-        log.path.display()
-    );
-    assert!(
-        stdout_target.starts_with("/dev/pts"),
-        "the wrapper's stdout is the agent's terminal; log: {}",
-        log.path.display()
-    );
+    // Every failed expectation is reported at once.
+    let mut failures = Vec::new();
+    if !(cmdline.contains("raw-tls-mitm-launch") && cmdline.contains("--inherit-child-stdio")) {
+        failures.push("the stand-in runs under the capture wrapper, on its stdio".to_string());
+    }
+    if !stdout_target.starts_with("/dev/pts") {
+        failures.push("the wrapper's stdout is the agent's terminal".to_string());
+    }
     for leaked in [
         "llm_api_proxy",
         "Broken pipe",
         "notification client",
+        "panicked",
+        "injected capture-wrapper panic",
         " ERROR ",
         " INFO ",
         " DEBUG ",
     ] {
-        assert!(
-            !screen.contains(leaked),
-            "the wrapper's log ({leaked:?}) is on the agent's terminal; screen:\n{screen}\nlog: {}",
-            log.path.display()
-        );
+        if screen.contains(leaked) {
+            failures.push(format!(
+                "the wrapper's {leaked:?} is on the agent's terminal"
+            ));
+        }
     }
     // Its log is a file of the test's own data directory: the writer holds
     // that file's rotation lock.
+    if !descriptors.iter().any(|target| {
+        target.starts_with(world.root.path()) && target.to_string_lossy().ends_with(".log.lock")
+    }) {
+        failures.push("the wrapper logs to a file under the test's data directory".to_string());
+    }
+    // The recorder pins its child's `RUST_LOG` to `error`
+    // (`ah_recorder::pty::apply_recorded_child_logging_defaults`), for the
+    // terminal; the wrapper inherits it and, logging to a file, ignores it.
+    if rust_log.as_deref() != Some("error") {
+        failures.push(format!(
+            "the wrapper inherits the recorder's RUST_LOG=error, got {rust_log:?}"
+        ));
+    }
+    if disconnect_lines.iter().any(|line| line.contains("ERROR")) {
+        failures.push("a notification client's disconnect is logged as an error".to_string());
+    }
+    if !disconnect_lines.iter().any(|line| line.contains("DEBUG")) {
+        failures
+            .push("the log file records the notification client's disconnect at DEBUG".to_string());
+    }
+    if !panic_lines.iter().any(|line| line.contains("ERROR")) {
+        failures.push("the log file records the wrapper's panic".to_string());
+    }
     assert!(
-        descriptors.iter().any(|target| target.starts_with(world.root.path())
-            && target.to_string_lossy().ends_with(".log.lock")),
-        "the wrapper logs to a file under the test's data directory; log: {}",
+        failures.is_empty(),
+        "{}\nscreen:\n{screen}\nlog: {}",
+        failures.join("\n"),
         log.path.display()
     );
-    for line in &disconnect_lines {
-        assert!(
-            !line.contains("ERROR"),
-            "a notification client's disconnect is not an error: {line}"
-        );
-    }
-    // The recorder pins its child's `RUST_LOG` to `error` unless the launch
-    // names one (`ah_recorder::pty::apply_recorded_child_logging_defaults`), and
-    // the wrapper inherits it, so the DEBUG record of the disconnect is in the
-    // file only when the wrapper's filter lets it through.
-    if rust_log.is_none() {
-        assert!(
-            disconnect_lines.iter().any(|line| line.contains("DEBUG")),
-            "the log file records the notification client's disconnect at DEBUG; log: {}",
-            log.path.display()
-        );
-    }
     tmux.wait_for(&mut log, "the launch ends", |screen| {
         screen.contains("AH-EXITED")
     });

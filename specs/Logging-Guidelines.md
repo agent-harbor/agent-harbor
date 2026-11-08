@@ -148,10 +148,11 @@ Release builds abort on a panic. Two things follow, and both are rules:
   writes the record, and the hook waits at most 2 s for the
   record, so a log locked by a stopped process does not keep the panicking one
   from aborting. `ah` installs this hook at startup
-  (`ah_logging::record_panic`). The session-file audit worker replaces it on
-  purpose, because its panic messages may quote session records. Other
-  binaries that log to a file (the snapshots daemon, the test agents) do not
-  install it yet.
+  (`ah_logging::record_panic`), and so does the capture wrapper
+  `llm-api-proxy` when it logs to a file (`ah_logging::install_panic_hook`).
+  The session-file audit worker replaces it on purpose, because its panic
+  messages may quote session records. Other binaries that log to a file (the
+  snapshots daemon, the test agents) do not install it yet.
 - **A failed write to stdout or stderr is not a panic.** A viewer's stderr is
   the terminal it runs in, which may be gone (a closed tmux pane, where every
   write fails with `EIO`), and `println!` and `eprintln!` panic on a failed
@@ -160,6 +161,23 @@ Release builds abort on a panic. Two things follow, and both are rules:
   ignores the error, after logging what it says. The one exception is the
   broken-pipe convention for stdout, which `ah` keeps: a closed stdout pipe
   ends the process as `SIGPIPE` would.
+
+## A terminal another program draws on
+
+A process whose stdio is a terminal another program draws on writes nothing
+there while that program runs. The capture wrapper
+(`llm-api-proxy raw-tls-mitm-launch --inherit-child-stdio`) shares the agent's
+terminal, on which the agent's TUI is drawn: it logs to a file, and from the
+agent's start to its exit it holds `ah_logging::reserve_stderr()`. While a
+reservation is held, ah-logging's own stderr notices (an omitted oversized
+record, a failed write, dropped records) are kept, at most 64 and then
+counted, and written in order when the last reservation ends; the panic hook
+of `ah_logging::install_panic_hook` records the panic in the log file and keeps
+a one-line notice naming the thread, the location and the log file in place
+of the standard library's message. When the panic ends the process (release
+builds abort, see [Panics](#panics)), the reservation never ends: the hook
+writes the kept notices and its own at once, before the abort
+([LLM-Request-Capture.md § The wrapper's own log](LLM-Request-Capture.md#the-wrappers-own-log)).
 
 ## Default Log Levels
 
@@ -386,10 +404,13 @@ File-backed logging is bounded and private by default:
 - Cooperating Agent Harbor processes serialize writes and rotation for a shared
   log path.
 - A bounded asynchronous queue keeps application threads nonblocking. Queue
-  overflow drops are counted and reported on stderr when the guard shuts down.
+  overflow drops are counted and reported on stderr when the guard shuts down
+  (kept until a stderr reservation ends, see
+  [A terminal another program draws on](#a-terminal-another-program-draws-on)).
 - A single formatted event larger than the file limit is omitted instead of
   being split across rotations. The writer emits a bounded format-valid marker
-  when one fits and reports the omission on stderr.
+  when one fits and reports the omission on stderr (kept until a stderr
+  reservation ends).
 
 Symlinked log directory scenarios:
 
