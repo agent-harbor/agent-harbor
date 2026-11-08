@@ -75,6 +75,20 @@ zellij --session "ah-${TASK_ID}" run -- ah tui --follow "${TASK_ID}"
 
 Use `--cwd` and `--direction` as needed; floating panes are available but optional for this integration.
 
+## Replacing a Pane's Process (Respawn)
+
+Zellij has no primitive for it, so `respawn_pane` reports `NotAvailable`.
+`zellij action` can open and close panes but cannot start a new process in
+an existing pane. A command pane opened with `zellij run` that has exited
+offers to run its command again, but only when someone presses Enter in it;
+nothing outside the pane can trigger that. Closing the pane and opening a
+new one would change its id, its position and the layout, which a respawn
+must keep. A crashed viewer in a Zellij pane is therefore not reopened in
+place
+([Live-Upgrades.md § Restart in place](../Live-Upgrades.md#restart-in-place)).
+Viewer upgrades do not depend on this: they replace the viewer's process
+with `execve` in every backend.
+
 ## Scripting Interactive Answers (Send Keys)
 
 - `zellij action write-chars <CHARS>` sends a UTF-8 string to the focused pane.

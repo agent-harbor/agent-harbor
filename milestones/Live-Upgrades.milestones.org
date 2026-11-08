@@ -213,7 +213,7 @@
 
 ** LU-M4: Viewers upgrade in place behind an "upgrading" placeholder
    :PROPERTIES:
-   :status: in_progress
+   :status: completed
    :implementer: worker session lu-cursor-m4 (fleet, launched by agent-upgrades)
    :reviewer: a separate adversarial reviewer session
    :parallel: yes, after LU-M3
@@ -224,8 +224,18 @@
    LU-M4 (§ Trigger, § Restart in place step 2, § Running an older build;
    each marked "Amended in LU-M4").
 
+   Completed 2026-11-08 by 79b91fe4bc (on =agents= through 8ae76995d5).
+   Three items wait on later milestones and move to them:
+   =ViewerUpgradeRequested= to LU-M7 (its sender is step (2) of
+   =ah upgrade apply=), and the wait while the session reports
+   =RunnerReplacing= and the agent rollback to LU-M6 (the message and the
+   agent hand-over are LU-M6's). Not done anywhere yet: reopening a crashed
+   viewer in a new window on a backend without a respawn primitive, and the
+   native multiplexer's production wiring (no production path puts a viewer
+   in a native pane).
+
 *** Deliverables
-    - [-] Trigger (activation pointer, =ViewerUpgradeRequested=), the
+    - [X] Trigger (activation pointer, =ViewerUpgradeRequested=), the
       placeholder, the restart state file, =execve= of the new build, and
       the fallback to the previous build.
       - [X] The activation-pointer trigger (=current.json=, else the stable
@@ -240,17 +250,17 @@
         to the daemon's WebSocket for its whole life when it started before
         the runner served the socket, and then could neither repaint from
         the runner nor upgrade.
-      - [ ] =ViewerUpgradeRequested=: viewers have no daemon control
-        connection, and its sender is =ah upgrade apply= step (2) (LU-M7).
+      - Moved to LU-M7: =ViewerUpgradeRequested=. Viewers have no daemon
+        control connection, and its sender is =ah upgrade apply= step (2).
         The pointer trigger already moves every viewer after an activation.
-    - [-] The =--check-viewer= pre-flight before the =execve=, and the wait
+    - [X] The =--check-viewer= pre-flight before the =execve=, and the wait
       while the session reports =RunnerReplacing=.
       - [X] =--check-viewer= (follows the session as a plain follower,
         answers =ready=, 10 s budget, killed when it runs out).
-      - [ ] The wait while the session reports =RunnerReplacing=: the
-        message does not exist yet (LU-M6 adds it). Verified there by
-        =viewer_and_agent_upgrade_at_once=.
-    - [-] Running an older build outside the newer session (§ Running an
+      - Moved to LU-M6: the wait while the session reports
+        =RunnerReplacing=. The message does not exist yet (LU-M6 adds it).
+        Verified there by =viewer_and_agent_upgrade_at_once=.
+    - [X] Running an older build outside the newer session (§ Running an
       older build).
       - [X] The one variable list (=ah_core::session_shim_environment=),
         applied to the auto-spawned daemon, every activation hand-over (the
@@ -259,8 +269,8 @@
       - [X] The viewer's move to another build (a rollback of the pointer
         included), its check, and a respawn into the build a crashed viewer
         ran (=rollback_launch_has_no_shim_environment=).
-      - [ ] The agent rollback (LU-M6).
-    - [-] A respawn operation on the =Multiplexer= trait, used for crashed
+      - Moved to LU-M6: the agent rollback.
+    - [X] A respawn operation on the =Multiplexer= trait, used for crashed
       viewers only (upgrades stay on =execve=): tmux =respawn-pane -k=,
       kill-then-spawn in the same =AhPane=, and zellij, screen, WezTerm and
       kitty wherever their control interface allows, each backend's spec
@@ -277,8 +287,11 @@
         multiplexer asks the pane's =ExitPolicy=. Respawn only when the spec
         is still there (a clean exit disarms), the session's socket is
         served, and fewer than 3 respawns in 60 s.
-      - [ ] zellij, screen, WezTerm and kitty: each backend's spec records
-        its primitive or why it has none.
+      - [X] zellij, screen, WezTerm and kitty: none has a primitive (each
+        can keep a dead pane but cannot start a process in it from outside),
+        so =respawn_pane= stays =NotAvailable= there; each backend's spec
+        records why (=specs/Terminal-Multiplexers/*.md= § Replacing a Pane's
+        Process).
 
 *** Verification
     - test_name: viewer_upgrade_in_place_tmux
@@ -309,6 +322,20 @@
       file: crates/ah-cli/tests/live_upgrades_m4.rs
       description: A viewer inside a session moved to an older build runs it, and its check, with none of the session's command-trace variables.
       status: passing (2026-11-08, nixos-ci-bare-002, with the 15 live_upgrades_m3 tests and the unit tests)
+
+*** Review findings left open (LU-M4)
+    - =ah session viewer-exited= and the respawned viewer start with the
+      tmux server's environment, and apply the respawn spec's environment
+      only afterwards.
+    - =TmuxMultiplexer::for_current_client= names the server by
+      =-L <socket basename>=, wrong for a server started with =-S= outside
+      tmux's socket directory.
+    - The non-systemd detached runner still inherits
+      =AH_VIEWER_RESPAWN_SPEC=.
+    - No end-to-end test of the Close path (remain set by arming, then
+      =kill-pane=) or of the give-up after 3 respawns in 60 s.
+    - A respawn spec can be left in the run directory after its pane is
+      killed from outside.
 
 *** Hand-off to the LU-M4 session (written 2026-11-07 by lu-m3)
     - Design: =specs/Live-Upgrades-M4-Design.md= (proposal for review by
@@ -487,6 +514,10 @@
       (workspace, sandbox, mounts, account), initial-prompt stripping, the
       socket and =.ahr= hand-over by generation, =version_transition= events
       and epochs, and automatic rollback (OD-11).
+    - [ ] From LU-M4: viewers wait while the session reports
+      =RunnerReplacing= before they upgrade (=viewer_and_agent_upgrade_at_once=),
+      and the agent rollback starts the older agent outside the newer
+      session's command-trace environment (§ Running an older build).
     - [ ] The restart binary rule for every cause, and live references (Nix
       GC roots) for recorded agent executables.
     - [ ] AntiGravity resume argv (today restored by prompt replay).
@@ -573,6 +604,9 @@
         judges them, and a change of either registers it again; the hub
         stores them and lists them while the session runs, judging nothing
         itself (§ Display; REST-Service/API.md =PUT /api/v1/sessions/{id}/direct=).
+      - [ ] From LU-M4: =ViewerUpgradeRequested=, sent by step (2) of
+        =apply= and acted on by every viewer (today viewers follow the
+        activation pointer only).
       - [ ] Steps (2) and (3) of =apply=, =--policy=, the agent forms, and the
         agent upgrade states in the column (the ones a policy acting gives).
     - [ ] dotfiles: the per-user activation on =home-switch= (once the pin has
