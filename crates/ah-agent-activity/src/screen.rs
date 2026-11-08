@@ -69,12 +69,22 @@ pub fn classify_screen(
     if idle { Ui::IdlePrompt } else { Ui::Unknown }
 }
 
+/// How many non-blank rows may sit below the input line. The measured idle
+/// screens have two (a rule and a status line, or the footer), and the stale
+/// echo of a submitted message (`❯ say hi`) that a dialog leaves above itself
+/// has nine or more rows of dialog below it (Claude Code's and codex's
+/// permission boxes, `tests/fixtures/dialogs/`). A multi-line draft pushes the
+/// real prompt past this too, which reads as unknown: the safe side.
+const MAX_ROWS_BELOW_PROMPT: usize = 4;
+
 /// The index of the last row that is an input line: starts with the prompt
 /// (inside a `│` box when `boxed`), at a word boundary (the model drops the
 /// blank cells after an empty prompt, so `❯` alone is one), and is not a
 /// numbered menu option that uses the glyph as its cursor (`❯ 1. Yes`).
 /// `Some` only if that last candidate is itself an input line, since a later
-/// pointer row (a picker) decides against an earlier composer.
+/// pointer row (a picker) decides against an earlier composer, and only if it
+/// is near the bottom of the screen ([`MAX_ROWS_BELOW_PROMPT`]): a dialog that
+/// hides the composer leaves the old echo as the last matching row.
 fn last_prompt_row(rows: &[&str], prompt: &str, boxed: bool) -> Option<usize> {
     let bare = prompt.trim_end();
     let candidate = |row: &str| -> Option<bool> {
@@ -93,7 +103,10 @@ fn last_prompt_row(rows: &[&str], prompt: &str, boxed: bool) -> Option<usize> {
         Some(!(digits > 0 && (rest[digits..].starts_with('.') || rest[digits..].starts_with(')'))))
     };
     let index = rows.iter().rposition(|row| candidate(row).is_some())?;
-    candidate(rows[index]).filter(|input| *input).map(|_| index)
+    let below = rows[index + 1..].iter().filter(|row| !row.trim().is_empty()).count();
+    candidate(rows[index])
+        .filter(|input| *input && below <= MAX_ROWS_BELOW_PROMPT)
+        .map(|_| index)
 }
 
 /// Whether a row is a full-width horizontal rule (starts at the first column).

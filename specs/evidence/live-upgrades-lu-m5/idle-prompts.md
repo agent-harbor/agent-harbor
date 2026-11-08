@@ -61,8 +61,10 @@ names the mock binary; `LAB_ROOT` the scratch directory).
   grok's boxed and opencode's bar block drafts are reported unreadable, which
   is the safe side.
 - agy's first-run onboarding (theme, terms) are dialogs without the prompt.
-- Permission and question dialogs raised by the agent were not driven here
-  (the one-turn scenario has no tool call); the recorder's recognizer covers the
-  agents it knows.
+- Permission and question dialogs raised by the agent were driven on
+  2026-11-09: see the milestone item "Negative screens" and
+  `crates/ah-agent-activity/tests/fixtures/dialogs/`. A dialog that hides the
+  composer leaves the echo of the submitted message as the last prompt-like
+  row, so the input row must have at most four non-blank rows below it.
 - amp stays unmeasured: its mock thread wire is missing
   (`issues/2026-11-08-the-scenario-mock-keeps-no-amp-threads-so-amp-resume-cannot-be-measured.org`).
