@@ -10,9 +10,9 @@
 //! text and never leaves its own file (OD-4).
 
 use crate::capture::{AgentIdentity, CaptureInput, RestartCapture, RestartCause};
-use crate::checkpoint_publisher::HEARTBEAT_MS;
+use crate::capture::{redact_item, redact_text};
 use crate::declaration::LiveUpgradeDeclaration;
-use crate::record::ActivityRecord;
+use crate::record::{ActivityRecord, Draft, Observed, Ui};
 use crate::tracker::{ActivityTracker, Observability};
 
 /// The event a runner writes for each snapshot: its name, and the record as JSON.
@@ -22,9 +22,36 @@ pub const CAPTURE_EVENT: &str = "session.restart.capture";
 /// The event a runner writes when an agent's report disagrees with the signals.
 pub const DISCREPANCY_EVENT: &str = "session.activity.discrepancy";
 
-/// The record as JSON, without the draft.
+/// The record as JSON, without the draft and redacted: the snapshot is a
+/// durable event in the session's stream, so a command, a queued prompt or a
+/// menu title that holds a secret never reaches it as typed (Live-Upgrades.md
+/// § The restart capture, Redaction). A recovery redacts again, which changes
+/// nothing already redacted.
 pub fn snapshot_json(record: &ActivityRecord) -> String {
-    serde_json::to_string(record).expect("an activity record serializes")
+    serde_json::to_string(&redacted(record)).expect("an activity record serializes")
+}
+
+fn redacted(record: &ActivityRecord) -> ActivityRecord {
+    let class = |field: &Observed| match field {
+        Observed::Known(items) => Observed::Known(items.iter().map(redact_item).collect()),
+        Observed::Unobservable => Observed::Unobservable,
+    };
+    ActivityRecord {
+        turn: record.turn,
+        tool_executions: class(&record.tool_executions),
+        sub_agents: class(&record.sub_agents),
+        watchers: class(&record.watchers),
+        background: class(&record.background),
+        schedules: class(&record.schedules),
+        ui: match &record.ui {
+            Ui::Menu(title) => Ui::Menu(redact_text(title)),
+            Ui::Dialog(title) => Ui::Dialog(redact_text(title)),
+            other => other.clone(),
+        },
+        queued_input: class(&record.queued_input),
+        // The draft never leaves its own file.
+        draft: Draft::Empty,
+    }
 }
 
 /// The record a snapshot holds.
@@ -78,9 +105,14 @@ pub fn recovery_capture(
     )
 }
 
+/// How often an unchanged snapshot is repeated: each one is a durable event in
+/// the session's stream, so the age a recovery reports for the last snapshot is
+/// true only to within this (five minutes).
+pub const SNAPSHOT_HEARTBEAT_MS: u64 = 5 * 60 * 1_000;
+
 /// Decides when a runner writes its activity snapshot (`session.activity.record`):
-/// when the record changed, and again every [`HEARTBEAT_MS`] while it has not,
-/// so the age a recovery reports for the last snapshot is true.
+/// when the record changed, and again every [`SNAPSHOT_HEARTBEAT_MS`] while it
+/// has not.
 #[derive(Clone, Debug, Default)]
 pub struct SnapshotPublisher {
     /// The last snapshot written and when.
@@ -96,7 +128,7 @@ impl SnapshotPublisher {
     pub fn observe(&mut self, tracker: &ActivityTracker, now_ms: u64) -> Option<String> {
         let json = snapshot_json(tracker.record());
         if let Some((last, at)) = &self.last {
-            if *last == json && now_ms.saturating_sub(*at) < HEARTBEAT_MS {
+            if *last == json && now_ms.saturating_sub(*at) < SNAPSHOT_HEARTBEAT_MS {
                 return None;
             }
         }

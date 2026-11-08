@@ -40,10 +40,19 @@ impl ExecutableIdentity {
             .modified()?
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
+        // The change time is the part an installer cannot set: a tarball
+        // normalises modification times, and a filesystem reuses an inode at
+        // once, but replacing the file moves its change time.
         #[cfg(unix)]
         let file_id = {
             use std::os::unix::fs::MetadataExt;
-            format!("{}:{}", metadata.dev(), metadata.ino())
+            format!(
+                "{}:{}:{}.{}",
+                metadata.dev(),
+                metadata.ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec()
+            )
         };
         #[cfg(not(unix))]
         let file_id = String::from("-");
@@ -122,31 +131,40 @@ pub fn run_version(
     }
     let mut child = command.spawn().map_err(VersionError::Start)?;
     let stdout = child.stdout.take();
-    let reader = std::thread::spawn(move || {
-        let mut text = String::new();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    // The reader ends when every holder of the pipe has. It is not joined: a
+    // descendant that left the process group could hold the pipe for good.
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
         if let Some(stdout) = stdout {
-            let _ = stdout.take(MAX_VERSION_OUTPUT).read_to_string(&mut text);
+            let _ = stdout.take(MAX_VERSION_OUTPUT).read_to_end(&mut bytes);
         }
-        text
+        let _ = sender.send(String::from_utf8_lossy(&bytes).into_owned());
     });
 
     let started = Instant::now();
     let status = loop {
-        match child.try_wait().map_err(VersionError::Start)? {
-            Some(status) => break status,
-            None if started.elapsed() >= timeout => {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() >= timeout => {
                 end_group(&mut child);
-                let _ = reader.join();
                 return Err(VersionError::TimedOut(timeout));
             }
-            None => std::thread::sleep(Duration::from_millis(20)),
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
+                end_group(&mut child);
+                return Err(VersionError::Start(error));
+            }
         }
     };
-    let output = reader.join().unwrap_or_default();
+    // Whatever the executable left running is ended with it, so a "successful"
+    // run leaks nothing, and the pipe closes for the reader.
+    signal_group(child.id());
+    let output = receiver.recv_timeout(DRAIN_GRACE).unwrap_or_default();
     if !status.success() {
         return Err(VersionError::Exited(status.code()));
     }
-    if output.contains(expected) {
+    if mentions_version(&output, expected) {
         Ok(output)
     } else {
         Err(VersionError::WrongVersion {
@@ -156,31 +174,97 @@ pub fn run_version(
     }
 }
 
-/// Ends the child and everything it started in its process group.
-fn end_group(child: &mut std::process::Child) {
-    #[cfg(unix)]
-    if let Ok(pid) = i32::try_from(child.id()) {
-        // SAFETY: `kill(2)` with a negative pid signals the process group the
-        // probe created for this child with `process_group(0)`; the child is
-        // ours and has not been reaped yet, so the group cannot be a reused id.
-        unsafe {
-            libc::kill(-pid, libc::SIGKILL);
-        }
+/// How long the output is waited for after the executable exited and its
+/// group was ended.
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+
+/// Whether `output` names `expected` as a whole version: not inside a longer
+/// one (`2.1.4` is not in `12.1.40`, `2.1.40` or `2.1.4-beta`), allowing a `v`
+/// before it and sentence punctuation after it. An empty `expected` names
+/// nothing.
+fn mentions_version(output: &str, expected: &str) -> bool {
+    !expected.is_empty()
+        && output.match_indices(expected).any(|(start, _)| {
+            starts_a_version(&output[..start]) && ends_a_version(&output[start + expected.len()..])
+        })
+}
+
+/// Whether text ending in `before` leaves a version free to start here.
+fn starts_a_version(before: &str) -> bool {
+    let mut previous = before.chars().rev();
+    match previous.next() {
+        None => true,
+        // `v1.19.4`, but not the end of a word such as `dev1.19.4`.
+        Some('v' | 'V') => previous.next().is_none_or(|c| !c.is_ascii_alphanumeric()),
+        Some(c) => !(c.is_ascii_alphanumeric() || c == '.'),
     }
+}
+
+/// Whether text starting with `after` leaves a version free to end here.
+fn ends_a_version(after: &str) -> bool {
+    let mut next = after.chars();
+    match next.next() {
+        None => true,
+        Some(c) if c.is_ascii_alphanumeric() => false,
+        // `2.1.40` and `2.1.4.1` go on; a full stop closing a sentence does not.
+        Some('.') => !next.next().is_some_and(|c| c.is_ascii_digit()),
+        // `2.1.4-beta` is another version.
+        Some('-') => !next.next().is_some_and(|c| c.is_ascii_alphanumeric()),
+        Some(_) => true,
+    }
+}
+
+/// Ends the child and everything it started in its process group, and reaps it.
+fn end_group(child: &mut std::process::Child) {
+    signal_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Sends SIGKILL to the process group the probe created for the child with
+/// `process_group(0)` (its group id is the child's pid).
+///
+/// The group is signalled right after the child was started, or just after it
+/// was reaped: the kernel does not give a pid to a new process while a process
+/// group of that id has members, and a group with none is a harmless `ESRCH`.
+fn signal_group(pid: u32) {
+    #[cfg(unix)]
+    if let Ok(pid) = i32::try_from(pid) {
+        if pid > 1 {
+            // SAFETY: `kill(2)` with a negative pid signals a process group;
+            // this one is the group the probe made for its own child.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
 }
 
 /// A scratch home removed when dropped.
 struct ScratchHome(PathBuf);
 
 impl ScratchHome {
+    /// Creates the directory, owner-only, and fails if the name is taken, so a
+    /// directory (or a link) someone else planted is never used.
     fn create() -> io::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |since| since.as_nanos());
-        let path = std::env::temp_dir().join(format!("probe-home-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&path)?;
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "probe-home-{}-{nanos}-{serial}",
+            std::process::id()
+        ));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&path)?;
         Ok(Self(path))
     }
 
@@ -253,19 +337,31 @@ impl<D: ScenarioDriver> ProbeRunner for ExecutableProbeRunner<D> {
         declaration: &LiveUpgradeDeclaration,
         version: &str,
     ) -> Result<ProbeObservation, ProbeUnavailable> {
-        if run_version(executable, version, self.version_timeout).is_err() {
-            // The first check failed: the rest is not exercised, and
-            // `evaluate` names this one.
-            return Ok(ProbeObservation {
-                version_answers: false,
-                turn_end_fired: false,
-                tool_is_relay_child: false,
-                sub_agent_reported: None,
-                background_seen: false,
-                watcher_seen: false,
-                quit_exits: false,
-                resume_restores_history: false,
-            });
+        match run_version(executable, version, self.version_timeout) {
+            Ok(_) => {}
+            // The host could not start it (no scratch space, no process slot, a
+            // file that is not there yet): that says nothing about the
+            // executable, so it is not a verdict and is not cached.
+            Err(VersionError::Start(error)) => {
+                return Err(ProbeUnavailable {
+                    check: ProbeCheck::VersionAnswers,
+                    reason: format!("could not run `--version`: {error}"),
+                });
+            }
+            // It started and did not answer correctly or in time: the first
+            // check failed, the rest is not exercised, and `evaluate` names it.
+            Err(_) => {
+                return Ok(ProbeObservation {
+                    version_answers: false,
+                    turn_end_fired: false,
+                    tool_is_relay_child: false,
+                    sub_agent_reported: None,
+                    background_seen: false,
+                    watcher_seen: false,
+                    quit_exits: false,
+                    resume_restores_history: false,
+                });
+            }
         }
         let driver = self.driver.as_ref().ok_or_else(|| ProbeUnavailable {
             check: ProbeCheck::ScenarioRun,
@@ -285,33 +381,34 @@ impl<D: ScenarioDriver> ProbeRunner for ExecutableProbeRunner<D> {
     }
 }
 
-/// The host's probe results, one JSON file keyed by executable identity. A file
-/// that cannot be read is an empty store, and every write replaces the file
-/// whole (written beside it, then renamed), so a crash never leaves half a
-/// result. Results are the host's own: the file is 0600 on Unix.
+/// The host's probe results, one JSON file keyed by identity. A file that
+/// cannot be read is an empty store. A write re-reads the file and adds to it, so
+/// two processes keep each other's results (a result recorded twice is the same
+/// result), and replaces it whole (written beside it, owner-only, then renamed),
+/// so a crash never leaves half a file. Entries this build does not understand
+/// (a newer build wrote them) are kept as they are.
 #[derive(Debug)]
 pub struct ProbeStore {
     path: PathBuf,
-    results: BTreeMap<String, String>,
+    results: BTreeMap<String, serde_json::Value>,
 }
 
 impl ProbeStore {
     /// The store in `path`; empty if it does not exist or does not parse.
     pub fn open(path: &Path) -> Self {
-        let results = std::fs::read_to_string(path)
-            .ok()
-            .and_then(|text| serde_json::from_str(&text).ok())
-            .unwrap_or_default();
         Self {
             path: path.to_path_buf(),
-            results,
+            results: read_results(path),
         }
     }
 
     /// The recorded outcome for `identity`. An answer this build does not
-    /// know (a newer one wrote it) is not one.
+    /// know is not one.
     pub fn get(&self, identity: &str) -> Option<ProbeOutcome> {
-        self.results.get(identity).and_then(|text| parse_outcome(text))
+        self.results
+            .get(identity)
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_outcome)
     }
 
     /// Records `outcome`. Only a verdict is recorded: an unavailable probe is
@@ -320,23 +417,39 @@ impl ProbeStore {
         let Some(text) = outcome_text(outcome) else {
             return;
         };
-        self.results.insert(identity.to_string(), text);
+        // Add to what another process may have written since this one opened.
+        let mut merged = read_results(&self.path);
+        merged.insert(identity.to_string(), serde_json::Value::String(text));
+        self.results = merged;
         // This crate has no logger, and a store that cannot be written only
         // loses its cache: the result is still returned to the caller.
         let _ = self.write();
     }
 
     fn write(&self) -> io::Result<()> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         if let Some(parent) = self.path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let temporary = self.path.with_extension("json.tmp");
+        let serial = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut name = self.path.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".{}-{serial}.tmp", std::process::id()));
+        let temporary = self.path.with_file_name(name);
         write_private(
             &temporary,
             serde_json::to_string_pretty(&self.results)?.as_bytes(),
         )?;
-        std::fs::rename(&temporary, &self.path)
+        std::fs::rename(&temporary, &self.path).inspect_err(|_| {
+            let _ = std::fs::remove_file(&temporary);
+        })
     }
+}
+
+fn read_results(path: &Path) -> BTreeMap<String, serde_json::Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
 }
 
 fn outcome_text(outcome: &ProbeOutcome) -> Option<String> {
@@ -365,14 +478,13 @@ fn parse_outcome(text: &str) -> Option<ProbeOutcome> {
 #[cfg(unix)]
 fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
+    // `create_new` (O_EXCL) never follows a link someone planted at this name.
     let mut file = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
         .open(path)?;
-    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     file.write_all(bytes)
 }
 

@@ -235,7 +235,7 @@ fn ui(ui: &Ui, observable: bool) -> Captured<UiCapture> {
     })
 }
 
-fn redact_item(item: &ActivityItem) -> ActivityItem {
+pub(crate) fn redact_item(item: &ActivityItem) -> ActivityItem {
     ActivityItem {
         command: item.command.as_deref().map(redact_text),
         text: item.text.as_deref().map(redact_text),

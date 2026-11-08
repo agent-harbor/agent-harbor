@@ -80,8 +80,8 @@ pub use process_tree::{ProcessTreeObserver, RELAY_BINARY, TreeProcess, is_relay_
 pub use record::{ActivityItem, ActivityRecord, Draft, Observed, Turn, Ui};
 pub use screen::classify_screen;
 pub use snapshot::{
-    CAPTURE_EVENT, DISCREPANCY_EVENT, SNAPSHOT_EVENT, SnapshotPublisher, record_from_snapshot,
-    recovery_capture, snapshot_json,
+    CAPTURE_EVENT, DISCREPANCY_EVENT, SNAPSHOT_EVENT, SNAPSHOT_HEARTBEAT_MS, SnapshotPublisher,
+    record_from_snapshot, recovery_capture, snapshot_json,
 };
 pub use state::{
     NATIVE_QUESTION_SOURCE, STATE_EVENT, SessionState, StatePublisher, StateSource, StateUpdate,

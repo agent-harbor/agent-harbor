@@ -84,6 +84,27 @@ fn identity_follows_the_file_not_its_path() {
     assert!(ExecutableIdentity::of(&dir.path().join("missing")).is_err());
 }
 
+/// An installer can keep both the size and the modification time (a tarball
+/// normalises times), and a filesystem can give the new file the old inode; the
+/// change time still moves.
+#[test]
+fn identity_tells_a_replaced_file_of_the_same_size_and_time() {
+    let dir = scratch();
+    let agent = script(dir.path(), "agent", "echo aaaa");
+    let before = ExecutableIdentity::of(&agent).unwrap();
+    let modified = std::fs::metadata(&agent).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(&agent, "#!/bin/sh\necho bbbb\n").unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(&agent).unwrap();
+    file.set_modified(modified).unwrap();
+    assert_eq!(
+        std::fs::metadata(&agent).unwrap().len(),
+        "#!/bin/sh\necho aaaa\n".len() as u64,
+        "the same size"
+    );
+    assert_ne!(before, ExecutableIdentity::of(&agent).unwrap());
+}
+
 #[test]
 fn run_version_reads_the_real_executable() {
     let dir = scratch();
@@ -104,34 +125,130 @@ fn run_version_reads_the_real_executable() {
 
 /// The probe must never touch the real home or read the host's secrets: the
 /// executable runs in a scratch home with the rest of the environment dropped.
+/// The script lists the variables it was given, so the test fails if any other
+/// one (a token, `AH_HOME`) gets through.
 #[test]
 fn run_version_scrubs_the_environment() {
     let dir = scratch();
     let agent = script(
         dir.path(),
         "agent",
-        // Prints the version only if HOME is a scratch directory that holds
-        // nothing of the real home, and no ah or credential variable leaks.
         "case \"$HOME\" in */probe-home-*) ;; *) echo \"home leaked: $HOME\"; exit 1;; esac\n\
-         [ -z \"$AH_HOME\" ] || { echo ah-home-leaked; exit 1; }\n\
-         [ -z \"$ANTHROPIC_API_KEY\" ] || { echo key-leaked; exit 1; }\n\
+         env | sed 's/=.*//' | sort | tr '\\n' ' '; echo\n\
          echo 'agent 9.9.9'",
     );
     let output = run_version(&agent, "9.9.9", Duration::from_secs(10)).unwrap();
-    assert!(output.contains("9.9.9"), "{output}");
+    // `LD_PRELOAD` and its macOS counterpart are not the probe's: a host that
+    // runs this under the command-trace shim has the shim add them to every
+    // process it sees spawned, whatever environment the spawner chose.
+    let allowed = [
+        "HOME",
+        "LANG",
+        "NO_COLOR",
+        "PATH",
+        "PWD",
+        "TERM",
+        "XDG_CACHE_HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "OLDPWD",
+        "SHLVL",
+        "_",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+    ];
+    let names = output.lines().next().unwrap_or_default();
+    for name in names.split_whitespace() {
+        assert!(
+            allowed.contains(&name),
+            "{name} reached the probed executable: {names}"
+        );
+    }
+}
+
+/// Whether a process is alive: a zombie is not (`/proc/<pid>/stat` state `Z`).
+fn alive(pid: u32) -> bool {
+    std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        .ok()
+        .and_then(|stat| stat.rsplit(')').next().map(|rest| !rest.trim_start().starts_with('Z')))
+        .unwrap_or(false)
+}
+
+fn wait_until_gone(pid: u32) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(5) {
+        if !alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
 }
 
 #[test]
-fn run_version_kills_an_executable_that_never_answers() {
+fn run_version_kills_an_executable_that_never_answers_and_what_it_started() {
     let dir = scratch();
-    let agent = script(dir.path(), "agent", "sleep 60");
+    let pidfile = dir.path().join("grandchild.pid");
+    let agent = script(
+        dir.path(),
+        "agent",
+        &format!("sleep 60 &\necho $! > {}\nwait", pidfile.display()),
+    );
     let started = Instant::now();
-    let error = run_version(&agent, "1.0.0", Duration::from_millis(400)).unwrap_err();
+    let error = run_version(&agent, "1.0.0", Duration::from_millis(600)).unwrap_err();
     assert!(
         started.elapsed() < Duration::from_secs(10),
         "bounded by the timeout"
     );
     assert!(error.to_string().contains("timed out"), "{error}");
+    let grandchild: u32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+    assert!(wait_until_gone(grandchild), "the group outlived the probe");
+}
+
+/// A launcher that prints its version, leaves a server holding the output pipe
+/// and exits must neither hang the probe nor leave the server running.
+#[test]
+fn run_version_does_not_wait_for_what_the_executable_left_behind() {
+    let dir = scratch();
+    let pidfile = dir.path().join("server.pid");
+    let agent = script(
+        dir.path(),
+        "agent",
+        &format!(
+            "sleep 60 &\necho $! > {}\necho 'agent 1.0.0'",
+            pidfile.display()
+        ),
+    );
+    let started = Instant::now();
+    let output = run_version(&agent, "1.0.0", Duration::from_secs(20)).unwrap();
+    assert!(output.contains("1.0.0"));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "no wait for the pipe's other holder"
+    );
+    let server: u32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+    assert!(wait_until_gone(server), "a successful run leaked a process");
+}
+
+#[test]
+fn a_version_is_matched_as_a_whole() {
+    let dir = scratch();
+    let say = |text: &str| script(dir.path(), "agent", &format!("echo '{text}'"));
+    let ok = |text: &str, expected: &str| {
+        run_version(&say(text), expected, Duration::from_secs(10)).is_ok()
+    };
+    assert!(ok("agent 2.1.4", "2.1.4"));
+    assert!(ok("agent v2.1.4 (build 7)", "2.1.4"));
+    assert!(ok("2.1.4.", "2.1.4"), "a full stop closing the sentence");
+    assert!(!ok("agent 12.1.40", "2.1.4"));
+    assert!(!ok("agent 2.1.40", "2.1.4"));
+    assert!(!ok("agent 2.1.4.1", "2.1.4"));
+    assert!(
+        !ok("agent 2.1.4-beta.2", "2.1.4"),
+        "a pre-release is another version"
+    );
+    assert!(!ok("agent dev2.1.4", "2.1.4"));
+    assert!(!ok("agent 2.1.4", ""), "an empty version names nothing");
 }
 
 /// Without a scenario driver the probe cannot show the declared signals. That
@@ -252,4 +369,151 @@ fn an_unreadable_results_file_is_an_empty_cache_not_a_crash() {
         serde_json::from_str::<serde_json::Value>(&text).is_ok(),
         "{text}"
     );
+}
+
+/// A host that cannot start the executable at all has said nothing about it:
+/// that is unavailable, never a failure, and never cached.
+#[test]
+fn an_executable_the_host_cannot_start_is_unavailable_not_failed() {
+    let dir = scratch();
+    let missing = dir.path().join("not-installed-yet");
+    let mut cache = ProbeCache::default();
+    let runner = ExecutableProbeRunner::with_driver(HealthyDriver, Duration::from_secs(10));
+    assert_eq!(
+        cache.outcome("id-3", &missing, claude(), "2.1.400", &runner),
+        ProbeOutcome::Unavailable {
+            check: ProbeCheck::VersionAnswers
+        }
+    );
+}
+
+/// A result holds for what was checked: the same file probed for another
+/// version, or against a declaration that checks more, is probed again.
+#[test]
+fn a_result_does_not_outlive_the_version_or_declaration_it_was_for() {
+    let dir = scratch();
+    let agent = script(dir.path(), "agent", "echo 'agent 2.1.400'");
+    let file = dir.path().join("probe-results.json");
+    let runner = ExecutableProbeRunner::with_driver(HealthyDriver, Duration::from_secs(10));
+    let mut cache = ProbeCache::with_store(ProbeStore::open(&file));
+    assert_eq!(
+        cache.outcome("same-file", &agent, claude(), "2.1.400", &runner),
+        ProbeOutcome::Probed
+    );
+    // The same identity claiming another version is not the cached answer.
+    assert_eq!(
+        cache.outcome("same-file", &agent, claude(), "2.1.999", &runner),
+        ProbeOutcome::Failed {
+            check: ProbeCheck::VersionAnswers
+        }
+    );
+    // A declaration that checks fewer signals passes a build whose turn-end
+    // hook is broken; the declaration that checks it must not be served that
+    // answer from the cache.
+    let mut lenient = claude().clone();
+    lenient.sub_agent_report = None;
+    lenient.turn_end_report = None;
+    struct NoTurnEnd;
+    impl ScenarioDriver for NoTurnEnd {
+        fn run(
+            &self,
+            _: &Path,
+            _: &LiveUpgradeDeclaration,
+        ) -> Result<ScenarioObservation, ProbeUnavailable> {
+            Ok(ScenarioObservation {
+                turn_end_fired: false,
+                tool_is_relay_child: true,
+                sub_agent_reported: Some(true),
+                background_seen: true,
+                watcher_seen: true,
+                quit_exits: true,
+                resume_restores_history: true,
+            })
+        }
+    }
+    let broken = ExecutableProbeRunner::with_driver(NoTurnEnd, Duration::from_secs(10));
+    assert_eq!(
+        cache.outcome("another-file", &agent, &lenient, "2.1.400", &broken),
+        ProbeOutcome::Probed
+    );
+    assert_eq!(
+        cache.outcome("another-file", &agent, claude(), "2.1.400", &broken),
+        ProbeOutcome::Failed {
+            check: ProbeCheck::TurnEndReport
+        },
+        "the lenient declaration's answer is not this declaration's"
+    );
+}
+
+/// Two processes that each opened the store keep each other's results.
+#[test]
+fn concurrent_writers_keep_each_others_results() {
+    let dir = scratch();
+    let file = dir.path().join("probe-results.json");
+    let mut first = ProbeStore::open(&file);
+    let mut second = ProbeStore::open(&file);
+    first.put("one", &ProbeOutcome::Probed);
+    second.put(
+        "two",
+        &ProbeOutcome::Failed {
+            check: ProbeCheck::QuitExits,
+        },
+    );
+    let reopened = ProbeStore::open(&file);
+    assert_eq!(reopened.get("one"), Some(ProbeOutcome::Probed));
+    assert_eq!(
+        reopened.get("two"),
+        Some(ProbeOutcome::Failed {
+            check: ProbeCheck::QuitExits
+        })
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "a write leaves no temporary file behind"
+    );
+}
+
+/// A newer build may write entries this one does not understand; this one
+/// neither reads them as results nor discards them.
+#[test]
+fn entries_of_a_newer_build_are_kept_and_not_misread() {
+    let dir = scratch();
+    let file = dir.path().join("probe-results.json");
+    std::fs::write(
+        &file,
+        r#"{"future": {"outcome": "something-new"}, "odd": "unheard-of-state"}"#,
+    )
+    .unwrap();
+    let mut store = ProbeStore::open(&file);
+    assert_eq!(store.get("future"), None);
+    assert_eq!(store.get("odd"), None);
+    store.put("mine", &ProbeOutcome::Probed);
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert!(
+        text.contains("something-new") && text.contains("unheard-of-state"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_planted_temporary_file_is_not_followed() {
+    let dir = scratch();
+    let file = dir.path().join("probe-results.json");
+    let target = dir.path().join("victim");
+    std::fs::write(&target, "precious").unwrap();
+    // Every temporary name a write could take, planted as a link to the victim.
+    for pid in [std::process::id()] {
+        for serial in 0..64 {
+            let planted = dir.path().join(format!("probe-results.json.{pid}-{serial}.tmp"));
+            let _ = std::os::unix::fs::symlink(&target, planted);
+        }
+    }
+    let mut store = ProbeStore::open(&file);
+    store.put("one", &ProbeOutcome::Probed);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "precious");
 }

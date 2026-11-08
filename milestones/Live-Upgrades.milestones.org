@@ -491,6 +491,12 @@
         recovery capture.
       - [ ] =started= of a captured item, and the agent report (the
         declarations name none the runner reads yet).
+      - [ ] Review findings left open: the daemon's recovery capture records
+        =runner_generation= 0 and version =unknown= (nothing records the
+        generation or the agent's version in the history yet; LU-M6 owns the
+        generation), and it is written on every resume, planned or not. A
+        snapshot a newer build wrote with an unknown variant reads as no
+        snapshot (every class unobservable), which errs conservative.
     - [X] The draft capture (OD-4): read from the input line at the idle
       prompt, a collapsed paste counted unreadable, kept in a 0600
       per-session file outside the capture, restored by bracketed paste

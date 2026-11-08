@@ -186,6 +186,10 @@ impl ProbeCache {
         version: &str,
         runner: &dyn ProbeRunner,
     ) -> ProbeOutcome {
+        // A result holds for what was checked: another version, or a declaration
+        // that checks more, is another result.
+        let key = format!("{identity}|{}", fingerprint(declaration, version));
+        let identity = key.as_str();
         if let Some(outcome) = self.outcomes.get(identity) {
             return outcome.clone();
         }
@@ -207,4 +211,23 @@ impl ProbeCache {
         self.outcomes.insert(identity.to_string(), outcome.clone());
         outcome
     }
+}
+
+/// What a probe result depends on besides the executable: the agent and the
+/// version it claims, the signals its declaration checks, and whether the
+/// version is one the declaration lists as tested.
+fn fingerprint(declaration: &LiveUpgradeDeclaration, version: &str) -> String {
+    let observed = declaration.observability;
+    format!(
+        "v1:{}:{version}:{}{}{}{}{}{}{}:{}",
+        declaration.agent,
+        u8::from(declaration.turn_end_report.is_some()),
+        u8::from(declaration.sub_agent_report.is_some()),
+        u8::from(observed.tool_executions),
+        u8::from(observed.background),
+        u8::from(observed.watchers),
+        u8::from(observed.sub_agents),
+        u8::from(observed.schedules),
+        u8::from(declaration.is_tested(version)),
+    )
 }
