@@ -61,6 +61,28 @@ fn git(dir: &Path, args: &[&str]) -> Result<()> {
     Ok(())
 }
 
+/// The fake agent's stand-in for Claude Code's own transcript: given
+/// `--fixture-transcript-model <model>` (after `--`), it writes a user record
+/// and one assistant record of that model where Claude Code keeps the session
+/// (`$CLAUDE_CONFIG_DIR`, else `$HOME/.claude`, `projects/<cwd slug>/<id>.jsonl`),
+/// under the `--session-id` it was given, else an id of its own, stamped now
+/// (a recorder takes only a transcript begun after its launch). It writes
+/// them a moment after it starts, as Claude Code does once its first turn
+/// has been answered.
+const FIXTURE_TRANSCRIPT: &str = r#"sid=; tmodel=; prev=
+for a in "$@"; do case "$prev" in --session-id) sid=$a ;; --fixture-transcript-model) tmodel=$a ;; esac; prev=$a; done
+if [ -n "$tmodel" ]; then (
+sleep 3
+[ -n "$sid" ] || sid=$(cat /proc/sys/kernel/random/uuid)
+cwd=$(pwd -P)
+now=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)
+dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/projects/$(printf '%s' "$cwd" | sed 's/[^A-Za-z0-9]/-/g')"
+mkdir -p "$dir"
+printf '{"parentUuid":null,"isSidechain":false,"userType":"external","cwd":"%s","sessionId":"%s","version":"1.2.3","type":"user","message":{"role":"user","content":"hello"},"uuid":"00000000-0000-4000-8000-0000000000a1","timestamp":"%s"}\n' "$cwd" "$sid" "$now" >> "$dir/$sid.jsonl"
+printf '{"parentUuid":"00000000-0000-4000-8000-0000000000a1","isSidechain":false,"userType":"external","cwd":"%s","sessionId":"%s","version":"1.2.3","type":"assistant","message":{"role":"assistant","model":"%s","content":[{"type":"text","text":"hi"}],"id":"msg_1","type":"message"},"uuid":"00000000-0000-4000-8000-0000000000a2","timestamp":"%s"}\n' "$cwd" "$sid" "$tmodel" "$now" >> "$dir/$sid.jsonl"
+) & fi
+"#;
+
 /// One machine running `ah`: its home, its daemon identity and (for the
 /// launching machine) a working copy and the fake agent.
 struct Machine {
@@ -118,6 +140,7 @@ impl Machine {
             format!(
                 "#!/bin/sh\n\
                  case \"$1\" in --version) echo '1.2.3 (Claude Code)'; exit 0 ;; esac\n\
+                 {transcript}\
                  printf '%s\\n' \"$AH_SESSION_ID\" >> {ids}\n\
                  ( sleep 300; kill $$ 2>/dev/null ) &\n\
                  i=0; while [ $i -lt 20 ]; do printf '%s %s\\n' {marker} $i; i=$((i+1)); done\n\
@@ -127,6 +150,7 @@ impl Machine {
                  [ \"$line\" = QUIT ] && exit 0\n\
                  done\n",
                 ids = machine.session_ids.display(),
+                transcript = FIXTURE_TRANSCRIPT,
                 marker = READY_MARKER,
                 received = machine.received.display(),
             ),
@@ -176,7 +200,15 @@ impl Machine {
             .env_remove("AH_REMOTE_SERVER")
             .env_remove("AH_REST_BASE_URL")
             .env_remove("AH_API_BASE_URL")
-            .env_remove("IN_AGENT_SHELL");
+            .env_remove("IN_AGENT_SHELL")
+            // A test run from inside an agent session inherits that session's
+            // `ah` and its daemon-spawn channel: the recorder would re-exec the
+            // installed `ah` for the agent, and a daemon would be started for
+            // the outer session instead of this machine's.
+            .env_remove("AH_BIN")
+            .env_remove("AH_DAEMON_SPAWN_PID_FILE")
+            .env_remove("AH_DAEMON_SPAWN_SOCKET")
+            .env_remove("AH_DAEMON_SPAWN_OWNER_PID");
         command.envs(self.env.iter().map(|(name, value)| (name, value)));
         command
     }
@@ -1722,5 +1754,95 @@ async fn direct_launch_is_identified_on_the_hub_by_host_agent_and_description() 
         let _ = host.run(&["session", "prompt", id, "QUIT"], &mut log)?;
     }
     hub_process.stop();
+    Ok(())
+}
+
+/// The model a launch reaches the hub with is the one its agent runs, when
+/// `ah` itself was given no `--model`: a `--model` after `--` is the launch's
+/// model, and a launch that names none is registered again with the model the
+/// agent's transcript reports on its first assistant message, through the
+/// session's `model_selected` event (`specs/Auto-Daemonization.md` § AHR
+/// streaming upstream, step 0).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_launch_reaches_the_hub_with_the_model_its_agent_runs() -> Result<()> {
+    let mut log = TestLog::create(SUITE, "model_its_agent_runs")?;
+    let tmp = tempfile::Builder::new().prefix("ah-m20-").tempdir_in("/tmp")?;
+    let hub = Hub::new(tmp.path().join("hub"), "m20m")?;
+    let mut hub_process = hub.start(&[], &mut log, "hub").await?;
+    let host = Machine::new(tmp.path(), "host", &mut log)?;
+    host.add_server("hub", &hub, &mut log)?;
+    // A second machine for the second launch: a recorder ingests the agent's
+    // transcripts only while it holds the agent home's lease for its working
+    // copy, and the first launch's recorder holds the host's.
+    let other = Machine::new(tmp.path(), "other", &mut log)?;
+    other.add_server("hub", &hub, &mut log)?;
+
+    const PASSTHROUGH_MODEL: &str = "claude-m20-passthrough-model";
+    const REPORTED_MODEL: &str = "claude-m20-reported-model";
+    let (passthrough_id, _) =
+        host.launch_detached_with(&["--", "--model", PASSTHROUGH_MODEL], &mut log)?;
+    let (reported_id, _) = other.launch_detached_with(
+        &["--", "--fixture-transcript-model", REPORTED_MODEL],
+        &mut log,
+    )?;
+
+    let mut failures = Vec::new();
+    for (id, model, what) in [
+        (
+            &passthrough_id,
+            PASSTHROUGH_MODEL,
+            "the hub names the model chosen after `--`",
+        ),
+        (
+            &reported_id,
+            REPORTED_MODEL,
+            "the hub names the model the agent's transcript reports",
+        ),
+    ] {
+        let path = format!("/api/v1/sessions/{id}");
+        // The version arrives with the recorder's metadata: once it is
+        // there, the launch's model would be too.
+        wait_for_hub(
+            &hub,
+            &path,
+            "the hub records the launch with its version",
+            DEADLINE,
+            &mut log,
+            |body| body["agent"]["agent"]["version"].as_str() == Some(AGENT_VERSION),
+        )
+        .await?;
+        if let Err(error) = wait_for_hub(
+            &hub,
+            &path,
+            what,
+            Duration::from_secs(60),
+            &mut log,
+            |body| body["agent"]["model"].as_str() == Some(model),
+        )
+        .await
+        {
+            failures.push(format!("{what}: {error}"));
+        }
+    }
+
+    // Each session ends before its machine's daemon is stopped, so no
+    // recorder still running reconnects and starts a daemon of its own.
+    for (machine, id) in [(&host, &passthrough_id), (&other, &reported_id)] {
+        let _ = machine.run(&["session", "prompt", id, "QUIT"], &mut log)?;
+        let ended = wait_for_hub(
+            &hub,
+            &format!("/api/v1/sessions/{id}"),
+            "the session ends",
+            DEADLINE,
+            &mut log,
+            |body| body["status"].as_str().is_some_and(is_terminal),
+        )
+        .await;
+        if let Err(error) = ended {
+            failures.push(format!("{id}: {error}"));
+        }
+    }
+    hub_process.stop();
+    ensure!(failures.is_empty(), "{}", failures.join("\n"));
     Ok(())
 }

@@ -215,7 +215,8 @@ def main(argv=None) -> int:
         ok, note = guard.recorded_threshold(export.get("threshold"), args.host_mode)
         if ok and note:
             print(f"NOTE {path.name}: {note}; its rounds are re-checked against the current rule. A run this "
-                  "export replaced is not in it (the plan's item (f), Q6: open)")
+                  "export replaced is not in it; the operator accepted that replacement (the plan's item (f), Q6, "
+                  "decided 2026-11-08 by Zahary Karadjov)")
     s = export.get("summary") or {}
     for c, v in (s.get("conditions") or {}).items():
         print(f"{c:>6}: exact WER {v.get('wer_exact')} {v.get('wer_exact_ci95')}, word WER {v.get('wer_words')} "

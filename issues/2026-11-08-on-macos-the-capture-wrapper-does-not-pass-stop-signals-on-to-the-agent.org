@@ -1,0 +1,100 @@
+#+TITLE: On macOS the capture wrapper does not pass stop signals on to the agent
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor @ origin/agents ee83460824; code reading, not measured on a macOS host
+  :area: crates/llm-api-proxy/src/main.rs, crates/llm-api-proxy/src/remote/relay.rs, crates/ah-proc-contain/src/forward_signals.rs
+  :END:
+
+* Observed
+
+  The capture wrapper =llm-api-proxy raw-tls-mitm-launch= starts the agent
+  and waits for it. On Linux the local launch
+  (=run_raw_tls_mitm_launch= in =crates/llm-api-proxy/src/main.rs=) runs the
+  agent through =ah_proc_contain::forward_signals::run_as_stand_in=: =SIGHUP=,
+  =SIGINT= and =SIGTERM= sent to the wrapper are passed on to the agent
+  (=Forwarding::install=, the =forward= handler), the agent is killed when
+  the wrapper dies (=PR_SET_PDEATHSIG=), and the wrapper exits with the
+  agent's code (=stand_in_exit_code=).
+
+  None of that exists on macOS. =forward_signals= is compiled only on Linux
+  (=#[cfg(target_os = "linux")] pub mod forward_signals;= in
+  =crates/ah-proc-contain/src/lib.rs=), and =llm-api-proxy= depends on
+  =ah-proc-contain= only under =[target.'cfg(target_os = "linux")'.dependencies]=.
+  The local launch's other arm is a plain wait:
+
+  : #[cfg(not(target_os = "linux"))]
+  : let exit_code = child.status().await?.code().unwrap_or(128);
+
+  No handler for =SIGHUP=, =SIGINT= or =SIGTERM= is installed in the wrapper
+  (nothing in =crates/llm-api-proxy/src= uses =tokio::signal=, =signal-hook=
+  or =sigaction= for them), so each keeps its default action:
+
+  - A =SIGTERM= or =SIGHUP= addressed to the wrapper's PID ends the wrapper.
+    The agent is not in the signal's path and keeps running, re-parented to
+    =launchd=; nothing kills it, as macOS has no =PR_SET_PDEATHSIG=. Its MITM
+    listener went with the wrapper, so its next provider request fails.
+  - The terminal's Ctrl-C reaches the whole foreground process group, the
+    wrapper included, and ends the wrapper. An agent that reads Ctrl-C as
+    "interrupt the turn" (as interactive agents do) survives it without its
+    proxy.
+
+  The device relay (=raw-tls-mitm-launch --remote-proxy=,
+  =crates/llm-api-proxy/src/remote/relay.rs=, =run_launch=) waits the same
+  way, =let status = child.status().await;=, and does so on every platform:
+  on Linux too it neither passes stops on nor makes the agent die with it.
+
+  Since 2026-11-08 the wrapper, while the agent runs with its stdio, writes
+  the notices it holds back from the agent's terminal to its log file when
+  one of these signals ends it (=llm_api_proxy::terminal_reservation=,
+  =KeptNoticesOnStop=, installed for the macOS local launch and for the
+  relay). That handler re-raises the signal with its default action, so the
+  wrapper still dies and the agent is still left behind as described above.
+
+* Expected
+
+  specs/LLM-Request-Capture.md "When capture runs: the default and the
+  opt-outs": "A captured launch must look the same to its caller as an
+  uncaptured one, in which the agent replaces the launcher process [...] A
+  session stop, a closed terminal or a killed launcher therefore ends the
+  agent as it did before capture was on by default." The spec names the
+  mechanism for Linux only, but the outcome has no platform restriction.
+
+  On macOS, and for the device relay on every platform, =SIGTERM=, =SIGHUP=
+  and =SIGINT= sent to the wrapper should reach the agent once (a Ctrl-C the
+  agent received itself not a second time), the wrapper should wait for the
+  agent and exit with its code, and the agent should not outlive a wrapper
+  that died.
+
+* Evidence
+
+  Inferred from the =cfg= gates and the two waits above; not measured on a
+  macOS host. A reproduction on macOS: start
+  =llm-api-proxy raw-tls-mitm-launch --inherit-child-stdio ... -- sh -c
+  'trap "touch $MARKER; exit 0" TERM; while :; do sleep 1; done'=,
+  =kill -TERM= the wrapper's PID: the marker is never written and =pgrep=
+  still finds the shell. The same with =--remote-proxy= on Linux reproduces
+  the relay's case.
+
+* Suggested direction
+
+  Port =forward_signals= to every Unix target (most of it is POSIX:
+  =sigaction= with =SA_SIGINFO=, =kill=, =getpgid=; the Linux-only parts are
+  =SI_KERNEL= and =PR_SET_PDEATHSIG=, which macOS would replace with a
+  child-side watch of the parent such as =kqueue= =EVFILT_PROC= /
+  =NOTE_EXIT=), then run both the local launch and the relay through
+  =run_as_stand_in=. Once the wrapper outlives a stop on every path,
+  =KeptNoticesOnStop= is no longer needed: =terminal_reservation::end_reservation=
+  after the agent's exit already writes the kept notices to the log file
+  when a stop was received, as the Linux local launch does now.
+
+* Related
+
+  - issues/2026-10-21-on-macos-a-stop-signal-to-a-captured-launch-does-not-reach-the-agent.org
+    (the same gap one level up: =ah agent start= waiting for the wrapper;
+    it lists the wrapper's plain wait too, but not the Ctrl-C case or the
+    relay).
+  - issues/2026-10-13-a-group-addressed-kill-to-a-forwarding-launcher-reaches-its-command-twice.org
+    (the Linux forwarding's double-delivery limit, which a port inherits).

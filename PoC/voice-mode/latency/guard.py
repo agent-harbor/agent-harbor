@@ -465,8 +465,8 @@ def threshold_for(mode: str) -> IdleThreshold:
 # these only as recorded in the export, exactly, and re-checks the export's
 # accepted runs against the current threshold (which must not be stricter, so
 # a run accepted then is accepted now). The rejected attempts the earlier rule
-# set aside are not re-judged: whether they should count is the operator's
-# open question (the plan's item (f), Q6).
+# set aside are not re-judged: the operator accepted that they were run
+# again (the plan's item (f), Q6, decided 2026-11-08 by Zahary Karadjov).
 SUPERSEDED_THRESHOLDS = {
     "m4": (),
     "m1-mini": (

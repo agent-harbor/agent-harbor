@@ -71,8 +71,9 @@ pruned while its suite runs.
 _Rationale:_ the per-revision copies of the workspace's own crates and test
 binaries are what grows. The shared dependency crates are built once and
 reused by every revision.
-_Observed by:_ `a_target_shared_by_two_revisions_stays_within_its_cap` and
-`the_current_revisions_artifacts_survive_pruning` (CTL-M2).
+_Observed by:_ `a_target_shared_by_two_revisions_stays_within_its_cap`,
+`the_current_revisions_artifacts_survive_pruning` and
+`the_current_revisions_artifacts_survive_a_feature_switch` (CTL-M2).
 
 ### CTL-AREQ3: Pruning never removes anything a live build, test or session uses
 
@@ -83,6 +84,15 @@ Neither sweep removes:
 - a directory named by a live process's `CARGO_TARGET_DIR` or
   `CARGO_BUILD_TARGET_DIR`;
 - a directory whose `.cargo-lock` is held.
+
+The pruning inside one target dir (CTL-AREQ2) applies this to the files of a
+unit: a held file keeps its whole unit, and a held path at or above a profile
+dir (a nested target dir a live `CARGO_TARGET_DIR` names) keeps that profile.
+`CARGO_TARGET_DIR` naming the pruned target dir itself does not stop the
+pruning, since every session on the checkout carries it; the units of a suite
+that is running are kept instead, through the use-stamp
+`scripts/run-test-suite.sh` writes, and a held `.cargo-lock` defers the
+profile.
 
 Each sweep checks again immediately before deleting, and a directory taken
 over in the meantime is restored. A process whose `/proc` entry cannot be read

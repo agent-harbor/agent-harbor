@@ -1,0 +1,49 @@
+#+TITLE: The scenario mock keeps no amp threads, so amp's resume cannot be measured or tested
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor agents @ c60fbc2d60, amp 0.0.1793131239-gb51991, nixos-ci-bare-002
+  :area: crates/amp-poc-backend/src/amp_proto.rs (=api_internal=, =getThread=)
+  :spec: specs/Live-Upgrades.md § Per-agent declarations (=resume_behavior=, =rearm=), § Versions no declaration covers (the probe's =resume= check)
+  :END:
+
+* Observed
+
+  =llm-api-proxy test-server --agent-type amp= plays a scenario's turns to
+  amp when the scenario declares a role for them
+  (=server.roles.<role>.promptContains=), and amp's interactive and print
+  modes then complete a turn against it. Amp's resume,
+  =amp threads continue <thread-id>=, does not run against it:
+
+  - Without a stored login amp refuses: "Log in with amp login before using
+    saved threads or runners." =AMP_API_KEY= alone is not enough; a
+    =~/.local/share/amp/secrets.json= entry for the mock's URL is.
+  - With one, amp asks the server for the thread (=POST /api/internal?getThread=),
+    and the mock always answers
+    ={"ok": false, "result": null, "error": {"code": "thread-not-found"}}=
+    (=api_internal=, "report not-found so it creates fresh"). =amp threads
+    list= and =amp threads continue= then fail with
+    =TypeError: null is not an object (evaluating 'n.result.thread')=.
+
+  The mock gives every session one fixed thread id and stores none of its
+  messages.
+
+* Expected
+
+  § Per-agent declarations needs =resume_behavior= and =rearm= measured per
+  agent and version, and § Versions no declaration covers runs a new
+  executable's =resume= against the scenario mock ("the mock receives the
+  earlier turns"). For amp both need the mock to keep the threads it plays
+  and serve them back by id, with the messages amp sent and received.
+
+* Notes
+
+  - The 2026-11-03 lab report blamed the mock's wire ("answers every prompt
+    with a hard-coded Bash tool call"). That was the fallback for a scenario
+    with no role; with a role the scenario is honoured
+    (=specs/evidence/live-upgrades-lu-m5/resume-behavior.md= § Amp).
+  - Amp has no turn-finished signal, so its sessions reach no =eager=
+    checkpoint either way; this blocks the measurement and the probe, not an
+    upgrade path in use.

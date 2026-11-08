@@ -207,6 +207,7 @@ interface BundledModule {
     spawnImpl?: unknown;
     execFileImpl?: unknown;
     logger?: Pick<Console, 'log' | 'warn' | 'error'>;
+    environment?: Record<string, string | undefined>;
   }): StatusHandle | null;
   getBackgroundProcessBinaryPath(layout: Layout): string | null;
   createApplicationMenu(actions: {
@@ -295,7 +296,7 @@ interface Fixture {
   markerLines(marker: string): Promise<string[]>;
   launch(
     layout: Layout,
-    options?: { appVersion?: string },
+    options?: { appVersion?: string; environment?: Record<string, string | undefined> },
   ): Promise<{ status: StatusHandle | null; module: BundledModule }>;
   record(): Promise<ProblemRecord | null>;
   waitForRecord(predicate: (record: ProblemRecord) => boolean): Promise<ProblemRecord>;
@@ -418,6 +419,7 @@ async function withFixture(run: (fixture: Fixture) => Promise<void>): Promise<vo
         spawnImpl,
         execFileImpl,
         logger,
+        environment: options.environment,
       });
       if (status) statuses.push(status);
       return { status, module };
@@ -857,6 +859,39 @@ test.describe('gui_reports_missing_background_process', () => {
         expect(detail.endsWith(`Last output:\n${record.problem!.lastOutput.join('\n')}`)).toBe(
           true,
         );
+      });
+    });
+
+    // specs/Agent-Harbor-GUI.md § "Background Process Login Start From an
+    // AppImage", rule 3: on the runtime's mount the GUI starts Tier 1 through
+    // the image, and this section applies with $APPIMAGE as the expected path.
+    test('an AppImage starts $APPIMAGE --background-process and reports against the image', async () => {
+      await withFixture(async f => {
+        const appDir = join(f.root, '.mount_AgentHaQ1w2E3');
+        const resourcesPath = join(appDir, 'resources');
+        await mkdir(join(resourcesPath, 'cli'), { recursive: true });
+        const launcher = join(resourcesPath, 'cli', 'ah-background');
+        const launcherMarker = await f.script(launcher, 'exit 0');
+        // The "image" is a script, as the dispatcher would run it.
+        const image = join(f.root, 'Applications', 'Agent Harbor-0.6.17.AppImage');
+        await mkdir(join(f.root, 'Applications'));
+        const marker = await f.script(image, 'echo "arguments: $*" >&2\nexit 3');
+        const layout: Layout = { isPackaged: true, platform: 'linux', resourcesPath };
+        await f.launch(layout, {
+          environment: { APPIMAGE: image, APPDIR: appDir, PATH: process.env['PATH'] },
+        });
+
+        const record = await f.waitForRecord(r => r.problem !== null);
+        expect(record.problem).toMatchObject({
+          state: 'failed-to-start',
+          expectedPath: image,
+          exitCode: 3,
+        });
+        expect(record.problem!.lastOutput).toEqual(['arguments: --background-process']);
+        expect(await f.markerLines(marker)).toHaveLength(1);
+        // The launcher in the GUI's own mount only registers; it is not spawned.
+        expect(await f.markerLines(launcherMarker)).toEqual([]);
+        expect(f.installs).toEqual([[launcher, 'install', '--appimage', image]]);
       });
     });
 

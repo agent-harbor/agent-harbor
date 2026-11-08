@@ -109,7 +109,42 @@ pub const CAPTURE_SESSION_REQUEST_FILE_NAME: &str = "capture-session-request.jso
 /// The shortest time between two capture-session requests of one relay
 /// (LRC-AREQ5): a proxy that keeps closing sessions, or refuses to open
 /// one, gets at most one request per interval, whatever the agent does.
+/// After a failed request the wait doubles, up to
+/// [`CAPTURE_SESSION_REOPEN_LONGEST`] (decision Q118).
 pub const CAPTURE_SESSION_REOPEN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The longest wait between two capture-session requests of one relay whose
+/// requests keep failing (decision Q118 of `specs/Remote-LLM-Proxy.md`).
+pub const CAPTURE_SESSION_REOPEN_LONGEST: Duration = Duration::from_secs(300);
+
+/// How long a relay waits between its capture-session requests (LRC-AREQ5,
+/// decision Q118): `first` after a request, and after each failed one twice
+/// the wait before, up to `longest`, until a tunnel opens under the session
+/// it presents. Production relays use [`ReopenBackoff::default`]; a test
+/// shortens it through [`CaptureSessionReplay::with_backoff`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReopenBackoff {
+    /// The wait after a request, and after the first failed one.
+    pub first: Duration,
+    /// The longest wait.
+    pub longest: Duration,
+}
+
+impl Default for ReopenBackoff {
+    fn default() -> Self {
+        Self {
+            first: CAPTURE_SESSION_REOPEN_INTERVAL,
+            longest: CAPTURE_SESSION_REOPEN_LONGEST,
+        }
+    }
+}
+
+impl ReopenBackoff {
+    /// The wait after a failure that followed a wait of `previous`.
+    fn after_failure(self, previous: Duration) -> Duration {
+        previous.saturating_mul(2).min(self.longest).max(self.first)
+    }
+}
 
 /// Whether the proxy's refusal (`status`, JSON `code`) of a tunnel says the
 /// capture session the relay presented is closed or unknown, so that a new
@@ -141,6 +176,8 @@ const MAX_CAPTURE_SESSION_REPLAY_BYTES: usize =
 pub struct CaptureSessionReplay {
     request: Vec<u8>,
     placeholder: Option<serde_json::Value>,
+    /// Not in the file: the relay's own bounds.
+    backoff: ReopenBackoff,
 }
 
 /// The file form of [`CaptureSessionReplay`].
@@ -173,7 +210,21 @@ impl CaptureSessionReplay {
         Ok(Self {
             request,
             placeholder,
+            backoff: ReopenBackoff::default(),
         })
+    }
+
+    /// The same replay, sent with `backoff` instead of the default bounds
+    /// (for a test that cannot wait minutes; nothing in a launch sets it).
+    /// A `longest` shorter than `first` is raised to it, so the wait never
+    /// shrinks after a failure (and `Duration::clamp` never sees inverted
+    /// bounds).
+    pub fn with_backoff(mut self, backoff: ReopenBackoff) -> Self {
+        self.backoff = ReopenBackoff {
+            first: backoff.first,
+            longest: backoff.longest.max(backoff.first),
+        };
+        self
     }
 
     /// Parse a replay file's contents.
@@ -606,9 +657,14 @@ struct RelayInner {
     /// re-register.
     replay: Option<CaptureSessionReplay>,
     /// Held while the relay asks for a new session, so tunnels refused
-    /// together wait for one request; it holds when the last one was sent
-    /// ([`CAPTURE_SESSION_REOPEN_INTERVAL`]).
-    reopen_gate: tokio::sync::Mutex<Option<tokio::time::Instant>>,
+    /// together wait for one request; it holds when the next one may be
+    /// sent, and the proxy's refusal of the last one ([`ReopenGate`]).
+    reopen_gate: tokio::sync::Mutex<ReopenGate>,
+    /// The wait after the next failed capture-session request, in
+    /// milliseconds ([`ReopenBackoff`]); back to the first wait when a
+    /// tunnel opens. Outside the gate, so an opened tunnel never waits for
+    /// a request in flight.
+    reopen_failure_wait_ms: std::sync::atomic::AtomicU64,
     /// The remote proxy's `host:port`, for the `Host` of the relay's own
     /// requests.
     proxy_authority: String,
@@ -685,6 +741,96 @@ struct ReopenFailure {
     /// The proxy's answer, `0` when there was none.
     status: u16,
     detail: String,
+    /// The proxy's refusal of the request, when it answered one with a
+    /// code: what the refused tunnel's agent gets (decision Q118).
+    refusal: Option<ProxyRefusal>,
+}
+
+/// A refusal the proxy answered the relay's capture-session request with
+/// (`{"error": <code>, "message": ...}`), passed on to the agent whose
+/// tunnel the request was for (decision Q118). Never carries the token: the
+/// proxy does not echo it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxyRefusal {
+    status: u16,
+    code: String,
+    /// The proxy's JSON body, at most [`MAX_ERROR_BODY_BYTES`].
+    body: Vec<u8>,
+    /// The proxy's `Retry-After`, when it sent one.
+    retry_after: Option<String>,
+}
+
+impl ProxyRefusal {
+    /// The refusal of `status` with `body`, when the body names a code and
+    /// the status is a refusal.
+    fn of(status: u16, head: &[u8], body: &[u8]) -> Option<Self> {
+        if !(400..=599).contains(&status) {
+            return None;
+        }
+        let code = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()?
+            .get("error")?
+            .as_str()
+            .filter(|code| !code.is_empty())?
+            .to_string();
+        Some(Self {
+            status,
+            code,
+            body: body[..body.len().min(MAX_ERROR_BODY_BYTES)].to_vec(),
+            retry_after: header_value(head, "retry-after")
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+                .map(str::to_string),
+        })
+    }
+
+    /// The answer to the agent's `CONNECT`: the proxy's status and body.
+    fn response(&self) -> Vec<u8> {
+        let reason = match self.status {
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            409 => "Conflict",
+            429 => "Too Many Requests",
+            502 => "Bad Gateway",
+            503 => "Service Unavailable",
+            _ => "Refused",
+        };
+        let retry_after = self
+            .retry_after
+            .as_deref()
+            .map(|value| format!("Retry-After: {value}\r\n"))
+            .unwrap_or_default();
+        let mut response = format!(
+            "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n{retry_after}Connection: close\r\n\r\n",
+            self.status,
+            self.body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&self.body);
+        response
+    }
+}
+
+/// The state of a relay's capture-session requests (LRC-AREQ5, Q118).
+#[derive(Debug, Default)]
+struct ReopenGate {
+    /// No request is sent before this; `None` before the first.
+    next_allowed: Option<tokio::time::Instant>,
+    /// The proxy's refusal of the last request, which a tunnel refused
+    /// before the next one may be sent gets too.
+    refusal: Option<ProxyRefusal>,
+}
+
+/// What [`RelayInner::reopen_after`] gives a refused tunnel.
+enum Reopened {
+    /// The session to repeat the tunnel under.
+    Session(PresentedSession),
+    /// The proxy refused the relay's capture-session request: the agent gets
+    /// that refusal instead of the tunnel's (decision Q118).
+    Refused(ProxyRefusal),
+    /// No new session; the tunnel's own refusal stands.
+    Stands,
 }
 
 impl RelayInner {
@@ -699,42 +845,45 @@ impl RelayInner {
 
     /// LRC-AREQ5 of `specs/LLM-Request-Capture.md`: the proxy refused
     /// `refused`, the session a request presented, with `code` (closed or
-    /// unknown). Returns the session to repeat the request under, or `None`
-    /// when there is none and the refusal stands.
+    /// unknown). Returns the session to repeat the request under, the
+    /// proxy's refusal of the relay's capture-session request (decision
+    /// Q118), or [`Reopened::Stands`] when the tunnel's refusal stands.
     ///
     /// One request at a time: a request refused while another opens a
     /// session waits for it (at most [`STEP_TIMEOUT`]), and gets the session
     /// it opened without asking again. A new request is sent only when
     /// `refused` is still the presented session, the launch handed the relay
-    /// its [`CaptureSessionReplay`], and the last one was sent at least
-    /// [`CAPTURE_SESSION_REOPEN_INTERVAL`] ago; it is given
+    /// its [`CaptureSessionReplay`], and its [`ReopenBackoff`] wait since the
+    /// last one has passed: the first wait after a request, doubled after
+    /// each failed one up to the longest, back to the first once a tunnel
+    /// opens. A tunnel refused during the wait gets the proxy's refusal of
+    /// the last request, when it refused it. A request is given
     /// [`STEP_TIMEOUT`] in all.
-    async fn reopen_after(
-        &self,
-        refused: &PresentedSession,
-        code: &str,
-    ) -> Option<PresentedSession> {
-        let replay = self.replay.as_ref()?;
-        let Ok(mut last_sent) = tokio::time::timeout(STEP_TIMEOUT, self.reopen_gate.lock()).await
-        else {
+    async fn reopen_after(&self, refused: &PresentedSession, code: &str) -> Reopened {
+        use std::sync::atomic::Ordering;
+        let Some(replay) = self.replay.as_ref() else {
+            return Reopened::Stands;
+        };
+        let Ok(mut gate) = tokio::time::timeout(STEP_TIMEOUT, self.reopen_gate.lock()).await else {
             tracing::debug!(
                 trigger = code,
                 "device relay: still waiting for a capture session"
             );
-            return None;
+            return Reopened::Stands;
         };
         let current = self.presented();
         if current.capture_session_id != refused.capture_session_id {
-            return Some(current);
+            return Reopened::Session(current);
         }
-        if last_sent.is_some_and(|at| at.elapsed() < CAPTURE_SESSION_REOPEN_INTERVAL) {
+        if gate.next_allowed.is_some_and(|at| tokio::time::Instant::now() < at) {
             tracing::debug!(
                 trigger = code,
-                "device relay: a capture session was requested moments ago; the refusal stands"
+                "device relay: the last capture-session request was too recent; the refusal stands"
             );
-            return None;
+            return gate.refusal.clone().map_or(Reopened::Stands, Reopened::Refused);
         }
-        *last_sent = Some(tokio::time::Instant::now());
+        let backoff = replay.backoff;
+        let sent_at = tokio::time::Instant::now();
         let mut record = super::relay_log::CaptureSessionReopen {
             target: self.proxy_authority.clone(),
             status: 0,
@@ -752,6 +901,7 @@ impl RelayInner {
                     Err(ReopenFailure {
                         status: 0,
                         detail: format!("no answer within {} seconds", STEP_TIMEOUT.as_secs()),
+                        refusal: None,
                     })
                 });
         let issued = requested.and_then(|issued| {
@@ -769,6 +919,7 @@ impl RelayInner {
                         issued.capture_session_id,
                         issued.account.as_deref().unwrap_or("none"),
                     ),
+                    refusal: None,
                 });
             }
             // The id becomes the `Basic` user name: checked as the pipe's is.
@@ -777,10 +928,13 @@ impl RelayInner {
                 .map_err(|error| ReopenFailure {
                     status: 201,
                     detail: error.to_string(),
+                    refusal: None,
                 })
         });
-        let replacement = match issued {
+        let reopened = match issued {
             Ok((issued, replacement)) => {
+                gate.next_allowed = Some(sent_at + backoff.first);
+                gate.refusal = None;
                 record.status = 201;
                 record.capture_session_id = Some(issued.capture_session_id);
                 record.account = issued.account;
@@ -789,16 +943,42 @@ impl RelayInner {
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .replace(replacement.clone());
-                Some(replacement)
+                Reopened::Session(replacement)
             }
             Err(failure) => {
+                // Decision Q118: each failure doubles the wait before the
+                // next request, up to the longest.
+                let wait =
+                    Duration::from_millis(self.reopen_failure_wait_ms.load(Ordering::Relaxed))
+                        .clamp(backoff.first, backoff.longest);
+                gate.next_allowed = Some(sent_at + wait);
+                self.reopen_failure_wait_ms.store(
+                    u64::try_from(backoff.after_failure(wait).as_millis()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+                gate.refusal = failure.refusal.clone();
                 record.status = failure.status;
-                record.detail = Some(failure.detail);
-                None
+                record.detail = Some(format!(
+                    "{}; the next request is sent no sooner than {} ms from this one",
+                    failure.detail,
+                    wait.as_millis()
+                ));
+                failure.refusal.map_or(Reopened::Stands, Reopened::Refused)
             }
         };
         self.tunnel_log.record_reopen(&record);
-        replacement
+        reopened
+    }
+
+    /// A tunnel opened under the presented session: the wait after the next
+    /// failed capture-session request is the first one again (decision
+    /// Q118).
+    fn session_served(&self) {
+        use std::sync::atomic::Ordering;
+        if let Some(replay) = &self.replay {
+            let first = u64::try_from(replay.backoff.first.as_millis()).unwrap_or(u64::MAX);
+            self.reopen_failure_wait_ms.store(first, Ordering::Relaxed);
+        }
     }
 
     /// `POST /.well-known/agent-harbor/capture-sessions` with `body` and the
@@ -809,7 +989,11 @@ impl RelayInner {
         body: &[u8],
     ) -> Result<super::capture::CaptureSessionIssued, ReopenFailure> {
         use super::capture::{MAX_CAPTURE_SESSION_REQUEST_BYTES, WELL_KNOWN_CAPTURE_SESSIONS};
-        let failed = |status: u16, detail: String| ReopenFailure { status, detail };
+        let failed = |status: u16, detail: String| ReopenFailure {
+            status,
+            detail,
+            refusal: None,
+        };
         let mut remote = dial_remote(self).await.map_err(|error| match error {
             RemoteDialError::Unreachable(error) => failed(0, error.detail().to_string()),
             RemoteDialError::Tls(error) => failed(0, format!("TLS to the proxy failed: {error}")),
@@ -859,10 +1043,13 @@ impl RelayInner {
                 .ok()
                 .and_then(|value| value["error"].as_str().map(str::to_string))
                 .unwrap_or_default();
-            return Err(failed(
-                status,
-                format!("the proxy refused the capture-session request: {status} {code}"),
-            ));
+            return Err(ReopenFailure {
+                refusal: ProxyRefusal::of(status, &answer, &answer_body),
+                ..failed(
+                    status,
+                    format!("the proxy refused the capture-session request: {status} {code}"),
+                )
+            });
         }
         serde_json::from_slice(&answer_body)
             .map_err(|error| failed(status, format!("the proxy's answer is malformed: {error}")))
@@ -1082,7 +1269,12 @@ impl DeviceRelay {
                 ))),
                 token: target.credential.token.clone(),
                 replay: target.credential.replay.clone(),
-                reopen_gate: tokio::sync::Mutex::new(None),
+                reopen_gate: tokio::sync::Mutex::new(ReopenGate::default()),
+                reopen_failure_wait_ms: std::sync::atomic::AtomicU64::new(
+                    target.credential.replay.as_ref().map_or(0, |replay| {
+                        u64::try_from(replay.backoff.first.as_millis()).unwrap_or(u64::MAX)
+                    }),
+                ),
                 proxy_authority: format!("{}:{}", target.url.host(), target.url.port()),
                 intercept_hosts: intercept_hosts
                     .into_iter()
@@ -1806,7 +1998,7 @@ impl ShimLink {
                     if self.inner.replay.is_some()
                         && refusal_names_an_unusable_capture_session(status, &code) =>
                 {
-                    if self.inner.reopen_after(&presented, &code).await.is_some() {
+                    if let Reopened::Session(_) = self.inner.reopen_after(&presented, &code).await {
                         tracing::info!(
                             "credential shim: its capture session was replaced; reattaching"
                         );
@@ -1938,9 +2130,26 @@ async fn forward_to_remote(
             .unwrap_or_else(|| "remote_proxy_refused".to_string());
         if may_reopen && refusal_names_an_unusable_capture_session(status, &code) {
             may_reopen = false;
-            if let Some(replacement) = inner.reopen_after(&presented, &code).await {
-                presented = replacement;
-                continue;
+            match inner.reopen_after(&presented, &code).await {
+                Reopened::Session(replacement) => {
+                    presented = replacement;
+                    continue;
+                }
+                // Decision Q118: the agent is told why no session opens
+                // (`remote_proxy_no_account`, a policy refusal, a rejected
+                // token), not that the closed one is closed.
+                Reopened::Refused(refusal) => {
+                    inner.tunnel_log.record(&event(refusal.status).code(&refusal.code).detail(
+                        format!(
+                            "the proxy refused the relay's request for a capture session to \
+                             replace the closed one ({code}); its refusal is passed on"
+                        ),
+                    ));
+                    agent.write_all(&refusal.response()).await?;
+                    agent.flush().await?;
+                    return Ok(());
+                }
+                Reopened::Stands => {}
             }
         }
         inner.tunnel_log.record(
@@ -1953,6 +2162,9 @@ async fn forward_to_remote(
         agent.flush().await?;
         return Ok(());
     };
+    // Decision Q118: the presented session serves, so the back-off of the
+    // relay's capture-session requests starts over.
+    inner.session_served();
     inner.tunnel_log.record(&event(200));
     agent.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
     if !rest.is_empty() {
@@ -2251,7 +2463,22 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
         }
         _ => None,
     };
+    // The agent draws on the terminal this process shares with it: while it
+    // runs, nothing of this process's goes to stderr (its log is a file; the
+    // refused-tunnel summary below waits for the agent's exit as before).
+    // The relay does not pass stops on to the agent (issue
+    // 2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent):
+    // one ends it at once, after the notices kept from the terminal are
+    // written to the log file.
+    let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
+    #[cfg(unix)]
+    let kept_notices_on_stop = crate::terminal_reservation::KeptNoticesOnStop::while_reserved(
+        stderr_reservation.is_some(),
+    );
     let status = child.status().await;
+    #[cfg(unix)]
+    drop(kept_notices_on_stop);
+    drop(stderr_reservation);
     // The agent is gone: its shim goes with it, which closes its link, and
     // the proxy detaches the session's channel.
     if let Some(shim_task) = shim_task {
@@ -3024,6 +3251,81 @@ mod tests {
                 "{error}"
             );
         }
+    }
+
+    /// Decision Q118: the wait after a failed capture-session request
+    /// doubles from the first wait up to the longest, never below the first.
+    #[test]
+    fn reopen_backoff_doubles_to_the_longest() {
+        let backoff = ReopenBackoff::default();
+        assert_eq!(backoff.first, Duration::from_secs(10));
+        assert_eq!(backoff.longest, Duration::from_secs(300));
+        let mut wait = backoff.first;
+        let mut waits = vec![wait];
+        for _ in 0..7 {
+            wait = backoff.after_failure(wait);
+            waits.push(wait);
+        }
+        assert_eq!(
+            waits.iter().map(Duration::as_secs).collect::<Vec<_>>(),
+            [10, 20, 40, 80, 160, 300, 300, 300]
+        );
+        assert_eq!(backoff.after_failure(Duration::ZERO), backoff.first);
+        // The bounds are the relay's own: the replay file never carries them.
+        let request = serde_json::json!({ "ah_session_id": "ah-1", "agent": "claude" });
+        let short = ReopenBackoff {
+            first: Duration::from_millis(5),
+            longest: Duration::from_millis(20),
+        };
+        let replay = CaptureSessionReplay::new(&request, None).expect("valid").with_backoff(short);
+        let parsed =
+            CaptureSessionReplay::parse(&replay.to_file_bytes().expect("render")).expect("parse");
+        assert_eq!(parsed.backoff, ReopenBackoff::default());
+    }
+
+    /// Decision Q118: the proxy's refusal of the relay's capture-session
+    /// request is what the agent gets, status, code, body and `Retry-After`;
+    /// an answer that names no code, or is no refusal, gives nothing.
+    #[test]
+    fn a_refused_capture_session_request_is_passed_on_as_the_proxy_answered_it() {
+        let body = br#"{"error":"remote_proxy_no_account","message":"no account"}"#;
+        let refusal =
+            ProxyRefusal::of(403, b"HTTP/1.1 403 Forbidden\r\n\r\n", body).expect("a refusal");
+        assert_eq!(refusal.code, "remote_proxy_no_account");
+        let response = String::from_utf8(refusal.response()).expect("text");
+        assert!(
+            response.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "{response}"
+        );
+        assert!(response.contains(&format!("Content-Length: {}\r\n", body.len())));
+        assert!(response.ends_with(std::str::from_utf8(body).expect("text")));
+        assert!(!response.contains("Retry-After"));
+
+        let unavailable = ProxyRefusal::of(
+            503,
+            b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 7\r\n\r\n",
+            br#"{"error":"remote_proxy_token_verifier_unavailable"}"#,
+        )
+        .expect("a refusal");
+        assert!(String::from_utf8_lossy(&unavailable.response()).contains("Retry-After: 7\r\n"));
+
+        assert_eq!(ProxyRefusal::of(201, b"", body), None, "not a refusal");
+        assert_eq!(ProxyRefusal::of(403, b"", b"not json"), None, "no code");
+        assert_eq!(
+            ProxyRefusal::of(403, b"", br#"{"error":""}"#),
+            None,
+            "empty code"
+        );
+        assert_eq!(
+            ProxyRefusal::of(
+                503,
+                b"HTTP/1.1 503 X\r\nRetry-After: soon\r\n",
+                br#"{"error":"x"}"#
+            )
+            .and_then(|refusal| refusal.retry_after),
+            None,
+            "only a delay in seconds is passed on"
+        );
     }
 
     /// LRC-AREQ5: the relay's sessions in order, for the traffic report.

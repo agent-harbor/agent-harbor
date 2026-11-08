@@ -922,12 +922,15 @@ fn notify_session_env(session_id: &str) -> Vec<(String, String)> {
 /// The supervisor-channel variables to export into a child whose own
 /// [`ENV_SESSION_ID`] or daemon database this process is about to replace.
 ///
-/// One production site calls this and nothing else should: the direct
-/// launcher's recorded re-exec
+/// Two production sites call this, each where a launch breaks the ordinary
+/// channel, and nothing else should: the direct launcher's recorded re-exec
 /// (`agent_launchers::recording_infrastructure_env_vars_for_session`, which
-/// overwrites `AH_SESSION_ID` with a recording id of its own). That break alone
-/// is enough to lose the supervisor, so it exports the pair. (`ah review`'s
-/// reviewers are daemon sessions, launched through the same launcher.)
+/// overwrites `AH_SESSION_ID` with a recording id of its own), and the
+/// detached run's spawn (`detach::launch_detached_run`, whose child starts
+/// from the daemon's sanitized environment, without `AH_SESSION_ID`). Either
+/// break alone is enough to lose the supervisor, so each exports the pair.
+/// (`ah review`'s reviewers are daemon sessions, launched through the same
+/// launcher.)
 ///
 /// ## An existing channel is forwarded, not re-derived — and why that way round
 ///

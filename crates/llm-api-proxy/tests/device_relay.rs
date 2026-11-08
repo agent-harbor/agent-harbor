@@ -1212,8 +1212,11 @@ async fn device_relay_reopens_a_capture_session_the_proxy_closed_mid_session() {
 }
 
 /// The bounds of LRC-AREQ5 (`specs/LLM-Request-Capture.md`): when the proxy
-/// refuses the relay's capture-session request, the agent gets the proxy's
-/// original refusal, and the relay sends no second request within
+/// refuses the relay's capture-session request, every tunnel refused until
+/// the relay's next request gets that refusal (decision Q118: here
+/// `remote_proxy_account_not_found`, which names why no session opens,
+/// rather than the closed session's `remote_proxy_capture_session_expired`),
+/// and the relay sends no second request within
 /// `relay::CAPTURE_SESSION_REOPEN_INTERVAL` however many tunnels are refused.
 ///
 /// The scenario of
@@ -1275,11 +1278,15 @@ async fn device_relay_passes_the_refusal_on_when_no_new_capture_session_opens() 
                 line["target"] == "api.anthropic.com:443"
                     && line["outcome"] == "refused"
                     && line["status"] == 403
-                    && line["code"] == "remote_proxy_capture_session_expired"
+                    && line["code"] == "remote_proxy_account_not_found"
             })
             .count()
-            == 2,
-        "both tunnels are logged with the proxy's original refusal",
+            == 2
+            && !lines.iter().any(|line| {
+                line["outcome"] == "refused"
+                    && line["code"] == "remote_proxy_capture_session_expired"
+            }),
+        "both tunnels are logged with the refusal of the relay's request (Q118)",
     );
     let sessions = std::fs::read_dir(scenario.setup.state_dir.join("capture-sessions"))
         .map(|entries| entries.count())

@@ -21,6 +21,23 @@ the dev shell it runs prek directly, as before. The first commit or push from
 outside the shell pays for evaluating it (`nix develop`), and its banner is
 printed with the hook output.
 
+The installer also sets one git option in the repository's local
+configuration (shared by its worktrees), once: `submodule.recurse=true`, so
+that `git rebase`, `git pull --rebase`, `checkout`, `switch` and `reset` move
+the `platform` checkout along with its pin. Without it a rebase onto a commit
+that moves the pin leaves `platform` at the old commit, and the pre-push
+clippy gate lints the old platform sources (see "Pre-push: a submodule left
+at the old pin" below). `submodule.recurse` alone would also make every `git
+push` push the submodule commits the pin needs, so the installer sets
+`push.recurseSubmodules=no` after it and the push stays as it was. It sets
+neither when either option is already set in any scope (that value is your
+choice; opt out with `git config --local submodule.recurse false`), or when
+`.git/config` already has a `[push]` section ahead of where the new
+`[submodule]` one would go: git reads both options and the later one decides
+the push, so it then removes both and prints `could not set
+submodule.recurse=true`. Run `git submodule update --init` after a rebase in
+that case.
+
 If the dev shell cannot be entered, the hook fails with
 `could not enter the Agent Harbor dev shell` and the status of
 `scripts/nix-env.sh`; fix `nix develop` in that checkout, or commit from inside
@@ -312,6 +329,29 @@ error line instead, as
 `clippy-push-gate: cargo metadata failed: error: ...`. The pre-commit
 `clippy` hook prints the same line (prefixed `clippy-scope:`) under cargo's
 full error.
+
+### Pre-push: a submodule left at the old pin
+
+`git rebase` and `git pull --rebase` move a submodule's gitlink but not its
+checkout unless `submodule.recurse` is set (the installer sets it, above). A
+rebase onto a commit that moves the `platform` pin then leaves `git status`
+showing `platform` as modified, and the pre-push hook lints the whole workspace against
+the old platform sources and records nothing (rule 3 below). prek prints a
+passing hook's output only on failure, so the `submodule-checkout-current`
+pre-push hook (`verbose`, run before `clippy-workspace`) prints the warning on
+every such push, and the push goes on:
+
+```text
+clippy-push-gate: WARNING: the push is not linted against the submodules it pins
+clippy-push-gate: platform is checked out at 0123456789ab, but HEAD pins ba9876543210
+clippy-push-gate: a rebase or pull moves a submodule's pin but not its checkout unless submodule.recurse is set; ...
+clippy-push-gate: to check out what HEAD pins: git submodule update --init platform
+```
+
+Run the command it names and push again. The clippy hook's own output names
+the submodule the same way when a push fails. `scripts/test_clippy_push_gate.py`
+(`StalePlatformCheckoutTests`) moves the pin on a local remote, rebases onto it
+and pushes through the real hook.
 
 ### Pre-push: a retry reuses the pass it lost the race with
 

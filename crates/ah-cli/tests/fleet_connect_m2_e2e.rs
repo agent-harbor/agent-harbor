@@ -150,6 +150,20 @@ async fn e2e_login_enrolls_machine_without_ah_enroll() -> Result<()> {
     // --- The milestone's whole claim --------------------------------------
     assert_no_enroll_invocation(&user, &log);
 
+    // `ah login` auto-started the per-user daemon; stop it here rather than
+    // leave it to outlive the test (scripts/check-test-daemons.sh caught it
+    // still running at the end of a suite).
+    let daemon_pid = signal_daemon_stop(&user)?;
+    let exited = wait_until(Duration::from_secs(60), || {
+        !ah_cli::daemon::is_pid_alive(daemon_pid)
+    })
+    .await;
+    assert!(
+        exited,
+        "the daemon must exit after SIGTERM (pid {daemon_pid}); {}",
+        log.context()
+    );
+
     if let Some(mut child) = platform.server.take() {
         let _ = child.kill();
         let _ = child.wait();

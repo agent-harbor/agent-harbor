@@ -291,6 +291,28 @@ async fn async_main() -> Result<DispatchOutcome> {
     }
 }
 
+/// For a command that runs a daemon (`ah server [start|executor-gateway]`,
+/// `ah daemon serve`), the PID file its command line names, if any; `None`
+/// for every other command.
+fn daemon_run_pid_file(command: &Option<Commands>) -> Option<Option<&std::path::Path>> {
+    use ah_cli::daemon::DaemonSubcommands;
+    use ah_cli::server::ServerCommands;
+    match command {
+        Some(Commands::Server(args)) => match &args.command {
+            None => Some(args.access_point.pid_file.as_deref()),
+            Some(ServerCommands::Start(start) | ServerCommands::ExecutorGateway(start)) => {
+                Some(start.pid_file.as_deref())
+            }
+            Some(_) => None,
+        },
+        Some(Commands::Daemon(args)) => match &args.command {
+            DaemonSubcommands::Serve(serve) => Some(serve.pid_file.as_deref()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 async fn run() -> Result<()> {
     // Install the default rustls CryptoProvider before any code path
     // tries to build a rustls ClientConfig / ServerConfig (M14 + LR4
@@ -566,6 +588,14 @@ async fn run() -> Result<()> {
     if is_access_point && logging_args.log_file.is_none() && logging_args.log_dir.is_none() {
         let log_path = get_standard_log_path_for_component("acp-access-point");
         logging_args.log_file = Some(log_path.to_string_lossy().into_owned());
+    }
+    // A daemon of a test never uses the user's own daemon's state or log
+    // (`ah_server::primary_state_guard`). Checked before the log is opened,
+    // and before anything opens the daemon's database.
+    if let Some(pid_file) = daemon_run_pid_file(&cli.command) {
+        let log_file = logging_args.resolve_log_path("agent-harbor");
+        ah_server::primary_state_guard::check_daemon_under_test(Some(&log_file), pid_file)
+            .map_err(anyhow::Error::msg)?;
     }
     let _logging_guard =
         logging_args.init_with_default_level("agent-harbor", should_log_to_file, default_level)?;

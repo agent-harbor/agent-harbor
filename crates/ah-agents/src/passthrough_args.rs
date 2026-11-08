@@ -162,6 +162,62 @@ pub fn selects_model(agent: AgentSoftware, args: &[String]) -> bool {
             .any(|value| value.split_once('=').is_some_and(|(key, _)| key.trim() == "model"))
 }
 
+/// The model the operator's passthrough arguments choose for `agent`, if any:
+/// the value of the last model option ([`model_option`]) or, for Codex, of the
+/// last `-c`/`--config` override of the `model` key, which is the one the
+/// agent CLI acts on.
+///
+/// A value that is empty or starts with `-` is not a model: it is the next
+/// option after a bare `--model` with no value, which [`selects_model`] still
+/// reports so that Agent Harbor adds no model of its own.
+pub fn selected_model(agent: AgentSoftware, args: &[String]) -> Option<String> {
+    let model = model_option(agent);
+    let region = option_region(args);
+    let mut chosen = None;
+    let mut index = 0;
+    while index < region.len() {
+        let arg = region[index].as_str();
+        index += 1;
+        let (value, from_override) = match match_option(arg, &model) {
+            Some(value) => (value, false),
+            None if agent == AgentSoftware::Codex => {
+                match match_option(arg, &CODEX_CONFIG_OVERRIDE) {
+                    Some(value) => (value, true),
+                    None => continue,
+                }
+            }
+            None => continue,
+        };
+        let value = match value {
+            Some(inline) => inline,
+            // A bare option takes the next argument, unless that is another
+            // option, which is then read as one.
+            None => match region.get(index).filter(|next| !next.starts_with('-')) {
+                Some(next) => {
+                    index += 1;
+                    next.as_str()
+                }
+                None => continue,
+            },
+        };
+        let value = if from_override {
+            match value.split_once('=') {
+                Some((key, value)) if key.trim() == "model" => {
+                    value.trim().trim_matches(|quote| quote == '"' || quote == '\'')
+                }
+                _ => continue,
+            }
+        } else {
+            value
+        };
+        let value = value.trim();
+        if !value.is_empty() && !value.starts_with('-') {
+            chosen = Some(value.to_string());
+        }
+    }
+    chosen
+}
+
 pub const DANGEROUSLY_SKIP_PERMISSIONS: OptionSpelling = OptionSpelling {
     long: "dangerously-skip-permissions",
     short: None,
@@ -451,6 +507,63 @@ mod tests {
         assert_eq!(
             option_values(&list, &option),
             vec!["model=a", "model_provider=b", "model=c", "d=e"]
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_selected_model_is_the_last_one_the_agent_reads() {
+        assert_eq!(
+            selected_model(
+                AgentSoftware::Claude,
+                &args(&["--verbose", "--model", "fable"])
+            ),
+            Some("fable".to_string())
+        );
+        assert_eq!(
+            selected_model(
+                AgentSoftware::Claude,
+                &args(&["--model=opus", "--model", "sonnet"])
+            ),
+            Some("sonnet".to_string())
+        );
+        // Claude Code has no `-m`, and nothing after an inner `--` is an option.
+        assert_eq!(
+            selected_model(AgentSoftware::Claude, &args(&["-m", "x"])),
+            None
+        );
+        assert_eq!(
+            selected_model(AgentSoftware::Claude, &args(&["--", "--model", "x"])),
+            None
+        );
+        // A bare `--model` followed by another option names no model.
+        assert_eq!(
+            selected_model(AgentSoftware::Claude, &args(&["--model", "--verbose"])),
+            None
+        );
+        assert_eq!(
+            selected_model(AgentSoftware::Claude, &args(&["--model="])),
+            None
+        );
+        assert_eq!(
+            selected_model(AgentSoftware::Gemini, &args(&["-mpro"])),
+            Some("pro".to_string())
+        );
+        assert_eq!(
+            selected_model(AgentSoftware::Codex, &args(&["-c", "model = \"astra\""])),
+            Some("astra".to_string())
+        );
+        assert_eq!(
+            selected_model(AgentSoftware::Codex, &args(&["--config=model='astra'"])),
+            Some("astra".to_string())
+        );
+        assert_eq!(
+            selected_model(AgentSoftware::Codex, &args(&["-c", "model_provider=x"])),
+            None
+        );
+        assert_eq!(
+            selected_model(AgentSoftware::Claude, &args(&["--verbose"])),
+            None
         );
     }
 

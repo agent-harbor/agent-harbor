@@ -69,7 +69,17 @@ The `AH_DEV_MODE` worktree suffix
 selecting state directories and runtime endpoints. Today it is applied by
 `ah_domain_types::ah_state_base_dir`, `Database::default_daemon_path`, the
 daemon paths in [`ah-server/src/paths.rs`](../crates/ah-server/src/paths.rs),
-the ACP socket in `ah-acp-bridge` and the Windows task-manager pipe name in
+the default log files (`ah_logging::get_standard_log_path`: the daemon's
+`daemon.log` and every other component log move to
+`${XDG_DATA_HOME:-~/.local/share}/agent-harbor/<suffix>/` on Linux,
+`~/Library/Logs/agent-harbor/<suffix>/` on macOS and
+`%APPDATA%\agent-harbor\<suffix>\` on Windows, so a worktree's daemon
+never writes the user's own daemon log; before 2026-11-05 only its state was
+namespaced, and a worktree daemon on a macOS host wrote the primary's
+`~/Library/Logs/daemon.log` for twelve days; nothing moves the logs a
+worktree wrote at the old location, and a reader of a dev-mode daemon's log
+looks in the namespace), the ACP socket in
+`ah-acp-bridge` and the Windows task-manager pipe name in
 `ah_core::task_manager_wire`, only when `AH_DEV_MODE=1` and the working
 directory is inside a git worktree: a run-time, cwd-dependent heuristic, which
 DBISO-AREQ2 rules out. The checkout id replaces it. Until then a `release`

@@ -1,0 +1,99 @@
+#+TITLE: ah branch create --fs-snapshots agentharborfs on Windows fails: the WinFsp host binary is searched only under the branched repo's target/ dir, so an installed ah can never find it
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor on =eli-pc= (Windows 11), driven from the =m4= bastion. =ah= = =C:\Users\zahary\AppData\Local\agent-harbor\bin\ah.exe=, =ah 0.6.16-dev= (channel dev, checkout =4d40c22243b0=) — installed by =home-switch.ps1=, no source checkout at the branched path.
+  :area: AgentHarborFS WinFsp host discovery (=crates/ah-fs-snapshots/src/winfsp_host.rs=, =locate_host_binary=), and the =ah health= provider ranking that advertises it as available
+  :END:
+
+* Observed
+
+  In a throwaway repo (=%TEMP%\ahfsrepro=, =git init= + one commit):
+  #+begin_example
+  ah branch create --name <slug> --cwd . --fs-snapshots agentharborfs \
+      --working-copy cow-overlay --json
+  #+end_example
+  #+begin_example
+  INFO ah_fs_snapshots::agentharborfs: AgentHarborFS mode selected requested_mode=Auto mode=Fuse platform="windows"
+  INFO ah_fs_snapshots::agentharborfs: AgentHarborFS Windows: using control endpoint
+       control_path=C:\Users\zahary\AppData\Local\AgentHarbor\agentharborfs\.agentharborfs\control
+  ERROR ah_cli::agent::workspace: Failed to prepare isolated workspace: Provider error:
+       starting agentharborfs-winfsp-host: locating agentharborfs-winfsp-host.exe:
+       agentharborfs-winfsp-host.exe not found under any of
+       ["C:\\Users\\zahary\\AppData\\Local\\Temp\\ahfsrepro\\target"]
+       (profiles: ["release", "debug"]). Build it with:
+       cargo build --release -p agentharborfs-winfsp-host
+  Error: Generic database error: Provider 'agentharborfs' failed to prepare cow-overlay
+       working-copy mode: ... Try --fs-snapshots=git or --fs-snapshots=auto
+  #+end_example
+
+  Meanwhile =ah health= ranks AgentHarborFs the **primary** provider and calls it
+  available:
+  #+begin_example
+  [ok] Provider: AgentHarborFs (score: 80)
+    [ok] CoW overlay support: yes
+      - WinFsp-backed AgentHarborFS available on Windows (host lazy-spawned on first use)
+  FUSE (AgentHarborFS backend): OK
+  #+end_example
+
+* Root cause
+
+  =locate_host_binary()= (=crates/ah-fs-snapshots/src/winfsp_host.rs:862-923=)
+  searches for =agentharborfs-winfsp-host.exe= **only** under build-output
+  directories derived from the *branched repo*:
+  - =$CARGO_TARGET_DIR/<profile>/agentharborfs-winfsp-host.exe= (if set), and
+  - =<workspace_root>/target/<profile>/agentharborfs-winfsp-host.exe=,
+
+  where =workspace_root = detect_workspace_root()= resolves to the repo being
+  branched (here =%TEMP%\ahfsrepro=, hence the searched
+  =...\ahfsrepro\target=). It never consults:
+  - the directory of the running =ah.exe=
+    (=C:\Users\zahary\AppData\Local\agent-harbor\bin\=, where =home-switch.ps1=
+    installs the CLI), nor
+  - =PATH=, nor any install/bundle location.
+
+  So the host binary is treated as a build artifact of **the repo you branch**,
+  not as part of =ah='s own tooling. An =ah= installed from a release/home-switch
+  bundle — the normal case, with no agent-harbor source tree and no
+  =cargo build= at the branched path — can therefore **never** satisfy the WinFsp
+  backend. The "Build it with: cargo build --release -p agentharborfs-winfsp-host"
+  hint only helps someone sitting in the agent-harbor source tree.
+
+* Expected
+
+  On Windows, =ah branch create --fs-snapshots agentharborfs= should work with an
+  installed =ah=, the way the macOS/Linux daemons are expected to be present as
+  installed components (cf. the macOS daemon-lifecycle sibling below). Concretely:
+  - =locate_host_binary()= should also look **next to the running =ah.exe=**
+    (=std::env::current_exe()= parent) and in the documented install location, so
+    a bundled host binary is found; and/or
+  - the release/home-switch bundle should ship =agentharborfs-winfsp-host.exe=
+    beside =ah.exe=, and discovery should prefer that for a non-dev install while
+    keeping the existing =target/<profile>= search for source-tree/dev use.
+  - =ah health= should not rank AgentHarborFs =score 80= / "available" on Windows
+    when the host binary is undiscoverable for the running =ah= — it is a false
+    positive that contradicts the branch-create failure (degrade the score, or
+    probe =locate_host_binary()= in the health check).
+
+* Suggested direction
+
+  Extend =locate_host_binary()= to search, in order: =$CARGO_TARGET_DIR= and
+  =<workspace>/target= (dev, unchanged, so a freshly built host still wins for
+  source work), then =parentDir(current_exe())= and the install dir. Package the
+  host binary into the Windows bundle so that path resolves for an installed
+  =ah=. Make =ah health='s AgentHarborFs probe reflect host-binary availability
+  on Windows.
+
+* Cross-references
+  - =issues/2026-11-06-ah-branch-create-agentharborfs-fails-on-macos-because-the-fs-snapshots-daemon-is-not-running-and-cannot-be-spawned-on-demand.org=
+    (the macOS sibling: a privileged helper that is expected installed, not
+    produced on demand). This Windows case is the same shape — a helper the
+    provider needs is not shipped with the installed CLI.
+  - =issues/2026-11-06-ah-branch-create-agentharborfs-on-linux-requires-the-workspace-inside-an-agentharborfs-mount.org=
+    (the Linux sibling precondition).
+  - dotfiles =docs/agentharborfs-dogfood-notes.md= (the shared trial channel; M3
+    Windows leg). Note =eli-gpu-laptop= (the originally designated Windows dogfood
+    host) is currently unreachable even from =m4=; this was measured on =eli-pc=,
+    an equivalent reachable Windows host.

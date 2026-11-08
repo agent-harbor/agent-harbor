@@ -270,7 +270,15 @@ suite_owner_start_identity() {
     [[ "$#" -ge 20 ]] || return 1
     printf '%s\n' "${20}"
   else
-    ps -o lstart= -p "$$" 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+    # No /proc (macOS): the start second as `lstart` in the C locale and in
+    # UTC, marked ` UTC`, e.g. `Tue Nov  3 09:14:05 2026 UTC`. The daemon
+    # compares it with the owner's kernel start second, so neither the locale
+    # nor the time zone of the process that reads it may change its spelling
+    # (test_run_binding::parse_utc_lstart).
+    local lstart
+    lstart="$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$$" 2>/dev/null | awk '{$1 = $1; print}')"
+    [[ -n "$lstart" ]] || return 1
+    printf '%s UTC\n' "$lstart"
   fi
 }
 
@@ -299,6 +307,63 @@ printf '%s\n%s\n' "$AH_TEST_SUITE_OWNER_PID" "$AH_TEST_SUITE_OWNER_START_TIME" \
   >"$_suite_owner_file_tmp"
 mv "$_suite_owner_file_tmp" "$_suite_owner_file"
 echo "AH_TEST_SUITE_RUN_ID=$AH_TEST_SUITE_RUN_ID"
+
+# ── Pruning inside the shared target dir ──────────────────────────────────
+# Several sessions build into one $CARGO_TARGET_DIR at different revisions,
+# and each new checkout adds a full set of workspace-member units to it.
+# scripts/prune-cargo-target-units.sh keeps it within a per-profile cap, least
+# recently used first (docs/contributors/Cargo-Target-Disk-Policy.md § 7). It
+# runs here, before and after the suite, because only this wrapper knows when
+# a suite starts and ends: the use-stamp written at the start keeps this
+# suite's units from every other session's pruning while it runs, and the
+# record written at the end is how a unit Cargo found fresh (and so never
+# rewrote) still counts as used.
+#
+# The stamp and the record are written even when pruning is off, so that
+# sessions which do prune still see this one. Pruning itself is skipped with
+# AH_CARGO_TARGET_LRU=0 (the switch the dev-shell sweep honours) and on GitHub
+# Actions (runners sweep from their workflows). A wrapper nested inside
+# another suite does neither: its tests are time-bound, recording costs a walk
+# of every fingerprint, and the outer suite's stamp already covers every unit
+# written while it runs, which its record then names. Nor does a host without
+# Linux's /proc, where nothing ever prunes.
+#
+# It never blocks or fails the suite: it is time-bounded
+# (AH_CARGO_TARGET_PRUNE_TIMEOUT_SECONDS, default 120), rate-limited per target
+# dir (AH_CARGO_TARGET_PRUNE_INTERVAL_MINUTES, default 10), skipped when
+# another run holds the dir's lock, and its status is ignored. Its full output
+# goes to <target>/.unit-prune/prune.log; one summary line is printed.
+#
+# Only for a target dir under the shared `cargo-target` root: an in-tree
+# `target/` is one checkout's, and the pruner refuses any other.
+cargo_target_prune() {
+  local phase="$1" out args=()
+  ((_is_windows)) && return 0
+  [[ "$(uname -s)" == Linux && -z "$_inherited_suite_run_id" ]] || return 0
+  [[ "$(basename "$(dirname "$TARGET_ROOT")")" == cargo-target ]] || return 0
+  args=("--target=$TARGET_ROOT" "--run-id=$AH_TEST_SUITE_RUN_ID" "--checkout=${_wt_root:-$PWD}")
+  if [[ "$phase" == start ]]; then
+    args+=(--suite-start "--owner-pid=$$")
+  else
+    args+=(--suite-end)
+  fi
+  if [[ "${AH_CARGO_TARGET_LRU:-1}" == 0 || -n "${GITHUB_ACTIONS:-}" ]]; then
+    args+=(--no-prune)
+  else
+    args+=("--min-interval-minutes=${AH_CARGO_TARGET_PRUNE_INTERVAL_MINUTES:-10}")
+  fi
+  local bound=()
+  command -v timeout >/dev/null 2>&1 && bound=(timeout "${AH_CARGO_TARGET_PRUNE_TIMEOUT_SECONDS:-120}")
+  out="$("${bound[@]}" "$(dirname "$0")/prune-cargo-target-units.sh" "${args[@]}" </dev/null 2>&1)" || true
+  if [[ -n "$out" ]]; then
+    if [[ -d "$TARGET_ROOT/.unit-prune" ]]; then
+      printf '%s\n' "$out" >>"$TARGET_ROOT/.unit-prune/prune.log" 2>/dev/null || true
+    fi
+    echo "cargo-target prune ($phase): ${out##*$'\n'}"
+  fi
+  return 0
+}
+cargo_target_prune start
 
 cleanup_test_processes() {
   local phase="${1:-cleanup}"
@@ -407,6 +472,7 @@ cleanup_test_suite() {
       status=1
     fi
   fi
+  cargo_target_prune end
   exit "$status"
 }
 trap cleanup_test_suite EXIT
