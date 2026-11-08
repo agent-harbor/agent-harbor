@@ -41,6 +41,10 @@ use crate::tracker::Signal;
 /// The relay binary's file name (`ah_command_trace_proto::command_relay::RELAY_BINARY_NAME`).
 pub const RELAY_BINARY: &str = "ah-command-relay";
 
+/// The variable the relay sets on a command it runs in its own place
+/// (`ah_command_trace_proto::command_relay::IN_PLACE_ENV`).
+pub const IN_PLACE_ENV: &str = "AH_COMMAND_RELAY_IN_PLACE";
+
 /// One process of a listing: a descendant of the supervisor.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TreeProcess {
@@ -52,6 +56,10 @@ pub struct TreeProcess {
     /// Whether the process is the session's command relay (see
     /// [`is_relay_argv`]).
     pub relay: bool,
+    /// Whether the process is a command the relay ran in its own place: its
+    /// argv is the command's, and its exec-time environment holds
+    /// [`IN_PLACE_ENV`]. A process inside such a command's tree has it too.
+    pub in_place: bool,
     pub argv: Vec<String>,
     pub cwd: Option<String>,
 }
@@ -168,8 +176,11 @@ impl ProcessTreeObserver {
                 }
                 continue;
             }
-            let parent_is_relay = by_pid.get(&process.ppid).is_some_and(|parent| parent.relay);
-            if process.relay
+            // A command run in place is a relay's command with no relay above it;
+            // its descendants carry the marker too and are inside it.
+            let parent_is_relay =
+                by_pid.get(&process.ppid).is_some_and(|parent| parent.relay || parent.in_place);
+            if (process.relay || process.in_place)
                 && !parent_is_relay
                 && main_child.is_some_and(|main| descends_from(process, main, &by_pid))
             {
@@ -252,6 +263,7 @@ pub fn list_descendants(supervisor: u32, relay_program: Option<&str>) -> Option<
                     })
                     .unwrap_or_default();
                 let relay = relay_program.is_some_and(|relay| is_relay_argv(&argv, relay));
+                let in_place = has_in_place_marker(pid);
                 let cwd = std::fs::read_link(proc_path(pid, "cwd"))
                     .ok()
                     .map(|cwd| cwd.to_string_lossy().into_owned());
@@ -260,12 +272,33 @@ pub fn list_descendants(supervisor: u32, relay_program: Option<&str>) -> Option<
                     ppid: stat.ppid,
                     start: stat.start,
                     relay,
+                    in_place,
                     argv,
                     cwd,
                 }
             })
             .collect(),
     )
+}
+
+/// Whether `/proc/<pid>/environ` (the environment the process was executed
+/// with) holds [`IN_PLACE_ENV`]. Unreadable (another user's process, one that
+/// exited) reads as not marked, which is the conservative side for a process
+/// that was a command's own: it then shows no tool execution, as before.
+#[cfg(target_os = "linux")]
+fn has_in_place_marker(pid: u32) -> bool {
+    use std::io::Read;
+    // The first 256 KiB: the marker is appended to the environment, so a huge
+    // environment is read to its end only up to this bound.
+    let Ok(file) = std::fs::File::open(format!("/proc/{pid}/environ")) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    if file.take(256 * 1024).read_to_end(&mut bytes).is_err() {
+        return false;
+    }
+    let marker = [IN_PLACE_ENV.as_bytes(), b"=1"].concat();
+    bytes.split(|byte| *byte == 0).any(|entry| entry == marker.as_slice())
 }
 
 /// The descendants of `root` (not `root` itself), walked down through the

@@ -23,6 +23,7 @@ fn process(pid: u32, ppid: u32, start: u64, argv: &[&str]) -> TreeProcess {
         ppid,
         start,
         relay: argv.first().is_some_and(|program| program.ends_with("ah-command-relay")),
+        in_place: false,
         argv: argv.iter().map(|arg| arg.to_string()).collect(),
         cwd: Some("/work".to_string()),
     }
@@ -339,4 +340,118 @@ fn list_descendants_reads_a_real_tree() {
         ah_agent_activity::list_descendants(supervisor_pid, None).is_none(),
         "a supervisor that is gone has no listing, not an empty one"
     );
+}
+
+/// A command the relay ran in its own place (issue
+/// `2026-11-08-a-command-the-relay-runs-in-place-is-invisible-to-the-activity-record`):
+/// its argv is the command's, so only the marker in its exec-time environment
+/// says it is a tool execution.
+fn in_place(pid: u32, ppid: u32, start: u64, command: &[&str]) -> TreeProcess {
+    TreeProcess {
+        in_place: true,
+        ..process(pid, ppid, start, command)
+    }
+}
+
+#[test]
+fn a_command_run_in_place_is_a_tool_execution() {
+    let mut observer = ProcessTreeObserver::new(SUPERVISOR);
+    observer.observe(&idle_tree());
+    let mut tree = idle_tree();
+    tree.push(in_place(120, 103, 30, &["make", "test"]));
+    // The command's own children carry the marker too and are inside it.
+    tree.push(in_place(121, 120, 31, &["cc", "-c", "x.c"]));
+    let signals = observer.observe(&tree);
+    let (started, finished) = tool_ids(&signals);
+    assert_eq!(
+        started,
+        vec!["relay:120:30".to_string()],
+        "one tool, not two"
+    );
+    assert!(finished.is_empty());
+    assert!(signals.iter().any(|signal| matches!(
+        signal,
+        Signal::ToolStarted { command, .. } if command == "make test"
+    )));
+
+    let (_, finished) = tool_ids(&observer.observe(&idle_tree()));
+    assert_eq!(finished, vec!["relay:120:30".to_string()]);
+}
+
+/// The checkpoint is held while the command runs, and a job it left behind
+/// (adopted by the supervisor) is background, not a tool.
+#[test]
+fn a_command_run_in_place_holds_the_checkpoint_and_its_orphan_is_background() {
+    let mut observer = ProcessTreeObserver::new(SUPERVISOR);
+    let mut tracker = ActivityTracker::new(Observability::all());
+    tracker.apply(Signal::TurnStarted);
+    tracker.apply(Signal::Screen(ah_agent_activity::Ui::IdlePrompt));
+    tracker.apply(Signal::Parked(ah_agent_activity::ParkKind::TurnEnded));
+    observer.observe(&idle_tree());
+    let mut tree = idle_tree();
+    tree.push(in_place(120, 103, 30, &["tail", "-f", "log"]));
+    for signal in observer.observe(&tree) {
+        tracker.apply(signal);
+    }
+    assert!(
+        !is_safe_checkpoint(tracker.record()),
+        "a tool execution blocks"
+    );
+
+    // The command ends and a job it started stays, adopted by the supervisor.
+    let mut after = idle_tree();
+    after.push(in_place(130, SUPERVISOR, 40, &["sleep", "600"]));
+    let signals = observer.observe(&after);
+    let (started, _) = tool_ids(&signals);
+    assert!(
+        started.is_empty(),
+        "an adopted process is not a tool execution"
+    );
+    assert!(
+        signals
+            .iter()
+            .any(|signal| matches!(signal, Signal::BackgroundStarted { pid: 130, .. }))
+    );
+    for signal in signals {
+        tracker.apply(signal);
+    }
+    assert!(
+        is_safe_checkpoint(tracker.record()),
+        "background work does not block"
+    );
+}
+
+/// The Linux reader sees the marker in a real process's exec-time environment.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_reader_sees_the_in_place_marker_of_a_real_process() {
+    use std::process::{Command, Stdio};
+    let me = std::process::id();
+    let spawn = |marked: bool| {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", "sleep 30"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if marked {
+            command.env(ah_agent_activity::IN_PLACE_ENV, "1");
+        }
+        command.spawn().expect("a shell starts")
+    };
+    let (mut marked, mut plain) = (spawn(true), spawn(false));
+    let listing =
+        ah_agent_activity::list_descendants(me, None).expect("the test process is listed");
+    let find = |pid: u32| {
+        listing
+            .iter()
+            .find(|process| process.pid == pid)
+            .map(|process| process.in_place)
+    };
+    let result = (find(marked.id()), find(plain.id()));
+    let _ = marked.kill();
+    let _ = plain.kill();
+    let _ = marked.wait();
+    let _ = plain.wait();
+    assert_eq!(result, (Some(true), Some(false)));
 }

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-08
   :observed_in: code read during the LU-M5 review (agents @ c60fbc2d60 + the LU-M5 process-tree change)
   :area: crates/ah-command-relay/src/relay.rs (=exec_in_place=), crates/ah-agent-activity/src/process_tree.rs (=is_relay_argv=)
@@ -46,3 +46,15 @@
   exec-time environment), and the process-tree reader counts the outermost
   marked process as a tool execution. The marker would be inherited by the
   command's own children, which the "outermost" rule already excludes.
+
+* Resolution
+
+  The relay sets =AH_COMMAND_RELAY_IN_PLACE=1 in the environment of a command
+  it runs in place (=exec_in_place=), and the process-tree reader
+  (=has_in_place_marker=, =classify=) counts the outermost relay-or-marked
+  process as a tool execution. Tests:
+  =test_a_command_run_in_place_carries_the_in_place_marker= (ah-command-relay),
+  =a_command_run_in_place_is_a_tool_execution=,
+  =a_command_run_in_place_holds_the_checkpoint_and_its_orphan_is_background=
+  and =the_reader_sees_the_in_place_marker_of_a_real_process=
+  (ah-agent-activity). Each fails with the fix reverted.

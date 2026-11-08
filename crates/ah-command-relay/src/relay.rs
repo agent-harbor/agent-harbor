@@ -343,7 +343,14 @@ pub fn hello(socket: &std::path::Path) -> io::Result<OwnedFd> {
 /// agent would have run.
 pub fn exec_in_place(invocation: &Invocation, signals: &SignalState) -> ! {
     let argv = pointers(&invocation.argv);
-    let env = pointers(&invocation.env);
+    // The command carries a marker that it runs in the relay's place, which is
+    // how the activity record counts it as a tool execution once its argv no
+    // longer names the relay (`IN_PLACE_ENV`).
+    let mut marked = invocation.env.clone();
+    marked.push(c_string(
+        format!("{}=1", ah_command_trace_proto::command_relay::IN_PLACE_ENV).into_bytes(),
+    ));
+    let env = pointers(&marked);
     // SAFETY: this process is about to be replaced by the command, so setting
     // the dispositions and mask it must start with is exactly what a forked
     // child does before `exec`.

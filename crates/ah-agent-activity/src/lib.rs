@@ -76,7 +76,9 @@ pub use probe_exec::{
 };
 #[cfg(target_os = "linux")]
 pub use process_tree::list_descendants;
-pub use process_tree::{ProcessTreeObserver, RELAY_BINARY, TreeProcess, is_relay_argv};
+pub use process_tree::{
+    IN_PLACE_ENV, ProcessTreeObserver, RELAY_BINARY, TreeProcess, is_relay_argv,
+};
 pub use record::{ActivityItem, ActivityRecord, Draft, Observed, Turn, Ui};
 pub use screen::classify_screen;
 pub use snapshot::{

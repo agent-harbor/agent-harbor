@@ -996,6 +996,41 @@ fn test_a_failed_takeover_leaves_the_command_relayed() {
     );
 }
 
+/// A command the relay runs in its own place carries a marker, so a process
+/// listing can tell it from any other process once its argv no longer names the
+/// relay; a command the relay takes over does not (it runs below the relay,
+/// which the listing already recognises by its argv).
+#[test]
+fn test_a_command_run_in_place_carries_the_in_place_marker() {
+    let log = TestLog::new("relay_in_place_marker");
+    let mut tree = ProcessTree::new("relay_in_place_marker");
+    let recorder = Recorder::new();
+    let say = |command: &mut Command, tree: &mut ProcessTree| -> String {
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = spawn_detached(tree, command);
+        let stdout: OwnedFd = child.stdout.take().expect("stdout").into();
+        let _ = child.wait();
+        String::from_utf8_lossy(&read_all(stdout)).trim().to_string()
+    };
+    let argv = [
+        "sh",
+        "-c",
+        "printf %s \"${AH_COMMAND_RELAY_IN_PLACE-unset}\"",
+    ];
+    assert_eq!(
+        say(&mut relayed(None, "/bin/sh", &argv, &log), &mut tree),
+        "1",
+        "no takeover socket: in place, marked: {log}"
+    );
+    let mut interposed = relayed(Some(&recorder.socket), "/bin/sh", &argv, &log);
+    interposed.env("AI_AGENT", "claude-code_2-1-272_harness");
+    assert_eq!(
+        say(&mut interposed, &mut tree),
+        "unset",
+        "a command the relay took over is not marked: {log}"
+    );
+}
+
 /// The relay runs a command it cannot take over in its own place (the same
 /// process, nothing between the agent and the command): no takeover socket;
 /// a Claude Code tool shell whose output is not the Bash tool's file (the

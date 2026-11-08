@@ -812,10 +812,14 @@ from the code or the specs but not yet observed.
 > - A relay that cannot take its command over runs it in its own place
 >   (`execve` in the same process: no answer from the recorder within 2 s, a
 >   command sharing the controlling terminal, a duplicated standard stream).
->   The process then shows the command's argv, not the relay's, and the tree
->   does not see it as a tool execution. Until the relay marks such a command,
->   only the turn keeps the checkpoint closed while it runs (issue
->   `2026-11-08-a-command-the-relay-runs-in-place-is-invisible-to-the-activity-record`).
+>   The process then shows the command's argv, not the relay's, so the relay
+>   sets `AH_COMMAND_RELAY_IN_PLACE=1` in the environment it passes to the
+>   command (`/proc/<pid>/environ` keeps the exec-time environment), and the
+>   tree reader counts the outermost marked process, or a relay, as a tool
+>   execution. The marker is inherited by the command's own children, which
+>   the "outermost" rule excludes, and a job it leaves for the supervisor to
+>   adopt is background. A process whose environment cannot be read (another
+>   user's) reads as unmarked.
 > - Relays exist only for shell-string commands (`interposes_on`). A tool
 >   that execs a program directly or runs in the agent's own process shows no
 >   relay, and only the turn, still `running` while it runs, keeps the
