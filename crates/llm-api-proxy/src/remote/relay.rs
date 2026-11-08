@@ -2466,10 +2466,12 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
     // The agent draws on the terminal this process shares with it: while it
     // runs, nothing of this process's goes to stderr (its log is a file; the
     // refused-tunnel summary below waits for the agent's exit as before).
-    // The relay does not pass stops on to the agent (issue
+    // The relay does not pass stops on to the agent (issues
+    // 2026-11-08-the-linux-device-relay-does-not-pass-stop-signals-on-to-the-agent
+    // and, on macOS,
     // 2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent):
-    // one ends it at once, after the notices kept from the terminal are
-    // written to the log file.
+    // one ends it at once, so it always exits because of the stop, after
+    // the notices kept from the terminal are written to the log file.
     let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
     #[cfg(unix)]
     let kept_notices_on_stop = crate::terminal_reservation::KeptNoticesOnStop::while_reserved(
