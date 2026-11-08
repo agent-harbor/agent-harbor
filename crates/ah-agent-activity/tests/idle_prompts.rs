@@ -164,3 +164,14 @@ fn a_prompt_needs_a_rule_on_both_sides_for_agy() {
     let input = "────────────────────\n>\n────────────────────\n? for shortcuts\n";
     assert_eq!(classify("agy", input), Ui::IdlePrompt);
 }
+
+/// Claude Code 2.1.312, measured in the lab on 2026-11-09 with the model mocked:
+/// the composer sits between two rules, above one status line. The stale echo
+/// `❯ run it` above it is not the input.
+#[test]
+fn idle_prompt_claude_code() {
+    assert_eq!(
+        classify("claude-code", screen!("claude-after-turn")),
+        Ui::IdlePrompt
+    );
+}

@@ -77,3 +77,13 @@ fn the_input_row_must_be_near_the_bottom() {
     let padded = format!("❯ say hi\n──────\n  ? for shortcuts\n{}", "\n".repeat(30));
     assert_eq!(classify("claude-code", &padded), Ui::IdlePrompt);
 }
+
+/// The window is exactly four non-blank rows: the rows the measured idle screens
+/// use (two) with margin, and one fewer than the shortest captured dialog under
+/// an echo. Pins the constant so a change to it is a decision.
+#[test]
+fn the_window_below_the_input_row_is_four_rows() {
+    let rows = |n: usize| format!("❯ say hi\n{}", "  row\n".repeat(n));
+    assert_eq!(classify("claude-code", &rows(4)), Ui::IdlePrompt);
+    assert_eq!(classify("claude-code", &rows(5)), Ui::Unknown);
+}

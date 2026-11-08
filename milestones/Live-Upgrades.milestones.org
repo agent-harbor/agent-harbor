@@ -500,6 +500,15 @@
         and every update prompt. The recorder's question recognizer is not
         shown to see any of the captured dialogs; the screen rules hold
         without it.
+      - [ ] Review findings left open (2026-11-09): the window is the only
+        guard, so a dialog of four rows or fewer under a stale echo still reads
+        as idle (none captured; every real dialog has nine or more rows); a
+        multi-line draft of three or more continuation rows reads unknown and
+        so blocks the checkpoint, which Live-Upgrades.md § draft says a draft
+        does not (the screen draft itself is unchanged); idle screens with
+        five or more rows below the prompt (Claude tip and autocomplete rows,
+        codex queued messages or a slash popup) read unknown; opencode's
+        =BarBlock= is not covered by the window.
       - Lab: =idle-prompt-lab.sh= takes =LAB_TOOL=1= (the first answer is a
         tool call or question, =LAB_DIALOG=cmd|write|question=), =LAB_ASK=1=
         (each agent set to ask), =LAB_NOTRUST=1=, =LAB_CMD=, =LAB_MOCK_VER=
@@ -609,6 +618,34 @@
       (run helper scripts with =bash script=); a long =just= run under the
       anti-halting shim is moved to the background after a while, so run it
       with =setsid nohup= to a log and watch the log.
+
+*** Update (2026-11-09, fleet session lu-m5c, launched by agent-upgrades)
+    - Landed on =agents=: the agent-raised dialogs (item "Negative screens"
+      above): real dialog fixtures for Claude Code, codex, grok, opencode and
+      agy, a false idle found and fixed in =classify_screen= (red first, revert
+      checked), a measured Claude Code idle screen, the lab harness's dialog
+      modes, a separate adversarial review whose open findings are listed in
+      that item.
+    - Not done: (2) the probe's =ScenarioDriver= is not started. Scope found:
+      the lab script holds each agent's scratch-home setup (config, mock port,
+      version), which a Rust driver would carry; =turn_end_report= needs each
+      agent's hook or notify channel wired to a marker (Claude Stop hook, codex
+      =notify=, grok and agy hooks, opencode's AH plugin), =tool_is_relay_child=
+      needs the command relay and the process tree, and =resume_restores_history=
+      needs the mock to receive the earlier turns. The screen-only checks
+      (=quit_exits=, resume shows the earlier reply, the turn ends at the
+      measured idle prompt) can be done with tmux and =classify_screen= alone.
+    - (3) amp: unchanged, still blocked on the mock's missing thread wire (issue
+      =2026-11-08-the-scenario-mock-keeps-no-amp-threads-so-amp-resume-cannot-be-measured=).
+    - Lab notes: the mock keys its capability tables on the agent version
+      (=LAB_MOCK_VER=); a scripted tool step must come first in the timeline and
+      a question needs the scenario's =enterPlanMode= for codex, which did not
+      surface it here; agy needs a raw =run_command=; commit hooks reformat
+      files and refuse the first commit (restage); the =platform= submodule
+      needs =git submodule update --init --reference ../platform platform=
+      before any cargo run; =just test-rust-package= builds every helper
+      binary first (tens of minutes on a fresh workspace), so use
+      =test-rust-package-focused= while iterating.
 
 *** Hand-off (written 2026-11-08 by lu-cursor-m4, at its context limit)
     - Landed: 9997bd9096 (on =agents= through 7995b2aaed). The process-tree
