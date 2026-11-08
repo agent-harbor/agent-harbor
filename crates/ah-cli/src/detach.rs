@@ -1296,12 +1296,21 @@ pub async fn register_launch_session(
     let mut daemon_unreachable_after = None;
     if start_daemon && crate::rest_cli::direct_api_base_url_for(&Default::default()).is_none() {
         let attempt_started = Instant::now();
-        if let Err(error) = crate::rest_cli::ensure_local_daemon_started().await {
-            tracing::warn!(
-                "could not start the local daemon before registering the launch's session: \
-                 {error:#}"
-            );
-            daemon_unreachable_after = Some(attempt_started.elapsed());
+        match crate::run_sessions::within_launch_daemon_wait(
+            "starting the local daemon before registering the launch's session",
+            crate::rest_cli::ensure_local_daemon_started(),
+        )
+        .await
+        {
+            Some(Ok(_)) => {}
+            Some(Err(error)) => {
+                tracing::warn!(
+                    "could not start the local daemon before registering the launch's session: \
+                     {error:#}"
+                );
+                daemon_unreachable_after = Some(attempt_started.elapsed());
+            }
+            None => daemon_unreachable_after = Some(attempt_started.elapsed()),
         }
     }
 

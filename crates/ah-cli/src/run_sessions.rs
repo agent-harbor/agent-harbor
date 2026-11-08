@@ -71,7 +71,7 @@ use ah_notification_routing::{
     ChildSessionStatus, STATUS_FINISHED, STATUS_RECLAIMED, SessionLifecycle, TerminalOutcome,
     lifecycle_of_status,
 };
-use tracing::warn;
+use tracing::{debug, warn};
 
 /// The status a run's session row carries while it is going.
 const STATUS_RUNNING: &str = "running";
@@ -120,6 +120,15 @@ pub struct RunSessions {
     /// remembering to finish the children first — which is a list that grows
     /// with every `?` added between registration and the reviewer loop.
     reviewers: std::sync::Mutex<Vec<String>>,
+    /// When a write through this handle last gave up on the database's write
+    /// lock. Every later write that is not a run's end is skipped for
+    /// [`WRITE_SUSPENSION`] after it ([`Self::writes_suspended`]): each would
+    /// wait out the same bound on the same lock, and a launch that makes a
+    /// dozen writes before its agent starts would spend a dozen bounds finding
+    /// out what the first said. The suspension ends, so a lock that was only
+    /// busy for a few seconds does not cost the run its owner pid, workspace
+    /// record and status for the rest of its life.
+    lock_timed_out_at: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
 /// What a run's session row records about the work the run is.
@@ -183,6 +192,60 @@ pub struct LaunchRunDescriptor<'a> {
 /// lock (`docs/Database-Migrations.md` § Concurrent SQLite opens). Every
 /// `RunSessions::open` is bounded, `ah review`'s included: a first open whose
 /// genesis migration outlasts it goes on without the row and says so.
+/// How long writes that are not a run's end stay skipped after one gave up on
+/// the database lock ([`RunSessions::writes_suspended`]).
+const WRITE_SUSPENSION: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How many times a run's terminal status write is tried while the lock is
+/// held. It is the one write whose loss leaves the row `running` (and holding
+/// its `--name`) until a daemon restart, so it gets [`LAUNCH_DATABASE_LOCK_WAIT`]
+/// this many times over.
+const TERMINAL_WRITE_ATTEMPTS: usize = 3;
+
+/// How long a launch waits for the local daemon to start or accept it before it
+/// goes on without it. The underlying waits (spawn lock, readiness, connect
+/// retries) add up to two minutes, which a daemon stuck on its own database lock
+/// or migration spends in full while the user sees a blank terminal.
+pub(crate) const LAUNCH_DAEMON_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Run `wait`, a launch's wait on the local daemon, for at most
+/// [`LAUNCH_DAEMON_WAIT`]. On expiry the launch is told on the terminal and in
+/// the log which wait it gave up on and the likeliest cause, and `None` comes
+/// back so the launch goes on without the daemon.
+pub(crate) async fn within_launch_daemon_wait<T>(
+    what: &str,
+    wait: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    within_daemon_wait(LAUNCH_DAEMON_WAIT, what, wait).await
+}
+
+/// [`within_launch_daemon_wait`] with the bound given, so a test need not wait
+/// out the launch's.
+async fn within_daemon_wait<T>(
+    bound: std::time::Duration,
+    what: &str,
+    wait: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match tokio::time::timeout(bound, wait).await {
+        Ok(done) => Some(done),
+        Err(_elapsed) => {
+            let text = format!(
+                "{what} did not finish within {}s; the daemon is probably busy on its own \
+                 database (daemon.sqlite is write-locked) or migrating it. The launch goes on \
+                 without it.",
+                bound.as_secs()
+            );
+            warn!(
+                component = "ah-cli",
+                operation = "launch_daemon_wait",
+                "{text}"
+            );
+            let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("ah: {text}\n"));
+            None
+        }
+    }
+}
+
 pub(crate) const LAUNCH_DATABASE_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl RunSessions {
@@ -229,6 +292,7 @@ impl RunSessions {
                 database_path: path.clone(),
                 run_id: run_id.to_string(),
                 reviewers: std::sync::Mutex::new(Vec::new()),
+                lock_timed_out_at: std::sync::Mutex::new(None),
             }),
             Err(error) => {
                 Self::complain(format_args!(
@@ -249,12 +313,20 @@ impl RunSessions {
     /// [`crate::session_progress::ProgressChannel::with_queue`].
     pub async fn with_database_path(path: &Path, run_id: &str) -> Option<Self> {
         let url = format!("sqlite:{}", path.display());
-        match DatabaseManager::with_path(&url).await {
+        // Bounded like [`Self::open`]: this is also how a run's end settles an
+        // unrecorded launch's row, which must not wait out the pool's 60 s.
+        match DatabaseManager::with_path_and_migration_lock_wait(
+            &url,
+            ah_local_db::MigrationLockWait::AtMost(LAUNCH_DATABASE_LOCK_WAIT),
+        )
+        .await
+        {
             Ok(db) => Some(Self {
                 db,
                 database_path: path.to_path_buf(),
                 run_id: run_id.to_string(),
                 reviewers: std::sync::Mutex::new(Vec::new()),
+                lock_timed_out_at: std::sync::Mutex::new(None),
             }),
             Err(error) => {
                 Self::complain(format_args!(
@@ -406,11 +478,9 @@ impl RunSessions {
                     // origin its reviewers could not raise feedback requests.
                     if let Err(error) = crate::task::record_cli_task_origin(&tasks, &task_id).await
                     {
-                        warn!(
-                            component = "ah-cli",
-                            operation = "review_session",
-                            run_id = %self.run_id,
-                            "could not record the review run's origin channel: {error:#}"
+                        self.write_failed(
+                            "record the review run's origin channel",
+                            &format_args!("{error:#}"),
                         );
                     }
                     Some(self.run_id.clone())
@@ -419,11 +489,9 @@ impl RunSessions {
                     // Not fatal, and not silent: the session row is still worth
                     // writing without a task, because the id resolving matters
                     // more than the prompt being rendered.
-                    warn!(
-                        component = "ah-cli",
-                        operation = "review_session",
-                        run_id = %self.run_id,
-                        "could not record the review run's task row: {error:#}"
+                    self.write_failed(
+                        "record the review run's task row",
+                        &format_args!("{error:#}"),
                     );
                     None
                 }
@@ -471,7 +539,7 @@ impl RunSessions {
         // autoincrement rather than the run id: a detached run registers twice
         // (launcher, then child) and an unguarded insert would leave two rows
         // for one session.
-        if has_task && !already_recorded {
+        if has_task && !already_recorded && !self.writes_suspended("the launch parameters") {
             let vcs = launch_vcs(repo_root).await;
             let launch = TaskLaunchParamsRecord {
                 id: 0,
@@ -489,11 +557,9 @@ impl RunSessions {
                 codex_workspace: None,
             };
             if let Err(error) = self.db.create_task_record(&launch).await {
-                warn!(
-                    component = "ah-cli",
-                    operation = "review_session",
-                    run_id = %self.run_id,
-                    "could not record the review run's launch parameters: {error:#}"
+                self.write_failed(
+                    "record the review run's launch parameters",
+                    &format_args!("{error:#}"),
                 );
             }
         }
@@ -1006,6 +1072,9 @@ impl RunSessions {
     /// Record the pid of the process that owns the run, so an operator reading
     /// the session row can find the detached process the run is living in.
     pub async fn record_owner_pid(&self, pid: u32) {
+        if self.writes_suspended("recording the detached run's owner pid") {
+            return;
+        }
         let tenant = TenantContext::default();
         let sessions = ah_local_db::SessionStore::new(self.db.database().pool(), &tenant);
         let Ok(Some(mut record)) = sessions.get(&self.run_id).await else {
@@ -1013,11 +1082,9 @@ impl RunSessions {
         };
         record.pid_agent = Some(i64::from(pid));
         if let Err(error) = sessions.update(&record).await {
-            warn!(
-                component = "ah-cli",
-                operation = "review_session",
-                run_id = %self.run_id,
-                "could not record the detached run's owner pid: {error:#}"
+            self.write_failed(
+                "record the detached run's owner pid",
+                &format_args!("{error:#}"),
             );
         }
     }
@@ -1044,6 +1111,9 @@ impl RunSessions {
         mount_path: &Path,
         bound_clone: Option<(&Path, &str)>,
     ) {
+        if self.writes_suspended("recording the resolved workspace provider") {
+            return;
+        }
         let tenant = match self.session_tenant(&self.run_id).await {
             Ok(tenant) => tenant,
             Err(error) => {
@@ -1091,11 +1161,9 @@ impl RunSessions {
         );
         record.runtime_config = Some(serde_json::Value::Object(map).to_string());
         if let Err(error) = sessions.update(&record).await {
-            warn!(
-                component = "ah-cli",
-                operation = "review_session",
-                run_id = %self.run_id,
-                "could not record the resolved workspace provider: {error:#}"
+            self.write_failed(
+                "record the resolved workspace provider",
+                &format_args!("{error:#}"),
             );
         }
     }
@@ -1112,15 +1180,26 @@ impl RunSessions {
     /// `specs/Session-Handles.md` SH-AREQ5). Every other failure is reported
     /// and the registration goes on, as it always has.
     async fn write_session(&self, record: &SessionRecord, what: &str) -> anyhow::Result<()> {
+        if self.writes_suspended(what) {
+            return Ok(());
+        }
         if let Err(error) = self.db.create_session(record).await {
             match error {
                 ah_core::Error::Database(held @ ah_local_db::Error::SessionNameHeld { .. }) => {
                     return Err(held.into());
                 }
-                error => Self::complain(format_args!(
-                    "could not register {what} ({}): {error:#}",
-                    record.id
-                )),
+                error => {
+                    self.note_write_error(&format!("{error:#}"));
+                    Self::complain(format_args!(
+                        "could not register {what} ({}): {error:#}",
+                        record.id
+                    ));
+                    // The row is not there: the Git baseline recorded against
+                    // it would only wait for the same lock.
+                    if self.writes_suspended("the Git baseline of the unregistered session") {
+                        return Ok(());
+                    }
+                }
             }
         }
         let tenant = match self.session_tenant(&record.id).await {
@@ -1278,6 +1357,9 @@ impl RunSessions {
     }
 
     async fn set_status(&self, session_id: &str, status: &str, ended: bool) {
+        if !ended && self.writes_suspended("a session status update") {
+            return;
+        }
         let tenant = match self.session_tenant(session_id).await {
             Ok(tenant) => tenant,
             Err(error) => {
@@ -1307,13 +1389,21 @@ impl RunSessions {
             }
         }
         let ended_at = ended.then(|| chrono::Utc::now().to_rfc3339());
-        if let Err(error) = store.update_status(session_id, status, ended_at.as_deref()).await {
-            warn!(
-                component = "ah-cli",
-                operation = "review_session",
-                session_id,
-                status,
-                "could not update the session's status: {error:#}"
+        let mut written = store.update_status(session_id, status, ended_at.as_deref()).await;
+        // The terminal write is retried while the lock is the only thing wrong
+        // with it ([`TERMINAL_WRITE_ATTEMPTS`]); any other write is skipped.
+        for _ in 1..TERMINAL_WRITE_ATTEMPTS {
+            let locked = matches!(&written, Err(error)
+                if ah_local_db::is_lock_timeout_message(&format!("{error:#}")));
+            if !ended || !locked {
+                break;
+            }
+            written = store.update_status(session_id, status, ended_at.as_deref()).await;
+        }
+        if let Err(error) = written {
+            self.write_failed(
+                &format!("update the session's status to {status}"),
+                &format_args!("{error:#}"),
             );
             return;
         }
@@ -1347,17 +1437,86 @@ impl RunSessions {
     /// a terminal that is gone (a viewer's closed tmux pane, where every write
     /// fails with `EIO`), and a failed write must not panic, which would abort
     /// the run before it settles. `eprintln!` panics on a failed write.
+    ///
+    /// A message that carries SQLite's "database is locked" gets the cause
+    /// named ([`lock_wait_cause`]), so a launch that skipped a write says why on
+    /// the terminal and in the log rather than printing a bare SQLite code.
     fn complain(message: std::fmt::Arguments<'_>) {
+        let text = message.to_string();
+        let cause = lock_wait_cause(&text);
+        let text = text + cause.as_deref().unwrap_or_default();
+        warn!(component = "ah-cli", operation = "review_session", "{text}");
+        let _ =
+            std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("ah review: {text}\n"));
+    }
+
+    /// Remember that a write gave up on the database lock, so the writes after
+    /// it are skipped ([`Self::writes_suspended`]).
+    fn note_write_error(&self, text: &str) {
+        if ah_local_db::is_lock_timeout_message(text) {
+            if let Ok(mut at) = self.lock_timed_out_at.lock() {
+                *at = Some(std::time::Instant::now());
+            }
+        }
+    }
+
+    /// Whether a write that is not the run's end should be skipped because an
+    /// earlier one already waited out its bound on the database lock. A run's
+    /// terminal writes ([`Self::set_status`] with `ended`, `finish_run`,
+    /// `stop_run`) are never skipped: by then the lock is usually free, and the
+    /// row left `running` is what the daemon's sweep has to clean up.
+    fn writes_suspended(&self, what: &str) -> bool {
+        let suspended = self
+            .lock_timed_out_at
+            .lock()
+            .ok()
+            .and_then(|at| *at)
+            .is_some_and(|at| at.elapsed() < WRITE_SUSPENSION);
+        if suspended {
+            debug!(
+                component = "ah-cli",
+                operation = "review_session",
+                run_id = %self.run_id,
+                "skipping {what}: an earlier write gave up on the database lock"
+            );
+        }
+        suspended
+    }
+
+    /// A launch write that failed and was skipped: logged, as before, and also
+    /// said on the terminal when the cause is the daemon database's write lock,
+    /// which is the one failure a user can act on (a long-running `ah` process
+    /// holds it) and the one that used to look like a hang.
+    fn write_failed(&self, what: &str, error: &dyn std::fmt::Display) {
+        let text = error.to_string();
+        self.note_write_error(&text);
+        if lock_wait_cause(&text).is_some() {
+            Self::complain(format_args!("could not {what}: {text}"));
+            return;
+        }
         warn!(
             component = "ah-cli",
             operation = "review_session",
-            "{message}"
-        );
-        let _ = std::io::Write::write_fmt(
-            &mut std::io::stderr(),
-            format_args!("ah review: {message}\n"),
+            run_id = %self.run_id,
+            "could not {what}: {text}"
         );
     }
+}
+
+/// The cause to append to a message about a skipped launch write when the write
+/// failed on SQLite's lock: the daemon database's one writer was held by another
+/// process for the whole bound the launch gave its handle
+/// ([`LAUNCH_DATABASE_LOCK_WAIT`], applied to the handle's `busy_timeout` by the
+/// bounded open). `None` for every other failure.
+fn lock_wait_cause(message: &str) -> Option<String> {
+    ah_local_db::is_lock_timeout_message(message).then(|| {
+        format!(
+            " (cause: the daemon database, daemon.sqlite, stayed write-locked by another \
+             process for the launch's {}s bound; this write was skipped and the launch goes on. \
+             Another long-running `ah` process or the daemon holds the lock)",
+            LAUNCH_DATABASE_LOCK_WAIT.as_secs()
+        )
+    })
 }
 
 /// The `sessions` status string for a terminal outcome.
@@ -2769,5 +2928,44 @@ mod tests {
             Some(name.to_string()),
             "the replacement keeps the name"
         );
+    }
+}
+
+#[cfg(test)]
+mod daemon_wait_tests {
+    use std::time::{Duration, Instant};
+
+    /// A daemon that never answers costs the launch its bound, not the two
+    /// minutes of the waits underneath, and the launch is told (`None`).
+    #[tokio::test]
+    async fn a_daemon_wait_that_never_ends_is_given_up_on_at_its_bound() {
+        let started = Instant::now();
+        let outcome = super::within_daemon_wait(
+            Duration::from_millis(100),
+            "starting the test daemon",
+            std::future::pending::<()>(),
+        )
+        .await;
+        assert!(outcome.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_daemon_wait_that_ends_in_time_returns_its_result() {
+        let outcome =
+            super::within_daemon_wait(Duration::from_secs(30), "starting the test daemon", async {
+                7
+            })
+            .await;
+        assert_eq!(outcome, Some(7));
+    }
+
+    #[test]
+    fn the_launch_waits_for_the_daemon_far_less_than_the_discovery_timeout() {
+        assert!(super::LAUNCH_DAEMON_WAIT < Duration::from_secs(120));
     }
 }

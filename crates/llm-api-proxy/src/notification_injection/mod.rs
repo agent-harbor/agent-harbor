@@ -494,7 +494,14 @@ impl NoteInjector {
         Ok(Some(SessionQueue {
             // A reader appends nothing; an empty allowlist makes that
             // structural.
-            queue: AgentEventQueue::new(store.pool().clone(), AdmissionAllowlist::new()),
+            // Its claims and cursor moves are writes of the daemon database:
+            // they go to the daemon that owns it, and are made here only when
+            // it is unavailable (`specs/Agent-Notification-Channel.md`
+            // § "The daemon is the single writer").
+            queue: AgentEventQueue::new(store.pool().clone(), AdmissionAllowlist::new())
+                .with_forwarder(std::sync::Arc::new(
+                    ah_server::queue_forwarder::DaemonQueueForwarder::for_database(database),
+                )),
             org_id: target.org_id,
             session_id: target.session_id,
         }))
