@@ -818,8 +818,12 @@ from the code or the specs but not yet observed.
 >   tree reader counts the outermost marked process, or a relay, as a tool
 >   execution. The marker is inherited by the command's own children, which
 >   the "outermost" rule excludes, and a job it leaves for the supervisor to
->   adopt is background. A process whose environment cannot be read (another
->   user's) reads as unmarked.
+>   adopt is background. The relay removes an inherited marker before it runs
+>   anything, so a relay below an in-place command (Agent Harbor run by an
+>   agent's command) starts a fresh scope. A process whose environment cannot
+>   be read (another user's, a setuid program) or that rebuilt its own
+>   (`env -i`, `sudo`) reads as unmarked and shows no tool execution; only the
+>   turn then holds the checkpoint for it.
 > - Relays exist only for shell-string commands (`interposes_on`). A tool
 >   that execs a program directly or runs in the agent's own process shows no
 >   relay, and only the turn, still `running` while it runs, keeps the

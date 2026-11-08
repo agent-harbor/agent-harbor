@@ -1492,3 +1492,37 @@ fn test_a_goose_shaped_call_without_a_terminal_is_released_by_the_takeover() {
         "{log}"
     );
 }
+
+/// A relay that runs inside a command another relay ran in place inherits the
+/// marker; it must not pass that on, or everything below the inner relay would
+/// read as inside one command, and exactly one marker reaches a command run in
+/// place.
+#[test]
+fn test_an_inherited_in_place_marker_does_not_reach_the_next_command() {
+    let log = TestLog::new("relay_in_place_marker_inherited");
+    let mut tree = ProcessTree::new("relay_in_place_marker_inherited");
+    let recorder = Recorder::new();
+    let count = |command: &mut Command, tree: &mut ProcessTree| -> String {
+        command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let mut child = spawn_detached(tree, command);
+        let stdout: OwnedFd = child.stdout.take().expect("stdout").into();
+        let _ = child.wait();
+        String::from_utf8_lossy(&read_all(stdout)).trim().to_string()
+    };
+    let argv = ["sh", "-c", "env | grep -c '^AH_COMMAND_RELAY_IN_PLACE='"];
+    let mut in_place = relayed(None, "/bin/sh", &argv, &log);
+    in_place.env("AH_COMMAND_RELAY_IN_PLACE", "1");
+    assert_eq!(
+        count(&mut in_place, &mut tree),
+        "1",
+        "one marker, not the inherited one and a new one: {log}"
+    );
+    let mut interposed = relayed(Some(&recorder.socket), "/bin/sh", &argv, &log);
+    interposed.env("AI_AGENT", "claude-code_2-1-272_harness");
+    interposed.env("AH_COMMAND_RELAY_IN_PLACE", "1");
+    assert_eq!(
+        count(&mut interposed, &mut tree),
+        "0",
+        "a command the relay took over does not inherit it either: {log}"
+    );
+}

@@ -101,7 +101,11 @@ pub fn main() -> ! {
     // Nothing **inside** a command is interposed on. (Removed from this
     // process's environment too, so the shim loaded here never rewrites a
     // spawn the command makes.)
-    for variable in RELAY_SELECTION_ENV.iter().chain(std::iter::once(&LOG_ENV)) {
+    // The in-place marker goes too: an inherited one (this relay runs inside a
+    // command another relay ran in place) would mark everything below it, and
+    // the activity record counts only the outermost marked process.
+    let in_place = ah_command_trace_proto::command_relay::IN_PLACE_ENV;
+    for variable in RELAY_SELECTION_ENV.iter().chain([&LOG_ENV, &in_place]) {
         std::env::remove_var(variable);
     }
     // The shim silenced its own diagnostics for **this** process, because the
@@ -346,10 +350,12 @@ pub fn exec_in_place(invocation: &Invocation, signals: &SignalState) -> ! {
     // The command carries a marker that it runs in the relay's place, which is
     // how the activity record counts it as a tool execution once its argv no
     // longer names the relay (`IN_PLACE_ENV`).
-    let mut marked = invocation.env.clone();
-    marked.push(c_string(
+    // First, so a long environment cannot push it past what a reader of
+    // `/proc/<pid>/environ` takes.
+    let mut marked = vec![c_string(
         format!("{}=1", ah_command_trace_proto::command_relay::IN_PLACE_ENV).into_bytes(),
-    ));
+    )];
+    marked.extend(invocation.env.iter().cloned());
     let env = pointers(&marked);
     // SAFETY: this process is about to be replaced by the command, so setting
     // the dispositions and mask it must start with is exactly what a forked
