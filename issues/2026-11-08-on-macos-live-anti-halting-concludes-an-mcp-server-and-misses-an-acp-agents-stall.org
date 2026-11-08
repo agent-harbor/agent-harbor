@@ -132,6 +132,62 @@
   above; the client's own log is not captured by the test, which is the next
   thing to add.
 
+** Root cause of the acp_client cell (2026-11-08, m3, a6da0b7893e)
+
+  Not SIP, and not the client: the stand-in agent (=node=) dies with
+  =SIGSEGV= in the command-trace shim the moment it spawns its command, so
+  the session sees the agent exit non-zero without a turn end
+  (=acp_session.rs=, the exit safety net) and reports =failed=. Diagnosed
+  with test-local instrumentation (reverted): the agent logged =initialize=,
+  =session/new= and =session/prompt=, then neither its =spawn= =error= /
+  =exit= nor its own =exit=. The crash report of the same second
+  (=~/Library/Logs/DiagnosticReports/node-2026-11-08-134928.ips=):
+
+  #+begin_example
+  EXC_BAD_ACCESS (SIGSEGV) KERN_PROTECTION_FAILURE, "Could not determine thread index for stack guard region"
+  main thread, 252 frames: my_posix_spawn -> __stackable_call_next_posix_spawn -> __stackable_call_chain_posix_spawn
+    -> propagate_posix_spawn -> EnvScriptRewrite::for_exec -> exec_image_compat::... (12 nested cycles)
+  usedImages: two images named libah_command_trace_shim.dylib
+  #+end_example
+
+  The agent's =DYLD_INSERT_LIBRARIES= was
+
+  #+begin_example
+  <cargo-target>/debug/deps/libah_command_trace_shim.dylib:<cargo-target>/debug/libah_command_trace_shim.dylib
+  #+end_example
+
+  Two copies of the shim (same size, different inodes: cargo copies the
+  =deps/= artifact up one level) are loaded in one process. The first is
+  the one =ah tui acp-client= injects for its own bridge
+  (=setup_command_tracing= → =find_installed_shim=, which prefers =deps/= in
+  a development build); the second is the recorder's
+  (=find_command_trace_shim_lib=, =debug/=), which the copy loaded in the
+  client propagates onto the agent's =posix_spawn= (=stackable-hooks=
+  =auto_propagation= dedupes only the same file). Only this cell has both:
+  it is the one shape where a recorder's shim reaches a client that runs its
+  own bridge (=--task-manager-socket=). On macOS each copy resolves the
+  "original" =posix_spawn= by scanning images (=dyld_insert_libraries.rs=
+  =resolve_by_scanning=), and dyld hands each copy the other copy's
+  interposed replacement, so the two hooks call each other until the main
+  thread's stack guard is hit. Linux has a guard for exactly this
+  (=ld_preload.rs= =resolve_original= / =later_copy_original=, "skips other
+  copies", 2026-11-03, issue
+  =2026-11-02-a-second-command-trace-shim-preloaded-under-an-agent-harbor-session-overflows-the-stack-so-mitm-tests-run-from-a-session-fail.org=);
+  =dyld_insert_libraries.rs= has no equivalent.
+
+  Fix directions (an implementation choice, not a spec question):
+
+  1. Port the multi-copy guard to the dyld path: recognise another
+     stackable-hooks copy (it exports =__STACKABLE_PROPAGATION_REGISTRY=)
+     and reach the real function without going through it. dyld applies
+     every image's interposing to lookups from every other image, so this
+     needs the defining image's export trie, or one copy that defers to the
+     other.
+  2. Keep one copy per process: the ACP client injects the shim this
+     process already loads (its own =DYLD_INSERT_LIBRARIES= entry) when it
+     has one, and both finders use one search order. This fixes the cell,
+     but not a user's outer session that preloads a different shim build.
+
 * Related
 
   - [[file:2026-10-20-macos-withholds-another-process-environment.org][2026-10-20-macos-withholds-another-process-environment]]: once suspected as the cause of the first failure; ruled out by the root cause above.
