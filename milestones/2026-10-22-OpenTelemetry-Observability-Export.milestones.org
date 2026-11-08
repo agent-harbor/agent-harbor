@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M2 — enrich the proxy's gen_ai.chat / gen_ai.responses spans (built on crates/ah-otel and llm-api-proxy/src/otel.rs) with ah-llm-cost usage, cost and wait attributes, and add the credential-wait, rate-limit-wait and Active Proxy child spans.
-  :last_updated: 2026-11-07
-  :current_milestone: M2
-  :executive_summary: M1 done (crates/ah-otel exporter, AH_TRACEPARENT propagation, telemetry shield); config loading into the binaries lands with M4. Planned: native OpenTelemetry (OTLP/gRPC and OTLP/HTTP) span and metric export bridge across llm-api-proxy, ah-active-proxy, ah-recorder, and ah-server using gen_ai.* and ah.* semantic conventions, guaranteed Outbound Secret Shielding before export, and turnkey presets for Langfuse, Datadog, Grafana Tempo, and Honeycomb.
+  :next_steps: Implement M3 — ah.session / ah.turn / ah.command_exec spans in ah-recorder with snapshot metadata, deliver the recorder's current turn to the proxy as ah-traceparent, and bridge ah-analytics derivations to OTel metrics.
+  :last_updated: 2026-11-08
+  :current_milestone: M3
+  :executive_summary: M1 done (crates/ah-otel exporter, AH_TRACEPARENT propagation, telemetry shield). M2 done (gen_ai.* / ah.cost.* LLM spans on both proxy paths, wait child spans, Active Proxy transaction span; proxies install their exporter from AH_TELEMETRY_OTEL); loading [telemetry.otel] from layered config in ah-cli / ah-server / recorder lands with M4. Planned: native OpenTelemetry (OTLP/gRPC and OTLP/HTTP) span and metric export bridge across llm-api-proxy, ah-active-proxy, ah-recorder, and ah-server using gen_ai.* and ah.* semantic conventions, guaranteed Outbound Secret Shielding before export, and turnkey presets for Langfuse, Datadog, Grafana Tempo, and Honeycomb.
   :END:
 
 * Introduction
@@ -140,19 +140,19 @@
 
 ** M2: LLM Generation & Active Proxy Spans (gen_ai.* and ah.cost.*)
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :END:
 
 *** Deliverables
-    - [ ] Replace the stub =MetricsCollector::export= in =crates/llm-api-proxy/src/metrics/mod.rs= and wire both =proxy.rs= and =mitm.rs= to emit =gen_ai.chat= / =gen_ai.responses= spans conforming to OpenTelemetry Generative AI semantic conventions.
-    - [ ] Populate full =ah-llm-cost= token and pricing attributes on every LLM span: =gen_ai.usage.input_tokens=, =gen_ai.usage.output_tokens=, =gen_ai.usage.cache_read.input_tokens=, =gen_ai.usage.cache_creation.input_tokens=, =ah.llm.usage.uncached_input_tokens=, =ah.llm.usage.cache_write_5m_tokens=, =ah.llm.usage.cache_write_1h_tokens=, =ah.cost.usd=, =ah.cost.microdollars=, =ah.cost.cache_outcome=, and =ah.cost.miss_reason=.
-    - [ ] Emit child spans for proxy credential-rotation wait (=ah.proxy.credential_wait=), rate-limit absorption wait (=ah.proxy.rate_limit_wait=), and =crates/ah-active-proxy= deterministic tool-call correction transactions (=ah.active_proxy.transaction= with =ah.active_proxy.status= and =ah.active_proxy.rule_id=).
+    - [X] Replace the stub =MetricsCollector::export= in =crates/llm-api-proxy/src/metrics/mod.rs= and wire both =proxy.rs= and =mitm.rs= to emit =gen_ai.chat= / =gen_ai.responses= spans conforming to OpenTelemetry Generative AI semantic conventions.
+    - [X] Populate full =ah-llm-cost= token and pricing attributes on every LLM span: =gen_ai.usage.input_tokens=, =gen_ai.usage.output_tokens=, =gen_ai.usage.cache_read.input_tokens=, =gen_ai.usage.cache_creation.input_tokens=, =ah.llm.usage.uncached_input_tokens=, =ah.llm.usage.cache_write_5m_tokens=, =ah.llm.usage.cache_write_1h_tokens=, =ah.cost.usd=, =ah.cost.microdollars=, =ah.cost.cache_outcome=, and =ah.cost.miss_reason=.
+    - [X] Emit child spans for proxy credential-rotation wait (=ah.proxy.credential_wait=), rate-limit absorption wait (=ah.proxy.rate_limit_wait=), and =crates/ah-active-proxy= deterministic tool-call correction transactions (=ah.active_proxy.transaction= with =ah.active_proxy.status= and =ah.active_proxy.rule_id=).
 
 *** Verification
     - test_name: test_llm_proxy_emits_gen_ai_and_ah_cost_spans_on_base_url_and_mitm_paths
-      description: Both explicit base-URL and transparent TLS MITM requests emit OTLP gen_ai.chat spans with accurate token breakdowns, microdollar cost from PriceTable, cache hit/miss classification from CacheClassifier, and proxy vs model wait times.
-      status: pending
+      description: Explicit base-URL requests and transparent TLS MITM requests (HTTP/1.1, HTTP/2 and the OpenAI Responses WebSocket) emit OTLP gen_ai.chat / gen_ai.responses spans with accurate token breakdowns, microdollar cost from PriceTable, cache hit/miss classification from CacheClassifier, and proxy vs model wait times.
+      status: passing
       file: crates/llm-api-proxy/src/metrics/mod.rs
       vacuity_guard: Drives a two-turn cached conversation through the proxy and asserts exact non-zero values for `gen_ai.usage.cache_read.input_tokens`, `ah.cost.microdollars`, `ah.cost.cache_outcome == "hit"`, and `ah.proxy.model_wait_ms > 0` on the received OTLP span.
       negative_control: An unpriced model omits `ah.cost.usd` rather than reporting a false `0.0` cost.
@@ -161,7 +161,7 @@
 
     - test_name: test_active_proxy_correction_emits_child_span_with_rule_metadata
       description: When ah-active-proxy validates or repairs a tool call, it emits an ah.active_proxy.transaction child span under the parent gen_ai.* span recording the rule ID, outcome status, and transaction latency.
-      status: pending
+      status: passing
       file: crates/ah-active-proxy/src/transaction.rs
       vacuity_guard: Asserts that a repaired tool call produces a child span with `parent_span_id == gen_ai_span.span_id`, `ah.active_proxy.status == "corrected"`, and the exact `ah.active_proxy.rule_id`.
       negative_control: When Active Proxy is disabled, no `ah.active_proxy.transaction` child span is emitted.
@@ -169,12 +169,54 @@
       allowed_mocks: None.
 
 *** Implementation Details
-    (Populated when milestone work begins)
+    Implemented 2026-11-08.
+
+    - =crates/llm-api-proxy/src/metrics/mod.rs=: the stub =MetricsCollector::export= is
+      replaced by the real export of one base-URL exchange; both paths complete the
+      M1 span with =export_llm_span= when the exchange finishes (=proxy.rs=
+      =proxy_request=; =mitm.rs= =finish_mitm_llm_span=, now called after the capture
+      record exists, on HTTP/1.1 and HTTP/2; and on the MITM's OpenAI Responses
+      WebSocket, Codex's transport, where =proxy_http11_websocket= starts a
+      =gen_ai.responses= span at each turn's =response.create=, parented under the
+      upgrade request's =ah-traceparent= or the session, finishes it at
+      =response.completed=, records the turn's overload holds as rate-limit waits, and
+      ends a turn the socket abandons as a failed span). It sets =gen_ai.system= (provider host,
+      else dialect), =gen_ai.response.{id,model,finish_reasons}=, the
+      =ah_llm_cost::UsageBreakdown= token attributes, =ah.cost.usd= /
+      =ah.cost.microdollars= (built-in =PriceTable=, served model, omitted when
+      unpriced), =ah.cost.cache_outcome= / =ah.cost.miss_reason= (one
+      =CacheClassifier= + =ObservationEncoder= per prompt-cache stream, fed in
+      completion order under one lock), =ah.proxy.wait_ms=, =ah.proxy.model_wait_ms=
+      and =ah.proxy.credential_account= (hashed with =hash_account_names=).
+    - Waits: =RequestWaitTiming= (=proxy.rs=) and the MITM overload outcome now keep
+      each absorbed wait as a =WaitInterval=; each becomes an
+      =ah.proxy.credential_wait= / =ah.proxy.rate_limit_wait= child span.
+      =handle_live_request= takes the timing from =proxy_request=, so a request that
+      ends in an error still reports its waits.
+    - =crates/ah-active-proxy/src/telemetry.rs= (feature =otel=):
+      =TransactionSpan= / =settle_item_traced= run one item through the pipeline and
+      the rewriter's settle and return an =ah.active_proxy.transaction= child span of
+      the exchange's LLM span (status, decision, rule id/revision, pipeline revision;
+      no content). With no pipeline (Active Proxy =off=) the item passes through and
+      no span exists. The proxy does not run the Active Proxy yet (Active Proxy M5
+      adopts it there); the span API is what that integration calls, emitting the
+      returned span through its =TelemetryEmitter=.
+    - Production wiring: =ProxyTelemetry::install_from_env= reads the
+      =[telemetry.otel]= table from =AH_TELEMETRY_OTEL= (JSON) and installs the
+      exporter in the =proxy=, =raw-tls-mitm= and =raw-tls-mitm-launch= entry points
+      (the launch wrapper with its session's telemetry shield, and a bounded flush on
+      exit). A refused table is logged and the proxy runs without export. Setting
+      =AH_TELEMETRY_OTEL= from layered configuration in =ah-cli=, =ah-server= and the
+      recorder is a new M4 deliverable.
 
 *** Key Source Files
     - =crates/llm-api-proxy/src/metrics/mod.rs= — OTel span and metric emission for LLM proxy requests
     - =crates/llm-api-proxy/src/mitm.rs= — MITM capture hook into the OTel span builder
-    - =crates/ah-active-proxy/src/transaction.rs= — Active Proxy item-transaction child span instrumentation
+    - =crates/ah-active-proxy/src/transaction.rs= — verification of the transaction child span
+    - =crates/ah-active-proxy/src/telemetry.rs= — =ah.active_proxy.transaction= span (feature =otel=)
+    - =crates/llm-api-proxy/src/otel.rs= — =ProxyTelemetry=, exporter installation from =AH_TELEMETRY_OTEL=
+    - =crates/llm-api-proxy/src/proxy.rs= — base-URL span completion and wait intervals
+    - =crates/llm-api-proxy/src/main.rs= — exporter installation in the proxy entry points
     - =crates/ah-llm-cost/src/classify.rs= — cache outcome and miss-reason attributes
 
 ** M3: Recorder, Command Execution, Snapshot & Anti-Halting Span Bridge
@@ -226,6 +268,7 @@
     - [ ] Implement turnkey preset resolvers for =langfuse=, =datadog=, =grafana=, and =honeycomb= in =crates/ah-config-types= and the OTel exporter, wiring canonical endpoints, authentication headers (=Authorization: Basic=, =dd-api-key=, =X-Scope-OrgID=, =x-honeycomb-team=), and vendor-specific attribute mappings (=langfuse.session.id=, =langfuse.cost.total=, =dd.llmobs.ml_app=, Tempo metric exemplars, and Honeycomb high-cardinality bubble-up tags).
     - [ ] Implement =ah telemetry status [--json]= and =ah telemetry test-export= in =crates/ah-cli= to inspect queue health, drop counters, and secret-shield redaction counts, and to send a synthetic canary-shielded trace to verify end-to-end vendor ingestion.
     - [ ] Add backpressure and fault-isolation tests proving that an unreachable, hanging, or HTTP-500 OTLP endpoint drops oldest items cleanly after =max_queue_size= and adds zero blocking latency to =llm-api-proxy= or =ah-recorder=.
+    - [ ] Load =[telemetry.otel]= from layered configuration (repo =.agents/config.toml=, org/team DB layers) in =ah-cli=, the =ah-server= daemon and the recorder (=ah agent record=); install and shut down (flushing) their own exporters; and export the resolved table as =AH_TELEMETRY_OTEL= to the =llm-api-proxy= processes they launch (=proxy=, =raw-tls-mitm=, =raw-tls-mitm-launch=), which install their exporters from it since M2. Until this lands, no production launcher sets =AH_TELEMETRY_OTEL=, so nothing exports outside tests.
 
 *** Verification
     - test_name: test_otel_vendor_presets_langfuse_datadog_grafana_honeycomb_wire_format

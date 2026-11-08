@@ -2522,6 +2522,10 @@ struct SecretShieldingCliArgs {
 /// on the response.
 struct ShieldingComponents {
     request_shield_runtime: Arc<RequestShieldRuntime>,
+    /// The session's telemetry scanner over the same known values, so an
+    /// exported span carries the placeholder the provider saw
+    /// (`specs/OpenTelemetry-Observability-Export.md` § "Structural Rules").
+    telemetry_shield: ah_otel::TelemetryShield,
     /// `None` for a `third_party_no_store` session. Not "disabled": TPWI M16
     /// deliverable 2 requires the reversible un-shield to be structurally
     /// unavailable, and
@@ -2619,6 +2623,7 @@ fn build_shielding_components(
     Some(ShieldingComponents {
         request_shield_runtime,
         response_rehydrator,
+        telemetry_shield: llm_api_proxy::secret_shielding::telemetry_shield(Some(&resolved)),
     })
 }
 
@@ -3461,13 +3466,22 @@ async fn run_raw_tls_mitm_launch(
     // `session_trust` was resolved at the very top of this function, before any
     // side effect — see the comment there for why the position matters.
     let shielding = build_shielding_components(&secret_shielding, &session_trust);
-    let (request_shield_runtime, response_rehydrator) = match shielding {
+    let (request_shield_runtime, response_rehydrator, telemetry_shield) = match shielding {
         Some(components) => (
             Some(components.request_shield_runtime),
             components.response_rehydrator,
+            components.telemetry_shield,
         ),
-        None => (None, None),
+        None => (
+            None,
+            None,
+            llm_api_proxy::secret_shielding::telemetry_shield(None),
+        ),
     };
+    // OpenTelemetry: the session's LLM spans, when the launcher handed this
+    // wrapper an enabled `[telemetry.otel]` table.
+    let telemetry = llm_api_proxy::otel::ProxyTelemetry::install_from_env_or_log(telemetry_shield);
+    let telemetry_for_shutdown = telemetry.clone();
     // Native SSH-Remote-Sessions routing (Proxy-Driven-Command-Routing, M20
     // steps 3-4): when the launcher requests proxy-sourced command routing
     // (`--populate-command-allowlist`, emitted by `ah agent start` for native
@@ -3568,7 +3582,7 @@ async fn run_raw_tls_mitm_launch(
             event_tx: notification_event_tx.clone(),
             request_shield_runtime,
             response_rehydrator,
-            telemetry: None,
+            telemetry,
             shield_event_tx: None,
             pattern_event_tx: None,
             allowlist: allowlist_handle,
@@ -3892,6 +3906,14 @@ async fn run_raw_tls_mitm_launch(
         let _ = server_join.await;
     }
     finish_capture_log(capture_tx, capture_task, RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT).await?;
+    // 5. Ship the drained exchanges' LLM spans (bounded, like every drain
+    //    here): the exporter batches on a timer, so the last turn's spans
+    //    would otherwise still be queued when this process exits.
+    if let Some(telemetry) = &telemetry_for_shutdown {
+        if !telemetry.flush(RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT).await {
+            tracing::warn!("OpenTelemetry flush timed out; the last LLM spans may be lost");
+        }
+    }
     // After the drain above, every exchange that completed is in the ledger.
     if let Some(ledger) = account_cache_ledger {
         ledger.write_summary(&out_dir.join(CACHE_AFFINITY_SUMMARY_FILE))?;
@@ -4348,7 +4370,11 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         event_tx: notification_event_tx,
         request_shield_runtime: None,
         response_rehydrator: None,
-        telemetry: None,
+        // OpenTelemetry, when the launcher handed this listener an enabled
+        // `[telemetry.otel]` table; no session secrets are shielded here.
+        telemetry: llm_api_proxy::otel::ProxyTelemetry::install_from_env_or_log(
+            llm_api_proxy::secret_shielding::telemetry_shield(None),
+        ),
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
@@ -4752,6 +4778,16 @@ async fn run_proxy_server(
                 p.set_exchange_monitors(p.exchange_monitors().clone().with_capture(Arc::new(
                     llm_api_proxy::traffic_capture::LlmTrafficCapture::new(policy, ""),
                 )));
+            }
+            // OpenTelemetry: export this proxy's LLM spans when the launcher
+            // handed it an enabled `[telemetry.otel]` table
+            // (`specs/OpenTelemetry-Observability-Export.md`). This proxy
+            // shields no session secrets, so the telemetry scanner runs the
+            // pattern backstop and the URL-credential stripper only.
+            if let Some(telemetry) = llm_api_proxy::otel::ProxyTelemetry::install_from_env_or_log(
+                llm_api_proxy::secret_shielding::telemetry_shield(None),
+            ) {
+                p.set_telemetry(telemetry);
             }
             p
         }

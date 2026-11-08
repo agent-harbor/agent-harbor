@@ -840,9 +840,11 @@ dependencies = [
 name = "ah-active-proxy"
 version = "0.6.17"
 dependencies = [
+ "ah-active-proxy",
  "ah-config-types",
  "ah-domain-types",
  "ah-llm-cost",
+ "ah-otel",
  "anthropic-ai-sdk",
  "async-openai",
  "blake3",
