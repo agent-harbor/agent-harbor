@@ -829,7 +829,20 @@ The host defines four kinds. They share the frame/compositing model and differ i
   [`activity_feed_sanitization`](../crates/ah-tui/tests/activity_feed_sanitization.rs)
   discipline to plugin content. A plugin _may_ supply a size-limited per-item
   frame, but never controls where the item sorts.
-- **`slot`** is a tiny box in a host-managed inline location.
+- **`slot`** is a tiny box in a host-managed inline location. The host
+  registers each location and the content it accepts; a manifest names the
+  location of each slot it contributes (`"slots": [{ "id": "ci", "location":
+"session-viewer.status-bar" }]`). The first location is
+  `session-viewer.status-bar`: a widget the user names in the status bar's
+  template as `<plugin-id>.<id>`. It takes typed content through `slot/upsert`
+  (its forms widest first, each a short text with an optional theme role, whether
+  it is visible, and an action that opens one of the plugin's panels, runs one
+  of its input commands or opens a link), not a frame, so the host fits and
+  degrades it like a built-in widget
+  ([Session-Viewer-Status-Bar.md § Contributed widgets](Session-Viewer-Status-Bar.md#contributed-widgets)).
+  The method and the manifest's `location` field are an additive minor of the
+  frozen v1 contract ([V1 Contract Freeze](#v1-contract-freeze)): protocol
+  `1.1`, with a deliberate re-freeze of the baseline.
 
 **Targeting is explicit.** Because each extension point declares its tier, a
 plugin's **manifest makes plain what it targets** — and a plugin that contributes
@@ -1092,6 +1105,7 @@ Host → Core
   activity/item         { contributionId, item: { kind, sortKey, ts, title, body, links, frame? } }  // → activity feed (commercial)
   inbox/upsert          { contributionId, item: { kind, title, body, urgency, actions, state, links, ts } }  // → dashboard inbox
   inbox/retract         { contributionId, itemId }
+  slot/upsert           { contributionId, viewer, visible, forms: [{ text, style? }], action? }  // → a host slot, e.g. the session viewer status bar
   data/subscribe        { scope: "session" | "project" | "global", id?, metrics: [...] }
   data/query            { ... }                          // one-shot rollup read
   timeseries/append     { series, points: [{ labels, value, unit?, ts }] }

@@ -128,7 +128,10 @@ mod keys {
     pub const ORIGIN_HOST: &str = "origin_host";
     pub const NATIVE_SESSION_ID: &str = "native_session_id";
     pub const NATIVE_PATH: &str = "native_path";
-    pub const IMPORTED: &str = "imported";
+    /// Written by entries built before FSA10, which marked an imported
+    /// session; no longer read, and removed whenever such an entry is
+    /// written again. Provenance is the origin and native fields above.
+    pub const RETIRED_IMPORTED: &str = "imported";
 }
 
 /// What one turn of an entry holds. Its one-letter code is what the payload
@@ -282,12 +285,12 @@ pub struct SessionIndexMetadata {
     pub origin_node: Option<String>,
     /// That machine's host name.
     pub origin_host: Option<String>,
-    /// An imported session's id in its agent's own store.
+    /// The session's id in its agent's own store, where its provenance
+    /// states one (an imported session's).
     pub native_session_id: Option<String>,
-    /// An imported session's file or store path on its machine.
+    /// The session's file or store path on its machine, where its provenance
+    /// states one.
     pub native_path: Option<String>,
-    /// Registered by `POST /api/v1/sessions/import`.
-    pub imported: bool,
     pub task_id: Option<String>,
     /// The server's recording of the session.
     pub ahr_path: Option<String>,
@@ -326,7 +329,6 @@ impl SessionIndexMetadata {
         take(&mut self.native_path, &newer.native_path);
         take(&mut self.task_id, &newer.task_id);
         take(&mut self.ahr_path, &newer.ahr_path);
-        self.imported |= newer.imported;
         if !newer.created_at.trim().is_empty()
             && (self.created_at.trim().is_empty() || earlier(&newer.created_at, &self.created_at))
         {
@@ -370,9 +372,6 @@ impl SessionIndexMetadata {
         push("Origin", &origin);
         push("Native session", &self.native_session_id);
         push("Native path", &self.native_path);
-        if self.imported {
-            lines.push("Imported: yes".to_string());
-        }
         lines.join("\n")
     }
 
@@ -407,11 +406,7 @@ impl SessionIndexMetadata {
         put(keys::ORIGIN_HOST, &self.origin_host);
         put(keys::NATIVE_SESSION_ID, &self.native_session_id);
         put(keys::NATIVE_PATH, &self.native_path);
-        if self.imported {
-            extra.insert(keys::IMPORTED.to_string(), "true".to_string());
-        } else {
-            extra.remove(keys::IMPORTED);
-        }
+        extra.remove(keys::RETIRED_IMPORTED);
     }
 
     fn read_back(session: &DecryptedChatSession) -> Self {
@@ -435,7 +430,6 @@ impl SessionIndexMetadata {
             origin_host: get(keys::ORIGIN_HOST),
             native_session_id: get(keys::NATIVE_SESSION_ID),
             native_path: get(keys::NATIVE_PATH),
-            imported: extra.get(keys::IMPORTED).is_some_and(|v| v == "true"),
             task_id: get(keys::TASK_ID),
             ahr_path: get(keys::AHR_PATH),
             created_at: session.created_at.clone(),

@@ -162,8 +162,15 @@ function hermeticEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
     'TMUX',
     'TMUX_PANE',
   ]);
+  // Run from inside an agent session (an agent testing its own change), the
+  // environment also names that session and its agent: its id and sockets,
+  // and the agent binaries `ah <agent>` launches. A test process that kept
+  // them would attach what it starts to the outer session and launch the
+  // real agent rather than the test's stand-in.
+  const inheritedSession =
+    /^(AH_SESSION_|AH_RECORDER_|AH_CMDTRACE_|AH_NOTIFICATION_|AH_MONITORING|AH_AGENT_LAUNCHED_BY$|AH_[A-Z_]+_BINARY$|CLAUDE_CODE_|CLAUDECODE$)/;
   const env: NodeJS.ProcessEnv = Object.fromEntries(
-    Object.entries(process.env).filter(([key]) => !removed.has(key)),
+    Object.entries(process.env).filter(([key]) => !removed.has(key) && !inheritedSession.test(key)),
   );
   return { ...env, RUST_LOG: 'info', ...extra };
 }
@@ -254,6 +261,8 @@ export async function startHub(root: string, log: TestLog): Promise<Hub> {
   fs.mkdirSync(path.join(home, 'sockets'), { recursive: true });
   const restPort = await freeTcpPort();
   const fleetPort = await freeUdpPort();
+  // Benchmarks that probe the hub from another machine need a reachable listener.
+  const restHost = process.env.AH_BENCH_REST_HOST ?? '127.0.0.1';
   const apiKey = `sk-m14-${randomUUID().replace(/-/g, '')}`;
   const pidFile = path.join(home, 'daemon.pid');
   const restBase = `http://127.0.0.1:${restPort}`;
@@ -263,6 +272,8 @@ export async function startHub(root: string, log: TestLog): Promise<Hub> {
     [
       'server',
       'start',
+      '--rest-host',
+      restHost,
       '--rest-port',
       String(restPort),
       '--fleet-listen',
@@ -452,17 +463,25 @@ export interface Workstation {
   proc: Proc;
   /** A one-time sign-in link to the daemon's WebUI (`ah webui --login-url`). */
   loginUrl: () => Promise<string>;
+  /**
+   * The environment the daemon runs in (its own AH_HOME, sockets, catalog):
+   * an `ah` command run with it reaches this daemon, as a command a user runs
+   * on that machine reaches theirs.
+   */
+  env: Record<string, string>;
 }
 
 /**
  * Start a workstation daemon serving the CSR WebUI. With `hub`, its catalog
  * names the hub (`[servers.hub]`, API key in an `api_key_file`) and it waits
- * until the hub is online.
+ * until the hub is online. `extraEnv` is added to the daemon's environment
+ * (e.g. a `PATH` with a stand-in agent for the sessions it launches itself).
  */
 export async function startWorkstation(
   root: string,
   hub: Hub | undefined,
   log: TestLog,
+  extraEnv: Record<string, string> = {},
 ): Promise<Workstation> {
   const base = path.join(root, 'workstation');
   const ahHome = path.join(base, 'ah-home');
@@ -494,6 +513,7 @@ export async function startWorkstation(
     XDG_RUNTIME_DIR: runtime,
     XDG_CONFIG_HOME: xdgConfig,
     AH_WEBUI_DIR: webuiDir(),
+    ...extraEnv,
   };
   const proc = spawnAh(
     'workstation-daemon',
@@ -548,7 +568,7 @@ export async function startWorkstation(
     // The link is single-use and is never logged.
     return url;
   };
-  return { restUrl, proc, loginUrl };
+  return { restUrl, proc, loginUrl, env };
 }
 
 /** Remove a temporary root (best effort). */

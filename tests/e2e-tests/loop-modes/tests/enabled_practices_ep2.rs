@@ -25,6 +25,13 @@
 //! names an admin `ah-db://` virtual file, written into the daemon's own
 //! `config_files` table.
 //!
+//! The executor-placement leg starts a second real server, a self-hosted hub
+//! (`ah server start` with its fleet listener), and a real enrollment daemon
+//! enrolled to it (`ah enroll install`, `ah server enrollment-agent`), whose
+//! agents run with this test's provider pinning; the hub places the session on
+//! that executor and the executor runs the real agent. The `ah acp client` legs
+//! run Zed's real Claude Code ACP adapter (`claude-agent-acp`).
+//!
 //! The resumed-session cell runs on the shared ZFS test dataset, where the
 //! resume forks the session's workspace into a clone; the cell asserts the
 //! server removes the clone once the session ends, and a drop guard removes it
@@ -34,7 +41,8 @@
 //!
 //! Only the LLM provider: `llm-api-proxy test-server` with this crate's
 //! `scenarios/enabled-practices-ep2.yaml`, which answers each session once.
-//! Nothing about the agent, the launcher, the daemon or assembly is simulated.
+//! Nothing about the agent, the launcher, the daemon, the hub, the executor or
+//! assembly is simulated.
 //!
 //! Each cell writes its full output to its own log under
 //! `target/test-logs/loop-modes/` and names it only on failure.
@@ -299,6 +307,44 @@ impl PracticeHarness {
         if let Some(extras) = extras {
             body["extras"] = extras;
         }
+        self.create_task(body)
+    }
+
+    /// A server session whose agent is an external ACP agent
+    /// ([`acp_agent_command`]) the executor runs through `ah acp client`: the
+    /// task's agent carries an `acp_stdio_launch_command`. Answers
+    /// `(task_id, session_id)`.
+    fn server_acp_session(&mut self, role: &str, prompt: &str) -> (String, String) {
+        self.t.ensure_daemon();
+        let workspace = self.t.workspace().display().to_string();
+        let body = json!({
+            "prompt": prompt,
+            "repo": { "mode": "none" },
+            "runtime": { "type": "local" },
+            "workspace_path": workspace,
+            "working_copy_mode": "in_place",
+            "agents": [{
+                "agent": { "software": AGENT, "version": "latest" },
+                "model": ACP_AGENT_MODEL,
+                "acp_stdio_launch_command": { "binary": acp_agent_command() },
+            }],
+            // The session's provider, named explicitly so the launch selects
+            // a model the adapter offers rather than the daemon's default
+            // provider model, which it refuses; it is the same mock.
+            "llmProvider": {
+                "apiStyle": "anthropic",
+                "baseUrl": self.t.provider_url(),
+                "apiKey": "sk-ant-ep2-placeholder",
+                "model": ACP_AGENT_MODEL,
+            },
+            "output": { "format": "text", "flavor": "native", "nonInteractive": true },
+            "labels": { "role": role },
+        });
+        self.create_task(body)
+    }
+
+    /// `POST /api/v1/tasks` with `body`, answering `(task_id, session_id)`.
+    fn create_task(&mut self, body: Value) -> (String, String) {
         let (status, response) = self.t.rest_post("/tasks", body.clone()).expect("POST /tasks");
         self.log.append(&format!("POST /tasks {body} -> {status} {response}"));
         assert!(
@@ -317,6 +363,39 @@ impl PracticeHarness {
             .expect("a session id")
             .to_string();
         (task, session)
+    }
+
+    /// A local `ah acp client --role <role>` launch of the external ACP agent
+    /// [`acp_agent_command`] with `prompt`.
+    fn local_acp_launch(&mut self, role: &str, prompt: &str) {
+        let workspace = self.t.workspace().display().to_string();
+        let agent = acp_agent_command();
+        let args = [
+            "acp",
+            "client",
+            "--acp-agent-cmd",
+            agent.as_str(),
+            // A model the adapter lists (`configOptions.model`): left implicit,
+            // the launcher selects Claude Code's native policy alias, which
+            // this adapter does not offer and refuses.
+            "--model",
+            ACP_AGENT_MODEL,
+            "--role",
+            role,
+            "--non-interactive",
+            "--no-record",
+            "--no-sandbox",
+            "--working-copy",
+            "in-place",
+            "--home-isolation",
+            "host",
+            "--cwd",
+            workspace.as_str(),
+            "--prompt",
+            prompt,
+        ];
+        let (_, _, ok) = self.ah(&args);
+        assert!(ok, "`ah {}` failed; {}", args.join(" "), self.log.hint());
     }
 
     /// An SDK sub-session of `task_id`, as an ah-lib loop spawns one.
@@ -511,6 +590,8 @@ impl PracticeHarness {
                     // Why it did not complete, for the failure that follows.
                     let events = self.t.rest_get(&format!("/sessions/{session_id}/events"));
                     self.log.append(&format!("events of {session_id}: {events:?}"));
+                    let logs = self.t.rest_get(&format!("/sessions/{session_id}/logs"));
+                    self.log.append(&format!("logs of {session_id}: {logs:?}"));
                     let daemon = fs::read_to_string(self.t.daemon_log_file()).unwrap_or_default();
                     let tail: String = daemon
                         .chars()
@@ -624,6 +705,429 @@ impl PracticeHarness {
                 self.log.hint()
             )
         })
+    }
+}
+
+/// A model `claude-agent-acp` offers in its `session/new` `configOptions`
+/// (the scenario LLM mock answers whichever model is asked for).
+const ACP_AGENT_MODEL: &str = "sonnet";
+
+/// The external ACP agent the `ah acp client` legs run: Zed's Claude Code
+/// adapter (`claude-agent-acp`, from the development shell), which drives the
+/// same Claude Code against the scenario LLM mock as the other legs. It has no
+/// system-prompt flag, so Agent Harbor's instructions reach it in its first
+/// user turn. Answered as an absolute path, because the server's launcher
+/// resolves it in its own environment.
+fn acp_agent_command() -> String {
+    const ADAPTER: &str = "claude-agent-acp";
+    std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|dir| dir.join(ADAPTER))
+        .find(|candidate| candidate.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "the `ah acp client` legs drive a real ACP agent, and `{ADAPTER}` is not on PATH \
+                 (run the suite inside the development shell)"
+            )
+        })
+        .display()
+        .to_string()
+}
+
+// ---------------------------------------------------------------------------
+// A hub with an organization executor (the hosted-placement launch path)
+// ---------------------------------------------------------------------------
+
+/// How long the hub may take to start (it opens SQLite and runs every
+/// migration) and an executor to enroll and connect, on a loaded host.
+const HUB_READY_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// A self-hosted hub — a real `ah server start` process with its fleet
+/// listener, `AH_API_KEY` authenticated, BYO executors enabled — and one real
+/// enrollment daemon (`ah server enrollment-agent`) enrolled through the real
+/// `ah enroll install` with a token the hub's operator route minted, exactly
+/// the headless path of `specs/Self-Hosted-Fleet.md` §3.2
+/// (`crates/ah-cli/tests/common/oss_hub_harness.rs` drives the same one).
+///
+/// A session that names the executor is placed through the hosted placement
+/// path (`hosted_placement::{choose_executor, place_session, spawn_jobs}`),
+/// the one an organization's executors are given work through, and its agent
+/// runs on the executor (`InVmLocalServices::execute_agent`), not on the hub.
+/// The executor's agents run with this test's provider pinning and agent home
+/// ([`LoopModeTest::agent_process_env`]), so what the agent sent is read off the
+/// same mock provider log as every other leg.
+struct ExecutorHub {
+    home: PathBuf,
+    db_path: PathBuf,
+    rest_port: u16,
+    api_key: String,
+    executor_id: String,
+    // Field order is drop order: the executor stops before the hub.
+    _executor: ChildGuard,
+    _hub: ChildGuard,
+}
+
+/// Kill-on-drop guard for one process this test started.
+struct ChildGuard(std::process::Child);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// A free loopback TCP port (REST) or UDP port (the fleet QUIC listener).
+fn reserve_port(udp: bool) -> u16 {
+    if udp {
+        std::net::UdpSocket::bind("127.0.0.1:0")
+            .and_then(|socket| socket.local_addr())
+            .expect("reserve a UDP port")
+            .port()
+    } else {
+        std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .expect("reserve a TCP port")
+            .port()
+    }
+}
+
+impl ExecutorHub {
+    /// Start the hub with the fixture practices installed in its Extension
+    /// store, enroll one executor and wait until the hub holds its gateway
+    /// lease.
+    fn start(h: &mut PracticeHarness) -> Self {
+        let root = h.t.workspace().parent().expect("parent").join("executor-hub");
+        let home = root.join("hub-home");
+        let sockets = root.join("hub-sockets");
+        fs::create_dir_all(&sockets).expect("create the hub's socket directory");
+        for name in ["branch-rules", "computed-guidance"] {
+            copy_tree(
+                &fixture_extensions().join(name),
+                &home.join("extensions").join(name),
+            );
+        }
+        copy_tree(
+            &h.t.ah_home().join("extensions/counted-guidance"),
+            &home.join("extensions/counted-guidance"),
+        );
+        let db_path = home.join("daemon.sqlite");
+        let rest_port = reserve_port(false);
+        let fleet_port = reserve_port(true);
+        let api_key = format!("sk-ep2-hub-{}", uuid::Uuid::new_v4().simple());
+        let rest_base = format!("http://127.0.0.1:{rest_port}");
+        let fleet_url = format!("https://127.0.0.1:{fleet_port}");
+        let pid_file = home.join("daemon.pid");
+        let hub_log = h.log.path.with_extension("hub.log");
+        h.log.append(&format!(
+            "hub at {rest_base} (fleet {fleet_url}), log {}",
+            hub_log.display()
+        ));
+        let mut command = Command::new(h.t.ah_binary_path());
+        command
+            .args(["server", "start", "--rest-port"])
+            .arg(rest_port.to_string())
+            .arg("--fleet-listen")
+            .arg(format!("127.0.0.1:{fleet_port}"))
+            .arg("--db-path")
+            .arg(&db_path)
+            .args([
+                "--acp-standard-agents=false",
+                "--acp-agent-cmd",
+                "/bin/echo",
+                "--acp-uds",
+            ])
+            .arg(sockets.join("acp.sock"))
+            .env("AH_HOME", &home)
+            .env("HOME", &home)
+            .env("AH_DAEMON_PID_FILE", &pid_file)
+            .env("AH_DAEMON_CONTROL_SOCK", sockets.join("daemon.sock"))
+            .env("AH_DAEMON_DB_PATH", &db_path)
+            .env("AH_SOCKET_DIR", &sockets)
+            .env("AH_LOG_FILE", &hub_log)
+            .env("RUST_LOG", "info")
+            .env("AH_API_KEY", &api_key)
+            .env("AH_BYO_EXECUTOR_ENABLED", "1")
+            .env("AH_EXECUTOR_GATEWAY_URL", &fleet_url)
+            .env("AH_PREWARM_ENABLED", "false")
+            // The test runner sets `AH_REST_PORT=0` for every test process
+            // (`.config/nextest.toml`, `isolate-rest-port`), and the variable
+            // outranks `--rest-port`: without removing it the hub binds a
+            // random port instead of the reserved one this cell waits on.
+            .env_remove("AH_REST_PORT")
+            .env_remove("AH_JWT_SECRET")
+            .env_remove("AH_API_KEY_FILE")
+            .env_remove("AH_API_KEYS_DIR")
+            .env_remove("AH_REMOTE_SERVER")
+            .env_remove("AH_REST_BASE_URL")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(File::create(root.join("hub.stderr")).expect("hub stderr"));
+        let hub = ChildGuard(command.spawn().expect("spawn ah server start"));
+        let deadline = Instant::now() + HUB_READY_TIMEOUT;
+        loop {
+            let listening = fs::read_to_string(&pid_file)
+                .ok()
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .is_some_and(|pid| !pid["rest"].is_null() && !pid["fleet"].is_null());
+            if listening
+                && ureq::get(&format!("{rest_base}/api/v1/healthz"))
+                    .call()
+                    .is_ok_and(|response| response.status() == 200)
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the hub never became ready; {}",
+                h.log.hint()
+            );
+            std::thread::sleep(Duration::from_millis(200));
+        }
+
+        // An operator bootstrap token, redeemed by `ah enroll install`.
+        let display_id = "ep2-executor";
+        let minted: Value = ureq::post(&format!("{rest_base}/api/v1/executors/bootstrap-token"))
+            .set("Authorization", &format!("ApiKey {api_key}"))
+            .send_json(json!({ "executor_id": display_id, "expires_in_seconds": 900 }))
+            .expect("mint an executor bootstrap token")
+            .into_json()
+            .expect("decode the minted token");
+        let executor_id = minted["executor_id"].as_str().expect("executor_id").to_string();
+        let token_file = root.join("bootstrap.token");
+        fs::write(
+            &token_file,
+            format!("{}\n", minted["bootstrap_token"].as_str().expect("token")),
+        )
+        .expect("write the bootstrap token");
+        let executor_home = root.join("executor-home");
+        let executor_sockets = root.join("executor-sockets");
+        let state_dir = root.join("enrollment-daemon");
+        let control_socket = executor_sockets.join("enroll.sock");
+        fs::create_dir_all(&executor_home).expect("executor home");
+        fs::create_dir_all(&executor_sockets).expect("executor sockets");
+        fs::create_dir_all(&state_dir).expect("enrollment state");
+        let enrolled = Command::new(h.t.ah_binary_path())
+            .arg("enroll")
+            .arg("--state-dir")
+            .arg(&state_dir)
+            .arg("--control-socket")
+            .arg(&control_socket)
+            .arg("install")
+            .arg("--remote-server")
+            .arg(&rest_base)
+            .arg("--fleet-url")
+            .arg(&fleet_url)
+            .args([
+                "--name",
+                "hub",
+                "--identity-provider",
+                "spiffe",
+                "--default",
+                "--unless-enrolled",
+            ])
+            .arg("--bootstrap-token-file")
+            .arg(&token_file)
+            .env("AH_HOME", &executor_home)
+            .env("HOME", &executor_home)
+            .env_remove("AH_EXECUTOR_BOOTSTRAP_TOKEN")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run ah enroll install");
+        h.log.append(&format!(
+            "ah enroll install: {}\n{}\n{}",
+            enrolled.status,
+            String::from_utf8_lossy(&enrolled.stdout),
+            String::from_utf8_lossy(&enrolled.stderr)
+        ));
+        assert!(
+            enrolled.status.success(),
+            "ah enroll install failed; {}",
+            h.log.hint()
+        );
+
+        // The executor: its agents run with this test's provider pinning and
+        // agent home, its own Agent Harbor state.
+        let executor_log = h.log.path.with_extension("executor.log");
+        h.log.append(&format!("executor log {}", executor_log.display()));
+        let mut command = Command::new(h.t.ah_binary_path());
+        command
+            .args(["server", "enrollment-agent", "--state-dir"])
+            .arg(&state_dir)
+            .arg("--control-socket")
+            .arg(&control_socket)
+            .args([
+                "--dev-mode-allow-missing-groups",
+                "--idle-shutdown",
+                "never",
+                "--pid-file",
+            ])
+            .arg(root.join("enroll.pid"))
+            .env_clear()
+            .envs(h.t.agent_process_env(&executor_home, &executor_sockets))
+            .env("AH_INSECURE_TLS", "1")
+            // The executor serves this test's workspace, where the placed
+            // session runs (`specs/Executor-Enrollment.md` §6.9); by default
+            // it would serve only its HOME.
+            .env("AH_EXECUTOR_WORKSPACE_ROOTS", h.t.workspace())
+            .env("AH_LOG_FILE", &executor_log)
+            .env("RUST_LOG", "info")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(File::create(root.join("executor.stderr")).expect("executor stderr"));
+        let executor = ChildGuard(command.spawn().expect("spawn the enrollment daemon"));
+
+        // Connected once the hub holds the executor's gateway lease, which the
+        // access point writes only after verifying the peer's SVID.
+        let deadline = Instant::now() + HUB_READY_TIMEOUT;
+        loop {
+            let connected = rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )
+            .ok()
+            .and_then(|connection| {
+                connection
+                    .query_row(
+                        "SELECT owner_node FROM executor_gateways WHERE executor_id = ?1",
+                        [&executor_id],
+                        |row| row.get::<_, Option<String>>(0),
+                    )
+                    .ok()
+            })
+            .flatten()
+            .is_some();
+            if connected {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the executor never connected to the hub; {}",
+                h.log.hint()
+            );
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        h.log.append(&format!("executor {executor_id} connected"));
+        Self {
+            home,
+            db_path,
+            rest_port,
+            api_key,
+            executor_id,
+            _executor: executor,
+            _hub: hub,
+        }
+    }
+
+    fn rest_base(&self) -> String {
+        format!("http://127.0.0.1:{}", self.rest_port)
+    }
+
+    /// Enable `name` in the hub's organization fragment.
+    fn enable(&self, h: &mut PracticeHarness, name: &str) {
+        let body = json!({ "scope": "org", "add": [{ "name": name }] });
+        let result = ureq::put(&format!("{}/api/v1/extras/defaults", self.rest_base()))
+            .set("Authorization", &format!("ApiKey {}", self.api_key))
+            .send_json(body.clone());
+        h.log.append(&format!("hub PUT /extras/defaults {body} -> {result:?}"));
+        assert!(
+            result.is_ok(),
+            "the hub refused the org fragment write; {}",
+            h.log.hint()
+        );
+    }
+
+    /// `ah agent start --role <role> --executor <id>` against the hub (the
+    /// Direct API client a remote user runs): the hub assembles the role's
+    /// prompt and places the session on its executor. Answers the session.
+    fn place(&self, h: &mut PracticeHarness, role: &str, prompt: &str) -> String {
+        let client_home = self.home.parent().expect("root").join("client-home");
+        fs::create_dir_all(&client_home).expect("client home");
+        let workspace = h.t.workspace().display().to_string();
+        let args = [
+            "agent",
+            "start",
+            "--agent",
+            AGENT,
+            "--role",
+            role,
+            "--executor",
+            self.executor_id.as_str(),
+            "--non-interactive",
+            "--output-format",
+            "json",
+            "--cwd",
+            workspace.as_str(),
+            "--prompt",
+            prompt,
+        ];
+        let output = Command::new(h.t.ah_binary_path())
+            .args(args)
+            .env("HOME", &client_home)
+            .env("AH_HOME", client_home.join(".ah"))
+            .env("AH_API_BASE_URL", self.rest_base())
+            .env("AH_API_KEY", &self.api_key)
+            .env_remove("AH_REMOTE_SERVER")
+            .env_remove("AH_REST_BASE_URL")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run ah agent start against the hub");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        h.log.append(&format!(
+            "$ ah {} (hub)\nok={}\n--- stdout ---\n{stdout}\n--- stderr ---\n{}",
+            args.join(" "),
+            output.status.success(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+        assert!(
+            output.status.success(),
+            "`ah agent start --executor` failed; {}",
+            h.log.hint()
+        );
+        let response: Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|error| {
+            panic!(
+                "`ah agent start --output-format json` printed no task: {error}; {}",
+                h.log.hint()
+            )
+        });
+        response["session_ids"][0]
+            .as_str()
+            .or_else(|| response["sessionIds"][0].as_str())
+            .unwrap_or_else(|| panic!("no session id in {response}; {}", h.log.hint()))
+            .to_string()
+    }
+
+    /// One column of `session_id`'s row in the hub's database.
+    fn read<T: rusqlite::types::FromSql>(&self, sql: &str, session_id: &str) -> Option<T> {
+        rusqlite::Connection::open_with_flags(
+            &self.db_path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )
+        .ok()?
+        .query_row(sql, [session_id], |row| row.get::<_, T>(0))
+        .ok()
+    }
+
+    /// Wait until the hub records `session_id` as ended, answering its status.
+    fn wait_terminal(&self, h: &PracticeHarness, session_id: &str) -> String {
+        let deadline = Instant::now() + Duration::from_secs(240);
+        loop {
+            let status: Option<String> =
+                self.read("SELECT status FROM sessions WHERE id = ?1", session_id);
+            if let Some(status) = status.filter(|status| {
+                matches!(
+                    status.as_str(),
+                    "completed" | "failed" | "cancelled" | "stopped"
+                )
+            }) {
+                return status;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the placed session {session_id} never ended; {}",
+                h.log.hint()
+            );
+            std::thread::sleep(Duration::from_millis(300));
+        }
     }
 }
 
@@ -879,6 +1383,49 @@ fn collect_system_blocks(body: &Value, out: &mut Vec<String>) {
 /// and the base fragment, and that the task fragment is not in it.
 fn assert_assembled(h: &PracticeHarness, path: &str, request: &UpstreamRequest, role: &str) {
     let system = request.system_text();
+    assert_assembled_text(h, path, &system, role);
+    assert!(
+        !system.contains(TASK_FRAGMENT),
+        "{path}: a task fragment reached the system prompt; {}",
+        h.log.hint()
+    );
+}
+
+/// Assert an agent with no system-prompt channel (an external ACP agent
+/// behind `ah acp client`) received the assembled prompt in its first user
+/// turn, the one carrying `marker`: the system text, then the task fragment,
+/// then the task itself.
+fn assert_assembled_in_first_turn(
+    h: &mut PracticeHarness,
+    path: &str,
+    request: &UpstreamRequest,
+    role: &str,
+    marker: &str,
+) {
+    let turn = turn_carrying(request, marker);
+    h.log.append(&format!("{path}: first user turn:\n{turn}"));
+    assert_assembled_text(h, path, &turn, role);
+    let role_at = turn.find(&role_heading(role)).expect("role");
+    let task_fragment_at = turn.find(TASK_FRAGMENT).unwrap_or_else(|| {
+        panic!(
+            "{path}: the task fragment did not ride the first user turn; {}",
+            h.log.hint()
+        )
+    });
+    let task_at = turn.find(marker).expect("the task text");
+    assert!(
+        role_at < task_fragment_at && task_fragment_at < task_at,
+        "{path}: the first user turn is the system text, then the task fragments, then the \
+         task; {}",
+        h.log.hint()
+    );
+}
+
+/// Assert `text` carries the base prompt, then `role`'s prompt, with the
+/// practices' base fragment and prompt program output, and no unexpanded
+/// include marker.
+fn assert_assembled_text(h: &PracticeHarness, path: &str, text: &str, role: &str) {
+    let system = text;
     for (what, needle) in [
         ("the base prompt", lite_base_heading()),
         ("the role prompt", role_heading(role)),
@@ -890,7 +1437,7 @@ fn assert_assembled(h: &PracticeHarness, path: &str, request: &UpstreamRequest, 
     ] {
         assert!(
             system.contains(&needle),
-            "{path}: {what} ({needle:?}) did not reach the agent's system prompt; {}",
+            "{path}: {what} ({needle:?}) did not reach the agent; {}",
             h.log.hint()
         );
     }
@@ -899,11 +1446,6 @@ fn assert_assembled(h: &PracticeHarness, path: &str, request: &UpstreamRequest, 
     assert!(
         base_at < role_at,
         "{path}: the base prompt precedes the role prompt"
-    );
-    assert!(
-        !system.contains(TASK_FRAGMENT),
-        "{path}: a task fragment reached the system prompt; {}",
-        h.log.hint()
     );
     assert!(
         !system.contains("ah-lib:include"),
@@ -928,9 +1470,12 @@ fn seed_repository(repo: &Path) {
 // ---------------------------------------------------------------------------
 
 /// For each launch path — `ah agent start --role`, an `ah <agent>` launcher,
-/// `ah session new`, a server task session,
+/// `ah session new`, `ah acp client --role` (an external ACP agent, which gets
+/// the prompt in its first user turn), a server task session,
 /// an SDK sub-session, a workflow's session operation, a remote
-/// `ah agent start --role --server` launch, a timeline fork and an `ah review`
+/// `ah agent start --role --server` launch, a session a hub places on an
+/// organization's executor (a real enrollment daemon), a server session that
+/// runs an external ACP agent, a timeline fork and an `ah review`
 /// reviewer — a real agent run against the scenario LLM mock sends the
 /// assembled prompt: the base prompt, then its role's prompt, with the enabled
 /// practices' fragments, read from the proxy request log.
@@ -1034,6 +1579,19 @@ fn e2e_practices_prompt_reaches_agent_per_launch_path() {
     assert_assembled(&h, "ah session new --role", &request, "auditor");
     assert_one_run(&h, "ah session new --role", 1);
 
+    // `ah acp client --role`: an external ACP agent has no system-prompt
+    // channel, so the assembled prompt rides its first user turn.
+    h.local_acp_launch("implementation", "EP2-TASK[acp-client] Implement.");
+    let request = h.opening("EP2-TASK[acp-client]");
+    assert_assembled_in_first_turn(
+        &mut h,
+        "ah acp client --role",
+        &request,
+        "implementation",
+        "EP2-TASK[acp-client]",
+    );
+    assert_one_run(&h, "ah acp client --role", 1);
+
     // Server sessions: the organization's fragment enables the practices.
     h.set_org_enabled("branch-rules", true);
     h.set_org_enabled("computed-guidance", true);
@@ -1093,6 +1651,91 @@ fn e2e_practices_prompt_reaches_agent_per_launch_path() {
     let remote_snapshot =
         h.snapshot(&remote).expect("the remote launch's session recorded its snapshot");
     assert_eq!(remote_snapshot["role"], "research");
+
+    // A session placed on an organization's executor: the hub assembles the
+    // role's prompt when it dispatches the session, and the executor delivers
+    // it to the agent unchanged (`ExecuteAgent`'s `prompt_snapshot`).
+    let hub = ExecutorHub::start(&mut h);
+    for name in ["branch-rules", "computed-guidance", "counted-guidance"] {
+        hub.enable(&mut h, name);
+    }
+    let placed = hub.place(&mut h, "implementation", "EP2-TASK[executor] Implement.");
+    let status = hub.wait_terminal(&h, &placed);
+    assert_eq!(
+        status,
+        "completed",
+        "the session placed on the executor did not complete; {}",
+        h.log.hint()
+    );
+    let placed_on: Option<String> = hub.read(
+        "SELECT executor_id FROM hosted_executor_assignments WHERE session_id = ?1",
+        &placed,
+    );
+    assert_eq!(
+        placed_on.as_deref(),
+        Some(hub.executor_id.as_str()),
+        "the session ran on the hub's executor; {}",
+        h.log.hint()
+    );
+    let request = h.opening("EP2-TASK[executor]");
+    assert_assembled(
+        &h,
+        "session placed on an executor",
+        &request,
+        "implementation",
+    );
+    assert_counted(&h, "session placed on an executor", &request);
+    assert_one_run(&h, "session placed on an executor", 1);
+    assert!(
+        turn_carrying(&request, "EP2-TASK[executor]").contains(TASK_FRAGMENT),
+        "session placed on an executor: the task fragment rides the first user turn; {}",
+        h.log.hint()
+    );
+    let hub_snapshot: Value = serde_json::from_str(
+        &hub.read::<String>(
+            "SELECT snapshot FROM session_prompt_snapshots WHERE session_id = ?1",
+            &placed,
+        )
+        .unwrap_or_else(|| panic!("the hub recorded no snapshot; {}", h.log.hint())),
+    )
+    .expect("a JSON snapshot");
+    assert!(
+        request
+            .system_text()
+            .contains(hub_snapshot["system_text"].as_str().expect("text").trim_end()),
+        "the executor's agent received exactly the system text the hub recorded; {}",
+        h.log.hint()
+    );
+    drop(hub);
+
+    // A server session that runs an external ACP agent: the executor hands
+    // `ah acp client` the snapshot, which records the first-turn delivery.
+    let (_, acp) = h.server_acp_session("implementation", "EP2-TASK[server-acp] Implement.");
+    h.wait_terminal(&acp);
+    let recorded = h.snapshot_raw(&acp);
+    h.log.append(&format!("snapshot of the ACP session: {recorded:?}"));
+    let request = h.opening("EP2-TASK[server-acp]");
+    assert_assembled_in_first_turn(
+        &mut h,
+        "server session through ah acp client",
+        &request,
+        "implementation",
+        "EP2-TASK[server-acp]",
+    );
+    assert_one_run(&h, "server session through ah acp client", 1);
+    let acp_snapshot = h.snapshot(&acp).expect("the ACP session recorded its snapshot");
+    assert_eq!(
+        acp_snapshot["delivery"],
+        "assembly",
+        "an external ACP agent's prompt is recorded with the first-turn delivery; {}",
+        h.log.hint()
+    );
+    assert!(
+        turn_carrying(&request, "EP2-TASK[server-acp]")
+            .contains(acp_snapshot["system_text"].as_str().expect("text").trim_end()),
+        "the ACP agent received exactly the recorded system text; {}",
+        h.log.hint()
+    );
 
     // A timeline fork reuses its parent's expanded prompt byte for byte: the
     // recorded document is the parent's, and nothing is assembled again.
@@ -1555,8 +2198,11 @@ fn e2e_practices_sub_session_inherits_parent_snapshot() {
 /// table holds it, and its snapshot records what was read. After the
 /// administrator edits the file, a sub-session of that session keeps the
 /// content its parent read (it inherits the snapshot) while a new session
-/// reads the edit. A local launch, which has no organization context, refuses
-/// the fragment, naming the server route that resolves it.
+/// reads the edit. A local launch with no server configured reads the file
+/// from this machine's database, the local deployment's (tenant zero), which
+/// the local server shares; a local launch configured to use a remote server,
+/// which holds the organization's virtual files, refuses the fragment, naming
+/// the server route that resolves it.
 ///
 /// @tag enabled-practices
 /// @tag e2e
@@ -1591,10 +2237,28 @@ fn e2e_practices_db_fragment_resolved_by_server() {
         h.log.hint()
     );
 
-    // A local launch cannot read the organization's virtual files.
+    // A local launch with no server configured reads the organization's
+    // virtual file from this machine's database, which the local server shares.
+    h.seed_org_virtual_file("prompts/ep2-guidance.md", FIRST);
     h.write_user_config("[extensions.org-guidance]\nenabled = true\n");
+    h.local_launch(
+        &["agent", "start", "--agent", AGENT],
+        "implementation",
+        "EP2-TASK[local-virtual] Implement.",
+    );
+    let request = h.opening("EP2-TASK[local-virtual]");
+    assert!(
+        request.system_text().contains("EP2-VIRTUAL-FIRST"),
+        "the virtual file's content did not reach the local launch; {}",
+        h.log.hint()
+    );
+    assert!(request.system_text().contains(&lite_base_heading()));
+
+    // A local launch configured to use a remote server cannot read that
+    // server's virtual files, and refuses before it starts anything.
+    let server = h.t.daemon_base_url().expect("the daemon's REST base URL");
     let workspace = h.t.workspace().display().to_string();
-    let (_, stderr, ok) = h.ah(&[
+    let args = [
         "agent",
         "start",
         "--agent",
@@ -1606,20 +2270,32 @@ fn e2e_practices_db_fragment_resolved_by_server() {
         "--cwd",
         workspace.as_str(),
         "--prompt",
-        "EP2-TASK[local-virtual] Implement.",
-    ]);
+        "EP2-TASK[remote-configured-virtual] Implement.",
+    ];
+    let (stdout, stderr, ok) = h.t.run_ah_with_env(&args, &[("AH_REMOTE_SERVER", &server)]);
+    h.log.append(&format!(
+        "$ AH_REMOTE_SERVER={server} ah {}\nok={ok}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}",
+        args.join(" ")
+    ));
     assert!(
         !ok,
-        "a local launch delivered an ah-db:// fragment it cannot read"
+        "a launch configured to use a remote server delivered an ah-db:// fragment it cannot \
+         read; {}",
+        h.log.hint()
     );
     assert!(
         stderr.contains(REFERENCE) && stderr.contains("--server"),
-        "the refusal names the virtual file and the route that resolves it: {stderr}"
+        "the refusal names the virtual file and the route that resolves it; {}",
+        h.log.hint()
+    );
+    assert!(
+        h.requests_with("EP2-TASK[remote-configured-virtual]").is_empty(),
+        "the refused launch started its agent; {}",
+        h.log.hint()
     );
     h.write_user_config("");
 
     // The server reads it at the session's organization scope.
-    h.seed_org_virtual_file("prompts/ep2-guidance.md", FIRST);
     h.set_org_enabled("org-guidance", true);
     let (task, parent) = h.server_session("implementation", "EP2-TASK[virtual] Implement.");
     h.wait_terminal(&parent);

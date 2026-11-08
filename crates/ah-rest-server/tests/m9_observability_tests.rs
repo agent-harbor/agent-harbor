@@ -139,6 +139,8 @@ async fn create_test_session(client: &Client, base_url: &str, prompt: &str) -> S
         parent_session_id: None,
         parent_session_ids: vec![],
         continues_from: None,
+        name: None,
+        replace: false,
     };
 
     let response = client

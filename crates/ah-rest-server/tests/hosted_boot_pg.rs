@@ -2811,6 +2811,7 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             credential_reference,
             credential_projection,
             output_files,
+            prompt_snapshot,
         } => {
             assert_eq!(delivered_session.as_deref(), Some(session_id.as_str()));
             assert_eq!(agent, "codex");
@@ -2827,6 +2828,8 @@ async fn real_hosted_byo_task_command_roundtrip_uses_restricted_roles() {
             assert!(credential_reference.is_none());
             assert!(credential_projection.is_none());
             assert!(output_files.is_empty());
+            // The task names no role, so the server assembles no prompt.
+            assert!(prompt_snapshot.is_none());
         }
         other => panic!("hosted BYO command delivered wrong request: {other:?}"),
     }
@@ -7582,17 +7585,21 @@ async fn rest_server_places_work_on_the_orgs_own_executors_in_the_signed_org_con
     seed_team_authorization(&seed, &laptop, &org_b, &bravo).await;
 
     let mut observed = Vec::new();
+    // Every executor here is of this build, so each also advertises that it
+    // delivers an assembled prompt (Enabled-Practices EP2), which placing a
+    // sub-session of a built-in role requires.
+    let prompt = ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE;
     for (executor, org, features) in [
         (
             &foreign,
             &org_b,
             // Everything but gpu.metal: only org A's laptop advertises that,
             // so a gpu.metal placement for org B has nowhere legitimate to go.
-            vec!["os.linux", "os.windows", "vm.kvm"],
+            vec!["os.linux", "os.windows", "vm.kvm", prompt],
         ),
-        (&shared_a, &org_a, vec!["os.linux"]),
-        (&laptop, &org_a, vec!["gpu.metal"]),
-        (&carol_box, &org_a, vec!["vm.kvm"]),
+        (&shared_a, &org_a, vec!["os.linux", prompt]),
+        (&laptop, &org_a, vec!["gpu.metal", prompt]),
+        (&carol_box, &org_a, vec!["vm.kvm", prompt]),
     ] {
         observed.push(format!(
             "gateway writes {executor}: {}",
@@ -10590,7 +10597,17 @@ impl ByoCell {
             .expect("the gateway login claims the executor connection");
         assert!(claim.claimed, "a fresh BYO gateway claim must win");
         ah_local_db::ExecutorFeaturesStore::new(gateway)
-            .replace_features_for_org(&executor_id, &org_id, &[placement_feature("os.linux")])
+            .replace_features_for_org(
+                &executor_id,
+                &org_id,
+                // An executor of this build also delivers an assembled prompt
+                // (Enabled-Practices EP2), which placing an agent session of a
+                // built-in role requires.
+                &[
+                    placement_feature("os.linux"),
+                    placement_feature(ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE),
+                ],
+            )
             .await
             .expect("the gateway login writes the executor's inventory");
         let bearer = bearer_for_org(&user_id, &email, &org_id);
@@ -12153,8 +12170,23 @@ async fn hosted_byo_task_engines_run_on_the_orgs_executor_or_are_refused() {
             && !env("AH_SDK_BASE_URL").contains("127.0.0.1"),
         "the executor must reach the hosted API through the front door, not this host's loopback"
     );
-    // The delivered credential is a working, task-scoped SDK token.
+    // The delivered credential is a working, task-scoped SDK token, minted for
+    // this session's launch: its signed session claim names the placed
+    // manager-harness session (`specs/Task-Orchestration-SDK.md`, "The session
+    // claim"), so a deep-research ask the harness makes is attributed to it.
     let token = env("AH_SDK_TOKEN");
+    let claims = cell
+        .server()
+        .sdk_tokens
+        .validate(&token)
+        .expect("the delivered SDK token verifies");
+    assert_eq!(claims.task_id, task_id);
+    assert_eq!(claims.org_id.as_deref(), Some(cell.a.org_id.as_str()));
+    assert_eq!(
+        claims.session_id.as_deref(),
+        Some(session_id.as_str()),
+        "the placed manager harness's SDK token must claim its own session"
+    );
     let (status, budget) = cell
         .get(
             &format!("/api/v1/tasks/{task_id}/budget"),
@@ -14187,7 +14219,19 @@ async fn hosted_operation_progress_driver_acts_under_rls_and_refuses_integration
         .await
         .expect("the gateway login claims the executor connection");
     assert!(claim.claimed, "a fresh gateway claim must win");
-    write_executor_inventory(&gateway, &executor_a, &org_a, &["os.linux"]).await;
+    // An executor of this build also delivers an assembled prompt
+    // (Enabled-Practices EP2), which the session operations' sub-sessions of a
+    // built-in role require.
+    write_executor_inventory(
+        &gateway,
+        &executor_a,
+        &org_a,
+        &[
+            "os.linux",
+            ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE,
+        ],
+    )
+    .await;
     let task_b = seed_attributed_task(&seed, &org_b, &bob, "gw2-b").await;
     // A question returns on the channel its task arrived on.
     for task in [&task_a, &task_b] {

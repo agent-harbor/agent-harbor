@@ -99,6 +99,40 @@
   every unchanged object takes the 409 path on every push is inferred from
   =check_version= and the PUT arguments, not measured.
 
+** Measured again, 2026-11-08: an unchanged pulled object is re-uploaded
+
+   Observed (2) does not need a removed account. Reviewing Login-First
+   Onboarding M4 at agent-harbor =origin/agents= 905e5ab98c2,
+   =e2e_onboard_login_first_syncs_vault_and_skips_imported_credentials=
+   (=crates/ah-cli/tests/onboard_wizard_e2e.rs=) has a second device seal a
+   Claude login and a browser profile and push both (each at version 1 on
+   the mock relay, whose PUT rule is the open server's: a new object at 1, a
+   replacement at =stored + 1=). =ah onboard= on the first device signs in,
+   pulls both, migrates one new cookie into the profile and pushes. The relay
+   then holds the profile at version 2, as expected, and the Claude login,
+   which nothing on this device changed, also at version 2. Measured with a
+   probe assertion temporarily added at the end of the test (debug build of
+   that tree, run with =just test-rust-package-focused ah-cli=): before
+   =[("acct_default_browser-profile", 1), ("acct_work_claude", 1)]=, after
+   =[("acct_default_browser-profile", 2), ("acct_work_claude", 2)]=.
+
+   The path is the one traced in (2): =credentials::sync::sync_pass=
+   (=crates/ah-cli/src/credentials/sync.rs=) collects every id in the sync
+   ledger, =VaultSyncClient::push_objects= PUTs the pulled login at its
+   ledger version 1 with base 0, the relay refuses, and =resolve_conflict=
+   re-PUTs the local copy at 2, because =conflict::resolve= breaks the
+   plaintext tie on the local file's mtime against the remote's =None=. The
+   same pass runs for every push the onboarding backend makes after a seal
+   (=push_sealed_changes=, =crates/ah-cli/src/onboard/backend.rs=), for
+   =ah credentials push= and =sync=, and for the daemon's periodic pass. So
+   every push re-uploads every object the device holds unchanged, each
+   upload bumps the object's version, and every other device then pulls
+   and re-installs objects whose contents did not change.
+
+   The e2e test asserts only that the profile's version advanced and that no
+   object was added; it does not assert the login's version, so it passes
+   with this defect and would keep passing once it is fixed.
+
 * Suggested direction
 
   - *Client.* =ah credentials remove= deletes the =acct_…= object and records a

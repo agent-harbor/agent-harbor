@@ -269,6 +269,64 @@ impl Sink for Writer {
     }
 }
 
+/// The most pieces the injection entry is built from: the name, `=`, the
+/// caller's value, and a separator and a path for each propagated library.
+const MAX_INJECTION_PARTS: usize = 64;
+
+/// Whether `byte` separates entries of the injection variable as the loader
+/// reads it: glibc's `ld.so` splits `LD_PRELOAD` on colons and spaces
+/// (ld.so(8), <https://man7.org/linux/man-pages/man8/ld.so.8.html>), dyld
+/// splits `DYLD_INSERT_LIBRARIES` on colons.
+pub fn is_injection_separator(byte: u8, separator: u8) -> bool {
+    byte == separator || (cfg!(target_env = "gnu") && byte == b' ')
+}
+
+/// The injection variable's value for a child, as pieces written into
+/// `out` (their concatenation is the value); returns how many were written.
+///
+/// `existing` (the caller's value, `None` when it passed none) is kept byte
+/// for byte, order included: the child must still load every library its
+/// parent asked for (another tracer, a sanitizer runtime, a filesystem
+/// monitor), and a library the caller already names keeps its place. Each of
+/// `libraries` (joined by `separator`) that `existing` does not name --- by
+/// the same path, or by another path to the same file (`same_library`) --- is
+/// appended, after a separator unless the value is empty or already ends in
+/// one. Nothing is allocated: this runs in exec hooks, in `vfork` children
+/// too. Libraries past the slots `out` holds are dropped, and `out` must hold
+/// at least one slot.
+pub fn merge_injection_parts<'a>(
+    existing: Option<&'a [u8]>,
+    libraries: &'a [u8],
+    separator: &'a [u8],
+    same_library: fn(&[u8], &[u8]) -> bool,
+    out: &mut [&'a [u8]],
+) -> usize {
+    let existing = existing.unwrap_or_default();
+    let sep = separator.first().copied().unwrap_or(b':');
+    let entries = || {
+        existing
+            .split(move |byte| is_injection_separator(*byte, sep))
+            .filter(|entry| !entry.is_empty())
+    };
+    out[0] = existing;
+    let mut used = 1;
+    let mut ends_open = existing.last().is_some_and(|byte| !is_injection_separator(*byte, sep));
+    for library in libraries.split(|byte| *byte == sep).filter(|library| !library.is_empty()) {
+        let named = entries().any(|entry| entry == library || same_library(entry, library));
+        if named || used + 2 > out.len() {
+            continue;
+        }
+        if ends_open {
+            out[used] = separator;
+            used += 1;
+        }
+        out[used] = library;
+        used += 1;
+        ends_open = true;
+    }
+    used
+}
+
 /// Header in front of a mapped block, so the block can be released from the
 /// `envp` pointer alone.
 #[repr(C)]
@@ -293,6 +351,9 @@ pub struct EnvBuilder<'a> {
     /// When `libraries` is `None`: the replacement for the caller's injection
     /// entry (`Some(None)` drops it, `None` keeps it as it is).
     pub inject_replacement: Option<Option<&'a [u8]>>,
+    /// Whether a caller's injection entry that is not a library's path is
+    /// another path to it (the same file); such a library is not named twice.
+    pub same_library: fn(&[u8], &[u8]) -> bool,
 }
 
 impl EnvBuilder<'_> {
@@ -347,9 +408,9 @@ impl EnvBuilder<'_> {
         }
     }
 
-    /// The injection variable: the libraries first, then whatever else the
-    /// caller listed, each once. The dynamic linker splits `LD_PRELOAD` on
-    /// both `:` and space (ld.so(8), <https://man7.org/linux/man-pages/man8/ld.so.8.html>).
+    /// The injection variable: the caller's value kept byte for byte, order
+    /// included, then each propagated library it does not already name
+    /// ([`merge_injection_parts`]).
     fn emit_injection(&self, sink: &mut dyn Sink, caller: Option<&[u8]>) {
         let Some(libraries) = self.libraries else {
             match (self.inject_replacement, caller) {
@@ -360,32 +421,16 @@ impl EnvBuilder<'_> {
             }
             return;
         };
-        let is_separator = |byte: &u8| *byte == self.separator || *byte == b' ';
-        let ours = |part: &[u8]| libraries.split(is_separator).any(|library| library == part);
-        // The entry's pieces on the stack, so nothing is allocated:
-        // [name, "=", libraries, (separator, caller part)*].
-        let mut parts: [&[u8]; 64] = [&[]; 64];
-        let mut used = 0;
-        for piece in [self.inject_var, b"=".as_slice(), libraries] {
-            parts[used] = piece;
-            used += 1;
-        }
-        let separator = core::slice::from_ref(&self.separator);
-        if let Some(value) = caller {
-            for part in value.split(is_separator) {
-                if part.is_empty() || ours(part) {
-                    continue;
-                }
-                // A caller listing more than the slots hold keeps the first
-                // ones; the libraries themselves are never dropped.
-                if used + 2 > parts.len() {
-                    break;
-                }
-                parts[used] = separator;
-                parts[used + 1] = part;
-                used += 2;
-            }
-        }
+        let mut parts: [&[u8]; MAX_INJECTION_PARTS] = [&[]; MAX_INJECTION_PARTS];
+        parts[0] = self.inject_var;
+        parts[1] = b"=";
+        let used = 2 + merge_injection_parts(
+            caller,
+            libraries,
+            core::slice::from_ref(&self.separator),
+            self.same_library,
+            &mut parts[2..],
+        );
         sink.entry(&parts[..used]);
     }
 
@@ -493,6 +538,7 @@ mod tests {
             separator: b':',
             libraries: libraries.map(str::as_bytes),
             inject_replacement: None,
+            same_library: |_, _| false,
         };
         let envp = unsafe { builder.build() };
         assert!(!envp.is_null(), "the block must map");
@@ -585,15 +631,20 @@ mod tests {
         let out = rebuild(veto_table(true), &[], Some("/shim.so"));
         assert!(out.contains(&"TRACE=/trace.sock".to_string()), "{out:?}");
 
-        // The preload is merged: ours first, the caller's own entries kept
-        // once, whichever separator the caller used.
+        // The preload is merged: the caller's value kept byte for byte, a
+        // library it already names left where it is, a missing one appended.
         let out = rebuild(
             veto_table(true),
             &["LD_PRELOAD=/user.so /shim.so:/other.so"],
             Some("/shim.so"),
         );
         assert!(
-            out.contains(&"LD_PRELOAD=/shim.so:/user.so:/other.so".to_string()),
+            out.contains(&"LD_PRELOAD=/user.so /shim.so:/other.so".to_string()),
+            "{out:?}"
+        );
+        let out = rebuild(veto_table(true), &["LD_PRELOAD=/user.so"], Some("/shim.so"));
+        assert!(
+            out.contains(&"LD_PRELOAD=/user.so:/shim.so".to_string()),
             "{out:?}"
         );
 

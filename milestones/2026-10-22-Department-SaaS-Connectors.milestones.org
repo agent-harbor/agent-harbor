@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M1: Add saas-connector and department-preset categories, [connector_policy], and [[trigger_adapters]] to crates/ah-extensions/src/schema.rs and wire --with <connector> CLI flag
-  :last_updated: 2026-10-22
-  :current_milestone: M1
+  :next_steps: Implement M3: the Connector Tool Gateway (read-only / write-gated / forbidden tiers), proposal artifacts and `ah proposals`. M2 delivered the vault bundle and OAuth sign-in, the broker's destination lock and refresh, and the department shield registry; the gateway should apply `ah_active_proxy::shield` to tool outputs and the launch path still has to put `ah_broker_ref` placeholders into the sandbox (see the M2 scope judgment: outside M2 and unowned until a human assigns it, together with the broker process that substitutes them). A live check of the seven OAuth providers needs registered OAuth applications (human step).
+  :last_updated: 2026-11-05
+  :current_milestone: M3
   :executive_summary: Turnkey SaaS connectors and extension presets (--with <connector>) for Finance & Billing (Stripe, QuickBooks, Xero, Mercury/Brex), Marketing & CRM (HubSpot, Salesforce, GA4/Search Console, CMS/Social), and Legal & Knowledge (Google Workspace, Notion, DocuSign/PandaDoc), with vault OAuth/credential brokering, outbound secret shielding, write-gated tool approval proposals, and webhook triggers.
   :status: active
   :END:
@@ -52,26 +52,26 @@
 
 ** M1: Connector Policy Manifest Schema and CLI --with <connector> Resolution
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: medium
    :END:
 
 *** Deliverables
-    - [ ] Add `"saas-connector"` and `"department-preset"` to `REGISTERED_CATEGORIES` in `crates/ah-extensions/src/schema.rs`.
-    - [ ] Define `ConnectorPolicy`, `WriteGatedToolRule`, and `TriggerAdapterSpec` in `crates/ah-extensions/src/schema.rs` with `#[serde(deny_unknown_fields)]`, validating that `read_only_tools`, `write_gated_tools`, and `forbidden_tools` are pairwise disjoint and that `allowed_egress_hosts` are valid hostnames.
-    - [ ] Add `--with <CONNECTOR>` (repeatable, alias for per-session/per-task extension enablement with `depends_on` expansion for `finance-suite`, `marketing-suite`, `legal-suite`) to `CommonAgentFlags` in `crates/ah-cli/src/common_agent_flags.rs` and `TaskCreateArgs` in `crates/ah-cli/src/task.rs`.
+    - [X] Add `"saas-connector"` and `"department-preset"` to `REGISTERED_CATEGORIES` in `crates/ah-extensions/src/schema.rs`.
+    - [X] Define `ConnectorPolicy`, `WriteGatedToolRule`, and `TriggerAdapterSpec` in `crates/ah-extensions/src/schema.rs` with `#[serde(deny_unknown_fields)]`, validating that `read_only_tools`, `write_gated_tools`, and `forbidden_tools` are pairwise disjoint and that `allowed_egress_hosts` are valid hostnames.
+    - [X] Add `--with <CONNECTOR>` (repeatable, alias for per-session/per-task extension enablement with `depends_on` expansion for `finance-suite`, `marketing-suite`, `legal-suite`) to `CommonAgentFlags` in `crates/ah-cli/src/common_agent_flags.rs` and `TaskCreateArgs` in `crates/ah-cli/src/task.rs`.
 
 *** Verification
     - test_name: test_connector_policy_manifest_parses_and_rejects_overlapping_tool_tiers
       file: crates/ah-extensions/src/schema.rs
       description: Verifies that [connector_policy] and [[trigger_adapters]] parse cleanly and that a tool listed in both read_only_tools and write_gated_tools (or forbidden_tools) is rejected at validation time
-      status: pending
+      status: passed
 
     - test_name: test_cli_with_flag_expands_connector_and_department_preset_suites
       file: crates/ah-cli/src/common_agent_flags.rs
       description: Verifies that passing --with stripe-finance or --with finance-suite resolves the connector extension and its transitive depends_on set into the session's effective extension layer
-      status: pending
+      status: passed
 
 *** Implementation Details
     Extend `ExtraManifest` in `crates/ah-extensions/src/schema.rs` with
@@ -81,38 +81,63 @@
     so `ah claude --with ...`, `ah codex --with ...`, and `ah agent start --with ...`
     materialize the connector's skills, MCP servers, credentials, and policy.
 
+    Completed 2026-11-05. Notes:
+    - The manifest validation rules are specified in
+      `specs/Department-SaaS-Connectors.md` "Manifest Validation Rules" and
+      the selection semantics in "`--with` Selection". The shared expansion
+      is `ah_extensions::with_selection::expand_connector_selection`; it is
+      applied by `resolve_launch_enablement` (`ah <agent> --with`, `ah agent
+      start --with`), the REST server's task extras resolution, `ah task
+      create --with` (validated locally, forwarded to the launched agent
+      command and to the REST `extras.with`) and `ah workspace init --with`.
+    - `[connector_policy]` is validated and carried, not enforced: the egress
+      lock and shielding are M2, the tool gateway is M3. A `[[trigger_adapters]]`
+      polling schedule/cursor field is deliberately not in the schema until M4.
+    - A `--with` request is capped at 64 entries (`MAX_WITH_SELECTIONS`), so an
+      untrusted REST `extras.with` cannot make the expansion do unbounded work.
+    - Failures seen in the focused `ah-cli` run on this host, each confirmed to
+      fail identically on `origin/agents` without this change (reviewed
+      2026-11-05): `task::tests::integration_test_agent_start_fs_snapshots` (the
+      ZFS daemon refuses to create the test dataset),
+      `task::tests::integration_test_dirty_starting_point_preserves_staged_changes`
+      (a metadata commit over a dirty working copy is not refused) and
+      `enabled_practices_ep1::e2e_practices_duration_option_validated` (the
+      org-scope fragment is not found in the test home's `state.db`).
+
 *** Key Source Files
     - crates/ah-extensions/src/schema.rs - ConnectorPolicy and TriggerAdapterSpec manifest types
     - crates/ah-cli/src/common_agent_flags.rs - `--with <connector>` flag on agent launchers
     - crates/ah-cli/src/extras_resolve.rs - Session extension and preset resolution
+    - crates/ah-extensions/src/with_selection.rs - `--with` connector/preset `depends_on` expansion shared by every surface
+    - crates/ah-cli/src/task.rs - `ah task create --with`
 
 ** M2: OAuth2 & Service Credential Vault Acquisition and Outbound Secret Shielding
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Extend `crates/ah-cli/src/credentials/service_credentials.rs` to support OAuth2 PKCE / device-code token bundles (`access_token`, `refresh_token`, `expires_at`, `allowed_egress_hosts`) for `quickbooks`, `xero`, `hubspot`, `salesforce`, `google-workspace`, `google-analytics`, and `docusign`.
-    - [ ] Enforce destination-locked credential injection in `crates/ah-credential-broker/src/destination.rs` and `crates/ah-credential-broker/src/relay.rs`: substitute `ah_broker_ref:<svc>:<cred>` placeholders only when the TLS SNI and HTTP `Host` match the connector's `allowed_egress_hosts`, refreshing expired OAuth2 tokens out-of-process.
-    - [ ] Register department `shield_patterns` (`iban`, `routing_number`, `tax_id_ein_ssn`, `stripe_live_key`, `crm_contact_pii`, `contract_signatory_pii`) in `crates/ah-active-proxy/` so financial and CRM PII are tokenized before reaching third-party LLM providers.
+    - [X] Extend `crates/ah-cli/src/credentials/service_credentials.rs` to support OAuth2 PKCE / device-code token bundles (`access_token`, `refresh_token`, `expires_at`, `allowed_egress_hosts`) for `quickbooks`, `xero`, `hubspot`, `salesforce`, `google-workspace`, `google-analytics`, and `docusign`.
+    - [X] Enforce destination-locked credential injection in `crates/ah-credential-broker/src/destination.rs` and `crates/ah-credential-broker/src/relay.rs`: substitute `ah_broker_ref:<svc>:<cred>` placeholders only when the TLS SNI and HTTP `Host` match the connector's `allowed_egress_hosts`, refreshing expired OAuth2 tokens out-of-process.
+    - [X] Register department `shield_patterns` (`iban`, `routing_number`, `tax_id_ein_ssn`, `stripe_live_key`, `crm_contact_pii`, `contract_signatory_pii`) in `crates/ah-active-proxy/` so financial and CRM PII are tokenized before reaching third-party LLM providers.
 
 *** Verification
     - test_name: test_service_credential_oauth_bundle_seals_and_refreshes_in_broker
       file: crates/ah-cli/src/credentials/service_credentials.rs
       description: Verifies that an oauth_subscription service credential seals into ah-vault, refreshes an expired access_token via the mock OAuth token endpoint, and never exposes the refresh_token to the sandbox
-      status: pending
+      status: passed
 
     - test_name: test_egress_broker_refuses_credential_substitution_on_non_allowlisted_host
       file: crates/ah-credential-broker/src/destination.rs
       description: Verifies that astripe-restricted-key bound to api.stripe.com is substituted on requests to api.stripe.com and refused fail-closed when a sandboxed process sends the placeholder to evil.example.com
-      status: pending
+      status: passed
 
     - test_name: test_department_shield_patterns_tokenize_iban_ein_and_crm_pii
       file: crates/ah-credential-broker/src/escape.rs
       description: Verifies that IBANs, US routing/EIN numbers, and CRM contact emails in tool outputs are reversibly tokenized before outbound LLM requests and blocked from cleartext rehydration in third_party_no_store sessions
-      status: pending
+      status: passed
 
 *** Implementation Details
     Build on the EX1 service-credential path in
@@ -122,11 +147,132 @@
     prompts follow the operator credential split discipline rather than blocking
     headlessly.
 
+    Completed 2026-11-05. Notes:
+    - *Bundle.* An OAuth connector's `oauth_subscription` credential is sealed
+      as the EX1 payload with `secret` = the access token and a sibling `oauth`
+      object (`refresh_token`, `expires_at`, `allowed_egress_hosts`, `token_url`,
+      `client_id`, `client_secret`, `client_auth`, `scopes`, `realm_id`); see
+      `specs/Department-SaaS-Connectors.md` "Vault Sealing & OAuth2 Flows".
+      Static keys carry a top-level `allowed_egress_hosts` (`--egress-host`).
+      A bare token for one of the seven services is refused (it could be neither
+      refreshed nor brokered).
+    - *Flows.* `service_oauth.rs`: Authorization Code + PKCE through a loopback
+      redirect (reusing `login::pkce` and the callback listener of
+      `login::browser_flow`, now `pub(crate)` and returning every callback
+      parameter so QuickBooks' `realmId` is captured) and RFC 8628 device code
+      (Google, plus Salesforce's dialect). Provider endpoints, default
+      read-only scopes and default API hosts are in `service_oauth::PROFILES`;
+      Salesforce and DocuSign have per-tenant API hosts and require
+      `--egress-host` (the M5 `${options.<key>}` template is NOT done here).
+    - *Broker.* `destination.rs`: `ConnectorEgressPolicy`, `ObservedEgress`,
+      `validate_connector_destination` (SNI and Host equal, exactly one Host,
+      ASCII-only, trailing dot refused, port 443 only, no userinfo, absolute-form
+      target agrees) and the redirect check (same host only). `relay.rs`:
+      `ConnectorRelay::substitute` (header values only; every placeholder
+      releasable; destination validated before any secret read or refresh),
+      `OAuthTokenSet` (redacted `Debug`, zeroized, no refresh-token accessor),
+      the `OAuthTokenService` seam (HTTP refresh and vault re-seal are
+      implemented in `ah-cli`'s `broker_bridge`), refresh skew 60 s, failure
+      cooldown 5 s, rotated-grant persistence. The host rule is the one function
+      `ah_domain_types::egress_host::validate_egress_host`, moved out of
+      `ah-extensions` so the manifest validator and the broker cannot drift.
+    - *Shield.* `ah-active-proxy::shield`: closed registry, detectors with
+      stated trade-offs (IBAN: ISO 13616 length + MOD 97-10; routing: Fed range
+      + 3-7-1 checksum; EIN/SSN/ITIN: formats, labelled bare nine-digit; Stripe
+      live keys; CRM email/phone/contact fields; signatory names), and a
+      reversible tokenizer that emits the engine's `[AH_TKN_<12 hex>]` tokens and
+      restores only with a `TrustedLocalWitness`.
+    - *Operator prompt.* The discipline is the operator's tmux credential rule
+      (`~/dotfiles/docs/operator-credentials-in-tmux.md`, outside this repo): a
+      command that needs the operator's interactive credentials is handed to the
+      operator in a tmux split of the agent's own window (`fleet-campaign
+      ask-creds`), never run headless or answered through chat; outside tmux the
+      operator is asked to run it. The implementation follows it as the product
+      behaviour (spec "The operator prompt"): prompts go to stderr, and a command
+      started without a terminal inside tmux refuses with
+      `operator_prompt_required_tmux` and the `tmux split-window` command for the
+      operator to run in their own split (it does not spawn the split itself; a
+      human may prefer that).
+    - *Spec amendments* (all in `specs/Department-SaaS-Connectors.md` unless
+      stated): the example manifest's `shield_patterns` now names registry
+      patterns (`customer_email` became `crm_contact_pii`; `card_last4_context`
+      was dropped); department placeholders are the engine's neutral
+      `[AH_TKN_<hex>]` token, not the typed `<AH_BANK_ACCT_01>` examples; the
+      sealing, destination-lock, refresh and operator-prompt rules above; a
+      shield pattern trade-off table and its stated coverage boundaries (no
+      non-IBAN account numbers, SWIFT, VAT or `shield_pricing_terms`);
+      `specs/Outbound-Secret-Shielding.md` gained "Department pattern registry";
+      `specs/CLI/credentials.md` gained "ah credentials add / import --service".
+    - *Scope judgment (review, 2026-11-05).* The three deliverables are read
+      literally: each names the files it lands in (`destination.rs` and
+      `relay.rs`; `escape.rs`; the registry in `crates/ah-active-proxy/`), and
+      the Implementation Details name no launch, proxy or process work. On that
+      reading all three are delivered, as libraries with real tests, and M2
+      stays `completed`. The consequence is stated here and in the spec ("Delivered
+      by M2, and what is not"): **the destination lock does not yet protect any
+      running session.** The items below are outside M2's deliverables and have
+      NO owning milestone: a human must assign them (M3 and M4 do not list them),
+      or overrule this reading and reopen M2.
+      - *Outside M2, unowned: launch materialization.* Putting
+        `ah_broker_ref:<svc>:<cred>` into the sandbox environment and honouring
+        `broker_only` (`extras_launch.rs`, unchanged). Today EX4 resolves
+        `ah-extra-credential:<name>` to the sealed payload's `secret`, which for an
+        OAuth bundle is the access token: a session gets the real access token,
+        never the refresh token, and nothing refreshes it.
+      - *Outside M2, unowned: the broker process.* Nothing terminates TLS for a
+        SaaS host and calls `ConnectorRelay::substitute` with the
+        `ObservedEgress` it extracts; the existing broker
+        (`llm-api-proxy/src/credential_broker.rs`) serves only the four LLM
+        provider hosts through `validate_destination`. This and launch
+        materialization are one piece of work (large: a SaaS-aware TLS egress path
+        plus session wiring and its own end-to-end test).
+      - *Outside M2, blocked on a spec decision: live shielding.* `ah-active-proxy`
+        is not linked by `llm-api-proxy` (Active Proxy M3 and later); the proxy's
+        own detectors (`pattern_backstop.rs`) run live. Applying a connector's
+        `shield_patterns` there needs a connector-policy-to-proxy-session
+        configuration surface no spec defines. The M3 Tool Gateway is the natural
+        consumer of `ShieldSession::tokenize_json` for tool outputs.
+      - *Outside M2, human step: live provider verification.* Needs a registered
+        OAuth application per provider (client id and, for confidential clients,
+        secret). The endpoints, scopes and hosts in `PROFILES` are unverified
+        against the live providers; every test uses a local mock issuer. Known
+        likely failure: Google's device grant does not accept the read-only
+        Drive/Docs/Analytics scopes, so use PKCE for those services.
+      - *Outside M2, M5:* the `${options.<key>}` per-tenant host template.
+    - *Review hardening (2026-11-05).* Two defects found and fixed in review,
+      each with a test. (1) The `tmux split-window` advice interpolated agent-chosen
+      flag values (`--client-id`, `--scope`, the pane id) into a command the
+      operator is asked to paste, unquoted, and put a parenthetical inside the
+      quoted command, so it was neither safe nor runnable: every word is now
+      shell-quoted (`service_oauth::shell_quote`), the command is quoted once more
+      as tmux's single argument, and a confidential client's secret is named in a
+      separate note (`the_operator_command_neutralizes_hostile_flag_values`, which
+      round-trips the words through `sh`). (2) The shield's JSON walk tokenized
+      only string values under structured PII keys: a phone number returned as a
+      JSON number, or an e-mail list, escaped. Numbers and arrays under such keys
+      are now shielded (`test_json_numbers_and_arrays_under_pii_keys_are_shielded`).
+      The manifest test fixture in `schema.rs` now uses registry pattern names.
+    - Test runs (review host, 2026-11-05, `just test-rust-package-focused`, which
+      runs the same `cargo nextest run -p <crate> --profile single` as
+      `test-rust-package` without its helper-binary pre-build; mock issuers on
+      loopback only): `ah-credential-broker` 66/66 (including the destination and
+      escape Verification tests), `ah-active-proxy` 110/110, `ah-domain-types`
+      310/310, `ah-extensions` 196/196, and for `ah-cli` the lib tests
+      `credentials::` (including
+      `test_service_credential_oauth_bundle_seals_and_refreshes_in_broker`) plus
+      `cli_doc_flag_parity`, `cli_help_snapshots`, `local_refresh_service_d7` and
+      `credentials_sync_policy_m21`: 212/212. Clippy (`-D warnings`, `--tests`)
+      and `cargo fmt --check` clean for the five crates. No failure was seen in
+      code this change does not touch.
+
 *** Key Source Files
-    - crates/ah-cli/src/credentials/service_credentials.rs - Service credential & OAuth2 vault CLI
-    - crates/ah-credential-broker/src/destination.rs - Host allowlist enforcement for SaaS tokens
+    - crates/ah-cli/src/credentials/service_credentials.rs - Service credential & OAuth2 vault CLI, bundle sealing, `broker_bridge`
+    - crates/ah-cli/src/credentials/service_oauth.rs - Provider profiles, PKCE and device flows, bundle schema, operator prompt plan
+    - crates/ah-credential-broker/src/destination.rs - Host allowlist enforcement for SaaS tokens (SNI + Host lock, redirects)
     - crates/ah-credential-broker/src/relay.rs - Out-of-process token substitution and refresh
-    - crates/ah-active-proxy/src/ - Department PII and financial secret shielding patterns
+    - crates/ah-credential-broker/src/escape.rs - Department-data leak oracle test (`test_department_shield_patterns_tokenize_iban_ein_and_crm_pii`)
+    - crates/ah-active-proxy/src/shield/ - Department PII and financial secret shielding patterns and reversible tokenizer
+    - crates/ah-domain-types/src/egress_host.rs - The exact-host rule shared by the manifest validator and the broker
 
 ** M3: Read-Only vs Write-Gated Tool Gateway and Approval Proposals
    :PROPERTIES:
@@ -227,6 +373,18 @@
       status: pending
 
 *** Implementation Details
+    Per-tenant egress host (carried from M1): M1's `allowed_egress_hosts`
+    validation refuses every wildcard and every non-host string, so
+    `salesforce-crm` cannot list `<tenant>.my.salesforce.com` as written. The
+    rule to implement here is recorded in `specs/Department-SaaS-Connectors.md`
+    "Manifest Validation Rules" (agent-proposed, pending human approval): a
+    whole-entry `${options.<key>}` template naming a declared `string` option,
+    set from user or organization scope only, whose resolved value must pass
+    `validate_egress_host` and end in a manifest-declared suffix
+    (`.my.salesforce.com`). Extend `ConnectorPolicy::validate` and the broker's
+    resolution accordingly, with a test that a workspace-scope value and an
+    off-suffix value are refused.
+
     Integrate the Marketing connectors with `ah-lib/skills/Marketing-Operations.md`
     and `ah-lib/workflows/marketing-ops-cycle.md` so every outward claim cites
     the workspace's evidence-tagged knowledge base.

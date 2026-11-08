@@ -2,8 +2,9 @@
 
 > **Status:** ☐ Proposed, 2026-10-13; navigation, familiarity and drafts added
 > 2026-10-21. Implemented so far: session priority, the
-> surface catalog and warmth function, and the REST server's warmth estimate
-> (milestones M0 to M2 of
+> surface catalog and warmth function, the REST server's warmth estimate, and
+> the next-item selector serving `GET /api/v1/inbox` with `SessionCacheExpiring`
+> (milestones M0 to M2 and M4 of
 > `milestones/2026-10-14-Inbox-Prioritization.milestones.org`). Option names,
 > the recency boost, the four priority levels and the no-money UI rule were decided
 > on 2026-10-13; keeping a cache warm through a fork is under investigation
@@ -63,10 +64,12 @@ manager's **draft answer** is shown on the item once it exists
   set; this document only adds a timing mode.
 - Extending a cache lifetime by provider configuration, such as asking Claude Code
   for a 1-hour cache. That is the agent's launch configuration, not inbox behavior.
-- Showing money. Provider prices are API prices, and what a subscriber pays is not
-  their sum; a separate plan will estimate the value a subscription delivers. Until
-  then the UI shows time left, never a cost, and the stake below is an internal
-  ranking weight only.
+- Showing money (operator's decision of 2026-10-13, recorded product-wide as
+  [WebUI-PRD.md § WUI-AREQ1](WebUI-PRD.md#wui-areq1-no-dollar-costs-in-the-ui)).
+  Provider prices are API prices, and what a subscriber pays is not their sum; a
+  separate plan will estimate the value a subscription delivers. Until then the
+  UI shows time left, never a cost, and the stake below is an internal ranking
+  weight only.
 
 ## Inbox Items
 
@@ -131,6 +134,7 @@ warm") and so that the cache boost can be defined as one step.
 | TOML    | `[inbox] default-priority = "normal"`                                                                                                                                  |
 | REST    | `priority` on `CreateTaskRequest`; `PATCH /api/v1/sessions/{id}` with `{ "priority": "high" }`; `priority` on every session in list and detail responses               |
 | WebUI   | A priority control on the session card menu, the task details header and the inbox item; in the inbox, keys `1`–`4` set `urgent` to `low` when no text field has focus |
+| TUI     | On the dashboard, keys `1`–`4` set the focused card's session to `urgent` through `low` ([TUI Dashboard](#tui-dashboard))                                              |
 
 The CLI flag is precedence-participating and follows the standard chain
 ([Configuration](Configuration.md)): CLI flags, then `AH_*` environment, then the
@@ -194,6 +198,34 @@ Claude Code subagents and forks, which run on their own 5-minute prefixes.
    conversation's cache to its status line: `prompt_cache.warm`, `ttl`,
    `expires_at` and `recache_tokens_if_cold`. Agent Harbor sets a status-line
    command in the settings it launches Claude Code with, and reads these fields.
+   - **The command.** The launch puts `ah agent status-line` in the process
+     settings (`--settings`), which outrank the user's, the project's and the
+     local ones. It sends the fields to the session's recorder, which records
+     each change as the session's `agent_cache_report` event. It then runs the
+     status line the user configured (the local settings' over the project's
+     over the user's) with the same input, and prints that output unchanged.
+     The user's `padding` and `refreshInterval` carry over. A managed (policy)
+     status line outranks the process settings, so where one is set, Claude
+     Code runs it and nothing is reported. Claude Code also runs no status
+     line of ours under a user-level `disableAllHooks`, a managed
+     `allowManagedHooksOnly`, or in a workspace whose trust dialog was not
+     accepted
+     (<https://code.claude.com/docs/en/statusline#status-line-not-appearing>).
+     An older Claude Code is launched unchanged. A launch with a tool allow-list
+     loads no settings file (`--setting-sources ""`), so it chains no user status
+     line, though it still reports. The user's status line runs as Claude Code
+     would run it: its output is shown only when it exits 0, and one still
+     running after 10 seconds is stopped and shows nothing. Claude Code runs a status line only in its interactive
+     interface, so a `--print` launch (a non-interactive turn, such as the REST
+     executor's) reports nothing, and the next source speaks.
+   - **Freshness.** The report's `expires_at` is the deadline, with `exact`
+     confidence, while no main-conversation request started after it. A later
+     request is one the report does not describe, so the next source speaks
+     until the agent reports again. `warm: false`, or no `expires_at` (the last
+     response reported no cache tokens), is `cold`. A `neutral` surface stays
+     `neutral`.
+   - Any status line hides most of Claude Code's footer hints, so a session
+     launched this way shows fewer of them than a plain `claude`.
 2. **Provider-reported.** An explicit Gemini cache reports its `expireTime`.
 3. **Captured traffic.** When the session's traffic passes through the capture
    ([LLM Request Capture](LLM-Request-Capture.md#implementation-status-ep14)),
@@ -297,10 +329,15 @@ How the REST server does it (`crates/ah-rest-server/src/cache_warmth.rs`):
   (`llmProvider.baseUrl`), else its agent's provider host. The model is the
   request's, or for activity alone the session's configured model. The auth
   mode is API key when the session names its own endpoint and key, else the mode
-  of the request's serving credentials account (its limit provider in the
-  credential registry), else API key when the server hands the agent its
-  provider's API-key variable. The plan state is read from the account's
-  recorded limit windows and re-read whenever they change.
+  of the request's serving credentials account, else API key when the server
+  hands the agent its provider's API-key variable. The account's mode is its
+  limit provider: in the server's own credential registry, else in the account
+  limits its database holds. On a hub the second covers the accounts a
+  remote proxy host pushed ([Account-Limits-Dashboard.md](Account-Limits-Dashboard.md),
+  AL17): a remote-mode fleet session is served by one of those, and the hub's
+  registry does not hold it. The plan state is read from the account's
+  recorded limit windows and re-read whenever they change, and so is an auth
+  mode that was still unknown: the windows can arrive after the first request.
 - **Timed transitions.** Each session has exactly one pending wake-up, at the
   instant its state next changes on its own: where the reach margin begins
   while it is `warm`, the deadline while it is `expiring`, none after. The
@@ -377,10 +414,17 @@ Every item shows why it is where it is, in one line, for example:
 - "High priority · cache warm, 3:12 left"
 - "Normal priority, raised · stopped 2 minutes ago"
 - "Normal priority · cache cold"
-- "Low priority · request-billed plan, timing does not change cost"
+- "Low priority · request-billed plan, timing does not matter"
 
 The countdown is shown for `exact` and `estimated` confidence. A `learned` estimate
 is shown as "likely warm" without seconds.
+
+The line is the level (", raised" when a boost lifted it), then what places the
+item, joined by " · ": the cache's state (nothing for an `unknown` surface or a
+working agent), and "stopped … ago" while the recency boost holds. An item with
+neither says how long it has waited ("waiting 2 hours"), and an async feedback
+request says "agent still working". No line contains a currency, a price, a cost,
+a token count or the stake.
 
 ### Notifications
 
@@ -388,6 +432,97 @@ When a boosted item's deadline is within `notify-before` (default off) and the i
 is not open, a `SessionCacheExpiring` event is raised through
 [Notification Routing](Notification-Routing.md), so the user can be told on another
 channel.
+
+As implemented (M4): the deadline is the **cache** boost's (the cache deadline
+minus the reach margin); a recency boost raises nothing, since it saves no cache.
+The notice is raised once per wait of a session (an item), to the organization's
+`operator` role, with the item's explanation as its body. The server cannot yet
+tell whether an inbox is open: that needs the inbox stream and cursors
+([CLI and Streaming](#cli-and-streaming)). Until they exist the notice is raised
+whether or not one is.
+
+### How the server serves it
+
+A session is a candidate only in the `waiting_on_operator` state of
+[Session-Activity-States.md](Session-Activity-States.md) (NI-AREQ1 in
+[WebUI-PRD.md](WebUI-PRD.md#needs-input-authoritative-requirements)): a
+turn end while sub-agents or background work run is not a wait. The
+recorder emits the park only in that state, and a `session.activity.state`
+other than `waiting_on_operator` releases a wait (☐ NI-M3).
+
+`GET /api/v1/inbox` ([REST-Service/API.md](REST-Service/API.md#inbox)) is computed
+in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inbox`:
+
+- **Candidates.** Every session the caller may list (the session list's scoping)
+  whose work has no final outcome and whose timeline says it waits. A `stopped`
+  session is not final: one that stopped or went dormant on an unanswered question
+  stays in the inbox, as
+  [Agent-Question-Automation.md](Agent-Question-Automation.md#human-fallback-inline-card--inbox-on-stop)
+  requires. No event marks a wait answered, so a fold
+  over the timeline decides it: the agent parks (`session_awaiting_input`, its
+  `session_awaiting_input_kind` refinement, `agent_question`, `login_required`) and
+  is released by a resume, user input, a tool call or a final status. The fold is
+  kept per session, hydrated from the session's history (store and recording) the
+  first time the inbox reads it and then fed the store's live events.
+- **Kinds.** A question or a pending-question refinement is a blocked question; a
+  login request is a login request; any other park is an ended turn. A native
+  agent's permission prompt reaches the server as a pending question, so it is
+  listed as a blocked question: no timeline event tells a permission gate apart yet.
+  Async feedback requests are not collected yet.
+- **Entered time.** The first park of the wait; the item's id is the session and
+  that time, so it stays the same while the wait is refined.
+- **Time.** The server's warmth clock (`CacheWarmthTracker::clock`), so tests move
+  it. The response carries `nextChangeAt`, the next instant a boost ends or a cache
+  changes state, so clients fetch again then instead of polling.
+
+### A fleet's inbox through the local daemon
+
+✓ Implemented (2026-11-05, Inbox Prioritization M11; the operator's expectation R30, DAPP-AREQ3 in
+[Agent-Harbor-GUI.md](Agent-Harbor-GUI.md): the desktop app shows the hub's
+inbox as its own; the details delegated by the operator through the
+agent-upgrades manager). A daemon connected to fleet servers (`[servers.<name>]`, the
+connections of [Self-Hosted-Fleet.md](Self-Hosted-Fleet.md)) serves one inbox
+on its `GET /api/v1/inbox`: its own items and every connected server's.
+
+- **Reading.** The daemon reads each server's `GET /api/v1/inbox` with the
+  credential it already uses for that server's sessions, and nothing else of
+  the server's: the merge is computed from the served items.
+- **Tagging.** An item from a server carries `server` (the `[servers.<name>]`
+  name); a local item has none. The pair (`server`, `id`) identifies the item,
+  since ids are unique only on their own server.
+- **Order.** The stake that ranks items within a level never leaves a server
+  (it is not part of the response), so the merged order cannot be recomputed
+  from scratch. It is a merge of the servers' lists, each already in its
+  server's order: repeatedly take the best of the lists' first items, by rules
+  1 to 4 and 6 of [Order](#order) as the items show them (`effectivePriority`,
+  `boost` and its `deadline`, `kind`: stopped before async feedback,
+  `enteredAt`), and on a tie the local item, then servers by name.
+  Comparing only the lists' first items keeps each server's order intact and
+  makes the merge well defined (a comparator that mixed "the server's order"
+  for two items of one server with "the older first" across servers could
+  loop). `position` is renumbered over the merged list, and `nextChangeAt` is
+  the earliest of the servers'.
+- **Only items the daemon can open.** The daemon opens a server's session
+  through its index of the fleet's sessions (the lifecycle feed of
+  [Remote-Mode.md §3.2](Remote-Mode.md#32-adaptive-traffic-throttling-smart-subscriptions)), while
+  the server's inbox reads the server's own database. An item whose session
+  the index does not list yet would open as "not found", so it is left out
+  until the index lists it. The response does not count such items yet
+  (`degraded` names a server that could not be read, which this one was);
+  `issues/2026-11-06-the-daemon-inbox-serves-hub-items-whose-session-it-answers-404-for.org`
+  records the open question.
+- **An unreachable server.** Its items are left out and the response lists it
+  in `degraded` (`{ "server": "<name>", "reason": "..." }`), so a client can
+  say that the inbox is incomplete instead of showing the items as answered.
+  The daemon's own items are served whatever the servers do.
+- **Acting on an item.** Opening it, answering it and changing its priority go
+  to its server, as for the server's sessions on the merged session list.
+  As implemented: opening works (the merged session list and the session page
+  serve fleet sessions), and a priority change (`PATCH /api/v1/sessions/{id}`
+  of a fleet session) is the server's own, sent with the catalog entry's
+  credential and answered with the server's session plus its origin labels;
+  the daemon refuses an invalid body itself, and relays the server's refusal
+  or answers 503 when the server is not reachable.
 
 ## Navigation: Prev and Next beside the Bell
 
@@ -400,7 +535,11 @@ Instead, the header carries two buttons immediately beside the notifications ico
 
 - **Next** opens the top item of the selector's order (excluding the one on screen)
   on its own page: the task-details page of the waiting session, focused on the
-  waiting session and scrolled to the question card; or, for an async feedback
+  waiting session and scrolled to the question card in the Activity view (a coding
+  session opens on its Terminal, where the agent's own TUI shows the question and
+  takes the answer; see
+  [TDP-AREQ4](WebUI-Task-Details-Page.md#tdp-areq4-no-instructions-card-under-the-terminal));
+  or, for an async feedback
   request with prepared content, the feedback request screen
   ([Agent-Feedback.md](Agent-Feedback.md)).
 - **Prev** walks back through the items visited in this inbox session, as before.
@@ -410,6 +549,48 @@ item on its page does not navigate on its own; the operator presses **Next** whe
 ready, so a page is never replaced while being read (the [Stability](#stability)
 rule). Keyboard: `]` for Next and `[` for Prev when no text field has focus. The TUI
 dashboard gets the same two actions.
+
+**Instant Next** (✓ Implemented 2026-11-08: the warm pages and the route change in WebUI-Task-Details-Page M5 and M9, the navigator's answers in Inbox Prioritization M5 and M10; [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
+stated by the operator on 2026-11-05: "The UI should perform some pre-loading
+and off-screen rendering, so when I click the Next button, this is an immediate
+change (just something in the DOM gets hidden and another thing gets
+unhidden)."; this section approved by the operator on 2026-11-05). The
+task-details page owns the warm pages (its `WarmItemCache`);
+the inbox owns which items they are:
+
+- The navigator answers, without moving, which item **Next** and **Prev** would
+  open now (`peekNext()`, `peekPrev()`): Next's is the selector's top item excluding the one on
+  screen, Prev's the previous visited item. The cache warms exactly those and
+  re-warms when the answer changes; the inbox never orders the cache, and the
+  cache never orders the inbox.
+- **Next** and **Prev** do not load a page. They move the navigator, and the
+  page shows the entry the cache already holds for that session; the address
+  bar follows with `history.pushState`, so reload and the browser's Back still
+  open the same item, with the place Prev walks back through. When the cache
+  holds no entry for it (the order changed in the same instant), the page opens
+  it as any link would. A feedback request screen would open the same way; no
+  such screen exists yet, and async feedback requests are not collected into
+  the inbox yet ([How the server serves it](#how-the-server-serves-it)), so
+  every item today is a task page.
+- Preloading changes when an item shows, never which item: `peekNext()` is what
+  Next would open under [Order](#order) and [Stability](#stability) (priority,
+  boosts, the top of the recomputed order excluding the item on screen, so an
+  item already visited is offered again when it is on top). The operator
+  confirmed on 2026-11-05 that Next follows this spec and no separate rule.
+
+**Auto-switch** (☐ FES-AREQ7, stated by the developer on 2026-11-04; off by
+default, a per-surface option). As soon as the item on screen leaves its
+waiting state because of the operator's own action (an instruction sent, a
+question answered, a permission granted, so the session is working again), the
+surface moves on to the next item and puts the focus in that item's input box.
+The operator keeps typing or speaking to get one session after another out of
+its idle state, without pressing Next. Why: the developer wants the most
+efficient way to unblock many sessions. Observed: with auto-switch on, sending
+an instruction to an idle session brings up the next waiting item with its
+input box focused; with it off, nothing moves. Auto-switch never moves while
+the operator is typing, never moves for a change the operator did not cause
+(the [Stability](#stability) rule still holds), and stops at the end of the
+inbox.
 
 An item's page shows the selector's one-line [explanation](#explanation) in a strip
 under the header while the operator arrived through Next, with the position
@@ -496,8 +677,40 @@ confidence and drafter, and a **Send draft** button. The explanation line gains
 - **Dashboard.** A sort option "Inbox order" that applies the selector to the task
   list.
 
-The TUI dashboard and the activity TUI get the same order and indicators in a
-follow-up milestone; they call the same `ah_llm_cost::warmth`.
+## TUI Dashboard
+
+The TUI dashboard renders the server's order from `GET /api/v1/inbox`, as the
+WebUI does, and computes none of its own. It reads the inbox of the server it
+shows: the remote server in remote mode, otherwise the local daemon, which
+merges its fleet's inboxes into its own
+([A fleet's inbox through the local daemon](#a-fleets-inbox-through-the-local-daemon)).
+
+- **Order.** The cards of waiting sessions lead, in the server's order. The other
+  cards follow in the dashboard's own order. Only the order shown changes: the
+  focused card stays focused wherever it moves, so a card is never replaced while
+  it is read ([Stability](#stability)).
+- **Cards.** A waiting session's card shows its priority chip (except `normal`)
+  and its warmth indicator ("warm 12m", "likely warm", "expiring", "cold", or
+  nothing for `neutral` and `unknown`) on its status row. Its explanation line
+  is the card's first line, with the countdown kept live from the response's
+  `generatedAt`. Chips and countdowns use the WebUI's wording. A card has no
+  chips while its session is not in the inbox.
+- **Keys**, when no text field has focus: `]` focuses the shown card of the top
+  item excluding the focused card (Next), and `[` walks back through the cards
+  Next left (Prev). Next uses the order last read: the dashboard reads it again
+  whenever it can have changed (below), so that order is the recomputed one. On a focused card, `1`–`4` set its session's priority, `urgent`
+  to `low`, with `PATCH /api/v1/sessions/{id}`. The order changes when the
+  server's does.
+- **When it reads.** On start, at the response's `nextChangeAt` (at least a second
+  after the read, as a merged `nextChangeAt` can already be past), after a priority
+  change, including one made while a read was under way, and when a card's state changes (a session may have entered or left the
+  inbox), rather than by polling. After a failed read it tries again within 30
+  seconds, keeping the last order it had.
+- Items relayed from a connected server (`item.server`) are sessions this
+  dashboard has no card for. They take no part in its order yet.
+
+The activity TUI's inbox controls are specified in
+[Agent-Activity-TUI-PRD.md → Inbox and Progress in the Status Line](Agent-Activity-TUI-PRD.md#inbox-and-progress-in-the-status-line).
 
 ## Cost-Aware Auto-Answer Timing
 
@@ -533,7 +746,11 @@ the current autonomy bias:
   which `ConsentBoundary` always allows: steer the agent toward work that does not
   depend on the open question. That keeps the cache warm without deciding anything
   for the user. If there is no such work, the Manager does nothing and the cache
-  expires.
+  expires. A session held on its question (a blocking `request_permission` or
+  question RPC the agent is waiting on) has no such work: any message delivered
+  to it is taken as the reply, so a steer would answer the question. Such a
+  session receives nothing at the deadline evaluation unless the category is
+  permitted.
 
 The **fire margin** covers the Manager's own decision time and the request's
 latency: the larger of 60 seconds and 10% of the lifetime, plus the observed 90th
@@ -620,8 +837,10 @@ ships.
 
 ## Configuration
 
-These keys are added to [Configuration](Configuration.md) and
-`configuration-keys-inventory.md` when the implementation lands.
+The `inbox.*` keys are in [Configuration](Configuration.md#inbox-section) and
+`configuration-keys-inventory.md` (M4, 2026-11-05: `default-priority` and the six
+selector keys; the familiarity and navigation keys arrive with their milestones).
+The `manager.*` keys are added when their milestones land.
 
 | Key                           | Type                                | Default               | Purpose                                                                                                                                 |
 | ----------------------------- | ----------------------------------- | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |

@@ -1575,6 +1575,7 @@ async fn test_policy_denied_mint_fails_closed_naming_the_policy() -> Result<()> 
             source: EnrollmentSource::Auto,
             remint_attempts: status.remint_attempts,
             remints_succeeded: status.remints_succeeded,
+            ..Default::default()
         },
     );
     log.record(format!("ah enroll status line: {rendered}"));

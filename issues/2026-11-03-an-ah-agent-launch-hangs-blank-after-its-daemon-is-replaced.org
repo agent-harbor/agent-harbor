@@ -104,6 +104,100 @@
   remains the common factor of the two high-mem-server launches; the wait it
   feeds is still unnamed.
 
+* The wait, named: the daemon database's migration lock (2026-11-04)
+
+  Reported by the fleet manager: between 18:03Z and 18:15Z,
+  =ai --ah-lite claude --resume <id>= hung for about two minutes, twice, in
+  four windows on three hosts. Free accounts existed, so it was not account
+  exhaustion. On nixos-ci-bare-003 the two attempts' log lines end at the
+  anti-halting setup line (18:03:40Z and 18:05:44Z). Their recording
+  directories were left empty, so neither launch reached its recorder.
+
+  None of these reproduced the hang on that host. With the same pin (rzz4…)
+  in a private tmux, each of the following started the agent in 2–5 s:
+  - an isolated =AH_HOME=;
+  - the real HOME and daemon;
+  - the real =ai --ah-lite= path, with =TMUX= set and unset.
+
+  Three failures forced on an isolated daemon do not match it either:
+  - *A frozen daemon (SIGSTOP)* logs a WARN at each step and is replaced;
+    the agent starts after 12 s.
+  - *A write-locked =daemon.sqlite=* logs "could not open the notification
+    store: database is locked" after 5 s, and a 60 s =run_sessions= wait
+    after that.
+  - *An unreachable hub* makes no difference: the agent starts in 5 s.
+
+  All of these log; the fleet's hangs logged nothing.
+
+  Holding =daemon.sqlite.migrate.lock= reproduces the symptom exactly. With
+  =flock -x <db>.migrate.lock sleep 150= on the isolated database:
+  - the launch's pane stays blank;
+  - its log ends at the anti-halting line;
+  - strace shows it blocked in =flock(fd, LOCK_EX)= on that file;
+  - it goes on the moment the lock is released.
+
+  The open that blocks is the best-effort workspace-feed open in
+  =ProgressChannel::open= (=crates/ah-cli/src/session_progress.rs=). It runs
+  right after the notification store has opened =daemon.sqlite= through its
+  own pool, which takes no =flock=. That corrects section 3 above: the hung
+  client holding the database files open is what this cause predicts, not
+  evidence against it. The session-row open in =RunSessions::open= is next
+  and waits the same way.
+
+  How a holder keeps the lock for minutes: every =ah_local_db= open holds it
+  for its whole migration. That covers the migration pool connect (acquire
+  timeout of at least 240 s), the legacy check, the WAL setup, the
+  migrations (=busy_timeout= of 60 s per statement) and the runtime pool.
+  So one process whose open is stuck behind a busy =daemon.sqlite= blocks
+  every later open of it, and the waiters say nothing. The holder of
+  18:03Z is not known: the lock was free when this was checked.
+
+  Fix (=ah-db-migrations=, =ah-local-db=, =ah-cli=; the rules are in
+  =docs/Database-Migrations.md= § Concurrent SQLite opens):
+  - *An open with nothing to do takes no lock.* An existing file in WAL mode
+    with no pending migration or checksum rewrite is recognised through one
+    read-only connection (=sqlite_migrations_are_current=). Such an open
+    skips the lock and the migration pool, so it never queues behind another
+    opener. That is nearly every open after the first.
+  - *A waiter names whom it waits for.* The lock is taken with non-blocking
+    attempts in a loop. A waiter logs the holder's pid and command line
+    (from =/proc/locks=) after 2 s and every 30 s after that.
+  - *A launch's optional opens are bounded.* =MigrationLockWait::AtMost=
+    bounds the whole open, the lock included, for callers that can go on
+    without the database. These opens wait at most 5 s each
+    (=LAUNCH_DATABASE_LOCK_WAIT=):
+    - the workspace-feed mirror and the session row, in the launcher;
+    - account affinity, the prompt snapshot and the limit check, in the
+      recorded =ah <agent> --no-record=.
+
+    When an open has real work under a held lock, the launch starts its
+    agent and logs what it went without.
+  - Opens that cannot do without the database (a daemon starting up) still
+    wait, but now say for whom.
+
+  Bounding the call sites alone did not suffice: with only the launcher's
+  two opens bounded, the recorded child still never started the agent. Its
+  own opens queued behind the lock in the same way, and it writes no log
+  file, so its stderr was lost in the pane. A trace of the child, run as the
+  tracer's descendant, showed its poll loop retrying the lock for 40 s.
+
+  Regression tests:
+  - =launch_starts_the_agent_while_the_database_migration_lock_is_held=
+    (=crates/ah-cli/tests/launch_with_held_database_migration_lock.rs=);
+  - =an_open_of_a_current_database_does_not_wait_for_the_migration_lock=,
+    =a_bounded_open_with_work_to_do_names_the_lock_holder= and
+    =a_holder_command_line_cut_inside_a_multibyte_character_is_described=
+    (=crates/ah-local-db/src/connection.rs=).
+
+  Still open:
+  - Why a holder stays stuck: the next occurrence's =/proc/locks= line
+    names it. No-op opens of this build no longer take the lock, so a holder
+    means one of three things: an open with real work (a first open, or an
+    upgrade's migrations), an open of an older build (those still lock on
+    every open), or an open whose read-only check failed.
+  - A daemon whose own startup is blocked on the lock still holds a launch
+    in daemon discovery, which logs and is bounded at 120 s.
+
 * To capture on the next occurrence
 
   On the host, for the hung =ah= (read-only, before killing it):
@@ -112,3 +206,10 @@
   and a stack: =gdb -batch -ex "thread apply all bt" -p <pid>= (or
   =eu-stack -p <pid>=). With those this issue can name the wait and get its
   bound.
+
+* Related: account selection
+
+  Account selection with exhausted accounts (which account a launch picks,
+  and what it says about the choice) is tracked in
+  [[file:2026-11-04-a-launch-with-every-account-at-its-limit-hangs-blank-and-never-says-why.org][2026-11-04-a-launch-with-every-account-at-its-limit-hangs-blank-and-never-says-why]];
+  it is not the wait this issue is about.

@@ -17,7 +17,9 @@
 //!   session this server placed or imported itself — is `409`. The row names
 //!   its origin's host and description and lists what that machine withholds
 //!   (working directory, prompt, repository), which reads back empty rather
-//!   than as a placeholder (`runtime_config` below).
+//!   than as a placeholder (`runtime_config` below). Each registration is
+//!   recorded in the session lifecycle feed (`publish_lifecycle`), which
+//!   the rows written here would otherwise bypass.
 //! * **Uploads.** The recording routes of a direct session admit only its
 //!   origin ([`require_direct_upload_origin`]).
 //! * **Reverse stream.** The daemon's `GET /api/v1/daemon-channel` carries the
@@ -32,8 +34,9 @@ use std::time::Duration;
 
 use ah_local_db::{DirectSessionRecord, DirectSessions, SessionRecord, TenantContext};
 use ah_rest_api_contract::{
-    DAEMON_ANSWER_MAX_BYTES, DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_REQUEST_EVENT,
-    DIRECT_SESSION_ORIGIN_HEADER, DaemonDiffAnswer, DirectSessionRegistered,
+    DAEMON_ANSWER_MAX_BYTES, DAEMON_ATTACH_STREAM_CONTENT_TYPE, DAEMON_CHANNEL_HELLO_EVENT,
+    DAEMON_CHANNEL_REQUEST_EVENT, DIRECT_SESSION_ORIGIN_HEADER, DaemonChannelHello,
+    DaemonDiffAnswer, DirectSessionDaemon, DirectSessionOrigin, DirectSessionRegistered,
     DirectSessionRegistration, SessionStatus,
 };
 use axum::{
@@ -72,7 +75,7 @@ const NOT_APPLICABLE: &str = "-";
 /// length or a token. Only an id of 1-128 ASCII letters, digits, `.`, `_` or
 /// `-` that does not look like an Agent Harbor token is echoed; any other is
 /// logged as `invalid`.
-fn loggable_id(session_id: &str) -> &str {
+pub(crate) fn loggable_id(session_id: &str) -> &str {
     let plain = !session_id.is_empty()
         && session_id.len() <= MAX_DEVICE_ID_LEN
         && session_id
@@ -112,6 +115,28 @@ fn stored_host(runtime_config: Option<&str>) -> Option<String> {
     config.get("workspace")?.get("host")?.as_str().map(str::to_string)
 }
 
+/// The key a direct session's `runtime_config` keeps the daemon that last
+/// registered it under (`specs/Fleet-Observability.md` D6).
+const STORED_ORIGIN_KEY: &str = "origin";
+
+/// The origin a stored `runtime_config` names (see [`runtime_config`]):
+/// `None` for a session no daemon registered, or one registered before the
+/// hub kept it. A stored value that no longer validates is not shown.
+pub fn stored_origin(runtime_config: Option<&str>) -> Option<DirectSessionOrigin> {
+    let config: serde_json::Value = serde_json::from_str(runtime_config?).ok()?;
+    let daemon: DirectSessionDaemon =
+        serde_json::from_value(config.get(STORED_ORIGIN_KEY)?.clone()).ok()?;
+    daemon.validate().ok()?;
+    Some(DirectSessionOrigin { daemon })
+}
+
+/// A daemon field as the log shows it. `validate` admitted only ASCII
+/// letters, digits and `.`, `+`, `-` or `_` (a commit only hexadecimal
+/// digits), so it cannot forge another field.
+fn daemon_field(value: &Option<String>) -> &str {
+    value.as_deref().unwrap_or(NOT_REPORTED)
+}
+
 /// The origin a request names in `X-AH-Device-Id`, validated.
 #[allow(clippy::result_large_err)] // The refusal is the response itself, as in `recording.rs`.
 fn origin_header(headers: &HeaderMap) -> Result<String, Response> {
@@ -142,6 +167,25 @@ fn single_user_only(state: &AppState) -> Result<(), Response> {
 
 fn internal(error: ah_local_db::Error) -> Response {
     ServerError::Database(error).into_response()
+}
+
+/// Whether `error` from writing a registration's row is a concurrent
+/// registration's doing: a unique key it took first, or a name a claim
+/// racing this one holds. The message is read too: `sqlx`'s `Any` driver
+/// does not forward `is_unique_violation` consistently, and SQLite and
+/// PostgreSQL word it differently (as `ah_local_db::branch_workspaces`
+/// notes for the same check).
+fn is_concurrent_write(error: &ah_local_db::Error) -> bool {
+    match error {
+        ah_local_db::Error::Database(sqlx::Error::Database(database)) => {
+            let message = database.message().to_ascii_lowercase();
+            database.is_unique_violation()
+                || message.contains("unique constraint")
+                || message.contains("duplicate key")
+        }
+        ah_local_db::Error::SessionNameHeld { .. } | ah_local_db::Error::Conflict(_) => true,
+        _ => false,
+    }
 }
 
 fn conflict() -> Response {
@@ -283,6 +327,13 @@ fn runtime_config(registration: &DirectSessionRegistration) -> String {
     if let Some(description) = registration.description.as_deref() {
         config.insert("description".to_string(), json!(description));
     }
+    // The daemon that registered it, `{}` for one that named none: shown as
+    // the session's `origin` (Fleet-Observability.md D6). Replaced by every
+    // registration, so it names the daemon now sending.
+    config.insert(
+        STORED_ORIGIN_KEY.to_string(),
+        serde_json::to_value(&registration.daemon).unwrap_or_else(|_| json!({})),
+    );
     config.insert(
         "withheld".to_string(),
         json!([
@@ -291,7 +342,57 @@ fn runtime_config(registration: &DirectSessionRegistration) -> String {
             ah_rest_api_contract::SESSION_WITHHELD_VCS,
         ]),
     );
+    // The upgrade marks its daemon reported, shown while the session runs
+    // (`specs/Live-Upgrades.md` § Display); replaced by every registration,
+    // so one that omits them clears them.
+    let registration = registration.clone().without_marks_unless_running();
+    if let Some(marks) = crate::models::reported_upgrade_marks_json(
+        registration.runner_behind,
+        registration.agent_upgrade_pending,
+    ) {
+        config.insert(
+            crate::models::PERSISTED_REPORTED_UPGRADE_KEY.to_string(),
+            marks,
+        );
+    }
     serde_json::Value::Object(config).to_string()
+}
+
+/// The `runtime_config` of a direct session's first registration: the
+/// identity ([`runtime_config`]) and what the store claims its handle from
+/// (`specs/Session-Handles.md` SH-AREQ5). The name is claimed in the host
+/// scope the registration names; a live session there holding it gives the
+/// session a generated name rather than refusing the registration, unless
+/// the launch passed `--replace` and the registration names its host (one
+/// with none is claimed in this server's own scope, where `replace` is not
+/// honoured). Re-registrations rewrite the identity
+/// only: the store claims a handle once, when the row is first written.
+fn first_runtime_config(registration: &DirectSessionRegistration) -> String {
+    let mut config: serde_json::Value = serde_json::from_str(&runtime_config(registration))
+        .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+    if let serde_json::Value::Object(map) = &mut config {
+        if let Some(name) = registration.name.as_deref() {
+            map.insert(
+                ah_local_db::session_handles::RUNTIME_CONFIG_NAME_KEY.to_string(),
+                json!(name),
+            );
+        }
+        // A registration naming no host is claimed in this server's own host
+        // scope, beside the sessions this server runs itself: there it never
+        // takes a name over, or another machine's session could move the
+        // handle of one of them.
+        if registration.replace && registration.host.is_some() {
+            map.insert(
+                ah_local_db::session_handles::RUNTIME_CONFIG_REPLACE_KEY.to_string(),
+                json!(true),
+            );
+        }
+        map.insert(
+            ah_local_db::session_handles::RUNTIME_CONFIG_CONFLICT_KEY.to_string(),
+            json!("generate"),
+        );
+    }
+    config.to_string()
 }
 
 fn session_record(session_id: &str, registration: &DirectSessionRegistration) -> SessionRecord {
@@ -320,7 +421,7 @@ fn session_record(session_id: &str, registration: &DirectSessionRegistration) ->
         started_at: started_at.to_rfc3339(),
         ended_at: registration.ended_at.map(|at| at.to_rfc3339()),
         agent_config: agent_config(registration, None),
-        runtime_config: Some(runtime_config(registration)),
+        runtime_config: Some(first_runtime_config(registration)),
         parent_session_ids: None,
         continues_from: None,
         forked_from_session_id: None,
@@ -419,8 +520,13 @@ pub async fn register_direct_session(
                 )
                 .await
                 .map_err(internal)?,
-                // A concurrent registration wrote the row first.
-                Err(_) => false,
+                // A concurrent registration wrote the row first: read back
+                // below. Any other failure (the store, or the handle claim
+                // written with the row) is the server's, answered `500`,
+                // never a `409` telling the daemon the id is another
+                // machine's.
+                Err(error) if is_concurrent_write(&error) => false,
+                Err(error) => return Err(internal(error)),
             };
             if !inserted {
                 drop(tx);
@@ -429,9 +535,16 @@ pub async fn register_direct_session(
                     .map_err(IntoResponse::into_response)?
                 {
                     Some(row) if row.origin_device_id == origin => {
-                        update_registered(&state, &tenant_ctx, &session_id, &origin, &registration)
-                            .await?;
-                        Ok(registered(StatusCode::OK, &session_id, &origin))
+                        let previous = update_registered(
+                            &state,
+                            &tenant_ctx,
+                            &session_id,
+                            &origin,
+                            &registration,
+                        )
+                        .await?;
+                        publish_lifecycle(&state, &tenant_ctx, &session_id, Some(previous)).await;
+                        registered(&state, &tenant_ctx, StatusCode::OK, &session_id, &origin).await
                     }
                     Some(row) => {
                         log_refused(
@@ -464,31 +577,100 @@ pub async fn register_direct_session(
                 host = %registration.host.as_deref().unwrap_or(NOT_REPORTED),
                 agent = %registration.agent.as_deref().unwrap_or(NOT_REPORTED),
                 status = %stored_status(&registration.status),
+                daemon_version = %daemon_field(&registration.daemon.version),
+                daemon_commit = %daemon_field(&registration.daemon.commit),
+                daemon_instance = %daemon_field(&registration.daemon.instance),
                 "registered a session that runs on another machine"
             );
             true
         }
     };
-    if !created {
-        update_registered(&state, &tenant_ctx, &session_id, &origin, &registration).await?;
-    }
+    // `None` for a creation, else the status the row held before.
+    let previous = if created {
+        None
+    } else {
+        Some(update_registered(&state, &tenant_ctx, &session_id, &origin, &registration).await?)
+    };
+    publish_lifecycle(&state, &tenant_ctx, &session_id, previous).await;
     let status = if created {
         StatusCode::CREATED
     } else {
         StatusCode::OK
     };
-    Ok(registered(status, &session_id, &origin))
+    registered(&state, &tenant_ctx, status, &session_id, &origin).await
 }
 
-fn registered(status: StatusCode, session_id: &str, origin: &str) -> Response {
-    (
+/// Record a registration in the session store's lifecycle journal, the
+/// source of `GET /api/v1/session-lifecycle/events`: a first registration
+/// as the session's creation (`previous` is `None`), a re-registration as
+/// its current status, `previous` being the status the row held before it
+/// (`Some(None)` when that did not parse). A re-registration that leaves the
+/// row's status as it was publishes nothing, and the journal drops one that
+/// repeats the status it last published: so the re-registrations a daemon
+/// sends on each connection publish nothing, after a server restart too.
+///
+/// The registration writes the row itself rather than through the store's
+/// writes, which journal every other session's changes, so without this a
+/// daemon following this server would learn of a direct session only at its
+/// next resync, while this server's inbox already serves it. Only the
+/// journal is written: no event reaches the session's recording, which is
+/// its origin's. A failed read only leaves the change to the next resync.
+async fn publish_lifecycle(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+    previous: Option<Option<SessionStatus>>,
+) {
+    let Some(journal) = state.session_store.session_lifecycle() else {
+        return;
+    };
+    // Direct sessions are served by single-user servers only, which also
+    // serve the sessions recorded without a tenant.
+    match state
+        .session_store
+        .get_session_for_tenant(session_id, tenant.org_id().as_str(), true)
+        .await
+    {
+        // The team scope is left to the feed, which asks the store.
+        Ok(Some(internal)) => match &previous {
+            None => journal.session_created(&internal.session, None),
+            // Not even handed to the journal: one it records as published
+            // would make it drop the creation of a registration racing this
+            // one that has not published yet.
+            Some(Some(previous)) if *previous == internal.session.status => {}
+            Some(previous) => journal.session_updated(&internal.session, previous.as_ref(), None),
+        },
+        Ok(None) => {}
+        Err(error) => warn!(
+            session_id = %loggable_id(session_id),
+            error = %format!("{error:#}"),
+            "could not publish a direct session's lifecycle change; a resync will list it"
+        ),
+    }
+}
+
+/// The answer of a registration, with the handle this server gave the
+/// session (`specs/Session-Handles.md` SH-AREQ5), which the daemon adopts.
+async fn registered(
+    state: &AppState,
+    tenant: &TenantContext,
+    status: StatusCode,
+    session_id: &str,
+    origin: &str,
+) -> Result<Response, Response> {
+    let handle = crate::session_handles::handle_views(&state.db, tenant, &[session_id])
+        .await
+        .map_err(internal)?
+        .remove(session_id);
+    Ok((
         status,
         Json(DirectSessionRegistered {
             session_id: session_id.to_string(),
             origin: origin.to_string(),
+            handle,
         }),
     )
-        .into_response()
+        .into_response())
 }
 
 /// Apply a re-registration: the origin's status, times and identity (agent
@@ -499,7 +681,7 @@ async fn update_registered(
     session_id: &str,
     origin: &str,
     registration: &DirectSessionRegistration,
-) -> Result<(), Response> {
+) -> Result<Option<SessionStatus>, Response> {
     let org_id = tenant.org_id().as_str();
     let mut tx = state.db.begin_tenant_tx(org_id).await.map_err(internal)?;
     DirectSessions::touch(
@@ -551,12 +733,13 @@ async fn update_registered(
             writers.finalize_session(session_id);
         }
     }
-    Ok(())
+    // The status the row held before, for the lifecycle journal.
+    Ok(stored.and_then(|record| SessionStatus::from_wire_str(&record.status)))
 }
 
 /// Log a re-registration against what the hub held before it
-/// (`specs/Fleet-Observability.md` § 3.3): INFO when the status, host or
-/// agent changed, DEBUG when nothing did (a daemon re-registers every session
+/// (`specs/Fleet-Observability.md` § 3.3): INFO when the status, host, agent
+/// or daemon changed, DEBUG when nothing did (a daemon re-registers every session
 /// on each new connection), and a WARN when a host the hub knew is erased,
 /// because `runtime_config` rebuilds the workspace from this registration
 /// alone.
@@ -591,7 +774,19 @@ fn log_re_registration(
         .as_deref()
         .and_then(ah_domain_types::AgentSoftware::from_str_flexible);
     let agent_changed = agent.is_some() && agent != previous_agent;
-    let changed = previous_status != status || previous_host.as_deref() != host || agent_changed;
+    // The daemon now sending, against the one that registered it last: a
+    // change is a hand-over to another daemon or build of the machine. A
+    // record stored before the hub kept the daemon names none, which is not
+    // known to differ, so a hub upgrade does not log every session as changed.
+    let previous_origin = stored.and_then(|record| stored_origin(record.runtime_config.as_deref()));
+    let daemon = &registration.daemon;
+    let daemon_changed =
+        previous_origin.as_ref().is_some_and(|previous| previous.daemon != *daemon);
+    let previous_daemon = previous_origin.map(|origin| origin.daemon).unwrap_or_default();
+    let changed = previous_status != status
+        || previous_host.as_deref() != host
+        || agent_changed
+        || daemon_changed;
     let host = host.unwrap_or(NOT_REPORTED);
     let previous_host = previous_host.as_deref().unwrap_or(NOT_REPORTED);
     let named = |agent: Option<ah_domain_types::AgentSoftware>| {
@@ -610,6 +805,12 @@ fn log_re_registration(
             previous_host = %previous_host,
             agent = %agent,
             previous_agent = %previous_agent,
+            daemon_version = %daemon_field(&daemon.version),
+            previous_daemon_version = %daemon_field(&previous_daemon.version),
+            daemon_commit = %daemon_field(&daemon.commit),
+            previous_daemon_commit = %daemon_field(&previous_daemon.commit),
+            daemon_instance = %daemon_field(&daemon.instance),
+            previous_daemon_instance = %daemon_field(&previous_daemon.instance),
             "a direct session's origin updated it"
         );
     } else {
@@ -624,6 +825,12 @@ fn log_re_registration(
             previous_host = %previous_host,
             agent = %agent,
             previous_agent = %previous_agent,
+            daemon_version = %daemon_field(&daemon.version),
+            previous_daemon_version = %daemon_field(&previous_daemon.version),
+            daemon_commit = %daemon_field(&daemon.commit),
+            previous_daemon_commit = %daemon_field(&previous_daemon.commit),
+            daemon_instance = %daemon_field(&daemon.instance),
+            previous_daemon_instance = %daemon_field(&previous_daemon.instance),
             "a direct session's origin registered it again, unchanged"
         );
     }
@@ -677,7 +884,16 @@ pub async fn daemon_channel_stream(
             opened: std::time::Instant::now(),
         },
     );
-    let stream = futures::stream::unfold(
+    // First, which hub this is: a daemon that reaches this hub by two
+    // addresses then holds one stream, not two that evict each other.
+    let hello = Event::default()
+        .event(DAEMON_CHANNEL_HELLO_EVENT)
+        .json_data(DaemonChannelHello {
+            hub_id: crate::daemon_channel::hub_instance_id().to_string(),
+            generation,
+        })
+        .unwrap_or_else(|_| Event::default().comment("unencodable hello"));
+    let requests = futures::stream::unfold(
         (opened.requests, guard),
         |(mut requests, guard)| async move {
             let request = requests.recv().await?;
@@ -688,6 +904,8 @@ pub async fn daemon_channel_stream(
             Some((Ok::<Event, Infallible>(event), (requests, guard)))
         },
     );
+    let stream =
+        futures::stream::once(std::future::ready(Ok::<Event, Infallible>(hello))).chain(requests);
     Ok(Sse::new(stream)
         .keep_alive(KeepAlive::new().interval(Duration::from_secs(15)).text("keep-alive"))
         .into_response())
@@ -890,5 +1108,37 @@ mod tests {
             "{}",
             hint(&log)
         );
+    }
+
+    /// The `origin` read back from a stored record is re-validated: a value
+    /// edited in the database that breaks the registration rules is not shown,
+    /// a record without one has none, and `{}` is an origin that named nothing.
+    #[test]
+    fn a_stored_origin_is_shown_only_when_it_still_validates() {
+        let stored = |origin: serde_json::Value| {
+            Some(json!({"workspace": {"host": "build-07"}, "origin": origin}).to_string())
+        };
+        let kept = stored_origin(
+            stored(json!({"daemonVersion": "0.6.16", "daemonInstance": "primary"})).as_deref(),
+        )
+        .expect("a valid origin is shown");
+        assert_eq!(kept.daemon.version.as_deref(), Some("0.6.16"));
+        assert_eq!(
+            stored_origin(stored(json!({})).as_deref()),
+            Some(DirectSessionOrigin::default())
+        );
+        assert_eq!(
+            stored_origin(stored(json!({"daemonInstance": "/home/someone/ws"})).as_deref()),
+            None
+        );
+        assert_eq!(
+            stored_origin(stored(json!({"daemonVersion": "1\u{1b}[2J"})).as_deref()),
+            None
+        );
+        assert_eq!(
+            stored_origin(Some(json!({"workspace": {}}).to_string()).as_deref()),
+            None
+        );
+        assert_eq!(stored_origin(None), None);
     }
 }

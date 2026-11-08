@@ -464,6 +464,7 @@ impl Generation {
             event_tx: None,
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             allowlist: None,
@@ -1079,6 +1080,8 @@ async fn handle_connection(
     let request = request_read_step(&mut tls, read).await?;
     if request.target == WELL_KNOWN_CAPTURE_SESSIONS {
         serve_capture_session_request(&shared, &generation, tls, &request, &device).await
+    } else if let Some((id, after)) = capture_requests_route(&request.target) {
+        serve_capture_requests(&shared, tls, &request, &device, id, after).await
     } else if request.target == super::shim_link::CREDENTIAL_SHIM_PATH {
         serve_credential_shim(&shared, tls, &request, &device).await
     } else if request.method.eq_ignore_ascii_case("CONNECT") {
@@ -1346,8 +1349,14 @@ fn bound_session(
         });
     };
     shared.capture_sessions.bind(session_id, device).map_err(|error| {
+        // The id, so the refusal can be matched to the session's close; only
+        // in canonical form, since the device chose these bytes.
+        let capture_session_id = uuid::Uuid::parse_str(session_id)
+            .map(|id| id.hyphenated().to_string())
+            .unwrap_or_else(|_| "<not a capture session id>".to_string());
         tracing::info!(
             device_id = %device.identity.device_id,
+            %capture_session_id,
             code = error.code(),
             "refused a request naming an unusable capture session"
         );
@@ -1410,6 +1419,7 @@ async fn connection_injection(
     let refuse = |error: InjectionError| {
         tracing::info!(
             device_id = %device.identity.device_id,
+            ah_session_id = %session.ah_session_id(),
             capture_session_id = %session.id(),
             code = error.code(),
             error = %error,
@@ -1471,7 +1481,17 @@ where
         .and_then(|body| CaptureSessions::selection_of(&body).map(|selection| (body, selection)));
     let (body, selection) = match parsed {
         Ok(parsed) => parsed,
-        Err(error) => return Refusal::capture_session(&error).send(&mut stream).await,
+        Err(error) => {
+            // No AH session id is taken from a body refused as invalid; the
+            // device is authenticated (spec § Affinity, the operator's log).
+            tracing::info!(
+                device_id = %device.identity.device_id,
+                code = error.code(),
+                error = %error,
+                "refused a capture session: invalid request"
+            );
+            return Refusal::capture_session(&error).send(&mut stream).await;
+        }
     };
     // The account: named, the session's affinity, or the proxy host's
     // selection (`specs/Remote-LLM-Proxy-Account-Selection.md`). An unnamed
@@ -1488,6 +1508,7 @@ where
         Err(error) => {
             tracing::info!(
                 device_id = %device.identity.device_id,
+                ah_session_id = %body.ah_session_id,
                 agent = %selection.agent.cli_arg(),
                 code = error.code(),
                 error = %error,
@@ -1506,6 +1527,7 @@ where
     }) {
         tracing::warn!(
             device_id = %device.identity.device_id,
+            ah_session_id = %body.ah_session_id,
             agent = %selection.agent.cli_arg(),
             account = %credential.account_name(),
             host = missing,
@@ -1518,7 +1540,13 @@ where
     let session = match shared.capture_sessions.issue(device, &body, &account, selected.reason) {
         Ok(session) => session,
         Err(error) => {
-            tracing::warn!(%error, "cannot issue a capture session");
+            tracing::warn!(
+                device_id = %device.identity.device_id,
+                ah_session_id = %body.ah_session_id,
+                code = error.code(),
+                %error,
+                "cannot issue a capture session"
+            );
             return Refusal::capture_session(&error).send(&mut stream).await;
         }
     };
@@ -1540,10 +1568,11 @@ where
     let record = session.record();
     tracing::info!(
         device_id = %record.device_id,
+        ah_session_id = %record.ah_session_id,
         capture_session_id = %record.capture_session_id,
         agent = %record.agent,
         account = %account,
-        selection_reason = selected.reason.as_str(),
+        selection_reason = %selected.reason.as_str(),
         placeholder = placeholder.as_ref().map(|placeholder| placeholder.shape()).unwrap_or("none"),
         "issued capture session"
     );
@@ -1561,6 +1590,95 @@ where
         &mut stream,
         201,
         "Created",
+        &[("content-type", "application/json")],
+        &body,
+    )
+    .await
+}
+
+/// The capture session id and `after` of a
+/// `/.well-known/agent-harbor/capture-sessions/{id}/requests[?after=N]`
+/// target (`specs/LLM-Traffic-Sources.md` § "Proxy capture records"), or
+/// `None` for any other target. An `after` that is not a number is `0`
+/// rather than a refusal: the answer then starts at the first record, which
+/// a reader that deduplicates by `seq` handles.
+fn capture_requests_route(target: &str) -> Option<(&str, u64)> {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let id = path
+        .strip_prefix(WELL_KNOWN_CAPTURE_SESSIONS)?
+        .strip_prefix('/')?
+        .strip_suffix("/requests")?;
+    if id.is_empty() || id.contains('/') {
+        return None;
+    }
+    let after = query
+        .split('&')
+        .find_map(|pair| pair.strip_prefix("after="))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    Some((id, after))
+}
+
+/// Answer `GET /.well-known/agent-harbor/capture-sessions/{id}/requests`: the
+/// session's request records after `after`, to the device and token it was
+/// issued under only ([`CaptureSessions::read_requests`]). The device
+/// delivers them into the session's events, which is how a hub that cannot
+/// read this host's files shows them.
+async fn serve_capture_requests<S>(
+    shared: &Shared,
+    mut stream: S,
+    request: &RawHttpRequest,
+    device: &AuthenticatedDevice,
+    id: &str,
+    after: u64,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + AsyncWrite + Unpin,
+{
+    if !request.method.eq_ignore_ascii_case("GET") {
+        return respond(
+            &mut stream,
+            405,
+            "Method Not Allowed",
+            &[("allow", "GET")],
+            b"capture-session request records are read with GET",
+        )
+        .await;
+    }
+    // The log is read from disk: off the async workers, so a long log does
+    // not stall the connections sharing them.
+    let sessions = Arc::clone(&shared.capture_sessions);
+    let (read_id, read_device) = (id.to_string(), device.clone());
+    let read = tokio::task::spawn_blocking(move || {
+        sessions.read_requests(
+            &read_id,
+            &read_device,
+            after,
+            super::capture::MAX_REQUEST_RECORDS_PER_PAGE,
+        )
+    })
+    .await
+    .unwrap_or_else(|join| {
+        Err(super::capture::CaptureSessionError::Storage(
+            std::io::Error::other(join.to_string()),
+        ))
+    });
+    let page = match read {
+        Ok(page) => page,
+        Err(error) => {
+            tracing::info!(
+                device_id = %device.identity.device_id,
+                code = error.code(),
+                "refused a capture-session records read"
+            );
+            return Refusal::capture_session(&error).send(&mut stream).await;
+        }
+    };
+    let body = serde_json::to_vec(&page).context("serialise capture-session records")?;
+    respond(
+        &mut stream,
+        200,
+        "OK",
         &[("content-type", "application/json")],
         &body,
     )
@@ -2029,6 +2147,31 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn capture_requests_route_parses_only_its_own_targets() {
+        let base = WELL_KNOWN_CAPTURE_SESSIONS;
+        assert_eq!(
+            capture_requests_route(&format!("{base}/abc/requests")),
+            Some(("abc", 0))
+        );
+        assert_eq!(
+            capture_requests_route(&format!("{base}/abc/requests?after=41")),
+            Some(("abc", 41))
+        );
+        assert_eq!(
+            capture_requests_route(&format!("{base}/abc/requests?after=x")),
+            Some(("abc", 0))
+        );
+        assert_eq!(capture_requests_route(base), None);
+        assert_eq!(capture_requests_route(&format!("{base}//requests")), None);
+        assert_eq!(
+            capture_requests_route(&format!("{base}/a/b/requests")),
+            None
+        );
+        assert_eq!(capture_requests_route(&format!("{base}/abc/events")), None);
+        assert_eq!(capture_requests_route("/v1/messages"), None);
+    }
 
     #[test]
     fn split_provider_prefix_strips_prefix_and_keeps_query() {

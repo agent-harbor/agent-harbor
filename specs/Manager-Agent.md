@@ -145,7 +145,7 @@ Other tools can build on the inbox instead of re-implementing it: they can follo
 inbox items as a stream (added, updated, resolved, with their priority) and ask which
 session to show next and previous by the inbox priority order. Managers receive
 streaming notifications when the sessions they manage need input. The stream is
-`ah agent monitor` over the sessions the manager owns, on every host
+`ah agent monitor` over the sessions the manager launched, on every executor
 ([Fleet-Monitoring.md](Fleet-Monitoring.md), draft, awaiting operator approval).
 
 ### FM-AREQ17: The session window is the task-details page of the terminal
@@ -576,7 +576,15 @@ When the canonical Manager session's accumulated context reaches
      disk and in the `*-pm` / workspace Git repo for on-demand `grep` or file reads).
 2. Once the replacement session completes its initial cache-warming turn, the server
    atomically re-points the `@fleet-manager` or `@<plan-slug>` alias to the new
-   session and retires the old one.
+   session and retires the old one. (Draft, awaiting operator approval, for
+   [Fleet-Monitoring.md](Fleet-Monitoring.md): the replacement is also recorded as the
+   **successor** of the retired session, so a selector on the alias expands to the
+   whole successor chain and the sessions the retired manager launched stay in the
+   replacement's `--launched-by` scope. The server records the successor on behalf of
+   the principal the retired session ran as, and a record made by any other principal
+   is ignored for that chain. Recording it, like the alias re-point, changes which
+   existing sessions a monitor's scope covers, so it bumps the visibility generation of
+   the scope of the sessions it moves.)
 3. No LLM summarization tokens are ever spent on compaction, no facts are distorted by
    lossy summarization, and the system pays only an occasional uncached input read at
    rollover boundaries.
@@ -975,7 +983,7 @@ this campaign do next.
 | Operator message        | The operator types to the manager, or appends to its instructions inbox                                                                                                     | That manager                                                        | Immediate                     |
 | Fallback timer          | No other wake for the interval                                                                                                                                              | Both roles                                                          | Every 4 hours                 |
 
-Owned sessions' needs arrive on the [fleet stream](Fleet-Monitoring.md) (draft, awaiting operator approval); the fallback timer is only a fallback to it, not the way to find out.
+The needs of launched sessions arrive on the [fleet stream](Fleet-Monitoring.md) (draft, awaiting operator approval); the fallback timer is only a fallback to it, not the way to find out.
 
 Wakes are batched the way the [workspace feed](Workspace-Feed.md#delivery-to-a-long-lived-manager)
 batches them: unread routine events are delivered together, once per cache lifetime,
@@ -1202,7 +1210,7 @@ signals measured by the server and injected into every Manager decision fork:
      resolve questions on the operator's behalf whenever the answer is derivable from
      or consistent with the `AREQs`.
 2. **Concurrent Session Count (`concurrent_user_sessions` — scale signal)**:
-   - The server injects the count of concurrent active and stalled sessions owned by
+   - The server injects the count of concurrent active and stalled sessions launched by
      the operator across the workspace/fleet.
    - **1–3 concurrent sessions**: Hands-on collaborative posture — the operator has the
      attention bandwidth to steer individual implementation choices.
@@ -1255,6 +1263,15 @@ CLI / env / TOML / REST surfaces, its precedence, and the engine-derived default
 [`Agent-Question-Automation.md`](Agent-Question-Automation.md#answering-policy-the---auto-answer-knob).
 The **autonomy curve** above is the orthogonal timing refinement: `--auto-answer` decides
 _whether_ a category may be auto-answered; the curve may still defer an enabled category early.
+
+A fifth flag outside the four decision cases, `allow_session_complete`, bounds an agent caller of
+`ah session complete` ([Fleet-Monitoring.md](Fleet-Monitoring.md) § Completing a session). Its value is
+`launched` (the default: the agent may complete only sessions it launched, transitively), `none`, or
+`any`. It is set with `--allow-session-complete <launched|none|any>` / `AH_ALLOW_SESSION_COMPLETE`
+and takes part in configuration precedence like the `--auto-answer` knob, but it is not part of that
+knob and not of `all`. The effective permission is the intersection of the flag and the grants of
+the person the agent acts for (`session.complete`,
+[Organizational-Context.md](Organizational-Context.md)).
 
 When an [organizational context](Organizational-Context.md) is configured, a third input joins
 the intersection: instructions arriving from a specific person are honored only for the request

@@ -1,0 +1,64 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+import { Show, type JSX } from 'solid-js';
+
+import { Present } from './Present';
+import type { SessionUpgradeState } from '../../viewmodel/session-upgrade-state-vm.js';
+
+export interface SessionUpgradeBadgesProps {
+  /** From `sessionUpgradeState`; nothing is shown for `null`. */
+  state: SessionUpgradeState | null | undefined;
+  class?: string;
+}
+
+const BADGE = 'inline-flex flex-none items-center rounded border px-1.5 py-0.5 leading-none';
+
+/**
+ * A running session's upgrade state and `reconnecting`, as badges beside its
+ * status: on the session list's cards and on the session page. The session
+ * stays `running` through both; these never replace its status.
+ */
+export function SessionUpgradeBadges(props: SessionUpgradeBadgesProps): JSX.Element {
+  return (
+    <Present when={props.state}>
+      {state => (
+        <span class={`inline-flex min-w-0 flex-wrap items-center gap-1.5 ${props.class ?? ''}`}>
+          <Show when={state().reconnecting}>
+            <span
+              class={`${BADGE} border-violet-500/25 bg-violet-500/10 text-violet-300`}
+              title="The daemon restarted; the session's recorder still runs and is expected to reconnect"
+              data-testid="session-reconnecting"
+            >
+              reconnecting
+            </span>
+          </Show>
+          <Present when={state().upgrade}>
+            {upgrade => (
+              <span
+                class={`${BADGE} ${
+                  upgrade().kind === 'agent-pending'
+                    ? 'border-amber-500/25 bg-amber-500/10 text-status-warning'
+                    : 'border-white/[0.08] bg-white/[0.04] text-secondary'
+                }`}
+                title={
+                  upgrade().kind === 'agent-pending'
+                    ? 'A new launch of this agent would run a newer executable; `ah upgrade status` probes its version'
+                    : 'The session runs on an older Agent Harbor build; it moves to the installed one when its agent next restarts'
+                }
+                data-testid="session-upgrade-state"
+                data-kind={upgrade().kind}
+              >
+                {upgrade().label}
+              </span>
+            )}
+          </Present>
+        </span>
+      )}
+    </Present>
+  );
+}
+
+export default SessionUpgradeBadges;

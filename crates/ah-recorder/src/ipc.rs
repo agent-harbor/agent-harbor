@@ -51,6 +51,42 @@ pub enum Request {
     /// recorder loop; [`Response::Success`] means a daemon was spawned (the
     /// caller waits for it to be ready).
     EnsureDaemon(u8),
+    /// A deep-research run inside the recorded session produced a brief
+    /// (`specs/Public-Telemetry-Badges.md` § "Deep research briefs"). The
+    /// recorder records it as its own session's `SessionDeepResearchCompleted`
+    /// event: the sender never names the session. Appended last, so every
+    /// earlier variant keeps its union index.
+    DeepResearchCompleted(DeepResearchCompletedPayload),
+    /// A sub-agent of the launch started (`started`) or stopped. `tool_use_id` is the
+    /// `Agent` call that launched it, which both hooks name (see
+    /// `ah_agent_activity::tool_use_id_for_agent`). Appended after the deep-research
+    /// variant, so the selectors of the variants above do not change.
+    SubAgent(SubAgentPayload),
+    /// The agent reported its main conversation's prompt cache (Claude Code's
+    /// status line, forwarded by `ah agent status-line`). The recorder records
+    /// it as its own session's `AgentCacheReport` event: the sender never
+    /// names the session. Appended last, so every earlier variant keeps its
+    /// union index.
+    CacheReport(ah_rest_api_contract::SessionAgentCacheReportEvent),
+}
+
+/// Payload of [`Request::DeepResearchCompleted`]: the provider, the blinded
+/// brief id (never the brief) and when the brief completed.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DeepResearchCompletedPayload {
+    /// The research provider.
+    pub provider: ah_rest_api_contract::DeepResearchProvider,
+    /// `hex(SHA256("ah-badge-brief-v1:" || brief))`, UTF-8.
+    pub brief_id: Vec<u8>,
+    /// Unix seconds at which the brief completed.
+    pub completed_at: u64,
+}
+
+/// Payload of [`Request::SubAgent`].
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct SubAgentPayload {
+    pub started: bool,
+    pub tool_use_id: Vec<u8>,
 }
 
 /// Payload for snapshot notifications that include a tool_use_id for
@@ -77,6 +113,29 @@ impl Request {
             tool_use_id: tool_use_id.into_bytes(),
         })
     }
+}
+
+/// Whether `report` says something the last recorded report did not, its
+/// time aside. Claude Code runs its status line on every event, and on a timer
+/// when one is configured, so a report is usually a repeat; only a change is
+/// recorded.
+pub fn cache_report_changed(
+    last: Option<&ah_rest_api_contract::SessionAgentCacheReportEvent>,
+    report: &ah_rest_api_contract::SessionAgentCacheReportEvent,
+) -> bool {
+    last.is_none_or(|last| {
+        (
+            last.warm,
+            last.ttl_secs,
+            last.expires_at,
+            last.recache_tokens_if_cold,
+        ) != (
+            report.warm,
+            report.ttl_secs,
+            report.expires_at,
+            report.recache_tokens_if_cold,
+        )
+    })
 }
 
 /// IPC response messages (SSZ union enum)
@@ -157,10 +216,32 @@ pub enum IpcCommand {
         awaiting_input: bool,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
+    /// A sub-agent started or stopped; see [`Request::SubAgent`].
+    SubAgent {
+        started: bool,
+        tool_use_id: String,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
     /// The launch's TUI-injection decision, still serialized; the recorder
     /// validates it.
     TuiInjection {
         decision: Vec<u8>,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
+    /// Record a deep-research brief of the recorded session
+    /// ([`Request::DeepResearchCompleted`]).
+    DeepResearchCompleted {
+        provider: ah_rest_api_contract::DeepResearchProvider,
+        /// The blinded brief id. The handler refuses anything that is not a
+        /// 64-character lowercase hex digest, so no brief text, name or path
+        /// a confused sender put there is ever recorded.
+        brief_id: String,
+        completed_at: u64,
+        response_tx: tokio::sync::oneshot::Sender<Response>,
+    },
+    /// Record the agent's cache report ([`Request::CacheReport`]).
+    CacheReport {
+        report: ah_rest_api_contract::SessionAgentCacheReportEvent,
         response_tx: tokio::sync::oneshot::Sender<Response>,
     },
     /// Shutdown the IPC server
@@ -366,6 +447,27 @@ async fn handle_connection(
 
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
     let command = match request {
+        Request::DeepResearchCompleted(payload) => {
+            match String::from_utf8(payload.brief_id) {
+                Ok(brief_id) if is_brief_id(&brief_id) => IpcCommand::DeepResearchCompleted {
+                    provider: payload.provider,
+                    brief_id,
+                    completed_at: payload.completed_at,
+                    response_tx,
+                },
+                // Answered here: the recorder never sees a brief id that
+                // could be anything other than a blinded digest.
+                _ => {
+                    return write_response(
+                        reader.into_inner(),
+                        &Response::error(
+                            "brief_id is not a 64-character lowercase hex digest".into(),
+                        ),
+                    )
+                    .await;
+                }
+            }
+        }
         Request::Snapshot((snapshot_id, label)) => IpcCommand::Snapshot {
             snapshot_id,
             label: String::from_utf8_lossy(&label).into_owned(),
@@ -386,6 +488,15 @@ async fn handle_connection(
             decision,
             response_tx,
         },
+        Request::SubAgent(payload) => IpcCommand::SubAgent {
+            started: payload.started,
+            tool_use_id: String::from_utf8_lossy(&payload.tool_use_id).into_owned(),
+            response_tx,
+        },
+        Request::CacheReport(report) => IpcCommand::CacheReport {
+            report,
+            response_tx,
+        },
         Request::EnsureDaemon(_) => unreachable!("answered above"),
     };
     command_tx
@@ -394,11 +505,10 @@ async fn handle_connection(
 
     // Wait for recorder to process snapshot and respond
     let response = response_rx.await.map_err(|_| io::Error::other("Recorder did not respond"))?;
-
     write_response(reader.into_inner(), &response).await
 }
 
-/// Send one length-prefixed response.
+/// Send one length-prefixed response and flush it.
 async fn write_response(mut stream: BoxedIpcStream, response: &Response) -> io::Result<()> {
     let response_bytes = response.as_ssz_bytes();
     let response_len = response_bytes.len() as u32;
@@ -407,6 +517,11 @@ async fn write_response(mut stream: BoxedIpcStream, response: &Response) -> io::
     stream.flush().await?;
     debug!("Sent IPC response: success={}", response.is_success());
     Ok(())
+}
+
+/// Whether `value` is a blinded brief id: 64 lowercase hex characters.
+fn is_brief_id(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Send [`Request::EnsureDaemon`] to the recorder at `socket_path` and wait
@@ -465,10 +580,47 @@ impl IpcClient {
         self.send_request(Request::Activity(awaiting_input)).await
     }
 
+    /// Report a sub-agent that started or stopped under the `Agent` call `tool_use_id`.
+    pub async fn notify_subagent(&self, started: bool, tool_use_id: &str) -> io::Result<Response> {
+        self.send_request(Request::SubAgent(SubAgentPayload {
+            started,
+            tool_use_id: tool_use_id.as_bytes().to_vec(),
+        }))
+        .await
+    }
+
     /// Hand the recorder the launch's TUI-injection decision (a serialized
     /// `ah_domain_types::tui_inject::TuiInjectDecision`).
     pub async fn notify_tui_injection(&self, decision: Vec<u8>) -> io::Result<Response> {
         self.send_request(Request::TuiInjection(decision)).await
+    }
+
+    /// Tell the recorder a deep-research run of its session produced the
+    /// brief whose blinded id is `brief_id`
+    /// ([`Request::DeepResearchCompleted`]).
+    pub async fn notify_deep_research_completed(
+        &self,
+        provider: ah_rest_api_contract::DeepResearchProvider,
+        brief_id: &str,
+        completed_at: u64,
+    ) -> io::Result<Response> {
+        self.send_request(Request::DeepResearchCompleted(
+            DeepResearchCompletedPayload {
+                provider,
+                brief_id: brief_id.as_bytes().to_vec(),
+                completed_at,
+            },
+        ))
+        .await
+    }
+
+    /// Tell the recorder what the agent reported about its prompt cache
+    /// ([`Request::CacheReport`]).
+    pub async fn notify_cache_report(
+        &self,
+        report: ah_rest_api_contract::SessionAgentCacheReportEvent,
+    ) -> io::Result<Response> {
+        self.send_request(Request::CacheReport(report)).await
     }
 
     async fn send_request(&self, request: Request) -> io::Result<Response> {
@@ -562,6 +714,86 @@ mod tests {
             }
             other => panic!("Expected SnapshotWithToolUseId, got {:?}", other),
         }
+    }
+
+    /// A cache report request round-trips and comes after every earlier
+    /// variant; only a report that says something new counts as a change.
+    #[test]
+    fn test_cache_report_round_trips_is_appended_and_only_a_change_counts() {
+        let report = ah_rest_api_contract::SessionAgentCacheReportEvent {
+            warm: true,
+            ttl_secs: Some(300),
+            expires_at: Some(1_800_000_300),
+            recache_tokens_if_cold: Some(30_000),
+            timestamp: 1_800_000_000_000,
+        };
+        let request = Request::CacheReport(report.clone());
+        let bytes = request.as_ssz_bytes();
+        assert_eq!(Request::from_ssz_bytes(&bytes).unwrap(), request);
+        let subagent = Request::SubAgent(SubAgentPayload {
+            started: true,
+            tool_use_id: Vec::new(),
+        });
+        assert!(
+            bytes[0] > subagent.as_ssz_bytes()[0],
+            "the new variant is appended after SubAgent"
+        );
+
+        assert!(
+            cache_report_changed(None, &report),
+            "the first report is a change"
+        );
+        let later = ah_rest_api_contract::SessionAgentCacheReportEvent {
+            timestamp: report.timestamp + 5_000,
+            ..report.clone()
+        };
+        assert!(
+            !cache_report_changed(Some(&report), &later),
+            "the same report made later is a repeat"
+        );
+        for changed in [
+            ah_rest_api_contract::SessionAgentCacheReportEvent {
+                warm: false,
+                ..later.clone()
+            },
+            ah_rest_api_contract::SessionAgentCacheReportEvent {
+                ttl_secs: Some(3_600),
+                ..later.clone()
+            },
+            ah_rest_api_contract::SessionAgentCacheReportEvent {
+                expires_at: Some(1_800_000_400),
+                ..later.clone()
+            },
+            ah_rest_api_contract::SessionAgentCacheReportEvent {
+                recache_tokens_if_cold: None,
+                ..later.clone()
+            },
+        ] {
+            assert!(cache_report_changed(Some(&report), &changed), "{changed:?}");
+        }
+    }
+
+    /// A sub-agent request round-trips, and the variants before it keep their
+    /// union selectors: an older recorder reads the same selector for `Activity`
+    /// and refuses only the new variant, so a mixed build loses no turn boundary.
+    #[test]
+    fn test_subagent_request_roundtrip_and_selectors_are_stable() {
+        let started = Request::SubAgent(SubAgentPayload {
+            started: true,
+            tool_use_id: b"call_a97e".to_vec(),
+        });
+        let bytes = started.as_ssz_bytes();
+        assert_eq!(Request::from_ssz_bytes(&bytes).unwrap(), started);
+
+        assert_eq!(
+            Request::Activity(true).as_ssz_bytes()[0],
+            Request::Activity(false).as_ssz_bytes()[0],
+            "the selector names the variant, not its payload"
+        );
+        assert!(
+            bytes[0] > Request::EnsureDaemon(0).as_ssz_bytes()[0],
+            "the new variant is appended after EnsureDaemon"
+        );
     }
 
     /// Verifies successful IPC Response preserves snapshot metadata.
@@ -664,5 +896,97 @@ mod tests {
         );
 
         server.shutdown().await;
+    }
+
+    /// The deep-research notification travels the real socket: the recorder
+    /// receives the provider, the blinded brief id and the completion time,
+    /// and its answer reaches the sender. A brief id that is not a blinded
+    /// digest (here, brief text) is refused by the server before the
+    /// recorder sees it, so it can never be recorded.
+    #[tokio::test]
+    async fn deep_research_completed_reaches_the_recorder_and_refuses_unblinded_ids() {
+        use ah_rest_api_contract::DeepResearchProvider;
+
+        let tmp_dir = tempfile::tempdir().expect("create tempdir");
+        let socket_path = tmp_dir.path().join("recorder.sock");
+        let (server, mut commands) = IpcServer::start(
+            IpcServerConfig {
+                socket_path: socket_path.clone(),
+                daemon_spawner: None,
+            },
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await
+        .expect("start ipc server");
+        let brief_id = "ab".repeat(32);
+
+        let recorder = tokio::spawn(async move {
+            match commands.recv().await {
+                Some(IpcCommand::DeepResearchCompleted {
+                    provider,
+                    brief_id,
+                    completed_at,
+                    response_tx,
+                }) => {
+                    let _ = response_tx.send(Response::success(0, 7, 9));
+                    (provider, brief_id, completed_at, commands)
+                }
+                other => panic!("expected a deep-research command, got {other:?}"),
+            }
+        });
+
+        let client = IpcClient::new(socket_path);
+        let response = client
+            .notify_deep_research_completed(
+                DeepResearchProvider::GeminiDeepResearch,
+                &brief_id,
+                1_700_000_000,
+            )
+            .await
+            .expect("send");
+        assert!(response.is_success(), "{response:?}");
+        let (provider, received, completed_at, mut commands) =
+            recorder.await.expect("recorder task");
+        assert_eq!(provider, DeepResearchProvider::GeminiDeepResearch);
+        assert_eq!(received, brief_id);
+        assert_eq!(completed_at, 1_700_000_000);
+
+        let refused = client
+            .notify_deep_research_completed(
+                DeepResearchProvider::Other,
+                "Findings: the private roadmap",
+                1,
+            )
+            .await
+            .expect("send");
+        assert!(
+            refused.error_message().is_some_and(|m| m.contains("brief_id")),
+            "an unblinded brief id is refused: {refused:?}"
+        );
+
+        // The refusal was answered before any command was queued.
+        assert!(
+            commands.try_recv().is_err(),
+            "the refused notification never reached the recorder"
+        );
+        server.shutdown().await;
+    }
+
+    /// The new variant is appended: every earlier request keeps its SSZ
+    /// union selector, so a recorder built before it still decodes them.
+    #[test]
+    fn deep_research_completed_is_appended_after_every_earlier_request() {
+        assert_eq!(Request::snapshot(1, String::new()).as_ssz_bytes()[0], 0);
+        assert_eq!(Request::Activity(true).as_ssz_bytes()[0], 2);
+        assert_eq!(Request::TuiInjection(Vec::new()).as_ssz_bytes()[0], 3);
+        assert_eq!(Request::EnsureDaemon(0).as_ssz_bytes()[0], 4);
+        let request = Request::DeepResearchCompleted(DeepResearchCompletedPayload {
+            provider: ah_rest_api_contract::DeepResearchProvider::ChatgptPro,
+            brief_id: "0".repeat(64).into_bytes(),
+            completed_at: 5,
+        });
+        let bytes = request.as_ssz_bytes();
+        assert_eq!(bytes[0], 5);
+        assert_eq!(Request::from_ssz_bytes(&bytes).expect("decode"), request);
     }
 }

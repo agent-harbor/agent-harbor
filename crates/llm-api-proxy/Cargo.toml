@@ -38,10 +38,12 @@ ah-llm-cost = { workspace = true }
 # M9 (Agent Notification Channel): the default tenant the first-response
 # monitor bootstrap reads monitor presence under, as `ah agent monitor` does.
 ah-local-db = { workspace = true }
+ah-logging = { workspace = true }
 # M9: whether a session's own `ah agent monitor` is already attached
 # (`MonitorPresence`). Already in this crate's dependency closure through
 # ah-credentials -> ah-authenticator, so this adds no build.
 ah-notification-routing = { workspace = true }
+ah-otel = { workspace = true }
 # RLP-AREQ3: the OS secret store that holds the proxy CA private keys.
 ah-proxy-ca-custody = { workspace = true }
 ah-rest-api-contract = { workspace = true }
@@ -158,6 +160,8 @@ ah-cred-test-server = { path = "../ah-cred-test-server" }
 # (`ah_credentials::account_health::TEST_CLOCK_OFFSET_FILE_ENV`) instead of
 # waiting minutes; a shipped proxy never reads it.
 ah-credentials = { workspace = true, features = ["test-support"] }
+ah-otel = { workspace = true, features = ["test-support"] }
+ah-recorder = { workspace = true }
 # M3 (remote LLM proxy): the server-introspection tests run the real Agent
 # Harbor server in-process (`test_harness::rest_harness::RestHarness`).
 ah-rest-server = { workspace = true }

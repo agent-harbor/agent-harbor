@@ -107,6 +107,7 @@ async fn bind_multi_ca_listener() -> (TlsMitmProxy, Vec<u8>, Vec<u8>) {
             event_tx: None,
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             allowlist: None,

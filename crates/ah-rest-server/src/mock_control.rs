@@ -1156,6 +1156,47 @@ async fn emit_link_spans(
     }))
 }
 
+/// Body for `POST /__mock__/push-events` (Inbox Prioritization M5): append
+/// timeline events to a seeded session, in order, as a recorder reports them
+/// (`session_awaiting_input`, `agent_question`, `llm_request`, ...). The
+/// server's own folds read them like any other session's history, so the
+/// WebUI E2E tests drive the inbox order and the warmth estimate through the
+/// real code paths.
+#[derive(Deserialize)]
+pub struct PushEventsBody {
+    pub org_id: String,
+    pub project_id: Option<String>,
+    pub session_id: String,
+    pub events: Vec<SessionEvent>,
+}
+
+#[derive(Serialize)]
+pub struct PushEventsResponse {
+    pub events_pushed: usize,
+}
+
+async fn push_events(
+    State(state): State<MockControlState>,
+    Json(body): Json<PushEventsBody>,
+) -> Result<Json<PushEventsResponse>, (StatusCode, String)> {
+    let key = TenantKey::new(body.org_id, body.project_id);
+    let Some(mut tenant) = state.get_tenant_mut(&key) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            format!("tenant not found: {}", key.org_id),
+        ));
+    };
+    if !tenant.broadcasters.contains_key(&body.session_id) {
+        let (tx, _rx) = broadcast::channel(64);
+        tenant.add_broadcaster(body.session_id.clone(), tx);
+    }
+    let events_pushed = body.events.len();
+    for event in body.events {
+        tenant.push_event(&body.session_id, event);
+    }
+    Ok(Json(PushEventsResponse { events_pushed }))
+}
+
 /// Body for `POST /__mock__/push-pty` (M8 live terminal). Feeds a PTY frame
 /// into the shared terminal bridge so `/sessions/{id}/terminal` (WS) and
 /// `/sessions/{id}/pty` (SSE) stream it to attached viewers.
@@ -1352,6 +1393,7 @@ pub fn mock_control_router() -> Router<MockControlState> {
         .route("/__mock__/expect", post(expect_request))
         .route("/__mock__/state", post(set_state))
         .route("/__mock__/emit-link-spans", post(emit_link_spans))
+        .route("/__mock__/push-events", post(push_events))
         .route("/__mock__/push-pty", post(push_pty))
         .route("/__mock__/terminal-input", get(terminal_input))
         .route("/__mock__/reset", delete(reset_tenant))
@@ -1581,6 +1623,7 @@ mod tests {
             head_snapshot: None,
             activity: Default::default(),
             description: None,
+            handle: None,
             withheld: Vec::new(),
             links: ah_rest_api_contract::SessionLinks {
                 self_link: format!("/api/v1/sessions/{}", session_id),

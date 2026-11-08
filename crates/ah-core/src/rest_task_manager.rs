@@ -819,6 +819,28 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
             tool_execution_id: None,
             ts: datetime_ts,
         },
+        // Badge attribution facts (Public-Telemetry-Badges) feed analytics,
+        // not the timeline; they are logged at debug level.
+        ah_rest_api_contract::SessionEvent::SessionGitCommitAttributed(_)
+        | ah_rest_api_contract::SessionEvent::SessionPullRequestAttributed(_)
+        | ah_rest_api_contract::SessionEvent::SessionRepoInventorySample(_)
+        | ah_rest_api_contract::SessionEvent::SessionGitCommitPatchId(_)
+        | ah_rest_api_contract::SessionEvent::SessionDeepResearchCompleted(_) => {
+            SessionEvent::Log {
+                level: LogLevel::Debug,
+                message: "session badge attribution recorded".to_string(),
+                tool_execution_id: None,
+                ts: datetime_ts,
+            }
+        }
+        // The agent's prompt-cache report feeds the warmth estimate, not the
+        // timeline.
+        ah_rest_api_contract::SessionEvent::AgentCacheReport(_) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: "the agent reported its prompt cache".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
     }
 }
 

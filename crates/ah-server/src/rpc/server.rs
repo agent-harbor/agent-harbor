@@ -11,17 +11,19 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use ah_core::control_plane_wire::{
     CleanupArenaWorkspaceResponse, CleanupWorkspaceResponse, ClearTaskResponse, ControlRequest,
-    ControlResponse, DesktopGrantsRequest, DesktopGrantsResponse, DesktopRequest, DesktopResponse,
-    GetFleetTargetsResponse, GetInitialTasksResponse, GetRemoteSessionsResponse,
-    GetServerConnectionsResponse, LaunchCommandsResponse, LaunchTaskResponse,
-    MintDesktopCapabilityRequest, MintDesktopCapabilityResponse, MintSessionCapabilityRequest,
-    MintSessionCapabilityResponse, MintUiCredentialRequest, MintUiCredentialResponse,
-    OpenSessionSocketTunnelResponse, PrepareSessionResponse, PrepareWorkspaceResponse,
-    ReconcileFleetResponse, RegisterExternalSessionResponse, SaveDraftResponse, SendPromptResponse,
-    SessionRouteResponse, SessionStreamFramePush, SetMcpConfigPathResponse, StopTaskResponse,
-    SubscribeAckResponse, SubscribeSessionEventsRequest, SubscribeSessionEventsResponse,
-    TaskEventPush, UI_CREDENTIAL_CONNECTION_GUI_TOKEN, UI_CREDENTIAL_GUI_TOKEN,
-    UI_CREDENTIAL_LOGIN_CODE, UnsubscribeSessionEventsResponse,
+    ControlResponse, DesktopGrantsRequest, DesktopGrantsResponse, DesktopRequest,
+    DesktopRequestGrantRequest, DesktopRequestGrantResponse, DesktopResponse,
+    GetFleetEnrollmentsResponse, GetFleetTargetsResponse, GetInitialTasksResponse,
+    GetRemoteSessionsResponse, GetServerConnectionsResponse, LaunchCommandsResponse,
+    LaunchTaskResponse, MintDesktopCapabilityRequest, MintDesktopCapabilityResponse,
+    MintSessionCapabilityRequest, MintSessionCapabilityResponse, MintUiCredentialRequest,
+    MintUiCredentialResponse, OpenSessionSocketTunnelResponse, PrepareSessionResponse,
+    PrepareWorkspaceResponse, ReconcileFleetResponse, RegisterExternalSessionResponse,
+    SaveDraftResponse, SendPromptResponse, SessionRouteResponse, SessionStreamFramePush,
+    SetMcpConfigPathResponse, StopTaskResponse, SubscribeAckResponse,
+    SubscribeSessionEventsRequest, SubscribeSessionEventsResponse, TaskEventPush,
+    UI_CREDENTIAL_CONNECTION_GUI_TOKEN, UI_CREDENTIAL_GUI_TOKEN, UI_CREDENTIAL_LOGIN_CODE,
+    UnsubscribeSessionEventsResponse,
 };
 use ah_core::task_manager::{
     PreparedSession, SaveDraftResult, TaskLaunchParams, TaskLaunchResult, TaskManager,
@@ -132,6 +134,27 @@ pub type FleetReconciler = Arc<
 /// tell "this daemon reconciled and there was nothing to do" from "this daemon
 /// does not do fleet reconciliation at all".
 pub const FLEET_RECONCILER_UNCONFIGURED: &str = "fleet reconciler not configured in this daemon";
+
+/// Login-First-Onboarding M6: the daemon-side callable that answers the
+/// `GetFleetEnrollments` control RPC with this daemon's own fleet enrollments.
+///
+/// Injected for the same reason as [`FleetReconciler`]: the enrollment pool and
+/// its status row type live in `ah-cli`. The `Ok` payload is the JSON array of
+/// rows `ah login status` renders
+/// (`ah_cli::enroll::control_protocol::EnrollmentStatus`). It is a pure read:
+/// rows carry names, addresses, states and certificate validity, never a
+/// credential (specs/Fleet-Observability.md FOBS-AREQ4).
+pub type FleetStatusReporter = Arc<
+    dyn Fn() -> Pin<Box<dyn Future<Output = Result<String, String>> + Send>>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// What a daemon with no fleet status reporter wired in answers
+/// `GetFleetEnrollments` with: an error, so a caller can tell "this daemon runs
+/// no enrollments" (an empty list) from "this daemon cannot say".
+pub const FLEET_STATUS_UNCONFIGURED: &str = "fleet enrollment status not configured in this daemon";
 
 /// What a daemon with no upstream connection pool answers to
 /// `GetServerConnections` (an error, not an empty list, for the same reason as
@@ -565,6 +588,10 @@ pub struct ControlPeer {
     /// The desktop input service (GA7, DMI-AREQ1). `None` on a daemon with no
     /// desktop backend, which answers desktop requests `backend-unavailable`.
     desktop: Option<Arc<crate::desktop_input::DesktopService>>,
+    /// Answers `GetFleetEnrollments` (Login-First-Onboarding M6). `None` on a
+    /// daemon with no fleet enrollment pool, which answers it with
+    /// [`FLEET_STATUS_UNCONFIGURED`].
+    fleet_status: Option<FleetStatusReporter>,
 }
 
 impl ControlPeer {
@@ -576,6 +603,7 @@ impl ControlPeer {
             ui_minter: None,
             session_minter: None,
             desktop: None,
+            fleet_status: None,
         }
     }
 
@@ -588,6 +616,7 @@ impl ControlPeer {
             ui_minter,
             session_minter: None,
             desktop: None,
+            fleet_status: None,
         }
     }
 
@@ -635,6 +664,41 @@ impl ControlPeer {
     ) -> Self {
         self.desktop = desktop;
         self
+    }
+
+    /// Answer `GetFleetEnrollments` from `reporter` (Login-First-Onboarding
+    /// M6, `ah login status`). A connection without one answers it with
+    /// [`FLEET_STATUS_UNCONFIGURED`].
+    ///
+    /// Carried on the connection rather than threaded through the dispatcher
+    /// beside [`FleetReconciler`] because the request is answered in the
+    /// connection loop, as the other per-daemon reads that need an injected
+    /// service (the desktop requests) are.
+    pub fn with_fleet_status(mut self, reporter: Option<FleetStatusReporter>) -> Self {
+        self.fleet_status = reporter;
+        self
+    }
+}
+
+/// Answer `GetFleetEnrollments` with the reporter's rows, or with an `Err`
+/// naming why there are none to give. The reply's `result_json` is a JSON
+/// `Result<serde_json::Value, String>` whose `Ok` is the reporter's array.
+async fn answer_fleet_enrollments(request_id: u64, control_peer: &ControlPeer) -> ControlResponse {
+    let result: Result<serde_json::Value, String> = match control_peer.fleet_status.as_ref() {
+        Some(report) => report().await.and_then(|raw| {
+            serde_json::from_str(&raw).map_err(|e| format!("decode fleet enrollment rows: {e}"))
+        }),
+        None => Err(FLEET_STATUS_UNCONFIGURED.to_string()),
+    };
+    match serde_json::to_vec(&result) {
+        Ok(result_json) => ControlResponse::GetFleetEnrollments(GetFleetEnrollmentsResponse {
+            request_id,
+            result_json,
+        }),
+        Err(e) => ControlResponse::internal(
+            request_id,
+            &format!("encode GetFleetEnrollments result: {e}"),
+        ),
     }
 }
 
@@ -830,6 +894,50 @@ fn answer_desktop_grants(
             error: Vec::new(),
         },
         Err(error) => refuse(format!("the grant status does not encode: {error}")),
+    }
+}
+
+/// GA8 / DMI-AREQ1: raise the OS prompt for one grant, for the user's own
+/// client only. The daemon makes the request, so the OS attributes the grant to
+/// the daemon's identity whatever process asked.
+fn answer_desktop_request_grant(
+    request: &DesktopRequestGrantRequest,
+    control_peer: &ControlPeer,
+) -> DesktopRequestGrantResponse {
+    let refuse = |error: String| DesktopRequestGrantResponse {
+        request_id: request.request_id,
+        ok: false,
+        outcome: Vec::new(),
+        error: error.into_bytes(),
+    };
+    let facts = crate::desktop_input::PeerFacts::of_peer(&control_peer.peer, control_peer.attested);
+    match crate::desktop_input::classify(&facts) {
+        Ok(crate::desktop_input::Caller::User) => {}
+        Ok(crate::desktop_input::Caller::Agent) => {
+            return refuse("the grant prompt is for the user's own client".to_string());
+        }
+        Err(refusal) => return refuse(refusal.message),
+    }
+    let Some(grant) = std::str::from_utf8(&request.grant)
+        .ok()
+        .and_then(ah_core::desktop_input::Grant::parse)
+    else {
+        return refuse("the grant is not one of accessibility or screen-recording".to_string());
+    };
+    let Some(service) = control_peer.desktop.as_ref() else {
+        return refuse(crate::desktop_input::backend_unavailable().message);
+    };
+    let outcome = service.request_grant(grant);
+    tracing::info!(
+        grant = grant.as_str(),
+        outcome = outcome.as_str(),
+        "desktop grant prompt requested by the user's client"
+    );
+    DesktopRequestGrantResponse {
+        request_id: request.request_id,
+        ok: true,
+        outcome: outcome.as_str().as_bytes().to_vec(),
+        error: Vec::new(),
     }
 }
 
@@ -1146,9 +1254,21 @@ async fn serve_control_socket_inner<TM: TaskManager + ?Sized + 'static>(
             send(&writer, ControlResponse::DesktopGrants(response)).await;
             continue;
         }
+        if let ControlRequest::DesktopRequestGrant(r) = &req {
+            let response = answer_desktop_request_grant(r, &control_peer);
+            send(&writer, ControlResponse::DesktopRequestGrant(response)).await;
+            continue;
+        }
         if let ControlRequest::MintDesktopCapability(r) = &req {
             let response = mint_desktop_capability(r, &control_peer);
             send(&writer, ControlResponse::MintDesktopCapability(response)).await;
+            continue;
+        }
+        // Login-First-Onboarding M6: this daemon's own fleet enrollments, from
+        // the reporter the connection carries.
+        if let ControlRequest::GetFleetEnrollments(r) = &req {
+            let response = answer_fleet_enrollments(r.request_id, &control_peer).await;
+            send(&writer, response).await;
             continue;
         }
         // Account Limits AL2c: likewise for a capture wrapper's limit-ingest
@@ -1584,6 +1704,7 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         // session-steering rule; the three are answered before the dispatcher.
         ControlRequest::Desktop(_)
         | ControlRequest::DesktopGrants(_)
+        | ControlRequest::DesktopRequestGrant(_)
         | ControlRequest::MintDesktopCapability(_) => None,
         // Per-connection state: the subscription ids live in this
         // connection's own `SessionSubscriptions`, so a peer can only cancel
@@ -1650,6 +1771,11 @@ fn steering_request(req: &ControlRequest) -> Option<(u64, SteeringKind)> {
         | ControlRequest::GetServerConnections(_)
         | ControlRequest::GetRemoteSessions(_)
         | ControlRequest::GetFleetTargets(_) => None,
+        // Login-First-Onboarding M6: a snapshot of this daemon's own fleet
+        // enrollments. It carries only the correlation id, names no session,
+        // writes nothing, and answers names, addresses, states and certificate
+        // validity, never a credential.
+        ControlRequest::GetFleetEnrollments(_) => None,
         // The three routed reads are **not** pure reads, and saying so is the
         // point of this comment. With `server` empty they go through
         // `SessionRoutingTable::resolve`, which on an index miss fans an
@@ -2364,6 +2490,18 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
             )
             .await;
         }
+        ControlRequest::DesktopRequestGrant(r) => {
+            send(
+                &writer,
+                ControlResponse::DesktopRequestGrant(DesktopRequestGrantResponse {
+                    request_id: r.request_id,
+                    ok: false,
+                    outcome: Vec::new(),
+                    error: b"grant prompts are raised by the connection loop".to_vec(),
+                }),
+            )
+            .await;
+        }
         ControlRequest::MintDesktopCapability(r) => {
             send(
                 &writer,
@@ -2387,6 +2525,17 @@ async fn dispatch<TM: TaskManager + ?Sized + 'static>(
                     session_url: Vec::new(),
                     error: b"session capabilities are minted only by the connection loop".to_vec(),
                 }),
+            )
+            .await;
+        }
+        ControlRequest::GetFleetEnrollments(r) => {
+            // Answered by the connection loop, which carries the reporter.
+            send(
+                &writer,
+                ControlResponse::internal(
+                    r.request_id,
+                    "fleet enrollments are answered only by the connection loop",
+                ),
             )
             .await;
         }
@@ -3293,12 +3442,15 @@ mod session_subscription_tests {
 
     /// Answer one `SubscribeSessionEvents` with no upstream configured.
     ///
-    /// The writer is the real `ControlWriter` type — a split half of a live
-    /// socket — rather than a buffer, because that is what the production
-    /// signature takes. Nothing is ever written to it here: both cells end
-    /// in a refusal, and only the success path spawns the task that owns it.
+    /// The writer is the real `ControlWriter` type — a split half of a boxed
+    /// IPC stream — because that is what the production signature takes. The
+    /// stream is an in-memory duplex pipe rather than a Unix socket pair, so
+    /// these cells also run on Windows, where the daemon's control channel is
+    /// a named pipe behind the same `BoxedIpcStream`. Nothing is ever written
+    /// to it here: both cells end in a refusal, and only the success path
+    /// spawns the task that owns it.
     fn subscribe(session_id: &str) -> SubscribeSessionEventsResponse {
-        let (stream, _peer) = tokio::net::UnixStream::pair().expect("a socket pair");
+        let (stream, _peer) = tokio::io::duplex(64);
         let boxed: BoxedIpcStream = Box::new(stream);
         let (_reader, writer) = tokio::io::split(boxed);
         let writer = Arc::new(Mutex::new(writer));

@@ -867,6 +867,7 @@ mod tests {
             credential_reference: None,
             credential_projection: None,
             output_files: vec!["target/ah-review/report.json".to_string()],
+            prompt_snapshot: None,
         }
     }
 

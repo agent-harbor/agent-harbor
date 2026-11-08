@@ -1,0 +1,190 @@
+#+TITLE: Needs-Input Classifier Milestones
+
+* Document
+  :PROPERTIES:
+  :next_steps: NI-M2 follow-up: attribute the 75 late continuations and the 42 unattributed task notifications of § Evidence. Then NI-M3: the recorder tails the main and sub-agent transcripts into ClaudeTaskLedger, emits the park only for waiting_on_operator and session.activity.state on every change; the REST server and inbox read it; the stand-in claude plays the scenarios end to end.
+  :last_updated: 2026-11-05
+  :current_milestone: NI-M2
+  :executive_summary: Planned: "needs input" becomes the operator-waiting state only; a session whose sub-agents, background commands or monitors still run is waiting on background work and stays out of the inbox, proven step by step by scenario files.
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Show the operator only the sessions that wait on them: a turn end with nothing running, or a question. Keep the Live-Upgrades safe checkpoint on the same detector.
+  :related_specs: [[file:../specs/Session-Activity-States.md][Session-Activity-States.md]], [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]], [[file:../specs/Live-Upgrades.md][Live-Upgrades.md]], [[file:../specs/Scenario-Format.md][Scenario-Format.md]]
+  :END:
+
+  The requirements are NI-AREQ1 and NI-AREQ2 in WebUI-PRD.md (operator
+  request R15, 2026-11-05). Today the recorder emits =SessionAwaitingInput=
+  on every Claude Code =Stop= hook (crates/ah-tui/src/record.rs, the hook
+  task), and the REST server folds it into =awaiting_input= and the inbox
+  (crates/ah-rest-server/src/inbox.rs, handlers/sessions.rs). The activity
+  tracker of LU-M5 (crates/ah-agent-activity) has sub-agent and background
+  classes, but nothing in production feeds them, while the Claude Code
+  declaration marks them observable: its checkpoint reads "no sub-agents" by
+  construction.
+
+  Replaying the 189 Claude Code sessions recorded on one host showed that
+  about nine in ten of the Stops reported as needing input went on by
+  themselves
+  (Session-Activity-States.md § Evidence).
+
+  Test rule for every milestone: the tests are written first and fail on the
+  code before the milestone; a separate adversarial reviewer checks each
+  milestone before it is pushed to =agents=.
+
+* Milestones
+
+** NI-M0: Requirements, design and plan
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on:
+   :END:
+
+*** Deliverables
+    - [X] NI-AREQ1 and NI-AREQ2 in WebUI-PRD.md § Needs Input: Authoritative Requirements.
+    - [X] Session-Activity-States.md: the states, the per-agent signals, the Claude Code task ledger (T1 to T8), the wire, the scenario list, the evidence and NI-OD1 to NI-OD4.
+    - [X] Inbox-Prioritization.md § How the server serves it and Live-Upgrades.md § Safe checkpoint point to the state; Scenario-Format.md gains § Session-state scenarios.
+    - [ ] NI-OD1 to NI-OD4 decided by the operator.
+
+*** Spec Changes
+    - spec: specs/WebUI-PRD.md
+      sections: Needs Input: Authoritative Requirements
+      summary: A session whose sub-agents or background work run does not need input; scenario files prove the classification at every step.
+      approval: pending (operator request R15; the question clause of NI-AREQ1 is a reading, NI-OD4)
+    - spec: specs/Session-Activity-States.md
+      sections: all
+      summary: New. One activity state per session, computed by the recorder; needs input and the safe checkpoint are two predicates over it.
+      approval: pending
+
+*** Verification
+    - test_name: prek run --files specs/WebUI-PRD.md specs/Session-Activity-States.md milestones/2026-11-05-Needs-Input-Classifier.milestones.org
+      description: The specs and the plan pass the spec linters and the milestone linter.
+      status: pending
+
+** NI-M1: Session-state scenario files reproduce the wrong classification
+   :PROPERTIES:
+   :status: completed
+   :depends_on: NI-M0
+   :END:
+
+   The scenario files of Session-Activity-States.md § Scenario Files, a
+   loader in =ah-scenario-format=, and a detector-level test that turns each
+   step into tracker signals and checks every =expect=. Against today's
+   classifier (a Stop is a park) the scenarios with self-resuming work fail
+   at their first Stop; the result of that run is recorded here.
+
+*** Deliverables
+    - [X] =tests/scenarios/session-state/*.yaml=: the twelve scenarios of the spec's table.
+    - [X] Scenario-Format.md § Session-state scenarios and its loader with schema validation.
+    - [X] A =today= classifier mode that reproduces the shipped behaviour, so the failing run is a test, not a claim (each step becomes the events the shipped recorder, question pipe and transcript projector emit, folded by the shipped =WaitFold=: crates/ah-rest-server/tests/needs_input_todays_classifier_ni_m1.rs).
+
+*** Verification
+    - test_name: test_ni_m1_session_state_scenarios_load
+      description: Every file in tests/scenarios/session-state parses, and every step carries an expect.
+      status: passing (2026-11-05)
+    - test_name: test_ni_m1_todays_classifier_misreports_self_resuming_sessions
+      description: Every scenario that holds a waiting_on_background step is reported as waiting by the shipped WaitFold at such a step; the five without one (fresh_session_is_idle, late_transcript_line_after_stop, local_command_and_interrupt, stop_hook_feedback_continues_the_turn, turn_end_with_nothing_running) are its controls.
+      status: passing (2026-11-05): 12 scenarios misreported, 6 controls right; the first version replayed a hand model of the rule and was rejected by the NI-M0..M2 review as tautological
+
+** NI-M2: The detector: task ledger and session state
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: NI-M1
+   :END:
+
+*** Deliverables
+    - [X] =ah-agent-activity=: =ClaudeTaskLedger= (rules T1 to T8 over transcript lines of the main and sub-agent transcripts) and =session_state= with the precedence and the two predicates of the spec.
+    - [ ] The Claude Code declaration: =sub_agent_report= is the task ledger once NI-M5 measures it (the version probe fails an unmeasured report); its classes are unobservable until the recorder runs the ledger (NI-M3).
+    - [X] The replay =crates/ah-agent-activity/examples/replay_transcripts.rs=, running the shipped ledger and tracker over a host's transcripts (it replaced a Python model the review found to measure other rules).
+
+*** Verification
+    - test_name: test_ni_m2_every_session_state_scenario_matches_at_every_step
+      description: Every scenario of tests/scenarios/session-state matches its expect after every step at the detector level.
+      status: passing (failed with the task ledger disabled, 2026-11-05: every scenario with self-resuming work mismatched from its first launch step; 18 scenarios after the two review rounds; the ledger-disabled run was repeated on all 18)
+    - test_name: test_ni_m2_checkpoint_and_needs_input_share_one_record
+      description: A Monitor-only turn end is a checkpoint and not needs-input; a sub-agent blocks both; an unobservable sub-agent class blocks the checkpoint only.
+      status: passing (2026-11-05)
+    - test_name: replay_transcripts
+      description: The shipped detector on one host's 214 recorded sessions (4,366 Stops, 2026-11-07), judged after the 5 s quiet period: precision 0.851 / recall 0.429 against 0.090 / 1.000 for the quiet period alone and 0.088 / 1.000 today (Session-Activity-States.md § Evidence).
+      status: passing (2026-11-05)
+
+** NI-M3: Recorder, daemon and REST server end to end
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: NI-M2
+   :END:
+
+   Coordinated with the hub-session-identity work (registration carries
+   =activity.state=) and the inbox work (the selector consumes it).
+
+*** Deliverables
+    - [X] The Claude Code session watcher's records reach the ledger. Read again on 2026-11-07, the watcher already forwards every record with its raw line, the ones it does not convert (=queue-operation=, the =system= notices) as =Unknown= events, and the sub-agent transcripts beside the main one; the plan's premise that its parser drops them was wrong. The recorder reads the first part of each record and skips the copy of a record Claude Code wrote again (=ClaudeCodeSessionWatcher::is_record_written_again=), so each record reaches the ledger once.
+    - [X] Both recorders (passthrough and native TUI) run the state feed for Claude Code with its watcher: =ClaudeTaskLedger= and the tracker fed every transcript line and the clock once a second, =SessionAwaitingInput= only once waiting_on_operator has held for 5 s, =SessionResumed= when a parked session leaves it, =session.activity.state= on every change (=StatePublisher=, crates/ah-agent-activity/src/state.rs; =SessionStateFeed=, crates/ah-tui/src/record.rs). The ledger alone keeps =sub_agents= then; the LU-M5 hooks are not applied.
+    - [-] =activity.state=, =state_source=, =state_since=, =state_counts= and =state_unobservable= (requested by the fleet managers, 2026-11-05, to replace pane scraping). Done: the REST server's session list and detail responses, and so =ah session list --json= / =ah session show --json=, which print them; the inbox fold releases a wait on a non-operator state. Open: the hub's responses (with hub-session-identity).
+    - [ ] The stand-in =claude= that plays a scenario's steps under the real launcher, recorder, daemon and REST server.
+
+*** Verification
+    - test_name: test_ni_m3_a_plain_turn_end_parks_after_the_quiet_period
+      description: The publisher parks a plain turn end once waiting_on_operator has held for 5 s, once (and the rest of crates/ah-agent-activity/tests/publisher.rs: a continuation within the quiet period, self-resuming work, a resume, counts, a question, unobservable classes, the exit).
+      status: passing
+    - test_name: test_ni_m3_session_summary_projects_the_activity_state
+      description: The REST session view carries the published state and its fields, a non-operator state releases the park, a legacy recorder's park and release read as legacy-park, and a terminal session is ended.
+      status: passing
+    - test_name: test_ni_m3_a_published_state_other_than_waiting_on_operator_releases_the_park
+      description: The inbox fold releases a park on a published state other than waiting_on_operator, and on nothing else.
+      status: passing
+    - test_name: test_ni_m3_session_state_scenarios_end_to_end
+      description: Each scenario played by the stand-in claude under a private daemon matches ah session show --json, GET /api/v1/inbox and the recorded session.activity.state after every step.
+      status: pending
+    - test_name: test_ni_m3_old_recorder_park_still_lists
+      description: A park with no session.activity.state (a recorder that predates NI-M3) is still an inbox item.
+      status: pending
+
+** NI-M4: The safe checkpoint reads the same state
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NI-M3
+   :END:
+
+   Coordinated with the ah-live-upgrades work.
+
+*** Deliverables
+    - [ ] The runner's checkpoint reads the tracker the ledger feeds (=is_safe_checkpoint= over the same record as =session_state=), so a background sub-agent postpones an eager upgrade.
+
+*** Verification
+    - test_name: test_ni_m4_checkpoint_waits_for_background_subagent
+      description: An eager upgrade pending on a session whose background sub-agent runs does not act at the Stop, and acts at the Stop after the sub-agent's notification.
+      status: pending
+
+** NI-M5: Real Claude Code confirms the shapes
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NI-M2
+   :END:
+
+*** Deliverables
+    - [ ] A lab test that runs real Claude Code against the scenario mock and compares its transcript lines with =ClaudeTranscript='s; then the Claude Code declaration names the ledger as its =sub_agent_report=.
+
+*** Verification
+    - test_name: test_ni_m5_real_claude_background_agent_lab
+      description: Real Claude Code against the scenario mock launches a background sub-agent, a background command and a Monitor; the transcript lines match the shapes the stand-in emits.
+      status: pending
+
+** NI-M6: The live hub, read-only
+   :PROPERTIES:
+   :status: planned
+   :depends_on: NI-M3
+   :END:
+
+   Sample the sessions the real hub reports as awaiting input, compare with
+   their screens (read-only: no input is sent to any fleet session), and
+   report precision and recall before and after the deployed change.
+
+*** Deliverables
+    - [ ] A read-only sample of at least 30 sessions the hub reports as awaiting input, each classified by hand from its screen, with the detector's and today's verdicts.
+
+*** Verification
+    - test_name: verify_ni_m6_hub_sample_precision_recall
+      description: A recorded sample of at least 30 awaiting sessions with their screens, classified by hand, and the detector's precision and recall on it before and after.
+      status: pending

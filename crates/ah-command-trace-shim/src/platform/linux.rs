@@ -122,7 +122,10 @@ mod tests {
 /// gemini-cli's `relaunchAppInChildProcess` to die with `write EPIPE`.
 #[ctor]
 fn initialize_shim() {
-    // Before anything can exec: latch the veto's configuration and declare
+    // Before anything can exec — and while this process is the image the
+    // loader started, since the first exec hook to ask may run in a child
+    // forked from a multithreaded process, which must not initialise anything
+    // (`crate::fork_window`) — latch the veto's configuration and declare
     // what every child inherits whatever environment its exec is given — the
     // veto set pinned while armed, the trace endpoint restored when a caller
     // removed or emptied it (specs/Command-Execution-Tracing.md § 8).

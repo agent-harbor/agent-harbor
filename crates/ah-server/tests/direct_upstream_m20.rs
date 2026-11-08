@@ -10,6 +10,13 @@
 //! what a real hub never does on purpose — forget a session on every append,
 //! or refuse one outright — is staged here.
 //!
+//! The re-registration tests also use the stand-in, as a recorder of what the
+//! daemon sends, with a fixed `LocalSessions` in place of the daemon's REST
+//! state: what they measure is when the daemon registers a session again
+//! (a model learned late, a change of upgrade marks), which needs the
+//! session's description to change on cue — a real daemon's would change
+//! only by launching an agent and installing a newer build under it.
+//!
 //! Each test writes its tracing output to its own log file and prints the path
 //! and size only on failure.
 
@@ -24,7 +31,7 @@ use std::time::Duration;
 use ah_config_types::server::{ServerAuthMode, ServerEntry};
 use ah_core::task_manager_wire::TaskManagerMessage;
 use ah_rest_api_contract::{
-    DaemonDiffAnswer, DirectSessionRegistration, SessionEvent, SessionStatus,
+    DaemonDiffAnswer, DirectSessionDaemon, DirectSessionRegistration, SessionEvent, SessionStatus,
 };
 use ah_rest_server::daemon_channel::DaemonChannels;
 use ah_server::direct_upstream::{
@@ -36,6 +43,7 @@ use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post, put};
+use futures_util::StreamExt as _;
 
 struct TestLog {
     path: PathBuf,
@@ -434,12 +442,22 @@ fn channel_response(
     match behaviour {
         ChannelBehaviour::Registry => {
             let opened = channels.open("org", "device-a");
-            // Nothing is sent down the stream here, so it only ends when a newer
-            // stream of the origin replaces it.
+            // The hello the real hub sends first, then nothing, so the stream
+            // only ends when a newer stream of the origin replaces it.
+            let hello = Event::default()
+                .event(ah_rest_api_contract::DAEMON_CHANNEL_HELLO_EVENT)
+                .json_data(ah_rest_api_contract::DaemonChannelHello {
+                    hub_id: "stand-in-hub".to_string(),
+                    generation: opened.guard.generation(),
+                })
+                .unwrap();
             let requests = futures_util::stream::unfold(opened, |mut opened| async move {
                 let _request = opened.requests.recv().await?;
                 Some((Ok::<Event, Infallible>(Event::default()), opened))
             });
+            let requests =
+                futures_util::stream::once(async move { Ok::<Event, Infallible>(hello) })
+                    .chain(requests);
             Sse::new(requests)
                 .keep_alive(KeepAlive::new().interval(Duration::from_millis(200)))
                 .into_response()
@@ -567,7 +585,7 @@ async fn a_reverse_stream_closed_at_once_is_reopened_after_a_growing_backoff() {
 /// backoff: a stream that ends after 300 ms is reopened about every 300 ms.
 #[tokio::test(flavor = "current_thread")]
 async fn a_healthy_reverse_stream_that_ends_is_reopened_at_once() {
-    let _log = TestLog::new("channel-healthy-then-ends");
+    let log = TestLog::new("channel-healthy-then-ends");
     let tmp = tempfile::tempdir().unwrap();
     let hub = Hub::start(ChannelBehaviour::ClosesAfter(Duration::from_millis(300))).await;
     let pool = pool_for(Some(hub.url.as_str()));
@@ -594,6 +612,18 @@ async fn a_healthy_reverse_stream_that_ends_is_reopened_at_once() {
     );
     upstream.shutdown();
     pool.shutdown();
+    // Each end is logged at DEBUG as `upstream_reverse_stream_closed` with how
+    // long the stream lived and why it ended (Fleet-Observability.md § 3.2).
+    let closed = log.lines_with(&[
+        "DEBUG",
+        "event=\"upstream_reverse_stream_closed\"",
+        "reason=\"eof\"",
+    ]);
+    assert!(
+        closed.len() >= 2 && closed.iter().all(|line| line.contains("lived_ms=")),
+        "each end is logged with its lifetime and reason; log: {}",
+        log.path.display()
+    );
 }
 
 /// Two catalog entries that name one server (here the same URL under two
@@ -618,6 +648,60 @@ async fn two_catalog_entries_for_one_server_hold_one_reverse_stream() {
     assert_eq!(hub.opens(), 1, "one server, one reverse stream");
     upstream.shutdown();
     pool.shutdown();
+}
+
+/// Two catalog entries that reach one server by different addresses (a LAN
+/// name and a VPN address, as on a fleet host on 2026-11-04) still hold one
+/// reverse stream to it, which stays connected, and the daemon stops logging
+/// about it once it settled. With a
+/// stream per address, each open evicted the other's and the daemon logged
+/// "reverse stream open" about 50 times a second.
+#[tokio::test(flavor = "current_thread")]
+async fn two_addresses_of_one_server_hold_one_reverse_stream_logged_once() {
+    let log = TestLog::new("channel-two-addresses-one-server");
+    let tmp = tempfile::tempdir().unwrap();
+    let hub = Hub::start(ChannelBehaviour::Registry).await;
+    let by_name = hub.url.replace("127.0.0.1", "localhost");
+    let pool = pool_with_servers(&[("hub", hub.url.as_str()), ("hub-vpn", by_name.as_str())]);
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(RunningSessions),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || hub.opens() >= 1).await);
+    // Two entries opening at once settle within a few opens: the second
+    // learns from the hello that the hub is held, and stands by.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    let settled_opens = hub.opens();
+    let settled_lines = log.lines_with(&["INFO", "event=\"upstream_reverse_stream_opened\""]).len();
+    tokio::time::sleep(Duration::from_millis(3000)).await;
+    let opens = hub.opens() - settled_opens;
+    let lines =
+        log.lines_with(&["INFO", "event=\"upstream_reverse_stream_opened\""]).len() - settled_lines;
+    let first_opens = log.lines_with(&["reverse stream open "]).len();
+    upstream.shutdown();
+    pool.shutdown();
+    assert!(
+        settled_opens <= 4,
+        "the two entries settled only after {settled_opens} opens; log: {}",
+        log.path.display()
+    );
+    assert_eq!(
+        opens,
+        0,
+        "the one reverse stream stays connected: it was opened {opens} more times in 3 s; log: {}",
+        log.path.display()
+    );
+    assert_eq!(
+        lines, 0,
+        "nothing more about the stream is logged at INFO once it settled"
+    );
+    assert!(
+        first_opens <= 2,
+        "each entry announces its first open at most once"
+    );
 }
 
 /// A daemon that does not hold the machine's reverse stream (a secondary daemon
@@ -655,17 +739,22 @@ async fn a_daemon_without_the_reverse_stream_opens_none_and_still_uploads() {
 /// as when the agent reports the model it selected.
 struct LearningSessions {
     model: Mutex<String>,
+    /// `runner_behind` and `agent_upgrade_pending`, as the daemon judges them.
+    marks: Mutex<(bool, bool)>,
 }
 
 #[async_trait::async_trait]
 impl LocalSessions for LearningSessions {
     async fn describe(&self, _session_id: &str) -> Option<DirectSessionRegistration> {
+        let (runner_behind, agent_upgrade_pending) = *self.marks.lock().unwrap();
         Some(DirectSessionRegistration {
             agent: Some("claude".to_string()),
             agent_version: Some("1.4.0".to_string()),
             model: Some(self.model.lock().unwrap().clone()),
             host: Some("build-07".to_string()),
             description: Some("  nightly triage  ".to_string()),
+            runner_behind,
+            agent_upgrade_pending,
             ..DirectSessionRegistration::bare(SessionStatus::Running)
         })
     }
@@ -775,6 +864,7 @@ async fn a_session_is_registered_again_when_its_identity_changes() {
     let pool = pool_for(Some(&url));
     let local = Arc::new(LearningSessions {
         model: Mutex::new("default".to_string()),
+        marks: Mutex::new((false, false)),
     });
     let upstream = DirectUpstream::start(
         pool.clone(),
@@ -820,6 +910,74 @@ async fn a_session_is_registered_again_when_its_identity_changes() {
     let second = bodies.lock().unwrap()[1].clone();
     assert_eq!(second["model"], "opus", "{second}");
     assert_eq!(second["host"], "build-07", "{second}");
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// The upgrade marks the daemon judges for a session go to the hub with its
+/// registration, sent only when set; a change of either registers the
+/// session again, so the hub lists what the daemon sees now
+/// (`specs/Live-Upgrades.md` § Display).
+#[tokio::test]
+async fn a_session_is_registered_again_when_its_upgrade_state_changes() {
+    let _log = TestLog::new("upgrade-marks-reregistration");
+    let tmp = tempfile::tempdir().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let url = start_recording_server(bodies.clone()).await;
+    let pool = pool_for(Some(&url));
+    let local = Arc::new(LearningSessions {
+        model: Mutex::new("opus".to_string()),
+        marks: Mutex::new((false, false)),
+    });
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        local.clone(),
+        fast_config(),
+    );
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started("s-marks");
+    let registered = |count: usize| {
+        let bodies = bodies.clone();
+        move || bodies.lock().unwrap().len() >= count
+    };
+    assert!(
+        wait_until(Duration::from_secs(20), registered(1)).await,
+        "the session is registered"
+    );
+    let first = bodies.lock().unwrap()[0].clone();
+    for field in ["runnerBehind", "agentUpgradePending"] {
+        assert!(
+            first.get(field).is_none(),
+            "an unset mark is not sent: {first}"
+        );
+    }
+
+    *local.marks.lock().unwrap() = (true, false);
+    assert!(
+        wait_until(Duration::from_secs(20), registered(2)).await,
+        "a runner found behind registers the session again"
+    );
+    let second = bodies.lock().unwrap()[1].clone();
+    assert_eq!(second["runnerBehind"], true, "{second}");
+    assert!(second.get("agentUpgradePending").is_none(), "{second}");
+
+    *local.marks.lock().unwrap() = (true, true);
+    assert!(
+        wait_until(Duration::from_secs(20), registered(3)).await,
+        "an agent upgrade found pending registers the session again"
+    );
+    let third = bodies.lock().unwrap()[2].clone();
+    assert_eq!(third["agentUpgradePending"], true, "{third}");
+
+    // Unchanged: no further registration.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        bodies.lock().unwrap().len(),
+        3,
+        "unchanged marks are not sent again"
+    );
     upstream.shutdown();
     pool.shutdown();
 }
@@ -1008,6 +1166,134 @@ async fn an_accepted_registration_is_logged_with_what_the_server_was_told() {
         !log.contents().contains("nightly triage"),
         "the description is sent to the server, never logged"
     );
+    upstream.shutdown();
+    pool.shutdown();
+}
+
+/// Every registration names the daemon that sends it (Fleet-Observability.md
+/// D6), the one the daemon can describe and the bare one it cannot alike,
+/// and the daemon's log says which daemon it told the server.
+#[tokio::test(flavor = "current_thread")]
+async fn a_registration_names_the_daemon_that_sends_it() {
+    let log = TestLog::new("registration-names-daemon");
+    let daemon = DirectSessionDaemon {
+        version: Some("0.6.16-dev+3c6591578f".to_string()),
+        commit: Some("3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d".to_string()),
+        instance: Some("agent-harbor-db613607".to_string()),
+    };
+    for (session_id, described) in [
+        ("s-described", Some(identified("described"))),
+        ("s-bare", None),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        let url = start_recording_server(bodies.clone()).await;
+        let pool = pool_for(Some(&url));
+        let upstream = DirectUpstream::start(
+            pool.clone(),
+            tmp.path().to_path_buf(),
+            "device-a".to_string(),
+            Arc::new(DescribedSessions(described)),
+            DirectUpstreamConfig {
+                daemon: daemon.clone(),
+                ..fast_config()
+            },
+        );
+        assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+        upstream.session_started(session_id);
+        assert!(
+            wait_until(Duration::from_secs(20), || {
+                !log.lines_with(&[
+                    "upstream_session_registered",
+                    &format!("session_id={session_id}"),
+                ])
+                .is_empty()
+            })
+            .await,
+            "{session_id} is registered; log: {}",
+            log.path.display()
+        );
+        let body = bodies.lock().unwrap()[0].clone();
+        assert_eq!(
+            body["daemonVersion"], "0.6.16-dev+3c6591578f",
+            "{session_id}: {body}"
+        );
+        assert_eq!(
+            body["daemonCommit"], "3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d",
+            "{session_id}: {body}"
+        );
+        assert_eq!(
+            body["daemonInstance"], "agent-harbor-db613607",
+            "{session_id}: {body}"
+        );
+        let line = log
+            .lines_with(&[
+                "upstream_session_registered",
+                &format!("session_id={session_id}"),
+            ])
+            .remove(0);
+        for field in [
+            "daemon_version=0.6.16-dev+3c6591578f",
+            "daemon_commit=3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d",
+            "daemon_instance=agent-harbor-db613607",
+        ] {
+            assert!(
+                line.contains(field),
+                "{session_id}: missing {field}: {line}"
+            );
+        }
+        upstream.shutdown();
+        pool.shutdown();
+    }
+}
+
+/// A daemon that does not know its commit says so in its log rather than
+/// leaving the field out, and sends none.
+#[tokio::test(flavor = "current_thread")]
+async fn a_daemon_without_a_commit_registers_it_as_not_reported() {
+    let log = TestLog::new("registration-daemon-no-commit");
+    let tmp = tempfile::tempdir().unwrap();
+    let bodies = Arc::new(Mutex::new(Vec::new()));
+    let url = start_recording_server(bodies.clone()).await;
+    let pool = pool_for(Some(&url));
+    let upstream = DirectUpstream::start(
+        pool.clone(),
+        tmp.path().to_path_buf(),
+        "device-a".to_string(),
+        Arc::new(DescribedSessions(Some(identified("no commit")))),
+        DirectUpstreamConfig {
+            daemon: DirectSessionDaemon {
+                version: Some("0.6.16".to_string()),
+                commit: None,
+                instance: Some("primary".to_string()),
+            },
+            ..fast_config()
+        },
+    );
+    assert!(wait_until(Duration::from_secs(10), || !pool.status().is_empty()).await);
+    upstream.session_started("s-no-commit");
+    assert!(
+        wait_until(Duration::from_secs(20), || !bodies
+            .lock()
+            .unwrap()
+            .is_empty())
+        .await,
+        "the session is registered"
+    );
+    let body = bodies.lock().unwrap()[0].clone();
+    assert!(body.get("daemonCommit").is_none(), "{body}");
+    assert_eq!(body["daemonInstance"], "primary", "{body}");
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            !log.lines_with(&["upstream_session_registered", "session_id=s-no-commit"])
+                .is_empty()
+        })
+        .await
+    );
+    let line = log
+        .lines_with(&["upstream_session_registered", "session_id=s-no-commit"])
+        .remove(0);
+    assert!(line.contains("daemon_commit=not reported"), "{line}");
     upstream.shutdown();
     pool.shutdown();
 }

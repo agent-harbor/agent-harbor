@@ -137,6 +137,16 @@ fn parse_session_description(text: &str) -> Result<String, String> {
         .map_err(|error| format!("invalid --description: {error}"))
 }
 
+/// Parse `--name <NAME>` by the session-name grammar of
+/// `specs/Session-Handles.md` SH-AREQ2
+/// ([`ah_domain_types::session_handle::SessionName::parse`]). The text is never
+/// rewritten, so an invalid name refuses the launch before it starts, naming
+/// the rule it broke.
+fn parse_session_name(text: &str) -> Result<ah_domain_types::session_handle::SessionName, String> {
+    ah_domain_types::session_handle::SessionName::parse(text)
+        .map_err(|error| format!("invalid --name: {error}"))
+}
+
 /// Built-in `--llm-api` aliases → base URL. Local backends first, then the
 /// well-known cloud providers (mirrors the proxy's provider base URLs). User
 /// `[[llm-provider]]` presets take precedence over these.
@@ -543,6 +553,22 @@ pub struct CommonAgentFlags {
     #[arg(long = "description", value_name = "TEXT", value_parser = parse_session_description)]
     pub description: Option<String>,
 
+    /// The session's name, the slug its handle is made of (`<host>:<name>`,
+    /// quoted in short as `@<name>`): unique among the live sessions of its
+    /// scope, and independent of `--description`. 1 to 64 characters,
+    /// starting with `[a-z0-9]` and continuing with `[a-z0-9._-]`, with at
+    /// most one `@` that is neither first nor last; it is never rewritten. A
+    /// name another live session holds is refused, naming that session,
+    /// unless `--replace` is given. Without it the session is given a
+    /// generated name (`brisk-otter-42`).
+    #[arg(long = "name", value_name = "NAME", value_parser = parse_session_name)]
+    pub name: Option<ah_domain_types::session_handle::SessionName>,
+
+    /// Take the `--name` over from the live session holding it. That session
+    /// is not ended; it keeps the name in its record, marked superseded.
+    #[arg(long = "replace", requires = "name")]
+    pub replace: bool,
+
     /// Add an Extra to the effective set for this launch, as
     /// `name[@version][:key=value[,key=value…]]` (the optional inline suffix sets
     /// per-task EX13 option overrides). Repeatable. Resolved AFTER the config
@@ -552,6 +578,12 @@ pub struct CommonAgentFlags {
     /// session-affecting set = merged `extensions.<name>.enabled` union + `--with` /
     /// `--without` + disabled/entitlement clamps, mirroring `--auto-answer`. See
     /// `specs/Extras.md`.
+    ///
+    /// A SaaS connector (`stripe-finance`) or department preset
+    /// (`finance-suite`, `marketing-suite`, `legal-suite`) also enables its
+    /// transitive `depends_on` Extensions, deduplicated and in a stable order;
+    /// an unknown name is refused, listing the known Extensions
+    /// (`specs/Department-SaaS-Connectors.md`).
     #[arg(long = "with", value_name = "EXTRA")]
     pub with_extras: Vec<String>,
 
@@ -729,6 +761,17 @@ pub(crate) fn viewer_terminal_available() -> bool {
 }
 
 impl CommonAgentFlags {
+    /// The name this launch asks for (`--name`, with `--replace`), as the
+    /// session row records it; `None` when the session is to be given a
+    /// generated one (`specs/Session-Handles.md` SH-AREQ3).
+    #[must_use]
+    pub fn requested_name(&self) -> Option<crate::run_sessions::RequestedName> {
+        self.name.clone().map(|name| crate::run_sessions::RequestedName {
+            name,
+            replace: self.replace,
+        })
+    }
+
     /// Whether direct-launcher recording should avoid the interactive viewer.
     ///
     /// `has_terminal` is whether this process has a terminal the viewer could
@@ -2464,6 +2507,8 @@ mod tests {
             mcp: McpConvenienceFlags::default(),
             priority: None,
             description: None,
+            name: None,
+            replace: false,
             native_bypass: NativeSandboxBypassFlags::default(),
             allowed_tools: None,
             sandbox_mode: None,
@@ -3334,6 +3379,320 @@ mod tests {
         assert_eq!(
             base.secrets[1].from_files,
             vec![".env".to_string(), "**/*.pem".to_string()]
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // `--with <connector>` and department presets (Department-SaaS-Connectors M1)
+    // -----------------------------------------------------------------------
+
+    /// Write `<store>/<name>/{extension.toml,SKILL.md}`: a real installed
+    /// Extension with a skill (so it affects sessions) of the given category,
+    /// `depends_on` list and, for a connector, the minimal valid
+    /// `[connector_policy]`.
+    fn write_installed_extension(
+        store: &std::path::Path,
+        name: &str,
+        category: Option<&str>,
+        depends_on: &[&str],
+    ) {
+        let dir = store.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let categories = category.map(|c| format!("categories = [\"{c}\"]\n")).unwrap_or_default();
+        let depends = depends_on.iter().map(|d| format!("\"{d}\"")).collect::<Vec<_>>().join(", ");
+        let policy = if category == Some("saas-connector") {
+            format!(
+                "\n[connector_policy]\ndepartment = \"finance\"\n\
+                 allowed_egress_hosts = [\"api.{name}.example.com\"]\n\
+                 read_only_tools = [\"{name}.records.list\"]\n"
+            )
+        } else {
+            String::new()
+        };
+        // A preset only bundles; every other fixture carries a skill, which is
+        // what makes it affect sessions (and so materialize).
+        let skill = if category == Some("department-preset") {
+            String::new()
+        } else {
+            "\n[[skills]]\npath = \"SKILL.md\"\n".to_string()
+        };
+        std::fs::write(
+            dir.join("extension.toml"),
+            format!(
+                "name = \"{name}\"\nversion = \"1.0.0\"\ndescription = \"{name} fixture\"\n\
+                 {categories}depends_on = [{depends}]\n{skill}{policy}"
+            ),
+        )
+        .unwrap();
+        if category != Some("department-preset") {
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\n---\n# {name}\n"),
+            )
+            .unwrap();
+        }
+    }
+
+    /// The effective session set `ah <agent> --with …` would launch with,
+    /// resolved by the real launch resolver over a real on-disk store.
+    fn launch_extension_names(
+        store: &std::path::Path,
+        with: &[String],
+        without: &[String],
+    ) -> anyhow::Result<Vec<String>> {
+        let store = crate::agent::extras_launch::DirExtraStore::new(vec![store.to_path_buf()]);
+        let launch = crate::agent::extras_launch::resolve_launch_enablement(
+            &serde_json::json!({}),
+            &[],
+            &config_core::provenance::Provenance::default(),
+            with,
+            without,
+            &store,
+            &ah_extras::RevocationList::empty(),
+            &ah_extras::InMemoryEntitlementSource::new(),
+            Some("acme"),
+            &|scope| scope.policy_tag().to_string(),
+        )?;
+        let mut names: Vec<String> =
+            launch.resolved.iter().map(|resolved| resolved.reference.clone()).collect();
+        names.sort();
+        Ok(names)
+    }
+
+    /// `ah <agent> --with stripe-finance` and `--with finance-suite` put the
+    /// connector, and for the preset its whole transitive `depends_on` set, into
+    /// the session's effective Extension layer; `--with` is repeatable, an
+    /// unknown name fails closed listing the known ones, and the same flag value
+    /// reaches `ah agent start`.
+    ///
+    /// The eleven connectors and three presets are packaged by M4-M6, so the
+    /// fixtures are real installed Extensions in a tempdir store, read by the
+    /// real launch resolver (`resolve_launch_enablement`): no resolver or
+    /// store is mocked.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn test_cli_with_flag_expands_connector_and_department_preset_suites() {
+        use clap::Parser;
+
+        #[derive(Parser, Debug)]
+        struct Wrapper {
+            #[command(flatten)]
+            common: CommonAgentFlags,
+        }
+        let parse = |argv: &[&str]| {
+            let mut full = vec!["ah-claude"];
+            full.extend_from_slice(argv);
+            Wrapper::parse_from(full).common
+        };
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let store = temp.path();
+        // Practices the presets enable, with a transitive dependency of their own.
+        write_installed_extension(store, "spec-driven-development", None, &[]);
+        write_installed_extension(
+            store,
+            "accounting-operations",
+            None,
+            &["spec-driven-development"],
+        );
+        write_installed_extension(store, "marketing-operations", None, &[]);
+        // Finance.
+        for connector in [
+            "stripe-finance",
+            "quickbooks-accounting",
+            "mercury-brex-treasury",
+        ] {
+            write_installed_extension(
+                store,
+                connector,
+                Some("saas-connector"),
+                &["accounting-operations"],
+            );
+        }
+        write_installed_extension(
+            store,
+            "finance-suite",
+            Some("department-preset"),
+            &[
+                "stripe-finance",
+                "quickbooks-accounting",
+                "mercury-brex-treasury",
+                "accounting-operations",
+            ],
+        );
+        // Marketing and legal.
+        for connector in [
+            "hubspot-crm",
+            "google-analytics-search-console",
+            "cms-social-publisher",
+        ] {
+            write_installed_extension(store, connector, Some("saas-connector"), &[]);
+        }
+        write_installed_extension(
+            store,
+            "marketing-suite",
+            Some("department-preset"),
+            &[
+                "hubspot-crm",
+                "google-analytics-search-console",
+                "cms-social-publisher",
+                "marketing-operations",
+            ],
+        );
+        for connector in [
+            "docusign-pandadoc-legal",
+            "google-workspace-docs",
+            "notion-knowledge",
+        ] {
+            write_installed_extension(store, connector, Some("saas-connector"), &[]);
+        }
+        write_installed_extension(
+            store,
+            "legal-suite",
+            Some("department-preset"),
+            &[
+                "docusign-pandadoc-legal",
+                "google-workspace-docs",
+                "notion-knowledge",
+            ],
+        );
+
+        // `--with` is a repeatable flag on the launcher flags, and it is the
+        // value `ah agent start` receives.
+        let flags = parse(&[
+            "--with",
+            "stripe-finance",
+            "--with",
+            "mercury-brex-treasury",
+        ]);
+        assert_eq!(
+            flags.with_extras,
+            ["stripe-finance", "mercury-brex-treasury"]
+        );
+        let start_args = flags.into_agent_start_args(AgentSoftware::Claude).unwrap();
+        assert_eq!(
+            start_args.with_extras,
+            ["stripe-finance", "mercury-brex-treasury"]
+        );
+
+        // A single connector: itself plus its transitive dependencies.
+        let flags = parse(&["--with", "stripe-finance"]);
+        assert_eq!(
+            launch_extension_names(store, &flags.with_extras, &flags.without_extras).unwrap(),
+            [
+                "accounting-operations",
+                "spec-driven-development",
+                "stripe-finance"
+            ]
+        );
+
+        // A preset: every connector it bundles and the practices beneath them.
+        // (The preset itself carries nothing a session uses, so it is not
+        // materialized; its members are.)
+        let flags = parse(&["--with", "finance-suite"]);
+        assert_eq!(
+            launch_extension_names(store, &flags.with_extras, &flags.without_extras).unwrap(),
+            [
+                "accounting-operations",
+                "mercury-brex-treasury",
+                "quickbooks-accounting",
+                "spec-driven-development",
+                "stripe-finance",
+            ]
+        );
+        let flags = parse(&["--with", "marketing-suite"]);
+        assert_eq!(
+            launch_extension_names(store, &flags.with_extras, &flags.without_extras).unwrap(),
+            [
+                "cms-social-publisher",
+                "google-analytics-search-console",
+                "hubspot-crm",
+                "marketing-operations",
+            ]
+        );
+        let flags = parse(&["--with", "legal-suite"]);
+        assert_eq!(
+            launch_extension_names(store, &flags.with_extras, &flags.without_extras).unwrap(),
+            [
+                "docusign-pandadoc-legal",
+                "google-workspace-docs",
+                "notion-knowledge"
+            ]
+        );
+
+        // Presets and connectors combine, overlap once, and the order of the
+        // flags does not change the effective set.
+        let one = parse(&[
+            "--with",
+            "finance-suite",
+            "--with",
+            "legal-suite",
+            "--with",
+            "stripe-finance",
+        ]);
+        let other = parse(&[
+            "--with",
+            "stripe-finance",
+            "--with",
+            "legal-suite",
+            "--with",
+            "finance-suite",
+        ]);
+        let names = launch_extension_names(store, &one.with_extras, &[]).unwrap();
+        assert_eq!(
+            names,
+            launch_extension_names(store, &other.with_extras, &[]).unwrap()
+        );
+        assert_eq!(
+            names.iter().filter(|name| *name == "stripe-finance").count(),
+            1
+        );
+        assert_eq!(names.len(), 5 + 3, "{names:?}");
+
+        // `--without` still wins over an expanded member.
+        let flags = parse(&[
+            "--with",
+            "finance-suite",
+            "--without",
+            "mercury-brex-treasury",
+        ]);
+        assert_eq!(
+            launch_extension_names(store, &flags.with_extras, &flags.without_extras).unwrap(),
+            [
+                "accounting-operations",
+                "quickbooks-accounting",
+                "spec-driven-development",
+                "stripe-finance",
+            ]
+        );
+
+        // Unknown names fail closed and list what exists.
+        let flags = parse(&["--with", "stripe-finanse"]);
+        let error = launch_extension_names(store, &flags.with_extras, &[]).unwrap_err().to_string();
+        assert!(error.contains("--with stripe-finanse"), "{error}");
+        assert!(error.contains("known Extensions:"), "{error}");
+        assert!(
+            error.contains("stripe-finance") && error.contains("finance-suite"),
+            "{error}"
+        );
+        assert!(error.contains("fail-closed"), "{error}");
+        // A preset whose member is not installed is refused, naming both.
+        std::fs::remove_dir_all(store.join("notion-knowledge")).unwrap();
+        let flags = parse(&["--with", "legal-suite"]);
+        let error = launch_extension_names(store, &flags.with_extras, &[]).unwrap_err().to_string();
+        assert!(
+            error.contains("'legal-suite' depends on 'notion-knowledge'"),
+            "{error}"
+        );
+
+        // An ordinary Extension is not expanded: its unmet dependency is still
+        // the final enablement step's refusal.
+        write_installed_extension(store, "needs-helper", None, &["absent-helper"]);
+        let flags = parse(&["--with", "needs-helper"]);
+        let error = launch_extension_names(store, &flags.with_extras, &[]).unwrap_err();
+        assert!(
+            error.downcast_ref::<crate::agent::extras_launch::FinalStepRefusal>().is_some(),
+            "{error:#}"
         );
     }
 }

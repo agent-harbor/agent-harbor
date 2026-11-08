@@ -135,9 +135,13 @@ pub(crate) fn spawn_activation_successor(
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(runtime_gc_root) = successor.runtime_gc_root {
-        cmd.env("AH_RUNTIME_GC_ROOT", runtime_gc_root);
-    }
+    // The pin is the activation's: without one the successor has none, rather
+    // than the GC root of whatever build ran the activation (its launcher
+    // exports its own, `nix/lib/agent-harbor-wrapper.nix`).
+    match successor.runtime_gc_root {
+        Some(runtime_gc_root) => cmd.env("AH_RUNTIME_GC_ROOT", runtime_gc_root),
+        None => cmd.env_remove("AH_RUNTIME_GC_ROOT"),
+    };
     // The installed-version id names the payload in the activation store's
     // live references (`AH_RUNTIME_VERSION`, `AH_RUNNER_VERSION`). It is not
     // the daemon's payload identity: the successor computes that for its own
@@ -146,6 +150,12 @@ pub(crate) fn spawn_activation_successor(
     // coordinator may run where a parent daemon's stamp is in the
     // environment.
     cmd.env_remove("AH_DAEMON_PAYLOAD_VERSION");
+    // A daemon starts outside any session the activation runs in: without
+    // its command-trace shim, session markers or agent file. For the rollback
+    // below, which starts the older build, this is what keeps it from
+    // inheriting both builds' shims (specs/Live-Upgrades.md § Running an
+    // older build).
+    ah_core::session_shim_environment::remove_session_shim_environment(&mut cmd);
     // `AH_BIN` names the executable the successor identifies itself by and
     // launches sessions with (`identity_executable`). Inherited, it would be
     // the coordinator's, which may be another generation (an activation run
@@ -779,6 +789,37 @@ fn process_running(pid: u32) -> bool {
     is_pid_alive(pid) && !is_zombie(pid)
 }
 
+/// Whether the process a runner live reference names is gone
+/// (`specs/Live-Upgrades.md` § Defects, "Stale runner references"): its pid is
+/// dead or a zombie, or the pid now belongs to another process, one whose start
+/// time differs from the one the reference records
+/// ([`ah_server::session_adoption::RUNNER_PROCESS_START_TICKS`]).
+///
+/// When the start time cannot be compared (the reference records none, as a
+/// recorder before this rule wrote it, or the current one cannot be read, as
+/// off Linux), a live pid counts as the runner. Wall-clock times cannot stand
+/// in: a process's start time is derived from the boot time, which moves with
+/// every clock step (NTP, a VM resume), so comparing it with the reference's
+/// creation time could remove a live runner's reference and release the GC
+/// root its runtime still needs. Such a pid never blocked a hand-over; only a
+/// dead one did. A reference without a pid is never gone: nothing tells.
+pub(crate) fn runner_reference_process_gone(
+    reference: &ah_activation_store::LiveReference,
+) -> bool {
+    let Some(pid) = reference.pid else {
+        return false;
+    };
+    if !process_running(pid) {
+        return true;
+    }
+    let recorded = reference
+        .metadata
+        .get(ah_server::session_adoption::RUNNER_PROCESS_START_TICKS)
+        .and_then(|ticks| ticks.parse::<u64>().ok());
+    let current = ah_server::session_adoption::RecorderProcess::of(pid).start_ticks;
+    matches!((recorded, current), (Some(recorded), Some(current)) if recorded != current)
+}
+
 /// Signal event-driven readiness to whoever spawned us, if they asked for it by
 /// setting [`ah_server::client::READY_TOKEN_ENV`]. This is the daemon-side half
 /// of the [`ah_ipc::readiness`] handshake and is used identically by a cold-start
@@ -1092,6 +1133,7 @@ pub(crate) fn validate_upgrade_before_drain() -> Result<()> {
     let store = ah_activation_store::ActivationStore::open(&store_path)
         .with_context(|| format!("opening activation store {}", store_path.display()))?;
     let mut live_runner_count = 0usize;
+    let mut gone = Vec::new();
 
     for reference in store
         .live_references()
@@ -1103,17 +1145,15 @@ pub(crate) fn validate_upgrade_before_drain() -> Result<()> {
         ) {
             continue;
         }
-        live_runner_count += 1;
-
-        if let Some(pid) = reference.pid {
-            if !is_pid_alive(pid) {
-                bail!(
-                    "live runner reference {} points at dead pid {}",
-                    reference.reference_id,
-                    pid
-                );
-            }
+        // A runner killed outright never removes its reference; its leftover
+        // used to block every later hand-over on the host
+        // (`specs/Live-Upgrades.md` § Defects, "Stale runner references"). It
+        // is neither validated nor counted, and is removed once the rest pass.
+        if runner_reference_process_gone(&reference) {
+            gone.push(reference);
+            continue;
         }
+        live_runner_count += 1;
 
         let runner_protocol_version = reference
             .metadata
@@ -1152,6 +1192,24 @@ pub(crate) fn validate_upgrade_before_drain() -> Result<()> {
         bail!(
             "daemon hot-upgrade fault injection: failing during pre-drain runner adoption validation after validating {live_runner_count} live runner(s)"
         );
+    }
+
+    // Only now, so a hand-over that fails validation leaves the store as it
+    // found it. Nothing is signalled: the processes are gone.
+    for reference in gone {
+        match store.remove_live_reference(&reference.reference_id) {
+            Ok(()) => tracing::warn!(
+                reference_id = %reference.reference_id,
+                pid = ?reference.pid,
+                "removed a runner live reference whose process is gone"
+            ),
+            Err(error) => tracing::warn!(
+                reference_id = %reference.reference_id,
+                pid = ?reference.pid,
+                %error,
+                "could not remove a runner live reference whose process is gone; it does not block the hand-over"
+            ),
+        }
     }
 
     Ok(())
@@ -1312,5 +1370,74 @@ mod tests {
             );
         }
         assert!(!in_doubt_resolved_by_release(None, || true));
+    }
+
+    /// `runner_reference_process_gone` (`specs/Live-Upgrades.md` § Defects,
+    /// "Stale runner references") over real processes. A running process is
+    /// the runner unless the reference records another start time: a
+    /// reference that records none, however old, is not gone, since wall-clock
+    /// times move with clock steps. An exited process is gone either way.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_runner_reference_is_gone_only_when_its_process_is() {
+        let mut process = std::process::Command::new("sleep").arg("60").spawn().unwrap();
+        let pid = process.id();
+        let reference = |created_at: u64, ticks: Option<String>| {
+            let mut reference = ah_activation_store::LiveReference::immutable_package_root(
+                format!("runner-test-{pid}"),
+                ah_activation_store::LiveReferenceKind::Runner,
+                Some(pid),
+                "package",
+                "/nix/store/agent-harbor",
+            );
+            reference.created_at_unix_seconds = created_at;
+            if let Some(ticks) = ticks {
+                reference.metadata.insert(
+                    ah_server::session_adoption::RUNNER_PROCESS_START_TICKS.to_string(),
+                    ticks,
+                );
+            }
+            reference
+        };
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs();
+        let own_ticks = ah_server::session_adoption::RecorderProcess::of(pid).start_ticks;
+        let verdicts = (
+            runner_reference_process_gone(&reference(now, None)),
+            runner_reference_process_gone(&reference(0, None)),
+            own_ticks.map(|ticks| {
+                runner_reference_process_gone(&reference(now, Some(ticks.to_string())))
+            }),
+            own_ticks.map(|ticks| {
+                runner_reference_process_gone(&reference(now, Some((ticks + 1).to_string())))
+            }),
+        );
+        let _ = process.kill();
+        let _ = process.wait();
+        let after_exit = (
+            runner_reference_process_gone(&reference(now, None)),
+            runner_reference_process_gone(&reference(now, own_ticks.map(|t| t.to_string()))),
+        );
+
+        assert!(
+            !verdicts.0,
+            "a running process without a recorded start time is the runner"
+        );
+        assert!(!verdicts.1, "however long ago its reference was written");
+        if cfg!(target_os = "linux") {
+            assert_eq!(verdicts.2, Some(false), "the recorded start time matches");
+            assert_eq!(
+                verdicts.3,
+                Some(true),
+                "another start time is another process"
+            );
+        }
+        assert_eq!(
+            after_exit,
+            (true, true),
+            "a reference to an exited process is gone"
+        );
+        let mut without_pid = reference(now, None);
+        without_pid.pid = None;
+        assert!(!runner_reference_process_gone(&without_pid));
     }
 }

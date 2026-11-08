@@ -763,7 +763,7 @@ fn home_manager_module_orchestrates_nix_activate_installed_version() {
     );
     assert_eq!(
         evaluated["service"]["Service"]["ExecStart"],
-        "/nix/store/hash-agent-harbor/bin/ah server start --no-access-point-loop",
+        "/nix/store/hash-agent-harbor/bin/ah server start --no-access-point-loop --at-startup",
         "service ExecStart should use package ah; {}",
         log.failure_hint()
     );
@@ -894,7 +894,7 @@ fn nixos_module_switch_does_not_restart_live_user_daemon() {
     );
     assert_eq!(
         service["serviceConfig"]["ExecStart"],
-        "/nix/store/hash-agent-harbor/bin/ah server start --no-access-point-loop",
+        "/nix/store/hash-agent-harbor/bin/ah server start --no-access-point-loop --at-startup",
         "NixOS user service ExecStart should use package ah; {}",
         log.failure_hint()
     );
@@ -935,6 +935,205 @@ fn nixos_module_switch_does_not_restart_live_user_daemon() {
     assert!(
         exports.contains("ah-user-daemon = import ./nixos-modules/ah-user-daemon.nix"),
         "flake module exports should expose ah-user-daemon; {}",
+        log.failure_hint()
+    );
+}
+
+/// Evaluate one of the module expressions above to JSON.
+#[cfg(unix)]
+fn eval_module_expr(expr: &str, label: &str, log: &mut TestLog) -> Value {
+    let eval = Command::new("nix-instantiate")
+        .current_dir(repo_root())
+        .arg("--eval")
+        .arg("--json")
+        .arg("--strict")
+        .arg("--expr")
+        .arg(expr)
+        .output()
+        .unwrap_or_else(|error| panic!("run nix-instantiate --eval for {label}: {error}"));
+    write_output(log, label, &eval);
+    assert!(
+        eval.status.success(),
+        "{label}: module structural eval failed; {}",
+        log.failure_hint()
+    );
+    serde_json::from_slice(&eval.stdout)
+        .unwrap_or_else(|error| panic!("{label}: parse eval JSON: {error}"))
+}
+
+/// The Nix modules install the per-user startup service that
+/// `ah server autostart` manages: one unit, under the CLI's own name and
+/// label, so `ah server autostart status` sees a module-installed unit and the
+/// two never register competing jobs (Auto-Daemonization.md § "Toggling
+/// afterwards"; Packaging.md § "Installed Services vs. Activated Modes";
+/// product-owner decision of 2026-11-04).
+///
+/// Each unit starts `ah server start --at-startup`, which exits 0 both when
+/// "run at startup" (`daemon.autostart`) is off and beside a daemon that is
+/// already running, so a supervisor restarts it only after a crash. On
+/// systemd, 3 (the on-demand "already running" status) stays listed in
+/// `SuccessExitStatus=` for units an earlier release wrote; on launchd the job
+/// is `KeepAlive = { SuccessfulExit = false; }`, as in the CLI's own plist.
+/// Each unit also names the installer that owns it, which is how the CLI knows
+/// not to rewrite it.
+#[cfg(unix)]
+#[test]
+fn nix_modules_install_the_startup_service_the_cli_manages() {
+    use ah_core::resident::DAEMON_APP;
+    let mut log = TestLog::new("nix_modules_install_the_startup_service_the_cli_manages");
+    let already_running = ah_cli::daemon::runtime::DAEMON_ALREADY_RUNNING_EXIT_STATUS.to_string();
+    let unit_attr = DAEMON_APP
+        .systemd_unit_name
+        .strip_suffix(".service")
+        .expect("the CLI's unit name ends in .service");
+    assert_eq!(
+        unit_attr,
+        "agent-harbor-daemon",
+        "the eval expressions select the unit by this attribute name; {}",
+        log.failure_hint()
+    );
+
+    // --- Home Manager (systemd --user unit under ~/.config/systemd/user) ---
+    let hm = eval_module_expr(HOME_MANAGER_EVAL_EXPR, "home_manager_eval", &mut log);
+    let service = &hm["service"]["Service"];
+    assert_eq!(
+        service["ExecStart"],
+        "/nix/store/hash-agent-harbor/bin/ah server start --no-access-point-loop --at-startup",
+        "the Home Manager unit is the startup service; {}",
+        log.failure_hint()
+    );
+    assert_eq!(service["Restart"], "on-failure", "{}", log.failure_hint());
+    assert_eq!(
+        service["SuccessExitStatus"],
+        already_running.as_str(),
+        "the Home Manager unit must count the already-running exit as success, or it restarts \
+         in a loop beside a running daemon; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        hm["service"]["Install"]["WantedBy"],
+        serde_json::json!(["default.target"]),
+        "the Home Manager unit is enabled at login; {}",
+        log.failure_hint()
+    );
+    assert!(
+        service["Environment"]
+            .as_array()
+            .expect("service environment array")
+            .iter()
+            .any(|entry| entry.as_str() == Some("AH_STARTUP_SERVICE_MANAGER=home-manager")),
+        "the Home Manager unit names its installer; {}",
+        log.failure_hint()
+    );
+
+    // A user who ran `ah server autostart enable` (or onboarding) before
+    // enabling the module has a regular file at the unit's path; Home Manager
+    // must replace it rather than abort the switch in checkLinkTargets.
+    for path in [
+        "systemd/user/agent-harbor-daemon.service",
+        "systemd/user/default.target.wants/agent-harbor-daemon.service",
+    ] {
+        assert_eq!(
+            hm["configFile"][path]["force"],
+            true,
+            "Home Manager must take over {path} from an earlier CLI registration; {}",
+            log.failure_hint()
+        );
+    }
+
+    // --- NixOS (system-wide systemd user unit) ------------------------------
+    let nixos = eval_module_expr(NIXOS_USER_DAEMON_EVAL_EXPR, "nixos_eval", &mut log);
+    let service = &nixos["service"];
+    assert_eq!(
+        service["serviceConfig"]["ExecStart"],
+        "/nix/store/hash-agent-harbor/bin/ah server start --no-access-point-loop --at-startup",
+        "the NixOS unit is the startup service; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        service["serviceConfig"]["Restart"],
+        "on-failure",
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        service["serviceConfig"]["SuccessExitStatus"],
+        already_running.as_str(),
+        "the NixOS unit must count the already-running exit as success; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        service["wantedBy"],
+        serde_json::json!(["default.target"]),
+        "{}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        service["environment"]["AH_STARTUP_SERVICE_MANAGER"],
+        "nixos",
+        "the NixOS unit names its installer; {}",
+        log.failure_hint()
+    );
+
+    // --- nix-darwin (LaunchAgent) -------------------------------------------
+    let darwin = eval_module_expr(DARWIN_EVAL_EXPR, "darwin_eval", &mut log);
+    let service_config = &darwin["launchAgent"]["serviceConfig"];
+    assert_eq!(
+        service_config["Label"],
+        DAEMON_APP.app_id,
+        "the LaunchAgent uses the CLI's label, so launchd holds one job; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        service_config["KeepAlive"],
+        serde_json::json!({ "SuccessfulExit": false }),
+        "launchd restarts the startup service after a crash and never after its \
+         deliberate exit 0; {}",
+        log.failure_hint()
+    );
+    assert_eq!(service_config["RunAtLoad"], true, "{}", log.failure_hint());
+    assert!(
+        service_config["ProgramArguments"]
+            .as_array()
+            .expect("ProgramArguments array")
+            .iter()
+            .any(|entry| entry.as_str() == Some("--at-startup")),
+        "the LaunchAgent is the startup service; {}",
+        log.failure_hint()
+    );
+    assert_eq!(
+        service_config["EnvironmentVariables"]["AH_STARTUP_SERVICE_MANAGER"],
+        "nix-darwin",
+        "the LaunchAgent names its installer; {}",
+        log.failure_hint()
+    );
+
+    // --- Bounded restarts, the same values as the CLI's own unit and plist ---
+    use ah_core::resident::autostart::{
+        LAUNCHD_THROTTLE_INTERVAL_SECS, STARTUP_SERVICE_START_LIMIT_BURST,
+        STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS,
+    };
+    for (installer, unit_section) in [
+        ("Home Manager", &hm["service"]["Unit"]),
+        ("NixOS", &nixos["service"]["unitConfig"]),
+    ] {
+        assert_eq!(
+            unit_section["StartLimitIntervalSec"],
+            STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS,
+            "the {installer} unit bounds Restart=on-failure; {}",
+            log.failure_hint()
+        );
+        assert_eq!(
+            unit_section["StartLimitBurst"],
+            STARTUP_SERVICE_START_LIMIT_BURST,
+            "the {installer} unit bounds Restart=on-failure; {}",
+            log.failure_hint()
+        );
+    }
+    assert_eq!(
+        service_config["ThrottleInterval"],
+        LAUNCHD_THROTTLE_INTERVAL_SECS,
+        "the LaunchAgent paces restarts of a start that keeps failing; {}",
         log.failure_hint()
     );
 }
@@ -1019,6 +1218,7 @@ fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
             "server",
             "start",
             "--no-access-point-loop",
+            "--at-startup",
             "--pid-file",
             "/Users/test/Library/Application Support/Agent Harbor/server.pid",
         ]),
@@ -1040,6 +1240,8 @@ fn darwin_activation_uses_launch_agent_without_rust_nix_logic() {
         "LaunchAgent should load the daemon at login; {}",
         log.failure_hint()
     );
+    // Under `--at-startup` every deliberate end is exit 0, so launchd restarts
+    // only a crash (nix_modules_install_the_startup_service_the_cli_manages).
     assert_eq!(
         service_config["KeepAlive"]["SuccessfulExit"],
         false,
@@ -1620,6 +1822,8 @@ let
   };
   pkgs = {
     stdenv.hostPlatform.isLinux = true;
+    # The module picks the hand-over command's PATH by platform (OD-18).
+    stdenv.hostPlatform.isDarwin = false;
     agent-harbor = "/nix/store/hash-agent-harbor";
     ah = "/nix/store/hash-agent-harbor";
     nix = "/nix/store/hash-nix";
@@ -1641,7 +1845,8 @@ in
 {
   activation = result.config.home.activation.agentHarborActivateInstalledVersion;
   env = result.config.home.sessionVariables;
-  service = result.config.systemd.user.services.agent-harbor;
+  configFile = result.config.xdg.configFile;
+  service = result.config.systemd.user.services.agent-harbor-daemon;
 }
 "#;
 
@@ -1684,12 +1889,14 @@ let
 in
 {
   activation = result.config.system.userActivationScripts.agentHarborActivateInstalledVersion.text;
-  service = result.config.systemd.user.services.agent-harbor;
+  service = result.config.systemd.user.services.agent-harbor-daemon;
   systemPackages = result.config.environment.systemPackages;
 }
 "#;
 
-#[cfg(target_os = "macos")]
+// Pure evaluation: nothing here needs macOS, so the startup-service identity
+// test below evaluates it on every Unix host.
+#[cfg(unix)]
 const DARWIN_EVAL_EXPR: &str = r#"
 let
   module = import ./nix/darwin-module.nix;
@@ -1739,7 +1946,7 @@ in
 {
   activation = result.config.system.activationScripts.launchd.text;
   activationNames = builtins.attrNames result.config.system.activationScripts;
-  launchAgent = result.config.launchd.user.agents.agent-harbor;
+  launchAgent = result.config.launchd.user.agents.agent-harbor-daemon;
   systemPackages = result.config.environment.systemPackages;
 }
 "#;

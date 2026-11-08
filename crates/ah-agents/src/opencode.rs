@@ -431,7 +431,8 @@ impl OpenCode {
         // claude/codex/grok). Only when nothing is resolved do we fall back to
         // `opencode` then `opencode-local` (the nix dev shell alias), which the
         // plain PATH lookup inside the resolver doesn't know about.
-        let resolved = binary_resolver::resolve_preferred_binary("opencode", "AH_OPENCODE_BINARY");
+        let resolved =
+            binary_resolver::resolve_agent_binary(ah_domain_types::AgentSoftware::Opencode);
         let binary_path = match resolved.source {
             ResolvedBinarySource::Fallback => which::which("opencode")
                 .or_else(|_| which::which("opencode-local"))
@@ -1093,6 +1094,7 @@ mod tests {
             web_search: false,
             snapshot_cmd: None,
             activity_cmd: None,
+            status_line_cmd: None,
             model: Some("openai/gpt-4o".to_string()),
             acp_binary: None,
             acp_stdio_command: None,

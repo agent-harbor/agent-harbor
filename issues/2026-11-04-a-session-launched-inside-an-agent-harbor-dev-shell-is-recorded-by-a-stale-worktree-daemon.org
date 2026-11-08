@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: needs product decision
+  :status: fixed
   :recorded: 2026-11-04
   :observed_in: fleet pin d1cc792b, read-only on two Linux fleet hosts
   :area: the daemon socket and home suffix of a dev shell (=AH_DEV_MODE=, the worktree-suffixed =agent-harbor-<hash>= directories), crates/ah-cli/src/daemon/runtime.rs (=holds_reverse_stream=, =daemon_is_isolated=), the pin rollout's daemon hand-over, specs/Auto-Daemonization.md
@@ -62,6 +62,24 @@
   daemon's version, commit and =daemon_instance= (primary, or the worktree
   suffix). Decisions 1 and 2 stay here.
 
+* Decisions (2026-11-04)
+
+  The operator decided both questions:
+
+  1. =ai --ah-lite= sessions never use a dev shell's isolated daemon. They
+     always use the user's primary daemon, which rollouts upgrade. A
+     =release=-channel build now ignores the =AH_DEV_MODE= worktree suffix
+     (=ah_domain_types::workspace::worktree_suffix_for=), so the state
+     directories, daemon socket and pipe it resolves are the primary
+     daemon's; specs/Local-State-Channels.md § Build channels states the
+     rule. =AH_DEV_MODE= still makes it prefer the user-started
+     FS-snapshots daemon's socket to the machine-wide one.
+  2. Isolated daemons are for explicit dev-build tests only. Upgrading one
+     that holds live sessions falls under the specs/Live-Upgrades.md
+     policy.
+
+  The dotfiles =bin/ai= side is a separate change.
+
 * Evidence
 
   - L3: =find ~/.local/share/agent-harbor -maxdepth 3 -name '<id>*'= finds
@@ -74,3 +92,32 @@
   - Other host: the =eb701c09= daemon was started 2026-11-03 21:20:36Z
     with =PWD= in an agent-harbor checkout and =AH_DEV_MODE=1=, one second
     after the session c65d680f's =ah= started.
+
+* Resolution
+
+  Fixed on both sides, per the decisions above:
+  - agent-harbor d9e4d8c446 (fix(daemon): a release build never takes the
+    AH_DEV_MODE worktree suffix): an installed (=release= channel) =ah=
+    resolves the user's primary daemon, state and sockets whatever the
+    dev shell sets. A dev build keeps the suffix for dev-build tests.
+  - dotfiles 617be7d (feat(ai): run ai --ah-lite sessions on the primary
+    Agent Harbor daemon): =bin/ai= unsets =AH_DEV_MODE=, =AH_HOME=,
+    =AH_SOCKET_DIR=, =AH_DAEMON_DB_PATH=, =AH_DAEMON_PID_FILE=,
+    =AH_DAEMON_CONTROL_SOCK= and =AH_FS_SNAPSHOTS_DAEMON_SOCKET= for the
+    =ah= that starts the session. A private wrapper gives =AH_DEV_MODE= and
+    =AH_FS_SNAPSHOTS_DAEMON_SOCKET= back to the agent alone, so the agent's
+    own dev builds stay isolated. The other five are withheld from agents
+    by =ah= itself (=INTERNAL_ENV_VARS=).
+
+  Sessions already on a worktree daemon stay there until they end. On
+  2026-11-04 these were the four on L3 named above and one on another
+  Linux host (c65d680f).
+
+  Left open:
+  - =AH_DEV_MODE= still makes a release build prefer the user-started
+    fs-snapshots socket over the machine-wide one. A primary daemon
+    auto-started from a dev shell keeps that for its whole life, because
+    =configure_detached_daemon_env= does not drop =AH_DEV_MODE=.
+  - specs/Live-Upgrades.md says isolated daemons are not covered by the
+    rollout hand-over. Decision (b) says upgrading one that holds live
+    sessions falls under that policy. The wording needs reconciling.

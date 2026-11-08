@@ -324,6 +324,9 @@ fn anthropic_provider(base_url: &str, credential: &str, alternates: Value) -> Va
         "base_url": base_url,
         "headers": {"authorization": format!("Bearer {credential}")},
         "auth_mode": "o_auth_subscription",
+        // The subscription path is the one under test; it runs only under
+        // the cloaking opt-in (ACS-M2, decision Q3).
+        "cloaking": true,
         "alternate_credentials": alternates,
     })
 }
@@ -854,6 +857,7 @@ impl Mitm {
             event_tx: None,
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             allowlist: None,

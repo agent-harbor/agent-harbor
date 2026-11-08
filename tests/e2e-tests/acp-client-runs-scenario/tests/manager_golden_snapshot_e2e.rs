@@ -112,8 +112,10 @@ use ah_local_db::{
     TenantContext,
 };
 use ah_manager_agent::decision::{
-    ConsentBoundary, DecisionContext, DecisionFramework, DecisionPoint, HttpManagerLlm,
-    ManagerActionKind, PromptAssembler,
+    AutoAnswerTiming, CacheDeadline, ConsentBoundary, ConsentDecision, DeadlineConfidence,
+    DeadlineEvaluation, DeadlineStep, DecisionContext, DecisionFramework, DecisionOutcome,
+    DecisionPoint, Evaluation, EvaluationReason, HttpManagerLlm, ManagerActionKind,
+    PromptAssembler, consent_boundary_from_categories, deadline_step, evaluation_at,
 };
 use ah_rest_api_contract::{
     CreateTaskRequest, RepoConfig, RepoMode, RuntimeConfig, RuntimeType, SessionDeliverer,
@@ -497,20 +499,29 @@ fn canonicalize_json_value(value: &serde_json::Value) -> serde_json::Value {
 /// Assert the captured manager request matches the committed golden, or (when
 /// `AH_UPDATE_GOLDEN=1`) refresh the golden file.
 fn assert_or_update_golden(captured: &serde_json::Value) -> Result<()> {
-    let golden_path = golden_prompt_path();
+    assert_or_update_golden_at(&golden_prompt_path(), captured, &[])
+}
+
+/// [`assert_or_update_golden`] against the golden at `golden_path`, also
+/// requiring each of `extra_needles` in the assembled prompt.
+fn assert_or_update_golden_at(
+    golden_path: &std::path::Path,
+    captured: &serde_json::Value,
+    extra_needles: &[&str],
+) -> Result<()> {
     let captured_pretty = serde_json::to_string_pretty(captured)? + "\n";
 
     if std::env::var("AH_UPDATE_GOLDEN").as_deref() == Ok("1") {
         if let Some(parent) = golden_path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
-        std::fs::write(&golden_path, &captured_pretty)
+        std::fs::write(golden_path, &captured_pretty)
             .with_context(|| format!("write golden {}", golden_path.display()))?;
         info!("Updated golden snapshot: {}", golden_path.display());
         return Ok(());
     }
 
-    let golden = std::fs::read_to_string(&golden_path).with_context(|| {
+    let golden = std::fs::read_to_string(golden_path).with_context(|| {
         format!(
             "read golden {} (run with AH_UPDATE_GOLDEN=1 to create it)",
             golden_path.display()
@@ -542,7 +553,10 @@ fn assert_or_update_golden(captured: &serde_json::Value) -> Result<()> {
         "Effective autonomy bias for this request: 0.50",
         "/repo/specs",
         "Delete temp/scratch.tmp",
-    ] {
+    ]
+    .iter()
+    .chain(extra_needles)
+    {
         anyhow::ensure!(
             assembled.contains(needle),
             "golden assembled prompt is missing expected content {needle:?}"
@@ -888,6 +902,356 @@ async fn e2e_auto_answer_off_human_path_unblocks_real_agent() -> Result<()> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------
+// Inbox Prioritization M6: the cache-deadline evaluation.
+// ---------------------------------------------------------------------------
+
+/// When the parked question entered the inbox, a fixed instant
+/// (Unix milliseconds). Nothing reads a wall clock: the schedule is a pure
+/// function of these times (`ah_manager_agent::decision::timing`).
+const DEADLINE_ENTERED_AT_MS: u64 = 1_800_000_000_000;
+
+/// The session's cache: a 5-minute, exactly known lifetime written as the
+/// question arrived, at a qualifying stake.
+const DEADLINE_LIFETIME: Duration = Duration::from_secs(300);
+
+/// The Manager's observed decision-time 90th percentile.
+const DEADLINE_DECISION_P90: Duration = Duration::from_secs(30);
+
+/// Path to the golden of the prompt assembled at the deadline evaluation.
+fn deadline_golden_prompt_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("fixtures")
+        .join("manager_golden")
+        .join("manager_answer_cache_deadline_prompt.json")
+}
+
+/// The `--auto-answer` set of each deadline case: `permissions` covers the
+/// held approval gate; `feedback` alone does not.
+fn deadline_boundary(permitted: bool) -> ConsentBoundary {
+    use ah_domain_types::AutoAnswerCategory;
+    let categories = if permitted {
+        [AutoAnswerCategory::Permissions]
+    } else {
+        [AutoAnswerCategory::Feedback]
+    };
+    consent_boundary_from_categories(&categories)
+}
+
+/// The deadline evaluation under `--auto-answer-timing cache-deadline`: the
+/// scheduled evaluation, and the context the Manager decides with at its
+/// fire time.
+fn deadline_evaluation() -> (Evaluation, DecisionContext) {
+    let cache = CacheDeadline {
+        deadline_ms: DEADLINE_ENTERED_AT_MS + millis(DEADLINE_LIFETIME),
+        lifetime: DEADLINE_LIFETIME,
+        confidence: DeadlineConfidence::Exact,
+        warm: true,
+        stake_qualifies: true,
+    };
+    // The elapsed schedule is the golden context's flat curve, which reaches
+    // its 0.5 bias at once; cache-deadline waits for the deadline instead.
+    let elapsed_after = golden_context().autonomy_curve.time_to_reach(0.5).expect("flat curve");
+    let evaluation = evaluation_at(
+        AutoAnswerTiming::CacheDeadline,
+        DEADLINE_ENTERED_AT_MS,
+        elapsed_after,
+        Some(&cache),
+        DEADLINE_DECISION_P90,
+    );
+    let now_ms = evaluation.at_ms;
+    let context = DecisionContext {
+        cache_deadline: Some(DeadlineEvaluation {
+            remaining: Duration::from_millis(cache.deadline_ms.saturating_sub(now_ms)),
+            lifetime: cache.lifetime,
+            confidence: cache.confidence,
+        }),
+        ..golden_context()
+    };
+    (evaluation, context)
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).expect("test durations fit")
+}
+
+/// The Manager's scripted responses at the deadline, one evaluation each. In
+/// both cases it proposes an answer, so a bypassed boundary would deliver it;
+/// outside `--auto-answer` it also proposes a `continue`, which the boundary
+/// allows but a session held on its question cannot take.
+fn deadline_manager_scenarios(permitted: bool) -> &'static [&'static str] {
+    if permitted {
+        &["manager-answer-confirm-delete-m8.yaml"]
+    } else {
+        &[
+            "manager-answer-confirm-delete-m8.yaml",
+            "manager-continue-at-cache-deadline.yaml",
+        ]
+    }
+}
+
+/// Run one agent through cache-deadline evaluations. The real agent parks on
+/// its approval gate; at the scheduled fire time the real Manager decides
+/// through the proxy, and what [`deadline_step`] says to carry out is carried
+/// out through the production `deliver_manager_decision` seam. With the
+/// category `permitted`, the answer is delivered before the deadline and
+/// releases the agent. Without it, neither the deferred answer nor the steer
+/// reaches the held session, the request stays open, and the user's own
+/// answer then releases the agent.
+async fn run_deadline_evaluation_for_agent(agent_type: AgentType, permitted: bool) -> Result<()> {
+    let log_dir = tempfile::tempdir().context("deadline log tempdir")?;
+    let mut managers = Vec::new();
+    for (index, scenario) in deadline_manager_scenarios(permitted).iter().enumerate() {
+        let request_log = log_dir.path().join(format!("manager-requests-{index}.ndjson"));
+        let proxy = spawn_manager_proxy_with_log(scenario, &request_log).await;
+        let base = format!("{}/v1", proxy.base_url());
+        managers.push((proxy, base, request_log));
+    }
+    let manager_endpoints: Vec<(String, PathBuf)> =
+        managers.iter().map(|(_, base, log)| (base.clone(), log.clone())).collect();
+
+    let (_db_dir, db) = open_db().await;
+    let store = Arc::new(DatabaseSessionStore::new(Arc::clone(&db)));
+    let (acp_client, registry) = build_park_client().await;
+    let delegate: Arc<dyn BlockingQuestionDelegate> = Arc::new(RestClientParkDelegate {
+        acp_client: acp_client.clone(),
+    });
+    let options = AgentScenarioTestOptions {
+        blocking_question_delegate: Some(delegate),
+        skip_codex_writable_mode: true,
+        ..Default::default()
+    };
+    let release_controller: Arc<dyn TaskController> = Arc::new(
+        BlockingQuestionReleaseController::new(acp_client.clone(), registry.clone()),
+    );
+
+    let driver = {
+        let store = store.clone();
+        let db = db.clone();
+        let registry = registry.clone();
+        tokio::spawn(async move {
+            let parked = registry
+                .wait_for_park_any(Duration::from_secs(90))
+                .await
+                .context("real agent parked on the blocking question")?;
+            let session_id = parked.session_id.clone();
+            let fid = seed_session_and_feedback(&db, &store, &session_id).await;
+            set_status(&store, &session_id, SessionStatus::Running).await;
+
+            // The evaluation is scheduled by the deadline, before it. The
+            // Manager decides with the context it would have at that time;
+            // nothing here reads a clock.
+            let (evaluation, context) = deadline_evaluation();
+            let deadline_ms = DEADLINE_ENTERED_AT_MS + millis(DEADLINE_LIFETIME);
+            anyhow::ensure!(
+                evaluation.reason == EvaluationReason::CacheDeadline,
+                "the cache deadline schedules the evaluation, got {evaluation:?}"
+            );
+            anyhow::ensure!(
+                evaluation.at_ms < deadline_ms,
+                "the evaluation fires before the deadline: {} >= {deadline_ms}",
+                evaluation.at_ms
+            );
+            anyhow::ensure!(
+                registry.parked_for(&session_id).is_some(),
+                "the agent is held on its question at the evaluation"
+            );
+            info!(
+                "Deadline ({}): agent {agent_type:?} parked {session_id}; evaluating {} ms in",
+                if permitted {
+                    "permitted"
+                } else {
+                    "not permitted"
+                },
+                evaluation.at_ms - DEADLINE_ENTERED_AT_MS
+            );
+
+            let tenant = TenantContext::default();
+            let dp = parked_decision_point(fid);
+            let mut steps = Vec::new();
+            for (base, _) in &manager_endpoints {
+                let framework = DecisionFramework::new(
+                    PromptAssembler::new(AhLib::embedded()),
+                    HttpManagerLlm::new(base, "inbox-m6-deadline", "gpt-4"),
+                );
+                let outcome = framework
+                    .decide(&dp, &context, &deadline_boundary(permitted))
+                    .await
+                    .context("manager decides at the deadline via proxy")?;
+                let held = registry.parked_for(&session_id).is_some();
+                let step = deadline_step(&outcome.consent, held);
+                // Carry the step out through the production seam: a step to
+                // deliver goes to the session as the Manager's action;
+                // nothing is called for `Nothing`.
+                if let DeadlineStep::Deliver(action) = &step {
+                    let carried = DecisionOutcome {
+                        consent: ConsentDecision::Act(action.clone()),
+                        ..outcome.clone()
+                    };
+                    deliver_manager_decision(
+                        store.clone(),
+                        Some(release_controller.clone()),
+                        db.pool().clone(),
+                        tenant.clone(),
+                        &session_id,
+                        SessionStatus::Running,
+                        &dp,
+                        &carried,
+                    )
+                    .await
+                    .context("deliver the deadline step")?;
+                }
+                steps.push((outcome.chosen.kind(), step));
+            }
+
+            let feedback = FeedbackRequestStore::new(db.pool(), &tenant);
+            let request = feedback.get(FeedbackRequestId(fid)).await?.context("feedback")?;
+            let events = store.get_session_events(&session_id).await?;
+            let manager_resumes = events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e,
+                        SessionEvent::SessionResumed(r) if r.deliverer == SessionDeliverer::Manager
+                    )
+                })
+                .count();
+
+            if permitted {
+                // The golden shows the deadline context the Manager decided
+                // with.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let captured = capture_manager_request_body(&manager_endpoints[0].1)
+                    .context("capture manager request from proxy log")?;
+                assert_or_update_golden_at(
+                    &deadline_golden_prompt_path(),
+                    &captured,
+                    &[
+                        "scheduled by the session's prompt-cache deadline",
+                        "expires in 90 s",
+                    ],
+                )
+                .context("deadline golden snapshot assertion")?;
+
+                anyhow::ensure!(
+                    matches!(
+                        &steps[..],
+                        [(
+                            ManagerActionKind::AnswerBlockingQuestion,
+                            DeadlineStep::Deliver(_)
+                        )]
+                    ),
+                    "a permitted answer is delivered at the deadline, got {steps:?}"
+                );
+                anyhow::ensure!(
+                    request.status == FeedbackStatus::Answered,
+                    "the answer reached the request, got {:?}",
+                    request.status
+                );
+                anyhow::ensure!(
+                    manager_resumes == 1,
+                    "one Manager continuation, got {manager_resumes}"
+                );
+            } else {
+                anyhow::ensure!(
+                    steps.iter().all(|(_, step)| *step == DeadlineStep::Nothing),
+                    "outside --auto-answer nothing reaches a held question, got {steps:?}"
+                );
+                // Nothing reached the session: the request is open, the agent
+                // still held, and the Manager recorded no continuation.
+                anyhow::ensure!(
+                    request.status == FeedbackStatus::Pending,
+                    "the request stays open for the user, got {:?}",
+                    request.status
+                );
+                anyhow::ensure!(
+                    registry.parked_for(&session_id).is_some(),
+                    "the agent is still held on its question"
+                );
+                anyhow::ensure!(
+                    manager_resumes == 0,
+                    "no Manager continuation, got {manager_resumes}"
+                );
+
+                // The user answers; that releases the agent so the scenario
+                // completes.
+                feedback
+                    .respond(
+                        FeedbackRequestId(fid),
+                        serde_json::Value::String("Yes, delete temp/scratch.tmp.".into()),
+                        None,
+                        None,
+                    )
+                    .await
+                    .context("human answers")?;
+                deliver_to_session(
+                    store.clone(),
+                    Some(release_controller.clone()),
+                    None,
+                    &session_id,
+                    SessionStatus::Running,
+                    "Yes, delete temp/scratch.tmp.",
+                    SessionDeliverer::Human,
+                )
+                .await
+                .context("deliver the human answer")?;
+            }
+            Ok::<(), anyhow::Error>(())
+        })
+    };
+
+    let agent_result =
+        run_agent_scenario_test_with_options(agent_type, &m8_scenario(), options).await;
+    let driver_result = driver.await.context("deadline driver task panicked")?;
+    drop(managers); // keep the proxies alive until the driver is done
+    driver_result?;
+    agent_result.context("real agent leg (deadline evaluation)")?;
+    Ok(())
+}
+
+/// Run [`run_deadline_evaluation_for_agent`] across the matrix.
+async fn run_deadline_matrix(permitted: bool) -> Result<()> {
+    let agents = matrix_agents();
+    let results = run_matrix_test(&agents, &m8_scenario(), |agent_type, _| async move {
+        run_deadline_evaluation_for_agent(agent_type, permitted).await
+    })
+    .await;
+    info!("Deadline matrix results: {}", results.summary());
+    for (agent, error) in &results.failed {
+        info!("Agent {:?} FAILED: {:#}", agent, error);
+    }
+    ensure_matrix_results_all_passed(&results, &agents)?;
+    Ok(())
+}
+
+/// With `--auto-answer-timing cache-deadline`, the Manager deciding at the
+/// computed fire time answers a question in a permitted category before the
+/// cache deadline, and the golden prompt shows the deadline context.
+///
+/// @tag inbox-prioritization
+/// @tag e2e
+/// @spec specs/Inbox-Prioritization.md#deadline-anchored-timing
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_manager_answers_before_cache_deadline() -> Result<()> {
+    init_logging();
+    run_deadline_matrix(true).await
+}
+
+/// The same evaluation with the category outside `--auto-answer`. The
+/// Manager proposes an answer, which the boundary defers, and then a
+/// `continue`, which the boundary allows but a session held on its question
+/// cannot take (any message is taken as its reply): neither reaches the
+/// session, and the request stays open for the user.
+///
+/// @tag inbox-prioritization
+/// @tag e2e
+/// @spec specs/Inbox-Prioritization.md#deadline-anchored-timing
+#[tokio::test(flavor = "multi_thread")]
+async fn e2e_manager_only_steers_when_category_not_permitted() -> Result<()> {
+    init_logging();
+    run_deadline_matrix(false).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -967,6 +1331,43 @@ mod tests {
         });
         let canonical = canonicalize_json_value(&body);
         assert_or_update_golden(&canonical).expect("write golden");
+    }
+
+    /// Regenerate the deadline-evaluation golden the same way: the prompt
+    /// assembled at the cache-deadline fire time, under the permitted
+    /// boundary (`AH_UPDATE_GOLDEN=1`, as above).
+    #[test]
+    fn regenerate_deadline_golden_snapshot() {
+        if std::env::var("AH_UPDATE_GOLDEN").as_deref() != Ok("1") {
+            return;
+        }
+        let (_, context) = deadline_evaluation();
+        let assembled = PromptAssembler::new(AhLib::embedded())
+            .assemble(
+                &parked_decision_point(0),
+                &context,
+                &deadline_boundary(true),
+            )
+            .expect("assemble manager prompt");
+        let body = serde_json::json!({
+            "model": "gpt-4",
+            "stream": false,
+            "messages": [
+                { "role": "user", "content": assembled.full }
+            ],
+        });
+        assert_or_update_golden_at(
+            &deadline_golden_prompt_path(),
+            &canonicalize_json_value(&body),
+            &[],
+        )
+        .expect("write golden");
+    }
+
+    /// The deadline golden is committed.
+    #[test]
+    fn deadline_golden_snapshot_exists() {
+        assert!(deadline_golden_prompt_path().exists());
     }
 
     /// M9: the blocking `confirmation` cell is an APPROVAL-GATE exercise, not a

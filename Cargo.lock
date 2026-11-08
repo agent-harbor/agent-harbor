@@ -840,6 +840,7 @@ dependencies = [
 name = "ah-active-proxy"
 version = "0.6.16"
 dependencies = [
+ "ah-config-types",
  "ah-domain-types",
  "ah-llm-cost",
  "anthropic-ai-sdk",
@@ -848,11 +849,13 @@ dependencies = [
  "bytes",
  "h2 0.4.14",
  "http 1.4.2",
+ "rand_core 0.6.4",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
  "tungstenite 0.24.0",
+ "zeroize",
 ]
 
 [[package]]
@@ -871,6 +874,7 @@ name = "ah-agent-activity"
 version = "0.6.16"
 dependencies = [
  "ah-credentials",
+ "ah-scenario-format",
  "regex",
  "serde",
  "serde_json",
@@ -1018,16 +1022,20 @@ dependencies = [
 name = "ah-analytics"
 version = "0.6.16"
 dependencies = [
+ "ah-badge-attribution",
  "ah-command-trace-server",
  "ah-domain-types",
  "ah-hang-diag",
  "ah-llm-cost",
+ "ah-local-db",
  "ah-rest-api-contract",
  "chrono",
  "llm-api-proxy",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
+ "tokio",
 ]
 
 [[package]]
@@ -1173,6 +1181,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-badge-attribution"
+version = "0.6.16"
+dependencies = [
+ "ah-rest-api-contract",
+ "chrono",
+ "regex",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "ah-billing"
 version = "0.0.1"
 dependencies = [
@@ -1297,6 +1318,7 @@ dependencies = [
  "ah-account-limits-hub",
  "ah-acp-bridge",
  "ah-activation-store",
+ "ah-agent-activity",
  "ah-agents",
  "ah-ampa-ui-adapter-sdk",
  "ah-analytics",
@@ -1304,6 +1326,7 @@ dependencies = [
  "ah-automation-pacing",
  "ah-automation-sessions",
  "ah-background-proc",
+ "ah-badge-attribution",
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-browser-detect",
@@ -1317,6 +1340,7 @@ dependencies = [
  "ah-connectivity",
  "ah-core",
  "ah-cred-test-server",
+ "ah-credential-broker",
  "ah-credentials",
  "ah-credentials-tests",
  "ah-desktop-guiassert",
@@ -1345,6 +1369,7 @@ dependencies = [
  "ah-key-custody",
  "ah-lib-loader",
  "ah-llm-cost",
+ "ah-llm-traffic",
  "ah-local-db",
  "ah-logging",
  "ah-m15-substrate",
@@ -1356,6 +1381,7 @@ dependencies = [
  "ah-mux-core",
  "ah-native-root",
  "ah-notification-routing",
+ "ah-org-context",
  "ah-passthrough-protocol",
  "ah-platform-api",
  "ah-plugin-host",
@@ -1514,6 +1540,7 @@ dependencies = [
  "unicode-width 0.2.0",
  "ureq 2.12.1",
  "url",
+ "urlencoding",
  "uuid",
  "vt100",
  "wait-timeout",
@@ -1701,6 +1728,7 @@ name = "ah-command-trace-server"
 version = "0.6.16"
 dependencies = [
  "ah-background-proc",
+ "ah-badge-attribution",
  "ah-cmdtrace-allowlist",
  "ah-command-trace-proto",
  "ah-hang-diag",
@@ -1844,6 +1872,7 @@ dependencies = [
  "ah-repo",
  "ah-rest-api-contract",
  "ah-rest-client",
+ "ah-vault",
  "ah-workflows",
  "anyhow",
  "async-stream",
@@ -1921,6 +1950,7 @@ dependencies = [
 name = "ah-credential-broker"
 version = "0.6.16"
 dependencies = [
+ "ah-active-proxy",
  "ah-config-types",
  "ah-domain-types",
  "ci-skip-tracker",
@@ -1928,6 +1958,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml 0.8.2",
+ "zeroize",
 ]
 
 [[package]]
@@ -2672,6 +2703,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-inbox"
+version = "0.6.16"
+dependencies = [
+ "ah-domain-types",
+ "ah-llm-cost",
+ "chrono",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ah-ipc"
 version = "0.6.16"
 dependencies = [
@@ -2738,6 +2780,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ah-llm-traffic"
+version = "0.6.16"
+dependencies = [
+ "ah-credentials",
+ "ah-rest-api-contract",
+ "chrono",
+ "serde",
+ "serde_json",
+ "utoipa",
+]
+
+[[package]]
 name = "ah-local-db"
 version = "0.6.16"
 dependencies = [
@@ -2786,7 +2840,9 @@ dependencies = [
 name = "ah-logging"
 version = "0.6.16"
 dependencies = [
+ "ah-rest-api-contract",
  "anyhow",
+ "chrono",
  "clap",
  "dirs 5.0.1",
  "fs2",
@@ -3123,10 +3179,37 @@ name = "ah-org-context"
 version = "0.6.16"
 dependencies = [
  "ah-config-types",
+ "ah-domain-types",
+ "ah-extensions",
+ "ah-lib-loader",
  "ah-rest-api-contract",
  "serde",
+ "serde_json",
  "thiserror 1.0.69",
  "toml 0.8.2",
+]
+
+[[package]]
+name = "ah-otel"
+version = "0.6.16"
+dependencies = [
+ "ah-config-types",
+ "ah-otel",
+ "aho-corasick",
+ "axum 0.8.9",
+ "hex",
+ "opentelemetry-proto",
+ "prost",
+ "rand 0.9.4",
+ "reqwest 0.12.28",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-stream",
+ "toml 0.8.2",
+ "tonic",
+ "tracing",
 ]
 
 [[package]]
@@ -3348,6 +3431,7 @@ dependencies = [
  "ah-core",
  "ah-domain-types",
  "ah-ipc",
+ "ah-otel",
  "ah-passthrough-protocol",
  "ah-proc-contain",
  "ah-rest-api-contract",
@@ -3375,6 +3459,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tui-textarea",
+ "unicode-width 0.2.0",
  "vt100",
  "winapi",
 ]
@@ -3533,6 +3618,7 @@ dependencies = [
  "ci-skip-tracker",
  "thiserror 1.0.69",
  "tracing",
+ "windows-sys 0.60.2",
 ]
 
 [[package]]
@@ -3623,6 +3709,7 @@ dependencies = [
 name = "ah-rest-server"
 version = "0.6.16"
 dependencies = [
+ "agent-browser-profiles",
  "agent-client-protocol",
  "agent-client-protocol-schema",
  "agentharborfs",
@@ -3638,6 +3725,8 @@ dependencies = [
  "ah-ampa-placement",
  "ah-analytics",
  "ah-auth",
+ "ah-authenticator",
+ "ah-badge-attribution",
  "ah-bot-manager",
  "ah-breakage-report",
  "ah-cli",
@@ -3663,15 +3752,18 @@ dependencies = [
  "ah-fs-snapshots-daemon",
  "ah-fs-snapshots-traits",
  "ah-history-adapters",
+ "ah-inbox",
  "ah-ipc",
  "ah-lib-loader",
  "ah-llm-cost",
+ "ah-llm-traffic",
  "ah-local-db",
  "ah-logging",
  "ah-manager-agent",
  "ah-migrate",
  "ah-notification-routing",
  "ah-org-context",
+ "ah-otel",
  "ah-passthrough-protocol",
  "ah-platform-api",
  "ah-plugin-protocol",
@@ -3699,6 +3791,7 @@ dependencies = [
  "ah-third-party-sinks",
  "ah-user-presence",
  "ah-vault",
+ "ah-vault-sync-client",
  "ah-vm",
  "ah-voice",
  "ah-workflows",
@@ -3710,9 +3803,11 @@ dependencies = [
  "axum-extra",
  "base64 0.22.1",
  "blake3",
+ "browser-credentials-migration",
  "cfdkim",
  "chrono",
  "ci-skip-tracker",
+ "ciborium",
  "clap",
  "config-core",
  "dashmap 6.2.1",
@@ -3786,6 +3881,7 @@ dependencies = [
  "uuid",
  "validator 0.20.0",
  "which 6.0.3",
+ "whoami 2.1.2",
  "windows-sys 0.60.2",
  "wiremock",
  "x509-parser 0.16.0",
@@ -3864,6 +3960,7 @@ version = "0.6.16"
 dependencies = [
  "anyhow",
  "nix 0.30.1",
+ "tempfile",
  "thiserror 1.0.69",
  "tracing",
 ]
@@ -4137,6 +4234,7 @@ dependencies = [
 name = "ah-snapshot-service"
 version = "0.6.16"
 dependencies = [
+ "ah-domain-types",
  "ah-fs-snapshots",
  "ah-local-db",
  "ah-recorder",
@@ -4338,6 +4436,7 @@ dependencies = [
  "ah-hang-diag",
  "ah-ipc",
  "ah-llm-cost",
+ "ah-llm-traffic",
  "ah-local-db",
  "ah-logging",
  "ah-mux",
@@ -4393,6 +4492,7 @@ dependencies = [
  "sandbox-fs",
  "serde",
  "serde_json",
+ "serde_yaml",
  "serial_test",
  "shell-words",
  "shellexpand",
@@ -4415,6 +4515,7 @@ dependencies = [
  "unicode-segmentation",
  "unicode-width 0.2.0",
  "url",
+ "urlencoding",
  "uuid",
  "vt100",
  "which 7.0.3",
@@ -7780,8 +7881,6 @@ checksum = "d0a5c400df2834b80a4c3327b3aad3a4c4cd4de0629063962b03235697506a28"
 [[package]]
 name = "crossterm"
 version = "0.28.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "829d955a0bb380ef178a640b91779e3987da38c9aea133b20614cfed8cdea9c6"
 dependencies = [
  "bitflags 2.13.0",
  "crossterm_winapi",
@@ -12349,9 +12448,12 @@ dependencies = [
  "ah-ipc",
  "ah-llm-cost",
  "ah-local-db",
+ "ah-logging",
  "ah-notification-routing",
+ "ah-otel",
  "ah-proc-contain",
  "ah-proxy-ca-custody",
+ "ah-recorder",
  "ah-rest-api-contract",
  "ah-rest-server",
  "ah-scenario-format",
@@ -14172,6 +14274,48 @@ dependencies = [
  "openssl-src",
  "pkg-config",
  "vcpkg",
+]
+
+[[package]]
+name = "opentelemetry"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8c1f1a6ac9c875a4941e4c7c085b61e8f4daa326de03b4701768c3491a6ad9ee"
+dependencies = [
+ "futures-core",
+ "futures-sink",
+ "js-sys",
+ "pin-project-lite",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "opentelemetry-proto"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d576f5dddc3299341bcd85a04be17b2564844c0c9563214f02d85f2524d1afae"
+dependencies = [
+ "opentelemetry",
+ "opentelemetry_sdk",
+ "prost",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
+name = "opentelemetry_sdk"
+version = "0.33.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "372a912db2974d1990207006fd0e3aa0ef3fd4ad3be43c65cfaadf2206866061"
+dependencies = [
+ "futures-channel",
+ "futures-executor",
+ "futures-util",
+ "opentelemetry",
+ "percent-encoding",
+ "portable-atomic",
+ "rand 0.9.4",
+ "thiserror 2.0.18",
 ]
 
 [[package]]
@@ -18832,9 +18976,11 @@ dependencies = [
  "hyper-util",
  "percent-encoding",
  "pin-project",
+ "rustls-native-certs 0.8.4",
  "socket2 0.6.4",
  "sync_wrapper 1.0.2",
  "tokio",
+ "tokio-rustls 0.26.4",
  "tokio-stream",
  "tower",
  "tower-layer",

@@ -51,6 +51,14 @@ pub mod exec_veto;
 #[cfg(target_os = "linux")]
 pub mod image_judge;
 
+/// `close_range`/`closefrom` for the hooks when the C library has neither.
+#[cfg(target_os = "linux")]
+mod fd_range_close;
+/// The window between `fork` and `exec`: knowing a hook runs there, and
+/// reading the environment without the standard library's lock.
+/// @spec specs/Command-Execution-Tracing.md § "1. Self-Reporting Shim Initialization"
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) mod fork_window;
 /// Process-scoped TCP connect redirection.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod net_redirect;
@@ -67,6 +75,10 @@ pub mod passthrough;
 /// Shared POSIX functionality
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod posix;
+/// Lock-free, allocation-free state for the hooks that may run inside a
+/// signal handler (the wait family, `_exit`).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod signal_safe;
 /// The directory a posix_spawn child runs in (Linux).
 #[cfg(target_os = "linux")]
 pub mod spawn_chdir;
@@ -99,6 +111,12 @@ pub mod core {
     pub const ENV_HIDE_PRELOAD: &str = "AH_CMDTRACE_HIDE_PRELOAD_ENV";
     /// Remaining wrapper hops before `ENV_HIDE_PRELOAD` takes effect.
     pub const ENV_HIDE_PRELOAD_SKIP_COUNT: &str = "AH_CMDTRACE_HIDE_PRELOAD_SKIP_COUNT";
+
+    /// Room the stdout/stderr descriptor table is created with. The `dup`
+    /// family's hooks, which may run in a signal handler, add an entry only
+    /// while that needs no allocation (specs/Command-Execution-Tracing.md
+    /// § "8. Signal-context safety").
+    pub const FD_TABLE_CAPACITY: usize = 64;
 
     /// Stream type for captured output
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,7 +213,7 @@ pub mod core {
         info!(log_enabled, "Shim logging configuration resolved");
         info!("Shim Ready state established");
 
-        let mut fd_table = HashMap::new();
+        let mut fd_table = HashMap::with_capacity(FD_TABLE_CAPACITY);
         fd_table.insert(1, StreamType::Stdout);
         fd_table.insert(2, StreamType::Stderr);
 

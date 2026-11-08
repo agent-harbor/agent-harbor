@@ -337,7 +337,7 @@ pub struct AccountEventLine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_account: Option<String>,
     /// Why (a [`SelectionReason`] spelling, `rate_limit`, `auth_failure`,
-    /// `known_limited`, `within_threshold`, `no_permitted_alternate`,
+    /// `known_limited`, `within_threshold`, `no_permitted_alternate`, `named`,
     /// `resumed_same_account`).
     pub reason: String,
     /// The limit's reset, Unix ms, for a wait.
@@ -418,6 +418,11 @@ impl CaptureSession {
         self.binding.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
+    /// The device the session is bound to.
+    pub fn device_id(&self) -> &str {
+        &self.record.device_id
+    }
+
     /// Whether the device named the account (`--account`): such a session
     /// is never switched (decision Q37).
     pub fn is_named(&self) -> bool {
@@ -493,6 +498,8 @@ impl CaptureSession {
     /// and changes nothing else.
     pub fn record_event(&self, event: &AccountEventLine) {
         tracing::info!(
+            device_id = %self.record.device_id,
+            ah_session_id = %self.record.ah_session_id,
             capture_session_id = %self.record.capture_session_id,
             event = %event.event,
             account = %event.account,
@@ -640,6 +647,108 @@ impl CaptureSession {
             );
         }
     }
+}
+
+/// Most records [`CaptureSessions::read_requests`] returns per call.
+pub const MAX_REQUEST_RECORDS_PER_PAGE: usize = 1000;
+
+/// Longest `requests.jsonl` line the read route parses.
+const MAX_REQUEST_LINE_BYTES: usize = 64 * 1024;
+
+/// Read the next line into `line` (without its newline), keeping at most
+/// `cap` bytes: `None` at the end of the input, `Some(true)` for a line that
+/// fits, `Some(false)` for one that did not (its bytes past `cap` are read
+/// and dropped).
+fn read_capped_line(
+    reader: &mut impl std::io::BufRead,
+    line: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<Option<bool>> {
+    line.clear();
+    let mut seen_any = false;
+    let mut fits = true;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(seen_any.then_some(fits));
+        }
+        seen_any = true;
+        let (chunk, done) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(end) => (&available[..end], Some(end + 1)),
+            None => (available, None),
+        };
+        if fits && line.len() + chunk.len() <= cap {
+            line.extend_from_slice(chunk);
+        } else {
+            fits = false;
+            line.clear();
+        }
+        let consumed = done.unwrap_or(available.len());
+        reader.consume(consumed);
+        if done.is_some() {
+            return Ok(Some(fits));
+        }
+    }
+}
+
+/// The answer of `GET .../capture-sessions/{id}/requests`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CaptureRequestsPage {
+    /// The capture session.
+    pub capture_session_id: String,
+    /// The records after `after`, in order.
+    pub records: Vec<ah_rest_api_contract::llm_traffic_sources::ProxyRequestRecord>,
+    /// The `seq` to pass as `after` next (the last record's, or `after`).
+    pub next: u64,
+    /// Whether the session is closed (expired or evicted); its log is kept.
+    pub closed: bool,
+}
+
+/// The records of a `requests.jsonl` after line `after`, numbered from 1.
+/// A line that does not parse keeps its number and is skipped, so `seq`
+/// always names the same line. Each path is served without its query,
+/// whatever an older line kept (the log rule, re-applied at serve time).
+///
+/// A line longer than [`MAX_REQUEST_LINE_BYTES`] (the proxy writes a few
+/// hundred bytes per line) is skipped without being held in memory, so a
+/// damaged log cannot make one read allocate without bound.
+fn read_request_records(
+    mut reader: impl std::io::BufRead,
+    after: u64,
+    limit: usize,
+) -> std::io::Result<Vec<ah_rest_api_contract::llm_traffic_sources::ProxyRequestRecord>> {
+    let mut records = Vec::new();
+    let mut line = Vec::new();
+    let mut seq = 0_u64;
+    while records.len() < limit {
+        let Some(complete) = read_capped_line(&mut reader, &mut line, MAX_REQUEST_LINE_BYTES)?
+        else {
+            break;
+        };
+        seq += 1;
+        if seq <= after || !complete {
+            continue;
+        }
+        let Ok(entry) = serde_json::from_slice::<CaptureLogEntry>(&line) else {
+            continue;
+        };
+        records.push(
+            ah_rest_api_contract::llm_traffic_sources::ProxyRequestRecord {
+                seq,
+                at: entry.at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+                method: entry.method,
+                host: entry.host,
+                path: entry.path.split(['?', '#']).next().unwrap_or_default().to_string(),
+                status: entry.status,
+                request_bytes: entry.request_bytes as u64,
+                response_bytes: entry.response_bytes as u64,
+                latency_ms: entry.latency_ms,
+                account: entry.account,
+            },
+        );
+    }
+    Ok(records)
 }
 
 fn record_is_bound_to(record: &CaptureSessionRecord, device: &AuthenticatedDevice) -> bool {
@@ -975,6 +1084,54 @@ impl CaptureSessions {
         }
     }
 
+    /// The request records of capture session `id` after line `after`, at
+    /// most `limit` of them, for its owner only
+    /// (`specs/LLM-Traffic-Sources.md` § "Proxy capture records").
+    ///
+    /// The owner is the device and token the session was issued under, as
+    /// for [`Self::bind`]. Anyone else, and an unknown id, gets
+    /// [`CaptureSessionError::Rejected`], which is the same answer a use of
+    /// the id gets, so the route reveals no other device's sessions. A closed
+    /// session is still served to its owner: its log is kept. Reading does
+    /// not count as a use, so it neither keeps a session alive nor reloads
+    /// one into the table.
+    pub fn read_requests(
+        &self,
+        id: &str,
+        device: &AuthenticatedDevice,
+        after: u64,
+        limit: usize,
+    ) -> Result<CaptureRequestsPage, CaptureSessionError> {
+        let parsed = uuid::Uuid::parse_str(id).map_err(|_| CaptureSessionError::Rejected)?;
+        let id = parsed.hyphenated().to_string();
+        let in_table = self.lock().get(&id).map(|session| session.is_bound_to(device));
+        let (owned, closed) = match in_table {
+            Some(owned) => (owned, false),
+            None => match self.load(&id) {
+                StoredSession::Open(record, _) => (record_is_bound_to(&record, device), false),
+                StoredSession::Closed(record) => (record_is_bound_to(&record, device), true),
+                StoredSession::Missing => (false, false),
+            },
+        };
+        if !owned {
+            return Err(CaptureSessionError::Rejected);
+        }
+        let records = match open_private(&self.root.join(&id).join(REQUESTS_FILE), OpenMode::Read) {
+            Ok(file) => read_request_records(std::io::BufReader::new(file), after, limit)
+                .map_err(CaptureSessionError::Storage)?,
+            // Issued, and nothing served yet.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(error) => return Err(CaptureSessionError::Storage(error)),
+        };
+        let next = records.last().map_or(after, |record| record.seq);
+        Ok(CaptureRequestsPage {
+            capture_session_id: id,
+            records,
+            next,
+            closed,
+        })
+    }
+
     /// Close every open session issued under the token whose SHA-256 is
     /// `token_sha256`: the device token was revoked, expired or became
     /// unknown (the verifier rejected it), so nothing more may be carried
@@ -1212,6 +1369,114 @@ mod tests {
             assert_eq!(mode(&sessions.root().join(&id)), 0o700);
             assert_eq!(mode(&sessions.root().join(&id).join("session.json")), 0o600);
         }
+    }
+
+    /// `specs/LLM-Traffic-Sources.md` § "Proxy capture records": the owner
+    /// pages through its records with `after`; another device or token gets
+    /// the use refusal; a closed session is still served to its owner; and a
+    /// query an older line kept is not served.
+    #[test]
+    fn capture_session_requests_route_pages_for_its_owner_only() {
+        let state = tempfile::tempdir().expect("tempdir");
+        let limits = CaptureSessionLimits {
+            max_per_device: 1,
+            ..CaptureSessionLimits::default()
+        };
+        let sessions = CaptureSessions::open(state.path(), limits).expect("open");
+        let owner = device("device-a", "aa");
+        let session = sessions
+            .issue(
+                &owner,
+                &request(Some("work")),
+                "work",
+                SelectionReason::Named,
+            )
+            .expect("issue");
+        let id = session.id().to_string();
+
+        // Issued, nothing served yet.
+        let empty = sessions.read_requests(&id, &owner, 0, 10).expect("read");
+        assert!(empty.records.is_empty());
+        assert_eq!(empty.next, 0);
+
+        let entry = |path: &str, status: u16| CaptureLogEntry {
+            at: Utc::now(),
+            method: "POST".to_string(),
+            host: "api.anthropic.com".to_string(),
+            path: path.to_string(),
+            status,
+            request_bytes: 10,
+            response_bytes: 20,
+            latency_ms: 30,
+            account: "work".to_string(),
+        };
+        session.append_entry(&entry("/v1/messages", 200));
+        // As an older proxy could have written it.
+        session.append_entry(&entry("/v1/models?key=sk-ant-not-a-real-key", 200));
+        session.append_entry(&entry("/v1/messages", 429));
+
+        let first = sessions.read_requests(&id, &owner, 0, 2).expect("first page");
+        assert_eq!(first.capture_session_id, id);
+        assert_eq!(
+            first.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(
+            first.records[1].path, "/v1/models",
+            "the query is never served"
+        );
+        assert_eq!(first.next, 2);
+        let rest = sessions.read_requests(&id, &owner, first.next, 2).expect("next page");
+        assert_eq!(rest.records.iter().map(|r| r.seq).collect::<Vec<_>>(), [3]);
+        assert_eq!(rest.records[0].status, 429);
+        assert!(!rest.closed);
+
+        // A damaged, over-long line keeps its number and is skipped.
+        {
+            let mut log = std::fs::OpenOptions::new()
+                .append(true)
+                .open(sessions.root().join(&id).join(REQUESTS_FILE))
+                .expect("open the log");
+            log.write_all(&vec![b'x'; MAX_REQUEST_LINE_BYTES + 10]).expect("write");
+            log.write_all(b"\n").expect("write");
+        }
+        session.append_entry(&entry("/v1/messages", 201));
+        let after_damage = sessions.read_requests(&id, &owner, 3, 10).expect("read");
+        assert_eq!(
+            after_damage.records.iter().map(|r| r.seq).collect::<Vec<_>>(),
+            [5]
+        );
+        assert_eq!(after_damage.records[0].status, 201);
+
+        for stranger in [device("device-b", "bb"), device("device-a", "cc")] {
+            assert!(matches!(
+                sessions.read_requests(&id, &stranger, 0, 10),
+                Err(CaptureSessionError::Rejected)
+            ));
+        }
+        assert!(matches!(
+            sessions.read_requests(&uuid::Uuid::now_v7().to_string(), &owner, 0, 10),
+            Err(CaptureSessionError::Rejected)
+        ));
+        assert!(matches!(
+            sessions.read_requests("../escape", &owner, 0, 10),
+            Err(CaptureSessionError::Rejected)
+        ));
+
+        // Issuing a second session evicts the first (cap 1): still readable
+        // by its owner, and marked closed.
+        sessions
+            .issue(
+                &owner,
+                &request(Some("work")),
+                "work",
+                SelectionReason::Named,
+            )
+            .expect("second issue");
+        let closed = sessions.read_requests(&id, &owner, 0, 10).expect("closed session");
+        assert!(closed.closed);
+        assert_eq!(closed.records.len(), 4);
+        assert!(sessions.read_requests(&id, &device("device-b", "bb"), 0, 10).is_err());
     }
 
     #[test]

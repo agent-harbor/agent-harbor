@@ -88,9 +88,41 @@ fn acp_echo_scenario() -> PathBuf {
 /// and launchd read the real profile, not ours — so `_AH_TEST_HOME` is the
 /// sanctioned hook, and without it these tests would write into the developer's
 /// own `~/Library/LaunchAgents`.
+///
+/// The supervisor commands `ah server autostart` runs (`systemctl --user`,
+/// `loginctl`, `launchctl`) are record-only stand-ins first on `PATH`: the real
+/// ones would reload and start units in the developer's own user manager.
+/// What these tests verify is the artifact on disk and the daemon its argv and
+/// environment start, which they run themselves.
 fn user_command(user: &UserHost) -> Command {
+    let bin = user.home.join("supervisor-bin");
+    let calls = user.home.join("supervisor-calls.log");
+    for shim in ["systemctl", "loginctl", "launchctl"] {
+        let path = bin.join(shim);
+        if !path.exists() {
+            std::fs::create_dir_all(&bin).expect("create the supervisor shim directory");
+            ah_test_process_tree::write_executable(
+                &path,
+                format!(
+                    "#!/bin/sh\nprintf '{shim} %s\\n' \"$*\" >> \"{}\"\nexit 0\n",
+                    calls.display()
+                ),
+            )
+            .expect("write a supervisor stand-in");
+        }
+    }
+    let path = format!(
+        "{}:{}",
+        bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
     let mut cmd = user.command();
-    cmd.env("_AH_TEST_HOME", &user.home);
+    // `XDG_CONFIG_HOME` under the test home, so an inherited value (the
+    // developer's) reaches neither the engine nor the daemons these tests
+    // start; the engine ignores it under `_AH_TEST_HOME` anyway.
+    cmd.env("_AH_TEST_HOME", &user.home)
+        .env("XDG_CONFIG_HOME", user.home.join(".config"))
+        .env("PATH", path);
     cmd
 }
 
@@ -381,7 +413,7 @@ async fn e2e_autostart_registers_and_starts_on_login() -> Result<()> {
         log.context()
     );
 
-    // --- Status agrees, and disable removes it -----------------------------
+    // --- Status agrees, and disable turns the setting off -----------------
     let status_report = run_ah_json(
         &user,
         &["server", "autostart", "status", "--json"],
@@ -407,15 +439,24 @@ async fn e2e_autostart_registers_and_starts_on_login() -> Result<()> {
         &["server", "autostart", "disable", "--json"],
         &mut log,
     )?;
+    // The startup service stays registered (product-owner decision of
+    // 2026-11-04); the setting it reads at login is what turned off.
     assert_eq!(
-        disabled["state"].as_str(),
-        Some("disabled"),
-        "disable must remove the registration; {}",
+        disabled["run_at_startup"].as_bool(),
+        Some(false),
+        "disable must turn the run-at-startup setting off; {}",
         log.context()
     );
-    assert!(
-        !documented.exists(),
-        "the artifact at {} must be gone; {}",
+    assert_eq!(
+        disabled["mode_status"]["enabled"].as_bool(),
+        Some(false),
+        "with the setting off the mode is not in effect; {}",
+        log.context()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&documented).ok().as_deref(),
+        Some(artifact.as_str()),
+        "the startup service at {} stays registered, byte for byte; {}",
         documented.display(),
         log.context()
     );
@@ -1054,8 +1095,8 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
         &mut log,
     )?;
     assert_eq!(
-        autostart["state"].as_str(),
-        Some("disabled"),
+        autostart["run_at_startup"].as_bool(),
+        Some(false),
         "autostart must be off; {}",
         log.context()
     );
@@ -1070,9 +1111,13 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
         "remote tasks must be off; {}",
         log.context()
     );
-    assert!(
-        !documented_registration_path(&user).exists(),
-        "no login registration may exist with autostart off; {}",
+    // Off is the setting, not the absence of the startup service: the service
+    // stays registered and exits at login without starting a daemon
+    // (autostart_beside_running_daemon_e2e covers what it does).
+    assert_eq!(
+        autostart["mode_status"]["enabled"].as_bool(),
+        Some(false),
+        "with autostart off the mode is not in effect; {}",
         log.context()
     );
     assert!(
@@ -1163,9 +1208,12 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
         &mut log,
     )?;
     assert_eq!(
-        autostart_status["state"].as_str(),
-        Some("disabled"),
-        "autostart must report a plain `disabled`, not an error state; {}",
+        (
+            autostart_status["run_at_startup"].as_bool(),
+            autostart_status["mode_status"]["enabled"].as_bool()
+        ),
+        (Some(false), Some(false)),
+        "autostart must report a plain off, not an error state; {}",
         log.context()
     );
     assert_eq!(
@@ -1252,11 +1300,10 @@ async fn e2e_both_modes_off_preserves_every_local_feature() -> Result<()> {
 
 /// Record the user's intent in the profile `AH_HOME` points at.
 ///
-/// `daemon.autostart` is the key the daemon-start self-heal consults, and M4
-/// deliberately never writes it (`ah server autostart` writes the registration,
-/// because the supervisor's own registration is that mode's source of truth).
-/// M5's onboarding step is what writes it in production, so a test that wants
-/// the daemon-start path has to stand in for onboarding here. Written as TOML
+/// `daemon.autostart` is the run-at-startup setting the daemon-start self-heal
+/// consults. `ah server autostart enable` writes it too; the test records it
+/// up front, standing in for onboarding, so that the precondition is a fact of
+/// the fixture rather than a side effect of the command under test. Written as TOML
 /// rather than through `ah config set`, which renders every value as a string —
 /// `autostart = "true"` is not a boolean and the gate would read it as "not
 /// asked for", which is exactly the reading

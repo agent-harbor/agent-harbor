@@ -3,8 +3,8 @@
 
 //! Proxy-side account selection, session affinity, runtime switching and
 //! wait-out, and the repository LLM policy on the remote proxy
-//! (`specs/Remote-LLM-Proxy-Account-Selection.md`, decisions Q33-Q38;
-//! RLP-AREQ1 gap G1, RLP-AREQ6 gap G12).
+//! (`specs/Remote-LLM-Proxy-Account-Selection.md`, decisions Q33-Q38, Q94,
+//! Q95, Q114; RLP-AREQ1 gap G1, RLP-AREQ6 gap G12).
 //!
 //! Every test runs the real `llm-api-proxy serve-remote` binary as a separate
 //! process on a `127.0.0.1` port with its own state directory and a real
@@ -21,6 +21,9 @@
 //!   simulator receives is what proves which account served a request.
 //! - **Static device-token verifier** (`--device-tokens`), as in the other
 //!   `serve-remote` tests.
+//! - The decision Q114 tests read the real admin surface (`/status`,
+//!   `/metrics`) with a throwaway admin token listed by digest; nothing is
+//!   mocked there.
 //!
 //! Every key, token and account here is a fake test value.
 
@@ -1897,4 +1900,717 @@ async fn a_401_moves_sessions_only_when_it_persists() {
         !health_file.contains("sk-ant-api03") && !health_file.contains("invalid x-api-key"),
         "the health file holds no key and no provider message",
     );
+}
+
+/// The provider's message to a subscription login of an organization whose
+/// admin turned off Claude Code's subscription access; Claude Code shows it
+/// as "Your organization has disabled Claude subscription access for Claude
+/// Code" (its `oauth_org_not_allowed` error). The error type around it is the
+/// test's guess of the provider's: the proxy goes by the message alone.
+const ORGANIZATION_REFUSAL_MESSAGE: &str =
+    "OAuth authentication is currently not allowed for this organization.";
+
+/// A provider that refuses `account`'s key with the organization refusal,
+/// as `status` (Claude Code recognises it on a `401` and on a `403`), and
+/// serves every other key.
+fn organization_refusal_responder(account: &str, status: u16) -> Responder {
+    let refused = key_of(account);
+    let error_type = if status == 401 {
+        "authentication_error"
+    } else {
+        "permission_error"
+    };
+    let body = serde_json::json!({
+        "type": "error",
+        "error": { "type": error_type, "message": ORGANIZATION_REFUSAL_MESSAGE },
+    })
+    .to_string();
+    Arc::new(move |request: &ObservedRequest| {
+        if request.header_values("x-api-key").concat() == refused {
+            SimResponse {
+                status,
+                headers: vec![("content-type".into(), "application/json".into())],
+                body: body.clone(),
+            }
+        } else {
+            SimResponse::ok()
+        }
+    })
+}
+
+/// Spec § The organization refusal, on a detour: the session's account
+/// answers one ordinary `401` (it is only suspect) and the request is
+/// detoured to an account its organization refuses. That refusal does not
+/// reach the agent either: the refused account is marked, and the request
+/// is detoured once more, to the last account, while the session stays on
+/// its own. The third account carries two named sessions, so the scored
+/// selection detours to the refused account first (it has the most room).
+/// Both forms of the refusal: a `403` and a `401` take different arms of
+/// the replay decision.
+#[tokio::test]
+async fn a_detour_onto_an_account_its_organization_refuses_is_detoured_again() {
+    for status in [403_u16, 401] {
+        detour_onto_a_refused_account(status).await;
+    }
+}
+
+async fn detour_onto_a_refused_account(status: u16) {
+    let mut log = TestLog::new(&format!("organization_refusal_on_a_detour_{status}"));
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(HashMap::from([(key_of("main"), 1_u32)])));
+    let plain_401 = auth_failure_responder(script);
+    let refusal = organization_refusal_responder("refused", status);
+    let refused_key = key_of("refused");
+    let responder: Responder = Arc::new(move |request: &ObservedRequest| {
+        if request.header_values("x-api-key").concat() == refused_key {
+            refusal(request)
+        } else {
+            plain_401(request)
+        }
+    });
+    let mut provider = ProviderSim::start_with(work.path(), responder).await;
+    let mut setup = setup_with(
+        work.path(),
+        &provider,
+        &["main", "refused", "spare"],
+        "[credentials.selection]\nmax-concurrent-per-account = 4\n",
+    )
+    .await;
+    setup.set_default_account("claude", "main");
+    let proxy = setup.start(&mut log, "organization-refusal-detour").await;
+    let ca_pem = setup.ca_pem();
+    for index in 0..2 {
+        let named = open(
+            &proxy,
+            &ca_pem,
+            serde_json::json!({
+                "ah_session_id": format!("busy-{index}"), "agent": "claude", "account": "spare"
+            }),
+        )
+        .await;
+        log.check(
+            named.account() == "spare",
+            format!("spare carries a session: {}", named.json),
+        );
+    }
+
+    let first = open(&proxy, &ca_pem, session("detour-1")).await;
+    log.check(
+        first.account() == "main",
+        format!("bound to the default: {}", first.json),
+    );
+    let response = call(&proxy, &ca_pem, &first.auth()).await;
+    log.check(
+        response.status == 200 && !response.body_text().contains(ORGANIZATION_REFUSAL_MESSAGE),
+        format!(
+            "the agent gets the last account's answer: {} {}",
+            response.status,
+            response.body_text()
+        ),
+    );
+    let served = served_accounts(&mut provider);
+    log.check(
+        served == ["main", "refused", "spare"],
+        format!("detoured to the refused account, then once more: {served:?}"),
+    );
+    let events = events_of(&setup, &first.id());
+    log.line(format!("events: {events}"));
+    log.check(
+        events.contains("\"organization_refused\"") && !events.contains("\"account_switched\""),
+        "the second detour names the refusal; the session did not switch",
+    );
+    let refused = wait_for_health(
+        &setup,
+        &mut log,
+        "claude:refused",
+        "the detour's account is marked",
+        |record| record["state"] == "unhealthy",
+    )
+    .await;
+    log.check(
+        refused["cause"] == "organization_refused",
+        format!("marked by its refusal: {refused}"),
+    );
+    let main = wait_for_health(
+        &setup,
+        &mut log,
+        "claude:main",
+        "main is suspect",
+        |record| record["state"] == "suspect",
+    )
+    .await;
+    log.check(
+        main["failures"] == 1,
+        format!("the session's account is only suspect: {main}"),
+    );
+}
+
+/// Spec § Account health, the organization refusal: an account whose
+/// organization does not allow its subscription login is not a transient
+/// fault and no wait or retry on it helps, so its **first** such answer, on
+/// a `401` or a `403`:
+///
+/// 1. marks the account unhealthy at once, with the cause an operator has to
+///    act on (`organization_refused`, class `oauth_org_not_allowed`), without
+///    the persistence window a `401` otherwise needs;
+/// 2. switches the session to a permitted alternate (`account_switched`,
+///    reason `account_unhealthy`) and replays the request there, so the
+///    agent sees the alternate's answer instead of the refusal it cannot get
+///    past (the fleet's sessions sat at it);
+/// 3. holds the account back from selection: the session's later requests
+///    cost it no attempt and a new session is not given it although it is
+///    the host's default.
+#[tokio::test]
+async fn an_organization_refusal_marks_the_account_unhealthy_at_once_and_moves_the_session() {
+    for status in [403_u16, 401] {
+        let name = format!("organization_refusal_{status}");
+        let mut log = TestLog::new(&name);
+        let work = tempfile::tempdir().expect("tempdir");
+        let mut provider =
+            ProviderSim::start_with(work.path(), organization_refusal_responder("main", status))
+                .await;
+        let mut setup = setup_with(
+            work.path(),
+            &provider,
+            &["main", "spare"],
+            "[credentials.selection]\nmax-concurrent-per-account = 4\n",
+        )
+        .await;
+        setup.set_default_account("claude", "main");
+        let proxy = setup.start(&mut log, &name).await;
+        let ca_pem = setup.ca_pem();
+
+        let first = open(&proxy, &ca_pem, session(&format!("org-{status}-1"))).await;
+        log.check(
+            first.account() == "main",
+            format!("{status}: bound to the default: {}", first.json),
+        );
+        let response = call(&proxy, &ca_pem, &first.auth()).await;
+        log.check(
+            response.status == 200 && !response.body_text().contains(ORGANIZATION_REFUSAL_MESSAGE),
+            format!(
+                "{status}: the agent gets the alternate's answer, not the refusal: {} {}",
+                response.status,
+                response.body_text()
+            ),
+        );
+        let served = served_accounts(&mut provider);
+        log.check(
+            served == ["main", "spare"],
+            format!("{status}: one attempt on the refused account, then the alternate: {served:?}"),
+        );
+        let events = events_of(&setup, &first.id());
+        log.line(format!("events: {events}"));
+        log.check(
+            events.contains("\"account_switched\"") && events.contains("\"account_unhealthy\""),
+            format!("{status}: the session switched because the account is unhealthy"),
+        );
+        let unhealthy = wait_for_health(
+            &setup,
+            &mut log,
+            "claude:main",
+            "unhealthy on the first refusal",
+            |record| record["state"] == "unhealthy",
+        )
+        .await;
+        log.check(
+            unhealthy["cause"] == "organization_refused"
+                && unhealthy["failure_class"] == "oauth_org_not_allowed"
+                && unhealthy["failures"] == 1,
+            format!("{status}: marked at once, with the operator's cause: {unhealthy}"),
+        );
+        log.check(
+            call(&proxy, &ca_pem, &first.auth()).await.status == 200
+                && served_accounts(&mut provider) == ["spare"],
+            format!("{status}: the session's next request costs the refused account nothing"),
+        );
+        let fresh = open(&proxy, &ca_pem, session(&format!("org-{status}-2"))).await;
+        log.check(
+            fresh.account() == "spare",
+            format!(
+                "{status}: a new session is not given the refused default: {}",
+                fresh.json
+            ),
+        );
+        // A named session is never switched: one that names the refused
+        // account is served by it, gets the refusal (the proxy cannot park
+        // it, Q37), and the mark stands.
+        let named = open(
+            &proxy,
+            &ca_pem,
+            serde_json::json!({
+                "ah_session_id": format!("org-{status}-named"), "agent": "claude", "account": "main"
+            }),
+        )
+        .await;
+        log.check(
+            named.account() == "main" && named.reason() == "named",
+            format!(
+                "{status}: a named session is still served by its account: {}",
+                named.json
+            ),
+        );
+        let refused = call(&proxy, &ca_pem, &named.auth()).await;
+        log.check(
+            refused.status == status && served_accounts(&mut provider) == ["main"],
+            format!(
+                "{status}: the named session gets its account's refusal: {}",
+                refused.status
+            ),
+        );
+        log.check(
+            health_record(&setup, "claude:main")
+                .is_some_and(|record| record["cause"] == "organization_refused"),
+            format!("{status}: the mark stands"),
+        );
+        let health_file = std::fs::read_to_string(
+            setup.credentials_dir.join(ah_credentials::account_health::ACCOUNT_HEALTH_FILE),
+        )
+        .expect("read the health file");
+        log.check(
+            !health_file.contains("sk-ant-api03") && !health_file.contains("OAuth authentication"),
+            format!("{status}: the health file holds no key and no provider message"),
+        );
+    }
+}
+
+/// Spec § The organization refusal: a refused account is no last resort.
+/// With the only other account limited (a `429` usage limit an hour from its
+/// reset), a new session gets the limited account by the load fallback,
+/// never the refused one, though the refused one is the host's default and
+/// carries no session (which the load fallback would otherwise rank first).
+#[tokio::test]
+async fn the_load_fallback_never_binds_a_session_to_a_refused_account() {
+    let mut log = TestLog::new("organization_refusal_and_the_load_fallback");
+    let work = tempfile::tempdir().expect("tempdir");
+    let refusal = organization_refusal_responder("main", 403);
+    let spare_key = key_of("spare");
+    let responder: Responder = Arc::new(move |request: &ObservedRequest| {
+        if request.header_values("x-api-key").concat() == spare_key {
+            SimResponse {
+                status: 429,
+                headers: vec![
+                    ("content-type".into(), "application/json".into()),
+                    ("retry-after".into(), "3600".into()),
+                ],
+                body: r#"{"type":"error","error":{"type":"rate_limit_error","message":"usage limit reached"}}"#
+                    .into(),
+            }
+        } else {
+            refusal(request)
+        }
+    });
+    let mut provider = ProviderSim::start_with(work.path(), responder).await;
+    let mut setup = setup_with(
+        work.path(),
+        &provider,
+        &["main", "spare"],
+        "[credentials.selection]\nmax-concurrent-per-account = 4\n",
+    )
+    .await;
+    setup.set_default_account("claude", "main");
+    let proxy = setup.start(&mut log, "organization-refusal-load-fallback").await;
+    let ca_pem = setup.ca_pem();
+
+    let first = open(&proxy, &ca_pem, session("fallback-1")).await;
+    log.check(
+        first.account() == "main",
+        format!("bound to the default: {}", first.json),
+    );
+    let response = call(&proxy, &ca_pem, &first.auth()).await;
+    let served = served_accounts(&mut provider);
+    log.check(
+        response.status == 429 && served == ["main", "spare"],
+        format!(
+            "refused, switched, and the spare's limit reaches the agent: {} {served:?}",
+            response.status
+        ),
+    );
+    wait_for_health(
+        &setup,
+        &mut log,
+        "claude:main",
+        "the default is marked",
+        |record| record["cause"] == "organization_refused",
+    )
+    .await;
+    let fresh = open(&proxy, &ca_pem, session("fallback-2")).await;
+    log.check(
+        fresh.account() == "spare",
+        format!(
+            "the load fallback gives the limited account, not the refused one: {}",
+            fresh.json
+        ),
+    );
+}
+
+/// The proxy's output with its ANSI styling removed: field names are
+/// italicised and `=` dimmed, so a styled line never contains `name=value`.
+fn plain_output(proxy: &ProxyProcess) -> String {
+    let output = proxy.output();
+    let mut plain = String::with_capacity(output.len());
+    let mut chars = output.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // A CSI sequence: `ESC [`, parameters, one final letter.
+            for c in chars.by_ref() {
+                if c.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+        } else {
+            plain.push(c);
+        }
+    }
+    plain
+}
+
+/// The lines of `output` with `message` that carry every field of `fields`
+/// (`name=value`, as `tracing` formats a field). Words are split on single
+/// spaces, which holds because no value checked here contains one.
+fn log_lines_with<'a>(output: &'a str, message: &str, fields: &[String]) -> Vec<&'a str> {
+    output
+        .lines()
+        .filter(|line| line.contains(message))
+        .filter(|line| fields.iter().all(|field| line.split(' ').any(|word| word == field)))
+        .collect()
+}
+
+/// Spec § Affinity, the operator's log: the proxy's log names the account
+/// each capture session was issued with, with the device id, the AH session
+/// id and the selection reason, and every switch of it, so an operator can
+/// tell from the journal alone which account a device's launch got (the
+/// fleet could not: the issue line had no AH session id and the switch line
+/// neither id). Never the account's key.
+///
+/// The session's very first request is the one the organization refuses, in
+/// either form, as for a fresh launch (the fleet's `ai claude`): it is
+/// switched and replayed, so the agent gets the alternate's answer instead of
+/// exiting on the refusal.
+#[tokio::test]
+async fn the_proxy_log_names_each_sessions_account_and_its_switch() {
+    for status in [403_u16, 401] {
+        let name = format!("the_proxy_log_names_the_account_{status}");
+        let mut log = TestLog::new(&name);
+        let work = tempfile::tempdir().expect("tempdir");
+        let mut provider =
+            ProviderSim::start_with(work.path(), organization_refusal_responder("main", status))
+                .await;
+        let mut setup = setup_with(
+            work.path(),
+            &provider,
+            &["main", "spare"],
+            "[credentials.selection]\nmax-concurrent-per-account = 4\n",
+        )
+        .await;
+        setup.set_default_account("claude", "main");
+        let proxy = setup.start(&mut log, &name).await;
+        let ca_pem = setup.ca_pem();
+
+        let ah_session_id = format!("logged-launch-{status}");
+        let launch = open(&proxy, &ca_pem, session(&ah_session_id)).await;
+        log.check(
+            launch.account() == "main",
+            format!("{status}: bound to the default: {}", launch.json),
+        );
+        let response = call(&proxy, &ca_pem, &launch.auth()).await;
+        log.check(
+            response.status == 200 && served_accounts(&mut provider) == ["main", "spare"],
+            format!(
+                "{status}: the refused first request is replayed on the alternate: {} {}",
+                response.status,
+                response.body_text()
+            ),
+        );
+
+        let ids = |extra: &[String]| {
+            let mut fields = vec![
+                format!("device_id={DEVICE_ID}"),
+                format!("ah_session_id={ah_session_id}"),
+                format!("capture_session_id={}", launch.id()),
+            ];
+            fields.extend_from_slice(extra);
+            fields
+        };
+        let issued = ids(&[
+            "agent=claude".to_string(),
+            "account=main".to_string(),
+            format!("selection_reason={}", launch.reason()),
+        ]);
+        let switched = ids(&[
+            "event=account_switched".to_string(),
+            "account=spare".to_string(),
+            "from_account=\"main\"".to_string(),
+            "reason=account_unhealthy".to_string(),
+        ]);
+        // Both lines are written before the answers they precede (the issue
+        // line before the `201`, the account event before the replay), and
+        // the proxy's output goes straight to files.
+        let output = plain_output(&proxy);
+        log.line(format!("proxy output:\n{output}"));
+        log.check(
+            log_lines_with(&output, "issued capture session", &issued).len() == 1,
+            format!("{status}: one issue line carries {issued:?}"),
+        );
+        log.check(
+            log_lines_with(&output, "capture session account event", &switched).len() == 1,
+            format!("{status}: one switch line carries {switched:?}"),
+        );
+        for name in ["main", "spare"] {
+            log.check(
+                !output.contains(&key_of(name)),
+                format!("{status}: no account key in the proxy's output"),
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Decision Q114: a wait-out the agent's hold cannot serve, and the admin
+// surface's record of what reached the agent
+// ---------------------------------------------------------------------------
+
+/// A throwaway admin token, listed by digest in the hashes file the proxy is
+/// started with, to read the admin surface (decision Q110).
+const ADMIN_TOKEN: &str = "ahadm_test_q114_admin_token_0001";
+
+/// Seconds from the `429` to the reset in the Q114 tests: within the default
+/// 15-minute wait-out threshold, and longer than Claude Code's 328 s hold
+/// limit (the fleet issue's case).
+const NEAR_RESET_BEYOND_THE_HOLD: u64 = 600;
+
+/// Open `setup`'s admin surface with [`ADMIN_TOKEN`].
+fn enable_admin_surface(setup: &mut ProxySetup, work: &Path) {
+    let path = work.join("admin-token-hashes");
+    std::fs::write(
+        &path,
+        format!(
+            "# throwaway admin token\n{} ops\n",
+            DeviceToken::new(ADMIN_TOKEN).sha256_hex()
+        ),
+    )
+    .expect("write admin hashes");
+    setup.extra_args.extend([
+        "--admin-auth".to_string(),
+        format!("token-hashes:{}", path.display()),
+    ]);
+}
+
+/// The admin route `path` (`status` or `metrics`): its status and body.
+async fn admin_get(proxy: &ProxyProcess, ca_pem: &str, path: &str) -> HttpResponse {
+    let request = format!(
+        "GET /.well-known/agent-harbor/{path} HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\nAuthorization: Bearer {ADMIN_TOKEN}\r\n\r\n"
+    );
+    fetch(proxy.addr(), ca_pem, &request).await
+}
+
+/// The status document and the metrics text, both checked to answer `200`.
+async fn admin_documents(
+    log: &mut TestLog,
+    proxy: &ProxyProcess,
+    ca_pem: &str,
+) -> (serde_json::Value, String) {
+    let status = admin_get(proxy, ca_pem, "status").await;
+    log.line(format!("status: {}", status.body_text()));
+    log.check(status.status == 200, "the status document answers 200");
+    let json = serde_json::from_slice(&status.body).unwrap_or(serde_json::Value::Null);
+    let metrics = admin_get(proxy, ca_pem, "metrics").await;
+    let text = metrics.body_text();
+    log.line(format!("metrics:\n{text}"));
+    log.check(metrics.status == 200, "the metrics answer 200");
+    (json, text)
+}
+
+/// The status document names the running build: the package version and a
+/// commit (`unknown` for a `cargo` build given no `GIT_SHA`).
+fn check_build(log: &mut TestLog, status: &serde_json::Value) {
+    log.check(
+        status["build"]["version"] == env!("CARGO_PKG_VERSION"),
+        format!("the status names the version: {}", status["build"]),
+    );
+    let commit = status["build"]["commit"].as_str().unwrap_or_default();
+    let expected = match option_env!("GIT_SHA") {
+        Some(sha) if !sha.trim().is_empty() => sha.trim().to_string(),
+        _ => "unknown".to_string(),
+    };
+    log.check(
+        commit.starts_with(&expected),
+        format!("the status names the build's commit {expected:?}: {commit:?}"),
+    );
+}
+
+/// Decision Q114 (spec § Runtime switching and wait-out, "wait out, park";
+/// the fleet issue of 2026-11-04): a Claude-shaped `429` whose rejected
+/// 5-hour window resets in ten minutes is within the 15-minute wait-out
+/// threshold but beyond Claude Code's 328 s hold limit. With a second
+/// account permitted:
+///
+/// 1. the request is replayed on the second account at once (not held) and
+///    the agent sees its `200`; the switch is counted `rate_limit`;
+/// 2. another session still bound to the limited account is switched before
+///    sending (`known_limited`), with no attempt on the limited account;
+/// 3. `/status` and `/metrics` show both switches, no limit passed on, and
+///    the build.
+#[tokio::test]
+async fn a_near_reset_the_hold_cannot_serve_switches_to_the_permitted_alternate() {
+    let mut log =
+        TestLog::new("a_near_reset_the_hold_cannot_serve_switches_to_the_permitted_alternate");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(RollScript::default()));
+    let mut provider = ProviderSim::start_with(work.path(), roll_responder(script.clone())).await;
+    let mut setup = setup_with(work.path(), &provider, &["first", "second"], "").await;
+    enable_admin_surface(&mut setup, work.path());
+    let proxy = setup.start(&mut log, "q114-switch").await;
+    let ca_pem = setup.ca_pem();
+    let ranked = |id: &str| ranked_session(id, "claude", &["first", "second"], &["first"], None);
+
+    // Both sessions are opened before the limit: both are bound to `first`.
+    let limited = open(&proxy, &ca_pem, ranked("q114-limited")).await;
+    let other = open(&proxy, &ca_pem, ranked("q114-other")).await;
+    log.check(
+        limited.account() == "first" && other.account() == "first",
+        format!(
+            "both sessions start on first: {} / {}",
+            limited.json, other.json
+        ),
+    );
+    script.lock().expect("script").limits.insert(
+        key_of("first"),
+        (LimitShape::Anthropic, NEAR_RESET_BEYOND_THE_HOLD),
+    );
+
+    // ---- 1. the limit is met: switched at once, not held, not passed on ----
+    let started = std::time::Instant::now();
+    let response = call(&proxy, &ca_pem, &limited.auth()).await;
+    let elapsed = started.elapsed();
+    log.line(format!(
+        "limited: {} after {elapsed:?}: {}",
+        response.status,
+        response.body_text()
+    ));
+    log.check(
+        response.status == 200,
+        "the agent sees the alternate's answer, not the limit",
+    );
+    log.check(
+        elapsed < std::time::Duration::from_secs(60),
+        "the request was replayed at once, not held toward the reset",
+    );
+    let served = served_accounts(&mut provider);
+    log.check(
+        served == vec!["first".to_string(), "second".to_string()],
+        format!("one attempt on the limited account, then the alternate: {served:?}"),
+    );
+    let events = events_of(&setup, &limited.id());
+    log.line(format!("events: {events}"));
+    log.check(
+        events.contains("\"account_switched\"")
+            && events.contains("\"rate_limit\"")
+            && !events.contains("\"waiting_for_limit_reset\""),
+        "the switch is logged, and no wait-out",
+    );
+
+    // ---- 2. a session still on the limited account moves before sending ----
+    let response = call(&proxy, &ca_pem, &other.auth()).await;
+    log.check(
+        response.status == 200,
+        "the other session's request is served",
+    );
+    let served = served_accounts(&mut provider);
+    log.check(
+        served == vec!["second".to_string()],
+        format!("no attempt on the known-limited account: {served:?}"),
+    );
+    log.check(
+        events_of(&setup, &other.id()).contains("\"known_limited\""),
+        "the switch before sending is logged",
+    );
+
+    // ---- 3. the admin surface records both switches and the build ----
+    let (status, metrics) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    log.check(
+        status["switching"]["switches"]
+            == serde_json::json!([
+                { "agent": "claude", "reason": "rate_limit", "count": 1 },
+                { "agent": "claude", "reason": "known_limited", "count": 1 },
+            ]),
+        format!("the switches are counted: {}", status["switching"]),
+    );
+    log.check(
+        status["switching"]["passed_on"] == serde_json::json!([]),
+        "no limit was passed on to the agent",
+    );
+    for line in [
+        "ah_llm_proxy_account_switches_total{agent=\"claude\",reason=\"rate_limit\"} 1",
+        "ah_llm_proxy_account_switches_total{agent=\"claude\",reason=\"known_limited\"} 1",
+    ] {
+        log.check(
+            metrics.lines().any(|candidate| candidate == line),
+            format!("metrics has {line:?}"),
+        );
+    }
+    log.check(
+        !metrics
+            .lines()
+            .any(|line| line.starts_with("ah_llm_proxy_limits_passed_on_total{")),
+        "the passed-on family has no sample",
+    );
+    check_build(&mut log, &status);
+}
+
+/// Decision Q114 with a single account: the same ten-minute limit can be
+/// neither held nor avoided, so it reaches the agent, and the admin surface
+/// counts it as passed on for `no_permitted_alternate`.
+#[tokio::test]
+async fn a_limit_without_a_permitted_alternate_is_passed_on_and_counted() {
+    let mut log = TestLog::new("a_limit_without_a_permitted_alternate_is_passed_on_and_counted");
+    let work = tempfile::tempdir().expect("tempdir");
+    let script = Arc::new(Mutex::new(RollScript::default()));
+    let mut provider = ProviderSim::start_with(work.path(), roll_responder(script.clone())).await;
+    let mut setup = setup_with(work.path(), &provider, &["solo"], "").await;
+    enable_admin_surface(&mut setup, work.path());
+    let proxy = setup.start(&mut log, "q114-pass-on").await;
+    let ca_pem = setup.ca_pem();
+    script.lock().expect("script").limits.insert(
+        key_of("solo"),
+        (LimitShape::Anthropic, NEAR_RESET_BEYOND_THE_HOLD),
+    );
+
+    let opened = open(&proxy, &ca_pem, session("q114-solo")).await;
+    log.check(opened.account() == "solo", "bound to the only account");
+    let response = call(&proxy, &ca_pem, &opened.auth()).await;
+    log.line(format!(
+        "solo: {} {}",
+        response.status,
+        response.body_text()
+    ));
+    log.check(response.status == 429, "the limit reaches the agent");
+    log.check(
+        served_accounts(&mut provider) == vec!["solo".to_string()],
+        "one attempt, no other account",
+    );
+    log.check(
+        events_of(&setup, &opened.id()).contains("\"no_permitted_alternate\""),
+        "the capture session names the cause",
+    );
+
+    let (status, metrics) = admin_documents(&mut log, &proxy, &ca_pem).await;
+    log.check(
+        status["switching"]["passed_on"]
+            == serde_json::json!([
+                { "agent": "claude", "cause": "no_permitted_alternate", "count": 1 },
+            ]),
+        format!("the limit passed on is counted: {}", status["switching"]),
+    );
+    log.check(
+        status["switching"]["switches"] == serde_json::json!([]),
+        "no switch",
+    );
+    let line =
+        "ah_llm_proxy_limits_passed_on_total{agent=\"claude\",cause=\"no_permitted_alternate\"} 1";
+    log.check(
+        metrics.lines().any(|candidate| candidate == line),
+        format!("metrics has {line:?}"),
+    );
+    check_build(&mut log, &status);
 }

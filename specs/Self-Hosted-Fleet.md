@@ -1,4 +1,4 @@
-<!-- cspell:words Yubi YubiKey psmux -->
+<!-- cspell:words Yubi YubiKey psmux webauthn -->
 
 # Self-Hosted Fleet: every machine of one operator as an executor
 
@@ -108,7 +108,11 @@ prints a bootstrap token (wrapping `POST /api/v1/executors/bootstrap-token`).
 `ah enroll install --remote-server <url> --bootstrap-token <T> [--fleet-url <url>]`
 is documented in CLI/server.md and Executor-Enrollment §2.3. The NixOS
 enrollment-daemon module accepts the token from a file so that headless hosts
-enroll declaratively.
+enroll declaratively. Because a token expires within 15 minutes, a host whose
+secrets arrive with a later deployment instead holds a long-lived, revocable API
+key (`enrollments.<name>.apiKeyFile`): while it is not enrolled, each start runs
+`ah enroll install --api-key-file … --unless-enrolled`, which mints a fresh token
+and redeems it; once enrolled, no further mint is made.
 
 ### 3.3 Durable OSS hub identity
 
@@ -183,9 +187,112 @@ and listener binding, and an API key read from a file.
   `maxSessionLifetime`: the session-instance deadline of
   [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains),
   `AH_MAX_SESSION_LIFETIME_SECS`, 24 hours by default, at most 366 days) and
-  `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`,
-  which runs `ah enroll install --bootstrap-token-file … --unless-enrolled`
-  before the daemon starts (§3.2).
+  `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`
+  or `.apiKeyFile` (exactly one), which runs
+  `ah enroll install --bootstrap-token-file … --unless-enrolled` (or
+  `--api-key-file …`, minting the token first) before the daemon starts (§3.2).
+
+### 3.3.1 HTTPS for the hub
+
+#### Authoritative Requirements
+
+Decisions of the operator, 2026-11-05, on how clients reach the hub. They
+change only by the operator's decision
+([Spec-Driven-Development.md § Authoritative Requirements vs. Design](../ah-lib/guides/Spec-Driven-Development.md#authoritative-requirements-vs-design)).
+The operator's words:
+
+> can we run the hub on port 80 (or 443 by using the metacraft-labs trusted
+> root certificates from the infra repo)?
+>
+> nginx in front of the hub is fine. the metacraft dev root can sign my home
+> arpa addresses
+
+Asked whether that also covers the hub's home and NetBird IP addresses, the
+operator answered yes, keeping the address-range limits of the development
+certificates policy (`metacraft-dev-guidelines` repository,
+`policies/environment-domains-and-dev-certificates.md` §2.1 and §4).
+
+##### SHF-AREQ1: Clients reach the hub over HTTPS on port 443
+
+✗ Not met.
+
+The hub is reached at `https://<name>.home.arpa` on port 443, and from away
+from home at `https://<NetBird address>`. Its certificate is signed by the
+metacraft-labs development root that infra already distributes, and names the
+hub's `home.arpa` name, its home address and its NetBird address. `ah`, the
+LLM proxy and browsers verify it through the system trust store, with no
+per-client exception and no `--insecure`.
+
+- _Rationale:_ the API key and the WebUI password stop travelling in plain
+  HTTP on the LAN (§3.9 "Secure-context constraint"), and the WebUI gets the
+  secure context that passkey sign-in needs (OQ-PWL1).
+- _Observed:_ from every fleet host, both of these succeed against the
+  system trust store:
+  `curl --fail https://<name>.home.arpa/api/v1/version` and
+  `ah executor list --server <hub>`. So does the NetBird address from a host
+  away from home. A certificate for any other name or address is refused.
+
+##### SHF-AREQ2: Port 80 redirects to HTTPS and carries no credentials
+
+✗ Not met.
+
+A request to `http://<name>.home.arpa/` (port 80) is answered with a permanent
+redirect to the same path over HTTPS. No client configured by the fleet sends
+an API key or a session to port 80: client entries name `https` only, and §3.10
+already refuses mixing `http` and `https` addresses in one entry.
+
+- _Rationale:_ a browser typing the bare name lands on the secure origin; an
+  API client never relies on a redirect that would have sent its key in clear
+  first.
+- _Observed:_ `curl -sI http://<name>.home.arpa/` answers 301 or 308 with an
+  `https://` `Location`; no `[servers.*]` entry on any host names `http://`
+  for the hub.
+
+##### SHF-AREQ3: The move to HTTPS is one rollout, and the old port stays until the operator closes it
+
+✗ Not met.
+
+Every place that names the hub's URL moves to the HTTPS URL in one rollout: the
+client server entries, the LLM proxy's hub registration and the hub-address
+helpers. The fleet QUIC listener (4433) does not change. The plain-HTTP
+listener on 39030 stays reachable until the operator approves closing it, so
+rolling back is reverting the rollout.
+
+- _Rationale:_ every host config, executor enrollment and the LLM proxy name
+  39030 today; a partial move leaves hosts on two URLs for one hub.
+- _Observed:_ after the rollout, every enrolled executor is listed connected
+  through the HTTPS URL, and nothing outside the hub's own host names `:39030`.
+
+#### Design
+
+The hub serves plain HTTP and has no TLS configuration (§3.9), so TLS is
+terminated in front of it, as §3.9 already anticipates:
+
+- **Terminator.** nginx on the hub's host listens on 443 with the
+  certificate, and proxies to the hub's REST listener. It passes WebSocket
+  upgrades (ACP, terminal attach, noVNC) and long-lived SSE responses through
+  without buffering or a read timeout. It redirects 80 to 443. It runs as its own
+  user with `CAP_NET_BIND_SERVICE`, never as root, and is the only process
+  that can read the certificate's key.
+- **Certificate.** A home-network host leaf of infra's development
+  certificates (policy §2.1): one row for `<name>.home.arpa` with the host's
+  inventory addresses, minted by an org administrator holding the root key. Its key is sealed only to the
+  hub's host and installed only there. It expires like every development leaf
+  (`leafValidityDays`), and the hub's host runs the daily
+  `mcl-dev-certs-health` check, which fails below the threshold.
+- **Trust.** Every client host installs the development root into its
+  system trust store (infra's dev-certificates module; dotfiles' import of it
+  on the operator's own machines). `ah` reads the platform store
+  (`rustls-native-certs`), so no client change is needed beyond the URL.
+- **Client entries.** `url = "https://<name>.home.arpa"` and
+  `fallback_urls = ["https://<NetBird address>"]`: one scheme and port for every
+  address of the entry, as §3.10 requires.
+- **The hub itself** keeps its REST listener on 39030 during the transition,
+  and is later bound to loopback only, behind the terminator, when the
+  operator approves.
+
+The NixOS fleet-hub module is unchanged. The terminator, the certificate and
+the firewall are host configuration in infra, next to the module's use.
 
 ### 3.4 Placement on a SingleUser server
 
@@ -705,8 +812,10 @@ As implemented (M15): fleet sessions in the local WebUI.
   session id two catalog entries both list is listed once.
 - **Origin badges.** The WebUI session card shows a fleet session's server and
   executor (and titles a session listed without a prompt by its server); the
-  dashboard's task view, which lists this machine's work as tasks, lists the
-  fleet's sessions below them.
+  dashboard's task view lists, below the tasks, every session none of them
+  shows: the fleet's sessions, and on a hub the direct sessions its hosts
+  registered (WebUI-PRD.md, "Sessions beside tasks", operator decision of
+  2026-11-05).
 - **The terminal panel.** A fleet session's terminal WebSocket on the daemon
   is bridged to the session's terminal on the hub, opened by the daemon's
   terminal opener (the transport `ah session attach` uses through the daemon,
@@ -716,7 +825,10 @@ As implemented (M15): fleet sessions in the local WebUI.
   credential). While the panel is open the session is raised to its full
   event and PTY stream (Federated-Remote-Daemon M2's elevation lease), held
   until the socket closes, normally or not, and closing it lets the session
-  fall back to lifecycle tracking. The panel's
+  fall back to lifecycle tracking. The daemon pings the panel every 20 s and
+  ends the relay, releasing the lease, after 45 s in which the panel sent
+  nothing, not even a Pong, so a half-open connection does not hold the
+  session raised. The panel's
   **Watch only** toggle reopens it as an observer (`mode=observer`), which the
   daemon, the hub and the executor each enforce. An ended fleet session has
   no live terminal: its panel plays the hub's `/pty` stream, which the daemon
@@ -770,12 +882,21 @@ the hub's single owner and no more.
   - **Endpoint:** `POST /api/v1/auth/password/session` with the JSON body
     `{"password": "…"}`. JSON only: a cross-site form cannot send it. A request
     whose `Sec-Fetch-Site` is `cross-site` or `same-site` is refused with `403`.
-    Success is `204` with the session cookie. A wrong password, an unset
+    In `password` mode success is `204` with the session cookie. In
+    `password+passkey` mode success is `200` with `{"ticket": "…", "next":
+    "passkey"}` and no cookie; the ticket is redeemed only by the passkey step
+    below. In `passkey` mode the endpoint is `404` (`sign_in_method_not_offered`),
+    and so is `password+passkey` mode when no relying party is configured, since
+    no ticket could be redeemed. A wrong password, an unset
     password, a corrupt file and a password over 1024 bytes all get the same
     `401` body, `{"error": "invalid_password", "message": "the password was not
-recognized"}`.
+recognized"}`. (Superseded on 2026-11-05 by
+    [SETPW-AREQ3](CLI/server.md): an unusable password answers
+    `password_not_set`.)
   - **Throttling** is per client address, keyed on the socket's peer address
-    and never on `X-Forwarded-For` (which the client chooses). After each failure
+    and never on an `X-Forwarded-For` the client chooses; behind a proxy listed
+    in `webui.trusted-proxies` it is the address that proxy appended
+    (WebUI-PRD WSIGN-AREQ5). After each failure
     the next attempt from that address waits 1 s, then 2 s, 4 s and so on, up to
     5 minutes. Only one attempt per address runs at a time, so parallel guesses
     from one address are not counted separately. A throttled request gets `429`
@@ -797,32 +918,105 @@ recognized"}`.
   a web page is readable by every script the page runs. The API key remains the
   credential that reaches the hub when the password is lost, through `ah` on
   the hub's own computers.
-- **Passkey (WebAuthn, step 2b, not implemented in 2a).** Registration and
-  assertion will use the hub's origin as the relying party. The hub will store
-  each credential's public key, credential id and signature counter; it will
-  never store a private key or a secret that a passkey could be replayed with.
-  A counter that goes backwards will disable that credential and be reported
-  to the operator.
+- **Passkey (WebAuthn, step 2b).** A passkey is a platform or hardware
+  authenticator credential bound to the hub's public origin. Its rules:
+  - **Relying party.** The RP ID is the assigned home name, `<name>.home.arpa`,
+    and the RP origin is `https://<name>.home.arpa` (no port). Both come from
+    one value, `webui.assigned-name` in the user configuration (see the
+    `webui.sign-in` and `webui.assigned-name` keys under OQ-PWL2 and OQ-PWL1
+    below). The hub never takes them from a request, from `Host`, from
+    `X-Forwarded-*`, or from the OS hostname. When the value is absent or is not
+    a DNS name under `home.arpa`, the hub offers no passkey sign-in and no
+    passkey enrolment; the password path is unchanged. The source that renders
+    `webui.assigned-name` is pending (OQ-PWL1).
+  - **Secure context (OQ-PWL1).** The origin is `https`, so a browser runs the
+    ceremony only when it reaches the hub under that name over HTTPS. The hub
+    serves plain HTTP on its own listener (it has no TLS configuration), so a TLS
+    terminator must front it. Whether browsers trust that certificate is an
+    operator decision, not made here.
+  - **Enrolment.** A passkey is registered from the WebUI, at `/auth/passkey`,
+    by a browser that already holds a WebUI session. An API key or a login code
+    does not enrol a passkey (the hub refuses them on these routes), because a
+    passkey is a sign-in factor. The first passkey is enrolled while the hub is
+    in `password` mode, and the operator then changes the mode. Enrolment is
+    offered in every mode once a relying party is configured.
+  - **Ceremony checks.** Registration (`webauthn.create`) and sign-in
+    (`webauthn.get`) check: the challenge is one the hub issued, unused, and not
+    older than five minutes; `clientDataJSON.type`; the origin equals the RP
+    origin exactly; `rpIdHash` equals SHA-256 of the RP ID; the User Present and
+    User Verified flags are set. Assertions are ES256 (COSE `-7`, P-256) only,
+    and the signature covers `authenticatorData || SHA-256(clientDataJSON)`.
+    Attestation statements are not verified: the hub trusts no attestation root,
+    because it needs only the key the same authenticator signs with later.
+  - **Stored (public material only).** `webui-passkeys.json` beside
+    `daemon.sqlite`, owner-only (`0600`), written atomically. Each entry holds
+    the credential id, the SEC1 public key, the signature counter, a nickname,
+    the creation time and a `disabled` flag. No private key, no shared secret,
+    no challenge and no session is stored. The format is
+    `{"version": 1, "passkeys": [...]}`; unknown fields are refused.
+  - **Counter.** A signature counter that does not increase, when either the
+    stored or the presented value is non-zero, disables that credential
+    (`disabled: true`), refuses it from then on, and is logged to the audit
+    target for the operator. Enrolling it again is the way back.
+  - **Endpoints.** `GET /api/v1/auth/webui/sign-in` reports the mode, whether
+    each sign-in method is offered, and whether enrolment is offered (`enrol`;
+    no session). `POST /api/v1/auth/passkey/sign-in/options`
+    returns a challenge and the enrolled credential ids (no session).
+    `POST /api/v1/auth/passkey/sign-in/session` takes `{"ticket"?, "credential"}`
+    (ticket required in `password+passkey` mode) and answers `204` with the
+    cookie, or `401 invalid_passkey` with no detail. `POST
+/api/v1/auth/passkey/registration/options` and `POST
+/api/v1/auth/passkey/registration` need a WebUI session. The sign-in routes
+    are `404` when passkey sign-in is not offered; the enrolment routes are `404`
+    when no relying party is configured. The sign-in routes are exempt from the
+    tenant middleware, as the password route is; the enrolment routes are
+    human-UI-only (`crate::data_auth::is_human_ui_route`).
+  - **Challenges.** Held in memory: 32 random bytes each, single use, five
+    minutes to live, at most 64 outstanding. A restart discards them.
+
+**Configuration (step 2b).** Two keys under `[webui]` in the user
+configuration (`crates/ah-cli/src/webui_sign_in.rs` reads them):
+
+- `webui.sign-in`: `"password"` (default), `"passkey"` or `"password+passkey"`.
+  An unrecognized value is read as `"password+passkey"`, the stricter mode, and
+  logged, so a typo never drops the second factor. In `passkey` or
+  `password+passkey` mode with no relying party, no passkey is offered and the
+  password step is refused too (no ticket is issued), so the hub accepts no
+  sign-in until the name is set or the mode is changed. A configuration that
+  fails to load is read as `password+passkey` with no relying party, so a load
+  failure never drops the second factor.
+- `webui.assigned-name`: the home name assigned to this hub, `<name>.home.arpa`.
+  It is the only input to the RP ID and origin (OQ-PWL1). Its rendering source
+  is pending. Until it is set, passkey sign-in and enrolment are off.
 
 **Session.** A password sign-in mints a WebUI session of its own kind
-(`password-session`) in the daemon's UI credential store (`crate::data_auth`):
-256 random bits, kept only as a SHA-256 digest, 12 hours, lost on a restart.
-The cookie is `ah_ui_session=<secret>; HttpOnly; SameSite=Strict; Path=/;
-Max-Age=43200`. The cookie authorizes:
+(`password-session`) in the daemon's UI credential store (`crate::data_auth`).
+A passkey sign-in mints the same kind of session, after its own checks, and
+in `password+passkey` mode a session exists only after both factors:
+256 random bits, kept only as a SHA-256 digest. The digest is persisted in the
+server's database, so the session outlives a restart, and it can be revoked
+([WebUI-PRD WSIGN-AREQ3](WebUI-PRD.md)). Its lifetime is browser-length or,
+with "Keep me signed in", days, and slides on use (WSIGN-AREQ4). The cookie
+is `ah_ui_session=<secret>; HttpOnly; SameSite=Strict; Path=/`, with
+`Max-Age` only for a kept session and `Secure` when the request came over
+HTTPS through a trusted proxy (WSIGN-AREQ5). Every outcome is logged and
+counted (WSIGN-AREQ6). The cookie authorizes:
 
-- the data endpoints, as the `ui-login` session does; and
+- the data endpoints; and
 - every other REST route of the single-user hub, as the owner, for a request
-  that carries **no** `Authorization` header. A `ui-login` session keeps its
-  data-endpoint reach and does not gain the other routes.
+  that carries **no** `Authorization` header. A session redeemed from a
+  one-time link (`ui-login`) is a web session too and has the same reach
+  (SETPW-AREQ4, superseding "does not gain the other routes").
 
 A cookie request that is not `GET` or `HEAD` needs `Sec-Fetch-Site:
 same-origin`, which only the WebUI's own page sends, so a request without the
 header or with `none` (a typed address) cannot change anything; a request from
 another site is refused for every method. Step 2a has no separate
 CSRF token: `SameSite=Strict`, the JSON-only login and this Fetch Metadata
-check together stand in for one. Changing the password does not end sessions
-already signed in; they end at their 12-hour expiry or at a restart. Step 2a
-has no sign-out route.
+check together stand in for one. Setting the password over the admin API ends every
+WebUI session; writing it to the hub's file does not (SETPW-AREQ2,
+WSIGN-AREQ3). `POST /api/v1/auth/webui/sign-out` ends the cookie's own
+session.
 
 **Secure-context constraint (passkeys).** A browser runs WebAuthn only in a
 secure context: HTTPS, or `localhost`. The hub's WebUI is served on plain HTTP
@@ -844,16 +1038,33 @@ password or passkey into an executor, a daemon or the sync protocol.
 **Open questions.** Both carry a default, recorded here so that the work can
 proceed. Neither default is confirmed.
 
-- **OQ-PWL1 (operator): the TLS origin for passkeys.** Default: a passkey
-  needs a secure context, that is an `https://` origin or `localhost`, and the
-  hub does not offer passkey sign-in on a plain-HTTP origin that is not
-  `localhost`. The TLS origin itself (a reverse proxy with a trusted
-  certificate, or the hub's own TLS) is still open. Status: **PENDING OPERATOR
-  CONFIRMATION**. Step 2b depends on it; step 2a does not.
+- **OQ-PWL1 (operator): the TLS origin for passkeys.** **DECIDED** by the
+  operator: the hub detects the home name assigned to it and uses it as the
+  WebAuthn RP ID, with the RP origin `https://<name>.home.arpa`. There is no
+  manual entry and no hard-coded host. The name is the assigned name from the
+  infrastructure inventory, not the OS hostname. The hub reads it as the
+  rendered user-configuration value `webui.assigned-name`. When that value is
+  absent or invalid, passkey sign-in and enrolment are off. Consequence: a
+  passkey needs a secure context, so the WebUI is reached over `https://`, and
+  the hub does not offer passkey sign-in on a plain-HTTP origin.
+  **Still pending, not decided:** (a) the source that renders
+  `webui.assigned-name` (the inventory owns the name; no reader in the hub yet);
+  (b) the browser-trusted certificate for the name: **decided 2026-11-05**, the
+  metacraft-labs development root signs `<name>.home.arpa` (§3.3.1), with no
+  certificate yet issued. Status: **DECIDED; input (a) PENDING OPERATOR**.
 - **OQ-PWL2 (operator): a password alongside a passkey, or either alone.**
-  Default: either factor is sufficient alone, both may be enrolled, the hub
-  offers password sign-in when a password is set, and passkey sign-in when a
-  passkey is registered (step 2b). Status: **PENDING OPERATOR CONFIRMATION**.
+  **DECIDED** by the operator: the hub supports the password and the passkey,
+  each alone or both together, and whether both are required is the user's
+  configuration choice, through `webui.sign-in`:
+  - `"password"` (the default, the only method before step 2b): the password
+    alone signs in.
+  - `"passkey"`: a passkey alone signs in. The password form is not offered.
+  - `"password+passkey"`: both factors are required in one sign-in flow (two
+    factors). The password step returns a single-use sign-in ticket, five
+    minutes to live, which only the passkey step redeems. A session is minted
+    only after both pass; a missing or wrong factor is refused.
+    The `api_key` method and the one-time `ui-login` code are unchanged in every
+    mode.
 
 ### 3.10 Server address resolution and fallback
 
@@ -937,10 +1148,10 @@ proxy and the home hub, because it travels off the home network. Its entry lists
 
 **Open questions.**
 
-- <a id="oq-sf1"></a>**OQ-SF1 (operator), DECIDED:** the re-probe interval is 60 s. The
-  operator confirmed the recommended value.
-- <a id="oq-sf2"></a>**OQ-SF2 (operator), DECIDED:** the per-address cap is 1000 ms and bounds
-  connection establishment only. The operator confirmed the recommended value. It is
+- <a id="oq-sf1"></a>**OQ-SF1, DECIDED (operator, 2026-11-04):** the re-probe interval is 60 s.
+  The operator confirmed the recommended value.
+- <a id="oq-sf2"></a>**OQ-SF2, DECIDED (operator, 2026-11-04):** the per-address cap is 1000 ms
+  and bounds connection establishment only. The operator confirmed the recommended value. It is
   measured against the 3 s budget of the account-limits reader.
   Input from account-limits AL49 (2026-11-03): its readers apply the cap to
   connection establishment only (name resolution, TCP, TLS), which is what
@@ -954,8 +1165,9 @@ proxy and the home hub, because it travels off the home network. Its entry lists
   one request until the deadline, after which the order restarts at `url`.
   1000 ms is ample for a connection on a LAN or a NetBird tunnel; it bounds
   how long a dropped route costs each walk.
-  The cap bounds connection establishment of the one attempt of a single-address entry
-  too, as the text above reads, and that is the decided scope.
+  Scope: the cap applies to multi-address entries only. A single-address entry
+  (no `fallback_urls`) keeps its existing connect timeout; the 1000 ms cap is not
+  applied to it. Decided by the operator on 2026-11-04.
 - <a id="oq-sf3"></a>**OQ-SF3 (operator):** the daemon pool's connect deadline,
   default 3 s, the budget of one walk over a catalog entry's addresses. The
   original contract does not name it; the implementer chose it on 2026-11-03 so

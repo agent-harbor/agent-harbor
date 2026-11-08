@@ -793,6 +793,123 @@ fn build_agent_arg_plan(
     }
 }
 
+/// The capability this executor advertises in its `Hello` because
+/// [`InVmLocalServices::execute_agent`] delivers an `ExecuteAgent`'s
+/// `prompt_snapshot` (`sessions.prompt_snapshot`, Executor-Enrollment.md
+/// §6.8): the hub places a session whose prompt it assembles only on an
+/// executor that advertises it, `Available`. The enrollment daemon adds it
+/// before the manifest merge, so a manifest override can force-disable it.
+pub fn prompt_snapshot_feature() -> ah_domain_types::executor_features::FeatureDescriptor {
+    use ah_domain_types::executor_features::{
+        FeatureDescriptor, FeatureHealth, FeatureScope, canonical,
+    };
+    FeatureDescriptor {
+        name: canonical::SESSIONS_PROMPT_SNAPSHOT.clone(),
+        version: ah_executor_control_proto::PROMPT_SNAPSHOT_FEATURE_VERSION.to_string(),
+        attributes: std::collections::BTreeMap::new(),
+        scope: FeatureScope::SystemWide,
+        health: FeatureHealth::Available,
+    }
+}
+
+/// What an agent receives of the session's server-assembled prompt
+/// (Enabled-Practices EP2, `specs/Enabled-Practices.md` § "Prompt
+/// assembly"): the system text for the agent's own system-prompt channel,
+/// and its first user turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DeliveredPrompt {
+    /// The system text and whether it is appended (`--append-system-prompt`)
+    /// rather than replacing the agent's own (`--system-prompt`); `None` when
+    /// the agent has no such channel, or there is no snapshot.
+    system_prompt: Option<(String, bool)>,
+    /// The first user turn: the task prompt, preceded by the system text when
+    /// the agent has no channel for it and by the task fragments.
+    prompt: Option<String>,
+}
+
+/// Deliver `snapshot` (the JSON document `ExecuteAgent.prompt_snapshot`
+/// carries) to `agent` with the task `prompt`, exactly as a local launcher's
+/// `--prompt-snapshot` does (`ah_cli::agent::start`'s `build_agent_config`):
+/// the system text on the channel the agent has, else in front of the first
+/// user turn, and the task fragments in front of the first user turn. With no
+/// snapshot the prompt is delivered as given.
+///
+/// # Errors
+///
+/// [`PullRpcError::prompt_snapshot_refused`] when the snapshot does not
+/// verify (malformed, an unknown format or delivery, a system text that does
+/// not match its hash), when the agent cannot be identified (so no one can
+/// tell which channel carries the text), and when the snapshot has text for a
+/// first user turn the run does not have: an agent started without its
+/// instructions is what assembly exists to prevent.
+fn deliver_prompt_snapshot(
+    snapshot: Option<&str>,
+    agent: Option<AgentSoftware>,
+    prompt: Option<&str>,
+) -> Result<DeliveredPrompt, PullRpcError> {
+    let Some(snapshot) = snapshot else {
+        return Ok(DeliveredPrompt {
+            system_prompt: None,
+            prompt: prompt.map(str::to_string),
+        });
+    };
+    let refused = |detail: String| {
+        PullRpcError::prompt_snapshot_refused(format!(
+            "execute_agent: the session's assembled prompt cannot be delivered: {detail}"
+        ))
+    };
+    let snapshot = ah_prompt_assembly::PromptSnapshot::from_json(snapshot)
+        .map_err(|err| refused(format!("{err:#}")))?;
+    let agent = agent.ok_or_else(|| {
+        refused("the agent is not one whose system-prompt channel is known".to_string())
+    })?;
+    let system_prompt =
+        snapshot.system_prompt_for(agent).map_err(|err| refused(format!("{err:#}")))?;
+    let prompt = match prompt {
+        Some(prompt) => Some(
+            snapshot
+                .compose_first_turn_for(agent, prompt)
+                .map_err(|err| refused(format!("{err:#}")))?,
+        ),
+        None => {
+            if snapshot
+                .first_turn_preamble_for(agent)
+                .map_err(|err| refused(format!("{err:#}")))?
+                .is_some()
+            {
+                return Err(refused(
+                    "the run has no first user turn to carry the session's instructions"
+                        .to_string(),
+                ));
+            }
+            None
+        }
+    };
+    Ok(DeliveredPrompt {
+        system_prompt,
+        prompt,
+    })
+}
+
+/// `plan` with the session's system text on the agent's own channel, in front
+/// of every other argument (the flags of `AgentSoftware::
+/// supports_{append,replace}_system_prompt`, as the Claude Code adapter passes
+/// them: `crates/ah-agents/src/claude.rs`).
+fn with_system_prompt(
+    mut plan: AgentArgPlan,
+    system_prompt: Option<&(String, bool)>,
+) -> AgentArgPlan {
+    if let Some((text, append)) = system_prompt {
+        let flag = if *append {
+            "--append-system-prompt"
+        } else {
+            "--system-prompt"
+        };
+        plan.args.splice(0..0, [flag.to_string(), text.clone()]);
+    }
+    plan
+}
+
 fn wrap_agent_command_with_prompt_stdin(
     binary: String,
     args: Vec<String>,
@@ -4706,7 +4823,13 @@ fn rest_session_event_kind_tag(event: &RestSessionEvent) -> u8 {
         | RestSessionEvent::ProxySilence(_)
         | RestSessionEvent::InvestigationVerdict(_)
         | RestSessionEvent::SessionAwaitingInputKind(_)
-        | RestSessionEvent::SessionActivityObservation(_) => EVENT_TAG_SESSION_INFO,
+        | RestSessionEvent::SessionActivityObservation(_)
+        | RestSessionEvent::SessionGitCommitAttributed(_)
+        | RestSessionEvent::SessionPullRequestAttributed(_)
+        | RestSessionEvent::SessionRepoInventorySample(_)
+        | RestSessionEvent::SessionGitCommitPatchId(_)
+        | RestSessionEvent::SessionDeepResearchCompleted(_)
+        | RestSessionEvent::AgentCacheReport(_) => EVENT_TAG_SESSION_INFO,
         RestSessionEvent::LlmTraffic(_) => EVENT_TAG_AGENT_MESSAGE,
         RestSessionEvent::LinkSpans(_) => EVENT_TAG_LINK_SPANS,
         RestSessionEvent::SubAgent(_) | RestSessionEvent::Delegation(_) => EVENT_TAG_SESSION_INFO,
@@ -5355,6 +5478,20 @@ impl LocalServices for InVmLocalServices {
         } else {
             resolve_agent_binary(request.agent)
         };
+        // Enabled-Practices EP2: the session's server-assembled prompt,
+        // verified and delivered unchanged before anything is prepared. An
+        // external ACP agent has no system-prompt channel (the snapshot rides
+        // its first user turn, as `ah acp client --prompt-snapshot` delivers
+        // it); the manager harness is never sent one.
+        let delivery_agent = if acp_agent_cmd.is_some() {
+            Some(AgentSoftware::Acp)
+        } else if manager_harness.is_some() {
+            None
+        } else {
+            agent_software_from_binary(&binary).or_else(|| request.agent.parse().ok())
+        };
+        let delivered =
+            deliver_prompt_snapshot(request.prompt_snapshot, delivery_agent, request.prompt)?;
         let vm_id = self.vm_id.clone().unwrap_or_else(|| "unknown-vm".to_string());
         // The session the request names, if any: the fallback id below names
         // no real session, so it is never bound as the agent's `AH_SESSION_ID`.
@@ -5871,7 +6008,7 @@ impl LocalServices for InVmLocalServices {
                 binary.clone(),
                 build_acp_client_arg_plan(
                     acp_agent_cmd,
-                    request.prompt,
+                    delivered.prompt.as_deref(),
                     request.model,
                     request.non_interactive,
                     request.fs_snapshots,
@@ -5882,7 +6019,7 @@ impl LocalServices for InVmLocalServices {
             let launch = manager_harness_launch(
                 nodejs,
                 &ah_core::task_executor::resolve_manager_harness_script(),
-                request.prompt,
+                delivered.prompt.as_deref(),
                 cwd_override.as_deref(),
                 request.credential_env,
                 std::env::var("AH_MANAGER_HARNESS_LLM_ENDPOINT").ok().as_deref(),
@@ -5890,11 +6027,14 @@ impl LocalServices for InVmLocalServices {
             env_vars.extend(launch.env);
             (launch.program.display().to_string(), launch.args)
         } else {
-            let agent_plan = build_agent_arg_plan(
-                &binary,
-                request.model,
-                request.prompt,
-                request.non_interactive,
+            let agent_plan = with_system_prompt(
+                build_agent_arg_plan(
+                    &binary,
+                    request.model,
+                    delivered.prompt.as_deref(),
+                    request.non_interactive,
+                ),
+                delivered.system_prompt.as_ref(),
             );
             if let Some(prompt) = agent_plan.stdin_prompt.as_deref() {
                 let prompt_dir = agent_plan.prompt_dir.ok_or_else(|| {
@@ -7130,6 +7270,7 @@ pub(crate) async fn spawn_session_mitm_proxy(
         event_tx: None,
         request_shield_runtime: None,
         response_rehydrator: None,
+        telemetry: None,
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
@@ -10511,6 +10652,155 @@ mod tests {
         );
     }
 
+    /// A prompt snapshot as the server records one (Enabled-Practices EP2):
+    /// the system text on `delivery`, and a task fragment.
+    fn ep2_snapshot(delivery: &str) -> String {
+        const SYSTEM: &str = "# EP2 base\n\nEP2-SYSTEM-TEXT";
+        serde_json::json!({
+            "format": ah_prompt_assembly::snapshot::PROMPT_SNAPSHOT_FORMAT,
+            "role": "implementation",
+            "tier": "lite",
+            "delivery": delivery,
+            "system_text": SYSTEM,
+            "system_sha256": ah_prompt_assembly::sha256_hex(SYSTEM),
+            "task_text": "EP2-TASK-FRAGMENT",
+            "base_reference": "ah-lib://AH-lite-system-prompt.md",
+            "role_reference": "ah-lib://roles/implementation/lite-prompt.md",
+        })
+        .to_string()
+    }
+
+    /// An executor delivers a server-assembled prompt as a local launcher's
+    /// `--prompt-snapshot` does: Claude Code gets the system text on its own
+    /// channel (`--append-system-prompt`, ahead of every other argument) and
+    /// the task fragment in front of its first user turn, which it reads from
+    /// standard input; an external ACP agent, which has no channel, gets the
+    /// system text and the task fragment in front of its first turn.
+    ///
+    /// @tag enabled-practices
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn execute_agent_delivers_the_prompt_snapshot_unchanged() {
+        let log_path = create_test_log("execute-agent-delivers-the-prompt-snapshot");
+        let snapshot = ep2_snapshot("append");
+
+        let claude = deliver_prompt_snapshot(
+            Some(&snapshot),
+            Some(AgentSoftware::Claude),
+            Some("Implement it."),
+        )
+        .unwrap_or_else(|err| panic!("delivery refused: {err:?}; log={}", log_path.display()));
+        let plan = with_system_prompt(
+            build_agent_arg_plan("claude", None, claude.prompt.as_deref(), true),
+            claude.system_prompt.as_ref(),
+        );
+        std::fs::write(
+            &log_path,
+            format!("claude={claude:?}\nargs={:?}\n", plan.args),
+        )
+        .expect("write the delivery test log");
+        assert_eq!(
+            &plan.args[..3],
+            [
+                "--append-system-prompt",
+                "# EP2 base\n\nEP2-SYSTEM-TEXT",
+                "--print"
+            ],
+            "log={}",
+            log_path.display()
+        );
+        assert_eq!(
+            plan.stdin_prompt.as_deref(),
+            Some("EP2-TASK-FRAGMENT\n\nImplement it."),
+            "log={}",
+            log_path.display()
+        );
+
+        let replace = deliver_prompt_snapshot(
+            Some(&ep2_snapshot("replace")),
+            Some(AgentSoftware::Claude),
+            Some("Implement it."),
+        )
+        .expect("a replace delivery");
+        assert_eq!(
+            replace.system_prompt,
+            Some(("# EP2 base\n\nEP2-SYSTEM-TEXT".to_string(), false))
+        );
+
+        let acp = deliver_prompt_snapshot(
+            Some(&snapshot),
+            Some(AgentSoftware::Acp),
+            Some("Implement it."),
+        )
+        .expect("an ACP delivery");
+        assert_eq!(acp.system_prompt, None, "log={}", log_path.display());
+        let args = build_acp_client_arg_plan(
+            "claude-agent-acp",
+            acp.prompt.as_deref(),
+            None,
+            true,
+            None,
+            Path::new("/home/agent"),
+        )
+        .expect("the ACP bridge argv");
+        let prompt_at = args.iter().position(|arg| arg == "--prompt").expect("--prompt");
+        assert_eq!(
+            args[prompt_at + 1],
+            "# EP2 base\n\nEP2-SYSTEM-TEXT\n\nEP2-TASK-FRAGMENT\n\nImplement it.",
+            "log={}",
+            log_path.display()
+        );
+
+        let none = deliver_prompt_snapshot(None, None, Some("Implement it."))
+            .expect("no snapshot is delivered as given");
+        assert_eq!(none.system_prompt, None);
+        assert_eq!(none.prompt.as_deref(), Some("Implement it."));
+    }
+
+    /// A snapshot the executor cannot verify or deliver refuses the run with
+    /// `prompt_snapshot_refused` rather than start the agent without its
+    /// instructions: a system text that does not match its hash, an agent
+    /// whose channel is unknown, and a run with no first user turn to carry
+    /// the task fragment.
+    ///
+    /// @tag enabled-practices
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn execute_agent_refuses_a_prompt_snapshot_it_cannot_deliver() {
+        let log_path = create_test_log("execute-agent-refuses-a-prompt-snapshot");
+        let snapshot = ep2_snapshot("append");
+        let tampered = snapshot.replace("EP2-SYSTEM-TEXT", "EP2-TAMPERED");
+        let cases = [
+            (
+                "tampered",
+                tampered.as_str(),
+                Some(AgentSoftware::Claude),
+                Some("go"),
+            ),
+            ("unknown agent", snapshot.as_str(), None, Some("go")),
+            (
+                "no first turn",
+                snapshot.as_str(),
+                Some(AgentSoftware::Claude),
+                None,
+            ),
+        ];
+        for (case, json, agent, prompt) in cases {
+            let error = deliver_prompt_snapshot(Some(json), agent, prompt)
+                .expect_err("an undeliverable snapshot is refused");
+            std::fs::write(&log_path, format!("{case}: {error:?}\n"))
+                .expect("write the refusal test log");
+            assert_eq!(
+                error.code,
+                ah_executor_control_proto::PROMPT_SNAPSHOT_REFUSED_CODE,
+                "{case}; log={}",
+                log_path.display()
+            );
+        }
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn build_agent_args_codex_disables_inner_sandbox() {
@@ -10633,6 +10923,7 @@ mod tests {
             credential_files: &[],
             credential_env: &[],
             output_files: &[],
+            prompt_snapshot: None,
         };
 
         let err = acp_agent_cmd_for_request(&request)
@@ -11192,6 +11483,7 @@ mod tests {
             credential_files: &[],
             credential_env: &[],
             output_files: &[],
+            prompt_snapshot: None,
         };
 
         let result = svc.execute_agent(req).await.expect("execute_agent should complete");
@@ -11272,6 +11564,7 @@ touch '{}'
                 credential_files: &[],
                 credential_env: &[],
                 output_files: &[],
+                prompt_snapshot: None,
             };
             let refused = svc.execute_agent(req).await.expect_err("an unserved cwd is refused");
             std::fs::write(
@@ -11344,6 +11637,7 @@ touch '{}'
             credential_files: &[],
             credential_env: &[],
             output_files: &[],
+            prompt_snapshot: None,
         };
         let refused = svc
             .execute_agent(req)
@@ -11413,6 +11707,7 @@ touch '{}'
             credential_files: &[],
             credential_env: &[],
             output_files: &[],
+            prompt_snapshot: None,
         };
         let svc = InVmLocalServices::new();
         let refused = {

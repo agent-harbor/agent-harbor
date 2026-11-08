@@ -78,6 +78,22 @@ function sessionIds(task: TaskResponse): string[] {
   return state.sessionIds.filter((value): value is string => typeof value === 'string');
 }
 
+/**
+ * The sessions the listed tasks show: each task's `sessionIds` (the server
+ * fills them in every task response, filtered to what the caller may see)
+ * and its active session. The dashboard lists every other session beside
+ * the tasks (`specs/WebUI-PRD.md`, "Sessions beside tasks").
+ */
+export function taskSessionIds(tasks: readonly TaskResponse[]): Set<string> {
+  const ids = new Set<string>();
+  for (const task of tasks) {
+    for (const id of sessionIds(task)) ids.add(id);
+    const active = asLoopStateRecord(task.loop_state).activeSessionId;
+    if (typeof active === 'string') ids.add(active);
+  }
+  return ids;
+}
+
 function shortId(id: string | undefined): string {
   if (!id) return 'none';
   return id.length <= 8 ? id : id.slice(0, 8);
@@ -159,11 +175,15 @@ export const TaskFeedTasksSection = (props: TaskFeedTasksSectionProps) => {
   return (
     <Show when={sortedTasks().length > 0}>
       <div class="mt-1">
+        {/* The reviewed design's grid: as many columns as fit at 320px each; a single
+            hero card takes the row. */}
         <ul
           role="list"
-          class={
-            size() === 'hero' ? 'grid grid-cols-1 gap-3' : 'grid grid-cols-1 lg:grid-cols-2 gap-3'
-          }
+          class="grid items-start gap-3"
+          style={{
+            'grid-template-columns':
+              size() === 'hero' ? '1fr' : 'repeat(auto-fill, minmax(320px, 1fr))',
+          }}
         >
           <For each={sortedTasks()}>
             {task => (

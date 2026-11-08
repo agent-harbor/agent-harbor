@@ -42,6 +42,10 @@ function writeTestLog(name: string, body: string): string {
 }
 
 vi.mock('@solidjs/router', () => ({
+  A: (props: { href: string; children: unknown }) => (
+    <a href={props.href}>{props.children as never}</a>
+  ),
+  useLocation: () => ({ pathname: '/tasks/x' }),
   useNavigate: () => navigateMock,
   useParams: () => ({ id: 'task-loop-1' }),
   // The sidebar's history query lives in `?q=`; these tests start without one.
@@ -221,9 +225,13 @@ vi.mock('../../../components/task-details/cards/SudoApprovalCard', () => ({
 }));
 
 import TaskDetailsPage from '../tasks/[id]';
+import { CENTER_VIEW_STORAGE_KEY, writeCenterViewPreference } from '~/viewmodel/center-view-vm';
 
 describe('TaskDetails durable activity timeline integration', () => {
   beforeEach(() => {
+    // These tests are about the Activity feed: the viewer chose it (a coding
+    // session otherwise opens on its terminal, specs/WebUI-PRD.md "View switch").
+    writeCenterViewPreference('activity');
     for (const fn of Object.values(apiClientMock)) {
       fn.mockReset();
     }
@@ -302,6 +310,7 @@ describe('TaskDetails durable activity timeline integration', () => {
 
   afterEach(() => {
     cleanup();
+    window.localStorage.removeItem(CENTER_VIEW_STORAGE_KEY);
   });
 
   it('hydrates the real activity feed from the focused session REST timeline', async () => {

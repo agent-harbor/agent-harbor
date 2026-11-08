@@ -130,6 +130,32 @@ refer to the canonical term and include the legacy name in parentheses.
   (three rows in the active task card).
 - **Notes**: This is **not** a full card; it is a summary line only.
 
+**Input Command**
+
+- **Definition**: A named command typed into an Agent Harbor input box (the
+  launcher, the WebUI composer, the TUI task entry, or another front-end) that
+  returns results or suggestions while the user is still typing, such as
+  `/search` (`/s`) and `/search-chats` (`/sc`). Built in or contributed by an
+  extension. See [Input-Commands.md](Input-Commands.md).
+- **Notes**: Not a workflow token (a `/` token expanded by the workflow system)
+  and not a prompt sigil's launch option; how the launcher separates them is an
+  open decision in Input-Commands.md.
+
+**Initiative**
+
+- **Definition**: A body of work that has a goal and version-control
+  coordinates where the work happens: a workspace branch, where a workspace may
+  span several repositories (typically managed with `repro workspace`, but not
+  necessarily). Most initiatives land their work in the workspace's agent
+  landing branch. An initiative may have one or more dedicated manager agents,
+  as the main manager agent decides ([Manager-Agent.md](Manager-Agent.md)), and
+  typically one or more milestones files whose milestones are completed through
+  Agent Harbor's implement and review loops ([Milestones-Files.md](Milestones-Files.md)).
+- **Notes**: Defined by the developer on 2026-11-04. A front-end shows the
+  active initiatives, each with its state and its progress (milestones completed
+  of milestones planned) and the sessions working on it. Not a single session,
+  and not a task: an initiative outlives its sessions.
+
 **Hero Card**
 
 - **Definition**: The active, currently-running Activity Card that can dock when scrolling.
@@ -195,7 +221,7 @@ refer to the canonical term and include the legacy name in parentheses.
 
 - **Definition**: A long-lived agent session whose accumulated context is its product, consulted by questions that are answered in short-lived forks. Either **accumulating** (context is the history of a feed, bounded by compaction) or **materialized** (a synthetic session that read one artifact plus an edit log, rebuilt periodically).
 - **Code**: Planned; declared by an Extension's `[[persistent_agents]]` part. No code yet.
-- **Notes**: See [Persistent-Agents.md](Persistent-Agents.md). Addressed by a **Session Alias**. Instances: **Fleet Manager**, **Spec Index Agent**, and ad-hoc oracles a fleet manager starts. The **Coordinator** was specified as one and is superseded.
+- **Notes**: See [Persistent-Agents.md](Persistent-Agents.md). Addressed by its **Session Handle**. Instances: **Fleet Manager**, **Spec Index Agent**, and ad-hoc oracles a fleet manager starts. The **Coordinator** was specified as one and is superseded.
 
 **Fleet Manager**
 
@@ -233,11 +259,11 @@ refer to the canonical term and include the legacy name in parentheses.
 - **Code**: Planned; `ah session prompt --btw`, or any prompt to a session started with `--prompt-mode fork`. Built on `crates/ah-core/src/session_forker.rs` or the agent's native fork.
 - **Notes**: Cheap only when its first request reproduces the parent's prompt-cache prefix; see [Prompt-Caching.md](3rd-Party-Agents/Prompt-Caching.md).
 
-**Session Alias**
+**Session Handle**
 
-- **Definition**: A workspace-unique name, written `@NAME`, that resolves to a session wherever a session ID is accepted, and that the server can re-point atomically to a replacement session.
-- **Code**: Planned; `ah session new --alias`. No code yet.
-- **Notes**: See [CLI/session.md](CLI/session.md#planned-changes-session-aliases-descriptions-and-questions). Distinct from the branch-derived session ID.
+- **Definition**: A session's name (a lowercase slug, unique among the live sessions of its scope) together with that scope: written `<qualifier>:<name>` in full (`nixos-ci-bare-002:webui-term-links@agent-upgrades`) and `@<name>` short. It resolves wherever a session ID is accepted and moves atomically to a replacement session. Formerly planned as the **Session Alias**.
+- **Code**: `ah session new --name`, `ah session rename`; `crates/ah-domain-types/src/session_handle.rs`.
+- **Notes**: See [Session-Handles.md](Session-Handles.md). Distinct from the session ID and from the free-text description.
 
 **Enabled Practice**
 
@@ -794,7 +820,8 @@ See [Organizations-and-Teams.md](Organizations-and-Teams.md) for the full model.
 
 - **Definition**: The per-user server process that runs tasks, sessions and
   the REST/SSE API. Started on demand (by the Background Process, the CLI or
-  the GUI) and idles out when unused.
+  the GUI) and idles out when unused (`daemon.idle-timeout-secs`), but not
+  while it keeps this machine enrolled in the user's fleet.
 - **Code**: `ah daemon serve`; `crates/ah-rest-server`.
 - **Notes**: Distinct from the Background Process; the two have separate login
   registrations so either can be disabled alone.

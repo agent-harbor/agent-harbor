@@ -38,12 +38,25 @@ fn install_broken_stdout_pipe_handler() {
         if message == Some(broken_stdout_message.as_str()) {
             terminate_for_broken_stdout();
         }
+        // A release build aborts after this hook, and the default hook writes
+        // only to stderr, which for a viewer may be a terminal that is gone:
+        // the panic is recorded in the log file first
+        // (`specs/Logging-Guidelines.md` § Panics).
+        ah_logging::record_panic(panic_info);
         default_hook(panic_info);
     }));
 }
 
+/// Windows has no broken-pipe convention to keep; the hook only records the
+/// panic in the log file (`specs/Logging-Guidelines.md` § Panics).
 #[cfg(not(unix))]
-fn install_broken_stdout_pipe_handler() {}
+fn install_broken_stdout_pipe_handler() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |panic_info| {
+        ah_logging::record_panic(panic_info);
+        default_hook(panic_info);
+    }));
+}
 
 fn is_broken_pipe_error(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
@@ -165,6 +178,9 @@ fn report_command_supervisor_exit(exit: &ah_proc_contain::command_supervisor::Ex
 /// the tree) it records the hook and returns.
 fn main() -> Result<()> {
     ah_plugin_host::reaper::main_if_requested();
+    // This process ends when a daemon it runs returns: its shutdown watchdog
+    // covers the runtime teardown too.
+    ah_cli::daemon::this_process_exits_after_the_daemon();
     #[cfg(unix)]
     let report_store = std::env::args_os()
         .nth(1)
@@ -373,17 +389,45 @@ async fn run() -> Result<()> {
     // Load configuration from all sources (system, user, repo, repo-user, env, CLI)
     // Convert CLI arguments to JSON overrides following TOML naming conventions
     let cli_overrides = cli.to_json_overrides();
-    let config_result = config::load_config(
+    let mut config_result = match config::load_config(
         cli.repo.as_deref(),
         cli.config.as_deref(),
         Some(&cli_overrides),
-    )?;
+    ) {
+        Ok(config_result) => config_result,
+        // The startup service's gate reads `daemon.autostart` out of this very
+        // configuration. When it cannot be loaded the setting is unknown, and
+        // the safe reading is "off": exit 0 with the reason, rather than fail
+        // and have the supervisor restart the service forever on a file only
+        // the user can fix (CLI/server.md § `ah server start`).
+        Err(error) if matches!(&cli.command, Some(Commands::Server(args)) if args.is_startup_service()) =>
+        {
+            use std::io::Write as _;
+            let _ = writeln!(
+                std::io::stderr(),
+                "{}",
+                ah_cli::server::startup_service_unreadable_config_message(&error)
+            );
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
 
     // The configured `fs-snapshots` value (files, `AH_FS_SNAPSHOTS`, the global
     // flag) is one of the two opt-ins to continuous snapshots; launches and
-    // `ah agent fs snapshot` read it from here.
+    // `ah agent fs snapshot` read it from here. Not the merged value: the flags
+    // layer carries every launcher's propagated `--fs-snapshots auto` default,
+    // which would mask the configuration
+    // (`continuous_snapshots::opt_in_selector_from_layers`).
     ah_cli::continuous_snapshots::set_configured_fs_snapshots(
-        config_result.config.fs_snapshots().provider.clone(),
+        ah_cli::continuous_snapshots::opt_in_selector_from_layers(
+            config_result
+                .provenance
+                .changes
+                .get("fs-snapshots")
+                .map(Vec::as_slice)
+                .unwrap_or_default(),
+        ),
     );
 
     // Resolve the effective static-syscall-interception method (CLI > env >
@@ -455,6 +499,8 @@ async fn run() -> Result<()> {
                 | AgentCommands::NotificationHook(_)
                 // So does the turn-boundary hook (M6).
                 | AgentCommands::TurnBoundary(_)
+                // And the status line, whose stdout Claude Code draws.
+                | AgentCommands::StatusLine(_)
         ),
         // ACP client (bridges to external agent) logs to file
         Some(Commands::Acp(ref args))
@@ -566,6 +612,35 @@ async fn run() -> Result<()> {
                 config.tui().clone(),
             )
             .await
+        }
+    }
+
+    // First-use onboarding. An interactive `ah`, `ah tui` or `ah webui` on a
+    // machine without a completed onboarding record runs the wizard first, then
+    // continues into the requested UI on the reloaded configuration
+    // (specs/User-Onboarding.md, Automatic CLI Trigger).
+    {
+        use std::io::IsTerminal;
+        let interactive_terminal =
+            std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let skip_env = std::env::var("AH_SKIP_ONBOARDING").ok();
+        if should_auto_run_onboarding(
+            &cli,
+            ah_core::onboard::is_onboarding_completed(),
+            interactive_terminal,
+            skip_env.as_deref(),
+        ) {
+            ah_cli::onboard::OnboardArgs.run(&config_result).await?;
+            // A wizard the user cancelled records nothing. Exit here rather than
+            // open a UI on a machine that was never set up.
+            if !ah_core::onboard::is_onboarding_completed() {
+                return Ok(());
+            }
+            config_result = config::load_config(
+                cli.repo.as_deref(),
+                cli.config.as_deref(),
+                Some(&cli_overrides),
+            )?;
         }
     }
 
@@ -836,6 +911,7 @@ async fn run() -> Result<()> {
             AgentCommands::Monitor(ref args) => args.clone().run().await,
             AgentCommands::NotificationHook(ref args) => args.clone().run().await,
             AgentCommands::TurnBoundary(ref args) => args.clone().run().await,
+            AgentCommands::StatusLine(ref args) => args.clone().run().await,
             AgentCommands::Issue { ref subcommand } => match subcommand {
                 ah_cli::agent::issue::IssueCommands::Confirmed(args) => args.clone().run().await,
                 ah_cli::agent::issue::IssueCommands::Withdrawn(args) => args.clone().run().await,
@@ -935,6 +1011,7 @@ async fn run() -> Result<()> {
         Some(Commands::BrowserProfiles(args)) => args.run().await,
         Some(Commands::Browser(args)) => args.run(cli.json).await,
         Some(Commands::Daemon(args)) => args.run(&config_result, cli.json).await,
+        Some(Commands::Upgrade(args)) => args.run(&config_result, cli.json).await,
         Some(Commands::Webui(args)) => args.run().await,
         Some(Commands::Audit(args)) => args.run(cli.json).await,
         Some(Commands::BreakageReports(args)) => args.run(&config_result, cli.json).await,
@@ -1005,6 +1082,10 @@ async fn run() -> Result<()> {
                 cli.config.as_deref(),
             )
             .await
+        }
+        Some(Commands::Inbox { subcommand }) => {
+            ah_cli::inbox_cmd::handle_inbox_command(subcommand, &config_result.config, cli.json)
+                .await
         }
         Some(Commands::SessionFile(args)) => args.run(cli.json).await,
         Some(Commands::System { subcommand }) => subcommand.run().await,
@@ -1205,8 +1286,116 @@ async fn run() -> Result<()> {
     }
 }
 
+/// Whether this invocation runs the first-use onboarding wizard before its UI
+/// (specs/User-Onboarding.md, Automatic CLI Trigger).
+///
+/// Only the user-facing entrypoints qualify: bare `ah` (the configured `tui` or
+/// `webui`), `ah tui` and `ah webui`. Every other subcommand keeps its own
+/// behaviour, and that includes the subcommands of `ah tui`: `ah tui dashboard`
+/// and `ah tui acp-client` are what Agent Harbor itself runs inside multiplexer
+/// panes (an agent launch spawns `ah tui acp-client`), so on a machine that was
+/// never onboarded a wizard there would stand in front of the agent the user
+/// started. So does any run a script or harness drives: `--non-interactive`,
+/// `--json`, non-terminal stdio, or `AH_SKIP_ONBOARDING` set to `1` or `true`.
+fn should_auto_run_onboarding(
+    cli: &Cli,
+    onboarding_completed: bool,
+    interactive_terminal: bool,
+    skip_env: Option<&str>,
+) -> bool {
+    let entrypoint = match &cli.command {
+        None | Some(Commands::Webui(_)) => true,
+        Some(Commands::Tui(args)) => args.subcommand.is_none(),
+        Some(_) => false,
+    };
+    let skipped = skip_env
+        .map(str::trim)
+        .is_some_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
+    entrypoint
+        && !onboarding_completed
+        && interactive_terminal
+        && !cli.non_interactive
+        && !cli.json
+        && !skipped
+}
+
 #[cfg(test)]
 mod tests {
+    /// First-use onboarding runs only for the interactive UI entrypoints, and
+    /// only while onboarding is not recorded as complete. The argv goes through
+    /// the real `Cli` grammar, so the global flags and subcommand names are the
+    /// ones a user types. No mock: the decision reads the parsed command line.
+    #[test]
+    fn test_first_use_auto_triggers_onboarding_only_for_interactive_ui_entrypoints() {
+        use ah_cli::Cli;
+        use clap::Parser;
+
+        let parse = |argv: &[&str]| {
+            Cli::try_parse_from(argv).unwrap_or_else(|e| panic!("{argv:?} did not parse: {e}"))
+        };
+        let trigger = |argv: &[&str], completed: bool, tty: bool, skip: Option<&str>| {
+            super::should_auto_run_onboarding(&parse(argv), completed, tty, skip)
+        };
+
+        let entrypoints: [&[&str]; 3] = [&["ah"], &["ah", "tui"], &["ah", "webui"]];
+        for argv in entrypoints {
+            assert!(
+                trigger(argv, false, true, None),
+                "{argv:?} should run onboarding"
+            );
+        }
+
+        assert!(
+            !trigger(&["ah"], true, true, None),
+            "completed onboarding is not repeated"
+        );
+        assert!(
+            !trigger(&["ah", "tui"], false, false, None),
+            "non-TTY never prompts"
+        );
+        assert!(
+            !trigger(&["ah"], false, true, Some("1")),
+            "AH_SKIP_ONBOARDING=1 skips"
+        );
+        assert!(
+            !trigger(&["ah", "webui"], false, true, Some("true")),
+            "AH_SKIP_ONBOARDING=true skips"
+        );
+        assert!(
+            trigger(&["ah"], false, true, Some("0")),
+            "AH_SKIP_ONBOARDING=0 is not a skip"
+        );
+
+        // The automation flags bypass the trigger on either side of the subcommand.
+        let automation: [&[&str]; 4] = [
+            &["ah", "--non-interactive"],
+            &["ah", "--json"],
+            &["ah", "tui", "--non-interactive"],
+            &["ah", "--json", "webui"],
+        ];
+        for argv in automation {
+            assert!(
+                !trigger(argv, false, true, None),
+                "{argv:?} must not prompt"
+            );
+        }
+
+        // Other subcommands never trigger the wizard, interactive or not. That
+        // includes the `ah tui` subcommands Agent Harbor runs in its own panes.
+        let subcommands: [&[&str]; 4] = [
+            &["ah", "onboard"],
+            &["ah", "health"],
+            &["ah", "tui", "dashboard"],
+            &["ah", "tui", "acp-client", "--acp-agent-cmd", "codex-acp"],
+        ];
+        for argv in subcommands {
+            assert!(
+                !trigger(argv, false, true, None),
+                "{argv:?} must not auto-run onboarding"
+            );
+        }
+    }
+
     #[cfg(windows)]
     fn log_directory() -> std::path::PathBuf {
         let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

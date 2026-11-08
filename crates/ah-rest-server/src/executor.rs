@@ -995,6 +995,12 @@ fn session_event_kind(event: &SessionEvent) -> &'static str {
         SessionEvent::InvestigationVerdict(_) => "investigation_verdict",
         SessionEvent::SessionActivityObservation(_) => "session_activity_observation",
         SessionEvent::SessionAwaitingInputKind(_) => "session_awaiting_input_kind",
+        SessionEvent::SessionGitCommitAttributed(_) => "session_git_commit_attributed",
+        SessionEvent::SessionPullRequestAttributed(_) => "session_pull_request_attributed",
+        SessionEvent::SessionRepoInventorySample(_) => "session_repo_inventory_sample",
+        SessionEvent::SessionDeepResearchCompleted(_) => "session_deep_research_completed",
+        SessionEvent::SessionGitCommitPatchId(_) => "session_git_commit_patch_id",
+        SessionEvent::AgentCacheReport(_) => "agent_cache_report",
     }
 }
 
@@ -2298,6 +2304,45 @@ impl TaskExecutor {
     ) -> Self {
         self.session_capabilities = Some(capabilities);
         self
+    }
+
+    /// The W3C trace context environment (`AH_TRACEPARENT`) for a session
+    /// launch (OpenTelemetry export, milestone M1).
+    ///
+    /// The campaign is the root of the session's spawn DAG, found by following
+    /// each session's first parent. Its trace id and the session's span id are
+    /// **derived** from those ids ([`ah_otel::SessionTraceIds::derive`]), so a
+    /// sub-session spawned later and a relaunch after a daemon restart land in
+    /// the same trace without the id being stored. A parent that cannot be
+    /// read ends the walk at the last known ancestor (the trace then starts
+    /// there, which is still one connected tree for everything below it).
+    /// `specs/OpenTelemetry-Observability-Export.md` § "W3C Trace Context
+    /// Propagation Across Process Boundaries".
+    async fn session_trace_env(
+        &self,
+        session_id: &str,
+        parent_session_ids: &[String],
+    ) -> Vec<(String, String)> {
+        /// Bound on the ancestor walk: spawn DAGs are shallow, and a corrupt
+        /// parent chain must not stall a launch.
+        const MAX_DEPTH: usize = 64;
+        let mut root = session_id.to_string();
+        let mut parents = parent_session_ids.to_vec();
+        let mut seen = std::collections::HashSet::from([root.clone()]);
+        for _ in 0..MAX_DEPTH {
+            let Some(parent) = parents.first().cloned() else {
+                break;
+            };
+            if !seen.insert(parent.clone()) {
+                break;
+            }
+            root = parent.clone();
+            match self.session_store.get_session(&parent).await {
+                Ok(Some(found)) => parents = found.session.parent_session_ids.clone(),
+                _ => break,
+            }
+        }
+        ah_otel::SessionTraceIds::derive(&root, session_id).session.env_pairs()
     }
 
     /// The session capability environment for `session_id`, appended after
@@ -3705,6 +3750,19 @@ impl TaskExecutor {
         }
     }
 
+    /// How many sessions this executor launched whose agent process is still
+    /// running. An owner that has finished (or panicked) stays registered
+    /// until the completion sweep or an explicit stop claims it, so being
+    /// registered is not enough; its task must not have finished.
+    pub async fn running_session_count(&self) -> usize {
+        self.running_tasks
+            .read()
+            .await
+            .values()
+            .filter(|handle| !handle.is_finished())
+            .count()
+    }
+
     /// Pause a running task through the runtime controller boundary.
     pub async fn pause_task(&self, session_id: &str) -> anyhow::Result<()> {
         pause_session_core(
@@ -3848,6 +3906,9 @@ impl TaskExecutor {
 
         let mut env_vars = self.agent_env_overrides.clone();
         apply_resume_launch_env(&mut env_vars, launch_config);
+        // A relaunch resumes the session's trace (see `session_trace_env`).
+        env_vars
+            .extend(self.session_trace_env(session_id, &session.session.parent_session_ids).await);
         env_vars.push(("AH_TASK_MANAGER_DIRECT_SOCKET".to_string(), "1".to_string()));
 
         let envelope = envelope_launch(launch_context.plan.as_ref(), &agent_type, &mut env_vars);
@@ -3950,7 +4011,7 @@ impl TaskExecutor {
             .org_id
             .clone()
             .unwrap_or_else(|| ah_local_db::DEFAULT_TENANT_ID.to_string());
-        if let Some(recorded) = ah_local_db::PromptSnapshotStore::new(self.db.pool())
+        if let Some(recorded) = ah_local_db::PromptSnapshotStore::for_database(&self.db)
             .get(&org_id, session_id)
             .await?
         {
@@ -3958,14 +4019,12 @@ impl TaskExecutor {
                 .with_context(|| {
                     format!("refusing to relaunch session {session_id}: its prompt snapshot")
                 })?;
-            if agent_type != "acp" {
-                let path = crate::session_prompt::write_snapshot_file(
-                    &rest_child_socket_dir(session_id),
-                    &snapshot,
-                )?;
-                extra_cli_args.push("--prompt-snapshot".to_string());
-                extra_cli_args.push(path.to_string_lossy().into_owned());
-            }
+            let path = crate::session_prompt::write_snapshot_file(
+                &rest_child_socket_dir(session_id),
+                &snapshot,
+            )?;
+            extra_cli_args.push("--prompt-snapshot".to_string());
+            extra_cli_args.push(path.to_string_lossy().into_owned());
         }
         extra_cli_args.extend(resumed_agent_cli_args(launch_config));
         Ok(ResumedLaunchInputs {
@@ -4274,6 +4333,15 @@ impl TaskExecutor {
         session_id: &str,
     ) -> crate::task_socket::TerminalSubscription {
         self.task_socket_hub.subscribe_from_floor(session_id).await
+    }
+
+    /// [`Self::subscribe_pty_from_floor`] with the hub's screen snapshot
+    /// ([`crate::task_socket::TaskSocketHub::subscribe_screen`]).
+    pub async fn subscribe_pty_screen(
+        &self,
+        session_id: &str,
+    ) -> crate::task_socket::ScreenSubscription {
+        self.task_socket_hub.subscribe_screen(session_id).await
     }
 
     /// Start the task executor
@@ -5519,6 +5587,12 @@ impl TaskExecutor {
         // Reporting is a resolved launch fact, even when this SDK session's
         // ledger lives on a different host from its launcher. Scope the
         // snapshot to this id so a nested launch cannot inherit it as its own.
+        // OpenTelemetry (M1): the session's trace context, handed to the
+        // recorder and, through it, to the proxy.
+        env_vars.extend(
+            self.session_trace_env(session_id, &internal_session.session.parent_session_ids)
+                .await,
+        );
         env_vars.push((
             "AH_LAUNCH_REPORTING_CONTEXT".into(),
             serde_json::json!({
@@ -5704,9 +5778,11 @@ impl TaskExecutor {
         );
 
         // The assembled prompt travels to the launcher as a file, delivered
-        // verbatim (`--prompt-snapshot`). `ah acp client` launches an external
-        // ACP agent and takes no launcher flags of this kind.
-        if let Some(snapshot) = prompt_snapshot.as_ref().filter(|_| agent_type != "acp") {
+        // verbatim (`--prompt-snapshot`). Every launcher takes it, `ah acp
+        // client` included: an external ACP agent has no system-prompt
+        // channel, so the launcher puts the system text in front of the first
+        // user turn (the `assembly` delivery the snapshot records for it).
+        if let Some(snapshot) = prompt_snapshot.as_ref() {
             let path = crate::session_prompt::write_snapshot_file(&child_socket_dir, snapshot)?;
             extra_cli_args.push("--prompt-snapshot".to_string());
             extra_cli_args.push(path.to_string_lossy().into_owned());
@@ -8300,6 +8376,7 @@ impl TaskExecutor {
                             | Ok(ExpectedEventRequest::RateLimitAbsorbed(_))
                             | Ok(ExpectedEventRequest::LlmTraffic(_))
                             | Ok(ExpectedEventRequest::ProxySilence(_))
+                            | Ok(ExpectedEventRequest::TrafficSourceRecords(_))
                             | Ok(ExpectedEventRequest::Shielding(_)) => {
                                 // Sub-agent boundary, LLM API call, tool-result,
                                 // agent-question, and secret-shielding notifications are
@@ -8905,6 +8982,7 @@ fn task_manager_message_debug_name(msg: &TaskManagerMessage) -> &'static str {
         TaskManagerMessage::PromptSubscriberReady(_) => "PromptSubscriberReady",
         TaskManagerMessage::TerminalStatusPublished(_) => "TerminalStatusPublished",
         TaskManagerMessage::ProducerDrained(_) => "ProducerDrained",
+        TaskManagerMessage::ScreenBacklogRequest(_) => "ScreenBacklogRequest",
         TaskManagerMessage::RegisterRecorderControl(_) => "RegisterRecorderControl",
         TaskManagerMessage::RecorderControlVerdict(_) => "RecorderControlVerdict",
     }
@@ -9849,6 +9927,11 @@ async fn handle_recorder_connection(
             }
             Ok(TaskManagerMessage::RecorderControlVerdict(_)) => {
                 debug!(session = %session_id, "Received a recorder-control verdict on REST executor socket; ignoring");
+            }
+            Ok(TaskManagerMessage::ScreenBacklogRequest(_)) => {
+                // A viewer's request, read by the recorder's session socket. The
+                // executor socket never serves followers.
+                debug!(session = %session_id, "Received a screen-backlog request on REST executor socket; ignoring");
             }
             Ok(TaskManagerMessage::ProducerDrained(version)) => {
                 // The portable publication barrier. Treat it exactly like the

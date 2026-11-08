@@ -13,7 +13,8 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::ffi::{CStr, CString};
 
-// External reference to the global environment pointer
+// External reference to the global environment pointer (macOS reads a NULL
+// `envp` as it; see `source_entries`)
 // https://pubs.opengroup.org/onlinepubs/9699919799/functions/environ.html
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 extern "C" {
@@ -36,6 +37,14 @@ struct PropagationNode {
 ///
 /// This registry is shared across all libraries via the canonical_symbol mechanism,
 /// ensuring all libraries see the same list.
+///
+/// `lock` serialises the writers (registration, in each library's
+/// constructor). Readers walk the list without it: the exec and spawn
+/// propagation hooks read it in children forked from multithreaded processes,
+/// where a lock another thread held at the fork is never released, so a
+/// reader taking it could wait forever. The list only grows, at its head, and
+/// a node is fully written before it is published there (see
+/// [`registry_head`]), so a reader sees a consistent prefix.
 #[repr(C)]
 struct PropagationRegistry {
     lock: libc::pthread_mutex_t,
@@ -59,7 +68,13 @@ static mut __STACKABLE_PROPAGATION_REGISTRY: PropagationRegistry = PropagationRe
 ///
 /// Each library that links stackable-hooks gets its own static instance of this node.
 /// It's registered in the global registry during library initialization.
-#[no_mangle]
+///
+/// It is deliberately **not** exported (`#[no_mangle]`): an exported node is
+/// interposed like any other exported symbol, so a second copy of the library
+/// (a shim preloaded on top of another copy of itself) registered the first
+/// copy's node again, linking it to itself, and every walk of the registry
+/// looped forever (each `execve` then grew the process until the host ran out
+/// of memory). The registry itself stays exported: it is meant to be shared.
 static mut __STACKABLE_PROPAGATION_NODE: PropagationNode = PropagationNode {
     next: std::ptr::null_mut(),
     library_path: std::ptr::null(),
@@ -81,7 +96,7 @@ const INJECT_VAR_NAME: &str = "DYLD_INSERT_LIBRARIES";
 /// Returns a pointer to the shared registry. The caller must not hold the registry
 /// lock when calling functions that might recursively acquire it.
 #[cfg(any(target_os = "macos", target_os = "ios"))]
-unsafe fn lookup_propagation_registry() -> *mut PropagationRegistry {
+unsafe fn resolve_propagation_registry() -> *mut PropagationRegistry {
     crate::dyld_insert_libraries::canonical_symbol(
         "__STACKABLE_PROPAGATION_REGISTRY\0",
         core::ptr::addr_of_mut!(__STACKABLE_PROPAGATION_REGISTRY),
@@ -96,7 +111,7 @@ unsafe fn lookup_propagation_registry() -> *mut PropagationRegistry {
 ///
 /// Returns a pointer to the shared registry.
 #[cfg(target_env = "gnu")]
-unsafe fn lookup_propagation_registry() -> *mut PropagationRegistry {
+unsafe fn resolve_propagation_registry() -> *mut PropagationRegistry {
     let ptr = libc::dlsym(
         libc::RTLD_DEFAULT,
         c"__STACKABLE_PROPAGATION_REGISTRY".as_ptr(),
@@ -108,53 +123,61 @@ unsafe fn lookup_propagation_registry() -> *mut PropagationRegistry {
     }
 }
 
-/// The shared registry, looked up once when this library loads.
-///
-/// Exec hooks read it from here: they run in the child of a `vfork`, and of a
-/// `fork` from a multithreaded process, where neither `dlsym` (the loader's
-/// lock) nor an allocation is safe (`specs/Command-Execution-Tracing.md` § 8,
-/// "the rebuild allocates nothing").
-static CACHED_REGISTRY: AtomicPtr<PropagationRegistry> = AtomicPtr::new(std::ptr::null_mut());
+/// The registry this library uses, resolved once (by the constructor that
+/// registers this library) and then read without a symbol lookup, so the
+/// propagation hooks neither allocate a name nor enter the dynamic loader on
+/// every exec.
+static REGISTRY: AtomicPtr<PropagationRegistry> = AtomicPtr::new(std::ptr::null_mut());
 
-/// The shared registry: the cached pointer, or a lookup made before this
-/// library's constructor ran.
-unsafe fn get_propagation_registry() -> *mut PropagationRegistry {
-    let cached = CACHED_REGISTRY.load(Ordering::Acquire);
-    if !cached.is_null() {
-        return cached;
-    }
-    let found = lookup_propagation_registry();
-    CACHED_REGISTRY.store(found, Ordering::Release);
-    found
-}
-
-/// The registry's list head as an atomic.
+/// The shared registry (see [`REGISTRY`]).
 ///
 /// # Safety
 ///
-/// `registry` must be the live shared registry.
-unsafe fn head_of<'a>(registry: *mut PropagationRegistry) -> &'a AtomicPtr<PropagationNode> {
-    // SAFETY: `head` is a pointer-sized, pointer-aligned field, which is the
-    // layout `AtomicPtr` has; every access to it goes through this view.
-    &*(core::ptr::addr_of!((*registry).head) as *const AtomicPtr<PropagationNode>)
+/// As [`resolve_propagation_registry`].
+unsafe fn get_propagation_registry() -> *mut PropagationRegistry {
+    let cached = REGISTRY.load(Ordering::Acquire);
+    if !cached.is_null() {
+        return cached;
+    }
+    let resolved = resolve_propagation_registry();
+    REGISTRY.store(resolved, Ordering::Release);
+    resolved
 }
 
-/// The registry's list head, read without its lock.
+/// The registry's `head`, viewed as the atomic it is used as: published by
+/// writers with release ordering after the node is complete, read with
+/// acquire ordering. `AtomicPtr<T>` has the size and alignment of `*mut T`,
+/// so the shared `#[repr(C)]` layout is unchanged for other loaded copies.
 ///
-/// Nodes are only ever added, at the front, each fully written before it is
-/// published with a release store ([`publish_node`]), and never removed, so
-/// an acquire load sees a complete list. Readers take no lock because a
-/// `fork` while another thread held it would leave the child's exec hooks
-/// waiting on it forever.
-unsafe fn registry_head(registry: *mut PropagationRegistry) -> *mut PropagationNode {
-    head_of(registry).load(Ordering::Acquire)
+/// # Safety
+///
+/// `registry` must point to a live registry.
+unsafe fn registry_head<'a>(registry: *mut PropagationRegistry) -> &'a AtomicPtr<PropagationNode> {
+    &*(core::ptr::addr_of_mut!((*registry).head) as *const AtomicPtr<PropagationNode>)
 }
 
-/// Publish `node` at the front of the registry's list. Call with the
-/// registry's lock held: it orders concurrent writers (readers need none).
-unsafe fn publish_node(registry: *mut PropagationRegistry, node: *mut PropagationNode) {
-    (*node).next = registry_head(registry);
-    head_of(registry).store(node, Ordering::Release);
+/// The most nodes a walk of the registry visits: far more libraries than any
+/// process preloads. Two older copies (which still export their node) loaded
+/// together can link the registry into a loop; this bound keeps this copy's
+/// walks finite, though the older copies' own walks still loop.
+const MAX_REGISTRY_NODES: usize = 64;
+
+/// Whether `node` is already linked into `registry` (the caller holds its
+/// lock).
+unsafe fn registry_contains(
+    registry: *mut PropagationRegistry,
+    node: *mut PropagationNode,
+) -> bool {
+    let mut current = registry_head(registry).load(Ordering::Acquire);
+    let mut visited = 0;
+    while !current.is_null() && visited < MAX_REGISTRY_NODES {
+        if current == node {
+            return true;
+        }
+        visited += 1;
+        current = (*current).next;
+    }
+    false
 }
 
 /// Register this library's propagation node in the global registry.
@@ -180,7 +203,13 @@ unsafe fn register_propagation_node() {
             return;
         }
 
-        publish_node(registry, node_ptr);
+        // Add to front of list. The check is defensive: no other copy can
+        // name this node now that it is private.
+        if !registry_contains(registry, node_ptr) {
+            let head = registry_head(registry);
+            (*node_ptr).next = head.load(Ordering::Acquire);
+            head.store(node_ptr, Ordering::Release);
+        }
 
         libc::pthread_mutex_unlock(&mut (*registry).lock as *mut _);
     }
@@ -208,13 +237,40 @@ pub fn disable_auto_propagation() {
     }
 }
 
+/// Whether two injection entries name the same file: the same device and
+/// inode, read with `stat(2)` through stack buffers, so nothing is allocated
+/// (the rebuild runs in `vfork` children). A path that cannot be read names
+/// nothing.
+fn same_file(entry: &[u8], library: &[u8]) -> bool {
+    fn identity(path: &[u8]) -> Option<(libc::dev_t, libc::ino_t)> {
+        let mut buffer = [0u8; libc::PATH_MAX as usize];
+        if path.is_empty() || path.len() >= buffer.len() || path.contains(&0) {
+            return None;
+        }
+        buffer[..path.len()].copy_from_slice(path);
+        let mut status = MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: a NUL-terminated path in `buffer`, and room for the result.
+        if unsafe { libc::stat(buffer.as_ptr().cast(), status.as_mut_ptr()) } != 0 {
+            return None;
+        }
+        // SAFETY: stat succeeded and filled it.
+        let status = unsafe { status.assume_init() };
+        Some((status.st_dev, status.st_ino))
+    }
+    matches!((identity(entry), identity(library)), (Some(a), Some(b)) if a == b)
+}
+
 /// Get every stackable-hooks library registered in this process, regardless of
 /// whether it opted into propagation.
 fn get_registered_libraries() -> Vec<Vec<u8>> {
     unsafe {
+        // No lock: see `PropagationRegistry`.
+        let registry = get_propagation_registry();
         let mut paths = Vec::new();
-        let mut current = registry_head(get_propagation_registry());
-        while !current.is_null() {
+        let mut current = registry_head(registry).load(Ordering::Acquire);
+        let mut visited = 0;
+        while !current.is_null() && visited < MAX_REGISTRY_NODES {
+            visited += 1;
             if !(*current).library_path.is_null() {
                 let path = CStr::from_ptr((*current).library_path);
                 push_library_path_variants(&mut paths, path.to_bytes());
@@ -331,10 +387,19 @@ fn libraries_to_propagate(buffer: &mut [u8]) -> Option<usize> {
     let separator = if cfg!(unix) { b':' } else { b';' };
     let mut used = 0;
     unsafe {
-        let mut current = registry_head(get_propagation_registry());
-        while !current.is_null() {
+        // No lock: see `PropagationRegistry`.
+        let mut current = registry_head(get_propagation_registry()).load(Ordering::Acquire);
+        let mut visited = 0;
+        while !current.is_null() && visited < MAX_REGISTRY_NODES {
+            visited += 1;
             if (*current).enabled.load(Ordering::Acquire) && !(*current).library_path.is_null() {
                 let path = CStr::from_ptr((*current).library_path).to_bytes();
+                // A library named twice (two copies registering one path)
+                // is listed once.
+                if buffer[..used].split(|byte| *byte == separator).any(|listed| listed == path) {
+                    current = (*current).next;
+                    continue;
+                }
                 let needed = path.len() + usize::from(used > 0);
                 if used + needed <= buffer.len() {
                     if used > 0 {
@@ -363,8 +428,11 @@ pub fn rebuild_required() -> bool {
     if !crate::latched_env::armed() {
         return false;
     }
-    let mut current = unsafe { registry_head(get_propagation_registry()) };
-    while !current.is_null() {
+    // No lock: see `PropagationRegistry`.
+    let mut current = unsafe { registry_head(get_propagation_registry()) }.load(Ordering::Acquire);
+    let mut visited = 0;
+    while !current.is_null() && visited < MAX_REGISTRY_NODES {
+        visited += 1;
         // SAFETY: a published node stays valid for the life of the process.
         unsafe {
             if (*current).enabled.load(Ordering::Acquire) {
@@ -426,6 +494,7 @@ pub unsafe fn modify_envp_with_injection(envp: *const *mut libc::c_char) -> *mut
             separator: if cfg!(unix) { b':' } else { b';' },
             libraries: Some(&buffer[..len]),
             inject_replacement: None,
+            same_library: same_file,
         }
         .build(),
         None => strip_from(source),
@@ -467,6 +536,7 @@ unsafe fn strip_from(source: &[*const libc::c_char]) -> *mut *mut libc::c_char {
         separator: if cfg!(unix) { b':' } else { b';' },
         libraries: None,
         inject_replacement: Some(replacement.as_ref().map(|entry| entry.as_bytes())),
+        same_library: same_file,
     }
     .build()
 }
@@ -581,6 +651,84 @@ mod tests {
         enable_auto_propagation();
         disable_auto_propagation();
         // Can't easily test the atomic bool from outside, but at least it doesn't crash
+    }
+
+    /// The merged injection value for `existing` and `libs`, with
+    /// `/alias/shim.so` standing for another path to `/lib/shim.so`.
+    fn merged(existing: Option<&str>, libs: &[&str]) -> String {
+        let libraries = libs.join(":");
+        let mut parts: [&[u8]; 16] = [&[]; 16];
+        let used = crate::latched_env::merge_injection_parts(
+            existing.map(str::as_bytes),
+            libraries.as_bytes(),
+            b":",
+            |entry, lib| entry == b"/alias/shim.so" && lib == b"/lib/shim.so",
+            &mut parts,
+        );
+        String::from_utf8(parts[..used].concat()).unwrap()
+    }
+
+    /// A child keeps every library its parent preloaded, in its order, and
+    /// the propagated library is added after them
+    /// (specs/Command-Execution-Tracing.md § "Runtime Modes").
+    #[test]
+    fn propagation_appends_to_the_callers_preloads() {
+        assert_eq!(
+            merged(Some("/lib/x.so"), &["/lib/shim.so"]),
+            "/lib/x.so:/lib/shim.so"
+        );
+        assert_eq!(
+            merged(Some("/lib/x.so:/lib/y.so"), &["/lib/shim.so"]),
+            "/lib/x.so:/lib/y.so:/lib/shim.so"
+        );
+        assert_eq!(
+            merged(Some("/lib/x.so"), &["/lib/shim.so", "/lib/other.so"]),
+            "/lib/x.so:/lib/shim.so:/lib/other.so"
+        );
+        assert_eq!(
+            merged(Some("/lib/x.so:"), &["/lib/shim.so"]),
+            "/lib/x.so:/lib/shim.so"
+        );
+    }
+
+    /// A library the caller already preloads keeps its place and is not
+    /// named twice, whichever path the caller named it by.
+    #[test]
+    fn propagation_keeps_a_library_already_named_where_it_is() {
+        for value in [
+            "/lib/shim.so",
+            "/lib/shim.so:/lib/x.so",
+            "/lib/x.so:/lib/shim.so:/lib/y.so",
+            "/lib/x.so:/alias/shim.so",
+        ] {
+            assert_eq!(merged(Some(value), &["/lib/shim.so"]), value);
+        }
+    }
+
+    /// glibc's loader also splits `LD_PRELOAD` on spaces.
+    #[cfg(target_env = "gnu")]
+    #[test]
+    fn propagation_reads_space_separated_preloads() {
+        assert_eq!(
+            merged(Some("/lib/x.so /lib/shim.so"), &["/lib/shim.so"]),
+            "/lib/x.so /lib/shim.so"
+        );
+        assert_eq!(
+            merged(Some("/lib/x.so "), &["/lib/shim.so"]),
+            "/lib/x.so /lib/shim.so"
+        );
+    }
+
+    /// A child whose environment has no (or an empty) injection variable
+    /// gets one naming the propagated libraries.
+    #[test]
+    fn propagation_adds_the_variable_when_the_caller_has_none() {
+        assert_eq!(merged(None, &["/lib/shim.so"]), "/lib/shim.so");
+        assert_eq!(merged(Some(""), &["/lib/shim.so"]), "/lib/shim.so");
+        assert_eq!(
+            merged(None, &["/lib/shim.so", "/lib/other.so"]),
+            "/lib/shim.so:/lib/other.so"
+        );
     }
 
     #[test]

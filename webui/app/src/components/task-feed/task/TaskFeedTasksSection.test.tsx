@@ -6,7 +6,7 @@
 import { cleanup, render, screen } from '@solidjs/testing-library';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { TaskFeedTasksSection } from './TaskFeedTasksSection';
+import { TaskFeedTasksSection, taskSessionIds } from './TaskFeedTasksSection';
 import type { TaskResponse } from '../../../lib/api';
 
 const navigateMock = vi.hoisted(() => vi.fn());
@@ -105,5 +105,33 @@ describe('TaskFeedTasksSection', () => {
 
     card.dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true }));
     expect(navigateMock).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('taskSessionIds', () => {
+  const task = (id: string, loopState: unknown): TaskResponse =>
+    ({
+      id,
+      prompt: id,
+      loop_type: 'ONE_OFF',
+      loop_state: loopState,
+      iteration: 0,
+      status: 'running',
+      session_count: 0,
+      created_at: '2026-11-05T10:00:00Z',
+      updated_at: '2026-11-05T10:00:00Z',
+      links: { self: '', sessions: '', events: '' },
+    }) as unknown as TaskResponse;
+
+  it('names every session the listed tasks show, and nothing else', () => {
+    // The server lists each task's sessions in its loop state; a session no
+    // task names (a direct session another machine registered, a CLI
+    // session) is listed on the dashboard beside the tasks.
+    const ids = taskSessionIds([
+      task('t1', { activeSessionId: 's1', sessionIds: ['s1', 's2'] }),
+      task('t2', { activeSessionId: 's3' }),
+      task('t3', null),
+    ]);
+    expect([...ids].sort()).toEqual(['s1', 's2', 's3']);
   });
 });

@@ -23,6 +23,10 @@ asarUnpack:
   - 'node_modules/playwright'
   - 'node_modules/playwright-core'
 
+# Refuse to package a build missing a preload or renderer the windows load
+# (scripts/check-build-outputs.mjs).
+beforePack: ./build-resources/beforePack.cjs
+
 # macOS FSKit extension signing — inside-out order (Apple TN2206):
 #   1. afterPack.cjs signs the extension with extension-specific entitlements
 #      (app-sandbox + fskit.fsmodule) and embeds provisioning profiles
@@ -430,19 +434,18 @@ linux:
       to: cli/ah
       filter:
         - '**/*'
-    # Resident Tier-1 launcher (src/main/background-process.ts).
-    # TODO(linux-background-package): the Linux release stages portable Nix builds
-    # (Justfile `stage-linux-*`); add an ah-background portable derivation there.
-    - from: ../target/x86_64-unknown-linux-gnu/release/ah-background
+    # The portable Tier-1 launcher and its GTK/fontconfig/Skia ELF closure.
+    # Select this build's architecture even when both staging trees exist.
+    - from: ../target/electron-linux/${arch}/ah-background/bin/ah-background
       to: cli/ah-background
+      filter:
+        - '**/*'
+    - from: ../target/electron-linux/${arch}/ah-background/lib/ah-background
+      to: lib/ah-background
       filter:
         - '**/*'
     - from: ../target/aarch64-unknown-linux-gnu/release/ah
       to: cli/ah
-      filter:
-        - '**/*'
-    - from: ../target/aarch64-unknown-linux-gnu/release/ah-background
-      to: cli/ah-background
       filter:
         - '**/*'
     - from: ../target/x86_64-unknown-linux-gnu/release/ah-fs-snapshots-daemon

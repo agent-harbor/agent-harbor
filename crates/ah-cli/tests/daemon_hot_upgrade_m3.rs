@@ -413,7 +413,8 @@ fn spawn_daemon_with_fault(
         cmd.env("AH_DAEMON_UPGRADE_REBIND_DELAY_MS", "750");
         cmd.arg("--upgrade-from").arg(path);
     }
-    let log_stem = format!("daemon-{version}");
+    // A payload identity may name an executable path (`…|bin:/…`).
+    let log_stem = format!("daemon-{}", version.replace(['/', '|', ':'], "_"));
     cmd.stdout(std::fs::File::create(
         env.evidence_dir.join(format!("{log_stem}.stdout.log")),
     )?);
@@ -1803,5 +1804,860 @@ async fn e2e_hot_upgrade_follower_socket_survives_daemon_handoff() -> Result<()>
         .context("missing post-upgrade follower transcript")?;
     assert_transcript_markers("m3-session-a", pre_upgrade);
     assert_transcript_markers("m3-session-a", post_upgrade);
+    Ok(())
+}
+
+/// A runner killed outright (an OOM kill, a host crash) never removes its live
+/// reference, and the stale reference blocked every later hand-over: on
+/// 2026-11-05 nixos-ci-bare-002's rollout failed with "live runner reference
+/// runner-… points at dead pid 563153", left from the crash that had killed
+/// the host's user systemd hours earlier (`specs/Live-Upgrades.md`
+/// § Daemon replacement). A reference whose process is gone (its pid dead, or
+/// reused by a process that started at another time than the one recorded)
+/// is removed and the hand-over proceeds; a live runner's reference is
+/// adopted as before, and no process is signalled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn e2e_public_activation_reaps_runner_references_whose_process_is_gone() -> Result<()> {
+    let test_name = "e2e_public_activation_reaps_runner_references_whose_process_is_gone";
+    let env = M3Env::new(test_name)?;
+    std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
+
+    let store = ActivationStore::open(&env.activation_store)?;
+    let version_n = VersionId::new("N")?;
+    let version_np1 = VersionId::new("N-plus-1-stale-runner")?;
+    let root_n = stage_activation_payload(&store, &version_n)?;
+    let root_np1 = stage_activation_payload_with_daemon(&store, &version_np1, &env.ah_bin)?;
+    store.activate_version(&version_n)?;
+
+    let rest_port = reserve_rest_port()?;
+    let rest_bridge_url = format!("http://127.0.0.1:{rest_port}");
+    let mut daemon_n = spawn_daemon(&env, "N", None, Some(rest_port), Some(&rest_bridge_url))?;
+    let pid_n = wait_for_pid(&env, "N", None).await?;
+
+    // A live runner, with its reference as the recorder writes it.
+    let runner = spawn_runner_with_options(&env, "m6-stale-ref-live", "N", None, Some(&root_n))?;
+    let runner_pid = runner.pid;
+    wait_for_manifest(&runner.manifest).await?;
+    write_runner_live_reference(
+        &store,
+        &runner,
+        &version_n,
+        &root_n,
+        RUNNER_PROTOCOL_VERSION_CURRENT,
+    )?;
+    wait_for_events(&env, "m6-stale-ref-live", 1).await?;
+
+    // The crash's leftover: a runner reference to a pid that has exited.
+    let mut exited = std::process::Command::new("true").spawn()?;
+    let dead_pid = exited.id();
+    exited.wait()?;
+    let mut dead = LiveReference::activation_runner(
+        format!("runner-crashed-session-{dead_pid}"),
+        dead_pid,
+        version_n.clone(),
+        &root_n,
+    );
+    dead.metadata.insert("session_id".to_string(), "crashed-session".to_string());
+    dead.metadata.insert(
+        "runner_protocol_version".to_string(),
+        RUNNER_PROTOCOL_VERSION_CURRENT.to_string(),
+    );
+    store.write_live_reference(&dead)?;
+
+    // A reference whose pid now belongs to another process: it is alive, but
+    // started at another time than the one the runner recorded.
+    // Killed and reaped on every exit from the test.
+    struct KillOnDrop(std::process::Child);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let reuser = KillOnDrop(std::process::Command::new("sleep").arg("120").spawn()?);
+    let reused_pid = reuser.0.id();
+    let mut reused = LiveReference::activation_runner(
+        format!("runner-reused-session-{reused_pid}"),
+        reused_pid,
+        version_n.clone(),
+        &root_n,
+    );
+    reused.metadata.insert("session_id".to_string(), "reused-session".to_string());
+    reused.metadata.insert(
+        "runner_protocol_version".to_string(),
+        RUNNER_PROTOCOL_VERSION_CURRENT.to_string(),
+    );
+    reused.metadata.insert("process_start_ticks".to_string(), "1".to_string());
+    store.write_live_reference(&reused)?;
+
+    let activation_output = run_public_activation_with_fault_env(
+        &env,
+        &root_np1,
+        &version_np1,
+        "AH_TEST_NO_FAULT",
+        "1",
+        "public-activation-stale-runner-references",
+    )
+    .await?;
+    let activation_stderr = String::from_utf8_lossy(&activation_output.stderr).into_owned();
+    let remaining = store.live_references()?;
+    let references: Vec<String> =
+        remaining.iter().map(|reference| reference.reference_id.clone()).collect();
+    // The reference the live runner wrote itself carries its start time.
+    let own_reference_ticks = remaining
+        .iter()
+        .find(|reference| reference.reference_id.starts_with("runner-m6-stale-ref-live-"))
+        .and_then(|reference| {
+            reference
+                .metadata
+                .get(ah_server::session_adoption::RUNNER_PROCESS_START_TICKS)
+                .cloned()
+        });
+    std::fs::write(
+        env.evidence_dir.join("stale-runner-references.json"),
+        serde_json::to_vec_pretty(&json!({
+            "activation_status": activation_output.status.code(),
+            "references_after": references,
+            "dead_pid": dead_pid,
+            "reused_pid": reused_pid,
+        }))?,
+    )?;
+    let reuser_alive = is_pid_alive(reused_pid);
+    drop(reuser);
+    assert!(
+        activation_output.status.success(),
+        "a runner reference whose process is gone must not block the hand-over; stderr: {activation_stderr}; evidence: {}",
+        env.evidence_dir.display()
+    );
+
+    // The predecessor leaves. Its exit status is not this test's subject: it
+    // sometimes exits 1 ("daemon REST server exited unexpectedly") after a
+    // completed hand-over (issue
+    // 2026-11-05-hot-upgrade-m3-runners-do-not-exit-after-their-stop-file).
+    tokio::time::timeout(Duration::from_secs(5), daemon_n.child.wait())
+        .await
+        .context("the predecessor did not exit after the hand-over")??;
+    let successor_identity = ah_cli::daemon::payload_version_for_executable(&env.ah_bin);
+    let successor = wait_for_pid(&env, &successor_identity, Some(pid_n.pid)).await?;
+    assert_ne!(successor.pid, pid_n.pid);
+    assert_eq!(store.current_version()?.as_ref(), Some(&version_np1));
+    assert!(
+        !references.contains(&dead.reference_id),
+        "the dead runner's reference is removed: {references:?}"
+    );
+    assert!(
+        !references.contains(&reused.reference_id),
+        "a reference whose pid was reused is removed: {references:?}"
+    );
+    assert!(
+        references.iter().any(|id| id == &format!("runner-{}", runner.session_id)),
+        "the live runner's reference is kept: {references:?}"
+    );
+    assert!(
+        references.iter().any(|id| id.starts_with("runner-m6-stale-ref-live-")),
+        "the reference the live runner wrote itself, with its start time, is kept: {references:?}"
+    );
+    assert_eq!(
+        own_reference_ticks,
+        ah_server::session_adoption::RecorderProcess::of(runner_pid)
+            .start_ticks
+            .map(|ticks| ticks.to_string()),
+        "the runner records its own start time with its reference"
+    );
+    assert!(
+        reuser_alive,
+        "the process now holding a reused pid is never signalled"
+    );
+    assert!(
+        is_pid_alive(runner_pid),
+        "the live runner survives the hand-over"
+    );
+
+    // Stopped without asserting its exit: on agents today a runner does not exit
+    // after its stop file in any M3 scenario (issue
+    // 2026-11-05-hot-upgrade-m3-runners-do-not-exit-after-their-stop-file); the
+    // drop guard signals it.
+    runner.request_stop()?;
+    drop(runner);
+    let _ = unsafe { libc::kill(successor.pid as libc::pid_t, libc::SIGTERM) };
+    Ok(())
+}
+
+/// `ah upgrade status` (`specs/Live-Upgrades.md` § Display) against a real
+/// daemon and real runners: the installed version is the governing store's
+/// current root, the daemon is `behind` because its identity names an
+/// executable outside that root, and each running session's runner build is
+/// the root its own live reference records, `current` or `runner behind`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn upgrade_status_reports_the_daemon_and_each_runner_against_the_installed_version()
+-> Result<()> {
+    let test_name =
+        "upgrade_status_reports_the_daemon_and_each_runner_against_the_installed_version";
+    let env = M3Env::new(test_name)?;
+    std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
+
+    // Two installed builds: the older one the daemon and one runner run, and
+    // the current one the store names for this daemon.
+    let old_root = env.root.join("build-old");
+    let new_root = env.root.join("build-new");
+    for root in [&old_root, &new_root] {
+        std::fs::create_dir_all(root.join("bin"))?;
+    }
+    let old_root = old_root.canonicalize()?;
+    let new_root = new_root.canonicalize()?;
+    let store = ActivationStore::open(&env.activation_store)?;
+    store.activate_immutable_package_root(
+        "package",
+        &new_root,
+        BTreeMap::from([(
+            ah_server::current_build::PID_FILE_METADATA_KEY.to_string(),
+            env.pid_file.display().to_string(),
+        )]),
+    )?;
+
+    // With no daemon running it says so and starts none (the namespace's
+    // commands may autostart one: `env.command()` leaves autospawn on).
+    let mut cmd = env.command();
+    cmd.args(["upgrade", "status"]).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let idle = cmd.output().await.context("running ah upgrade status with no daemon")?;
+    let idle_stdout = String::from_utf8_lossy(&idle.stdout).into_owned();
+    std::fs::write(
+        env.evidence_dir.join("upgrade-status-idle.stdout.log"),
+        &idle_stdout,
+    )?;
+    assert!(idle.status.success(), "{idle_stdout}");
+    assert_eq!(
+        idle_stdout,
+        format!("installed\t{}\ndaemon\tnot running\n", new_root.display())
+    );
+    assert!(!env.pid_file.exists(), "ah upgrade status started a daemon");
+
+    let daemon_identity = format!("old|bin:{}:1:2:3:4:5", old_root.join("bin/ah").display());
+    let daemon = spawn_daemon(&env, &daemon_identity, None, None, None)?;
+    let daemon_pid = wait_for_pid(&env, &daemon_identity, None).await?.pid;
+
+    let behind = spawn_runner_with_options(&env, "lu-status-behind", "old", None, Some(&old_root))?;
+    let current =
+        spawn_runner_with_options(&env, "lu-status-current", "new", None, Some(&new_root))?;
+    wait_for_events(&env, "lu-status-behind", 1).await?;
+    wait_for_events(&env, "lu-status-current", 1).await?;
+
+    let run_status = |args: &'static [&'static str], label: &'static str| {
+        let mut cmd = env.command();
+        cmd.arg("upgrade").args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let evidence_dir = env.evidence_dir.clone();
+        async move {
+            let output = cmd.output().await.context("running ah upgrade status")?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stdout.log")),
+                &output.stdout,
+            )?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stderr.log")),
+                &output.stderr,
+            )?;
+            anyhow::Ok(output)
+        }
+    };
+    // The daemon lists a session once its recorder has registered.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let status = loop {
+        let output = run_status(&["status", "--json"], "upgrade-status-json").await?;
+        let parsed: Option<Value> = serde_json::from_slice(&output.stdout).ok();
+        let listed = parsed
+            .as_ref()
+            .and_then(|value| value["sessions"].as_array())
+            .map_or(0, |sessions| sessions.len());
+        if output.status.success() && listed >= 2 {
+            break parsed.expect("parsed above");
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "ah upgrade status never listed both sessions (exit {:?}); stdout: {}; stderr: {}; evidence: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                env.evidence_dir.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+
+    assert_eq!(status["installed"]["root"], json!(new_root), "{status:#}");
+    assert_eq!(status["daemon"]["pid"], json!(daemon_pid), "{status:#}");
+    assert_eq!(
+        status["daemon"]["executable"],
+        json!(old_root.join("bin/ah")),
+        "{status:#}"
+    );
+    assert_eq!(status["daemon"]["build"], json!("behind"), "{status:#}");
+    let session = |id: &str| {
+        status["sessions"]
+            .as_array()
+            .and_then(|sessions| sessions.iter().find(|session| session["session_id"] == json!(id)))
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} is listed: {status:#}"))
+    };
+    let behind_row = session("lu-status-behind");
+    assert_eq!(
+        behind_row["runner"]["root"],
+        json!(old_root),
+        "{behind_row:#}"
+    );
+    assert_eq!(
+        behind_row["runner"]["pid"],
+        json!(behind.pid),
+        "{behind_row:#}"
+    );
+    assert_eq!(
+        behind_row["runner_build"],
+        json!("behind"),
+        "{behind_row:#}"
+    );
+    let current_row = session("lu-status-current");
+    assert_eq!(
+        current_row["runner"]["root"],
+        json!(new_root),
+        "{current_row:#}"
+    );
+    assert_eq!(
+        current_row["runner_build"],
+        json!("current"),
+        "{current_row:#}"
+    );
+
+    let text = run_status(&["status"], "upgrade-status").await?;
+    let stdout = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(text.status.success(), "{stdout}");
+    let has_line = |prefix: &str, contains: &str, suffix: &str| {
+        stdout.lines().any(|line| {
+            line.starts_with(prefix) && line.contains(contains) && line.ends_with(suffix)
+        })
+    };
+    assert_eq!(
+        stdout.lines().next(),
+        Some(format!("installed\t{}", new_root.display()).as_str()),
+        "{stdout}"
+    );
+    assert!(
+        has_line("daemon\t", &daemon_pid.to_string(), "\tbehind"),
+        "{stdout}"
+    );
+    assert!(
+        has_line(
+            "lu-status-behind\t",
+            &old_root.display().to_string(),
+            "\trunner behind\tnew-sessions\t-"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        has_line(
+            "lu-status-current\t",
+            &new_root.display().to_string(),
+            "\tcurrent\tnew-sessions\t-"
+        ),
+        "{stdout}"
+    );
+
+    // Not asserting the runners' exits (issue
+    // 2026-11-05-hot-upgrade-m3-runners-do-not-exit-after-their-stop-file);
+    // the drop guards signal them and the daemon.
+    drop(behind);
+    drop(current);
+    daemon.stop().await;
+    Ok(())
+}
+
+/// `runner behind` in `ah session list` (`specs/Live-Upgrades.md` § Display)
+/// against a real daemon and real runners: the daemon marks the running
+/// session whose live reference names a root outside the installed version,
+/// on the list and detail responses, `ah session list` prints it after the
+/// status, and `--runner-behind` lists that session only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn session_list_marks_and_filters_the_sessions_whose_runner_is_behind() -> Result<()> {
+    let test_name = "session_list_marks_and_filters_the_sessions_whose_runner_is_behind";
+    let env = M3Env::new(test_name)?;
+    std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
+
+    let old_root = env.root.join("build-old");
+    let new_root = env.root.join("build-new");
+    for root in [&old_root, &new_root] {
+        std::fs::create_dir_all(root.join("bin"))?;
+    }
+    let old_root = old_root.canonicalize()?;
+    let new_root = new_root.canonicalize()?;
+    let store = ActivationStore::open(&env.activation_store)?;
+    store.activate_immutable_package_root(
+        "package",
+        &new_root,
+        BTreeMap::from([(
+            ah_server::current_build::PID_FILE_METADATA_KEY.to_string(),
+            env.pid_file.display().to_string(),
+        )]),
+    )?;
+
+    let daemon_identity = format!("old|bin:{}:1:2:3:4:5", old_root.join("bin/ah").display());
+    let daemon = spawn_daemon(&env, &daemon_identity, None, None, None)?;
+    wait_for_pid(&env, &daemon_identity, None).await?;
+    let behind = spawn_runner_with_options(&env, "lu-list-behind", "old", None, Some(&old_root))?;
+    let current = spawn_runner_with_options(&env, "lu-list-current", "new", None, Some(&new_root))?;
+    wait_for_events(&env, "lu-list-behind", 1).await?;
+    wait_for_events(&env, "lu-list-current", 1).await?;
+
+    let run_list = |args: &'static [&'static str], label: &'static str| {
+        let mut cmd = env.command();
+        cmd.args(["session", "list"])
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let evidence_dir = env.evidence_dir.clone();
+        async move {
+            let output = cmd.output().await.context("running ah session list")?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stdout.log")),
+                &output.stdout,
+            )?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stderr.log")),
+                &output.stderr,
+            )?;
+            anyhow::Ok(output)
+        }
+    };
+    // The daemon lists a session once its recorder has registered.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let listed = loop {
+        let output = run_list(&["--json", "--status", "running"], "session-list-json").await?;
+        let parsed: Option<Value> = serde_json::from_slice(&output.stdout).ok();
+        let both =
+            parsed
+                .as_ref()
+                .and_then(|value| value["items"].as_array())
+                .is_some_and(|items| {
+                    ["lu-list-behind", "lu-list-current"]
+                        .iter()
+                        .all(|id| items.iter().any(|item| item["id"] == json!(id)))
+                });
+        if output.status.success() && both {
+            break parsed.expect("parsed above");
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "ah session list never listed both sessions (exit {:?}); stdout: {}; stderr: {}; evidence: {}",
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+                env.evidence_dir.display()
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let item = |id: &str| {
+        listed["items"]
+            .as_array()
+            .and_then(|items| items.iter().find(|item| item["id"] == json!(id)))
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} is listed: {listed:#}"))
+    };
+    assert_eq!(
+        item("lu-list-behind")["runner_behind"],
+        json!(true),
+        "{listed:#}"
+    );
+    assert!(
+        item("lu-list-current").get("runner_behind").is_none(),
+        "{listed:#}"
+    );
+
+    let mut show = env.command();
+    show.args(["session", "show", "lu-list-behind", "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let shown = show.output().await.context("running ah session show")?;
+    std::fs::write(
+        env.evidence_dir.join("session-show.stdout.log"),
+        &shown.stdout,
+    )?;
+    assert!(
+        shown.status.success(),
+        "{}",
+        String::from_utf8_lossy(&shown.stderr)
+    );
+    let shown: Value = serde_json::from_slice(&shown.stdout)?;
+    let detail = shown.get("session").unwrap_or(&shown);
+    assert_eq!(detail["runner_behind"], json!(true), "{shown:#}");
+
+    let text = run_list(&["--status", "running"], "session-list").await?;
+    let stdout = String::from_utf8_lossy(&text.stdout).into_owned();
+    assert!(text.status.success(), "{stdout}");
+    let row = |id: &str| {
+        stdout
+            .lines()
+            .find(|line| line.starts_with(&format!("{id}\t")))
+            .unwrap_or_else(|| panic!("{id} has a row: {stdout}"))
+            .to_string()
+    };
+    assert!(
+        row("lu-list-behind").starts_with("lu-list-behind\trunning\trunner behind"),
+        "{stdout}"
+    );
+    assert!(
+        !row("lu-list-current").contains("runner behind"),
+        "{stdout}"
+    );
+
+    let filtered = run_list(&["--runner-behind"], "session-list-runner-behind").await?;
+    let filtered_stdout = String::from_utf8_lossy(&filtered.stdout).into_owned();
+    assert!(filtered.status.success(), "{filtered_stdout}");
+    let ids: Vec<&str> =
+        filtered_stdout.lines().filter_map(|line| line.split('\t').next()).collect();
+    assert_eq!(ids, ["lu-list-behind"], "{filtered_stdout}");
+
+    // Not asserting the runners' exits (issue
+    // 2026-11-05-hot-upgrade-m3-runners-do-not-exit-after-their-stop-file);
+    // the drop guards signal them and the daemon.
+    drop(behind);
+    drop(current);
+    daemon.stop().await;
+    Ok(())
+}
+
+/// `ah upgrade apply`'s daemon step (`specs/Live-Upgrades.md` § CLI, step
+/// (1)) against a real daemon: with no daemon it hands nothing over; a daemon
+/// older than the installed version is handed over by repeating the
+/// activation the current pointer records, runtime pin included, and a
+/// daemon the activation finds already on the installed version is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn upgrade_apply_hands_an_older_daemon_over_to_the_installed_version() -> Result<()> {
+    let test_name = "upgrade_apply_hands_an_older_daemon_over_to_the_installed_version";
+    let env = M3Env::new(test_name)?;
+    std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
+
+    let store = ActivationStore::open(&env.activation_store)?;
+    let version_n = VersionId::new("N")?;
+    let version_np1 = VersionId::new("N-plus-1-apply")?;
+    let root_n = stage_activation_payload(&store, &version_n)?;
+    let root_np1 = stage_activation_payload_with_daemon(&store, &version_np1, &env.ah_bin)?;
+    drop(store);
+    let runtime_pin = env.root.join("gcroots").join("daemon");
+    std::fs::create_dir_all(runtime_pin.parent().expect("pin has a parent"))?;
+
+    let run = |args: Vec<std::ffi::OsString>, label: &'static str| {
+        let mut cmd = env.command();
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let evidence_dir = env.evidence_dir.clone();
+        async move {
+            let output = cmd.output().await.with_context(|| format!("running {label}"))?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stdout.log")),
+                &output.stdout,
+            )?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stderr.log")),
+                &output.stderr,
+            )?;
+            anyhow::Ok(output)
+        }
+    };
+    let apply = |label: &'static str| run(vec!["upgrade".into(), "apply".into()], label);
+
+    // The installed version is N+1, activated while no daemon ran: the
+    // activation only publishes the pointer, with what repeats it.
+    let activation = run(
+        [
+            "server",
+            "activate-installed-version",
+            "--storage-mode",
+            "managed",
+            "--version-id",
+            version_np1.as_str(),
+            "--runtime-channel",
+            "native-linux",
+        ]
+        .into_iter()
+        .map(Into::into)
+        .chain([
+            "--installed-version-dir".into(),
+            root_np1.clone().into_os_string(),
+            "--activation-store".into(),
+            env.activation_store.clone().into_os_string(),
+            "--pid-file".into(),
+            env.pid_file.clone().into_os_string(),
+            "--runtime-pin".into(),
+            runtime_pin.clone().into_os_string(),
+        ])
+        .collect(),
+        "activation-without-daemon",
+    )
+    .await?;
+    assert!(
+        activation.status.success(),
+        "{}",
+        String::from_utf8_lossy(&activation.stderr)
+    );
+    let current: Value =
+        serde_json::from_slice(&std::fs::read(env.activation_store.join("current.json"))?)?;
+    assert_eq!(
+        current["metadata"]["runtime_pin"],
+        json!(runtime_pin),
+        "the activation records its pin: {current:#}"
+    );
+
+    let idle = apply("apply-no-daemon").await?;
+    let idle_stdout = String::from_utf8_lossy(&idle.stdout).into_owned();
+    assert!(idle.status.success(), "{idle_stdout}");
+    assert!(
+        idle_stdout.starts_with("daemon\tnot running"),
+        "{idle_stdout}"
+    );
+    assert!(
+        idle_stdout.ends_with(
+            "viewers\tnot available in this build\nagents\tnot available in this build\n"
+        ),
+        "{idle_stdout}"
+    );
+    assert!(!env.pid_file.exists(), "ah upgrade apply started a daemon");
+
+    // A daemon of the older build N starts anyway (an old client started it).
+    let identity_n = format!("N|bin:{}:1:2:3:4:5", root_n.join("bin/ah").display());
+    let mut daemon_n = spawn_daemon(&env, &identity_n, None, None, None)?;
+    let pid_n = wait_for_pid(&env, &identity_n, None).await?;
+
+    // Run as from inside a session: the successor starts outside it, with
+    // none of its command-trace or session variables
+    // (`specs/Live-Upgrades.md` § Running an older build; the rollback to an
+    // older build starts through the same spawn).
+    let session_shim_env = [
+        // Empty: a preload variable is withheld whatever it names.
+        ("LD_PRELOAD", ""),
+        ("AH_CMDTRACE_SOCKET", "/nonexistent/cmdtrace.sock"),
+        ("AH_CMDTRACE_LOG", "0"),
+        ("STACKABLE_HOOKS_LOG", "0"),
+        ("AH_SESSION_ID", "lu-inside-a-session"),
+        ("AH_RECORDER_IPC_SOCKET", "/nonexistent/recorder.sock"),
+        ("AH_RUNNER_AGENT_FILE", "/nonexistent/s.agent.json"),
+        ("AH_DAEMON_SPAWN_SOCKET", "/nonexistent/spawn.sock"),
+        ("AH_NOTIFICATION_SOCKET", "/nonexistent/notify.sock"),
+        ("AH_BRANCH_ID", "lu-outer-branch"),
+    ];
+    let handed = {
+        let mut cmd = env.command();
+        cmd.args(["upgrade", "apply"])
+            .envs(session_shim_env)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let output = cmd.output().await.context("running ah upgrade apply")?;
+        std::fs::write(
+            env.evidence_dir.join("apply-older-daemon.stdout.log"),
+            &output.stdout,
+        )?;
+        std::fs::write(
+            env.evidence_dir.join("apply-older-daemon.stderr.log"),
+            &output.stderr,
+        )?;
+        output
+    };
+    let handed_stdout = String::from_utf8_lossy(&handed.stdout).into_owned();
+    assert!(
+        handed.status.success(),
+        "{handed_stdout}; stderr: {}; evidence: {}",
+        String::from_utf8_lossy(&handed.stderr),
+        env.evidence_dir.display()
+    );
+    tokio::time::timeout(Duration::from_secs(5), daemon_n.child.wait())
+        .await
+        .context("the older daemon did not exit after the hand-over")??;
+    let successor_identity = ah_cli::daemon::payload_version_for_executable(&env.ah_bin);
+    let successor = wait_for_pid(&env, &successor_identity, Some(pid_n.pid)).await?;
+    assert_ne!(successor.pid, pid_n.pid);
+    assert_eq!(
+        handed_stdout.lines().next(),
+        Some(
+            format!(
+                "daemon\thanded over to {} (pid {} -> {})",
+                root_np1.display(),
+                pid_n.pid,
+                successor.pid
+            )
+            .as_str()
+        ),
+        "{handed_stdout}"
+    );
+
+    // The successor runs with the pin the activation recorded, and with none
+    // of the session variables the activation ran with.
+    let environ = std::fs::read(format!("/proc/{}/environ", successor.pid))?;
+    for (key, _) in session_shim_env {
+        let prefix = format!("{key}=");
+        assert!(
+            !environ
+                .split(|byte| *byte == 0)
+                .any(|entry| entry.starts_with(prefix.as_bytes())),
+            "the successor inherited {key}"
+        );
+    }
+    let pin_entry = format!("AH_RUNTIME_GC_ROOT={}", runtime_pin.display());
+    assert!(
+        environ.split(|byte| *byte == 0).any(|entry| entry == pin_entry.as_bytes()),
+        "the successor runs with the recorded pin {pin_entry}"
+    );
+
+    // Its identity names the test build's executable, which the installed
+    // daemon executable links to from outside the root: the plan hands it
+    // over, and the activation finds it already on that executable and keeps
+    // it, so a second apply restarts nothing.
+    let again = apply("apply-again").await?;
+    let again_stdout = String::from_utf8_lossy(&again.stdout).into_owned();
+    assert!(again.status.success(), "{again_stdout}");
+    assert_eq!(
+        again_stdout.lines().next(),
+        Some(
+            format!(
+                "daemon\tcurrent (pid {}, kept by the activation)",
+                successor.pid
+            )
+            .as_str()
+        ),
+        "{again_stdout}"
+    );
+    assert_eq!(read_pid_file(&env.pid_file)?.pid, successor.pid);
+
+    let _ = unsafe { libc::kill(successor.pid as libc::pid_t, libc::SIGTERM) };
+    Ok(())
+}
+
+/// A pending agent upgrade (`specs/Live-Upgrades.md` § Detecting a pending
+/// upgrade, § Display) against a real daemon and runner: the session's
+/// runner names its agent file in the runners directory, the launch's record
+/// names the file a profile link resolved to, and once the link names a
+/// newer build the daemon's row reads `pending agent ?→?` (judged without
+/// running the new build; the session reported no version), `ah session
+/// list --upgrade-pending` lists it, and `ah upgrade status` probes the new
+/// version, `pending agent ?→2.1.320`, under the default policy. The file
+/// still being the recorded one reads as no upgrade in the unit tests
+/// (`ah_agents::agent_record`, `upgrade_cmd`).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial_test::serial]
+async fn upgrade_status_reports_a_pending_agent_upgrade() -> Result<()> {
+    let test_name = "upgrade_status_reports_a_pending_agent_upgrade";
+    let env = M3Env::new(test_name)?;
+    std::fs::write(env.evidence_dir.join("test-name.txt"), test_name)?;
+
+    let daemon = spawn_daemon(&env, "pending-agent", None, None, None)?;
+    wait_for_pid(&env, "pending-agent", None).await?;
+    let runner = spawn_runner(&env, "lu-pending-agent", "pending-agent")?;
+    wait_for_events(&env, "lu-pending-agent", 1).await?;
+
+    // The launch's record: the agent a profile link resolved to.
+    let home = env.root.join("home");
+    let profile_bin = env.root.join("profile-bin");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&profile_bin)?;
+    let old = env.root.join("store-claude-old");
+    let new = env.root.join("store-claude-new");
+    ah_test_process_tree::write_executable(&old, "#!/bin/sh\necho '2.1.312 (Claude Code)'\n")?;
+    // The new build leaves a mark when run: the daemon's recheck must not
+    // run it (`specs/Live-Upgrades.md` § Detecting a pending upgrade, the
+    // security requirement); `ah upgrade status` does, to probe its version.
+    let ran = env.root.join("new-build-ran");
+    ah_test_process_tree::write_executable(
+        &new,
+        format!(
+            "#!/bin/sh\necho ran >> '{}'\necho '2.1.320 (Claude Code)'\n",
+            ran.display()
+        ),
+    )?;
+    let link = profile_bin.join("claude");
+    std::os::unix::fs::symlink(&old, &link)?;
+    let record = ah_agents::agent_record::AgentRecord::resolve(
+        ah_domain_types::AgentSoftware::Claude,
+        ah_agents::agent_record::ResolutionInputs {
+            override_value: None,
+            home: Some(home.clone()),
+            path: Some(profile_bin.clone().into_os_string()),
+        },
+        None,
+    )
+    .context("a record of the old build")?;
+    let agent_file = env.runtime_dir.join("runners").join("lu-pending-agent.agent.json");
+    assert!(
+        agent_file.parent().is_some_and(Path::is_dir),
+        "the runner settled its runners directory"
+    );
+    record.write(&agent_file)?;
+
+    // A newer build behind the same profile link, before anything lists the
+    // session: the daemon keeps a judgement for 10 minutes, so the first one
+    // it makes is the one this test reads.
+    std::fs::remove_file(&link)?;
+    std::os::unix::fs::symlink(&new, &link)?;
+
+    let run = |args: &'static [&'static str], label: &'static str| {
+        let mut cmd = env.command();
+        cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let evidence_dir = env.evidence_dir.clone();
+        async move {
+            let output = cmd.output().await.with_context(|| format!("running {label}"))?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stdout.log")),
+                &output.stdout,
+            )?;
+            std::fs::write(
+                evidence_dir.join(format!("{label}.stderr.log")),
+                &output.stderr,
+            )?;
+            anyhow::Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+        }
+    };
+    let row = |stdout: &str| {
+        stdout
+            .lines()
+            .find(|line| line.starts_with("lu-pending-agent\t"))
+            .map(str::to_string)
+    };
+
+    // The daemon's row: pending, judged without running the new build, so
+    // with no new version (and the test session reported none).
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let listed = loop {
+        let stdout = run(&["session", "list", "--status", "running"], "session-list").await?;
+        if let Some(row) = row(&stdout) {
+            break row;
+        }
+        if Instant::now() >= deadline {
+            bail!("the session was never listed: {stdout}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    assert!(
+        listed.starts_with("lu-pending-agent\trunning\tpending agent ?→?"),
+        "{listed}"
+    );
+    let filtered = run(
+        &["session", "list", "--upgrade-pending"],
+        "session-list-pending",
+    )
+    .await?;
+    let ids: Vec<&str> = filtered.lines().filter_map(|line| line.split('\t').next()).collect();
+    assert_eq!(ids, ["lu-pending-agent"], "{filtered}");
+    assert!(!ran.exists(), "the daemon's recheck ran the new build");
+
+    // `ah upgrade status` probes the new build for its version.
+    let status = run(&["upgrade", "status"], "upgrade-status").await?;
+    let status_row = row(&status).context("the session is listed")?;
+    assert!(
+        status_row.ends_with("\tnew-sessions\tpending agent ?→2.1.320"),
+        "{status_row}"
+    );
+    assert!(ran.exists(), "ah upgrade status probes the new build");
+
+    drop(runner);
+    daemon.stop().await;
     Ok(())
 }

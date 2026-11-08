@@ -1,0 +1,67 @@
+/**
+ * Copyright 2026 Schelling Point Labs Inc
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/**
+ * The strip under a task-details page's header (specs/Inbox-Prioritization.md
+ * § "Navigation: Prev and Next beside the Bell", § "WebUI Changes"): the
+ * session's warmth chip with the countdown and, while the session waits in the
+ * inbox, the selector's explanation line and, when the operator arrived
+ * through Prev / Next, its place ("2 of 5").
+ *
+ * The priority is not here: it is the light before the task name in the top
+ * bar (TDP-AREQ5, `TaskPriorityLight`), which also owns the keys 1 to 4.
+ */
+
+import { Present } from '../../lib/Present';
+import { createEffect } from 'solid-js';
+
+import type { SessionCacheWarmth } from '@agent-harbor/rest-client';
+import { WarmthChip } from '@agent-harbor/webui-shared/components/inbox/InboxChips';
+import { liveExplanation } from '@agent-harbor/webui-shared/viewmodel/inbox-vm';
+import { useInbox } from '../../contexts/InboxContext';
+
+export interface InboxItemStripProps {
+  sessionId: string;
+  /** The session's warmth estimate as the session record has it. */
+  cacheWarmth: SessionCacheWarmth | undefined;
+  /** Whether the page is on screen; a warm page leaves the inbox's "seen" mark alone (TDP-AREQ1). */
+  active?: boolean;
+}
+
+export function InboxItemStrip(props: InboxItemStripProps) {
+  const inbox = useInbox();
+  const item = () => inbox?.itemFor(props.sessionId) ?? null;
+  createEffect(() => {
+    // This is the session the page focuses: the item on screen.
+    if (props.active === false) return;
+    inbox?.show(props.sessionId);
+  });
+  const warmth = () => item()?.cacheWarmth ?? props.cacheWarmth;
+  const serverNow = () => inbox?.serverNow() ?? Date.now();
+
+  return (
+    <div
+      class="flex flex-wrap items-center gap-2 border-b border-bdr-subtle bg-surface-page/60 px-4 py-1.5 text-xs"
+      data-testid="inbox-item-strip"
+      data-session-id={props.sessionId}
+    >
+      <WarmthChip warmth={warmth()} serverNowMs={serverNow()} />
+      <Present when={item()}>
+        {current => (
+          <span class="min-w-0 truncate text-secondary" data-testid="inbox-explanation">
+            {liveExplanation(current(), serverNow())}
+          </span>
+        )}
+      </Present>
+      <Present when={inbox?.arrivedByNavigation() && inbox.position()}>
+        {place => (
+          <span class="font-mono text-muted" data-testid="inbox-position">
+            {place().index} of {place().total}
+          </span>
+        )}
+      </Present>
+    </div>
+  );
+}

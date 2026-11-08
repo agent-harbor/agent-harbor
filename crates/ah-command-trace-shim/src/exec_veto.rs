@@ -89,7 +89,8 @@ static REFUSAL_WRITTEN: AtomicBool = AtomicBool::new(false);
 /// The veto's configuration, or `None` when this process is not running under
 /// it. Latched when the shim loads ([`latch`], called from its constructor):
 /// read on first use instead, a command could unset the switch in its own
-/// environment before its first exec and meet no veto.
+/// environment before its first exec and meet no veto, and an exec hook in a
+/// forked child would initialise it there.
 pub fn config() -> Option<&'static VetoConfig> {
     CONFIG.get_or_init(read_config).as_ref()
 }
@@ -115,25 +116,17 @@ pub fn latch() {
     let _ = armed;
 }
 
-/// A variable read with the C library's `getenv` (this runs in a library
-/// constructor, where Rust's environment lock is not ours to take).
-fn c_getenv(name: &str) -> Option<String> {
-    let name = std::ffi::CString::new(name).ok()?;
-    // SAFETY: a NUL-terminated name; the value is copied at once.
-    let value = unsafe { libc::getenv(name.as_ptr()) };
-    (!value.is_null())
-        .then(|| unsafe { std::ffi::CStr::from_ptr(value) }.to_string_lossy().into_owned())
-}
-
 fn read_config() -> Option<VetoConfig> {
-    let enabled = c_getenv(EXEC_VETO_ENV).map(|value| veto_enabled_by(&value)).unwrap_or(false);
+    let enabled = crate::fork_window::var(EXEC_VETO_ENV)
+        .map(|value| veto_enabled_by(&value))
+        .unwrap_or(false);
     if !enabled {
         return None;
     }
     // The veto's own endpoint, never the trace socket: a caller may
     // point tracing elsewhere, never the veto.
-    let socket_path = c_getenv(EXEC_VETO_SOCKET_ENV).filter(|p| !p.is_empty());
-    let timeout = c_getenv(EXEC_VETO_TIMEOUT_ENV)
+    let socket_path = crate::fork_window::var(EXEC_VETO_SOCKET_ENV).filter(|p| !p.is_empty());
+    let timeout = crate::fork_window::var(EXEC_VETO_TIMEOUT_ENV)
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|millis| *millis > 0)
         .map_or(DEFAULT_EXEC_VETO_TIMEOUT, Duration::from_millis);
@@ -143,7 +136,9 @@ fn read_config() -> Option<VetoConfig> {
         // empty path keeps that path through the same code.
         socket_path: socket_path.unwrap_or_default(),
         timeout,
-        session_id: c_getenv(EXEC_VETO_SESSION_ENV).map(String::into_bytes).unwrap_or_default(),
+        session_id: crate::fork_window::var(EXEC_VETO_SESSION_ENV)
+            .map(String::into_bytes)
+            .unwrap_or_default(),
     })
 }
 

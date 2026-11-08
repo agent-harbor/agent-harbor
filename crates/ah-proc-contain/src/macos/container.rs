@@ -20,7 +20,8 @@ use crate::tier::ContainmentTier;
 use crate::traits::{ContainedProcess, ProcessContainer};
 
 use super::tree::{
-    ProcessIdentity, ProcessTable, is_signallable_pid, signal_tree, sort_deepest_first,
+    ProcessIdentity, ProcessTable, is_current_now, is_signallable_pid, signal_tree,
+    sort_deepest_first, walk_descendants,
 };
 
 /// How often the escalation and [`ContainedProcess::wait_empty`] loops re-check
@@ -323,7 +324,15 @@ impl ProcessTreeContainedProcess {
     /// The returned vector is ordered deepest-first and contains only processes
     /// that were alive at the moment of the walk.
     fn observe(&self) -> Vec<ProcessIdentity> {
-        self.observe_with_table().0
+        self.reap_owned_child();
+
+        let mut members = Self::lock(&self.members, "members");
+        // Targeted, not a table scan: this is what a watchdog calls every
+        // tick for every tree it guards (see `tree`'s "Cost" docs).
+        let live = walk_descendants(&members);
+        members.clear();
+        members.extend(live.iter().cloned());
+        live
     }
 
     /// [`Self::observe`], also handing back the table the walk was based on.
@@ -355,9 +364,8 @@ impl ProcessTreeContainedProcess {
     fn survivors(&self) -> Vec<ProcessIdentity> {
         self.reap_owned_child();
         let members = Self::lock(&self.members, "members");
-        let table = ProcessTable::capture();
         let mut alive: Vec<ProcessIdentity> =
-            members.iter().filter(|identity| table.is_current(identity)).cloned().collect();
+            members.iter().filter(|identity| is_current_now(identity)).cloned().collect();
         sort_deepest_first(&mut alive);
         alive
     }

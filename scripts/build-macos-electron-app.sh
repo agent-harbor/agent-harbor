@@ -41,6 +41,9 @@ package["version"] = sys.argv[1]
 path.write_text(json.dumps(package, indent=2) + "\n")
 PY
   yarn build:dev
+  # Every preload and renderer the main process loads (electron-app/bundle-files.json);
+  # electron-builder packs dist-electron/ as it finds it, so check it first.
+  python3 -I ../scripts/check-electron-app-payload.py --dist-electron dist-electron
   yarn electron-builder --mac --arm64 --dir
 )
 

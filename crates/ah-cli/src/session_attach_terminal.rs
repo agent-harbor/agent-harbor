@@ -20,6 +20,8 @@ use ah_passthrough_protocol::FollowerToServer;
 use anyhow::{Context, Result};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
+use crate::attach_chrome;
+
 use crate::show_execution::{
     FollowerOptions, FollowerStdio, PredictionMode, PredictionTransport, run_follower_with_options,
 };
@@ -29,15 +31,45 @@ pub const DETACH_PREFIX: u8 = 0x02;
 /// The key that, after the prefix, detaches.
 pub const DETACH_KEY: u8 = b'd';
 
-/// Splits a keystroke stream into "send this on" and "the user detached".
+/// The leader of the viewer's commands: `Ctrl+^` (0x1e), then a key.
 ///
-/// A two-key sequence rather than a single key because a single one could
+/// The same leader the in-process viewer uses (`crates/ah-tui/src/record.rs`).
+pub const CLOSE_LEADER: u8 = 0x1e;
+
+/// A command the viewer runs on its own, rather than sending to the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Command {
+    /// `Ctrl+^ F10`: stop the session; the viewer follows until it ends.
+    Close,
+    /// `Ctrl+^ ?`: open the command palette.
+    Palette,
+    /// `Ctrl+^ F4`: open the AH TUI in this terminal, and come back here when
+    /// it exits.
+    SwitchTui,
+}
+
+/// Each leader command and the keys that name it. `F4` is named both ways a
+/// terminal sends it: SS3 (`ESC O S`, what tmux sends) and the xterm form the
+/// recorder re-encodes it to (`ESC [ 1 4 ~`).
+const LEADER_COMMANDS: &[(&[u8], Command)] = &[
+    (b"\x1b[21~", Command::Close),
+    (b"?", Command::Palette),
+    (b"\x1bOS", Command::SwitchTui),
+    (b"\x1b[14~", Command::SwitchTui),
+];
+
+/// Splits a keystroke stream into "send this on", "the user detached" and "the
+/// viewer should run a command".
+///
+/// Two-key sequences rather than a single key because a single one could
 /// never be typed INTO the session — and an attach that cannot transmit some
-/// byte is a subtly broken terminal. Pressing the prefix twice sends one
-/// literal prefix through, which is how a user types a real Ctrl-b.
+/// byte is a subtly broken terminal. Pressing a leader twice sends one
+/// literal leader through, as Ctrl-b does.
 #[derive(Debug, Default)]
 pub struct DetachScanner {
     prefix_seen: bool,
+    /// The bytes after a leader, while they may still complete a command.
+    leader_pending: Option<Vec<u8>>,
 }
 
 /// What a chunk of local input amounted to.
@@ -48,12 +80,63 @@ pub struct ScanOutcome {
     /// Whether the user asked to detach. Bytes after the detach key in the
     /// same chunk are discarded: the attachment is over.
     pub detach: bool,
+    /// A command the viewer runs, if the chunk named one.
+    pub command: Option<Command>,
+    /// Bytes after a command in the same chunk, for the command's own UI (the
+    /// palette takes the keys that follow it). Empty when no command was named.
+    pub rest: Vec<u8>,
 }
 
 impl DetachScanner {
     pub fn scan(&mut self, input: &[u8]) -> ScanOutcome {
         let mut forward = Vec::with_capacity(input.len());
-        for (index, byte) in input.iter().copied().enumerate() {
+        for (index, &byte) in input.iter().enumerate() {
+            if let Some(pending) = self.leader_pending.as_mut() {
+                pending.push(byte);
+                let mut command = None;
+                let mut could_extend = false;
+                for (sequence, name) in LEADER_COMMANDS {
+                    if pending.as_slice() == *sequence {
+                        command = Some(*name);
+                    } else if sequence.starts_with(pending) {
+                        could_extend = true;
+                    }
+                }
+                if let Some(command) = command {
+                    self.leader_pending = None;
+                    return ScanOutcome {
+                        forward,
+                        detach: false,
+                        command: Some(command),
+                        rest: input[index + 1..].to_vec(),
+                    };
+                }
+                if could_extend {
+                    continue;
+                }
+                // Not a command: the leader and the bytes matched so far belong to
+                // the session. A second leader on its own is a literal leader and
+                // starts nothing; otherwise the mismatching byte is scanned again.
+                let pending = self.leader_pending.take().unwrap_or_default();
+                if pending.as_slice() == [CLOSE_LEADER] {
+                    forward.push(CLOSE_LEADER);
+                    continue;
+                }
+                forward.push(CLOSE_LEADER);
+                forward.extend_from_slice(&pending[..pending.len() - 1]);
+                let last = pending[pending.len() - 1];
+                let rescanned = self.scan(&[last]);
+                forward.extend_from_slice(&rescanned.forward);
+                if rescanned.detach || rescanned.command.is_some() {
+                    return ScanOutcome {
+                        forward,
+                        detach: rescanned.detach,
+                        command: rescanned.command,
+                        rest: input[index + 1..].to_vec(),
+                    };
+                }
+                continue;
+            }
             if self.prefix_seen {
                 self.prefix_seen = false;
                 match byte {
@@ -61,6 +144,8 @@ impl DetachScanner {
                         return ScanOutcome {
                             forward,
                             detach: true,
+                            command: None,
+                            rest: Vec::new(),
                         };
                     }
                     // Prefix twice: the user meant a literal prefix byte.
@@ -74,11 +159,14 @@ impl DetachScanner {
                         forward.push(other);
                     }
                 }
-                let _ = index;
                 continue;
             }
             if byte == DETACH_PREFIX {
                 self.prefix_seen = true;
+                continue;
+            }
+            if byte == CLOSE_LEADER {
+                self.leader_pending = Some(Vec::new());
                 continue;
             }
             forward.push(byte);
@@ -86,6 +174,8 @@ impl DetachScanner {
         ScanOutcome {
             forward,
             detach: false,
+            command: None,
+            rest: Vec::new(),
         }
     }
 }
@@ -143,6 +233,337 @@ pub enum AttachExit {
 /// Run an attached terminal over `stream` until the user detaches or the
 /// session ends.
 ///
+/// `on_close` runs when the user asks to close the session (`Ctrl+^ F10`); the
+/// attach goes on until the session ends, so the viewer shows the stop.
+pub type OnClose = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+/// The env var naming the program `Ctrl+^ F4` runs in place of `ah tui`. Unset
+/// in production; the test suite points it at a stand-in, and only a build with
+/// the `attach-tui-seam` feature reads it.
+pub const TUI_COMMAND_ENV: &str = "AH_ATTACH_TUI_COMMAND";
+
+/// The program the viewer runs for `Ctrl+^ F4` instead of `ah tui`, given the
+/// seam's variable. A production build ignores the variable, so a user's
+/// environment cannot redirect the key to another program.
+#[must_use]
+pub fn tui_program_override(value: Option<std::ffi::OsString>) -> Option<std::ffi::OsString> {
+    if cfg!(feature = "attach-tui-seam") {
+        value
+    } else {
+        None
+    }
+}
+
+/// The viewer's screen, shared by the output path, the resize path and the
+/// input path: the agent's output as the screen model sees it, and whether the
+/// output is held back while the AH TUI has the terminal.
+#[derive(Clone)]
+struct ViewerState {
+    screen: std::sync::Arc<std::sync::Mutex<crate::attach_screen::AttachScreen>>,
+    suspended: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl ViewerState {
+    fn new(agent_rows: u16, agent_cols: u16) -> Self {
+        Self {
+            screen: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::attach_screen::AttachScreen::new(agent_rows, agent_cols),
+            )),
+            suspended: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn feed(&self, bytes: &[u8]) {
+        if let Ok(mut screen) = self.screen.lock() {
+            screen.feed(bytes);
+        }
+    }
+
+    fn snapshot(&self) -> Vec<u8> {
+        self.screen.lock().map(|screen| screen.snapshot()).unwrap_or_default()
+    }
+}
+
+/// Watches the agent's output for a full terminal reset (RIS, `ESC c`), which
+/// clears the whole terminal, the viewer's status row and its scroll region
+/// included. The screen snapshot a late viewer is painted from starts with
+/// one, and an agent may send one itself. A reset split across two writes is
+/// still seen.
+#[derive(Default)]
+struct FullResetWatch {
+    after_escape: bool,
+}
+
+impl FullResetWatch {
+    /// Whether `bytes`, following everything seen before, contain a full reset.
+    fn saw_reset(&mut self, bytes: &[u8]) -> bool {
+        let mut seen = false;
+        for &byte in bytes {
+            if self.after_escape && byte == b'c' {
+                seen = true;
+            }
+            self.after_escape = byte == 0x1b;
+        }
+        seen
+    }
+}
+
+/// The follower's stdout: the agent's output goes to the terminal and to the
+/// screen model, so the model always matches what the viewer has drawn. While
+/// the AH TUI has the terminal the output goes to the model only.
+///
+/// After output that reset the terminal, the viewer's chrome (the scroll region
+/// and the status row) is drawn again at the next flush, which the follower
+/// issues after each frame, so it lands after the whole frame. The chrome is not
+/// the agent's: it never reaches the screen model.
+struct ScreenWriter<W> {
+    inner: W,
+    state: ViewerState,
+    /// The viewer's window, `(cols, rows)`, read when the chrome is redrawn.
+    window: fn() -> (u16, u16),
+    resets: FullResetWatch,
+    /// Chrome bytes still to write before the next flush completes.
+    chrome: Vec<u8>,
+    chrome_lost: bool,
+}
+
+impl<W> ScreenWriter<W> {
+    fn new(inner: W, state: ViewerState, window: fn() -> (u16, u16)) -> Self {
+        Self {
+            inner,
+            state,
+            window,
+            resets: FullResetWatch::default(),
+            chrome: Vec::new(),
+            chrome_lost: false,
+        }
+    }
+}
+
+impl<W: AsyncWrite + Unpin> AsyncWrite for ScreenWriter<W> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.state.suspended.load(std::sync::atomic::Ordering::SeqCst) {
+            // The TUI has the terminal; the chrome is repainted when it exits.
+            self.state.feed(buf);
+            return std::task::Poll::Ready(Ok(buf.len()));
+        }
+        match std::pin::Pin::new(&mut self.inner).poll_write(cx, buf) {
+            // Feed only what the terminal took: a partial write is retried by the
+            // caller with the rest, which must not reach the model twice.
+            std::task::Poll::Ready(Ok(written)) => {
+                let this = &mut *self;
+                this.state.feed(&buf[..written]);
+                if this.resets.saw_reset(&buf[..written]) {
+                    this.chrome_lost = true;
+                }
+                std::task::Poll::Ready(Ok(written))
+            }
+            other => other,
+        }
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let this = &mut *self;
+        if this.state.suspended.load(std::sync::atomic::Ordering::SeqCst) {
+            // The AH TUI took the terminal after the reset; the chrome is
+            // repainted when it exits, and must not be drawn over it.
+            this.chrome_lost = false;
+        }
+        if this.chrome_lost && this.chrome.is_empty() {
+            this.chrome_lost = false;
+            let (cols, rows) = (this.window)();
+            this.chrome = attach_chrome::status_row(rows, cols);
+        }
+        while !this.chrome.is_empty() {
+            match std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.chrome) {
+                std::task::Poll::Ready(Ok(0)) => {
+                    return std::task::Poll::Ready(Err(std::io::ErrorKind::WriteZero.into()));
+                }
+                std::task::Poll::Ready(Ok(written)) => {
+                    this.chrome.drain(..written);
+                }
+                std::task::Poll::Ready(Err(error)) => return std::task::Poll::Ready(Err(error)),
+                std::task::Poll::Pending => return std::task::Poll::Pending,
+            }
+        }
+        std::pin::Pin::new(&mut this.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
+/// Draw `bytes` on the terminal, outside the agent's output path.
+async fn paint(bytes: &[u8]) {
+    let mut stdout = tokio::io::stdout();
+    let _ = stdout.write_all(bytes).await;
+    let _ = stdout.flush().await;
+}
+
+/// Repaint the agent's screen from the model, then the status row.
+async fn repaint_agent(state: &ViewerState) {
+    let (cols, rows) = current_viewport();
+    paint(&attach_chrome::repaint(&state.snapshot(), rows, cols)).await;
+}
+
+/// What the palette made of one chunk of keys.
+enum PaletteStep {
+    /// Escape or Enter: close the palette.
+    Dismiss,
+    /// A command named by the chunk (a key sequence the palette maps to one).
+    Command(Command),
+    /// Printable text, and what is left of the filter after backspaces.
+    Filter(String),
+    /// Anything else: the palette stays as it is.
+    Stay,
+}
+
+/// The palette's reading of one chunk of keys. None of them reach the agent
+/// while the palette is open.
+fn palette_step(chunk: &[u8], filter: &str) -> PaletteStep {
+    if chunk.windows(3).any(|w| w == b"\x1bOS") || chunk.windows(5).any(|w| w == b"\x1b[14~") {
+        return PaletteStep::Command(Command::SwitchTui);
+    }
+    if chunk.windows(5).any(|w| w == b"\x1b[21~") {
+        return PaletteStep::Command(Command::Close);
+    }
+    if chunk == [0x1b] || chunk.iter().any(|byte| *byte == b'\r' || *byte == b'\n') {
+        return PaletteStep::Dismiss;
+    }
+    if chunk.contains(&0x7f) || chunk.contains(&0x08) {
+        let mut next = filter.to_string();
+        for _ in chunk.iter().filter(|b| **b == 0x7f || **b == 0x08) {
+            next.pop();
+        }
+        return PaletteStep::Filter(next);
+    }
+    let typed: String = chunk
+        .iter()
+        .filter(|byte| byte.is_ascii_graphic() || **byte == b' ')
+        .map(|byte| char::from(*byte))
+        .collect();
+    if typed.is_empty() {
+        return PaletteStep::Stay;
+    }
+    PaletteStep::Filter(format!("{filter}{typed}"))
+}
+
+/// The session's snapshot mode as the attached viewer learns it: empty until
+/// the server answers (or for good, when it cannot), which reads as a session
+/// that takes snapshots (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
+pub type SnapshotModeCell = std::sync::Arc<std::sync::OnceLock<ah_tui::view_model::FsSnapshotMode>>;
+
+/// Show the palette and read keys until one of them closes it or names a
+/// command. `rest` holds keys that came in the same read as the leader;
+/// `snapshots` is the session's snapshot mode as known when the palette
+/// opens, which decides whether the recorded-changes command is listed.
+async fn palette_session(
+    mut rest: Vec<u8>,
+    stdin: &mut tokio::io::Stdin,
+    snapshots: ah_tui::view_model::FsSnapshotMode,
+) -> Option<Command> {
+    let rows_all = attach_chrome::palette_rows(snapshots);
+    let mut filter = String::new();
+    let (cols, rows) = current_viewport();
+    paint(&attach_chrome::palette(
+        rows,
+        cols,
+        &filter,
+        &attach_chrome::filtered_rows(&rows_all, &filter),
+    ))
+    .await;
+    let mut buf = [0u8; 1024];
+    loop {
+        let chunk = if rest.is_empty() {
+            use tokio::io::AsyncReadExt;
+            match stdin.read(&mut buf).await {
+                Ok(0) | Err(_) => return None,
+                Ok(n) => buf[..n].to_vec(),
+            }
+        } else {
+            std::mem::take(&mut rest)
+        };
+        match palette_step(&chunk, &filter) {
+            PaletteStep::Dismiss => return None,
+            PaletteStep::Command(command) => return Some(command),
+            PaletteStep::Filter(next) => filter = next,
+            PaletteStep::Stay => continue,
+        }
+        let (cols, rows) = current_viewport();
+        paint(&attach_chrome::palette(
+            rows,
+            cols,
+            &filter,
+            &attach_chrome::filtered_rows(&rows_all, &filter),
+        ))
+        .await;
+    }
+}
+
+/// Give the terminal to the AH TUI (`ah tui`, or the program
+/// `AH_ATTACH_TUI_COMMAND` names), and come back to the agent's screen when it
+/// exits.
+async fn run_tui(state: &ViewerState) {
+    state.suspended.store(true, std::sync::atomic::Ordering::SeqCst);
+    paint(b"\x1b[r\x1b[2J\x1b[H").await;
+    // The viewer holds raw mode from `RawModeGuard::engage`. The TUI is a child
+    // that expects a terminal it can configure, so the viewer lets go of raw
+    // mode for the child's run; crossterm keeps the saved state, so re-entering
+    // raw mode is only meaningful after this explicit disable.
+    let _ = crossterm::terminal::disable_raw_mode();
+    let program = tui_program_override(std::env::var_os(TUI_COMMAND_ENV));
+    let status =
+        tokio::task::spawn_blocking(move || -> std::io::Result<std::process::ExitStatus> {
+            match program {
+                Some(program) => std::process::Command::new(program).status(),
+                None => {
+                    let ah = std::env::current_exe()?;
+                    std::process::Command::new(ah).arg("tui").status()
+                }
+            }
+        })
+        .await;
+    if !matches!(status, Ok(Ok(_))) {
+        tracing::warn!(
+            component = "ah-cli",
+            operation = "attach",
+            "the AH TUI did not run; back to the agent's screen"
+        );
+    }
+    // The TUI restores the terminal to cooked mode when it exits, and the viewer
+    // takes keys as bytes again only in raw mode: put it back before the repaint.
+    let raw = crossterm::terminal::enable_raw_mode();
+    if raw.is_err() {
+        tracing::warn!(
+            component = "ah-cli",
+            operation = "attach",
+            "could not put the terminal back in raw mode after the AH TUI"
+        );
+    }
+    state.suspended.store(false, std::sync::atomic::Ordering::SeqCst);
+    repaint_agent(state).await;
+}
+
+/// Run an attached terminal over `stream` until the user detaches or the
+/// session ends.
+///
+/// `snapshots` receives whether the session takes filesystem snapshots, asked
+/// in the background so the attach never waits for it: without them the
+/// palette does not offer the recorded-changes command
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1). The status row shows
+/// only the leader caption, so it has no changes segment either way.
+///
 /// `read_only` suppresses the input path entirely rather than filtering it:
 /// a viewer has nothing to send, and not opening the path at all is one fewer
 /// place for a bypass to hide. The executor enforces this again regardless.
@@ -152,27 +573,39 @@ pub async fn run_attached_terminal<S>(
     prediction_mode: PredictionMode,
     prediction_threshold: Duration,
     prediction_transport: PredictionTransport,
+    on_close: Option<OnClose>,
+    snapshots: SnapshotModeCell,
 ) -> Result<AttachExit>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let _raw = RawModeGuard::engage();
 
+    // The viewer's own screen: the last row is the status row, and the agent
+    // gets the rest.
+    let (window_cols, window_rows) = current_viewport();
+    let (agent_cols, agent_rows) = attach_chrome::agent_viewport(window_rows, window_cols);
+    let state = ViewerState::new(agent_rows, agent_cols);
+    paint(&attach_chrome::status_row(window_rows, window_cols)).await;
+
     // The follower reads its "stdin" from here; we feed it the user's keys
-    // minus the detach sequence.
+    // minus the commands and the detach sequence.
     let (follower_stdin, mut stdin_writer) = tokio::io::duplex(8192);
     let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<FollowerToServer>();
 
     // Tell the session our size immediately, so it can join the
     // smallest-viewport negotiation before the first frame is drawn.
-    let (cols, rows) = current_viewport();
-    let _ = control_tx.send(FollowerToServer::Resize { cols, rows });
-    let resize_task = spawn_resize_forwarder(control_tx.clone());
+    let _ = control_tx.send(FollowerToServer::Resize {
+        cols: agent_cols,
+        rows: agent_rows,
+    });
+    let resize_task = spawn_resize_forwarder(control_tx.clone(), state.clone());
 
     let (detach_tx, detach_rx) = tokio::sync::oneshot::channel::<()>();
     let input_task = if read_only {
         None
     } else {
+        let input_state = state.clone();
         Some(tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
             let mut stdin = tokio::io::stdin();
@@ -196,6 +629,34 @@ where
                     }
                     return;
                 }
+                let mut next = outcome.command;
+                let mut rest = outcome.rest;
+                while let Some(command) = next.take() {
+                    match command {
+                        Command::Close => {
+                            // The session keeps running until the stop takes effect,
+                            // and the viewer keeps following it, so it ends with it.
+                            if let Some(on_close) = &on_close {
+                                on_close();
+                            }
+                        }
+                        Command::SwitchTui => run_tui(&input_state).await,
+                        Command::Palette => {
+                            // While the palette is open, the agent's output goes to the
+                            // screen model only, so it cannot draw over the palette's rows;
+                            // the screen is repainted from the model when it closes.
+                            input_state.suspended.store(true, std::sync::atomic::Ordering::SeqCst);
+                            next = palette_session(
+                                std::mem::take(&mut rest),
+                                &mut stdin,
+                                snapshots.get().copied().unwrap_or_default(),
+                            )
+                            .await;
+                            input_state.suspended.store(false, std::sync::atomic::Ordering::SeqCst);
+                            repaint_agent(&input_state).await;
+                        }
+                    }
+                }
             }
         }))
     };
@@ -205,7 +666,7 @@ where
         stream,
         FollowerStdio {
             stdin: follower_stdin,
-            stdout: tokio::io::stdout(),
+            stdout: ScreenWriter::new(tokio::io::stdout(), state.clone(), current_viewport),
         },
         FollowerOptions {
             prediction_mode,
@@ -213,6 +674,9 @@ where
             prediction_threshold,
             control_rx: Some(control_rx),
             exit_status_tx: Some(exit_tx),
+            // The viewer paints from the recorder's screen, so a late attach shows
+            // the agent's current screen, not the frames still retained.
+            request_screen_backlog: true,
             ..FollowerOptions::default()
         },
     ));
@@ -235,13 +699,17 @@ where
         task.abort();
     }
     resize_task.abort();
+    // The scrolling region is the terminal's again.
+    paint(b"\x1b[r").await;
     Ok(exit)
 }
 
-/// Forward window-size changes to the session for as long as the attach lasts.
+/// Forward window-size changes to the session for as long as the attach lasts,
+/// keeping the screen model and the status row at the new size.
 #[cfg(unix)]
 fn spawn_resize_forwarder(
     control_tx: tokio::sync::mpsc::UnboundedSender<FollowerToServer>,
+    state: ViewerState,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let Ok(mut signals) =
@@ -250,7 +718,16 @@ fn spawn_resize_forwarder(
             return;
         };
         while signals.recv().await.is_some() {
-            let (cols, rows) = current_viewport();
+            let (window_cols, window_rows) = current_viewport();
+            let (cols, rows) = attach_chrome::agent_viewport(window_rows, window_cols);
+            if let Ok(mut screen) = state.screen.lock() {
+                screen.resize(rows, cols);
+            }
+            // While the AH TUI has the terminal, the status row belongs to the
+            // viewer's screen, not the TUI's: it is repainted when the TUI exits.
+            if !state.suspended.load(std::sync::atomic::Ordering::SeqCst) {
+                paint(&attach_chrome::status_row(window_rows, window_cols)).await;
+            }
             if control_tx.send(FollowerToServer::Resize { cols, rows }).is_err() {
                 return;
             }
@@ -262,6 +739,7 @@ fn spawn_resize_forwarder(
 #[cfg(not(unix))]
 fn spawn_resize_forwarder(
     _control_tx: tokio::sync::mpsc::UnboundedSender<FollowerToServer>,
+    _state: ViewerState,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async {})
 }
@@ -279,7 +757,73 @@ pub async fn connect_local(
 
 #[cfg(test)]
 mod tests {
+
+    /// `AH_ATTACH_TUI_COMMAND` is a test seam: a production build ignores it, so
+    /// a user's environment cannot redirect `Ctrl+^ F4` to another program. The
+    /// seam is honoured only when the `attach-tui-seam` feature is enabled, which
+    /// the test suite turns on.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn tui_seam_is_honoured_only_with_the_test_feature() {
+        let override_value = Some(std::ffi::OsString::from("/tmp/some-program"));
+        let honoured = tui_program_override(override_value);
+        if cfg!(feature = "attach-tui-seam") {
+            assert_eq!(
+                honoured,
+                Some(std::ffi::OsString::from("/tmp/some-program"))
+            );
+        } else {
+            assert_eq!(honoured, None, "a production build must ignore the seam");
+        }
+    }
     use super::*;
+
+    /// A full reset is seen whole, split across two writes, and not in output
+    /// that only has an escape before some other byte.
+    #[test]
+    fn full_reset_watch_sees_a_reset_split_across_writes() {
+        let mut watch = FullResetWatch::default();
+        assert!(!watch.saw_reset(b"plain \x1b[0m output"));
+        assert!(watch.saw_reset(b"before\x1bcafter"));
+        assert!(!watch.saw_reset(b"ends with an escape \x1b"));
+        assert!(watch.saw_reset(b"c continues it"));
+        assert!(!watch.saw_reset(b"\x1b"));
+        assert!(!watch.saw_reset(b"[?25l"));
+    }
+
+    fn fixed_window() -> (u16, u16) {
+        (100, 30)
+    }
+
+    /// Output that resets the terminal wipes the viewer's status row and
+    /// scroll region; the next flush draws them again, after the output, and
+    /// the chrome never reaches the screen model (a late viewer's snapshot
+    /// starts with such a reset).
+    #[tokio::test]
+    async fn screen_writer_redraws_the_chrome_after_a_reset() {
+        let state = ViewerState::new(29, 100);
+        let mut writer = ScreenWriter::new(Vec::<u8>::new(), state.clone(), fixed_window);
+        writer.write_all(b"\x1bcSNAPSHOT").await.expect("write");
+        writer.flush().await.expect("flush");
+        let chrome = attach_chrome::status_row(30, 100);
+        let mut expected = b"\x1bcSNAPSHOT".to_vec();
+        expected.extend_from_slice(&chrome);
+        assert_eq!(
+            writer.inner, expected,
+            "the chrome follows the reset's output"
+        );
+        let model = state.snapshot();
+        assert!(
+            !String::from_utf8_lossy(&model).contains(attach_chrome::STATUS_CAPTION),
+            "the chrome must stay out of the agent's screen model"
+        );
+
+        // Output without a reset leaves the chrome alone.
+        writer.inner.clear();
+        writer.write_all(b"more output").await.expect("write");
+        writer.flush().await.expect("flush");
+        assert_eq!(writer.inner, b"more output".to_vec());
+    }
 
     #[test]
     #[serial_test::parallel(env)]
@@ -342,5 +886,70 @@ mod tests {
         // `a` was typed before the detach and belongs to the session; `z` was
         // typed after and belongs to whatever the user does next.
         assert_eq!(outcome.forward, vec![b'a']);
+    }
+    /// `Ctrl+^ F10` asks for the close command, and the keys before it are
+    /// forwarded; the keys after it are handed back, not sent to the session.
+    #[test]
+    fn close_command_forwards_before_and_returns_the_rest() {
+        let mut scanner = DetachScanner::default();
+        let outcome = scanner.scan(b"abc\x1e\x1b[21~xyz");
+        assert_eq!(outcome.command, Some(Command::Close));
+        assert!(!outcome.detach);
+        assert_eq!(outcome.forward, b"abc".to_vec());
+        assert_eq!(outcome.rest, b"xyz".to_vec());
+    }
+
+    /// The close command may arrive split across reads.
+    #[test]
+    fn close_command_split_across_reads_still_closes() {
+        let mut scanner = DetachScanner::default();
+        assert_eq!(scanner.scan(b"\x1e\x1b[2").command, None);
+        assert_eq!(scanner.scan(b"1~").command, Some(Command::Close));
+    }
+
+    /// `Ctrl+^ ?` opens the palette, and `Ctrl+^ F4` switches to the AH TUI.
+    #[test]
+    fn palette_and_tui_commands() {
+        let mut scanner = DetachScanner::default();
+        assert_eq!(scanner.scan(b"\x1e?").command, Some(Command::Palette));
+        assert_eq!(
+            scanner.scan(b"\x1e\x1bOS").command,
+            Some(Command::SwitchTui)
+        );
+        assert_eq!(
+            scanner.scan(b"\x1e\x1b[14~").command,
+            Some(Command::SwitchTui)
+        );
+    }
+
+    /// Two leaders send one literal leader through, as with Ctrl-b.
+    #[test]
+    fn leader_pressed_twice_sends_a_literal_leader() {
+        let mut scanner = DetachScanner::default();
+        let outcome = scanner.scan(b"\x1e\x1e");
+        assert_eq!(outcome.command, None);
+        assert_eq!(outcome.forward, vec![0x1e]);
+    }
+
+    /// A leader followed by ordinary keys is not a command: every byte goes to
+    /// the session, the leader included.
+    #[test]
+    fn leader_then_other_keys_forwards_them_all() {
+        let mut scanner = DetachScanner::default();
+        let outcome = scanner.scan(b"\x1e x");
+        assert_eq!(outcome.command, None);
+        assert_eq!(outcome.forward, vec![0x1e, b' ', b'x']);
+        let partial = scanner.scan(b"\x1e\x1b[2x");
+        assert_eq!(partial.command, None);
+        assert_eq!(partial.forward, vec![0x1e, 0x1b, b'[', b'2', b'x']);
+    }
+
+    /// A bare F4 is the agent's: it is not a leader command.
+    #[test]
+    fn bare_f4_is_forwarded_to_the_agent() {
+        let mut scanner = DetachScanner::default();
+        let outcome = scanner.scan(b"\x1bOS");
+        assert_eq!(outcome.command, None);
+        assert_eq!(outcome.forward, b"\x1bOS".to_vec());
     }
 }

@@ -1542,6 +1542,7 @@ fn notification_kind_as_str(k: NotificationKind) -> &'static str {
         NotificationKind::ExecutorUnhealthy => "ExecutorUnhealthy",
         NotificationKind::QuotaExceeded => "QuotaExceeded",
         NotificationKind::ResourceCleanupSuggested => "ResourceCleanupSuggested",
+        NotificationKind::SessionCacheExpiring => "SessionCacheExpiring",
     }
 }
 
@@ -1573,6 +1574,7 @@ fn notification_kind_from_str(s: &str) -> Option<NotificationKind> {
         "ExecutorUnhealthy" => NotificationKind::ExecutorUnhealthy,
         "QuotaExceeded" => NotificationKind::QuotaExceeded,
         "ResourceCleanupSuggested" => NotificationKind::ResourceCleanupSuggested,
+        "SessionCacheExpiring" => NotificationKind::SessionCacheExpiring,
         _ => return None,
     })
 }

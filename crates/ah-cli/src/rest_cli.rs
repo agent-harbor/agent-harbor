@@ -402,6 +402,14 @@ impl RestTarget {
         self.request_json(Method::POST, path, Some(body)).await
     }
 
+    pub async fn put_json<T: DeserializeOwned, B: Serialize>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
+        self.request_json(Method::PUT, path, Some(body)).await
+    }
+
     pub async fn patch_json<T: DeserializeOwned, B: Serialize>(
         &self,
         path: &str,
@@ -1636,7 +1644,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");
@@ -1666,7 +1677,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");
@@ -1699,7 +1713,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");
@@ -1732,7 +1749,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");

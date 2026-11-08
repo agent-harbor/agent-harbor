@@ -1,0 +1,140 @@
+{
+  "derivedFrom": {
+    "batch": "batch-09.json",
+    "alias": "r7",
+    "repo": "nim-everywhere"
+  },
+  "capturedAt": "2026-11-04T13:07:00Z",
+  "edit": "statusCheckRollup.state of PR #14 (agents-to-dev-2026-11-04) changed FAILURE -> SUCCESS",
+  "repo": "nim-everywhere",
+  "expected": {
+    "phase": "pr-green",
+    "stabilisation": "agents-to-dev-2026-11-04",
+    "pr": 14
+  },
+  "response": {
+    "data": {
+      "r0": {
+        "dev": {
+          "compare": {
+            "aheadBy": 13,
+            "behindBy": 0
+          }
+        },
+        "agents": {
+          "target": {
+            "oid": "1ef439320e7c11cad9a11a13960e94d37afe8482"
+          }
+        },
+        "a2d": {
+          "nodes": [
+            {
+              "name": "agents-to-dev-2026-11-04",
+              "target": {
+                "oid": "1ef439320e7c11cad9a11a13960e94d37afe8482",
+                "committedDate": "2026-11-04T04:45:28Z"
+              },
+              "toDev": {
+                "behindBy": 13
+              }
+            }
+          ]
+        },
+        "prs": {
+          "nodes": [
+            {
+              "number": 14,
+              "headRefName": "agents-to-dev-2026-11-04",
+              "state": "OPEN",
+              "mergedAt": null,
+              "url": "https://github.com/metacraft-labs/nim-everywhere/pull/14",
+              "commits": {
+                "nodes": [
+                  {
+                    "commit": {
+                      "statusCheckRollup": {
+                        "state": "SUCCESS"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "number": 13,
+              "headRefName": "agents-to-dev-2026-10-31",
+              "state": "CLOSED",
+              "mergedAt": null,
+              "url": "https://github.com/metacraft-labs/nim-everywhere/pull/13",
+              "commits": {
+                "nodes": [
+                  {
+                    "commit": {
+                      "statusCheckRollup": {
+                        "state": "FAILURE"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "number": 12,
+              "headRefName": "agents-to-dev-2026-10-03",
+              "state": "MERGED",
+              "mergedAt": "2026-10-19T11:45:30Z",
+              "url": "https://github.com/metacraft-labs/nim-everywhere/pull/12",
+              "commits": {
+                "nodes": [
+                  {
+                    "commit": {
+                      "statusCheckRollup": {
+                        "state": "FAILURE"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "number": 11,
+              "headRefName": "ci/cancel-superseded-pr-runs",
+              "state": "MERGED",
+              "mergedAt": "2026-09-29T23:22:36Z",
+              "url": "https://github.com/metacraft-labs/nim-everywhere/pull/11",
+              "commits": {
+                "nodes": [
+                  {
+                    "commit": {
+                      "statusCheckRollup": {
+                        "state": "FAILURE"
+                      }
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "number": 10,
+              "headRefName": "feat/rs256-shared-verifier",
+              "state": "MERGED",
+              "mergedAt": "2026-09-29T22:38:32Z",
+              "url": "https://github.com/metacraft-labs/nim-everywhere/pull/10",
+              "commits": {
+                "nodes": [
+                  {
+                    "commit": {
+                      "statusCheckRollup": {
+                        "state": "FAILURE"
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    }
+  }
+}

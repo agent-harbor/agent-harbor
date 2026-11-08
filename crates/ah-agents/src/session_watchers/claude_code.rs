@@ -431,6 +431,17 @@ pub struct ClaudeCodeSessionWatcher {
 }
 
 impl ClaudeCodeSessionWatcher {
+    /// Whether `event` is the copy of a record Claude Code wrote again, whose
+    /// first copy was already converted (the watch reads each record once). It
+    /// keeps the copy's raw line, so a reader of raw lines must skip it to
+    /// read each record once.
+    pub fn is_record_written_again(event: &SessionFileEvent) -> bool {
+        matches!(
+            &event.entry_type,
+            SessionEntryType::Unknown { description } if description == RECORD_WRITTEN_AGAIN
+        )
+    }
+
     /// Create a new Claude Code session watcher.
     ///
     /// # Arguments

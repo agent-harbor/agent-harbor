@@ -6,14 +6,17 @@
  *
  * e2e_webui_stopped_question_routes_to_input_required_inbox: a session that
  * stopped/parked (Dormant) on an unanswered blocking `agent_question` appears in
- * the Input-Required inbox in the `blocked` bucket (ahead of async feedback).
- * Answering it from the inbox uses the same answer path as the inline card
+ * the inbox: the bell counts it in the `blocked` (agent stopped) level, and
+ * Next opens its task-details page (the Input Required Modal is retired,
+ * specs/Inbox-Prioritization.md § "Navigation: Prev and Next beside the Bell").
+ * Answering it there uses the same answer path as every inline card
  * (`ApiClient.answerQuestion` → session-scoped feedback `respond` →
  * `Session::deliver`), which unblocks (and resumes) the session.
  *
- * Only the network/API boundary is mocked (sessions list + the respond
- * endpoint). The blocked-bucket routing and the answer-shaping client path run
- * for real.
+ * Only the network/API boundary is mocked (the respond endpoint and the page's
+ * event stream). The session's events are pushed into the mock server, whose
+ * real inbox fold and order (`GET /api/v1/inbox`) route it; the answer-shaping
+ * client path runs for real.
  *
  * ENV-GATED: requires the mock control API and SSR server provided by
  * start-servers.sh. The WebUI E2E CI job sets AH_E2E_WEBUI_LIVE=1; focused
@@ -45,6 +48,8 @@ test.describe('AQA M6 — inbox-on-stop', () => {
   test.skip(!LIVE, 'requires the SSR app + mock control API (set AH_E2E_WEBUI_LIVE=1)');
 
   test('e2e_webui_stopped_question_routes_to_input_required_inbox', async ({ page }) => {
+    // The first visit to a task page compiles it on the dev server.
+    test.setTimeout(120_000);
     const mockServer = new MockServerClient();
     const context = mockServer.createTestContext('aqa-m6-inbox');
     const defaultContext = new TestContext(getMockApiBaseUrl(), 'default');
@@ -63,6 +68,13 @@ test.describe('AQA M6 — inbox-on-stop', () => {
     ];
     await context.setSessionsState(sessions);
     await defaultContext.setSessionsState(sessions);
+    // The question and the park, as the recorder reports them.
+    const parked = [
+      AGENT_QUESTION_EVENT,
+      { type: 'session_awaiting_input', request: REQUEST_ID, timestamp: 1_700_000_000 },
+    ];
+    await context.pushEvents(SESSION_ID, parked);
+    await defaultContext.pushEvents(SESSION_ID, parked);
 
     let answered: { url: string; body: unknown } | null = null;
     await page.route(
@@ -93,20 +105,30 @@ test.describe('AQA M6 — inbox-on-stop', () => {
     });
     await page.waitForFunction(() => document.body.dataset['hydrated'] === 'true');
 
-    // The Input-Required indicator surfaces the blocked (agent-stopped) session.
-    const indicator = page.getByTestId('input-required-indicator');
+    // The bell counts the blocked (agent-stopped) session.
+    const indicator = page.locator('[data-testid="input-required-indicator"]:visible');
     await expect(indicator).toBeVisible();
-    await page.getByTestId('input-required-trigger').click();
+    await expect(page.locator('[data-testid="input-required-trigger"]:visible')).toContainText('1');
 
-    // The inbox modal shows the blocked question ahead of async feedback.
-    const modal = page.getByTestId('input-required-modal');
-    await expect(modal).toBeVisible();
-    await expect(modal).toContainText(TASK_TITLE);
-    await expect(modal).toContainText('Agent has stopped and is waiting for your input');
+    // Next opens the item on its own page; no modal exists any more.
+    // The access gate may re-render the shell once after hydration, so the
+    // first click is retried until it lands on the settled header.
+    await expect(async () => {
+      await page.locator('[data-testid="inbox-next"]:visible').click();
+      await expect(page).toHaveURL(new RegExp(`/tasks/${SESSION_ID}`), { timeout: 2000 });
+    }).toPass();
+    await expect(page.locator('[data-testid="input-required-modal"]:visible')).toHaveCount(0);
+    const strip = page.locator('[data-testid="inbox-item-strip"]:visible');
+    await expect(strip).toContainText('1 of 1');
 
-    // Answer the single-choice question from the inbox.
-    await modal.getByRole('radio', { name: 'SQLite' }).click();
-    await modal.getByTestId('agent-question-submit').click();
+    // A coding session opens on its native terminal (the WebUI terminal
+    // bridge); the inline card is on the Activity tab.
+    await page.getByRole('tab', { name: 'Activity' }).click();
+    // Answer the single-choice question on its inline card.
+    const card = page.locator('[data-testid="agent-question-card"]:visible').first();
+    await expect(card).toContainText('Which database should the module use?');
+    await card.getByRole('radio', { name: 'SQLite' }).click();
+    await card.getByTestId('agent-question-submit').click();
 
     // The answer reached the same respond/deliver seam.
     await expect.poll(() => answered).not.toBeNull();

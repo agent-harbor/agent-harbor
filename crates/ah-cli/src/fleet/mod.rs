@@ -31,7 +31,7 @@
 //! §2.4.2 is explicit that a self-enrollment failure "is recorded on the
 //! enrollment row and surfaced by `ah enroll status`, but it **never** fails
 //! the user's actual command". A process-local error would not survive the
-//! daemon, and the daemon idles out — so the row carries
+//! daemon, which may stop or be restarted at any time — so the row carries
 //! [`EnrollmentEntry::last_error`] and `ah enroll status` reads it back off
 //! disk.
 
@@ -260,7 +260,7 @@ fn identity_material_is_usable(paths: &EnrollmentPaths, name: &str) -> bool {
 /// The leaf is the first PEM block: `redeem_bootstrap_jwt` writes the issued
 /// SVID first and any intermediates after it, which is also the order rustls
 /// requires of a client certificate chain (RFC 8446 §4.4.2).
-fn svid_not_after(cert_path: &std::path::Path) -> Option<chrono::DateTime<chrono::Utc>> {
+pub(crate) fn svid_not_after(cert_path: &std::path::Path) -> Option<chrono::DateTime<chrono::Utc>> {
     let raw = std::fs::read(cert_path).ok()?;
     let (_rest, pem) = x509_parser::pem::parse_x509_pem(&raw).ok()?;
     let cert = pem.parse_x509().ok()?;
@@ -598,16 +598,19 @@ fn auto_row_skeleton(name: &str, server: &str) -> EnrollmentEntry {
 /// material, so [`row_is_connectable`] keeps it out of the connection pool: it
 /// is a diagnostic, not an enrollment.
 fn record_failure(registry: &mut EnrollmentRegistry, name: &str, server: &str, error: &str) {
+    // A fleet's refusal may quote the credential it was sent, and the row is
+    // shown by `ah enroll status` (specs/Fleet-Observability.md FOBS-AREQ4).
+    let error = ah_rest_api_contract::redaction::redact_secrets(error);
     if let Some(row) = registry.get_mut(name) {
         // Defensive: `reconcile_once` already refuses to reach an operator row,
         // and this keeps that true even if a future caller forgets.
         if row.is_daemon_owned() {
-            row.last_error = Some(error.to_string());
+            row.last_error = Some(error);
         }
         return;
     }
     let mut row = auto_row_skeleton(name, server);
-    row.last_error = Some(error.to_string());
+    row.last_error = Some(error);
     registry.upsert(row);
 }
 
@@ -1149,37 +1152,74 @@ pub async fn poke_daemon_reconcile(spawn: DaemonSpawn) -> Result<Option<String>>
                 .await
                 .context("reach the per-user daemon's control socket")?
         }
-        DaemonSpawn::Never => {
-            // Connect by path rather than through `ensure_daemon_running`,
-            // which would fork a daemon when none answers. Signing out must
-            // never bring one up; with no daemon running there is nothing to
-            // tear down that the in-process registry pass has not already done.
-            let pid_file_path = crate::daemon::resolve_active_pid_file_path();
-            let control_sock = match crate::daemon::read_pid_file_opt(&pid_file_path) {
-                Ok(Some(pid)) if crate::daemon::is_pid_alive(pid.pid) => pid.control_sock,
-                _ => return Ok(None),
-            };
-            match ah_ipc::connect(&control_sock).await {
-                Ok(stream) => Box::new(stream) as ah_ipc::BoxedIpcStream,
-                // The daemon exited between reading its PID file and dialing
-                // it. That is the "no daemon running" case, not an error.
-                Err(err) => {
-                    tracing::debug!(
-                        component = "ah-fleet-reconcile",
-                        socket = %control_sock.display(),
-                        error = %err,
-                        "no daemon answered the control socket; nothing to poke"
-                    );
-                    return Ok(None);
-                }
-            }
-        }
+        DaemonSpawn::Never => match connect_running_daemon().await? {
+            Some(stream) => stream,
+            None => return Ok(None),
+        },
     };
     let summary = ah_server::rpc::client::reconcile_fleet_on_stream(&mut stream)
         .await
         .map_err(|err| anyhow::anyhow!("{err}"))
         .context("ask the daemon to reconcile the fleet")?;
     Ok(Some(summary))
+}
+
+/// Connect to the per-user daemon's control socket if one is running, and
+/// never start one.
+///
+/// Connects by path rather than through `ensure_daemon_running`, which would
+/// fork a daemon when none answers: signing out, and reading status, must never
+/// bring one up. `Ok(None)` is "no daemon is running".
+async fn connect_running_daemon() -> Result<Option<ah_ipc::BoxedIpcStream>> {
+    let pid_file_path = crate::daemon::resolve_active_pid_file_path();
+    let control_sock = match crate::daemon::read_pid_file_opt(&pid_file_path) {
+        Ok(Some(pid)) if crate::daemon::is_pid_alive(pid.pid) => pid.control_sock,
+        _ => return Ok(None),
+    };
+    match ah_ipc::connect(&control_sock).await {
+        Ok(stream) => Ok(Some(Box::new(stream) as ah_ipc::BoxedIpcStream)),
+        // The daemon exited between reading its PID file and dialing it. That
+        // is the "no daemon running" case, not an error.
+        Err(err) => {
+            tracing::debug!(
+                component = "ah-fleet-reconcile",
+                socket = %control_sock.display(),
+                error = %err,
+                "no daemon answered the control socket"
+            );
+            Ok(None)
+        }
+    }
+}
+
+/// How long `ah login status` waits for the per-user daemon's answer. A daemon
+/// that accepted the connection and then never replies (a wedged one, or one
+/// predating the request that neither answers nor closes) must not hang the
+/// status command: its rows are then reported from the registry.
+const DAEMON_STATUS_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The per-user daemon's own fleet enrollments — the `auto` rows it runs — as
+/// it reports them over `GetFleetEnrollments` (Fleet-Observability.md §4.2:
+/// "Automatic enrollments are answered by the daemon that owns them").
+///
+/// `Ok(None)` when no daemon is running. An `Err` is a daemon that is running
+/// and could not answer (it predates the request, has no fleet pool, or timed
+/// out); callers report its rows from the registry instead.
+pub async fn daemon_fleet_enrollments()
+-> Result<Option<Vec<crate::enroll::control_protocol::EnrollmentStatus>>> {
+    let Some(mut stream) = connect_running_daemon().await? else {
+        return Ok(None);
+    };
+    let answer = tokio::time::timeout(
+        DAEMON_STATUS_TIMEOUT,
+        ah_server::rpc::client::fleet_enrollments_on_stream(&mut stream),
+    )
+    .await
+    .map_err(|_| anyhow::anyhow!("the daemon did not answer within {DAEMON_STATUS_TIMEOUT:?}"))?
+    .map_err(|err| anyhow::anyhow!("{err}"))
+    .context("ask the daemon for its fleet enrollments")?;
+    let rows = serde_json::from_value(answer).context("decode the daemon's enrollment rows")?;
+    Ok(Some(rows))
 }
 
 /// Poke the daemon, reducing any failure to a warning.
@@ -1546,5 +1586,25 @@ mod tests {
             "the operator row vanished from the configured registry; summary={}",
             summary.to_json()
         );
+    }
+
+    /// A fleet's refusal is stored in the registry row that `ah enroll
+    /// status` shows; text quoting a credential is kept scrubbed
+    /// (specs/Fleet-Observability.md FOBS-AREQ4).
+    #[test]
+    fn a_recorded_failure_quoting_a_token_is_scrubbed() {
+        let mut registry = EnrollmentRegistry::default();
+        super::record_failure(
+            &mut registry,
+            "fleet-a",
+            "https://fleet.invalid",
+            "the fleet refused ahps_canary-0123456789",
+        );
+        let stored = registry
+            .get("fleet-a")
+            .and_then(|row| row.last_error.clone())
+            .expect("the failure is recorded");
+        assert!(stored.starts_with("the fleet refused "), "{stored}");
+        assert!(!stored.contains("ahps_"), "{stored}");
     }
 }

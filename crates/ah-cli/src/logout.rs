@@ -49,10 +49,30 @@ pub struct LogoutArgs {
     /// Emit machine-readable JSON instead of human text.
     #[arg(long = "json")]
     pub json: bool,
+
+    /// Remove the operator enrollment NAME and wipe its identity, leaving
+    /// every sign-in as it is (Login-First-Onboarding M6; it replaces
+    /// `ah enroll uninstall`). Plain `ah logout` removes only the automatic
+    /// enrollment of the hub it signs out of.
+    #[arg(
+        long = "enrollment",
+        value_name = "NAME",
+        conflicts_with_all = ["server", "forget_device", "wipe", "all"]
+    )]
+    pub enrollment: Option<String>,
+
+    // Where the enrollment registry and the enrollment-agent's control
+    // socket live, for `--enrollment`.
+    #[command(flatten)]
+    pub location: crate::login::enrollment::EnrollmentLocationArgs,
 }
 
 impl LogoutArgs {
     pub async fn run(self, config: &ConfigResult) -> Result<()> {
+        if let Some(name) = self.enrollment.as_deref() {
+            return remove_operator_enrollment(name, &self.location, self.json, config).await;
+        }
+
         // Server resolution is best-effort for logout: a user may want to log
         // out even with no server configured, so a resolution failure only
         // matters for --all.
@@ -271,4 +291,31 @@ fn print_line(line: &str) {
     {
         println!("{line}");
     }
+}
+
+/// `ah logout --enrollment <NAME>`: remove that operator enrollment and wipe
+/// its identity (CLI/login.md § Planned Changes), through the same removal
+/// `ah enroll uninstall` runs. No session is touched; an automatic enrollment
+/// is refused, because signing out is what removes it.
+async fn remove_operator_enrollment(
+    name: &str,
+    location: &crate::login::enrollment::EnrollmentLocationArgs,
+    json: bool,
+    config: &ConfigResult,
+) -> Result<()> {
+    let paths = location.resolve(config)?;
+    crate::enroll::remove_enrollment(&paths, name, crate::enroll::RemovalScope::OperatorOnly)
+        .await?;
+    if json {
+        crate::rest_cli::print_json(&serde_json::json!({
+            "status": "enrollment_removed",
+            "enrollment": name,
+            "identity_wiped": true,
+        }))?;
+    } else {
+        print_line(&format!(
+            "Removed the enrollment '{name}' and wiped its identity; signed-in sessions are unchanged."
+        ));
+    }
+    Ok(())
 }

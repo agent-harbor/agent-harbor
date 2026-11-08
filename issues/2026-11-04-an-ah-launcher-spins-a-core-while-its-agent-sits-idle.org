@@ -1,0 +1,119 @@
+#+TITLE: An =ah <agent>= launcher's main thread spins a whole core for days while its agent sits idle at its prompt
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-04
+  :observed_in: agent-harbor @ ah 0.6.16-dev (channel release, /nix/store/rzz4gqzpvbc2s8wx6sgf55i5fn7w3zfq-agent-harbor-cli-0.6.16)
+  :area: crates/ah-cli (direct launchers), crates/ah-tui/src/record.rs (live recorder event loop)
+  :END:
+
+* Observed
+  On nixos-ci-bare-003 (32 cores, load average 211-261 on 2026-11-04), five
+  =ah claude --no-sandbox --working-copy in-place --fs-snapshots disable
+  --home-isolation host= processes started by =ai --ah-lite= each used
+  91-95 % of a core continuously. All five were started on 2026-11-02
+  between 08:55 and 08:58 and had accumulated over two days of CPU time each
+  (=ps= TIME 2-00:54:00 to 2-02:48:29 after 53.5 h). Their agents were idle
+  at the Claude Code prompt: the tmux windows (=ro-anywhere@main-manager=,
+  =fleet-creds-proxy@agent-upgrades=, =fleet-creds-holder@agent-upgrades=,
+  =rpi2-infra@rpi2-addon-mgr=, =m-workspace@main-manager=) showed a finished
+  turn ("✻ Worked for 28s · done 9:00 AM") and an empty input box.
+
+  In one of them (pid 3632380) the load is a single thread:
+
+  #+begin_example
+    PID     S  %CPU  TIME+    COMMAND
+  3632382   R  88.8  50,25    ah-main
+  3633501   S   4.9  20:11.28 ah-main
+  Threads: 76
+  voluntary_ctxt_switches: 23 (unchanged over 2 s)
+  #+end_example
+
+  The thread stays runnable without blocking. That is consistent with a busy
+  loop rather than work. This is an inference: no profile was taken.
+
+  It is not plain session age. Other launchers on the same host, 6 to 43.5 h
+  old, used 0-18 % (a 43.5 h one 3.2 %, a 16.1 h one 17.2 %).
+
+* Expected
+  Not specified as a numeric budget. Proposed: a launcher whose agent is idle
+  at its prompt, with no terminal output and no input, should block on its
+  event sources and use no measurable CPU. A launcher that cannot make
+  progress should report a fault (specs/Agent-Session-Supervision.md),
+  not spin.
+
+* Evidence
+  #+begin_src sh
+  ssh nixos-ci-bare-003 'ps -eo pid,etimes,time,%cpu,args | grep "[/]bin/ah claude --no-sandbox"'
+  ssh nixos-ci-bare-003 'top -b -n1 -H -p 3632380 | sed -n 7,10p; grep ctxt /proc/3632380/status'
+  #+end_src
+
+  The processes were left running for diagnosis. They belong to other managers'
+  sessions.
+
+* Suggested direction
+  Take a profile (=perf top -p <pid>= or =gdb -p <pid> -batch -ex "thread apply all bt"=)
+  of a spinning launcher before restarting it, to find the loop. The five
+  started within three minutes of each other, so whatever happened on the host
+  or the hub at 2026-11-02 08:55-08:58 (a daemon restart, a hub reconnect, a
+  PTY or socket that closed) is the first thing to check.
+
+* Related
+  - issues/2026-11-01-a-live-recorder-stops-forwarding-output-and-input-while-its-agent-keeps-working.org
+    (also a live-recorder fault with the agent unaffected; may share a cause)
+
+* Update 2026-11-06: four days on, the spin is pure user time, and macOS shows it too
+
+  Three of the five launchers from 2026-11-02 still run on nixos-ci-bare-003
+  and still spin. The binary is
+  =/nix/store/sqy7kb6wkx7lwq8g1x02ixh6rymvmlhk-agent-harbor-cli-0.6.16/bin/.ah-wrapped=
+  (=readlink /proc/<pid>/exe=); the =rzz4gqzp…= path named above is the
+  build of the other launchers on the host.
+
+  #+begin_example
+  $ ps -eo pid,etime,time,pcpu,args --sort=-pcpu   # 2026-11-06 09:57 +02:00
+  3632380  4-00:59:51 3-20:37:39 95.4 …/ah claude --no-sandbox … --resume c46b086f-…   (ai:3 ro-anywhere@main-manager)
+  3587593  4-01:05:54 3-20:26:12 95.1 …/ah claude --no-sandbox … --resume 2f9087b3-…   (ai:4 fleet-creds-proxy@agent-upgrades)
+  3699472  4-00:55:55 3-19:55:50 94.8 …/ah claude --no-sandbox … --resume 752c1c63-…   (ai:5 rpi2-infra@rpi2-addon-mgr)
+  #+end_example
+
+  The agents in =ai:3= and =ai:4= sit at an empty prompt after a finished
+  turn ("✻ Worked for 28s · done 9:00 AM", "✻ Cooked for 1m 47s · done
+  3:24 AM"). =ai:5= has a draft in its input box and one background shell.
+
+  In each launcher the load is the =ah-main= thread (=top -b -n1 -H -p=:
+  93.4, 98.5 and 99.0 %CPU, 76 threads each). For =ah-main= of 3632380
+  (tid 3632382), over 5 s:
+
+  #+begin_example
+  utime/stime ticks (CLK_TCK 100): 33120884 228092 -> 33121372 228095
+  voluntary/nonvoluntary ctxt:     18902 96112868 -> 18902 96114932
+  wchan: 0
+  #+end_example
+
+  That is 4.88 s of user time and 0.03 s of system time in 5 s, and no
+  voluntary context switch: the thread never blocks and makes almost no
+  system calls, so it spins in user space rather than polling a descriptor.
+  The whole process read 7 792 times in those 5 s (=/proc/3632380/io=
+  =syscr= 544 978 427 -> 544 986 219); those reads are on the other threads.
+  =strace= and =/proc/<tid>/syscall= are refused (=kernel.yama.ptrace_scope
+  = 1=, no sudo used); =perf= and =gdb= are not installed on the host.
+
+  *It is not Linux-only.* On m1 (macOS), =ah claude= pid 58178 (2 d 9 h old,
+  =ai:1 home-net-mgr@main-manager=, the agent waiting at a multiple-choice
+  question) used 5.0 s of CPU in 10 s (=ps -o time=: 2633:23.59 ->
+  2633:28.60), one thread at 64.8 % (=ps -M=). Pid 61703 (=ai:11
+  macos-app@agent-upgrades=, empty prompt) used 6.3 s in 10 s. On arch the
+  busiest =ah claude= showed 12.6 %CPU averaged over its 23.7 h life.
+
+  The Expected section can now cite a target:
+  [[file:../specs/ah-agent-record.md][specs/ah-agent-record.md]] § "11.
+  Performance & Resource Targets" budgets the recorder's write path at "CPU
+  under 5–10% on modern cores" while it is writing. An idle recorder writes
+  nothing, so 95 % of a core is an order of magnitude over the budget for
+  its busiest state.
+
+  The inner =__ah-supervise-command-tree= spinning on the same host is
+  recorded separately:
+  issues/2026-11-06-a-command-tree-supervisor-whose-tree-has-exited-spins-a-core-in-user-space.org.

@@ -68,6 +68,15 @@ Build contract:
   binary is compiled. The release pipeline runs `just build-webui-csr-embed`
   before the Linux package/portable/musl builds and before the Docker build; the
   macOS/Windows Electron builds run the CSR build before compiling `ah`.
+- `git add`-ing the bundle dirties the tree, and the release-channel Nix
+  outputs refuse a dirty tree ([Local-State-Channels.md § Build
+  channels](Local-State-Channels.md#build-channels)). A release job step that
+  evaluates them therefore runs before the embed in that job. The Linux
+  packages job builds the Electron x64 app, whose bundled CLI is the
+  `*-portable-release` Nix outputs, before `just build-webui-csr-embed`. With
+  no git-tracked bundle the flake builds the CSR bundle itself and embeds that
+  (`webuiClientDir` in `nix/packages.nix`), as in the dedicated Electron x64
+  job, which has no embed step.
 - `crates/ah-rest-server/build.rs` declares `rerun-if-changed` on
   `webui/app/dist/client/`, so incremental builds re-embed a rebuilt bundle.
 - The embed is `#[allow_missing = true]` (a missing bundle does not fail
@@ -249,6 +258,14 @@ Installers and package post-install hooks activate a new version as follows:
    successor fails before takeover, the previous current pointer remains in
    place. If no daemon is active, activation succeeds after publishing the
    current pointer and the next `ah` invocation starts the new version.
+   Except that a live daemon that already runs what the activation would start is kept,
+   and only the current pointer is published: its identity executable is the
+   daemon binary the activation would hand over to and, where the process's
+   environment is readable (Linux), its `AH_RUNTIME_ROOT` names the installed
+   version and its `AH_ACTIVATION_STORE` the store. `home-switch` activates on
+   every switch, so without this rule an unchanged pin restarted the daemon
+   every time (issue
+   `2026-11-04-every-home-switch-restarts-the-daemon-even-on-an-unchanged-pin`).
 6. Leave older activation directories in place while runner manifests or daemon
    PID files reference them.
 
@@ -483,11 +500,11 @@ depend on Electron and Playwright, which were previously only in the GUI package
 Maintaining two packages created a confusing situation where the "CLI" package could not
 perform core workflows.
 
-| Package                 | Contents                                                                                                          | Use Case                                                               |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
-| `agent-harbor-fs`       | `agentharborfs-fuse`, `agentharborfs-daemon`, AgentHarborFS interpose shim                                        | Users who only need filesystem mounts and AgentHarborFS branch support |
-| `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp`                                                                           | AI coding agent integrations                                           |
-| `agent-harbor`          | `ah`, `ah-fs-snapshots-daemon`, `llm-api-proxy`, `agentharborfs-fuse`, Electron app, ah-lib, desktop/browser deps | Full installation                                                      |
+| Package                 | Contents                                                                                                                           | Use Case                                                               |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `agent-harbor-fs`       | `agentharborfs-fuse`, `agentharborfs-daemon`, AgentHarborFS interpose shim                                                         | Users who only need filesystem mounts and AgentHarborFS branch support |
+| `agent-harbor-ai-tools` | `codex`, `codex-acp`, `claude-code-acp`                                                                                            | AI coding agent integrations                                           |
+| `agent-harbor`          | `ah`, `ah-background`, `ah-fs-snapshots-daemon`, `llm-api-proxy`, `agentharborfs-fuse`, Electron app, ah-lib, desktop/browser deps | Full installation                                                      |
 
 ### System Dependencies
 
@@ -828,17 +845,17 @@ commit with a stable URL, and a flake output that fetches it by hash — was
 rejected because every input of the app can be built or pinned inside the Nix
 sandbox:
 
-| Bundle part                             | How the derivation produces it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
-| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Electron runtime                        | The upstream `electron-v<version>-darwin-arm64.zip` for the **exact** `electron` version in `electron-app/package.json`, fetched by `fetchurl` with the SHA-256 that Electron publishes in the release's `SHASUMS256.txt`. Evaluation fails if `package.json` names a version with no recorded hash.                                                                                                                                                                                                                                          |
-| Main, preload and renderer bundles      | `yarn build:dev` in `electron-app/`, the same command `scripts/build-macos-electron-app.sh` runs, offline from the fixed-output yarn cache that already backs the WebUI build ([`nix/webui-csr.nix`](../nix/webui-csr.nix)). The cache is pinned for all four flake systems, so no new fixed-output hash exists.                                                                                                                                                                                                                              |
-| `Contents/Resources/app/node_modules`   | `yarn workspaces focus --production agent-harbor-gui`: the production dependency closure (Playwright and what it needs), the pruning electron-builder performs.                                                                                                                                                                                                                                                                                                                                                                               |
-| `Contents/Resources/cli/`               | The flake's own `ah` derivation (the unwrapped binary, built together with `ah-command-relay`, `llm-api-proxy` and `ah-fs-snapshots-daemon`) plus the command-trace shim. [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh) copies every non-system dylib they load into `cli/lib/` and rewrites the references, so the payload has no `/nix/store` reference.                                                                                                                                              |
-| `Contents/Library/LoginItems/`          | `Agent Harbor Background Process.app`, as `crates/ah-background/macos/` describes it. `ah-background` is the workspace build of that package; the Skia archive its build script would download is a fixed-output `fetchurl` passed as `SKIA_BINARIES_URL`. It links only system libraries and frameworks, so `bundle-macos-dylib-closure.sh` finds nothing to copy and `Contents/MacOS/` holds the binary alone (a non-system dylib would go to `Contents/MacOS/lib/`). The bundle is signed with its own `entitlements.plist` (audio input). |
-| `sandbox-tools/`, `ah-lib/`, `daemons/` | The existing `sandbox-tools-portable` derivation, `ah-lib/`, and the LaunchDaemon plist, at the paths `electron-builder.yml` uses.                                                                                                                                                                                                                                                                                                                                                                                                            |
-| Branding and Info.plist                 | [`scripts/assemble-macos-app.py`](../scripts/assemble-macos-app.py) does electron-builder's rebranding: renames the executable and the four helper apps, and writes the bundle id, name, version, icon, category, copyright, `agent-harbor://` URL scheme and `extendInfo` keys. It also records the source revision as `AgentHarborSourceRevision`.                                                                                                                                                                                          |
-| Same-build CLI record                   | `Contents/Resources/cli/same-build-cli`: the exact executable path and cdhash of the standalone `ah` package of the same revision, written by `assemble-macos-app.py --same-build-cli` ([below](#same-build-cli)).                                                                                                                                                                                                                                                                                                                            |
-| Signature                               | `rcodesign sign` (ad hoc) over the finished bundle, inside out.                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
+| Bundle part                             | How the derivation produces it                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Electron runtime                        | The upstream `electron-v<version>-darwin-arm64.zip` for the **exact** `electron` version in `electron-app/package.json`, fetched by `fetchurl` with the SHA-256 that Electron publishes in the release's `SHASUMS256.txt`. Evaluation fails if `package.json` names a version with no recorded hash.                                                                                                                                                                                                                                                                                                                                                    |
+| Main, preload and renderer bundles      | `yarn build:dev` in `electron-app/`, the same command `scripts/build-macos-electron-app.sh` runs, offline from the fixed-output yarn cache that already backs the WebUI build ([`nix/webui-csr.nix`](../nix/webui-csr.nix)). The cache is pinned for all four flake systems, so no new fixed-output hash exists. `scripts/check-electron-app-payload.py` then checks the output against `electron-app/bundle-files.json` (every preload and renderer the main process loads), here and again on the finished bundle before signing; the DMG script runs the same check before electron-builder ([Agent-Harbor-GUI.md](Agent-Harbor-GUI.md) DAPP-AREQ1). |
+| `Contents/Resources/app/node_modules`   | `yarn workspaces focus --production agent-harbor-gui`: the production dependency closure (Playwright and what it needs), the pruning electron-builder performs.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
+| `Contents/Resources/cli/`               | The flake's own `ah` derivation (the unwrapped binary, built together with `ah-command-relay`, `llm-api-proxy` and `ah-fs-snapshots-daemon`) plus the command-trace shim. [`scripts/bundle-macos-dylib-closure.sh`](../scripts/bundle-macos-dylib-closure.sh) copies every non-system dylib they load into `cli/lib/` and rewrites the references, so the payload has no `/nix/store` reference.                                                                                                                                                                                                                                                        |
+| `Contents/Library/LoginItems/`          | `Agent Harbor Background Process.app`, as `crates/ah-background/macos/` describes it. `ah-background` is the workspace build of that package; the Skia archive its build script would download is a fixed-output `fetchurl` passed as `SKIA_BINARIES_URL`. It links only system libraries and frameworks, so `bundle-macos-dylib-closure.sh` finds nothing to copy and `Contents/MacOS/` holds the binary alone (a non-system dylib would go to `Contents/MacOS/lib/`). The bundle is signed with its own `entitlements.plist` (audio input).                                                                                                           |
+| `sandbox-tools/`, `ah-lib/`, `daemons/` | The existing `sandbox-tools-portable` derivation, `ah-lib/`, and the LaunchDaemon plist, at the paths `electron-builder.yml` uses.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Branding and Info.plist                 | [`scripts/assemble-macos-app.py`](../scripts/assemble-macos-app.py) does electron-builder's rebranding: renames the executable and the four helper apps, and writes the bundle id, name, version, icon, category, copyright, `agent-harbor://` URL scheme and `extendInfo` keys. It also records the source revision as `AgentHarborSourceRevision`.                                                                                                                                                                                                                                                                                                    |
+| Same-build CLI record                   | `Contents/Resources/cli/same-build-cli`: the exact executable path and cdhash of the standalone `ah` package of the same revision, written by `assemble-macos-app.py --same-build-cli` ([below](#same-build-cli)).                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| Signature                               | `rcodesign sign` (ad hoc) over the finished bundle, inside out.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 
 The alternatives were rejected for these reasons:
 
@@ -1011,9 +1028,9 @@ Quitting the app does not stop these processes. The app runs `ah webui`, which
 starts the per-user daemon (`ah server start --no-access-point-loop`, which owns
 `acp.sock`) as a detached process and then exits. By design
 ([Auto-Daemonization.md](Auto-Daemonization.md)), that daemon is shared with
-every `ah` client and exits by itself only after its idle timeout (24 h by
-default; the `daemon.idleTimeoutSecs` key that spec names is not read yet, so
-the spawned daemon always takes the `--idle-timeout` default). The app's quit
+every `ah` client and exits by itself only after its idle timeout
+(`daemon.idle-timeout-secs`, 24 h by default), and not at all while it holds an
+active fleet enrollment ("start tasks from anywhere" on and signed in). The app's quit
 handler (`stopAhWebui`) signals only the `ah webui` child it spawned, and that
 child has already exited, so quitting stops nothing. Until activation lands, a
 replacement must stop and wait for every process that runs from the bundle,
@@ -1407,36 +1424,76 @@ a mode of it**, and packaging owns only the first half.
 
 **Installed at install time, using privileges the installer already has:**
 
-| Artifact                                                      | Scope              | Shipped state                                                      |
-| ------------------------------------------------------------- | ------------------ | ------------------------------------------------------------------ |
-| `ah-fs-snapshots-daemon` (LaunchDaemon / systemd system unit) | System             | Installed; enabled where the platform requires it for sandboxing   |
-| Enrollment-daemon unit (`ah-enrollment-daemon`)               | System             | Installed **dormant** — activated by `ah enroll daemon enable`     |
-| VM-image units (`ah-bootstrap`, TTL guard)                    | System             | Image-only; see [Cloud-VM-Base-Images.md](Cloud-VM-Base-Images.md) |
-| Unified server plist (`com.agent-harbor.server`)              | System or per-user | Installed by `ah server install` for shared/production hosts       |
+| Artifact                                                      | Scope              | Shipped state                                                                                       |
+| ------------------------------------------------------------- | ------------------ | --------------------------------------------------------------------------------------------------- |
+| `ah-fs-snapshots-daemon` (LaunchDaemon / systemd system unit) | System             | Installed; enabled where the platform requires it for sandboxing                                    |
+| Enrollment-daemon unit (`ah-enrollment-daemon`)               | System             | Installed **dormant** — activated by `ah enroll daemon enable`                                      |
+| VM-image units (`ah-bootstrap`, TTL guard)                    | System             | Image-only; see [Cloud-VM-Base-Images.md](Cloud-VM-Base-Images.md)                                  |
+| Unified server plist (`com.agent-harbor.server`)              | System or per-user | Installed by `ah server install` for shared/production hosts                                        |
+| Per-user startup service (see below)                          | Per-user           | Installed **and registered to start at login**; it starts a daemon only when _run at startup_ is on |
 
 The installer pays the privilege cost **once**, at a moment the user has already
 consented to it. Nothing after install may re-open that dialog for a
 convenience feature.
 
-**Not installed by packaging — activated later, without privileges:**
+**The per-user startup service.** Installing Agent Harbor always registers the
+per-user startup service, with the same identity everywhere, so every installer
+and `ah server autostart` manage one and the same job
+(product-owner decision of 2026-11-04):
 
-| Mode                                    | What activation actually does                                                                                                                                                                                                                                      |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Start at startup                        | Writes a **per-user** login registration: `~/Library/LaunchAgents/*.plist`, `$XDG_CONFIG_HOME/systemd/user/*.service`, or `HKCU\…\Run`. Writing into the user's own login items needs no elevation, which is why AH does this itself rather than in a postinstall. |
-| Accept remote tasks                     | Sets a config key and a row in `enrollments.toml`. There is no unit at all.                                                                                                                                                                                        |
-| Quick-launch shortcuts, always-on voice | Config keys read by the Tier-1 launcher.                                                                                                                                                                                                                           |
+| Platform | Registration                                                                                                                                                                      |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Linux    | `systemd --user` unit `agent-harbor-daemon.service`, `WantedBy=default.target`, `Restart=on-failure` bounded by `StartLimitIntervalSec=300`/`StartLimitBurst=5`                   |
+| macOS    | LaunchAgent labelled `com.agent-harbor.daemon`, `RunAtLoad`, restarted only after a failure (`KeepAlive = { SuccessfulExit = false; }`), at most every 300 s (`ThrottleInterval`) |
+| Windows  | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Agent Harbor`                                                                                                         |
+
+The service runs `ah server start --no-access-point-loop --at-startup`
+([CLI/server.md](CLI/server.md) § `ah server start`). Registering it decides
+nothing: the service reads the user's **run at startup** setting
+(`daemon.autostart`, [Configuration.md](Configuration.md)) and, when it is
+off, exits with status 0 at once, without starting a daemon or enrolling the
+machine. The user decides by turning the setting on, in onboarding, the
+settings screens, or `ah server autostart enable`, and can change it at any
+time without reinstalling. A machine that never ran onboarding has the setting
+off, so nothing starts and nothing enrolls until the user launches the app or
+an `ah` command.
+
+An installer that registers the service records who owns it in the unit's or
+LaunchAgent's environment, as `AH_STARTUP_SERVICE_MANAGER=<installer>` (the Nix
+modules use `home-manager`, `nixos` and `nix-darwin`). `ah server autostart`
+then reports the registration as managed by that installer and never rewrites
+or removes it; the installer's next activation is what updates it.
+
+| Channel                                      | Who registers the startup service                                                                                                                                                          |
+| -------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Home Manager module                          | `programs.agent-harbor` (`enableDaemon`, Linux), into `~/.config/systemd/user`, taking over a unit `ah server autostart` wrote at that path (`force` on the unit and its wants link)       |
+| NixOS module                                 | `services.agent-harbor.user-daemon` (`enableService`), as a system-wide user unit                                                                                                          |
+| nix-darwin module                            | `services.agent-harbor` (`enableLaunchAgent`), into the primary user's LaunchAgents                                                                                                        |
+| deb/rpm, DMG/Homebrew, Windows installer     | The package **MUST** register it at install; until each does, the first `ah server autostart enable` or `disable` (onboarding calls one of them) registers it under the user's own profile |
+| Any other install (tarball, `cargo install`) | `ah server autostart enable` or `disable`, or onboarding, under the user's own profile                                                                                                     |
+
+**Activated later, without privileges:**
+
+| Mode                                    | What activation actually does                                                                                                                                                      |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Run at startup                          | Sets `daemon.autostart`. The startup service is already registered; `ah server autostart enable` or `disable` registers it first where no installer did, which needs no elevation. |
+| Accept remote tasks                     | Sets a config key and a row in `enrollments.toml`. There is no unit at all.                                                                                                        |
+| Quick-launch shortcuts, always-on voice | Config keys read by the Tier-1 launcher.                                                                                                                                           |
 
 Packaging requirements that follow:
 
-- A package postinstall **MUST NOT** enable a per-user resident unit, register a
-  login item, or enroll the machine with any server. Those are user decisions
-  made in onboarding, and a package that pre-makes them removes the consent the
-  checkbox exists to obtain.
+- A package **MUST** register the per-user startup service, and **MUST NOT**
+  turn _run at startup_ on, enable a per-user unit that starts a daemon
+  unconditionally, or enroll the machine with any server.
+  Whether the daemon runs at startup and whether the machine enrolls are user
+  decisions made in onboarding or settings; a package that pre-made them would
+  remove the consent the checkbox exists to obtain.
 - A package **MUST NOT** leave a system-scope unit enabled whose activation is a
   policy choice (the enrollment daemon is the standing example: shipped, dormant,
   activated by an explicit command).
-- Uninstall **MUST** remove the per-user login registration for the uninstalling
-  user, since nothing else will.
+- Uninstall **MUST** remove the per-user startup service it registered, and the
+  one `ah server autostart` registered for the uninstalling user, since nothing
+  else will.
 
 The mode model, the defaults, and the CLI switches are specified in
 [Auto-Daemonization.md](Auto-Daemonization.md) §_Resident modes_ and
@@ -2426,11 +2483,12 @@ do not have Nix.
 
 ### Linux
 
-| Binary Type           | Requirement                                                               | Verification                          |
-| --------------------- | ------------------------------------------------------------------------- | ------------------------------------- |
-| Portable (patchelf'd) | No `/nix/store` in `ldd` output; system linker; bundled `libseccomp.so.2` | `scripts/verify-portable-*.sh`        |
-| Musl static           | `ldd` reports "statically linked" or "not a dynamic executable"           | `scripts/verify-portable-*.sh`        |
-| AI coding agents      | Same as above — no `/nix/store` references                                | `scripts/verify-portable-ai-tools.sh` |
+| Binary Type                          | Requirement                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                            | Verification                                                                                                                                                |
+| ------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Portable (patchelf'd)                | No `/nix/store` in `ldd` output; system linker; bundled `libseccomp.so.2`                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                              | `scripts/verify-portable-*.sh`                                                                                                                              |
+| Musl static                          | `ldd` reports "statically linked" or "not a dynamic executable"                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        | `scripts/verify-portable-*.sh`                                                                                                                              |
+| AI coding agents                     | Same as above — no `/nix/store` references                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             | `scripts/verify-portable-ai-tools.sh`                                                                                                                       |
+| Background Process (`ah-background`) | GTK cannot be linked statically, so it ships its own glibc loader (`ld.so`) and its complete ELF closure, including the libraries loaded with `dlopen` (appindicator, xkbcommon, Wayland, X11, libglvnd, the Vulkan loader), with a bundled font, `fonts.conf` and XKB data, under `lib/ah-background/`. The launcher (`bin/ah-background` in the `ah-background-portable` Nix output, `resources/cli/ah-background` in the Electron packages) runs it through that loader with `FONTCONFIG_FILE` and `XKB_CONFIG_ROOT` set, so it needs neither the system linker nor a minimum host glibc. No `/nix/store` loader, RPATH or path `NEEDED` entry; every `NEEDED` library is bundled; every file matches `runtime.json` and is the build architecture. | `scripts/linux-background-package.py verify`, run when the Nix package is built, when `build-cli-linux-*` stages it and in electron-builder `afterPack.cjs` |
 
 ### macOS
 
@@ -2497,12 +2555,28 @@ Publishing is handled by `.github/workflows/nix-ci.yml`:
 
 ---
 
+## Electron Build Outputs
+
+Every Electron release target (macOS, Windows x64 and arm64, Linux x64 and arm64)
+builds with `yarn build:dev` in `electron-app/`: the shared libraries, the main
+process, one self-contained bundle per preload, and the onboarding and Health
+renderers. A failed step fails the release; no build step may ignore a failure.
+`electron-app/scripts/check-build-outputs.mjs` lists the outputs the windows load.
+It runs at the end of the build and again in electron-builder's `beforePack` hook, so
+a package cannot ship without them, whichever recipe produced it.
+
+A Nix output that a release recipe copies stays rooted until the copy has finished
+(`scripts/lib/nix-gc-roots.sh`). Any Nix command on the host can start an automatic
+garbage collection, and an output with no root does not survive one.
+
 ## Key Source Files
 
 | File                                                          | Purpose                                                                      |
 | ------------------------------------------------------------- | ---------------------------------------------------------------------------- |
 | `electron-app/electron-builder.yml`                           | Electron packaging config (macOS, Linux, Windows targets)                    |
 | `electron-app/build-resources/afterPack.cjs`                  | electron-builder hook: signs FSKit extension & embeds provisioning profiles  |
+| `electron-app/build-resources/beforePack.cjs`                 | electron-builder hook: refuses a build missing a preload or renderer         |
+| `electron-app/scripts/check-build-outputs.mjs`                | The list of run-time outputs the windows load, and the check of it           |
 | `electron-app/build-resources/entitlements.mac.plist`         | macOS host app entitlements (Electron + FSKit + system-extension)            |
 | `electron-app/build-resources/entitlements.mac.inherit.plist` | Electron helper entitlements (JIT + unsigned-memory only)                    |
 | `electron-app/src/main/ah-webui-subprocess.ts`                | Runtime `ah` binary resolution                                               |

@@ -1,0 +1,69 @@
+#+TITLE: A Manager steer delivered to a session held on an approval gate approves the gated operation
+
+* Issue
+  :PROPERTIES:
+  :status: open (the cache-deadline evaluation avoids it; every other Manager delivery is exposed)
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor inbox @ cc8554b6df5 (code read)
+  :area: crates/ah-manager-agent/src/delivery/mod.rs (ManagerDelivery::carry_out), crates/ah-rest-server/src/blocking_question_bridge.rs (release_parked_question)
+  :END:
+
+* Observed
+
+  =ManagerDelivery::carry_out= treats every action other than
+  =answer_blocking_question= on a parked session as a continuation and
+  delivers its message through =Session::deliver=. For a session held on a
+  blocking ACP =session/request_permission=, the delivery reaches
+  =BlockingQuestionReleaseController::send_prompt= / =inject_message=, which
+  call =release_parked_question=. That function ignores the message and
+  resolves the held RPC with the recorded *allow* option
+  (=BlockingAnswer::SelectOption(allow_option_id)=).
+
+  So a =continue= ("work on something else meanwhile"), a
+  =continue_while_asking_async= or a =make_product_decision= chosen for a
+  session held on an approval gate approves the gated operation. That happens
+  even when =--auto-answer= does not permit =permissions=, because
+  =ConsentBoundary= always allows =continue=.
+
+* Expected
+
+  [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]]
+  § Deadline-anchored timing: when the category is not permitted the Manager
+  "may only take the =continue= action ... without deciding anything for the
+  user". [[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]]:
+  only a permitted category is answered without the human. A steer must never
+  resolve a question.
+
+* What is done, and what is not
+
+  Inbox Prioritization M6's deadline evaluation goes through
+  =ah_manager_agent::decision::timing::deadline_step=. It delivers nothing but
+  a permitted answer to a session held on its question
+  (=test_deadline_step_delivers_only_what_the_boundary_permits=,
+  =e2e_manager_only_steers_when_category_not_permitted=).
+
+  The general delivery path is unchanged. A fix belongs in the delivery seam:
+  either =carry_out= refuses a non-answer action for a session held on a
+  blocking RPC, or the release bridge releases a held question only for a
+  delivery that completes its feedback request
+  (=SessionDeliveryCompletion::Feedback=), and fails any other delivery to a
+  held session as not deliverable. Which of the two is a design choice for
+  =specs/Agent-Question-Automation.md=.
+
+* A related gap: a permitted answer always approves, and the category is the action kind
+
+  Found in review of Inbox Prioritization M6.
+
+  - =release_parked_question= ignores the answer text too: a permitted Manager
+    answer of "No, do not delete it" resolves the held =request_permission=
+    with the allow option, approving the operation.
+  - =consent_boundary_from_categories= maps both =questions= and
+    =permissions= to =allow_answer_blocking=, so =--auto-answer questions=
+    alone lets the Manager answer (and so approve) a permission gate.
+    [[file:../specs/Agent-Question-Automation.md][Agent-Question-Automation.md]]
+    lists the two as separate categories.
+
+  Both belong to the same delivery seam: the decision point needs the held
+  question's category, the boundary must be checked against it, and the
+  bridge must map the answer onto allow or deny (=BlockingAnswer::Cancel=)
+  rather than always allowing.

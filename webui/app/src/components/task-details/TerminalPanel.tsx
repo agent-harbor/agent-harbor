@@ -24,20 +24,51 @@
  * `GET /api/v1/sessions/{id}/pty` SSE stream, which for an ended session
  * replays the terminal from its `recording.ahr` and then ends — and the panel
  * plays that back instead of dialling the WebSocket.
+ *
+ * The terminal bridge (specs/WebUI-PRD.md, "Terminal bridge decisions"): the
+ * socket opens with a `hello` frame naming the mode the server granted — a
+ * `mode=auto` attachment of a viewer who may only watch is read-only, and the
+ * panel then shows why and sends nothing — followed by a screen snapshot
+ * (screen, scrollback, cursor, modes), so a terminal attached late, or
+ * reconnected, paints exactly what the agent shows. Keys, pastes (bracketed
+ * when the agent enabled it) and focus reports are xterm.js's own encoding of
+ * the modes the snapshot restored. The terminal takes focus when it opens
+ * interactive.
  */
 
-import { Show, onCleanup, onMount, type JSX } from 'solid-js';
+import { Present } from '../../lib/Present';
+import {
+  Show,
+  createEffect,
+  createSignal,
+  getOwner,
+  on,
+  onCleanup,
+  onMount,
+  runWithOwner,
+  type JSX,
+} from 'solid-js';
 import { isServer } from 'solid-js/web';
 
 import type { LinkSpan, LinkTarget } from '@agent-harbor/webui-shared/lib/hit-test';
+import { createViewerReporter } from '@agent-harbor/webui-shared/lib/terminal-viewer';
+import type { BufferLike, CellRange } from '@agent-harbor/webui-shared/lib/terminal-buffer-text';
 import {
   TerminalAnchorTracker,
   terminalGridLinksForBufferLine,
 } from '@agent-harbor/webui-shared/lib/terminal-links';
 
-// NOTE: `@xterm/xterm` and `@xterm/addon-fit` are CommonJS packages and must
-// never be evaluated during SSR (a top-level named import breaks the SSR module
-// runner). They are imported dynamically inside `onMount` (client-only) below,
+import { TERMINAL_FONT_PX, viewerGridForPane } from '../../lib/terminal-layout';
+import {
+  describeTerminalLink,
+  type ResolvedTerminalLink,
+  type TerminalLinkResolver,
+} from '../../lib/terminal-smart-links';
+import { TerminalLinksMenu, type TerminalLinksMenuItem } from './TerminalLinksMenu';
+
+// NOTE: `@xterm/xterm` is a CommonJS package and must never be evaluated
+// during SSR (a top-level named import breaks the SSR module runner). It is
+// imported dynamically inside `onMount` (client-only) below,
 // so this module is SSR-safe and the route it lives in renders on the server.
 
 export interface TerminalGridSize {
@@ -57,6 +88,8 @@ interface XtermLink {
   text: string;
   decorations?: { pointerCursor: boolean; underline: boolean };
   activate(event: MouseEvent, text: string): void;
+  hover?(event: MouseEvent, text: string): void;
+  leave?(event: MouseEvent, text: string): void;
 }
 
 /** xterm `ILinkProvider`: asked to provide links for one absolute buffer line. */
@@ -69,13 +102,21 @@ interface TerminalInstance {
   write(data: string | Uint8Array, callback?: () => void): void;
   resize(cols: number, rows: number): void;
   onData(handler: (data: string) => void): void;
-  loadAddon(addon: unknown): void;
+  /** Give the terminal keyboard focus; present on real xterm. */
+  focus?(): void;
   open(container: HTMLElement): void;
   dispose(): void;
   /** Registers a link provider; present on real xterm (absent in test mocks). */
   registerLinkProvider?(provider: XtermLinkProvider): { dispose(): void };
-  /** The live buffer, used to read the cursor's absolute line. */
-  buffer?: { active: { baseY: number; cursorY: number } };
+  /**
+   * The active buffer (main or alternate screen): the cursor's absolute line
+   * for the anchor tracker, and the rows the smart links read.
+   */
+  buffer?: { active: { baseY: number; cursorY: number; viewportY?: number } & Partial<BufferLike> };
+  /** Visible rows; present on real xterm. */
+  rows?: number;
+  /** Visible columns; present on real xterm. */
+  cols?: number;
 }
 
 /** Minimal `EventSource` surface for the recorded-terminal playback. */
@@ -113,6 +154,19 @@ export interface TerminalPanelProps {
   initialRows?: number;
   /** Reports the agent's fixed grid so the column layout can adapt. */
   onGrid?: (grid: TerminalGridSize) => void;
+  /**
+   * Reports this viewer's size: the whole cells the pane holds at the fixed font.
+   * The terminal sizing work sizes the agent's pty as the minimum over the active
+   * viewers; the panel never resizes the pty itself (TDP-AREQ10).
+   */
+  onViewerSize?: (size: TerminalGridSize) => void;
+  /**
+   * Whether the terminal takes input (default true). A warm page (TDP-AREQ1) keeps
+   * its terminal attached so switching to it shows a live screen at once, but the
+   * terminal only follows: no keystroke is forwarded and it takes no focus. Turning
+   * this on enables input on the same terminal and socket.
+   */
+  inputEnabled?: boolean;
   class?: string;
   /** Test seam: build the socket (defaults to a real `WebSocket`). */
   createSocket?: (url: string) => TerminalSocket;
@@ -135,6 +189,59 @@ export interface TerminalPanelProps {
    * timeline uses); called when a clickable terminal range is activated.
    */
   onOpenFileLink?: (target: LinkTarget) => void;
+  /**
+   * Called when a recording played back to its end without one byte of
+   * terminal output: the session has no terminal to show, and the page shows
+   * Activity instead.
+   */
+  onRecordingWithoutTerminal?: () => void;
+  /**
+   * Smart links (specs/WebUI-Terminal-Links.md): resolves the session ids,
+   * session names, paths and URLs of a hovered row. Without it the terminal
+   * shows only the executor spans above.
+   */
+  linkResolver?: TerminalLinkResolver;
+  /** Switch the page to another session (a session link was followed). */
+  onOpenSession?: (sessionId: string) => void;
+  /** A session link is hovered: warm that session so switching is instant. */
+  onWarmSession?: (sessionId: string) => void;
+  /** Open a URL; a new tab without opener or referrer by default. */
+  onOpenUrl?: (url: string) => void;
+}
+
+/** The chord that opens the link list (TLINK-AREQ5): Ctrl+Shift+L. */
+export function isLinkListChord(event: KeyboardEvent): boolean {
+  return (
+    event.ctrlKey &&
+    event.shiftKey &&
+    !event.altKey &&
+    !event.metaKey &&
+    // The physical key, so a non-Latin layout (where it types another letter)
+    // works too.
+    (event.code === 'KeyL' || event.key.toLowerCase() === 'l')
+  );
+}
+
+/** Open `url` in a new tab that cannot reach back to this page. */
+function openInNewTab(url: string): void {
+  window.open(url, '_blank', 'noopener,noreferrer');
+}
+
+/** A cell range in the order the list shows links: top to bottom, left to right. */
+function compareRanges(a: CellRange, b: CellRange): number {
+  return a.start.y - b.start.y || a.start.x - b.start.x;
+}
+
+/**
+ * The `hello` frame the server opens the JSON framing with: the granted mode
+ * and, when read-only, why. `null` for any other frame.
+ */
+export function parseHelloFrame(
+  frame: Record<string, unknown>,
+): { readOnly: boolean; reason?: string } | null {
+  if (frame['type'] !== 'hello') return null;
+  const reason = typeof frame['reason'] === 'string' ? frame['reason'] : undefined;
+  return { readOnly: frame['mode'] === 'ro', ...(reason ? { reason } : {}) };
 }
 
 const DEFAULT_COLS = 80;
@@ -183,6 +290,7 @@ function playRecording(
   linkDisposable: () => { dispose(): void } | undefined,
   onGrid: ((grid: TerminalGridSize) => void) | undefined,
   createEventSource?: (url: string) => RecordingEventSource,
+  onEmpty?: () => void,
 ): () => void {
   let source: RecordingEventSource | null = null;
   if (createEventSource) {
@@ -191,6 +299,7 @@ function playRecording(
     source = new EventSource(url) as unknown as RecordingEventSource;
   }
   let ended = false;
+  let painted = false;
   source?.addEventListener('pty', event => {
     let frame: Record<string, unknown>;
     try {
@@ -199,6 +308,7 @@ function playRecording(
       return;
     }
     if (frame['type'] === 'terminal' && typeof frame['data'] === 'string') {
+      if (frame['data'].length > 0) painted = true;
       anchorTracker.feed(base64ToBytes(frame['data']), (segment, done) =>
         term.write(segment, done),
       );
@@ -216,6 +326,7 @@ function playRecording(
     ended = true;
     source?.close();
     term.write('\r\n\x1b[2m[end of recording]\x1b[0m\r\n');
+    if (!painted) onEmpty?.();
   });
   return () => {
     ended = true;
@@ -239,9 +350,98 @@ function playRecording(
 
 export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
   let container: HTMLDivElement | undefined;
+  // What the server granted (`hello`): an interactive request may come back
+  // read-only, for a viewer who may only watch.
+  const [grantedReadOnly, setGrantedReadOnly] = createSignal<{ reason?: string } | null>(null);
+  const readOnly = () => props.readOnly === true || grantedReadOnly() !== null;
+  const readOnlyReason = () =>
+    props.readOnly === true ? props.readOnlyReason : grantedReadOnly()?.reason;
+  // This viewer's size as `COLSxROWS`, on the pane for anything that watches it.
+  const [viewerSizeAttr, setViewerSizeAttr] = createSignal<string | undefined>(undefined);
+
+  // Terminal links (specs/WebUI-Terminal-Links.md): the hovered link's
+  // tooltip, the open menu (the keyboard list, or the files a path matches),
+  // and the list's opener, set once the terminal exists.
+  let frame: HTMLDivElement | undefined;
+  let focusTerminal = () => {};
+  const [linkTip, setLinkTip] = createSignal<{ text: string; x: number; y: number } | null>(null);
+  const [linkMenu, setLinkMenu] = createSignal<{
+    title: string;
+    items: TerminalLinksMenuItem[];
+    anchor?: { x: number; y: number };
+    emptyText?: string;
+  } | null>(null);
+  const [openLinkList, setOpenLinkList] = createSignal<(() => Promise<void>) | null>(null);
+
+  /** A pointer position relative to the panel, for the tooltip and menu. */
+  const panelPoint = (event: MouseEvent | undefined): { x: number; y: number } | undefined => {
+    if (!event || !frame) return undefined;
+    const box = frame.getBoundingClientRect();
+    return {
+      x: Math.max(0, event.clientX - box.left),
+      y: Math.max(0, event.clientY - box.top + 16),
+    };
+  };
+
+  const showLinkTip = (link: ResolvedTerminalLink, event: MouseEvent) => {
+    const point = panelPoint(event) ?? { x: 0, y: 0 };
+    setLinkTip({ text: describeTerminalLink(link), ...point });
+  };
+
+  /** Follow a link (TLINK-AREQ3). It never sends input to the session (TLINK-AREQ6). */
+  const followLink = (link: ResolvedTerminalLink, event?: MouseEvent) => {
+    setLinkTip(null);
+    const action = link.action;
+    switch (action.kind) {
+      case 'file': {
+        if (action.targets.length === 1) {
+          props.onOpenFileLink?.(action.targets[0]!);
+          return;
+        }
+        const anchor = panelPoint(event);
+        setLinkMenu({
+          title: `Choose a file for ${link.text}`,
+          items: action.targets.map(target => ({
+            label: target.path,
+            description: `Open ${target.path} in the sidebar`,
+            choose: () => props.onOpenFileLink?.(target),
+          })),
+          ...(anchor ? { anchor } : {}),
+        });
+        return;
+      }
+      case 'session':
+        props.onOpenSession?.(action.sessionId);
+        return;
+      case 'url':
+        (props.onOpenUrl ?? openInNewTab)(action.url);
+        return;
+    }
+  };
+
+  const closeLinkMenu = () => {
+    setLinkMenu(null);
+    focusTerminal();
+  };
+
+  // Ctrl+Shift+L opens the link list. Taken in the capture phase, before
+  // xterm.js's own input element sees the key, so it is never sent to the
+  // agent; Ctrl+L alone still is (TLINK-AREQ5).
+  const onLinkListChord = (event: KeyboardEvent) => {
+    if (!isLinkListChord(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    void openLinkList()?.();
+  };
 
   onMount(() => {
+    // The async setup below runs after the owner is gone; effects it creates run under this one.
+    const owner = getOwner();
     if (isServer || container === undefined) return;
+
+    // Capture phase: the chord is seen before xterm.js's input element.
+    frame?.addEventListener('keydown', onLinkListChord, true);
+    onCleanup(() => frame?.removeEventListener('keydown', onLinkListChord, true));
 
     const cols = props.initialCols ?? DEFAULT_COLS;
     const rows = props.initialRows ?? DEFAULT_ROWS;
@@ -257,10 +457,7 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       // Dynamic (client-only) imports keep this SSR-safe (xterm is CJS). The
       // interop handles both `{ Terminal }` (bundled ESM) and `{ default }`
       // (raw CJS namespace) shapes.
-      const [xtermMod, fitMod] = await Promise.all([
-        import('@xterm/xterm'),
-        import('@xterm/addon-fit'),
-      ]);
+      const xtermMod = await import('@xterm/xterm');
       // Client-only CSS side-effect (mocked out under vitest).
       await import('@xterm/xterm/css/xterm.css').catch(() => undefined);
       const host = container;
@@ -270,30 +467,73 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
       const TerminalCtor = (anyXterm.Terminal ??
         (anyXterm.default as { Terminal?: unknown } | undefined)?.Terminal ??
         anyXterm.default) as new (options: Record<string, unknown>) => TerminalInstance;
-      const anyFit = fitMod as unknown as { FitAddon?: unknown; default?: unknown };
-      const FitAddonCtor = (anyFit.FitAddon ??
-        (anyFit.default as { FitAddon?: unknown } | undefined)?.FitAddon ??
-        anyFit.default) as (new () => unknown) | undefined;
 
       const term = new TerminalCtor({
         cols,
         rows,
         convertEol: false,
-        cursorBlink: !props.readOnly,
+        // No blinking cursor: while any CSS animation runs, Chromium defers the
+        // socket's message and xterm's render to the next frame, adding about
+        // 25 ms to every echo (specs/WebUI-Terminal-Size.md, TSIZE-AREQ8).
+        cursorBlink: false,
         disableStdin: props.readOnly === true,
         fontFamily:
           'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace',
-        fontSize: 13,
+        fontSize: TERMINAL_FONT_PX,
         theme: { background: '#0b0f14' },
       });
-      if (FitAddonCtor) {
-        try {
-          term.loadAddon(new FitAddonCtor());
-        } catch {
-          // Fit addon is best-effort; the grid is authoritative from the agent.
-        }
-      }
       term.open(host);
+
+      // TDP-AREQ10: the pane takes the place of the activity column, so a sidebar
+      // opening or closing changes its width. The font stays fixed (the browser does
+      // not scale it, like a real terminal); the panel counts the whole cells its
+      // pane holds and reports that as this viewer's size. The agent's pty is sized
+      // by the terminal sizing work (the minimum over the active viewers), never
+      // from here. A pane with no size (hidden, a warm page) reports nothing.
+      // The one measurement of this viewer's grid: what the pane and the
+      // session's viewer report (below) both use.
+      const measurePane = () => {
+        const gridCols = term.cols;
+        const gridRows = term.rows;
+        const screenEl = host.querySelector<HTMLElement>('.xterm-screen');
+        if (!gridCols || !gridRows || !screenEl) return null;
+        if (!(screenEl.offsetWidth > 0) || !(screenEl.offsetHeight > 0)) return null;
+        const style = getComputedStyle(host);
+        const padding = (a: string, b: string) => (parseFloat(a) || 0) + (parseFloat(b) || 0);
+        return viewerGridForPane({
+          widthPx: host.clientWidth - padding(style.paddingLeft, style.paddingRight),
+          heightPx: host.clientHeight - padding(style.paddingTop, style.paddingBottom),
+          cellWidthPx: screenEl.offsetWidth / gridCols,
+          cellHeightPx: screenEl.offsetHeight / gridRows,
+        });
+      };
+      // Set once the live socket's viewer report exists (a recording has none).
+      let paneResized = () => {};
+      let lastViewerSize = '';
+      const reportViewerSize = () => {
+        const size = measurePane();
+        if (!size) return;
+        const key = `${size.cols}x${size.rows}`;
+        if (key === lastViewerSize) return;
+        lastViewerSize = key;
+        setViewerSizeAttr(key);
+        props.onViewerSize?.(size);
+      };
+      let fitObserver: ResizeObserver | undefined;
+      // The pending resize frame: cancelled on dispose so it cannot report after the viewer is gone.
+      let fitFrame = 0;
+      if (typeof ResizeObserver !== 'undefined') {
+        fitObserver = new ResizeObserver(() => {
+          cancelAnimationFrame(fitFrame);
+          fitFrame = requestAnimationFrame(() => {
+            reportViewerSize();
+            paneResized();
+          });
+        });
+        fitObserver.observe(host);
+      }
+      // An interactive terminal is ready to type into as soon as it shows.
+      if (props.readOnly !== true && props.inputEnabled !== false) term.focus?.();
 
       // FM4: track the correspondence between PTY byte offsets (`anchor_byte`)
       // and xterm absolute buffer lines from the same byte stream xterm renders,
@@ -304,42 +544,112 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         return active ? active.baseY + active.cursorY : 0;
       });
 
-      // Register the clickable-link overlay: for each buffer line under the
-      // cursor, position the server-provided terminal spans (no client-side
-      // detection) and, on activation, open the file in the sidebar via the M6
-      // path. Real xterm exposes `registerLinkProvider`; test mocks may not.
+      // The links overlay (specs/WebUI-Terminal-Links.md). Two sources feed
+      // one provider: the executor's terminal link spans (FM4), positioned by
+      // `anchor_byte`, and — when the page supplies a resolver — the smart
+      // links the resolver finds in the row's own text, which never cover a
+      // span. Links are only ever an overlay: nothing here writes to the
+      // terminal (TLINK-AREQ8). Real xterm exposes `registerLinkProvider`;
+      // test mocks may not.
+      const spanLinksOn = (absoluteLine: number): ResolvedTerminalLink[] =>
+        terminalGridLinksForBufferLine(props.spans ?? [], absoluteLine, anchorByte =>
+          anchorTracker.lineFor(anchorByte),
+        ).map(link => ({
+          range: {
+            start: { x: link.startCol, y: absoluteLine + 1 },
+            end: { x: link.endCol, y: absoluteLine + 1 },
+          },
+          text: link.text,
+          action: { kind: 'file', targets: link.targets },
+        }));
+      // The buffer xterm shows now — main or alternate screen (TLINK-AREQ7).
+      const activeBuffer = (): BufferLike | undefined => {
+        const active = term.buffer?.active;
+        return active && typeof active.getLine === 'function' && typeof active.length === 'number'
+          ? (active as BufferLike)
+          : undefined;
+      };
+      const smartLinks = async (
+        top: number,
+        rows: number,
+        spans: ResolvedTerminalLink[],
+      ): Promise<ResolvedTerminalLink[]> => {
+        const resolver = props.linkResolver;
+        const buffer = activeBuffer();
+        const occupied = spans.map(link => link.range);
+        const found =
+          resolver && buffer
+            ? await (
+                rows === 1
+                  ? resolver.linksForRow(buffer, top, occupied)
+                  : resolver.linksForRows(buffer, top, rows, occupied)
+              ).catch(() => [])
+            : [];
+        return [...spans, ...found].sort((a, b) => compareRanges(a.range, b.range));
+      };
+      const toXtermLink = (link: ResolvedTerminalLink): XtermLink => ({
+        range: link.range,
+        text: link.text,
+        decorations: { pointerCursor: true, underline: true },
+        activate: event => followLink(link, event),
+        hover: event => {
+          showLinkTip(link, event);
+          // Warm the session the link names, so following it is instant
+          // (TLINK-AREQ3, TDP-AREQ1).
+          if (link.action.kind === 'session') props.onWarmSession?.(link.action.sessionId);
+        },
+        leave: () => setLinkTip(null),
+      });
+
       let linkDisposable: { dispose(): void } | undefined;
       if (typeof term.registerLinkProvider === 'function') {
         linkDisposable = term.registerLinkProvider({
           provideLinks: (bufferLineNumber, callback) => {
             // `bufferLineNumber` is a 1-based absolute buffer line index.
             const absoluteLine = bufferLineNumber - 1;
-            const gridLinks = terminalGridLinksForBufferLine(
-              props.spans ?? [],
-              absoluteLine,
-              anchorByte => anchorTracker.lineFor(anchorByte),
-            );
-            if (gridLinks.length === 0) {
-              callback(undefined);
+            const spans = spanLinksOn(absoluteLine);
+            const answer = (links: ResolvedTerminalLink[]) =>
+              callback(links.length > 0 ? links.map(toXtermLink) : undefined);
+            if (!props.linkResolver) {
+              answer(spans);
               return;
             }
-            callback(
-              gridLinks.map(link => ({
-                range: {
-                  start: { x: link.startCol, y: bufferLineNumber },
-                  end: { x: link.endCol, y: bufferLineNumber },
-                },
-                text: link.text,
-                decorations: { pointerCursor: true, underline: true },
-                activate: () => {
-                  const target = link.targets[0];
-                  if (target) props.onOpenFileLink?.(target);
-                },
-              })),
-            );
+            void smartLinks(absoluteLine, 1, spans).then(answer);
           },
         });
       }
+
+      // The keyboard list of the links on screen (TLINK-AREQ5).
+      focusTerminal = () => term.focus?.();
+      // Shown after being warm: the same terminal starts taking focus.
+      runWithOwner(owner, () =>
+        createEffect(
+          on(
+            () => props.inputEnabled !== false,
+            enabled => {
+              if (enabled && props.readOnly !== true) term.focus?.();
+            },
+            { defer: true },
+          ),
+        ),
+      );
+      setOpenLinkList(() => async () => {
+        const top = term.buffer?.active.viewportY ?? term.buffer?.active.baseY ?? 0;
+        const rows = term.rows ?? DEFAULT_ROWS;
+        const spans: ResolvedTerminalLink[] = [];
+        for (let row = top; row < top + rows; row += 1) spans.push(...spanLinksOn(row));
+        const links = await smartLinks(top, rows, spans);
+        if (disposed) return;
+        setLinkMenu({
+          title: 'Links on screen',
+          emptyText: 'No links on the screen',
+          items: links.map(link => ({
+            label: link.text,
+            description: describeTerminalLink(link),
+            choose: () => followLink(link),
+          })),
+        });
+      });
 
       const recordingUrl = props.recordingUrl;
       if (recordingUrl) {
@@ -350,14 +660,60 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           () => linkDisposable,
           grid => props.onGrid?.(grid),
           props.createEventSource,
+          () => props.onRecordingWithoutTerminal?.(),
         );
         if (disposed) cleanup();
         return;
       }
 
-      // Forward keystrokes to the agent unless read-only.
+      // Forward keystrokes to the agent unless read-only — as asked, or as
+      // the server granted. A paste arrives here as one string, already
+      // wrapped in bracketed-paste markers when the agent enabled the mode.
+      // This panel is one of the session's viewers: it reports the grid its
+      // area holds at its fixed font and whether it is active; the server
+      // sizes the PTY to the smallest active viewer's grid
+      // (specs/WebUI-Terminal-Size.md).
+      const reporter = createViewerReporter({
+        measure: () => measurePane() ?? undefined,
+        send: frame => {
+          try {
+            socket?.send(JSON.stringify(frame));
+          } catch {
+            /* socket not ready */
+          }
+        },
+        // A warm page's terminal follows without being shown: not active.
+        visible: () =>
+          props.inputEnabled !== false &&
+          (typeof document === 'undefined' || document.visibilityState !== 'hidden'),
+        focused: () => typeof document !== 'undefined' && host.contains(document.activeElement),
+      });
+      const onActivity = () => reporter.activity();
+      const onVisibility = () => reporter.visibilityChanged();
+      host.addEventListener('focusin', onActivity);
+      host.addEventListener('pointerdown', onActivity);
+      host.addEventListener('keydown', onActivity);
+      // Losing focus starts the idle window: the panel had focus until now.
+      host.addEventListener('focusout', onActivity);
+      if (typeof document !== 'undefined') {
+        document.addEventListener('visibilitychange', onVisibility);
+      }
+      paneResized = () => reporter.resized();
+      runWithOwner(owner, () =>
+        createEffect(
+          on(
+            () => props.inputEnabled !== false,
+            () => reporter.visibilityChanged(),
+            { defer: true },
+          ),
+        ),
+      );
+
       if (props.readOnly !== true) {
         term.onData((data: string) => {
+          reporter.activity();
+          if (grantedReadOnly() !== null) return;
+          if (props.inputEnabled === false) return;
           try {
             socket?.send(
               JSON.stringify({ type: 'input', encoding: 'base64', data: stringToBase64(data) }),
@@ -408,8 +764,13 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           // A successful connection resets the backoff, so a link that flaps
           // repeatedly recovers quickly each time rather than compounding.
           reconnectAttempts = 0;
+          // Every connection is a new viewer: report from scratch.
+          reporter.connected();
         });
-        next?.addEventListener('close', () => scheduleReconnect());
+        next?.addEventListener('close', () => {
+          reporter.disconnected();
+          scheduleReconnect();
+        });
         next?.addEventListener('message', onMessage);
         return next;
       };
@@ -422,9 +783,24 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
           return;
         }
         switch (frame['type']) {
+          case 'hello': {
+            const hello = parseHelloFrame(frame);
+            setGrantedReadOnly(
+              hello?.readOnly ? { ...(hello.reason ? { reason: hello.reason } : {}) } : null,
+            );
+            break;
+          }
           case 'pty': {
             const data = frame['data'];
-            if (typeof data === 'string') {
+            if (typeof data === 'string' && frame['snapshot'] === true) {
+              // A screen snapshot (on attach, a reconnect or a repaint) is
+              // not PTY output: write it as is, then count PTY offsets from
+              // where it stands.
+              const offset = typeof frame['offset'] === 'number' ? frame['offset'] : undefined;
+              anchorTracker.paintSnapshot(base64ToBytes(data), offset, (segment, done) =>
+                term.write(segment, done),
+              );
+            } else if (typeof data === 'string') {
               // Feed through the anchor tracker (which writes to xterm split at
               // line boundaries) so `anchor_byte` → buffer-line stays accurate.
               anchorTracker.feed(base64ToBytes(data), (segment, done) => term.write(segment, done));
@@ -461,6 +837,16 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
 
       cleanup = () => {
         closedForGood = true;
+        fitObserver?.disconnect();
+        cancelAnimationFrame(fitFrame);
+        reporter.dispose();
+        host.removeEventListener('focusin', onActivity);
+        host.removeEventListener('pointerdown', onActivity);
+        host.removeEventListener('keydown', onActivity);
+        host.removeEventListener('focusout', onActivity);
+        if (typeof document !== 'undefined') {
+          document.removeEventListener('visibilitychange', onVisibility);
+        }
         if (reconnectTimer !== undefined) clearTimeout(reconnectTimer);
         try {
           socket?.close();
@@ -488,14 +874,14 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
   });
 
   return (
-    <div class={`flex h-full min-h-0 w-full flex-col ${props.class ?? ''}`}>
-      <Show when={props.readOnly === true && props.readOnlyReason}>
+    <div ref={frame} class={`relative flex h-full min-h-0 w-full flex-col ${props.class ?? ''}`}>
+      <Show when={readOnly() && readOnlyReason()}>
         <div
           class="shrink-0 border-b border-amber-700/40 bg-amber-950/40 px-3 py-1.5 text-xs text-amber-200"
           data-testid="terminal-readonly-reason"
           role="status"
         >
-          {props.readOnlyReason}
+          {readOnlyReason()}
         </div>
       </Show>
       <div
@@ -503,8 +889,56 @@ export function TerminalPanel(props: TerminalPanelProps): JSX.Element {
         class="min-h-0 w-full flex-1 overflow-auto bg-[#0b0f14] p-2"
         data-testid="terminal-panel"
         data-session-id={props.sessionId}
-        data-readonly={props.readOnly === true ? 'true' : 'false'}
+        data-viewer-size={viewerSizeAttr()}
+        data-readonly={readOnly() ? 'true' : 'false'}
       />
+      {/* Terminal links. Absolutely placed, so none of them changes the
+          terminal's size; the tooltip never takes the pointer, so a click
+          always reaches the link under it. The Links… control is reached with
+          Tab and shown only while it has focus, so it never covers the grid. */}
+      <Present when={linkTip()}>
+        {tip => (
+          <div
+            role="tooltip"
+            data-testid="terminal-link-tooltip"
+            class={`
+              pointer-events-none absolute z-20 max-w-[32rem] truncate rounded border border-bdr
+              bg-surface-overlay px-2 py-1 text-xs text-heading shadow-lg
+            `}
+            style={{ left: `${tip().x}px`, top: `${tip().y}px` }}
+          >
+            {tip().text}
+          </div>
+        )}
+      </Present>
+      <Present when={openLinkList()}>
+        {open => (
+          <button
+            type="button"
+            data-testid="terminal-links-button"
+            aria-keyshortcuts="Control+Shift+L"
+            title="Links on screen (Ctrl+Shift+L)"
+            onClick={() => void open()()}
+            class={`
+              sr-only absolute right-3 top-2 z-10 rounded border border-bdr bg-surface-card px-2 py-0.5
+              text-xs text-secondary focus:not-sr-only focus:absolute
+            `}
+          >
+            Links…
+          </button>
+        )}
+      </Present>
+      <Present when={linkMenu()}>
+        {menu => (
+          <TerminalLinksMenu
+            title={menu().title}
+            items={menu().items}
+            anchor={menu().anchor}
+            {...(menu().emptyText ? { emptyText: menu().emptyText } : {})}
+            onClose={closeLinkMenu}
+          />
+        )}
+      </Present>
     </div>
   );
 }

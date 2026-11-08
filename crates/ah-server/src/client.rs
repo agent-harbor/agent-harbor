@@ -38,7 +38,10 @@ use fs2::FileExt;
 use tokio::time::Instant;
 use tracing::{debug, warn};
 
-use crate::current_build::{CurrentBuild, CurrentLookup, Replacement, decide_replacement};
+use crate::current_build::{
+    CurrentBuild, CurrentLookup, RUNTIME_ROOT_ENV, Replacement, decide_replacement,
+    payload_version_without_binary, runs_this_package,
+};
 use crate::pidfile::{
     daemon_instance_running, is_lock_contention, is_pid_alive, is_zombie, read_pid_file_opt,
 };
@@ -495,7 +498,30 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
                     warn!(%reason, "cannot read the activation store's current build");
                 }
                 let client_executable = opts.spawn_args.first().map(Path::new);
-                decide_replacement(&current, &pf.version, client_executable)
+                // The package the client would start, whichever of its
+                // launchers each side's identity names: `pf.pid` runs this
+                // binary file under the runtime root the spawn would pass, and
+                // the two identities agree on everything besides the launcher.
+                // A daemon must hold the instance lock; that it is `pf.pid`
+                // and not a reused pid is not proven, but a reused pid running
+                // this package leaves the lock holder serving, which is what
+                // keeping it means.
+                let client_runtime_root = opts
+                    .spawn_env
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| key == RUNTIME_ROOT_ENV)
+                    .map(|(_, value)| value.as_os_str());
+                let same_package = instance_running
+                    && runs_this_package(pf.pid, client_runtime_root).unwrap_or(false)
+                    && opts.expected_version.as_deref().is_some_and(|expected_version| {
+                        payload_version_matches(
+                            &payload_version_without_binary(&pf.version),
+                            &payload_version_without_binary(expected_version),
+                            opts.version_match,
+                        )
+                    });
+                decide_replacement(&current, &pf.version, client_executable, same_package)
             } else {
                 Replacement::Replace
             };
@@ -505,7 +531,12 @@ async fn ensure_daemon_running_after_lock<S: Spawner>(
                     pid_version = %pf.version,
                     expected_version = opts.expected_version.as_deref().unwrap_or_default(),
                     ?replacement,
-                    "live daemon belongs to another build, but replacing it would not move the host to its current build; using it"
+                    "{}",
+                    if replacement == Replacement::KeepSamePackage {
+                        "live daemon names another launcher of this client's own package; using it"
+                    } else {
+                        "live daemon belongs to another build, but replacing it would not move the host to its current build; using it"
+                    }
                 );
                 live_pid_without_socket = Some(pf.pid);
                 false
@@ -1191,7 +1222,10 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: Some(directory.path().join("task-manager.sock")),
+            database: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         crate::pidfile::write_pid_file_atomic(&pid_file, &published).expect("publish");
         assert_eq!(
@@ -1511,7 +1545,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1582,7 +1619,10 @@ mod tests {
                             fleet: None,
                             acp_sock: None,
                             task_manager_sock: None,
+                            database: None,
                             build: None,
+                            commit: None,
+                            log_file: None,
                         },
                     )?;
                     Ok(())
@@ -1650,7 +1690,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .expect("write pid file");
@@ -1742,7 +1785,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1781,7 +1827,10 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        database: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -1828,7 +1877,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1867,7 +1919,10 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        database: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -1916,7 +1971,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -1957,7 +2015,10 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        database: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -2011,7 +2072,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -2050,7 +2114,10 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        database: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())
@@ -2104,7 +2171,10 @@ mod tests {
                 fleet: None,
                 acp_sock: None,
                 task_manager_sock: None,
+                database: None,
                 build: None,
+                commit: None,
+                log_file: None,
             },
         )
         .unwrap();
@@ -2143,7 +2213,10 @@ mod tests {
                         fleet: None,
                         acp_sock: None,
                         task_manager_sock: None,
+                        database: None,
                         build: None,
+                        commit: None,
+                        log_file: None,
                     },
                 )?;
                 Ok(())

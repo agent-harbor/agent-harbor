@@ -1,3 +1,5 @@
+<!-- cspell:ignore LINKMAP NOLOAD -->
+
 # stackable-hooks Design Document
 
 This document describes the implementation details and design rationales behind
@@ -115,21 +117,69 @@ This design ensures that:
 
 #### Linux (`ld_preload.rs`)
 
-On Linux with glibc, we use the classic `LD_PRELOAD` mechanism:
+On Linux with glibc, we use the classic `LD_PRELOAD` mechanism, with the
+same shared registry as macOS:
 
-1. **dlsym(RTLD_NEXT)**: Each hook uses `dlsym(RTLD_NEXT)` to find the next function
-   in the symbol resolution chain.
+1. **Dispatcher**: each library exports the hooked symbol, whose body calls
+   `__stackable_dispatch_<symbol>`. The dispatcher, the registry
+   (`__STACKABLE_SHARED_<symbol>`) and the helper functions are exported with
+   default visibility, so when several copies are loaded ordinary ELF
+   interposition binds every copy's calls to the **first** copy's
+   definitions, and every copy registers its hooks in that one registry
+   (`canonical_symbol()`). Each copy registers its own nodes, so with two
+   copies of the same library every hook body runs twice per call (two
+   `CommandStart` events from two command-trace shims, for example); the
+   real function is reached once.
 
-2. **No Shared Registry**: Unlike macOS, there's no shared registry. Each library's
-   hook wraps the next in line according to `LD_PRELOAD` order.
+2. **The real function**: the registry caches one pointer to the real
+   function, resolved with `dlsym(RTLD_NEXT)` from the first copy. With a
+   second copy loaded, that is the second copy's exported hook, whose body
+   calls the first copy's dispatcher again, and the process recurses until
+   its stack overflows. `resolve_original` therefore skips every object that
+   defines the symbol's registry and takes the first definition loaded after
+   the **last** copy, walking glibc's link map (`dladdr1` with
+   `RTLD_DL_LINKMAP`, then `dlsym` on each later object's
+   `dlopen(RTLD_NOLOAD)` handle; glibc's `link_map` of a preloaded object is
+   not a usable handle, because its own search list is empty). An unrelated
+   library interposing the symbol between two copies is skipped with them.
+   Whether other copies are loaded at all is decided once, in a constructor,
+   by counting the objects that export `__STACKABLE_PROPAGATION_REGISTRY`;
+   with one copy the resolution is `dlsym(RTLD_NEXT)` alone, as before.
 
-3. **Simpler Dispatch**: The `call_next!` macro simply calls the function pointer
-   obtained from `dlsym(RTLD_NEXT)`.
+3. **A later copy's exported hook**: the resolver that runs is the first
+   copy's (`__stackable_call_real_<symbol>` is interposed like the
+   dispatcher). When the first copy is an older library without the
+   resolver above (an installed shim older than the one a test or a
+   nested launch preloads on top of it), its `dlsym(RTLD_NEXT)` still finds
+   a later copy's exported hook. That hook then passes the call straight to
+   the real function (resolved as in 2 and cached in the copy itself, not in
+   the shared registry) instead of calling the dispatcher: ELF interposition
+   binds callers of the symbol to an earlier definition, so the call reached
+   it as an earlier copy's real function, and that copy's dispatcher has
+   already run the shared hook chain. A copy decides this for each symbol,
+   on the first call while other copies are loaded: it is a later copy when
+   an object loaded before it (in link-map order) defines the symbol's
+   registry. Which definition wins `dlsym(RTLD_DEFAULT)` is not asked: an
+   unrelated interposer, or the main program, ahead of an older copy wins
+   it while the older copy's resolver still lands on the later copy. An
+   earlier library that interposes the symbol without being a
+   stackable-hooks copy does not count, so this copy's hooks still run
+   under it. With one copy loaded the hook dispatches as before, after one
+   atomic load.
 
 **Limitations:**
 
-- Hook order determined by `LD_PRELOAD` order, not priorities
-- No built-in mechanism for multiple hooks from different libraries to coordinate
+- Two older copies loaded before a current one still recurse between
+  themselves (the second older copy's hook calls the first one's
+  dispatcher), and a copy older than v0.6.16 is not counted at all (it
+  exports no `__STACKABLE_PROPAGATION_REGISTRY`). Only code in the older
+  copies could change either.
+- A caller that looks a hooked symbol up in a later copy's own handle
+  (`dlsym(handle, …)`) reaches the real function without the hooks.
+- A copy loaded later with `dlopen` is not counted.
+- The copies share the registry's layout. Copies built from versions whose
+  `__StackableShared_<symbol>` or node layout differ must not be loaded
+  together (unchanged since v0.6.16).
 
 ### Hook Macro (`hook!`)
 
@@ -232,7 +282,15 @@ struct PropagationRegistry {
 }
 ```
 
-Each library gets one static `__STACKABLE_PROPAGATION_NODE`. During library
+Each library gets one static `__STACKABLE_PROPAGATION_NODE`. It is private to
+the library (not exported): exported, it was interposed like any exported
+symbol, so a second copy of the library registered the first copy's node a
+second time and linked it to itself, and every walk of the registry (each
+`execve`) then looped forever, growing the process until the host ran out of
+memory. Every walk also stops after 64 nodes, which keeps this version's walks
+finite when two older copies (which still export their node) have linked the
+registry into a loop; those older copies' own walks still loop, so two older
+copies must not be loaded together. During library
 initialization (`#[ctor::ctor]`):
 
 1. **Capture Library Path**: Use `dladdr()` on a symbol from the library to get
@@ -256,28 +314,40 @@ Low-priority hooks (priority 1000) on subprocess functions:
 
 - `execve`, `execvp`, `execv`, `execvpe` (Linux), `execveat` (Linux)
 - `posix_spawn`, `posix_spawnp`
+- Linux: `fexecve`, `pidfd_spawn`, `pidfd_spawnp`, and the glibc functions
+  that reach the kernel through internal symbols no hook sees (`execl`,
+  `execle`, `execlp`, `system`, `popen`, `wordexp`, with the `_IO_popen` and
+  `__libc_system` aliases), re-implemented in `exec_wrappers.c` over the
+  hooked entry points and exported through `exec_trampolines.rs`
+  (`specs/Command-Execution-Tracing.md` § 8)
 
 **Hook Flow:**
 
-1. Lock the propagation registry
-2. Traverse the linked list of nodes
-3. Collect paths where `enabled.load(Ordering::Acquire)` is `true`
-4. Unlock the registry
-5. Join paths with `:` (Unix) or `;` (Windows)
-6. Create new environment array with modified `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`
-7. Call next hook or real function with modified environment
-8. Free the temporary environment array
+1. Walk the registry without its lock (it only grows at its head; a lock
+   another thread held at a `fork` would never be released in the child),
+   at most 64 nodes, and collect the paths whose `enabled` flag is set
+2. Rebuild the child's environment from the caller's `envp` (`NULL` is an
+   empty environment on Linux, as for `execve(2)`) and the configuration the
+   libraries latched at load (`latched_env`): pinned variables at their
+   values from load, overridable ones restored when removed or emptied, and
+   `LD_AUDIT` dropped in a veto-armed process
+3. Keep the caller's `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` value byte for
+   byte and append each collected path it does not already name, by path or
+   by file identity (the variable is created when absent): the child must
+   still load the libraries its parent preloaded
+4. Call the next hook or the real function with that environment; in a
+   veto-armed process an environment that cannot be built refuses the exec
+   with `ENOMEM` instead of passing the caller's on
+5. Release the environment block
 
 #### Memory Management
 
-Environment modification:
-
-- `modify_envp_with_injection()` - Allocates new envp array via `libc::malloc`
-- Duplicates each string via `libc::strdup`
-- Returns new NULL-terminated array
-- `free_modified_envp()` - Frees each string and the array itself
-
-This ensures the modified environment doesn't reference temporary Rust data.
+The rebuild runs in the child of a `vfork`, and of a `fork` from a
+multithreaded process, so it allocates nothing from the heap and takes no
+lock: it measures the child's environment, maps exactly that much with
+`mmap(2)`, writes it there, and `free_modified_envp()` unmaps it. A block
+that grew between measuring and writing (another thread's `setenv`) is
+discarded rather than overrun.
 
 ### Rationale for Per-Library Tracking
 

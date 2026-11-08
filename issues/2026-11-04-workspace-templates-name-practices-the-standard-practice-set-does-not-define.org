@@ -30,6 +30,16 @@
   uses, so a materializer (M3) enabling =extensions.<practice>.enabled= would name
   Extensions that do not exist.
 
+  Since Enabled-Practices EP3 (2026-11-05) =spec-driven-development=,
+  =agents-branch-workflow= and =reprobuild= resolve as built-ins. =ah workspace init
+  --template engineering-department= (and the three other templates that enable
+  =agents-branch-workflow=) now enables =spec-driven-development= and =reprobuild=,
+  and prints two hints for =agents-branch-workflow=: it is not enabled because its
+  required =repository-class= has no value, and "practice 'agents-branch-workflow'
+  declares no option 'promote_target', so the template's
+  agents-branch-workflow.promote_target is not applied". The template's
+  =promote_target= option therefore has no effect.
+
 * Expected
 
   Every name in a template's =enabled_practices= and =practice_options= resolves to a
@@ -51,6 +61,14 @@
   M3 or a follow-up aligns the six manifests. Until then the manifests follow the
   template specification and M3 should treat an unresolved practice as a reported
   setup hint rather than a failure.
+
+  For =promote_target= the specifications already point one way: the promotion
+  target is fixed by the branching policy (=agents= is promoted to =dev=, and only in a
+  =product= repository; Enabled-Practices.md "Branching practices"), so the practice
+  has nothing for the option to set. The templates' =promote_target= option and its
+  =practice_options= entry can be dropped. =repository-class= is a property of each
+  repository rather than of the workspace a template sets up, so it is better set at
+  repository scope (=ah repo init=, Enabled-Practices EP7) than by the template.
 
 * Related
 

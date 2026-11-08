@@ -1,11 +1,15 @@
 # Choosing a Manager name (wake word)
 
-Findings from October 2026 on which names work as the spoken wake word for
+Findings from October and November 2026 on which names work as the spoken wake word for
 "{name}, …" in Agent Harbor's always-on voice mode, and as the Manager's name
 generally. They feed the onboarding step that asks the user to name their
 Manager. Raw reports: `report-me.md` (the developer's own voice),
 `report-me-norm.md` (same, level-normalised), `report-synthetic.md`, and the
-`rank-*.md` tables written by `rank-names.sh`.
+`rank-*.md` tables written by `rank-names.sh`. The names admitted to the
+onboarding suggestion pool are under
+[Admitted suggestion pool](#admitted-suggestion-pool), and
+`check_name_pool.py` checks that pool against these tables and against
+`specs/Voice-Channel.md` ("The suggestion pool").
 
 ## How names are measured
 
@@ -141,10 +145,179 @@ Kraken and Rackham are missing from the zh-en lexicon and were given
 | Ishmael    | 2         | 7/24     | none             | 14/16   |                                        |
 | Corsair    | 2         | 3/24     | none             | 13/16   |                                        |
 
+### Stars and myths (November 2026)
+
+From `rank-lyra-vega-castor-pollux-deneb-mizar-electra-juno-freya-odin-.md`
+(m4, 2026-11-04). False alarms here are on the 552 clips of this batch's other
+names only: no real person's recordings were on m4, so the report's
+"false: real speech" column reads 0/0 and real speech was not measured. Lyra
+and Vega were measured a second time.
+
+| Name    | Detected | False alarms     | Whisper | Notes                                      |
+| ------- | -------- | ---------------- | ------- | ------------------------------------------ |
+| Draco   | 24/24    | none             | 16/16   |                                            |
+| Electra | 24/24    | none             | 16/16   |                                            |
+| Vega    | 24/24    | none             | 16/16   | second run (October: 19/24, 15/16)         |
+| Apollo  | 21/24    | none             | 16/16   |                                            |
+| Argus   | 21/24    | none             | 16/16   |                                            |
+| Castor  | 21/24    | 6 on other names | 9/16    | "Hester"                                   |
+| Caspian | 19/24    | none             | 16/16   |                                            |
+| Juno    | 18/24    | none             | 16/16   |                                            |
+| Zephyr  | 18/24    | none             | 15/16   |                                            |
+| Orpheus | 18/24    | none             | 14/16   | "obvious"                                  |
+| Mizar   | 18/24    | none             | 11/16   |                                            |
+| Loki    | 18/24    | none             | 7/16    | "lockie", "lowkey"                         |
+| Odin    | 17/24    | none             | 15/16   |                                            |
+| Ajax    | 16/24    | none             | 14/16   |                                            |
+| Freya   | 14/24    | none             | 15/16   |                                            |
+| Lyra    | 12/24    | none             | 13/16   | second run (October: 21/24, 16/16); "Lara" |
+| Selene  | 12/24    | none             | 4/16    | "Celine"                                   |
+| Pallas  | 12/24    | none             | 2/16    | "palace"                                   |
+| Ceres   | 12/24    | none             | 0/16    | "series"                                   |
+| Oberon  | 9/24     | none             | 16/16   |                                            |
+| Pollux  | 6/24     | none             | 16/16   |                                            |
+| Deneb   | 0/24     | none             | 11/16   | "demand"                                   |
+| Talos   | 0/24     | none             | 11/16   | "tell"                                     |
+| Tycho   | 0/24     | none             | 4/16    | "taicho"                                   |
+
+Lyra fell below the bar in its second run on both stages. No spotter setting
+caught more than 12 of its 24 clips (`kws.json` of the run, kept under
+`~/.cache/agent-harbor/voice-poc/recordings/rank-lyra-vega-…/`), so the drop
+is not a trade against false alarms. Its cause was not investigated (the
+clips were deleted to free disk). It shows that one run can flatter a name,
+which is why a name measured more than once must meet the bar in every run.
+
+### Helpers, scientists and old-fashioned names (November 2026)
+
+From `rank-barnaby-cosmo-rufus-otis-hugo-ambrose-cedric-hector-leopold-.md`
+(m4, 2026-11-04). As above, false alarms are on the batch's 552 clips of other
+names only; real speech was not measured.
+
+| Name     | Detected | False alarms | Whisper | Notes                      |
+| -------- | -------- | ------------ | ------- | -------------------------- |
+| Cedric   | 24/24    | none         | 16/16   |                            |
+| Rufus    | 24/24    | none         | 16/16   |                            |
+| Leopold  | 21/24    | none         | 16/16   |                            |
+| Magnus   | 21/24    | none         | 16/16   |                            |
+| Silas    | 21/24    | none         | 16/16   |                            |
+| Darwin   | 21/24    | none         | 15/16   | also macOS's kernel and OS |
+| Mortimer | 21/24    | none         | 10/16   | "more"                     |
+| Wilbur   | 19/24    | none         | 14/16   | "woolba"                   |
+| Ambrose  | 18/24    | none         | 16/16   |                            |
+| Hector   | 18/24    | none         | 16/16   |                            |
+| Rupert   | 18/24    | none         | 16/16   |                            |
+| Faraday  | 16/24    | none         | 16/16   |                            |
+| Volta    | 16/24    | none         | 13/16   | "vulture", "Volga"         |
+| Cosmo    | 15/24    | none         | 16/16   |                            |
+| Quincy   | 15/24    | none         | 15/16   |                            |
+| Tobias   | 12/24    | none         | 16/16   |                            |
+| Fermi    | 12/24    | none         | 7/16    | "Femi"                     |
+| Hugo     | 9/24     | none         | 16/16   |                            |
+| Barnaby  | 9/24     | none         | 14/16   |                            |
+| Otis     | 7/24     | none         | 16/16   |                            |
+| Bertram  | 6/24     | none         | 14/16   |                            |
+| Turing   | 6/24     | none         | 10/16   | "check"                    |
+| Edison   | 0/24     | none         | 15/16   | "Addison"                  |
+| Gauss    | 0/24     | none         | 2/16    | "gorse"                    |
+
+## Admitted suggestion pool
+
+The names onboarding suggests
+(`specs/Voice-Channel.md` → "The suggestion pool"), each under the category
+onboarding's Category dropdown shows it in (MN-Q18,
+`specs/User-Onboarding.md` → "Manager Name and Voice Setup"). The spec's
+table lists the same names, categories and runs; `check_name_pool.py` checks
+that they agree. A name is admitted when it
+meets the bar approved on 2026-11-03 (MN-Q3) in every run that measured it:
+at least 19/24 detected, at least 15/16 heard as the name by Whisper, and no
+false alarm. A name that meets the bar but fails vetting rule 1 on reading is
+listed under [Left out by rule 1](#left-out-by-rule-1) with its reason.
+"Harbor" fails the bar and is never admitted.
+
+| Name    | Category               | Detected     | Whisper      | Real speech          |
+| ------- | ---------------------- | ------------ | ------------ | -------------------- |
+| Vega    | Classical and stars    | 19/24, 24/24 | 15/16, 16/16 | none on 41 (October) |
+| Electra | Classical and stars    | 24/24        | 16/16        | not measured         |
+| Draco   | Classical and stars    | 24/24        | 16/16        | not measured         |
+| Apollo  | Classical and stars    | 21/24        | 16/16        | not measured         |
+| Argus   | Classical and stars    | 21/24        | 16/16        | not measured         |
+| Hermes  | Classical and stars    | 21/24        | 16/16        | none on 41           |
+| Onyx    | Classical and stars    | 21/24        | 16/16        | none on 41           |
+| Rigel   | Classical and stars    | 20/24        | 16/16        | none on 41           |
+| Caspian | Classical and stars    | 19/24        | 16/16        | not measured         |
+| Wiggles | Pets and playful       | 24/24        | 16/16        | none on 41           |
+| Marbles | Pets and playful       | 19/24        | 15/16        | none on 41           |
+| Rufus   | Pets and playful       | 24/24        | 16/16        | not measured         |
+| Alfred  | Helpers and scientists | 24/24        | 16/16        | none on 41           |
+| Cedric  | Helpers and scientists | 24/24        | 16/16        | not measured         |
+| Leopold | Helpers and scientists | 21/24        | 16/16        | not measured         |
+| Magnus  | Helpers and scientists | 21/24        | 16/16        | not measured         |
+| Silas   | Helpers and scientists | 21/24        | 16/16        | not measured         |
+| Morgan  | Maritime               | 24/24        | 16/16        | none on 41           |
+| Sparrow | Maritime               | 24/24        | 16/16        | none on 41           |
+| Bonny   | Maritime               | 22/24        | 16/16        | none on 41           |
+
+20 names. "Real speech" is the false alarms on the developer's 41 recordings;
+the 10 names first measured in November were not checked against real speech
+(see the batch tables), so for them "no false alarm" covers other names'
+clips only. The three sets of runs (October, and the two November batches)
+were never measured against each other's clips, so vetting rule 5 holds
+within each batch but has not been measured across the whole pool. Both gaps
+are closed by one whole-pool run with a real person's recordings (below).
+
+Onboarding suggests all 20 names now, gaps included (MN-Q17, decided
+2026-11-04 by Zahary Karadjov). The spec requires the pool to be grown and
+that whole-pool run with real recordings to be made before onboarding ships
+(`specs/Voice-Channel.md` → "What is suggested now, and what must happen
+before onboarding ships").
+
+This is more than the handful of names first recommended, but it is not yet
+the large set the operator asked for: it gives 3 to 9 names per category, and
+the helpers and scientists group has no scientist (Faraday, Volta, Fermi,
+Turing, Edison and Gauss all failed).
+
+### Left out by rule 1
+
+- **Drake**: an ordinary word (a male duck) and the name of a widely
+  discussed performer, so it is common in conversation; its notes also show
+  "break".
+- **Darwin**: common in a developer's conversation as the name of macOS's
+  kernel and OS (`aarch64-darwin`), so a sentence can open with it.
+
+### Growing the pool
+
+Each batch is one run of `rank-names.sh` on m4, which writes 24 names × 24
+synthetic clips (about 3 s each, 16 kHz, 16-bit: about 60 MB, an estimate)
+under `~/.cache/agent-harbor/voice-poc/recordings/rank-<names>/`. Each run
+needs the operator's approval of the disk it uses while m4 is short of space.
+In order:
+
+1. Re-rank the whole pool in one run, against a real person's recordings, so
+   that rule 5 is measured across the pool and real speech is measured for
+   every name:
+
+   ```sh
+   PoC/voice-mode/wake-and-voice-id/rank-names.sh Vega,Electra,Draco,Apollo,Argus,Hermes,Onyx,Rigel,Caspian,Wiggles,Marbles,Rufus,Alfred,Cedric,Leopold,Magnus,Silas,Morgan,Sparrow,Bonny --negatives ~/.cache/agent-harbor/voice-poc/recordings/<a real person's recording session>
+   ```
+
+   The recordings are made with `record.sh` (no audio is played); none were
+   on m4 on 2026-11-04.
+
+2. New candidates, 24 per run, read against rules 1 and 2 first. For example,
+   for the styles that are thinnest:
+
+   ```sh
+   PoC/voice-mode/wake-and-voice-id/rank-names.sh Pippin,Mochi,Truffle,Ziggy,Bramble,Pebble,Tinker,Capella,Antares,Spica,Andromeda,Cassius,Percival,Winston,Reginald,Archibald,Thaddeus,Galileo,Hubble,Halley,Fletcher,Nelson,Hawkins,Bligh
+   ```
+
+   Every name that meets the bar is added here, to the batch's table and to
+   the pool, and the pool size in `specs/Voice-Channel.md` is changed to
+   match; `check_name_pool.py` fails until both agree.
+
 ## What makes a good name
 
 - **Two clear syllables with distinct consonants** win (Wiggles, Sprocket,
-  Biscuit, Alfred, Lyra, Onyx). Short is not a penalty; repeated syllables
+  Biscuit, Alfred, Vega, Onyx). Short is not a penalty; repeated syllables
   (Kiki, Zuzu) and vowel-heavy or long names (Orion, Polaris, Athena) are.
 - **It must read as a name, and be rare in conversation.** Ordinary words
   (Mentor, Sage, Flint), homophones (Sirius / serious), very common first
@@ -157,9 +330,16 @@ Kraken and Rackham are missing from the zh-en lexicon and were given
 
 ## Recommendation for onboarding
 
-Suggest about five names across styles (for example Lyra, Vega, Onyx, Hermes,
-Alfred, with a maritime option such as Bonny or Morgan and a playful one such
-as Wiggles), shuffled, plus "Let me choose my
-own name"; then the optional "say it five times" check with the user's voice,
-which also warns about sound-alikes for a name the user typed. Every name in
-the suggestion pool is pre-measured with `rank-names.sh`.
+Onboarding asks for the name with two dropdowns on one screen, Category and
+then Name, which lists that category's admitted names and, last, "Let me choose
+my own name" (MN-Q18, decided 2026-11-03 and 2026-11-06 by Zahary Karadjov;
+`specs/User-Onboarding.md` → "Manager Name and Voice Setup"). The step opens
+with a default selection, which the user confirms or changes. The operator
+chose Classical → Lyra; Lyra then failed its second run (above), so the spec
+proposes Classical → Vega, which awaits the operator's confirmation. The
+default selection is not a configuration default: `voice.desktop.leader` has
+none, nothing falls back to a name, and nothing is saved until the user
+confirms the step. Then comes the optional "say it five times" check with the
+user's voice, which also warns about sound-alikes for a name the user typed.
+Every name in the suggestion pool is pre-measured with `rank-names.sh` and
+meets the bar above. "Harbor" is never suggested.

@@ -1028,6 +1028,178 @@ export interface Session {
   contextReconstruction?: string | undefined;
   /** The warning raised with `contextReconstruction`. */
   contextReconstructionWarning?: string | undefined;
+  /** The user-set level (specs/Inbox-Prioritization.md § Session Priority). */
+  priority?: SessionPriority | undefined;
+  /** The prompt-cache warmth estimate, once the server has anything to estimate from. */
+  cacheWarmth?: SessionCacheWarmth | undefined;
+  /**
+   * The session is `running`, but the daemon restarted and its recorder has
+   * not reconnected yet (specs/Live-Upgrades.md OD-5). Shown as
+   * `reconnecting`, never as `stopped`. Absent otherwise.
+   */
+  reconnecting?: boolean | undefined;
+  /**
+   * The session is `running`, and its runner (the process that owns the
+   * agent's terminal) is on an older Agent Harbor build than the one installed
+   * on its host. Information only: the runner moves to the installed build when
+   * its agent next restarts. Shown as `runner behind`. Absent otherwise.
+   */
+  runner_behind?: boolean | undefined;
+  /**
+   * The session is `running`, and a new launch of its agent would run another
+   * executable than the one it runs: an agent upgrade is pending. The new
+   * version is not carried; shown as `pending agent <reported version>→?`.
+   * Absent otherwise.
+   */
+  agent_upgrade_pending?: boolean | undefined;
+  /**
+   * The one-line label the operator gave the launch (`ah --description`,
+   * specs/CLI/session.md), the name the hub knows the session by. Absent when
+   * none was given.
+   */
+  description?: string | undefined;
+  /**
+   * The session's handle, the name it is quoted by (specs/Session-Handles.md
+   * SH-AREQ6): `display` is `<qualifier>:<name>`; a child session shows its
+   * parent's handle followed by `.<suffix>`. Absent for a session written
+   * before handles existed, and from an older server.
+   */
+  handle?: SessionHandle | undefined;
+  /**
+   * The fields this server does not know because the machine running the
+   * session withholds them (`workspace`, `prompt`, `vcs`): a withheld field
+   * reads back empty, never as a placeholder. Absent when nothing is withheld.
+   */
+  withheld?: string[] | undefined;
+}
+
+/**
+ * A session's handle (specs/Session-Handles.md SH-AREQ6). Show `display`
+ * in full when sessions of more than one scope can appear, else `@<name>`.
+ */
+export interface SessionHandle {
+  /** The kind of scope the name is unique in. */
+  scope: 'host' | 'workspace' | 'project' | 'org';
+  /** Which instance of the scope: the device name for `host`. */
+  qualifier: string;
+  /** The name (for a child session, the parent's name and `.<suffix>`). */
+  name: string;
+  /** The full form, `<qualifier>:<name>`. */
+  display: string;
+  /**
+   * The session no longer holds this handle: it moved to another session or
+   * was claimed after the session ended (SH-AREQ5). Absent while it holds it.
+   */
+  superseded?: boolean;
+}
+
+/**
+ * `GET /api/v1/sessions/resolve?ref=` (SH-AREQ7): the session, as
+ * `GET /api/v1/sessions/{id}` shows it, and whether the reference was a
+ * handle the session no longer holds.
+ */
+export type ResolvedSession = Session & { superseded?: boolean };
+
+/** The `409` answer to a session reference that names more than one session. */
+export interface AmbiguousSessionReference {
+  code: 'ambiguous_session_reference';
+  message: string;
+  candidates: { id: string; handle?: SessionHandle }[];
+}
+
+/** A session's user-set priority, most urgent first. */
+export type SessionPriority = 'urgent' | 'high' | 'normal' | 'low';
+
+/** Every priority level, most urgent first (keys 1 to 4 set them in this order). */
+export const SESSION_PRIORITIES: readonly SessionPriority[] = ['urgent', 'high', 'normal', 'low'];
+
+/**
+ * A session's prompt-cache warmth estimate (`cacheWarmth` on session list and
+ * detail responses; specs/REST-Service/API.md § Cache Warmth). It never carries
+ * the stake: the UI shows time left, never money.
+ */
+export interface SessionCacheWarmth {
+  state: 'warm' | 'expiring' | 'cold' | 'neutral' | 'unknown';
+  /** When the cached prefix is expected to expire (ISO 8601). */
+  deadline?: string;
+  confidence: 'exact' | 'estimated' | 'learned';
+  surface?: string;
+  ttlSecs?: number;
+  anchor?: string;
+  prefixTokens?: number;
+  source?: 'agent' | 'provider' | 'capture' | 'learned' | 'activity';
+}
+
+/** What an inbox item waits on. */
+export type InboxItemKind =
+  | 'blocked_question'
+  | 'ended_turn'
+  | 'permission_gate'
+  | 'login_request'
+  | 'async_feedback';
+
+/** Why an inbox item is boosted one level. */
+export type InboxBoostReason = 'cache_warm' | 'recent';
+
+/** One item of `GET /api/v1/inbox` (specs/REST-Service/API.md § Inbox). */
+export interface InboxItem {
+  /** Stable while the item waits. */
+  id: string;
+  kind: InboxItemKind;
+  session: {
+    id: string;
+    title?: string;
+    host?: string;
+    agent: string;
+    status: SessionStatus;
+    /** The session's handle (SH-AREQ6), when it has one. */
+    handle?: SessionHandle;
+    /**
+     * How clients name the session, filled by the server: its handle with the
+     * title (else the agent) beside it, else the title (with the host), else
+     * the agent, host and short id. Absent from an older
+     * server; see `inboxSessionLabel`.
+     */
+    label?: string;
+  };
+  priority: SessionPriority;
+  effectivePriority: SessionPriority;
+  /** Present while the item is boosted. */
+  boost?: {
+    reason: InboxBoostReason;
+    reasons: InboxBoostReason[];
+    /** When the boost ends (ISO 8601); absent for an open-ended one. */
+    deadline?: string;
+  };
+  /** 1-based position in the server's order. */
+  position: number;
+  /** Why the item is where it is, in one line. Never mentions money. */
+  explanation: string;
+  /** When the agent stopped (ISO 8601). */
+  enteredAt: string;
+  /** The question's text, for a blocked question. */
+  question?: string;
+  cacheWarmth?: SessionCacheWarmth;
+  /**
+   * The connected server the item lives on, on a daemon that merges its
+   * fleet's inboxes; absent for the daemon's own items. With `id`, it
+   * identifies the item.
+   */
+  server?: string;
+}
+
+/** `GET /api/v1/inbox`. */
+export interface InboxResponse {
+  items: InboxItem[];
+  /** The server time the order was computed at (ISO 8601). */
+  generatedAt: string;
+  /** The next instant the order changes on its own (ISO 8601). */
+  nextChangeAt?: string;
+  /**
+   * On a daemon that merges its fleet's inboxes: the connected servers whose
+   * inbox could not be read (their items are left out, not answered).
+   */
+  degraded?: { server: string; reason: string }[];
 }
 
 /**
@@ -1063,6 +1235,11 @@ export interface TaskSessionInfo {
   continuesFrom?: string;
   /** The prompt/instruction for this session */
   prompt?: string;
+  /**
+   * The session's handle (SH-AREQ6), when the answer carries it: the standalone
+   * route builds these from `GET /sessions`, which does. Show `display` as sent.
+   */
+  handle?: SessionHandle;
   /** Durable fork point metadata for snapshot-backed session branches. */
   forkedFrom?: SessionForkPoint;
   /** AgentHarborFS branch backing this session's writable fork workspace. */
@@ -1204,6 +1381,14 @@ export interface CreateSessionRequest {
    * session split due to context window limits, not a fork in the DAG.
    */
   continuesFrom?: string;
+  /**
+   * The session's name (`--name`, specs/Session-Handles.md SH-AREQ2), unique
+   * among the live sessions of its scope; without one the session is given a
+   * generated name. A held name is refused with `409` naming its holder.
+   */
+  name?: string;
+  /** Take the name over from the live session holding it (`--replace`). */
+  replace?: boolean;
 }
 
 /**
@@ -1541,6 +1726,31 @@ export interface LinkTargetWire {
   line?: number | null;
   /** Optional 1-based column location. */
   col?: number | null;
+}
+
+/**
+ * Request body of `POST /api/v1/sessions/{id}/resolve-path`
+ * (`ah_rest_api_contract::link_map::ResolvePathRequest`, specs/Click-To-Open-File.md
+ * § Transport): resolve one path token against the session's workspace.
+ */
+export interface ResolvePathRequest {
+  /** The path token, without its `:line[:col]` suffix. */
+  token: string;
+  /** 1-based line to attach to every candidate. */
+  line?: number;
+  /** 1-based column to attach to every candidate. */
+  col?: number;
+  /** Snapshot to resolve at (time travel); the live workspace when absent. */
+  at_snapshot?: string;
+  /** Agent working directory (workspace-relative) that ranks candidates. */
+  cwd?: string;
+}
+
+/** Response of `POST /api/v1/sessions/{id}/resolve-path`. */
+export interface ResolvePathResponse {
+  /** Ranked candidates; empty when the token names nothing. */
+  candidates: LinkTargetWire[];
+  resolution: 'none' | 'unique' | 'ambiguous';
 }
 
 /**
@@ -5702,6 +5912,23 @@ export interface ExecutorSummaryResponse {
   available: number;
   /** Per-OS breakdown of executor counts (keys: "linux", "macos", "windows") */
   byOs: Record<string, OsExecutorCount>;
+  /**
+   * On a daemon connected to other servers, each one's own summary, by
+   * catalog name; the counts above include those without `error`
+   * (DAPP-AREQ3, specs/Agent-Harbor-GUI.md). Absent otherwise.
+   */
+  servers?: FleetServerExecutorSummary[];
+}
+
+/** One connected server's executor summary, relayed by the daemon. */
+export interface FleetServerExecutorSummary {
+  /** The `[servers.<name>]` catalog name */
+  server: string;
+  total: number;
+  available: number;
+  byOs: Record<string, OsExecutorCount>;
+  /** Why the server could not be asked; its counts are then not included */
+  error?: string;
 }
 
 // =============================================================================
@@ -9050,4 +9277,237 @@ export interface AccountLimitObservationsAck {
 export interface AccountLimitObservationsConflict {
   reason: 'local_seq_conflict';
   resume_after_seq: number;
+}
+
+// =============================================================================
+// Org-Chart & Heartbeat projection (`GET /api/v1/workspaces/{id}/org-chart`)
+// =============================================================================
+//
+// Mirrors `crates/ah-rest-api-contract/src/org.rs`. Every optional field is
+// ABSENT (never zero-filled) when its live source was not consulted or knows
+// nothing; `liveSources` says which sources were read.
+
+/** How a workspace is operated (`OrgAutonomyMode`). */
+export type OrgAutonomyMode = 'department-owner' | 'zero-human';
+
+/** Who answers blocking questions (`QuestionAutomationMode`). */
+export type OrgQuestionAutomationMode = 'manager' | 'oracle-consensus';
+
+/** A role's or person's spend envelope (`SpendEnvelopeNode`). */
+export interface SpendEnvelopeNode {
+  /** `monthly-usd = "unlimited"`; `monthlyUsd` is then absent */
+  unlimited: boolean;
+  monthlyUsd?: number;
+}
+
+/** One role of the topology (`OrgRoleNode`). */
+export interface OrgRoleNode {
+  id: string;
+  title?: string;
+  department?: string;
+  /** Dotted request categories (`task.create`) */
+  grants: string[];
+  /** The role grants every category (`"*"`) */
+  grantsAll: boolean;
+  spendEnvelope?: SpendEnvelopeNode;
+}
+
+/** One person of the topology (`OrgPersonNode`). */
+export interface OrgPersonNode {
+  id: string;
+  name?: string;
+  roles: string[];
+  /** Channel names only (`slack`, `telegram`), never handles */
+  channels: string[];
+  spendEnvelope?: SpendEnvelopeNode;
+}
+
+/** One escalation chain (`EscalationChainProjection`). */
+export interface EscalationChainProjection {
+  /** A dotted request category, or `default` */
+  category: string;
+  source: 'category' | 'default';
+  roles: string[];
+  people: string[];
+}
+
+export type OracleSessionStatus = 'active' | 'idle' | 'compacting' | 'hibernated';
+
+/** What a live session source reports about a persistent agent (`OracleLiveStatus`). */
+export interface OracleLiveStatus {
+  status: OracleSessionStatus;
+  sessionId?: string;
+  lastEventCursor?: string;
+  forkCacheHitRate?: number;
+}
+
+/** A persistent agent the workspace declares (`OracleHeartbeatNode`). */
+export interface OracleHeartbeatNode {
+  name: string;
+  kind: 'oracle' | 'manager';
+  consensusVoter: boolean;
+  declaredBy: string[];
+  live?: OracleLiveStatus;
+}
+
+export type HeartbeatRunStatus =
+  | 'succeeded'
+  | 'running'
+  | 'failed'
+  | 'misfired'
+  | 'skipped'
+  | 'cancelled';
+
+/** What the scheduler reports about a heartbeat (`HeartbeatLiveStatus`). */
+export interface HeartbeatLiveStatus {
+  paused: boolean;
+  lastRunAt?: string;
+  lastRunStatus?: HeartbeatRunStatus;
+  nextRunAt?: string;
+  latestSessionId?: string;
+  latestTaskId?: string;
+}
+
+/** A declared schedule or trigger (`DepartmentScheduleHeartbeat`). */
+export interface DepartmentScheduleHeartbeat {
+  id: string;
+  kind: 'schedule' | 'trigger';
+  title?: string;
+  department?: string;
+  cron?: string;
+  source?: string;
+  mode?: string;
+  target?: string;
+  ownerRole?: string;
+  enabled: boolean;
+  live?: HeartbeatLiveStatus;
+}
+
+export type CircuitBreakerStateNode = 'unlimited' | 'armed' | 'tripped' | 'unobserved';
+
+/** One spend window of the breaker (`BreakerWindowStatus`). */
+export interface BreakerWindowStatus {
+  ceilingUsd?: number;
+  spentUsd?: number;
+  remainingUsd?: number;
+  usedPercent?: number;
+  exhausted?: boolean;
+}
+
+/** The workspace's spend circuit-breaker (`CircuitBreakerStatus`). */
+export interface CircuitBreakerStatus {
+  state: CircuitBreakerStateNode;
+  spentKnown: boolean;
+  daily: BreakerWindowStatus;
+  monthly: BreakerWindowStatus;
+  trippedWindows: string[];
+  invalidObservation: boolean;
+  minConsensusVendors: number;
+  escalationTargetRole?: string;
+  escalationPeople: string[];
+}
+
+/** Which live sources the projection consulted (`OrgChartLiveSources`). */
+export interface OrgChartLiveSources {
+  scheduledTasks: boolean;
+  oracleSessions: boolean;
+  spendLedger: boolean;
+}
+
+/** `GET /api/v1/workspaces/{id}/org-chart` (`WorkspaceOrgChartResponse`). */
+export interface WorkspaceOrgChartResponse {
+  workspaceId?: string;
+  orgName?: string;
+  templateName?: string;
+  templateTitle?: string;
+  autonomyMode: OrgAutonomyMode;
+  questionAutomation: OrgQuestionAutomationMode;
+  roles: OrgRoleNode[];
+  people: OrgPersonNode[];
+  escalationChains: EscalationChainProjection[];
+  oracles: OracleHeartbeatNode[];
+  heartbeats: DepartmentScheduleHeartbeat[];
+  circuitBreaker: CircuitBreakerStatus;
+  liveSources: OrgChartLiveSources;
+}
+
+// =============================================================================
+// Workspace Template catalog (`GET /api/v1/extensions?category=workspace-template`)
+// =============================================================================
+
+/** One declared `[[options]]` entry of a template (`TemplateOptionNode`). */
+export interface TemplateOptionNode {
+  key: string;
+  /** `string`, `bool`, `int`, `enum`, `secret-ref` or `duration` */
+  type: string;
+  label?: string;
+  description?: string;
+  /** The default, spelled as `--set` takes it */
+  default?: string;
+  enumValues?: string[];
+  required: boolean;
+}
+
+export interface TemplateDirectoryNode {
+  path: string;
+  hasReadme: boolean;
+}
+
+export interface TemplateRoleNode {
+  id: string;
+  title?: string;
+  department?: string;
+  grants: string[];
+  /** As written in the manifest: a USD integer, `unlimited` or `${options.<key>}` */
+  monthlySpendUsd?: string;
+}
+
+export interface TemplateScheduleNode {
+  id: string;
+  title?: string;
+  department?: string;
+  /** As written in the manifest (may hold `${options.<key>}`) */
+  cron: string;
+  target: string;
+  ownerRole?: string;
+}
+
+export interface TemplateTriggerNode {
+  id: string;
+  title?: string;
+  source: string;
+  mode?: string;
+  target?: string;
+  ownerRole?: string;
+}
+
+export interface TemplateEscalationNode {
+  category: string;
+  roles: string[];
+}
+
+/** A Workspace Template Extension (`WorkspaceTemplateExtension`). */
+export interface WorkspaceTemplateExtension {
+  name: string;
+  title?: string;
+  version: string;
+  description: string;
+  categories: string[];
+  source: 'built-in' | 'installed';
+  autonomyMode: OrgAutonomyMode;
+  enabledPractices: string[];
+  recommendedConnectors: string[];
+  options: TemplateOptionNode[];
+  directories: TemplateDirectoryNode[];
+  roles: TemplateRoleNode[];
+  escalation: TemplateEscalationNode[];
+  schedules: TemplateScheduleNode[];
+  triggers: TemplateTriggerNode[];
+}
+
+/** `GET /api/v1/extensions?category=workspace-template`. */
+export interface WorkspaceTemplateCatalogResponse {
+  extensions: WorkspaceTemplateExtension[];
+  /** One line per Extension whose manifest could not be read */
+  problems: string[];
 }

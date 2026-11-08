@@ -15,6 +15,9 @@ import { showWizard } from './onboarding-wizard/wizard-window';
 /** The id of the "Account limits" menu item, for tests and lookups. */
 export const ACCOUNT_LIMITS_MENU_ITEM_ID = 'account-limits';
 
+/** The id of the View menu's "Health…" item, for tests and lookups. */
+export const HEALTH_MENU_ITEM_ID = 'health';
+
 /** The id of the Help menu's "Background Process Status…" item. */
 export const BACKGROUND_PROCESS_STATUS_MENU_ITEM_ID = 'background-process-status';
 
@@ -31,6 +34,11 @@ export interface ApplicationMenuActions {
    * packaged app has one; without it the Help menu has no such item.
    */
   showBackgroundProcessStatus?: () => void;
+  /**
+   * Open the Health window (`specs/Agent-Harbor-GUI.md` § "Health Page", M9). Optional
+   * so a caller without the window still gets a menu; the item is then left out.
+   */
+  openHealth?: () => void;
 }
 
 export function createApplicationMenu(actions: ApplicationMenuActions): void {
@@ -91,6 +99,16 @@ export function createApplicationMenu(actions: ApplicationMenuActions): void {
           label: 'Account limits',
           click: () => actions.openAccountLimits(),
         },
+        // The Health window: what `ah health` reports, with a fix per issue (M9).
+        ...(actions.openHealth
+          ? [
+              {
+                id: HEALTH_MENU_ITEM_ID,
+                label: 'Health…',
+                click: () => actions.openHealth?.(),
+              },
+            ]
+          : []),
         { type: 'separator' as const },
         { role: 'reload' as const },
         { role: 'forceReload' as const },

@@ -302,18 +302,20 @@ test.describe('Complete REST M12 Session Time Travel', () => {
     try {
       await page.goto(`/tasks/${taskId}`, { waitUntil: 'domcontentloaded' });
       await page.getByTestId('task-details').waitFor({ state: 'visible' });
-      await expect(page.getByTestId('session-timeline-scrubber')).toBeVisible();
+      await expect(page.getByTestId('activity-strip')).toBeVisible();
 
-      const marker = page.getByTestId(`moment-marker-${midpoint.id}`);
-      await expect(marker).toBeVisible();
-      // The scrubber renders from `resource.latest` while a client-side
-      // timeline request may still be settling. Its markers intentionally stay
-      // disabled during that transition, so wait for the product's interactive
-      // readiness state before exercising the same enabled-state requirement.
-      await expect(marker).toBeEnabled();
-      await marker.evaluate(element =>
-        element.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true })),
-      );
+      // TDP-AREQ7: the midpoint is a tick on the activity strip. Hover it to open the
+      // popup, then follow its "see the agent's screen then" link (click-to-seek).
+      const tick = page.getByTestId(`activity-strip-tick-${midpoint.id}`);
+      await expect(tick).toBeAttached();
+      const hoverMidpoint = async () => {
+        const tickBox = (await tick.boundingBox())!;
+        const barBox = (await page.getByTestId('activity-strip-bar').boundingBox())!;
+        await page.mouse.move(tickBox.x + tickBox.width / 2, barBox.y + barBox.height / 2);
+        await expect(page.getByTestId('activity-strip-popup')).toBeVisible();
+      };
+      await hoverMidpoint();
+      await page.getByTestId('activity-strip-link-seek').click();
       if (!seekRequest) {
         await page.evaluate(
           async ({ sessionId, momentId }) => {
@@ -343,18 +345,14 @@ test.describe('Complete REST M12 Session Time Travel', () => {
         'base\nmidpoint\nhead\n',
       );
 
-      await marker.evaluate(element =>
-        element.dispatchEvent(
-          new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 }),
-        ),
-      );
+      await hoverMidpoint();
       const createBranchVisible = await page
-        .getByText('Create Branch')
+        .getByTestId('activity-strip-create-branch')
         .waitFor({ state: 'visible', timeout: 2_000 })
         .then(() => true)
         .catch(() => false);
       if (createBranchVisible) {
-        await page.getByText('Create Branch').click();
+        await page.getByTestId('activity-strip-create-branch').click();
         await expect(page.getByTestId('instructions-card')).toHaveAttribute(
           'data-fork-mode',
           'true',

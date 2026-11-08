@@ -22,6 +22,8 @@
     "tpwi-m22/**/*",
     "shf-m14/**/*",
     "shf-m15/**/*",
+    "webui-term/**/*",
+    "sign-in/**/*",
     "test-helpers/**/*",
     "reporters/**/*",
     "*.spec.ts",

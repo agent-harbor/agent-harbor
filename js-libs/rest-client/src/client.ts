@@ -31,6 +31,10 @@
 
 import { ApiClientError } from './errors.js';
 import type {
+  InboxResponse,
+  ResolvePathRequest,
+  ResolvePathResponse,
+  SessionPriority,
   AdminCustomer,
   AdminCustomerDetail,
   AdminExecutorFleetItem,
@@ -69,6 +73,8 @@ import type {
   CreateTaskRequest,
   CreateWorkspaceRequest,
   CatalogWorkspace,
+  WorkspaceOrgChartResponse,
+  WorkspaceTemplateCatalogResponse,
   EnrollWorkspaceRequest,
   ExecutionProfilePreview,
   ExecutionProfilePreviewRequest,
@@ -325,6 +331,15 @@ import type {
   AccountLimitsRefreshRequest,
   AccountLimitsRefreshResult,
 } from './types.js';
+import { llmTrafficFilterQuery } from './llm-traffic.js';
+import type {
+  LlmTrafficAvailability,
+  LlmTrafficExchangeDetail,
+  LlmTrafficExportFormat,
+  LlmTrafficFilter,
+  LlmTrafficList,
+  TerminalAtMoment,
+} from './llm-traffic.js';
 
 /**
  * Name of the JS-readable CSRF mirror cookie set alongside the `__Host-`
@@ -1353,6 +1368,41 @@ export class ApiClient {
   }
 
   /**
+   * The items waiting for the operator, in the server's next-item selector
+   * order (`GET /api/v1/inbox`, specs/Inbox-Prioritization.md).
+   */
+  async getInbox(params?: { tenantId?: string; projectId?: string }): Promise<InboxResponse> {
+    // The session list's scope, in its spellings.
+    const searchParams = new URLSearchParams();
+    if (params?.tenantId) searchParams.set('org_id', params.tenantId);
+    if (params?.projectId) searchParams.set('project_id', params.projectId);
+    const query = searchParams.toString();
+    return this.request<InboxResponse>(`/inbox${query ? `?${query}` : ''}`);
+  }
+
+  /**
+   * Changes a session's priority (`PATCH /api/v1/sessions/{id}`). The server
+   * records a `priority_changed` event and broadcasts it over SSE.
+   */
+  async updateSessionPriority(
+    id: string,
+    priority: SessionPriority,
+    params?: { tenantId?: string; projectId?: string },
+  ): Promise<Session> {
+    // The session list's scope, in its spellings (as `getInbox`).
+    const searchParams = new URLSearchParams();
+    if (params?.tenantId) searchParams.set('org_id', params.tenantId);
+    if (params?.projectId) searchParams.set('project_id', params.projectId);
+    const query = searchParams.toString();
+    const path = `/sessions/${encodeURIComponent(id)}${query ? `?${query}` : ''}`;
+    const response = await this.request<unknown>(path, {
+      method: 'PATCH',
+      body: JSON.stringify({ priority }),
+    });
+    return normalizeSession(response);
+  }
+
+  /**
    * Gets tracked branch maintenance status for image-backed starting points.
    *
    * This exposes configured tracked refs plus any in-flight refresh and last
@@ -1628,13 +1678,15 @@ export class ApiClient {
    * this socket to stream PTY output and forward keystrokes/resize.
    *
    * When `observer` is set the connection is read-only (output only; the server
-   * drops its input). The base URL may be relative (`/api/v1`) in the browser,
-   * so it is resolved against `window.location` and the scheme upgraded to
-   * `ws`/`wss`.
+   * drops its input). Otherwise it asks for `mode=auto`: read-write when the
+   * caller may type into the session, read-only (with the reason in the
+   * socket's first `hello` frame) when it may only watch. The base URL may be
+   * relative (`/api/v1`) in the browser, so it is resolved against
+   * `window.location` and the scheme upgraded to `ws`/`wss`.
    */
   getSessionTerminalWsUrl(id: string, opts?: { observer?: boolean }): string {
     const path = `${this.baseUrl}/sessions/${encodeURIComponent(id)}/terminal`;
-    const query = opts?.observer ? '?mode=observer' : '';
+    const query = opts?.observer ? '?mode=observer' : '?mode=auto';
     // Absolute base URL: swap http(s) -> ws(s) directly.
     if (/^https?:\/\//i.test(this.baseUrl)) {
       return this.activeTeamUrl(`${path.replace(/^http/i, 'ws')}${query}`);
@@ -3368,6 +3420,29 @@ export class ApiClient {
   }
 
   /**
+   * Fetches a workspace's Org-Chart & Heartbeat projection
+   * (`GET /api/v1/workspaces/{id}/org-chart`): roles, people, escalation
+   * chains, persistent agents, heartbeats and the spend circuit-breaker. Live
+   * fields are absent when their source was not read (see `liveSources`).
+   *
+   * @param id - Workspace identity (`ws_<ULID>`)
+   * @returns The projection
+   */
+  async getWorkspaceOrgChart(id: string): Promise<WorkspaceOrgChartResponse> {
+    return this.request(`/workspaces/${encodeURIComponent(id)}/org-chart`);
+  }
+
+  /**
+   * Lists the installed and built-in Workspace Templates
+   * (`GET /api/v1/extensions?category=workspace-template`).
+   *
+   * @returns The template catalog and any unreadable-manifest problems
+   */
+  async listWorkspaceTemplates(): Promise<WorkspaceTemplateCatalogResponse> {
+    return this.request('/extensions?category=workspace-template');
+  }
+
+  /**
    * Previews a launch's execution contract
    * (`POST /api/v1/execution-profiles/preview`): the resolved fields with
    * their origins, the dependency closure and field-level diagnostics. Pure:
@@ -4182,6 +4257,20 @@ export class ApiClient {
   }
 
   /**
+   * Resolves one path token against the session's workspace
+   * (`POST /api/v1/sessions/{id}/resolve-path`, specs/Click-To-Open-File.md
+   * § Transport). The server runs the executor's resolver on the workspace it
+   * holds or reaches; the candidates are ranked, and none means the token names
+   * nothing there.
+   */
+  async resolveSessionPath(id: string, request: ResolvePathRequest): Promise<ResolvePathResponse> {
+    return this.request<ResolvePathResponse>(`/sessions/${encodeURIComponent(id)}/resolve-path`, {
+      method: 'POST',
+      body: JSON.stringify(request),
+    });
+  }
+
+  /**
    * Returns the diff chunk for one file modified in a session.
    */
   async diffSessionFile(
@@ -4212,6 +4301,65 @@ export class ApiClient {
    */
   async getSessionTimeline(id: string): Promise<SessionTimelineResponse> {
     return this.request(`/sessions/${encodeURIComponent(id)}/timeline`);
+  }
+
+  // ===========================================================================
+  // LLM traffic visualizer (specs/LLM-Traffic-Visualizer.md § "REST API")
+  // ===========================================================================
+
+  /**
+   * A session's LLM exchanges and threads that pass `filter`
+   * (`GET /api/v1/sessions/{id}/llm-traffic`).
+   */
+  async getLlmTraffic(sessionId: string, filter: LlmTrafficFilter = {}): Promise<LlmTrafficList> {
+    const query = llmTrafficFilterQuery(filter);
+    return this.request(
+      `/sessions/${encodeURIComponent(sessionId)}/llm-traffic${query ? `?${query}` : ''}`,
+    );
+  }
+
+  /**
+   * What every source of a session's traffic held
+   * (`GET /api/v1/sessions/{id}/llm-traffic/availability`,
+   * `specs/LLM-Traffic-Sources.md`). Cheap: the task page asks it on load.
+   */
+  async getLlmTrafficAvailability(sessionId: string): Promise<LlmTrafficAvailability> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/llm-traffic/availability`);
+  }
+
+  /**
+   * One exchange's headers, bodies and parsed conversation
+   * (`GET /api/v1/sessions/{id}/llm-traffic/exchanges/{exchangeId}`).
+   */
+  async getLlmTrafficExchange(
+    sessionId: string,
+    exchangeId: string,
+  ): Promise<LlmTrafficExchangeDetail> {
+    return this.request(
+      `/sessions/${encodeURIComponent(sessionId)}/llm-traffic/exchanges/${encodeURIComponent(exchangeId)}`,
+    );
+  }
+
+  /**
+   * The session's terminal as it was at `atMs` (Unix milliseconds), replayed
+   * from its recording (`POST /api/v1/sessions/{id}/recording/seek` with
+   * `tsNs`). The traffic views show it beside an exchange.
+   */
+  async getTerminalAt(sessionId: string, atMs: number): Promise<TerminalAtMoment> {
+    return this.request(`/sessions/${encodeURIComponent(sessionId)}/recording/seek`, {
+      method: 'POST',
+      body: JSON.stringify({ tsNs: Math.round(atMs) * 1_000_000, includeGrid: true }),
+    });
+  }
+
+  /** The URL of a session's traffic export, for a download link. */
+  llmTrafficExportUrl(sessionId: string, format: LlmTrafficExportFormat): string {
+    return `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/llm-traffic/export?format=${format}`;
+  }
+
+  /** The URL of a session's live traffic stream, for an `EventSource`. */
+  llmTrafficStreamUrl(sessionId: string): string {
+    return `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/llm-traffic/stream`;
   }
 
   // ===========================================================================

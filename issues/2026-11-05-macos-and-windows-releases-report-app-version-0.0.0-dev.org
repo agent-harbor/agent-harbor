@@ -1,0 +1,48 @@
+#+TITLE: macOS and Windows releases report app version 0.0.0-dev to the Background Process status
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-05
+  :observed_in: agent-harbor @ d754d07e1
+  :area: `scripts/build-macos-electron-app.sh`, Justfile `build-electron-windows-*`, `electron-app/src/main/build-info.ts`
+  :END:
+
+* Observed
+
+  =electron-app/src/main/build-info.ts= is committed with a fallback,
+  =0.0.0-dev (unknown)=, and its header says release builds overwrite it with
+  =yarn generate-build-info=. Only the two Linux recipes run that script. The macOS
+  script and the Windows recipes go straight to =yarn build:dev=.
+
+  =background-process-status.ts= takes =longVersionString= from that file as its
+  =appVersion=. So a macOS or Windows release writes =App version: 0.0.0-dev
+  (unknown)= into a Background Process problem report. It also keys its
+  once-per-version notification on =<appVersion>|<state>=, and that key never changes
+  across upgrades, so a problem already notified stays silent after an update.
+
+  =nix/macos-app.nix= says the file "is not imported by the main process today". That
+  stopped being true when =background-process-status.ts= began importing it.
+
+* Expected
+
+  Not specified. Proposed: every release target reports its real version and revision,
+  as =build-info.ts='s own header says.
+
+* Evidence
+
+  Inferred from the code, during the release dry run 41948982353 sweep: =git grep
+  generate-build-info -- Justfile scripts nix .github= names only
+  =build-electron-linux-x64= and =build-electron-linux-arm64= (plus the comment in
+  =nix/macos-app.nix=). It has not been observed in a packaged app.
+
+* Why it was not fixed with the sweep
+
+  The script overwrites a tracked file, which dirties the tree for the rest of the job,
+  and release-channel outputs refuse a dirty tree (=releaseChannelEnv= in
+  =nix/packages.nix=). The =Build Linux packages= job orders its steps around that. On
+  macOS, the one later Nix build, =onnxruntime-portable= from
+  =package-macos-cli-tarball=, has no such guard, and =build-macos-electron-app.sh=
+  already stamps =electron-app/package.json=, so nothing there would refuse it today.
+  Stamping still needs a decision about where the value comes from, for example
+  =app.getVersion()= plus a Vite =define=, instead of an edit to a tracked file.

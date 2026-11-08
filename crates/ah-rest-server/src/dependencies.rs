@@ -109,10 +109,13 @@ type RequestDefinerPosture = (bool, bool, bool, bool, bool, bool, bool, bool);
 /// sequence). Imported sessions are registered, read and given new
 /// native-file values by the import route and read by the recording routes
 /// (no DELETE: only their session's deletion cascades to them; no sequence).
-/// The session index's entries are written, read and deleted (a re-import)
-/// and their blind-index tokens inserted, read and deleted, never updated
-/// (Fleet-Session-Archive.md §4; no sequence).
-const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 18] = [
+/// Session prompt snapshots (Enabled-Practices EP2) are recorded once and read
+/// back by the dispatch of a session placed on an organization's executor,
+/// signed for the session's organization: SELECT and INSERT only, no
+/// sequence. The session index's entries are written, read and deleted (a
+/// re-import) and their blind-index tokens inserted, read and deleted, never
+/// updated (Fleet-Session-Archive.md §4; no sequence).
+const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 19] = [
     ("binding_budgets", "DELETE,INSERT,SELECT,UPDATE", ""),
     ("chat_blind_index", "DELETE,INSERT,SELECT", ""),
     ("chat_sessions", "DELETE,INSERT,SELECT,UPDATE", ""),
@@ -135,6 +138,7 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 18] = [
     ("login_requests", "INSERT,SELECT,UPDATE", "SELECT,USAGE"),
     ("org_executor_policies", "SELECT", ""),
     ("policy_decision_log", "INSERT,SELECT", ""),
+    ("session_prompt_snapshots", "INSERT,SELECT", ""),
 ];
 
 /// Genesis tenant relations that no hosted serving path touches: the
@@ -152,11 +156,11 @@ const REAL_HOSTED_SIGNED_REQUEST_TENANT_TABLES: [(&str, &str, &str); 18] = [
 /// dashboard's tables (`20261021000100_account_limits`), which only the local
 /// daemon and the open server use. So are the learned prompt-cache lifetime
 /// samples (`20261024000600_cache_gap_samples`), which the cache-warmth
-/// tracker persists only off the real-hosted plane, and the per-session prompt
-/// snapshots (`20261027000100_session_prompt_snapshots`, Enabled-Practices
-/// EP2), which the local task executor writes and a hosted deployment does not
-/// run, and the direct sessions' origins (`20261029000100_direct_sessions`),
-/// whose registration route single-user servers alone serve. The feed log itself has hosted
+/// tracker persists only off the real-hosted plane, and the direct sessions'
+/// origins (`20261029000100_direct_sessions`), whose registration route
+/// single-user servers alone serve, and the session handles
+/// (`20261107000300_session_handles`), which only SQLite stores claim until
+/// Session-Handles milestone M7. The feed log itself has hosted
 /// writers ([`validate_real_hosted_workspace_feed_events_posture`]), and the
 /// commit sweep's repository baselines and branch tips are the background
 /// login's ([`validate_real_hosted_workspace_feed_sweep_posture`]).
@@ -181,8 +185,8 @@ const REAL_HOSTED_UNSERVED_TENANT_TABLES: [&str; 22] = [
     "account_limit_device_rosters",
     "account_limit_device_status",
     "cache_gap_samples",
-    "session_prompt_snapshots",
     "direct_sessions",
+    "session_handles",
 ];
 
 /// Exact effective request privileges on `share_grants`, sorted and
@@ -379,6 +383,14 @@ pub trait TaskController: Send + Sync {
         AgentProcessOwnership::NotRunning
     }
 
+    /// How many sessions this controller launched whose agent process it still
+    /// runs. The per-user daemon does not idle out while any does, because its
+    /// sessions end with it (Auto-Daemonization.md §_Activity and idle
+    /// shutdown_). Controllers that own no processes run none.
+    async fn running_session_count(&self) -> usize {
+        0
+    }
+
     /// Reserve the complete dormant-resume recipe before it can allocate a
     /// workspace. Implementations without local allocation may use the no-op
     /// default; the production executor rejects duplicate or already-running
@@ -513,10 +525,9 @@ pub trait TaskController: Send + Sync {
         anyhow::bail!("no terminal transport is available for session {session_id}")
     }
 
-    /// Forward an explicit terminal resize (cols, rows) to the running agent's
-    /// PTY. This is the opt-in "resize agent to fit" path used by the WebUI live
-    /// terminal — it is never invoked automatically (see the M8 layout rule that
-    /// the browser adapts to the agent's fixed grid rather than resizing it).
+    /// Resize the running agent's PTY to (cols, rows): an explicit resize from
+    /// a client, or the grid this server's terminal viewers settled on
+    /// (`crate::terminal_viewers`, specs/WebUI-Terminal-Size.md).
     /// The default errors for backends that do not expose PTY resize.
     async fn inject_resize(&self, session_id: &str, _cols: u16, _rows: u16) -> anyhow::Result<()> {
         anyhow::bail!("no terminal transport is available for session {session_id}")
@@ -597,6 +608,23 @@ pub trait TaskController: Send + Sync {
         })
     }
 
+    /// [`Self::subscribe_pty_from_floor`] with a screen snapshot of the
+    /// session to paint an attaching terminal from
+    /// ([`crate::terminal_snapshot`]). The default keeps no terminal model,
+    /// so it offers none and the follower is sent the retained frames.
+    async fn subscribe_pty_screen(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<crate::task_socket::ScreenSubscription> {
+        Ok(crate::task_socket::ScreenSubscription {
+            snapshot: None,
+            offset: None,
+            skip: 0,
+            raw: self.subscribe_pty_from_floor(session_id).await?,
+            size: None,
+        })
+    }
+
     /// Forward an answer given on a relayed feedback request to the server
     /// the task was handed off to (`crate::feedback_relay`).
     ///
@@ -654,6 +682,10 @@ impl TaskController for TaskExecutor {
 
     async fn agent_process_ownership(&self, session_id: &str) -> AgentProcessOwnership {
         self.agent_process_ownership(session_id).await
+    }
+
+    async fn running_session_count(&self) -> usize {
+        self.running_session_count().await
     }
 
     async fn reserve_resumed_task(
@@ -771,6 +803,13 @@ impl TaskController for TaskExecutor {
         session_id: &str,
     ) -> anyhow::Result<crate::task_socket::TerminalSubscription> {
         Ok(TaskExecutor::subscribe_pty_from_floor(self, session_id).await)
+    }
+
+    async fn subscribe_pty_screen(
+        &self,
+        session_id: &str,
+    ) -> anyhow::Result<crate::task_socket::ScreenSubscription> {
+        Ok(TaskExecutor::subscribe_pty_screen(self, session_id).await)
     }
 
     async fn respond_to_relayed_feedback(
@@ -2166,6 +2205,27 @@ async fn validate_real_hosted_session_delivery_posture(
         validate_real_hosted_vault_relation(pool, names, delivery_worker_role, relation).await?;
     }
 
+    // The public telemetry badge relations (Hosted-Tenant-Isolation.md class
+    // B): user-scoped data that spans organizations, reachable only by the
+    // badge service role, which the request login assumes explicitly and
+    // never inherits. A request privilege, an inherited badge membership, a
+    // widened policy or any worker authority refuses startup rather than let
+    // an ordinary request read one user's badge ledger or settings, or
+    // another organization's.
+    let badge_role = ah_local_db::hosted_badge_service_role(&names.request)
+        .context("derive hosted badge service role")?;
+    validate_real_hosted_badge_service_role(pool, names, &badge_role).await?;
+    for relation in ah_local_db::HOSTED_BADGE_RELATIONS {
+        validate_real_hosted_badge_relation(
+            pool,
+            names,
+            delivery_worker_role,
+            &badge_role,
+            relation,
+        )
+        .await?;
+    }
+
     // `executor_features` (the executor capability inventory) is keyed by
     // the org of each executor's issued SVID. Hosted placement reads it in
     // the signed org transaction and the executor gateway writes it through
@@ -3518,52 +3578,16 @@ async fn validate_real_hosted_signed_request_tenant_relation(
     Ok(())
 }
 
-/// Text columns returned by the vault relation posture probe: RLS enabled,
-/// RLS forced, safe owner, the policy set, the request role's and the
+/// The posture probe of one product relation that a single principal kind
+/// serves: RLS enabled and forced, an owner that is no serving or worker
+/// principal ($2 request, $3 delivery worker, $4 maintenance, $5 platform
+/// worker), the policy set as `name|command|kind|roles|USING|WITH CHECK`
+/// with spaces and parentheses removed, the request role's and the
 /// maintenance role's effective table privileges, whether either worker
-/// principal holds anything, the direct table ACL and the column ACL (see
-/// [`validate_real_hosted_vault_relation`]).
-type VaultRelationPosture = (
-    bool,
-    bool,
-    bool,
-    String,
-    String,
-    String,
-    bool,
-    String,
-    String,
-);
-
-/// Assert one vault-sync relation carries exactly the posture ah-migrate
-/// converges for it (`converge_vault_relations` in
-/// `crates/ah-migrate/src/lib.rs`, from the shared
-/// [`ah_local_db::HOSTED_VAULT_RELATIONS`]):
-///
-/// * ENABLE + FORCE row-level security, and an owner that is no serving or
-///   worker principal;
-/// * exactly these policies, compared as `name|command|kind|roles|USING|WITH
-///   CHECK` with each expression's spaces and parentheses removed: the gated,
-///   SELECT-only `ah_maintenance_read` policy for maintenance; for a personal
-///   relation the PUBLIC `ah_user_isolation` policy keyed on
-///   `user_id = current_user_id()`; for an organization relation the PUBLIC
-///   `ah_tenant_isolation` policy keyed on `org_id`, plus each RESTRICTIVE
-///   owner policy scoped to the request role alone;
-/// * the request role's effective table privileges are exactly the
-///   relation's, maintenance's exactly SELECT, and neither the platform
-///   worker nor the delivery worker holds any table or column privilege;
-/// * the direct table ACL is exactly those grants, without grant option, and
-///   no other grantee (PUBLIC included); the column ACL is exactly the request
-///   role's UPDATE of the relation's listed columns, without grant option.
-async fn validate_real_hosted_vault_relation(
-    pool: &sqlx::AnyPool,
-    names: &ah_platform_api::schema::PgNames,
-    delivery_worker_role: &str,
-    relation: ah_local_db::HostedVaultRelation,
-) -> Result<()> {
-    let table = relation.table;
-    let posture: Option<VaultRelationPosture> = sqlx::query_as(
-        "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
+/// holds anything, the direct table ACL and the column ACL. Shared by the
+/// vault ([`validate_real_hosted_vault_relation`]) and badge
+/// ([`validate_real_hosted_badge_relation`]) checks; `$1` is the relation.
+const RELATION_POSTURE_SQL: &str = "SELECT relation.relrowsecurity, relation.relforcerowsecurity, \
            relation_owner.rolname NOT IN ($2, $3, $4, $5), \
            COALESCE((SELECT string_agg(entry, ',' ORDER BY entry COLLATE \"C\") FROM ( \
              SELECT policy.polname::text || '|' || policy.polcmd::text || '|' \
@@ -3613,16 +3637,61 @@ async fn validate_real_hosted_vault_relation(
          JOIN pg_catalog.pg_namespace namespace ON namespace.oid = relation.relnamespace \
          JOIN pg_catalog.pg_roles relation_owner ON relation_owner.oid = relation.relowner \
          WHERE namespace.nspname = 'public' AND relation.relname = $1 \
-           AND relation.relkind IN ('r', 'p')",
-    )
-    .bind(table)
-    .bind(&names.request)
-    .bind(delivery_worker_role)
-    .bind(&names.maintenance)
-    .bind(&names.worker)
-    .fetch_optional(pool)
-    .await
-    .with_context(|| format!("inspect vault relation posture for {table}"))?;
+           AND relation.relkind IN ('r', 'p')";
+
+/// Text columns returned by the vault relation posture probe: RLS enabled,
+/// RLS forced, safe owner, the policy set, the request role's and the
+/// maintenance role's effective table privileges, whether either worker
+/// principal holds anything, the direct table ACL and the column ACL (see
+/// [`validate_real_hosted_vault_relation`]).
+type VaultRelationPosture = (
+    bool,
+    bool,
+    bool,
+    String,
+    String,
+    String,
+    bool,
+    String,
+    String,
+);
+
+/// Assert one vault-sync relation carries exactly the posture ah-migrate
+/// converges for it (`converge_vault_relations` in
+/// `crates/ah-migrate/src/lib.rs`, from the shared
+/// [`ah_local_db::HOSTED_VAULT_RELATIONS`]):
+///
+/// * ENABLE + FORCE row-level security, and an owner that is no serving or
+///   worker principal;
+/// * exactly these policies, compared as `name|command|kind|roles|USING|WITH
+///   CHECK` with each expression's spaces and parentheses removed: the gated,
+///   SELECT-only `ah_maintenance_read` policy for maintenance; for a personal
+///   relation the PUBLIC `ah_user_isolation` policy keyed on
+///   `user_id = current_user_id()`; for an organization relation the PUBLIC
+///   `ah_tenant_isolation` policy keyed on `org_id`, plus each RESTRICTIVE
+///   owner policy scoped to the request role alone;
+/// * the request role's effective table privileges are exactly the
+///   relation's, maintenance's exactly SELECT, and neither the platform
+///   worker nor the delivery worker holds any table or column privilege;
+/// * the direct table ACL is exactly those grants, without grant option, and
+///   no other grantee (PUBLIC included); the column ACL is exactly the request
+///   role's UPDATE of the relation's listed columns, without grant option.
+async fn validate_real_hosted_vault_relation(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+    relation: ah_local_db::HostedVaultRelation,
+) -> Result<()> {
+    let table = relation.table;
+    let posture: Option<VaultRelationPosture> = sqlx::query_as(RELATION_POSTURE_SQL)
+        .bind(table)
+        .bind(&names.request)
+        .bind(delivery_worker_role)
+        .bind(&names.maintenance)
+        .bind(&names.worker)
+        .fetch_optional(pool)
+        .await
+        .with_context(|| format!("inspect vault relation posture for {table}"))?;
     let Some((
         rls,
         forced,
@@ -3676,6 +3745,177 @@ async fn validate_real_hosted_vault_relation(
             "real-hosted vault relation `{table}` lacks its exact forced-RLS posture ({}); \
              refusing production startup",
             mismatches.join("; ")
+        );
+    }
+    Ok(())
+}
+
+/// Assert one badge relation ([`ah_local_db::HOSTED_BADGE_RELATIONS`],
+/// `specs/Hosted-Tenant-Isolation.md` class B) carries exactly the posture
+/// `converge_badge_service` in `crates/ah-migrate/src/lib.rs` gives it:
+///
+/// * ENABLE + FORCE row-level security, and an owner that is no serving or
+///   worker principal;
+/// * exactly three policies: the gated, SELECT-only `ah_maintenance_read`;
+///   the PUBLIC floor of its scope (`ah_tenant_isolation` on `org_id`, or
+///   `ah_user_isolation` on `user_id`); and the badge service role's
+///   constant-`true` `ah_badge_service`;
+/// * the request role holds no table or column privilege at all (the badge
+///   role's privileges do not reach it: its membership has no INHERIT),
+///   maintenance exactly SELECT, and neither worker anything;
+/// * the direct table ACL is exactly the badge role's privileges and
+///   maintenance's SELECT, without grant option, and there is no column ACL.
+async fn validate_real_hosted_badge_relation(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    delivery_worker_role: &str,
+    badge_role: &str,
+    relation: ah_local_db::HostedBadgeRelation,
+) -> Result<()> {
+    let table = relation.table;
+    let posture: Option<VaultRelationPosture> = sqlx::query_as(RELATION_POSTURE_SQL)
+        .bind(table)
+        .bind(&names.request)
+        .bind(delivery_worker_role)
+        .bind(&names.maintenance)
+        .bind(&names.worker)
+        .fetch_optional(pool)
+        .await
+        .with_context(|| format!("inspect badge relation posture for {table}"))?;
+    let Some((
+        rls,
+        forced,
+        owner_safe,
+        policies,
+        request_privileges,
+        maintenance_privileges,
+        worker_authority,
+        table_acl,
+        column_acl,
+    )) = posture
+    else {
+        anyhow::bail!(
+            "real-hosted badge relation `{table}` is absent; refusing production startup"
+        );
+    };
+    let sec = &names.sec_schema;
+    let maintenance_expr = "current_setting'ah.maintenance'::text,true='on'::text";
+    let floor = match relation.scope {
+        ah_local_db::HostedBadgeScope::Org => {
+            let expr = format!("org_id={sec}.current_org_id");
+            format!("ah_tenant_isolation|*|permissive|public|{expr}|{expr}")
+        }
+        ah_local_db::HostedBadgeScope::User => {
+            let expr = format!("user_id={sec}.current_user_id");
+            format!(
+                "{}|*|permissive|public|{expr}|{expr}",
+                ah_local_db::HOSTED_VAULT_USER_POLICY
+            )
+        }
+    };
+    let mut expected_policies = [
+        format!(
+            "ah_maintenance_read|r|permissive|{}|{maintenance_expr}|-",
+            names.maintenance
+        ),
+        floor,
+        format!(
+            "{}|*|permissive|{badge_role}|true|true",
+            ah_local_db::HOSTED_BADGE_SERVICE_POLICY
+        ),
+    ];
+    expected_policies.sort();
+    let mut expected_acl: Vec<String> = relation
+        .service_privileges
+        .split(", ")
+        .map(|privilege| format!("{badge_role}:{privilege}"))
+        .collect();
+    expected_acl.push(format!("{}:SELECT", names.maintenance));
+    expected_acl.sort();
+    let policies = policies.replace("org_id::text=", "org_id=");
+    let mismatches: Vec<String> = [
+        ("rls", rls.to_string(), "true".to_string()),
+        ("forced", forced.to_string(), "true".to_string()),
+        ("owner_safe", owner_safe.to_string(), "true".to_string()),
+        ("policies", policies, expected_policies.join(",")),
+        ("request_privileges", request_privileges, String::new()),
+        (
+            "maintenance_privileges",
+            maintenance_privileges,
+            "SELECT".to_string(),
+        ),
+        (
+            "worker_authority",
+            worker_authority.to_string(),
+            "false".to_string(),
+        ),
+        ("table_acl", table_acl, expected_acl.join(",")),
+        ("column_acl", column_acl, String::new()),
+    ]
+    .into_iter()
+    .filter(|(_, actual, wanted)| actual != wanted)
+    .map(|(field, actual, wanted)| format!("{field}={actual:?} (expected {wanted:?})"))
+    .collect();
+    if !mismatches.is_empty() {
+        anyhow::bail!(
+            "real-hosted badge relation `{table}` lacks its exact posture ({}); refusing \
+             production startup",
+            mismatches.join("; ")
+        );
+    }
+    Ok(())
+}
+
+/// Assert the badge service role (`specs/Hosted-Tenant-Isolation.md`, class
+/// B) is what `badge_service_role_sql` in `crates/ah-migrate/src/lib.rs`
+/// converges: NOLOGIN, NOINHERIT, no privileged attribute, no parent role,
+/// owning nothing, and with exactly one member edge besides PostgreSQL 16's
+/// implicit superuser-granted creator edge: the request role, with SET but
+/// neither INHERIT nor ADMIN. A request role that inherited the badge role's
+/// privileges would reach the badge relations from every request statement,
+/// which is exactly what the class forbids.
+async fn validate_real_hosted_badge_service_role(
+    pool: &sqlx::AnyPool,
+    names: &ah_platform_api::schema::PgNames,
+    badge_role: &str,
+) -> Result<()> {
+    let posture: Option<(bool, bool, bool, String)> = sqlx::query_as(
+        "SELECT NOT badge.rolcanlogin AND NOT badge.rolinherit AND NOT badge.rolsuper \
+                  AND NOT badge.rolcreatedb AND NOT badge.rolcreaterole \
+                  AND NOT badge.rolreplication AND NOT badge.rolbypassrls, \
+                NOT EXISTS (SELECT 1 FROM pg_catalog.pg_auth_members membership \
+                            WHERE membership.member = badge.oid), \
+                NOT EXISTS (SELECT 1 FROM pg_catalog.pg_class WHERE relowner = badge.oid) \
+                  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_proc WHERE proowner = badge.oid) \
+                  AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_namespace \
+                                  WHERE nspowner = badge.oid), \
+                COALESCE((SELECT string_agg(member.rolname::text || ':' \
+                    || membership.admin_option::text || ':' \
+                    || membership.inherit_option::text || ':' \
+                    || membership.set_option::text, ',' ORDER BY member.rolname) \
+                  FROM pg_catalog.pg_auth_members membership \
+                  JOIN pg_catalog.pg_roles member ON member.oid = membership.member \
+                  JOIN pg_catalog.pg_roles grantor ON grantor.oid = membership.grantor \
+                  WHERE membership.roleid = badge.oid \
+                    AND NOT (membership.admin_option AND NOT membership.inherit_option \
+                             AND NOT membership.set_option AND grantor.rolsuper)), '') \
+         FROM pg_catalog.pg_roles badge WHERE badge.rolname = $1",
+    )
+    .bind(badge_role)
+    .fetch_optional(pool)
+    .await
+    .context("inspect the badge service role")?;
+    let Some((safe_bits, no_parents, owns_nothing, members)) = posture else {
+        anyhow::bail!(
+            "real-hosted badge service role `{badge_role}` is absent; refusing production startup"
+        );
+    };
+    let expected_members = format!("{}:false:false:true", names.request);
+    if !(safe_bits && no_parents && owns_nothing && members == expected_members) {
+        anyhow::bail!(
+            "real-hosted badge service role `{badge_role}` drifted (safe_bits={safe_bits}, \
+             no_parents={no_parents}, owns_nothing={owns_nothing}, members={members:?}, \
+             expected members {expected_members:?}); refusing production startup"
         );
     }
     Ok(())
@@ -4794,9 +5034,45 @@ impl DefaultServerDependencies {
             };
         // The UI credential store carries the WebUI password sign-in (§3.9), whose
         // hash lives beside the daemon database.
-        let ui_auth = Arc::new(crate::data_auth::UiAuth::with_password_file(
-            config.webui_password_path.clone(),
-        ));
+        let ui_auth = Arc::new(
+            crate::data_auth::UiAuth::with_sign_in(
+                config.webui_password_path.clone(),
+                config.webui_sign_in.clone(),
+            )
+            .with_web_sessions(config.webui_session.clone()),
+        );
+        // WSIGN-AREQ3: browsers' web sessions are kept in this server's own
+        // database, so a restart signs no one out. The table belongs to the
+        // single-user server, whose owner every session signs in as; a
+        // multi-tenant server signs browsers in through the platform, so its
+        // web sessions (if any) stay in memory.
+        if matches!(
+            config.deployment_mode,
+            crate::config::DeploymentMode::SingleUser
+        ) {
+            let store = Arc::new(crate::webui_session::DatabaseWebSessions(Arc::clone(&db)));
+            match ui_auth.web_sessions().attach(store).await {
+                Ok(loaded) => tracing::info!(loaded, "loaded the WebUI sessions"),
+                Err(error) => tracing::error!(
+                    error = %error,
+                    "could not load the WebUI sessions; browsers must sign in again"
+                ),
+            }
+        }
+        // WSIGN-AREQ5: a loopback proxy is trusted for everything that connects
+        // over loopback, including the agents on this host, which could then
+        // name any client address (and so any throttle bucket) themselves.
+        if config
+            .webui_session
+            .trusted_proxies
+            .iter()
+            .any(|proxy| proxy.to_canonical().is_loopback())
+        {
+            tracing::warn!(
+                "webui.trusted-proxies trusts a loopback address: every local process can set \
+                 X-Forwarded-For and X-Forwarded-Proto; prefer a proxy address no local agent uses"
+            );
+        }
         let step_up_factors = match &config.step_up_factors_path {
             Some(path) => crate::data_access::step_up::StepUpFactorStore::open(path.clone()),
             None => crate::data_access::step_up::StepUpFactorStore::in_memory(),
@@ -4840,7 +5116,9 @@ impl DefaultServerDependencies {
                         .iter()
                         .map(|(key, value)| (key.as_str(), value.as_str())),
                 )
-                .recordings_dir(config.recordings_dir.clone());
+                .recordings_dir(config.recordings_dir.clone())
+                // The estimate's warm / expiring boundary is the inbox's.
+                .reach_margin(config.inbox.selector.reach_margin);
             if !real_hosted {
                 builder = builder
                     .gap_samples(Arc::new(crate::cache_warmth::DatabaseGapSamples::new(
@@ -4853,14 +5131,31 @@ impl DefaultServerDependencies {
                         Some(Arc::clone(db.account_limit_changes())),
                     );
             }
+            // An account's auth mode: this server's own credential registry
+            // first, then the limit provider its account limits name, which
+            // on a hub covers the accounts a remote proxy host pushed (a
+            // remote-mode fleet session's serving account is one of those).
+            let mut auth_modes: Vec<Arc<dyn crate::cache_warmth::AccountAuthModes>> = Vec::new();
             if let Some(registry) = config.credential_registry.clone() {
-                builder = builder.auth_modes(Arc::new(
-                    crate::cache_warmth::RegistryAuthModes::new(registry),
-                ));
+                auth_modes.push(Arc::new(crate::cache_warmth::RegistryAuthModes::new(
+                    registry,
+                )));
+            }
+            if !real_hosted {
+                auth_modes.push(Arc::new(crate::cache_warmth::DatabaseAuthModes::new(
+                    Arc::clone(&db),
+                )));
+            }
+            if !auth_modes.is_empty() {
+                builder =
+                    builder.auth_modes(Arc::new(crate::cache_warmth::ChainedAuthModes(auth_modes)));
             }
             builder.build()
         };
         cache_warmth.watch_store(&session_store_trait);
+        // What each session waits on, for the inbox (Inbox Prioritization M4).
+        let inbox = crate::inbox::InboxTracker::new(config.inbox.clone());
+        inbox.watch_store(&session_store_trait);
         // Milestone AL19b: the passive agent-output collector records the
         // agents' limit messages from session output, on a device daemon
         // only (it has a device id to record them under) and never on the
@@ -4935,6 +5230,9 @@ impl DefaultServerDependencies {
             workspace_events: Default::default(),
             side_effects,
             cache_warmth,
+            inbox,
+            reconnect_window: Default::default(),
+            upgrade_marks: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -5251,11 +5549,7 @@ fn build_default_task_executor(
     // with an optional `AH_PLATFORM_TOKEN` bearer. When no platform is configured
     // (OSS/local), every paid-Extra query is fail-closed `Unknown` (refused);
     // free Extras never consult it.
-    let entitlement_source: Arc<dyn ah_extras::EntitlementSource + Send + Sync> =
-        Arc::new(crate::extras_entitlement::PlatformEntitlementSource::new(
-            config.platform.billing_service_url.clone(),
-            crate::extras_entitlement::platform_token_from_env(),
-        ));
+    let entitlement_source = crate::extras_entitlement::platform_entitlement_source(config);
 
     let executor = TaskExecutor::with_agent_env_overrides(
         db,

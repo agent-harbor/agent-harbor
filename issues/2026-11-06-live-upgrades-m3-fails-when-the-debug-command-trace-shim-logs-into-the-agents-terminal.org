@@ -1,0 +1,67 @@
+#+TITLE: live_upgrades_m3 fails whenever the debug command-trace shim is built: its STACKABLE_HOOKS_LOG lines are drawn in the agent's terminal
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor @ 514d9fa55
+  :area: scripts/run-test-suite.sh, crates/stackable-hooks/src/ld_preload.rs, crates/ah-cli/tests/live_upgrades_m3.rs
+  :END:
+
+* Observed
+
+  =just test-live-upgrades-viewer= on nixos-ci-bare-003, with
+  =LD_PRELOAD= unset in the shell:
+
+  - In a fresh target directory with no command-trace shim built, 15 of 15
+    pass.
+  - In the same tree and target after =cargo build -p ah-command-trace-shim=,
+    5 pass and 10 fail. In the shared target, which a full
+    =just test-rust-package ah-cli= run had left the shim in, 9 pass and 6 fail.
+
+  The failures are =agent_output_does_not_draw_over_the_open_palette=,
+  =foreground_launch_survives_pane_kill=, =late_attach_shows_the_agents_current_screen=,
+  =late_attach_after_eviction_shows_the_current_screen=,
+  =leader_f4_opens_the_tui_and_returns_to_the_attach_view=,
+  =raw_mode_is_back_after_the_tui_exits=, =close_command_in_the_viewer_stops_the_session=,
+  =ctrl_c_in_the_viewer_reaches_the_agent= and =attach_viewer_shows_the_leader_status_row=.
+  The attached pane fills with lines such as:
+
+  #+begin_example
+  [stackable-hooks] resolved write -> 0x7c4d6afcd8f0
+  [stackable-hooks] dispatch  write -> 0x7c4d6b394e90
+  [stackable-hooks] resolved connect -> 0x7c4d6afdc280
+  #+end_example
+
+  The fixture agents run a shell loop (=sleep=, =printf=). Each short-lived
+  child is traced by the debug shim, and the shim writes its debug lines to the
+  child's stderr, which is the agent's PTY. They cover the palette, the agent's
+  screen and the markers the tests wait for.
+
+* Expected
+
+  A recorded agent's terminal shows only what the agent writes.
+  =specs/Agent-Anti-Halting.md= § "Live command execution: the monitor in the
+  recorder" requires the capture to observe a command without changing what it
+  does. The tests must not depend on whether a shim happens to be in the target
+  directory.
+
+* Evidence
+
+  - =scripts/run-test-suite.sh= exports =STACKABLE_HOOKS_LOG=1= for every
+    test run ("Enable verbose logging in interpose shims").
+  - =stackable_hooks::ld_preload::debug_logging_enabled= prints the
+    =resolved=/=dispatch= lines in debug builds when the variable is =1=.
+  - Logs from the runs above are under
+    =crates/ah-cli/target/test-logs/live-upgrades-m3/=.
+
+* Suggested direction
+
+  One option is to send the shim's debug log to a file named by the
+  environment rather than to the traced process's stderr. Another is to leave
+  =STACKABLE_HOOKS_LOG= unset for children of a recorded agent. The first keeps
+  the trace for failing tests.
+
+* Related
+
+  - issues/2026-11-04-a-cargo-child-deadlocks-under-the-command-trace-shim-while-holding-the-target-cargo-lock.org

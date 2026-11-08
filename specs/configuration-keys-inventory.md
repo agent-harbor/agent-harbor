@@ -160,8 +160,12 @@ Configuration keys (under the `[manager]` section):
   - **CLI**: `--auto-answer <comma-set>` · **Env**: `AH_AUTO_ANSWER` · **REST**: `manager.autoAnswer` on `CreateTaskRequest`
   - **Default**: engine-derived, applied after merge — `all` for engines `agent-harbor`/`manager-harness`, `none` for `native`. Since `all` excludes `safety-prompts`, no default turns that category on.
   - **Sources**: Configuration.md ("[manager] Section"), Agent-Question-Automation.md ("Answering Policy"), Manager-Agent.md ("Manager Decision-Making and Autonomy"), Agent-Safety-Prompts.md ("Auto-accepting safety prompts")
+- `manager.auto-answer-timing` (enum string: `elapsed`|`cache-deadline`|`earliest`) - When the Manager evaluates a waiting item: on the elapsed-time schedule, at the session's prompt-cache deadline minus the fire margin (when that deadline applies), or at whichever comes first.
+  - **CLI**: `--auto-answer-timing <mode>` on `ah task` · **Env**: `AH_AUTO_ANSWER_TIMING` · **REST**: `manager.autoAnswerTiming` on `CreateTaskRequest`
+  - **Default**: `elapsed`, applied after merge. An invalid value is an error naming its layer.
+  - **Sources**: Inbox-Prioritization.md ("Deadline-anchored timing"), Agent-Question-Automation.md ("The answering timeline")
 
-Precedence: CLI flag > `AH_AUTO_ANSWER` env > config file (repo-user/repo/user/system).
+Precedence (both keys): CLI flag > `--config` file > `AH_AUTO_ANSWER` / `AH_AUTO_ANSWER_TIMING` env > config file (repo-user/repo/user/system).
 Declared as `Option<Vec<…>>` in clap (no `default_value`); the engine-derived default is
 applied after configuration is merged and the execution engine resolved.
 
@@ -182,6 +186,19 @@ Precedence: CLI flag > `AH_PRIORITY` env > config file (repo-user/repo/user/syst
 Declared as `Option<SessionPriority>` in clap (no `default_value`). The schema types the
 value as a string; `crate::session_priority` in `ah-cli` validates every layer and names
 the layer that holds an invalid level.
+
+The next-item selector's keys, read by the server that orders `GET /api/v1/inbox`
+(`ah_rest_server::inbox::InboxSettings::from_config`, resolved by the daemon at its
+start). No CLI flag or environment variable maps to them; an unusable value is logged
+naming its key and the section's defaults apply.
+
+- `inbox.cache-boost` (boolean) - Apply the cache-warm boost. **Default**: `true`.
+- `inbox.boost-threshold` (integer, token equivalents) - Minimum stake for a cache-warm boost. **Default**: `25000`.
+- `inbox.local-boost-threshold` (duration string) - Minimum expected prefill time for a cache-warm boost on local inference. **Default**: `10s`.
+- `inbox.recency-window` (duration string or `off`) - How long a session that just stopped stays boosted. **Default**: `10m`.
+- `inbox.reach-margin` (duration string or `auto`) - Time an operator needs to answer an item; also the warmth estimate's warm / expiring boundary. **Default**: `auto` (60 s for caches of 10 minutes or less, 3 minutes above).
+- `inbox.notify-before` (duration string or `off`) - Raise `SessionCacheExpiring` this long before a boosted cache deadline. **Default**: `off`.
+  - **Sources**: Configuration.md ("[inbox] Section"), Inbox-Prioritization.md ("Next-Item Selector", "Configuration")
 
 **Subsystem Config Type**: `InboxConfig`
 

@@ -1,0 +1,90 @@
+#+TITLE: A command-trace shim preloaded on top of an older installed shim still recurses until its stack overflows
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (2026-11-06, 0523301f81)
+  :recorded: 2026-11-06
+  :observed_in: nixos-ci-bare-001, workspace ~/ah/lu-m3; session preload /nix/store/5anf08jn6f4abn90ag8v92yrlp6hba7c-agent-harbor-cli-0.6.16/lib/libah_command_trace_shim.so (older than pin 12), test-built debug shim ~/.cache/ah/cargo-target/563292f473b1fb12/debug/libah_command_trace_shim.so (built 2026-11-06 13:12 from a tree containing 0d108c7e86)
+  :area: crates/stackable-hooks/src/ld_preload.rs (the exported hook, resolve_original), crates/stackable-hooks/DESIGN.md (Linux)
+  :evidence: coredumpctl on nixos-ci-bare-001, 2026-11-06 13:00 to 14:59 EET: 2,089 coreutils cores, every sampled one `sleep 0.2`, SIGSEGV, two libah_command_trace_shim.so mappings, top frame __stackable_dispatch_getpid; and `/bin/sh …/scripts/fake-claude --version`, SIGSEGV at 14:45:10, 64+ frames of getpid between the two mappings
+  :END:
+
+* Observed
+
+  0d108c7e86 stopped two copies of a stackable-hooks shim from recursing
+  into each other, and stacked_shims.rs proves it for two copies of the
+  current shim. On nixos-ci-bare-001 the recursion still happened for an
+  older shim loaded first and a current one loaded after it: the session of
+  lu-m3 preloads an older 0.6.16 build (5anf08jn…), and the runner of a
+  live_upgrades_m3 test adds the test-built shim. Every process of the
+  test's stand-in agent that called =getpid= died of SIGSEGV:
+
+  #+begin_example
+  #0  __stackable_dispatch_getpid (libah_command_trace_shim.so + 0x6b7b8)   <- the older copy
+  #1  getpid (libah_command_trace_shim.so + 0x210b17)                        <- the debug copy
+  #2  getpid (libah_command_trace_shim.so + 0x210b17)
+  …
+  #+end_example
+
+  The stand-in's =while :; do sleep 0.2; done= loop then produced a core per
+  iteration (2,089 in two hours), and its =stty size= and its filler died the
+  same way. A live capture of late_attach_after_eviction on that host
+  (2026-11-06 16:44, /tmp/stall-capture4/report.txt there) shows it: the
+  agent shell was waiting in its final =sleep= loop, its terminal read
+  "fake-claude: line 11: … Segmentation fault (core dumped) sleep 0.2", and
+  the cores of 16:40 to 16:50 include the filler's =head= and =tr= and its
+  =touch FILLER_DONE=: the filler's processes died, so the marker the test
+  waits for was never made. This is the probable cause of the 001-only symptoms in
+  =2026-11-06-two-live-upgrades-viewer-tests-are-red-after-the-merge.org=
+  (an empty =stty size=, a filler that never finished) and of the late-attach
+  filler that never finished; on nixos-ci-bare-002, whose sessions preload
+  pin 12, none of them reproduce and no such cores exist. It also fits the
+  LU-M4 note relayed from nixos-ci-bare-003:viewer-enter that an older =ah=
+  launched inside a newer session's shim environment spins.
+
+  Why the fix did not help: the resolver that runs is the first copy's.
+  =__stackable_call_real_<symbol>= is exported and interposed like the
+  dispatcher, so with the older copy first its =dlsym(RTLD_NEXT)= returns
+  the current copy's exported hook, whose body calls the older copy's
+  dispatcher again. crates/stackable-hooks/DESIGN.md recorded this as a
+  limitation ("a process whose first copy is an older, unfixed library
+  still recurses").
+
+  Builds: pin 12 is agent-harbor de4b88fa, built as
+  =yhlm2c95fsxjh2krlpnzq5p6mqk6rq7y-agent-harbor-cli-0.6.16=; it contains
+  0d108c7e86, so a current shim stacked on pin 12 does not recurse. The
+  0.6.16 builds =5anf08jn6f4abn90ag8v92yrlp6hba7c= and =cwz4pa7y…= are
+  older; any session still preloading one of them is exposed when a newer
+  shim is loaded on top of it.
+
+* Expected
+
+  crates/stackable-hooks/DESIGN.md (Linux, item 1): with several copies
+  loaded, "the real function is reached once"; the stacked-shims test states
+  the same for every copy ("each must still reach the real libc function
+  exactly once"). A copy loaded on top of an older one must not recurse,
+  whatever the older copy's resolver does, because the older copy cannot be
+  changed. Not specified until now for an older first copy (DESIGN.md listed
+  it as a limitation); the fix amends DESIGN.md, Linux, item 3.
+
+* Resolution (0523301f81)
+
+  A current copy no longer dispatches a call that reached its exported hook
+  as an earlier copy's real function. When a stackable-hooks copy that hooks
+  the symbol is loaded before it (link-map order), its exported hook passes
+  the call straight to the real function, resolved past every copy and
+  cached in the copy itself; the earlier copy's dispatcher has already run
+  the shared hook chain (DESIGN.md, Linux, item 3). Only the current copy
+  changes, so it holds under one older installed shim of v0.6.16 or later
+  (every 0.6.16 build above). Not covered, and
+  listed under DESIGN.md's limitations: two older copies loaded before a
+  current one still recurse between themselves, and copies older than
+  v0.6.16 are not counted.
+
+* Verification
+
+  =stacked_shims= =a_shell_runs_with_an_older_copy_of_stackable_hooks_preloaded_first=
+  preloads a compiled stand-in for an older copy (the pre-0d108c7e86 ABI for
+  =getpid=) ahead of the current shim, alone and behind an unrelated =getpid=
+  interposer. Without the fix the shell dies of SIGSEGV (status 139), as on
+  nixos-ci-bare-001.

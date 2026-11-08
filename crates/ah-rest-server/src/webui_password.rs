@@ -12,9 +12,10 @@
 //! `ah server set-password` applies without a restart. A correct password
 //! mints a password session ([`crate::data_auth::UiAuth::open_password_session`])
 //! and sets the WebUI cookie. Every attempt passes the [`SignInThrottle`]
-//! first, and a wrong password, an unset one and a damaged file all answer
-//! with the same `401`, so the response shows neither whether a password is
-//! set nor how close a guess came.
+//! first. A wrong password answers `401 invalid_password`, which shows
+//! nothing of how close a guess came; a hub with no usable password (none
+//! set, or a damaged file) answers `401 password_not_set` with the command
+//! that sets one (`specs/CLI/server.md` SETPW-AREQ3).
 //!
 //! The password is never logged, never placed in a URL, and never returned.
 
@@ -34,10 +35,10 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::data_access::step_up::{FactorError, write_private_json};
-use crate::data_auth::web_session_set_cookie;
 use crate::error::ServerError;
 use crate::handlers::api_key_session::error as json_error;
 use crate::state::AppState;
+use crate::webui_passkey::b64;
 
 /// The route of the sign-in, `POST /api/v1/auth/password/session`.
 pub const PASSWORD_SESSION_PATH: &str = "/api/v1/auth/password/session";
@@ -151,22 +152,47 @@ impl WebuiPasswordStore {
     /// file is missing, unreadable or malformed, and for a password over
     /// [`MAX_PASSWORD_BYTES`]. Argon2id is deliberately slow, so call this off
     /// the async workers.
+    pub fn verify(&self, password: &str) -> bool {
+        self.check(password) == PasswordCheck::Verified
+    }
+
+    /// Check `password` against the one set, telling a wrong password from
+    /// no usable password. A password over [`MAX_PASSWORD_BYTES`] is wrong.
+    /// Argon2id is deliberately slow, so call this off the async workers.
     ///
     /// Without a usable hash the password is still checked against a fixed
-    /// dummy hash, so the time taken does not show whether a password is set.
-    pub fn verify(&self, password: &str) -> bool {
+    /// dummy hash, so the answer takes as long either way.
+    pub fn check(&self, password: &str) -> PasswordCheck {
+        let stored = self.stored_hash();
         if password.len() > MAX_PASSWORD_BYTES {
-            return false;
+            return if stored.is_some() {
+                PasswordCheck::Wrong
+            } else {
+                PasswordCheck::NotSet
+            };
         }
-        // A hash the hasher cannot parse takes the dummy path too, so a damaged
-        // hash is not answered faster than a real one.
-        match self.stored_hash().map(|hash| ah_auth::verify_password(password, &hash)) {
-            Some(Ok(verified)) => verified,
+        // A hash the hasher cannot parse takes the dummy path too, and counts
+        // as no usable password: nothing could ever match it.
+        match stored.map(|hash| ah_auth::verify_password(password, &hash)) {
+            Some(Ok(true)) => PasswordCheck::Verified,
+            Some(Ok(false)) => PasswordCheck::Wrong,
             Some(Err(_)) | None => {
                 let _ = ah_auth::verify_password(password, dummy_hash());
-                false
+                PasswordCheck::NotSet
             }
         }
+    }
+
+    /// The command that sets this store's password, for the `password_not_set`
+    /// answer: always with `--db-path`, because the hub cannot tell which
+    /// default the visitor's shell would resolve (SETPW-AREQ3). `None` when the
+    /// store has no file.
+    pub fn set_command(&self) -> Option<String> {
+        let database = self.path.as_deref()?.with_file_name("daemon.sqlite");
+        Some(format!(
+            "ah server set-password --db-path {}",
+            shell_quote(&database.to_string_lossy())
+        ))
     }
 
     /// The stored hash, when the file exists, parses and names this version.
@@ -192,6 +218,27 @@ impl WebuiPasswordStore {
                 None
             }
         }
+    }
+}
+
+/// What checking a password against the store found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordCheck {
+    Verified,
+    Wrong,
+    /// No password is set, or its file is unreadable or damaged.
+    NotSet,
+}
+
+/// `text` as one POSIX shell word: unchanged when it holds only characters a
+/// shell never interprets, otherwise in single quotes.
+fn shell_quote(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:,@%".contains(c));
+    if plain {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
     }
 }
 
@@ -359,14 +406,19 @@ impl WebuiPasswordSignIn {
 
 /// Body of `POST /api/v1/auth/password/session`.
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PasswordSessionRequest {
     password: String,
+    /// "Keep me signed in" (WebUI-PRD WSIGN-AREQ4). Absent means `false`.
+    #[serde(default)]
+    keep_signed_in: bool,
 }
 
 impl std::fmt::Debug for PasswordSessionRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PasswordSessionRequest")
             .field("password", &"<redacted>")
+            .field("keep_signed_in", &self.keep_signed_in)
             .finish()
     }
 }
@@ -375,7 +427,7 @@ impl std::fmt::Debug for PasswordSessionRequest {
 /// from the user typing the address (`none`). A request without the header
 /// (not a browser that sends Fetch Metadata) is allowed, as the cookie checks
 /// allow it; the rest of the password's protection does not depend on it.
-fn sign_in_fetch_is_allowed(headers: &HeaderMap) -> bool {
+pub(crate) fn sign_in_fetch_is_allowed(headers: &HeaderMap) -> bool {
     match headers.get("sec-fetch-site") {
         None => true,
         Some(value) => matches!(value.to_str(), Ok("same-origin" | "none")),
@@ -385,95 +437,281 @@ fn sign_in_fetch_is_allowed(headers: &HeaderMap) -> bool {
 /// `POST /api/v1/auth/password/session`: sign the browser in with the WebUI
 /// password.
 ///
-/// `204` with the session cookie on success. `401` for any wrong password,
-/// whatever the state of the file. `429` with `Retry-After` while the address
-/// waits. `403` for a request another site made. The body must be JSON, so a
-/// cross-site form cannot send the password (the extractor refuses it). The
-/// route is open because it authenticates its own caller, as the API-key
-/// exchange does (`crate::middleware::tenant::is_tenant_exempt_path`).
+/// `204` with the session cookie on success (`Max-Age` only when
+/// `keepSignedIn`, `Secure` behind a trusted TLS proxy). `401
+/// invalid_password` for a wrong password, `401 password_not_set` with the
+/// command that sets one when none is usable. `429` with `Retry-After` while
+/// the address waits. `403` for a request another site made. `503` when the
+/// session could not be recorded. The body must be JSON, so a cross-site form
+/// cannot send the password (the extractor refuses it). The route is open
+/// because it authenticates its own caller, as the API-key exchange does
+/// (`crate::middleware::tenant::is_tenant_exempt_path`). Every outcome is
+/// logged once ([`crate::webui_session::SignInEvents`]).
 pub async fn password_session(
     State(state): State<AppState>,
     peer: Option<ConnectInfo<SocketAddr>>,
     headers: HeaderMap,
     Json(request): Json<PasswordSessionRequest>,
 ) -> Response {
+    use crate::webui_session::{SignInMethod, SignInOutcome, request_origin};
+    let origin = request_origin(
+        peer.map(|ConnectInfo(addr)| addr.ip()),
+        &headers,
+        &state.ui_auth.web_sessions().config().trusted_proxies,
+    );
+    let events = state.ui_auth.sign_in_events();
+    let record = |outcome| events.record(SignInMethod::Password, outcome, &origin);
     if !sign_in_fetch_is_allowed(&headers) {
+        record(SignInOutcome::CrossSite);
         return json_error(
             StatusCode::FORBIDDEN,
             "cross_site_sign_in",
             "the WebUI password sign-in is refused for a request another site made",
         );
     }
-    let address = peer.map(|ConnectInfo(addr)| addr.ip());
-    let attempt = match state.ui_auth.password_sign_in().throttle.begin(address, Instant::now()) {
-        Ok(attempt) => attempt,
-        Err(wait) => return throttled(wait),
-    };
+    let sign_in = state.ui_auth.passkey_sign_in();
+    let mode = sign_in.config.mode;
+    // In `password+passkey` the password only hands out a ticket for the passkey
+    // step. With no passkey offered (no home name) that step would refuse, so the
+    // password is refused here and no ticket is issued.
+    if !mode.offers_password() || (mode.needs_ticket() && !sign_in.config.passkey_offered()) {
+        record(SignInOutcome::NotOffered);
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "sign_in_method_not_offered",
+            "password sign-in is not offered by this hub",
+        );
+    }
+    let attempt =
+        match state.ui_auth.password_sign_in().throttle.begin(origin.client, Instant::now()) {
+            Ok(attempt) => attempt,
+            Err(wait) => {
+                record(SignInOutcome::Throttled {
+                    retry_after_s: retry_after_secs(wait),
+                });
+                return throttled(wait);
+            }
+        };
+    // Read before the check: a password change revokes every session and bumps
+    // it, so a sign-in that proved the old password then mints nothing.
+    let generation = state.ui_auth.web_sessions().generation();
     // Argon2id is slow: check on a blocking thread, with the password in a
     // buffer that is wiped when the check is done.
+    let keep_signed_in = request.keep_signed_in;
     let password = Zeroizing::new(request.password);
     let store = state.ui_auth.password_sign_in().store.clone();
-    let verified = match tokio::task::spawn_blocking(move || store.verify(&password)).await {
-        Ok(verified) => verified,
+    let checked = match tokio::task::spawn_blocking(move || store.check(&password)).await {
+        Ok(checked) => checked,
         Err(_) => {
+            record(SignInOutcome::Error);
             return ServerError::Internal("the WebUI password check failed".to_string())
                 .into_response();
         }
     };
-    let client = address.map(|address| address.to_string());
-    if !verified {
-        attempt.failed(Instant::now());
-        tracing::warn!(
-            target: "ah_audit",
-            event = "webui_password_refused",
-            client = ?client,
-            "refused a WebUI password sign-in"
-        );
-        return json_error(
-            StatusCode::UNAUTHORIZED,
-            "invalid_password",
-            "the password was not recognized",
-        );
+    match checked {
+        PasswordCheck::Verified => {}
+        PasswordCheck::Wrong => {
+            attempt.failed(Instant::now());
+            record(SignInOutcome::WrongPassword);
+            return json_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_password",
+                "the password was not recognized",
+            );
+        }
+        PasswordCheck::NotSet => {
+            // Nothing could be guessed, so the address is not made to wait
+            // (SETPW-AREQ3): the attempt is dropped unsettled.
+            drop(attempt);
+            record(SignInOutcome::PasswordNotSet);
+            return password_not_set(&state.ui_auth.password_sign_in().store);
+        }
     }
-    let secret = match state.ui_auth.open_password_session() {
-        Ok(secret) => secret,
-        Err(error) => return error.into_response(),
+    if mode.needs_ticket() {
+        // Both factors are required: the password step only hands over a
+        // single-use ticket, which carries the "keep me signed in" choice, and
+        // the passkey step mints the session.
+        let ticket = match state
+            .ui_auth
+            .passkey_sign_in()
+            .book
+            .issue_ticket(keep_signed_in, Instant::now())
+        {
+            Ok(ticket) => ticket,
+            Err(error) => {
+                record(SignInOutcome::Error);
+                return ServerError::Internal(error.to_string()).into_response();
+            }
+        };
+        attempt.succeeded();
+        record(SignInOutcome::PasskeyPending);
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({"ticket": b64(&ticket), "next": "passkey"})),
+        )
+            .into_response();
+    }
+    match crate::webui_session::signed_in_response(
+        &state.ui_auth,
+        crate::webui_session::WebSessionMethod::Password,
+        keep_signed_in,
+        &origin,
+        generation,
+    )
+    .await
+    {
+        Ok(response) => {
+            attempt.succeeded();
+            record(SignInOutcome::SignedIn);
+            response
+        }
+        Err(error) => {
+            record(SignInOutcome::Error);
+            error.into_response()
+        }
+    }
+}
+
+/// The `401 password_not_set` answer: the message, the exact command that sets
+/// the password for this hub, and the account the hub runs as.
+fn password_not_set(store: &WebuiPasswordStore) -> Response {
+    let user = whoami::username().unwrap_or_else(|_| "the hub's user".to_string());
+    let command = store.set_command();
+    let message = match &command {
+        Some(command) => format!(
+            "no password is set on this hub; on the hub's computer, as {user}, run `{command}`"
+        ),
+        None => "no password can be set on this server".to_string(),
     };
-    attempt.succeeded();
-    let cookie = match web_session_set_cookie(&secret) {
-        Ok(cookie) => cookie,
-        Err(error) => return error.into_response(),
-    };
-    tracing::info!(
-        target: "ah_audit",
-        event = "webui_password_signed_in",
-        client = ?client,
-        "a WebUI signed in with the password"
-    );
-    let mut response = StatusCode::NO_CONTENT.into_response();
-    let headers = response.headers_mut();
-    headers.insert(header::SET_COOKIE, cookie);
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(
-        header::REFERRER_POLICY,
-        HeaderValue::from_static("no-referrer"),
-    );
-    response
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(serde_json::json!({
+            "error": "password_not_set",
+            "message": message,
+            "command": command,
+            "user": user,
+        })),
+    )
+        .into_response()
+}
+
+/// Whole seconds of `wait`, rounded up, at least one.
+pub(crate) fn retry_after_secs(wait: Duration) -> u64 {
+    (wait.as_secs() + u64::from(wait.subsec_nanos() > 0)).max(1)
 }
 
 /// The `429` answer of a throttled attempt, with its `Retry-After` in whole
 /// seconds (rounded up, at least one).
-fn throttled(wait: Duration) -> Response {
-    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+pub(crate) fn throttled(wait: Duration) -> Response {
+    let seconds = retry_after_secs(wait);
+    // The message states the wait and that nothing changed, so a lockout is
+    // never read as a forgotten password (the operator's report of 2026-11-06).
     let mut response = json_error(
         StatusCode::TOO_MANY_REQUESTS,
         "too_many_attempts",
-        "too many sign-in attempts; wait before trying again",
+        &format!(
+            "too many sign-in attempts from this address; try again in {seconds} s \
+             (the password was not changed)"
+        ),
     );
-    if let Ok(value) = HeaderValue::from_str(&seconds.max(1).to_string()) {
+    if let Ok(value) = HeaderValue::from_str(&seconds.to_string()) {
         response.headers_mut().insert(header::RETRY_AFTER, value);
     }
     response
+}
+
+/// The route of the owner's password change, `PUT /api/v1/auth/webui-password`.
+pub const ADMIN_PASSWORD_PATH: &str = "/api/v1/auth/webui-password";
+
+/// Body of `PUT /api/v1/auth/webui-password`.
+#[derive(Deserialize)]
+pub struct SetPasswordRequest {
+    password: String,
+}
+
+impl std::fmt::Debug for SetPasswordRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetPasswordRequest").field("password", &"<redacted>").finish()
+    }
+}
+
+/// `PUT /api/v1/auth/webui-password`: set the hub's WebUI password over its
+/// admin API, for `ah server set-password --server` (`specs/CLI/server.md`
+/// SETPW-AREQ2).
+///
+/// Offered only by a single-user server with REST authentication (`404`
+/// otherwise), and only to an `Authorization` credential, which the tenant
+/// middleware has validated by the time this runs: a browser's cookie is
+/// refused (`403`), so a page cannot change the password it signed in with.
+/// The password follows the length rules (`400`). Every web session is then
+/// revoked, since the old password may be known (WebUI-PRD WSIGN-AREQ3).
+/// Answers `200 {"status":"set","sessionsEnded":n}`, never the hash.
+pub async fn set_password(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SetPasswordRequest>,
+) -> Response {
+    let offered = matches!(
+        state.config.deployment_mode,
+        crate::config::DeploymentMode::SingleUser
+    ) && crate::auth::AuthConfig::from_server_config(&state.config).requires_auth();
+    if !offered {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "not_offered",
+            "this server has no REST authentication, so its WebUI asks for no password",
+        );
+    }
+    if headers.get(header::AUTHORIZATION).is_none() {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "credential_required",
+            "the WebUI password is set with the hub's API credential, not a browser session",
+        );
+    }
+    let password = Zeroizing::new(request.password);
+    if let Err(error) = validate_password(&password) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_password_rule",
+            &error.to_string(),
+        );
+    }
+    let store = state.ui_auth.password_sign_in().store.clone();
+    let set = tokio::task::spawn_blocking(move || store.set(&password)).await;
+    match set {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            tracing::error!(error = %error, "could not set the WebUI password");
+            return ServerError::Internal("the WebUI password could not be saved".to_string())
+                .into_response();
+        }
+        Err(_) => {
+            return ServerError::Internal("the WebUI password could not be saved".to_string())
+                .into_response();
+        }
+    }
+    let ended = match state.ui_auth.web_sessions().revoke_all().await {
+        Ok(ended) => ended,
+        Err(error) => {
+            // The password is changed; say so, and that the sessions were not
+            // ended, so the owner can retry rather than believe they were.
+            tracing::error!("the WebUI password was set, but its sessions could not be ended");
+            return error.into_response();
+        }
+    };
+    tracing::info!(
+        target: "ah_audit",
+        event = "webui_password_set",
+        via = "admin-api",
+        sessions_ended = ended,
+        "the WebUI password was set over the admin API; every WebUI session was ended"
+    );
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({"status": "set", "sessionsEnded": ended})),
+    )
+        .into_response()
 }
 
 #[cfg(test)]

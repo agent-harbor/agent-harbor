@@ -34,13 +34,12 @@ use clap::Args;
 use tokio::sync::{Notify, RwLock};
 use tracing::{info, warn};
 
-use crate::enroll::control_protocol::{self, EnrollmentStatus, EnrollmentStatusState};
+use crate::enroll::control_protocol::{self, EnrollmentStatus};
 use crate::enroll::daemon_config::{self, IdleShutdown};
 use crate::enroll::paths::EnrollmentPaths;
 use crate::server::enrollment_ipc;
 use crate::server::enrollment_pool::{
-    EnrollmentPool, IdlePolicy, IpcRouter, PoolConfig, RuntimeState,
-    production_connector::ProductionConnector,
+    EnrollmentPool, IdlePolicy, IpcRouter, PoolConfig, production_connector::ProductionConnector,
 };
 #[cfg(unix)]
 use crate::server::perm_setup::{self, GroupIds, LiveFsBackend, PermTarget};
@@ -281,10 +280,13 @@ impl EnrollmentAgentArgs {
                     fleet: None,
                     acp_sock: None,
                     task_manager_sock: None,
+                    database: None,
                     // Like the unified daemon, record this build's channel
                     // and checkout id (Local-State-Channels.md § Runtime
                     // endpoints and the handshake).
                     build: Some(ah_domain_types::BuildIdentity::current()),
+                    commit: crate::daemon::own_build_commit(),
+                    log_file: crate::daemon::own_log_file(),
                 };
                 crate::daemon::write_pid_file_atomic(path, &contents).with_context(|| {
                     format!("write enrollment-daemon PID file {}", path.display())
@@ -778,38 +780,11 @@ impl DaemonState {
         triple
     }
 
-    /// Snapshot every enrollment's status for the `status` verb. The
-    /// runtime `RuntimeState` is squashed into the M9 `Active|Paused`
-    /// public shape so the existing control-protocol clients don't
-    /// have to learn the M10 vocabulary in the same release.
+    /// Snapshot every enrollment's status for the `status` verb
+    /// ([`EnrollmentPool::snapshot_status`], which the per-user daemon's
+    /// `GetFleetEnrollments` answers through as well).
     pub async fn snapshot_status(&self) -> Vec<EnrollmentStatus> {
-        let default = self.pool.current_default().await;
-        let entries = self.pool.list().await;
-        let mut out = Vec::with_capacity(entries.len());
-        for (name, handle) in entries {
-            let status = handle.current_status().await;
-            out.push(EnrollmentStatus {
-                name: name.clone(),
-                remote_server: handle.entry.remote_server.clone(),
-                state: match status.state {
-                    RuntimeState::Paused => EnrollmentStatusState::Paused,
-                    _ => EnrollmentStatusState::Active,
-                },
-                spawned_secs: handle.spawned_secs(),
-                is_default: default.as_deref() == Some(name.as_str()),
-                last_error: status.last_error,
-                // §2.4.4: the row's provenance travels with its status so the
-                // CLI can distinguish daemon-owned rows from operator rows.
-                source: handle.entry.source,
-                // Fleet Connect M3: re-mint activity travels with the status for
-                // the same reason the error does — it is the difference between
-                // "not connected and doing something about it" and "not
-                // connected and not".
-                remint_attempts: status.remint_attempts,
-                remints_succeeded: status.remints_succeeded,
-            });
-        }
-        out
+        self.pool.snapshot_status().await
     }
 
     pub(crate) async fn set_state(&self, name: &str, state: EnrollmentState) -> Option<()> {

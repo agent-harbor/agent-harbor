@@ -244,6 +244,10 @@
         ../ah-lib
         ../specs
         ../vendor/agent-client-protocol-schema
+        # The workspace patches crossterm to this patched copy
+        # (`[patch.crates-io]` in Cargo.toml); every crate that depends on
+        # crossterm fails to resolve without it.
+        ../vendor/crossterm
         ../ide-plugins/vscode/package.json
         # ah-cli's server installer embeds this launchd unit at compile time.
         # Select the file, not the entire packaging tree.
@@ -681,6 +685,12 @@
         };
       };
 
+      linuxBackground = import ./linux-background.nix {
+        inherit pkgs lib;
+        binaryBase = ah-binary-unwrapped;
+      };
+      linuxBackgroundRelease = withReleaseChannel (releaseOutputName "ah-background-release") linuxBackground.binary;
+
       # The postInstall of an `ah` package (see `ah-binary`), bundling the
       # static-musl remote-session daemon `daemon`, and the passthru naming
       # that daemon. Linux packages ship the daemon built for their own host
@@ -1037,12 +1047,14 @@
           nameSuffix ? "",
           ah,
           fsSnapshotsDaemon,
+          background,
         }:
         pkgs.symlinkJoin {
           name = "agent-harbor-cli-internal${nameSuffix}";
           paths = [
             ah
             fsSnapshotsDaemon
+            background
             agentharborfs-interpose-shim-binary
             sandbox-tools
             # M20: AI tools moved to agent-harbor-ai-tools package
@@ -1051,6 +1063,7 @@
       agent-harbor-cli-internal = mkAgentHarborCliInternal {
         ah = ah-binary;
         fsSnapshotsDaemon = ah-fs-snapshot-daemon-binary;
+        background = linuxBackground.native;
       };
 
       # M2: agent-harbor-cli is retained as an internal build artifact for backward
@@ -1075,6 +1088,7 @@
               # Export the important binaries for bundler detection
               binaries = [
                 "ah"
+                "ah-background"
                 "ah-fs-snapshots-daemon"
                 "llm-api-proxy"
               ];
@@ -1097,6 +1111,7 @@
 
             # ah-fs-snapshots-daemon - snapshot management daemon
             ln -s ${agent-harbor-cli-internal}/bin/ah-fs-snapshots-daemon $out/bin/ah-fs-snapshots-daemon
+            ln -s ${agent-harbor-cli-internal}/bin/ah-background $out/bin/ah-background
 
             # Transparent request capture helpers (on by default): the
             # capture proxy and the command-trace shim it injects. `ah` finds
@@ -1325,6 +1340,7 @@
             nameSuffix = "-release";
             ah = ah-release;
             fsSnapshotsDaemon = withReleaseChannel "${what} (its ah-fs-snapshots-daemon)" ah-fs-snapshot-daemon-binary;
+            background = linuxBackground.mkNative linuxBackgroundRelease;
           };
         in
         mkAgentHarbor {
@@ -3013,6 +3029,10 @@
       # M20: agent-harbor-ai-tools is a separate package for AI coding agents
       # On macOS, Agent Harbor uses FSKit in the app bundle instead of FUSE packages.
       // lib.optionalAttrs isLinux {
+        ah-background = linuxBackground.native;
+        ah-background-portable = linuxBackground.portable;
+        ah-background-release = linuxBackground.mkNative linuxBackgroundRelease;
+        ah-background-portable-release = linuxBackground.mkPortable linuxBackgroundRelease;
         agentharborfs-fuse = agentharborfs-fuse-binary;
         agentharborfs-fuse-portable = agentharborfs-fuse-portable;
         agentharborfs-daemon-portable = agentharborfs-daemon-portable;

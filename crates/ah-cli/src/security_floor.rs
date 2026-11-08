@@ -606,6 +606,31 @@ impl ClampedConsumerKeys {
         self.boolean_verdict(SecurityCriticalKey::MonitoringRecordLlmTrafficInAhr)
     }
 
+    /// Whether the device's base-URL proxy may cloak a subscription login
+    /// (`specs/3rd-Party-Agents/Credential-Switching.md` § Configuration
+    /// flags (ACS-M2), decision Q3): `[credentials.interventions] cloaking`
+    /// is `on` **and** `cloaking-risk-acknowledged` is `true`, each as the
+    /// floor resolved it, so a repository's value of either cannot turn it
+    /// on.
+    ///
+    /// Fail-closed: no opinion, a refusal, or an effective value of the
+    /// wrong shape all read as "no cloaking", which is the default.
+    pub fn base_url_cloaking(&self) -> bool {
+        let cloaking_on =
+            match self.report.row(SecurityCriticalKey::CredentialsInterventionsCloaking) {
+                Some(row) if row.refusal().is_none() => {
+                    matches!(&row.effective, Some(SecurityValue::Text(mode)) if mode == "on")
+                }
+                _ => false,
+            };
+        cloaking_on
+            && self
+                .boolean_verdict(
+                    SecurityCriticalKey::CredentialsInterventionsCloakingRiskAcknowledged,
+                )
+                .permits(false)
+    }
+
     /// The five sandbox keys the lattice clamps, substituted into `config`.
     ///
     /// **M17 residual 1.** The sweep is over an explicit list because these five are
@@ -1101,5 +1126,77 @@ mod tests {
         let unset = rows.iter().find(|r| r.key == "agent-session-user").expect("row present");
         assert_eq!(unset.requested, None);
         assert_eq!(unset.requesting_scope, None);
+    }
+}
+
+#[cfg(test)]
+mod base_url_cloaking_tests {
+    use super::*;
+    use config_core::Scope;
+    use serde_json::json;
+
+    fn provenance_with(entries: &[(&str, Scope, Json)]) -> Provenance {
+        let mut prov = Provenance::default();
+        for (key, scope, value) in entries {
+            prov.changes
+                .entry((*key).to_string())
+                .or_default()
+                .push((*scope, value.clone()));
+            prov.winner.insert((*key).to_string(), *scope);
+        }
+        prov
+    }
+
+    fn cloaks(entries: &[(&str, Scope, Json)]) -> bool {
+        ClampedConsumerKeys::resolve(&provenance_with(entries), SessionPolicy::UNRESTRICTED)
+            .base_url_cloaking()
+    }
+
+    const CLOAKING: &str = "credentials.interventions.cloaking";
+    const ACKNOWLEDGED: &str = "credentials.interventions.cloaking-risk-acknowledged";
+
+    /// ACS-M2 (`specs/3rd-Party-Agents/Credential-Switching.md`
+    /// § Configuration flags (ACS-M2)): cloaking takes effect only with both
+    /// keys, and only from trusted scopes.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn t_base_url_cloaking_needs_both_keys_from_trusted_scopes() {
+        assert!(!cloaks(&[]), "off by default");
+        assert!(
+            !cloaks(&[(CLOAKING, Scope::User, json!("on"))]),
+            "on without the acknowledgement takes no effect"
+        );
+        assert!(
+            !cloaks(&[(ACKNOWLEDGED, Scope::User, json!(true))]),
+            "the acknowledgement alone turns nothing on"
+        );
+        assert!(
+            !cloaks(&[
+                (CLOAKING, Scope::Repo, json!("on")),
+                (ACKNOWLEDGED, Scope::Repo, json!(true)),
+            ]),
+            "a repository cannot opt in"
+        );
+        assert!(
+            !cloaks(&[
+                (CLOAKING, Scope::User, json!("on")),
+                (ACKNOWLEDGED, Scope::Repo, json!(true)),
+            ]),
+            "a repository cannot acknowledge the risk for the operator"
+        );
+        assert!(
+            !cloaks(&[
+                (CLOAKING, Scope::User, json!("on")),
+                (ACKNOWLEDGED, Scope::User, json!(true)),
+                (CLOAKING, Scope::Repo, json!("off")),
+            ]),
+            "a repository may turn it off"
+        );
+        // The positive control, one variable changed from the repository
+        // opt-in above.
+        assert!(cloaks(&[
+            (CLOAKING, Scope::User, json!("on")),
+            (ACKNOWLEDGED, Scope::User, json!(true)),
+        ]));
     }
 }

@@ -350,6 +350,31 @@ pub struct GetFleetTargetsResponse {
     pub result_json: Vec<u8>,
 }
 
+/// Login-First-Onboarding M6: the daemon's own fleet enrollments, for
+/// `ah login status` (`specs/Fleet-Observability.md` §4.2: "Automatic
+/// enrollments are answered by the daemon that owns them").
+///
+/// The per-user daemon runs the connection loop of every `source = "auto"`
+/// enrollment row (Executor-Enrollment.md §2.4.4), so it is the only process
+/// that can say which address such a row dials, how long it has been
+/// connecting and on which attempt. Any local peer may ask; the reply carries
+/// names, addresses, states and certificate validity, never a credential.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetFleetEnrollmentsRequest {
+    pub request_id: u64,
+}
+
+/// Reply to [`GetFleetEnrollmentsRequest`]: `result_json` is a JSON
+/// `Result<Vec<EnrollmentStatus>, String>`, where the row type is
+/// `ah_cli::enroll::control_protocol::EnrollmentStatus` (it lives in `ah-cli`,
+/// which owns the enrollment pool). A daemon with no fleet pool answers
+/// `Err(...)`.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct GetFleetEnrollmentsResponse {
+    pub request_id: u64,
+    pub result_json: Vec<u8>,
+}
+
 /// Federated-Remote-Daemon M2: subscribe to a remote session's fine-grained
 /// event and PTY streams (`specs/Remote-Mode.md` §3.2, "Granular Telemetry
 /// Elevation").
@@ -701,6 +726,28 @@ pub struct DesktopGrantsResponse {
     pub error: Vec<u8>,
 }
 
+/// GA8 / DMI-AREQ1: ask the daemon to raise the OS prompt for one grant, so the
+/// OS attributes the grant to the daemon's identity (Agent Harbor), whatever
+/// process ran `ah health fix-accessibility`. Only the user's own attested
+/// client may send it.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DesktopRequestGrantRequest {
+    pub request_id: u64,
+    /// The grant's name, [`crate::desktop_input::Grant::as_str`]. UTF-8.
+    pub grant: Vec<u8>,
+}
+
+/// Reply to [`DesktopRequestGrantRequest`]: the outcome's name (a
+/// [`crate::desktop_input::RequestOutcome`]) when `ok`, the refusal in `error`
+/// otherwise.
+#[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
+pub struct DesktopRequestGrantResponse {
+    pub request_id: u64,
+    pub ok: bool,
+    pub outcome: Vec<u8>,
+    pub error: Vec<u8>,
+}
+
 /// GA7 / DMI-AREQ1: mint a desktop capability for a sandboxed caller, the
 /// `MintSessionCapability` pattern. Only the user's own attested client may
 /// send it. The capability is bound to `session_id`, allows `verbs`
@@ -809,6 +856,10 @@ pub enum ControlRequest {
     Desktop(DesktopRequest),
     DesktopGrants(DesktopGrantsRequest),
     MintDesktopCapability(MintDesktopCapabilityRequest),
+    // GA8 / DMI-AREQ1: the grant prompt the health fix raises. Appended.
+    DesktopRequestGrant(DesktopRequestGrantRequest),
+    // Login-First-Onboarding M6: `ah login status`. Appended.
+    GetFleetEnrollments(GetFleetEnrollmentsRequest),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, SszEncode, SszDecode)]
@@ -861,6 +912,10 @@ pub enum ControlResponse {
     Desktop(DesktopResponse),
     DesktopGrants(DesktopGrantsResponse),
     MintDesktopCapability(MintDesktopCapabilityResponse),
+    // GA8 / DMI-AREQ1: the reply to `DesktopRequestGrant`. Appended.
+    DesktopRequestGrant(DesktopRequestGrantResponse),
+    // Login-First-Onboarding M6: the reply to `GetFleetEnrollments`. Appended.
+    GetFleetEnrollments(GetFleetEnrollmentsResponse),
 }
 
 impl ControlRequest {
@@ -899,6 +954,8 @@ impl ControlRequest {
             ControlRequest::Desktop(r) => r.request_id,
             ControlRequest::DesktopGrants(r) => r.request_id,
             ControlRequest::MintDesktopCapability(r) => r.request_id,
+            ControlRequest::DesktopRequestGrant(r) => r.request_id,
+            ControlRequest::GetFleetEnrollments(r) => r.request_id,
         }
     }
 
@@ -1127,6 +1184,23 @@ mod tests {
             error: Vec::new(),
         }))
         .await;
+        // GA8: the health fix raises a grant prompt through the daemon.
+        round_trip_request(ControlRequest::DesktopRequestGrant(
+            DesktopRequestGrantRequest {
+                request_id: 24,
+                grant: b"screen-recording".to_vec(),
+            },
+        ))
+        .await;
+        round_trip_response(ControlResponse::DesktopRequestGrant(
+            DesktopRequestGrantResponse {
+                request_id: 24,
+                ok: true,
+                outcome: b"prompt-raised".to_vec(),
+                error: Vec::new(),
+            },
+        ))
+        .await;
         let minted = MintDesktopCapabilityResponse {
             request_id: 23,
             ok: true,
@@ -1164,6 +1238,38 @@ mod tests {
         })
         .as_ssz_bytes();
         assert_eq!(desktop[0], fleet[0] + 1);
+    }
+
+    /// Login-First-Onboarding M6: `GetFleetEnrollments` round-trips and is
+    /// appended after `DesktopRequestGrant`, so every earlier union tag (and
+    /// so every older peer's decoding of them) is unchanged.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn get_fleet_enrollments_round_trips_as_the_last_variant() {
+        let previous = ControlRequest::DesktopRequestGrant(DesktopRequestGrantRequest {
+            request_id: 1,
+            grant: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let request =
+            ControlRequest::GetFleetEnrollments(GetFleetEnrollmentsRequest { request_id: 41 });
+        assert_eq!(request.request_id(), 41);
+        assert_eq!(request.as_ssz_bytes()[0], previous + 1);
+        round_trip_request(request).await;
+
+        let previous = ControlResponse::DesktopRequestGrant(DesktopRequestGrantResponse {
+            request_id: 1,
+            ok: false,
+            outcome: Vec::new(),
+            error: Vec::new(),
+        })
+        .as_ssz_bytes()[0];
+        let reply = ControlResponse::GetFleetEnrollments(GetFleetEnrollmentsResponse {
+            request_id: 41,
+            result_json: br#"{"Ok":[]}"#.to_vec(),
+        });
+        assert_eq!(reply.as_ssz_bytes()[0], previous + 1);
+        round_trip_response(reply).await;
     }
 
     /// Federated-Remote-Daemon M1: the upstream-connection status exchange

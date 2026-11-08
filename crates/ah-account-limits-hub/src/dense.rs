@@ -30,6 +30,17 @@
 //! ([`shown_windows`]); the order, the pace and the ETA are on its weekly
 //! window alone, and the 5h cell is [`BarCell::NoFiveHourCap`] ("no 5h
 //! cap"), never a share, a bar or an ETA.
+//!
+//! **A rolled-over window shows its reset time only (milestone AL51, Open
+//! Question 23, Option B).** A window whose reset passed since it was last
+//! read is [`BarCell::RolledOver`]: its cell reads [`rolled_over_cell`]
+//! (`reset at 14:05`) and nothing else, no share, bar, marker or ETA, and
+//! the row detail [`rolled_over_detail`] (`reset 14:05 — not observed
+//! since`). The presumed 0 % stays only where it decides something: the
+//! availability, the pacing and the orders ([`pacing_at`],
+//! [`depletion_key_at`], [`sort_accounts`]) still read the window as freshly
+//! reset (`specs/Account-Limits-Dashboard.md` § Staleness and presumed
+//! resets).
 
 use std::cmp::Ordering;
 
@@ -64,6 +75,40 @@ pub const NO_FIVE_HOUR_CAP: &str = "no 5h cap";
 /// on the WebUI; the detail line on the terminal surfaces).
 pub const NO_FIVE_HOUR_CAP_DESCRIPTION: &str =
     "No 5-hour limit: verified account; the weekly limit is the only one";
+
+/// The cell of a rolled-over window whose reset time is not known (a server
+/// said `rolled_over` without one): the Data column's freshness word.
+pub const ROLLED_OVER_NO_TIME: &str = "reset since";
+
+/// The 5h or Weekly cell of a rolled-over window (milestone AL51): `reset at
+/// 14:05`, the reset as `clock` formats it against `now_ms` (the friendly
+/// clock of [`friendly_clock`]); [`ROLLED_OVER_NO_TIME`] without a reset
+/// time. The WebUI's cell (`toLimitBarModel`) and `ah credentials status`
+/// say the same words.
+pub fn rolled_over_cell(
+    reset_at_ms: Option<i64>,
+    now_ms: i64,
+    clock: &dyn Fn(i64, i64) -> String,
+) -> String {
+    match reset_at_ms {
+        Some(reset) => format!("reset at {}", clock(reset, now_ms)),
+        None => ROLLED_OVER_NO_TIME.to_string(),
+    }
+}
+
+/// The row detail's words for a rolled-over window (milestone AL51), with no
+/// share: `reset 14:05 — not observed since`, the WebUI detail's reset line
+/// (`toWindowMeterModel`).
+pub fn rolled_over_detail(
+    reset_at_ms: Option<i64>,
+    now_ms: i64,
+    clock: &dyn Fn(i64, i64) -> String,
+) -> String {
+    match reset_at_ms {
+        Some(reset) => format!("reset {} — not observed since", clock(reset, now_ms)),
+        None => "reset — not observed since".to_string(),
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Orders
@@ -482,17 +527,15 @@ impl Pace {
 }
 
 /// One account-wide window as the dense table's bar shows it at one moment.
+/// A rolled-over window has no bar ([`BarCell::RolledOver`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Bar {
-    /// The used share 0-100 as shown, never negative: the presumed 0 once the
-    /// window rolled over; `None` when the provider stated no share (MiniMax's
-    /// Token Plan, AL-AREQ9), which stays unknown rather than reading 0.
+    /// The used share 0-100 as shown, never negative; `None` when the
+    /// provider stated no share (MiniMax's Token Plan, AL-AREQ9), which stays
+    /// unknown rather than reading 0.
     pub used_percent: Option<f64>,
     /// The window is depleted (`limited`, or at least 100 % used).
     pub depleted: bool,
-    /// The window's reset passed since it was observed: the share is the
-    /// presumed 0, not a reading (spec § Staleness and presumed resets).
-    pub rolled_over: bool,
     /// The ideal-burn marker: the elapsed share of the window, 0-100,
     /// unfloored; `None` without a reset or a length.
     pub expected_percent: Option<f64>,
@@ -514,6 +557,14 @@ pub enum BarCell {
     /// The 5h cell of an account with no 5-hour limit (AL48): the indicator
     /// [`NO_FIVE_HOUR_CAP`], never a share, a bar, a marker or an ETA.
     NoFiveHourCap,
+    /// A window whose reset passed since it was last read (milestone AL51):
+    /// [`rolled_over_cell`] (`reset at 14:05`), never a share, a bar, a
+    /// marker or an ETA. The orders still read it at its presumed 0 %.
+    RolledOver {
+        /// The reset that passed (Unix milliseconds); `None` when a server
+        /// said `rolled_over` without one.
+        reset_at_ms: Option<i64>,
+    },
     /// The window's bar.
     Bar(Bar),
 }
@@ -532,11 +583,14 @@ pub fn bar_of(account: &AccountLimits, kind: WindowKind, now_ms: i64) -> BarCell
     let Some(window) = account_wide(account, kind.as_str()) else {
         return BarCell::Absent;
     };
-    let rolled = rolled_over(window, now_ms);
+    if rolled_over(window, now_ms) {
+        return BarCell::RolledOver {
+            reset_at_ms: window.reset_at_ms,
+        };
+    }
     let used = shown_used_percent(window, now_ms).map(|used| used.max(0.0));
-    let depleted = !rolled
-        && (window.status == "limited"
-            || window.used_percent.is_some_and(|used| used.is_finite() && used >= 100.0));
+    let depleted = window.status == "limited"
+        || window.used_percent.is_some_and(|used| used.is_finite() && used >= 100.0);
     let expected_percent = ah_account_limits::expected_fraction(
         kind,
         window.reset_at_ms,
@@ -562,7 +616,6 @@ pub fn bar_of(account: &AccountLimits, kind: WindowKind, now_ms: i64) -> BarCell
     BarCell::Bar(Bar {
         used_percent: used,
         depleted,
-        rolled_over: rolled,
         expected_percent,
         pace,
         reset_at_ms: window.reset_at_ms,
@@ -939,18 +992,19 @@ mod tests {
         assert_eq!((unknown.used_percent, unknown.pace), (None, Pace::Unknown));
         assert!((bar(Some(42.0), "ok").expected_percent.expect("a marker") - 50.0).abs() < 1e-9);
 
+        // A rolled-over window has no bar (AL51; its own test below).
         let mut rolled = window("rolling_5h", Some(80.0), "ok", Some(NOW - HOUR_MS));
         rolled.observed_at_ms = NOW - 2 * HOUR_MS;
-        let BarCell::Bar(rolled) = bar_of(
-            &account("claude:a", vec![rolled]),
-            WindowKind::Rolling5h,
-            NOW,
-        ) else {
-            panic!("a bar");
-        };
-        assert!(rolled.rolled_over && !rolled.depleted);
-        assert_eq!(rolled.used_percent, Some(0.0));
-        assert_eq!(rolled.eta.state, LimitEtaState::Idle);
+        assert_eq!(
+            bar_of(
+                &account("claude:a", vec![rolled]),
+                WindowKind::Rolling5h,
+                NOW
+            ),
+            BarCell::RolledOver {
+                reset_at_ms: Some(NOW - HOUR_MS)
+            }
+        );
 
         assert_eq!(
             bar_of(&account("claude:none", Vec::new()), WindowKind::Weekly, NOW),
@@ -1193,6 +1247,170 @@ mod tests {
             ids(&accounts),
             ["claude:late", "claude:five", "claude:soon"]
         );
+    }
+
+    /// AL51 (Open Question 23, Option B): a rolled-over window's cell is its
+    /// reset time only, while a fresh, stale or held window keeps its bar;
+    /// and the orders still read the rolled-over window at its presumed 0 %,
+    /// so every shared order vector keeps its order and a rolled-over
+    /// account its place.
+    #[test]
+    fn test_al51_bar_of_a_rolled_over_window_is_its_reset_time() {
+        let utc = |at: i64, now: i64| friendly_clock(at, now, &chrono::Utc);
+        // 2026-10-21T12:00Z; the 5-hour window reset at 11:05, read at 09:30.
+        let reset = NOW - 55 * MINUTE_MS;
+        let mut rolled = window("rolling_5h", Some(80.0), "ok", Some(reset));
+        rolled.observed_at_ms = NOW - 150 * MINUTE_MS;
+        let rolled_account = account("claude:rolled", vec![rolled.clone()]);
+        let cell = bar_of(&rolled_account, WindowKind::Rolling5h, NOW);
+        assert_eq!(
+            cell,
+            BarCell::RolledOver {
+                reset_at_ms: Some(reset)
+            }
+        );
+        assert_eq!(rolled_over_cell(Some(reset), NOW, &utc), "reset at 11:05");
+        assert_eq!(
+            rolled_over_detail(Some(reset), NOW, &utc),
+            "reset 11:05 — not observed since"
+        );
+        assert_eq!(rolled_over_cell(None, NOW, &utc), "reset since");
+        // A weekly window that reset on an earlier day reads its friendly date.
+        assert_eq!(
+            rolled_over_cell(Some(NOW - 2 * DAY_MS), NOW, &utc),
+            "reset at Mon 12:00"
+        );
+        // A server that said `rolled_over` (its clock ahead of this one).
+        let mut served = window("weekly", Some(0.0), "unknown", Some(NOW + MINUTE_MS));
+        served.freshness = "rolled_over".into();
+        assert!(matches!(
+            bar_of(
+                &account("claude:served", vec![served]),
+                WindowKind::Weekly,
+                NOW
+            ),
+            BarCell::RolledOver { .. }
+        ));
+        // The same window before its reset is a bar; a stale and a held one too.
+        assert!(matches!(
+            bar_of(&rolled_account, WindowKind::Rolling5h, reset - MINUTE_MS),
+            BarCell::Bar(_)
+        ));
+        let mut stale = window("rolling_5h", Some(30.0), "ok", Some(NOW + HOUR_MS));
+        stale.freshness = "stale".into();
+        stale.observed_at_ms = NOW - 5 * HOUR_MS;
+        let mut held = window("weekly", Some(100.0), "limited", Some(NOW + DAY_MS));
+        held.freshness = "held".into();
+        held.observed_at_ms = NOW - 3 * DAY_MS;
+        let mixed = account("claude:mixed", vec![stale, held]);
+        assert!(matches!(
+            bar_of(&mixed, WindowKind::Rolling5h, NOW),
+            BarCell::Bar(Bar {
+                used_percent: Some(_),
+                ..
+            })
+        ));
+        assert!(matches!(
+            bar_of(&mixed, WindowKind::Weekly, NOW),
+            BarCell::Bar(Bar { depleted: true, .. })
+        ));
+
+        // The orders: the rolled-over account paces at its presumed 0 (the
+        // most underutilized, ahead of a paced and an unknown account), and
+        // is never depleted.
+        assert_eq!(pacing_at(&rolled_account, NOW).score, Some(0.0));
+        assert_eq!(depletion_key_at(&rolled_account, NOW).group, None);
+        let paced = account(
+            "claude:a-paced",
+            vec![window(
+                "rolling_5h",
+                Some(10.0),
+                "ok",
+                Some(NOW + 150 * MINUTE_MS),
+            )],
+        );
+        let unread = account(
+            "claude:b-unread",
+            vec![window("weekly", None, "unknown", None)],
+        );
+        let mut accounts = vec![unread, paced, rolled_account];
+        sort_accounts(&mut accounts, DenseOrder::Underutilization, NOW);
+        let ids: Vec<&str> = accounts.iter().map(|a| a.account_id.as_str()).collect();
+        assert_eq!(ids, ["claude:rolled", "claude:a-paced", "claude:b-unread"]);
+
+        // Every shared order vector: its rolled-over windows are reset-only
+        // cells, and its orders are unchanged.
+        let fixture: serde_json::Value = serde_json::from_str(ORDER_VECTORS).expect("vectors");
+        let now_ms = fixture["now_ms"].as_i64().expect("now_ms");
+        let mut rolled_seen = 0;
+        for vector in fixture["vectors"].as_array().expect("vectors") {
+            let name = vector["name"].as_str().expect("name");
+            let accounts: Vec<AccountLimits> = vector["accounts"]
+                .as_array()
+                .expect("accounts")
+                .iter()
+                .map(|row| {
+                    let mut listed = account(
+                        row["account_id"].as_str().expect("id"),
+                        row["windows"]
+                            .as_array()
+                            .expect("windows")
+                            .iter()
+                            .map(vector_window)
+                            .collect(),
+                    );
+                    listed.limit_provider =
+                        row["limit_provider"].as_str().expect("provider").into();
+                    listed
+                })
+                .collect();
+            for listed in &accounts {
+                for kind in [WindowKind::Rolling5h, WindowKind::Weekly] {
+                    let Some(shown) = account_wide(listed, kind.as_str()) else {
+                        continue;
+                    };
+                    let cell = bar_of(listed, kind, now_ms);
+                    if rolled_over(shown, now_ms) {
+                        rolled_seen += 1;
+                        assert_eq!(
+                            cell,
+                            BarCell::RolledOver {
+                                reset_at_ms: shown.reset_at_ms
+                            },
+                            "{name}: {}",
+                            listed.account_id
+                        );
+                    } else {
+                        assert!(
+                            matches!(cell, BarCell::Bar(_)),
+                            "{name}: {}",
+                            listed.account_id
+                        );
+                    }
+                }
+            }
+            let ids = |order: DenseOrder| -> Vec<String> {
+                let mut sorted = accounts.clone();
+                sort_accounts(&mut sorted, order, now_ms);
+                sorted.into_iter().map(|account| account.account_id).collect()
+            };
+            let expected: Vec<String> = vector["expected"]["underutilization"]
+                .as_array()
+                .expect("underutilization")
+                .iter()
+                .map(|id| id.as_str().expect("an id").to_string())
+                .collect();
+            assert_eq!(ids(DenseOrder::Underutilization), expected, "{name}");
+            let expected: Vec<String> = vector["expected"]["provider"]
+                .as_array()
+                .expect("provider")
+                .iter()
+                .flat_map(|group| group["accounts"].as_array().expect("accounts").iter())
+                .map(|id| id.as_str().expect("an id").to_string())
+                .collect();
+            assert_eq!(ids(DenseOrder::Provider), expected, "{name}: provider");
+        }
+        assert!(rolled_seen > 0, "the vectors lost their rolled-over window");
     }
 
     /// The vectors of accounts with no 5-hour limit (milestone AL48), read

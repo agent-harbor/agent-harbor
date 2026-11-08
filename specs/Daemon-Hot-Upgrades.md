@@ -545,6 +545,19 @@ Default path:
 The manifest is advisory and recoverable. The daemon validates runner liveness
 by connecting to `runner_control_socket` and checking the process ID.
 
+In the default directory, wherever the manifest is,
+`{session_id}.agent.json` records what the agent runs and how a new launch
+would resolve it: `software`, `executable`,
+`canonical_executable`, `identity`, `version` and `resolution`, as the
+process that launched the agent resolved them
+([Live-Upgrades.md § Detecting a pending upgrade](Live-Upgrades.md#detecting-a-pending-upgrade)).
+There `software` is the agent's command name (`claude`), not the
+`claude-code` spelling above. The runner the recorder implements today
+writes the schema `agent-harbor.runner-manifest.v1`
+(`crates/ah-tui/src/record.rs`), only when `--runner-manifest` names a path;
+LU-M6 writes it, and the agent file, for every recorded session at the
+default path above.
+
 ### Runner Registration
 
 Runner to daemon registration should be a new opening handshake. It can live in
@@ -671,7 +684,15 @@ it spawns with `--upgrade-from <pid file>`
 (`crates/ah-cli/src/daemon/{activate,upgrade,handover,shutdown}.rs`). Its one
 irreversible step is the successor asking the predecessor to drain (SIGTERM on
 Unix, `CTRL_BREAK_EVENT` on Windows): no released predecessor can resume
-serving after it. The phases are ordered around that step:
+serving after it. There is no hand-over when a live daemon that already runs what the activation would start is kept,
+and only the current pointer is published: its identity executable is the
+daemon binary the activation would hand over to and, where the process's
+environment is readable (Linux), its `AH_RUNTIME_ROOT` names the installed
+version and its `AH_ACTIVATION_STORE` the store. `home-switch` activates on
+every switch, so without this rule an unchanged pin restarted the daemon
+every time (issue
+`2026-11-04-every-home-switch-restarts-the-daemon-even-on-an-unchanged-pin`).
+Otherwise the phases are ordered around that step:
 
 1. **Prepare.** The successor validates the hand-over (runner adoption
    compatibility, from the activation store) and does nothing the predecessor

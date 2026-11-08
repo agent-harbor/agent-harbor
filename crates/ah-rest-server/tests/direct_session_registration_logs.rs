@@ -25,7 +25,8 @@ use std::sync::Mutex;
 
 use ah_local_db::TenantContext;
 use ah_rest_api_contract::{
-    DIRECT_SESSION_ORIGIN_HEADER, DirectSessionRegistration, SessionStatus,
+    DIRECT_SESSION_ORIGIN_HEADER, DirectSessionDaemon, DirectSessionOrigin,
+    DirectSessionRegistration, SessionStatus, SessionView,
 };
 use ah_rest_server::ServerConfig;
 use ah_rest_server::dependencies::DefaultServerDependencies;
@@ -452,4 +453,359 @@ async fn the_registration_log_never_carries_a_credential_or_the_description() {
         !contents.contains("ahps_"),
         "an ahps_ token reached the log"
     );
+}
+
+fn daemon(version: &str, commit: Option<&str>, instance: &str) -> DirectSessionDaemon {
+    DirectSessionDaemon {
+        version: Some(version.to_string()),
+        commit: commit.map(str::to_string),
+        instance: Some(instance.to_string()),
+    }
+}
+
+/// The session as `GET /api/v1/sessions/{id}` answers it.
+async fn view_of(state: &AppState, session_id: &str) -> SessionView {
+    ah_rest_server::handlers::sessions::get_session(
+        Extension(TenantContext::default()),
+        State(state.clone()),
+        Path(session_id.to_string()),
+    )
+    .await
+    .expect("the session reads back")
+    .0
+}
+
+/// The hub logs which daemon registered a session and shows it in the
+/// session's `origin` (Fleet-Observability.md D6, operator decision of
+/// 2026-11-04), so a session a stale worktree daemon records is visible from
+/// the hub.
+#[tokio::test]
+async fn a_registration_logs_and_shows_the_daemon_that_sent_it() {
+    let log = TestLog::new("daemon-registered");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+    let sent = daemon(
+        "0.6.16-dev+3c6591578f",
+        Some("3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d"),
+        "agent-harbor-db613607",
+    );
+    let status = register(
+        &state,
+        "s-daemon",
+        from_origin("origin-a"),
+        DirectSessionRegistration {
+            daemon: sent.clone(),
+            ..registration(SessionStatus::Running, Some("build-07"))
+        },
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let lines = log.lines_with(&["direct_session_registered", "session_id=s-daemon"]);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    for field in [
+        "daemon_version=0.6.16-dev+3c6591578f",
+        "daemon_commit=3c6591578f8a0e2b9d1c4f7a6e5b3d2c1a0f9e8d",
+        "daemon_instance=agent-harbor-db613607",
+    ] {
+        assert!(lines[0].contains(field), "missing {field}: {}", lines[0]);
+    }
+    let view = view_of(&state, "s-daemon").await;
+    assert_eq!(
+        view.origin,
+        Some(DirectSessionOrigin { daemon: sent }),
+        "the hub shows the daemon"
+    );
+    let json = serde_json::to_value(&view).expect("serialize the view");
+    assert_eq!(
+        json["origin"]["daemonInstance"], "agent-harbor-db613607",
+        "{json}"
+    );
+}
+
+/// A session handed to another daemon of the machine — the primary daemon
+/// after an upgrade replaced a worktree one — is logged at INFO with the
+/// daemon it replaced, and the hub shows the new one.
+#[tokio::test]
+async fn a_change_of_daemon_is_logged_with_the_daemon_it_replaced() {
+    let log = TestLog::new("daemon-changed");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+    for sent in [
+        daemon("0.6.15", None, "agent-harbor-db613607"),
+        daemon("0.6.15", None, "agent-harbor-db613607"),
+        daemon("0.6.16", None, "primary"),
+    ] {
+        let answer = register(
+            &state,
+            "s-handover",
+            from_origin("origin-a"),
+            DirectSessionRegistration {
+                daemon: sent,
+                ..registration(SessionStatus::Running, Some("build-07"))
+            },
+        )
+        .await;
+        assert!(answer.is_success(), "{answer}");
+    }
+    let updated: Vec<String> = log
+        .lines_with(&["direct_session_updated", "session_id=s-handover"])
+        .into_iter()
+        .filter(|line| line.contains(" INFO "))
+        .collect();
+    assert_eq!(updated.len(), 1, "only the change of daemon: {updated:#?}");
+    for field in [
+        "daemon_version=0.6.16",
+        "previous_daemon_version=0.6.15",
+        "daemon_instance=primary",
+        "previous_daemon_instance=agent-harbor-db613607",
+    ] {
+        assert!(
+            updated[0].contains(field),
+            "missing {field}: {}",
+            updated[0]
+        );
+    }
+    let view = view_of(&state, "s-handover").await;
+    assert_eq!(
+        view.origin.map(|origin| origin.daemon),
+        Some(daemon("0.6.16", None, "primary"))
+    );
+}
+
+/// A daemon from before D6 names no daemon: the hub logs that as not
+/// reported and still shows an `origin`, empty, so the session reads as
+/// recorded by an older daemon.
+#[tokio::test]
+async fn a_daemon_that_names_nothing_is_shown_as_not_reported() {
+    let log = TestLog::new("daemon-not-reported");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+    let status = register(
+        &state,
+        "s-old-daemon",
+        from_origin("origin-a"),
+        registration(SessionStatus::Running, None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let line = log
+        .lines_with(&["direct_session_registered", "session_id=s-old-daemon"])
+        .remove(0);
+    for field in [
+        "daemon_version=not reported",
+        "daemon_commit=not reported",
+        "daemon_instance=not reported",
+    ] {
+        assert!(line.contains(field), "missing {field}: {line}");
+    }
+    let view = view_of(&state, "s-old-daemon").await;
+    assert_eq!(view.origin, Some(DirectSessionOrigin::default()));
+}
+
+/// A daemon field that breaks its rule is refused like any other: `400`,
+/// logged with the rule it broke and never the value sent, so a path a
+/// daemon might send is not written to the hub's log either.
+#[tokio::test]
+async fn an_invalid_daemon_field_is_refused_without_echoing_it() {
+    let log = TestLog::new("daemon-refused");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+    let status = register(
+        &state,
+        "s-bad-daemon",
+        from_origin("origin-a"),
+        DirectSessionRegistration {
+            daemon: daemon("0.6.16", None, "/home/someone/agent-harbor"),
+            ..registration(SessionStatus::Running, Some("build-07"))
+        },
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let refused = log.lines_with(&["session_id=s-bad-daemon", "reason=invalid_registration"]);
+    assert_eq!(refused.len(), 1, "{refused:#?}");
+    assert!(
+        refused[0].contains("detail=daemonInstance must be"),
+        "{}",
+        refused[0]
+    );
+    assert!(
+        !log.contents().contains("/home/someone"),
+        "the value is not echoed"
+    );
+}
+
+/// A daemon whose commit alone changed (a release build of another commit
+/// with the same version) is logged at INFO with both commits, so the line
+/// shows what changed.
+#[tokio::test]
+async fn a_change_of_commit_alone_is_logged_with_both_commits() {
+    let log = TestLog::new("daemon-commit-changed");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+    for commit in ["1111111111aa", "2222222222bb"] {
+        let answer = register(
+            &state,
+            "s-commit",
+            from_origin("origin-a"),
+            DirectSessionRegistration {
+                daemon: daemon("0.6.16", Some(commit), "primary"),
+                ..registration(SessionStatus::Running, Some("build-07"))
+            },
+        )
+        .await;
+        assert!(answer.is_success(), "{answer}");
+    }
+    let updated: Vec<String> = log
+        .lines_with(&["direct_session_updated", "session_id=s-commit"])
+        .into_iter()
+        .filter(|line| line.contains(" INFO "))
+        .collect();
+    assert_eq!(updated.len(), 1, "{updated:#?}");
+    assert!(
+        updated[0].contains("daemon_commit=2222222222bb"),
+        "{}",
+        updated[0]
+    );
+    assert!(
+        updated[0].contains("previous_daemon_commit=1111111111aa"),
+        "{}",
+        updated[0]
+    );
+}
+
+/// A session the hub recorded before it kept the registering daemon has no
+/// `origin` until its daemon registers it again, and that re-registration is
+/// not logged as a change of daemon: nothing says the daemon changed, so a
+/// hub upgrade does not log every live session at INFO.
+#[tokio::test]
+async fn a_record_from_before_the_hub_kept_the_daemon_is_not_a_change() {
+    let log = TestLog::new("daemon-hub-upgrade");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+    let sent = DirectSessionRegistration {
+        daemon: daemon("0.6.16", None, "primary"),
+        ..registration(SessionStatus::Running, Some("build-07"))
+    };
+    let first = register(&state, "s-upgrade", from_origin("origin-a"), sent.clone()).await;
+    assert_eq!(first, StatusCode::CREATED);
+    // The record as a hub from before D6 wrote it: no `origin` key.
+    let tenant = TenantContext::default();
+    let store = ah_local_db::SessionStore::for_database(&state.db, &tenant);
+    let record = store.get("s-upgrade").await.unwrap().expect("the record");
+    let mut config: serde_json::Value =
+        serde_json::from_str(record.runtime_config.as_deref().unwrap()).unwrap();
+    config.as_object_mut().unwrap().remove("origin");
+    store.update_runtime_config("s-upgrade", &config.to_string()).await.unwrap();
+    assert_eq!(view_of(&state, "s-upgrade").await.origin, None);
+    let again = register(&state, "s-upgrade", from_origin("origin-a"), sent).await;
+    assert!(again.is_success(), "{again}");
+    let info: Vec<String> = log
+        .lines_with(&["direct_session_updated", "session_id=s-upgrade"])
+        .into_iter()
+        .filter(|line| line.contains(" INFO "))
+        .collect();
+    assert!(info.is_empty(), "not a change: {info:#?}");
+    assert_eq!(
+        view_of(&state, "s-upgrade").await.origin.map(|origin| origin.daemon),
+        Some(daemon("0.6.16", None, "primary"))
+    );
+}
+
+/// Append `body` to `session_id`'s recording as `headers` send it.
+async fn append(state: &AppState, session_id: &str, headers: HeaderMap, body: &[u8]) -> StatusCode {
+    let answer = ah_rest_server::handlers::recording::append_recording(
+        Extension(TenantContext::default()),
+        State(state.clone()),
+        Path(session_id.to_string()),
+        None,
+        headers,
+        axum::body::Bytes::copy_from_slice(body),
+    )
+    .await;
+    match answer {
+        Ok(_) => StatusCode::OK,
+        Err(response) => response.status(),
+    }
+}
+
+/// A refused recording append is logged at WARN as `recording_append_refused`
+/// with the session, the status it was answered and why
+/// (Fleet-Observability.md § 3.3): here an unknown session and a body that is
+/// not a frame buffer. The refusals already logged under their own names (a
+/// wrong origin, `direct_session_upload_refused`) are not logged twice.
+#[tokio::test]
+async fn a_refused_recording_append_is_logged_with_its_reason() {
+    let log = TestLog::new("append-refused");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+
+    let unknown = append(&state, "sess-unknown", from_origin("origin-a"), b"").await;
+    assert_eq!(unknown, StatusCode::NOT_FOUND);
+
+    assert_eq!(
+        register(
+            &state,
+            "sess-append",
+            from_origin("origin-a"),
+            registration(SessionStatus::Running, None)
+        )
+        .await,
+        StatusCode::CREATED
+    );
+    let mut garbage = from_origin("origin-a");
+    garbage.insert(
+        "content-type",
+        HeaderValue::from_static("application/vnd.ah.ahr-frames"),
+    );
+    let framing = append(
+        &state,
+        "sess-append",
+        garbage,
+        b"\xff\xff\xff\xff not frames",
+    )
+    .await;
+    assert_eq!(framing, StatusCode::BAD_REQUEST);
+
+    let wrong_origin = append(&state, "sess-append", from_origin("origin-b"), b"").await;
+    assert_eq!(wrong_origin, StatusCode::FORBIDDEN);
+
+    let refused = log.lines_with(&[" WARN ", "event=\"recording_append_refused\""]);
+    assert_eq!(
+        refused.len(),
+        2,
+        "{refused:#?}; log: {}",
+        log.path.display()
+    );
+    for (line, fields) in refused.iter().zip([
+        [
+            "session_id=sess-unknown",
+            "status=404",
+            "reason=\"unknown_session\"",
+        ],
+        ["session_id=sess-append", "status=400", "reason=\"framing\""],
+    ]) {
+        for field in fields {
+            assert!(line.contains(field), "{field} missing: {line}");
+        }
+    }
+}
+
+/// A refused append's session id comes from the request path: one that could
+/// forge a log line, or that looks like a token, is logged as `invalid`
+/// (Fleet-Observability.md § 3.1).
+#[tokio::test]
+async fn a_refused_append_does_not_echo_a_forging_session_id() {
+    let log = TestLog::new("append-forged-id");
+    let dir = tempfile::tempdir().unwrap();
+    let state = empty_state(dir.path()).await;
+    let forged = "x\n2026-11-07T00:00:00Z  INFO event=\"forged\"";
+    let status = append(&state, forged, from_origin("origin-a"), b"").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let refused = log.lines_with(&["event=\"recording_append_refused\""]);
+    assert_eq!(refused.len(), 1, "{refused:#?}");
+    assert!(refused[0].contains("session_id=invalid"), "{}", refused[0]);
+    // Other hub logs still echo a path session id raw (issues/
+    // 2026-11-07-the-hub-logs-request-path-session-ids-raw-so-a-request-can-forge-a-log-line.org);
+    // this event does not.
+    assert!(!refused[0].contains("forged"), "{}", refused[0]);
 }

@@ -33,7 +33,7 @@ describe('responsive app chrome', () => {
         `executor=${executorPath}`,
         `footer=${footerPath}`,
         `navbar_wraps=${navbar.includes('flex flex-wrap items-center gap-2')}`,
-        `nav_labels_hide=${navbar.includes('hidden md:inline')}`,
+        `nav_uses_hamburger=${navbar.includes('<HamburgerMenu')}`,
         `executor_label_hides=${executor.includes('hidden text-gray-300 sm:inline')}`,
         `footer_wraps=${footer.includes('flex flex-wrap items-center justify-between')}`,
         `footer_mobile_shortcuts_hidden=${footer.includes('class="hidden flex-wrap justify-center gap-x-4 gap-y-1 sm:flex"')}`,
@@ -42,7 +42,8 @@ describe('responsive app chrome', () => {
 
     expect(navbar, `log: ${logPath}`).toContain('flex flex-wrap items-center gap-2');
     expect(navbar, `log: ${logPath}`).toContain('ml-auto flex min-w-0 flex-wrap');
-    expect(navbar, `log: ${logPath}`).toContain('hidden md:inline');
+    // Destinations live in the hamburger menu, so the bar has no labels to hide (TDP-AREQ8).
+    expect(navbar, `log: ${logPath}`).toContain('<HamburgerMenu');
     expect(executor, `log: ${logPath}`).toContain('hidden text-gray-300 sm:inline');
     expect(footer, `log: ${logPath}`).toContain('flex flex-wrap items-center justify-between');
     expect(footer, `log: ${logPath}`).toContain(

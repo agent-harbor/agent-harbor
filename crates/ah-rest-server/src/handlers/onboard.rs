@@ -7,7 +7,7 @@
 //! allowing the Electron GUI to use the same backend as the CLI wizard.
 
 use crate::{ServerError, ServerResult, config::DeploymentMode, state::AppState};
-use ah_core::onboard::{DetectedBrowserProfile, OnboardingState, UserSelections};
+use ah_core::onboard::{CredentialSource, DetectedBrowserProfile, OnboardingState, UserSelections};
 use axum::extract::{Json, State};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -107,6 +107,11 @@ pub struct AgentInfo {
     pub installed: bool,
     /// Whether the agent is authenticated
     pub authenticated: bool,
+    /// Whether the credential is already held by Agent Harbor (vault or registry)
+    pub already_synced: bool,
+    /// Provenance of the agent credential
+    #[schema(value_type = String)]
+    pub credential_source: CredentialSource,
     /// Path to agent config (if available)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config_path: Option<String>,
@@ -178,6 +183,36 @@ pub struct ImportCredentialsResponse {
     /// Path from which credentials were imported
     #[serde(skip_serializing_if = "Option::is_none")]
     pub imported_from: Option<String>,
+    /// Why the import did not happen, in the user's terms
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Request for POST /api/onboard/reauth-provider
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct ReauthProviderRequest {
+    /// Agent identifier (codex, claude-code, etc.)
+    pub agent: String,
+    /// Account name whose credential is re-authenticated
+    pub account_name: String,
+    /// Managed browser profile the provider login runs in
+    #[serde(default)]
+    pub browser_profile: Option<String>,
+    /// The longest wait for the login, in seconds
+    #[serde(default)]
+    pub timeout_seconds: Option<u64>,
+}
+
+/// Response for POST /api/onboard/reauth-provider
+#[derive(Serialize, ToSchema)]
+pub struct ReauthProviderResponse {
+    pub success: bool,
+    /// Always `web` for this endpoint
+    pub method: String,
+    pub browser_profile: String,
+    /// Why the re-authentication did not happen, in the user's terms
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Browser profile with AI service cookie status
@@ -333,6 +368,40 @@ pub struct PlatformConnectionBody {
     /// nothing truthful to say yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
+    /// What the post-sign-in vault pull brought onto this machine, or absent
+    /// when no pull has run in this server's process.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault_sync: Option<VaultSyncBody>,
+}
+
+/// The post-sign-in vault pull, as the wizard reads it. camelCase like the
+/// connection block that carries it.
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct VaultSyncBody {
+    /// The pull and the materialization both ran.
+    pub synced: bool,
+    /// Onboarding agent ids whose credential the pull materialized.
+    pub synced_agents: Vec<String>,
+    /// Managed browser profiles the pull materialized.
+    pub synced_browser_profiles: Vec<String>,
+    /// AI services with a session in a materialized browser profile.
+    pub synced_services: Vec<String>,
+    /// Why the sync was incomplete. Never fatal: sign-in still succeeded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl From<&ah_core::onboard::connection::VaultSyncSummary> for VaultSyncBody {
+    fn from(summary: &ah_core::onboard::connection::VaultSyncSummary) -> Self {
+        Self {
+            synced: summary.synced,
+            synced_agents: summary.synced_agents.clone(),
+            synced_browser_profiles: summary.synced_browser_profiles.clone(),
+            synced_services: summary.synced_services.clone(),
+            error: summary.error.clone(),
+        }
+    }
 }
 
 impl From<&ah_core::onboard::connection::PlatformConnectionStatus> for PlatformConnectionBody {
@@ -349,6 +418,7 @@ impl From<&ah_core::onboard::connection::PlatformConnectionStatus> for PlatformC
             fleet_size: status.enrollment.fleet_size,
             reason: status.enrollment.error.clone(),
             summary: status.fleet_summary(),
+            vault_sync: status.vault_sync.as_ref().map(Into::into),
         }
     }
 }
@@ -491,6 +561,8 @@ pub async fn get_status(
             name: a.id.clone(),
             installed: a.available,
             authenticated: a.authenticated,
+            already_synced: a.already_synced,
+            credential_source: a.credential_source,
             config_path: None, // TODO: Add config_path to DetectedAgent
         })
         .collect();
@@ -528,9 +600,9 @@ pub async fn get_status(
         (None, None, None)
     };
 
-    // TODO: Determine if onboarding is completed
-    let onboarding_completed = current_config.is_some()
-        && current_config.as_ref().map(|c| !c.agents.is_empty()).unwrap_or(false);
+    // The `[onboarding].completed` record in the user config, with the
+    // upgrade rule for configs from before it existed (see `is_onboarding_completed`).
+    let onboarding_completed = ah_core::onboard::is_onboarding_completed();
 
     Ok(Json(OnboardStatusResponse {
         platform_connection,
@@ -716,9 +788,10 @@ pub async fn select_tools(
     let pins = ah_core::onboard::user_scope_pins()?;
     select_tools_refusal(&pins)?;
 
-    // Persist selections
+    // Persist selections. Completion is not recorded here: the wizard may still
+    // be abandoned, and only POST /api/onboard/complete marks the run done.
     let config_path = ah_core::onboard::user_config_path();
-    ah_core::onboard::persist_selections_at(&config_path, &selections, &pins)?;
+    ah_core::onboard::persist_selections_at(&config_path, &selections, &pins, false)?;
     let config_path = config_path.to_string_lossy().to_string();
 
     Ok(Json(SelectToolsResponse {
@@ -756,13 +829,80 @@ fn select_tools_refusal(pins: &config_core::provenance::Provenance) -> ServerRes
     tag = "onboarding"
 )]
 pub async fn import_credentials(
-    Json(_req): Json<ImportCredentialsRequest>,
+    axum::extract::State(app): axum::extract::State<crate::state::AppState>,
+    Json(req): Json<ImportCredentialsRequest>,
 ) -> ServerResult<Json<ImportCredentialsResponse>> {
-    // TODO: Implement credential import using ah-credentials
-    // For now, return not implemented
-    Ok(Json(ImportCredentialsResponse {
-        success: false,
-        imported_from: None,
+    // The backend imports into the registry and seals the credential into the
+    // vault, so the user's other machines receive it. A refusal is an answer
+    // the wizard shows, not a server error.
+    let result = match app.onboarding.as_ref() {
+        Some(backend) => backend.import_credentials(&req.agent, &req.account_name).await,
+        None => Err(anyhow::anyhow!(
+            "this server was built without an onboarding backend"
+        )),
+    };
+    Ok(Json(match result {
+        Ok(()) => ImportCredentialsResponse {
+            success: true,
+            imported_from: None,
+            error: None,
+        },
+        Err(error) => ImportCredentialsResponse {
+            success: false,
+            imported_from: None,
+            error: Some(format!("{error:#}")),
+        },
+    }))
+}
+
+/// POST /api/onboard/reauth-provider - Re-authenticate an account through the
+/// provider's web login, in a managed browser profile.
+///
+/// Blocks until the login completes or `timeout_seconds` (default 1800) runs
+/// out, because the human completes it in a browser window the wizard opens.
+#[utoipa::path(
+    post,
+    path = "/api/onboard/reauth-provider",
+    request_body = ReauthProviderRequest,
+    responses(
+        (status = 200, description = "Re-authentication result", body = ReauthProviderResponse)
+    ),
+    tag = "onboarding"
+)]
+pub async fn reauth_provider(
+    axum::extract::State(app): axum::extract::State<crate::state::AppState>,
+    Json(req): Json<ReauthProviderRequest>,
+) -> ServerResult<Json<ReauthProviderResponse>> {
+    let browser_profile = req.browser_profile.unwrap_or_else(|| "default".to_owned());
+    let timeout_seconds = req.timeout_seconds.unwrap_or(1800);
+    let result = match app.onboarding.as_ref() {
+        Some(backend) => {
+            backend
+                .reauth_provider(
+                    &req.agent,
+                    &req.account_name,
+                    &browser_profile,
+                    timeout_seconds,
+                )
+                .await
+        }
+        None => Err(anyhow::anyhow!(
+            "this server was built without an onboarding backend"
+        )),
+    };
+    Ok(Json(match result {
+        Ok(()) => ReauthProviderResponse {
+            success: true,
+            method: "web".to_owned(),
+            browser_profile,
+            error: None,
+        },
+        Err(error) => ReauthProviderResponse {
+            success: false,
+            method: "web".to_owned(),
+            browser_profile,
+            error: Some(format!("{error:#}")),
+        },
     }))
 }
 
@@ -840,7 +980,13 @@ pub async fn migrate_cookies(
                 continue;
             }
         };
-        match ah_core::onboard::migrate_browser_cookies(&path) {
+        // With a backend the copy is also sealed into the vault; without one
+        // the copy is all that can happen here.
+        let migrated = match state.onboarding.as_ref() {
+            Some(backend) => backend.migrate_browser_cookies(&path).await,
+            None => ah_core::onboard::migrate_browser_cookies(&path),
+        };
+        match migrated {
             Ok(result) => results.push(MigrationResultInfo {
                 source: result.source,
                 cookies_written: result.cookies_written,
@@ -871,11 +1017,12 @@ pub async fn migrate_cookies(
     tag = "onboarding"
 )]
 pub async fn complete() -> ServerResult<Json<CompleteResponse>> {
-    // TODO: Implement marking onboarding as complete in config
-    // For now, just return success with current timestamp
+    // Writes `[onboarding].completed = true` (with its time and version) to the
+    // user config, and reports the time it wrote.
+    let onboarding_completed_at = ah_core::onboard::mark_onboarding_completed()?;
     Ok(Json(CompleteResponse {
         success: true,
-        onboarding_completed_at: chrono::Utc::now().to_rfc3339(),
+        onboarding_completed_at,
     }))
 }
 
@@ -922,6 +1069,7 @@ mod tests {
             services: vec![ServiceCookieStatus {
                 service: "ChatGPT".to_string(),
                 has_cookies: true,
+                already_synced: false,
             }],
         }
     }

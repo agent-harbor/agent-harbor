@@ -99,6 +99,26 @@ The daemon limits how much content any one principal can read in a time
 window. Exceeding the limit requires a step-up confirmation (2FA-like:
 user presence or a password) before the budget is raised.
 
+**Amended 2026-11-05 (proposed, pending approval by the operator).** The
+operator decided, in these words:
+
+> "The 'Confirm it is you to keep reading your history' screen is now hitting
+> on every task transition. I think we should make sure this screen is not
+> displayed when accessing data from the agent harbor app (the defensive
+> mechanism was intended for third-party apps that try rapidly dump
+> information). Going to a next task every second or so is perfectly fine user
+> activity."
+
+The Agent Harbor app's own reads, made by an authenticated first-party UI
+session at human pace, never show the step-up prompt. They are charged to a
+separate navigation budget, counted per page view, whose ceiling is sized for
+continuous navigation. Over that ceiling a first-party read is paced
+(`429 read-budget-exhausted` with a retry time), not prompted. Third-party
+principals keep this requirement as written: exceeding their budget requires a
+step-up, and agent sessions and REST credentials never step up. The design, its
+alternatives and what it gives up are in
+[§ First-party navigation](#first-party-navigation-proposed-sds-areq6-amendment).
+
 ### SDS-AREQ7: Credentials are masked in responses, on every surface
 
 Responses mask secrets (API keys, tokens, passwords) found in content. A step-up
@@ -157,6 +177,15 @@ the grant, and every reveal is audited. Observed: an automated loop that pages
 through the history in the GUI exhausts the principal's read budget at the same
 point as the equivalent API loop, and gets masked secrets throughout.
 
+**Amended 2026-11-05 (proposed).** A first-party UI session is not held to the
+third-party budget, so the observation above holds for third-party principals
+only. A same-user loop that drives the app's own UI session is held to the
+first-party navigation ceiling instead: it is still charged per page view,
+still gets masked secrets, and is still audited, but it reaches the ceiling
+without a step-up prompt. The same-user threat is therefore bounded by that
+ceiling and the audit alert, not by the prompt, for a process that uses an
+app launch path. See [§ First-party navigation](#first-party-navigation-proposed-sds-areq6-amendment).
+
 ## Current state
 
 What exists today, stated plainly so the planned work is measured against it:
@@ -177,7 +206,9 @@ What exists today, stated plainly so the planned work is measured against it:
   a human over budget, or reading a `human-access = "step-up"` source, steps up
   first ([as implemented](#step-up-budgets-masking-and-audit-as-implemented-sds6)).
   The CLI's `ah chat-history` reads still open the store directly outside a
-  session.
+  session. Since Fleet-Session-Archive FSA11 a multi-tenant server charges,
+  masks and audits its session search too, per organization and user
+  ([§ "Read budgets on a multi-tenant server"](#read-budgets-on-a-multi-tenant-server)).
 - Since SDS8 agents read history only through the daemon, one source at a
   time: `ah history`, `ah mcp history` and the live chat tools call
   `/api/v1/history/*` with the session's token, and the conversation model
@@ -508,7 +539,10 @@ every recorded session through the session index, the coding-session entries
 of the chat history store
 ([Fleet-Session-Archive.md](Fleet-Session-Archive.md) §4). Their reads are
 charged, masked and audited as SDS6 describes for the history reads, a search
-as one snippet per hit and an excerpt as one transcript. The session's other
+as one snippet per hit and an excerpt as one transcript, in both deployment
+modes: a multi-tenant server applies the same defenses per organization and
+user ([§ "Read budgets on a multi-tenant server"](#read-budgets-on-a-multi-tenant-server),
+Fleet-Session-Archive FSA11). The session's other
 routes (`/events`, `/conversation`, `/recording`) are not data endpoints yet
 and keep the tenant-zero path (Current state). A request with any other
 method on the credentials tree is not a
@@ -534,7 +568,10 @@ An `AhSdkToken` is not a data credential: it names a task, not granted
 sources, and the SDK route allowlist already refuses data endpoints. A
 multi-tenant deployment keeps its own authentication (hosted cookie, JWT),
 which never falls back to tenant zero; it refuses the three local credentials
-above.
+above. Its data principal is the REST caller the tenant middleware
+authenticated, which the session search attributes to the caller's
+organization and user
+([§ "Read budgets on a multi-tenant server"](#read-budgets-on-a-multi-tenant-server)).
 
 **Session capability token.** The daemon signs it with the same deployment key
 as SDK tokens (`SdkTokenIssuer`, HS256), under its own scope `session`, so
@@ -732,6 +769,111 @@ for interactive browsing. Over budget, content requests return
 a step-up: its budget is what its grant says. Budgets are separate from the
 request-rate limiter, which counts requests, not content.
 
+### First-party navigation (proposed SDS-AREQ6 amendment)
+
+**Status: proposed, not approved.** Nothing in this section is implemented.
+Approval is by the operator; the approver is named here when it is given. The
+milestone is [2026-11-05-Human-Paced-History-Reads.milestones.org](../milestones/2026-11-05-Human-Paced-History-Reads.milestones.org).
+
+**The problem.** The defaults of § "Read budgets" size the human budget to
+`sessions-per-hour = 30`. A person walking the inbox at one task per second,
+with the next task preloaded, reads about 7,200 transcripts an hour, so the
+step-up prompt appears within a minute of ordinary navigation. The budget was
+meant to stop a program that dumps the history, and it cannot tell a program
+from a person by rate.
+
+**Options considered.**
+
+- **A. A separate navigation budget for first-party UI sessions, counted per
+  page view (recommended).** A transcript fetch, a list page or a search
+  results page is one page view. The first-party ceiling is large enough for
+  continuous navigation. Over it, the read is paced, not prompted. Third-party
+  principals keep the existing budget and the step-up.
+- **B. Rate shaping only** (a sustained rate with a burst allowance, tripping on
+  dump-like patterns). Rejected as the control. A person clicking one task per
+  second and a script doing the same are indistinguishable by rate, and a burst
+  allowance large enough for preloading also admits a fast dump. The existing
+  request-rate limiter still applies to every principal.
+- **C. A step-up that lasts the UI session (hours).** Rejected. The prompt
+  still appears once per session, which the operator asked to stop, and a grant
+  that lasts hours removes the per-read check for everything the session does.
+
+**Principal classes.** A UI credential carries a `kind` set when it is minted:
+
+| Kind          | Set when the credential is minted by                                                              | Budget ledger                        |
+| ------------- | ------------------------------------------------------------------------------------------------- | ------------------------------------ |
+| `first-party` | The Electron GUI launch (`MintUiCredential`, GUI token) and `ah webui --open`                     | First-party navigation ledger        |
+| `third-party` | Every other mint path, including `ah webui --login-url`, pending the decision in § Open questions | Human ledger (as in the table above) |
+
+The kind is part of the stored credential, and no request can set or change it.
+Agent sessions and REST credentials are unchanged.
+
+**Proposed defaults**, per data source, in the same layering as the other
+read-budget keys:
+
+```toml
+[data-sources.llm-chat-history]          # and [data-sources.session-history]
+first-party-read-budget = { page-views-per-hour = 10000, snippets-per-hour = 20000, bytes-per-hour = "1GiB" }
+```
+
+Sizing: one transition per second with preloading reads two transcripts per
+second, which is 7,200 an hour, so 10,000 leaves headroom. A full dump of a
+large history at the ceiling takes hours, and the burst alert fires at 80% of
+the ceiling, long before it completes.
+
+**What a first-party read does at the ceiling.** It is refused with `429
+read-budget-exhausted` and a retry time. The UI shows that reading is paused
+until then. It does not show a step-up prompt. The refusal is audited and
+alerted once per window, as for every other principal.
+
+**Layering.** The first-party budget is a relaxation of the human default. User
+and organization layers may set it. A repository or workspace layer may only
+lower it, as for the other read-budget keys, and `policy_floor` enforces that.
+
+**Explicit user settings are kept.** A source whose `human-access` is `step-up`
+or `locked` still requires a grant and still prompts. The user chose that
+configuration (SDS-AREQ8), and the operator's decision concerns the default.
+
+**Unmasking is unchanged.** Revealing one masked value still needs a step-up
+and its own small budget ([§ Display is disclosure](#display-is-disclosure)).
+The operator's decision covers the navigation screen. Whether it should cover
+reveals too is in § Open questions.
+
+**Audit.** Every first-party read records the kind `first-party-ui` on the
+policy decision log entry, with the same fields as other reads, so the audit
+can separate them. The alert text names the principal kind.
+
+**What this gives up, and what it keeps.** This is stated plainly, because the
+step-up was the control against same-user software.
+
+- _Gives up._ Same-user software that uses an app launch path, such as
+  `ah webui --open`, is a first-party client. It no longer meets the step-up
+  prompt for reads, and it reaches the first-party ceiling, not the 30 per hour
+  of the third-party budget. The daemon accepts the launch path from an
+  unsandboxed process, so it cannot tell that process from the app. The
+  protection that remains is the ceiling, the audit and its alert, and masking.
+- _Keeps._ A sandboxed agent cannot mint a UI credential, because the control
+  socket attests an unsandboxed peer. A browser page cannot read the data,
+  because the cookie is refused on same-site and cross-site requests. A
+  REST credential and agent sessions keep their budgets and never step up. A
+  third-party UI credential keeps the step-up. Masking and audit apply to
+  every kind. Per-item reveals keep their step-up.
+- _OCR._ Nothing here changes [SDS-AREQ12](#sds-areq12-whatever-the-ui-displays-is-assumed-to-be-extracted):
+  anything the app displays can be read from the screen. The first-party
+  ceiling is what bounds a full extraction through the app, and it is slower
+  and more visible than an unbounded loop, but it is not zero.
+
+**Open questions for the operator.**
+
+1. The hub WebUI on the macbook-2012 host: which launch path signs it in?
+   `ah webui --open` makes it first-party. `ah webui --login-url` makes it
+   third-party, so it would keep the prompt.
+2. Scripted REST clients with an API key: the spec says they never step up, so
+   a scripted loop meets `429` at its budget and there is no step-up point.
+   Should a REST credential ever step up?
+3. Should per-item reveals keep the step-up, as proposed, or follow the
+   navigation decision?
+
 ### Masking
 
 Before content leaves the daemon, secrets are replaced with typed placeholders
@@ -829,11 +971,12 @@ satisfy.
 **Principals and budgets.** Budgets count content in a sliding hour, per
 principal:
 
-| Principal            | Budget ledger                                                                                           | Over budget                                                                                                       |
-| -------------------- | ------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| Human UI credentials | One ledger shared by every GUI token and WebUI session, so minting a fresh credential does not reset it | `403 step-up-required` without a grant; `429 read-budget-exhausted` with a grant (the raised budget is spent too) |
-| Agent session        | One ledger per session id                                                                               | `429 read-budget-exhausted`; an agent never steps up                                                              |
-| REST credential      | One ledger                                                                                              | `429 read-budget-exhausted`                                                                                       |
+| Principal                                | Budget ledger                                                                                                     | Over budget                                                                                                       |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
+| First-party UI session (proposed, below) | One navigation ledger shared by every first-party UI credential, counted per page view                            | `429 read-budget-exhausted` with a retry time; never `step-up-required`                                           |
+| Third-party UI credential                | One ledger shared by every UI credential that is not first-party, so minting a fresh credential does not reset it | `403 step-up-required` without a grant; `429 read-budget-exhausted` with a grant (the raised budget is spent too) |
+| Agent session                            | One ledger per session id                                                                                         | `429 read-budget-exhausted`; an agent never steps up                                                              |
+| REST credential                          | One ledger on a single-user server; one per (organization, user) on a multi-tenant server                         | `429 read-budget-exhausted`                                                                                       |
 
 A transcript fetch (`GET …/sessions/{id}`) is one session; a list or search
 (`GET …/sessions`) is one snippet per result; bytes are the serialized
@@ -841,9 +984,9 @@ response. The session search of `session-history` is charged the same way:
 `GET /api/v1/search/sessions` one snippet per hit, and
 `GET /api/v1/sessions/{id}/excerpt` one session, because repeated excerpts
 with different `around` text would otherwise read a whole session without
-touching the transcript budget. Only a single-user server charges, masks and
-audits them; a multi-tenant server's one REST-credential ledger would be
-shared by every tenant. The handler builds the response, then charges it in one locked step
+touching the transcript budget. A multi-tenant server charges, masks and
+audits them too, per organization and user
+([§ "Read budgets on a multi-tenant server"](#read-budgets-on-a-multi-tenant-server)). The handler builds the response, then charges it in one locked step
 with the check, so concurrent reads cannot together exceed the budget, and a
 response that does not fit is not sent. A cheap check before the store is
 opened refuses a principal whose budget is already spent. A dimension a read
@@ -852,7 +995,13 @@ A live step-up grant multiplies the human budget by ten. The facets and status
 endpoints carry no content and are not charged. `step-up-required` lists the
 methods usable now in `errors.stepUpMethods`; `read-budget-exhausted` gives
 `errors.retryAfterSeconds` when the read will fit again. The ledgers are in
-daemon memory: a restart resets them, as it signs every UI out.
+daemon memory: a restart resets them, as it signs every UI out. They are
+bounded: at most 10,000 principals (`MAX_PRINCIPALS`) and 50,000 reads per
+principal in the window. A new principal that finds the ledger full first
+drops every ledger whose window is empty, then evicts the least recently used
+one, which starts afresh; it is never refused for lack of room, since a
+refusal would let a burst of principals deny every later one (what this
+leaves open: [§ "Read budgets on a multi-tenant server"](#read-budgets-on-a-multi-tenant-server)).
 
 **Step-up grants.** A grant is bound to the UI credential that earned it (the
 SHA-256 digest of the GUI token or WebUI session), lasts `[step-up] lifetime`,
@@ -1021,7 +1170,7 @@ accepted:
   restarts.
 - **Other data endpoints.** Budgets, masking, `human-access` and the read
   audit cover the two history sources, including the session search's two
-  `session-history` routes on a single-user server. The `account-limits` data endpoints
+  `session-history` routes in both deployment modes. The `account-limits` data endpoints
   (`/api/v1/account-limits` and, since Account-Limits-Dashboard AL7, the
   reads of `/api/v1/credentials`), added alongside SDS6, are authenticated
   like every data endpoint (SDS5) but are not yet budgeted, masked or
@@ -1029,6 +1178,77 @@ accepted:
 - **Platforms.** The macOS and Windows presence prompts type-check for those
   targets but have not yet run on those platforms (pending CI and a manual
   check).
+
+#### Read budgets on a multi-tenant server
+
+Fleet-Session-Archive FSA11 (operator direction, 2026-11-06): the defenses
+above guard against a program that mines recorded sessions through Agent
+Harbor's APIs, and that risk is the same on the hosted platform. A
+multi-tenant server's session-history data endpoints, the session search
+(`GET /api/v1/search/sessions`) and the excerpt
+(`GET /api/v1/sessions/{id}/excerpt`), therefore get the same budget, masking
+and audit as on a single-user server, with these differences:
+
+- **Principal.** The data-auth layer admits the REST caller the tenant
+  middleware authenticates (it refuses the local daemon's session and UI
+  tokens). The read is attributed to the request's organization and to the
+  most specific stable identity the middleware establishes: the platform
+  user id, which is a Bearer JWT's `sub` (its organization membership
+  rechecked live on the hosted request pool) or the hosted browser session's
+  user. An `AhSdkToken` names a task, not a user; every such caller of one
+  organization shares one unattributed ledger, so minting another token
+  does not start afresh. The multi-tenant server refuses `ApiKey`
+  credentials, so no API-key identity arises.
+- **Budget.** One ledger per (organization, user), with the
+  `[data-sources.session-history]` budget of the server's configuration. One
+  user's exhausted budget never limits another user of the organization, nor
+  the same user id in another organization. Over budget is
+  `429 read-budget-exhausted` with `errors.retryAfterSeconds`.
+- **Where the ledger lives.** In the server process's memory, like the
+  single-user daemon's: the same ledger, keyed by (organization, user),
+  bounded with eviction as above, and reset on a restart. This holds per
+  server process: if the hosted platform ran several replicas behind one
+  endpoint, each would keep its own ledger, and a caller whose requests are
+  spread across them would get that many budgets. A shared store (for
+  example the database) is needed only then; until it exists, that is the
+  stated limit of this defense.
+- **What the bound leaves open.** Eviction is least recently used, so a
+  caller that has spent its budget gets a fresh one if at least 10,000 other
+  principals read after its last read within the hour. On a multi-tenant
+  server a principal is an authenticated (organization, user) pair whose
+  user id comes from a validated JWT or a hosted session, with membership
+  rechecked live, and minting more SDK tokens adds none; a caller can
+  therefore force its own eviction only by controlling about 10,000
+  platform accounts or organizations that each read within the hour. The
+  same flood resets other callers' budgets but never reads or charges
+  another organization's data. A single-user daemon's principals are its
+  human, its REST clients (one shared ledger) and its live agent sessions,
+  one each; forcing an eviction there takes about 10,000 sessions that each
+  read within the hour. This residual risk is accepted: the
+  alternative, refusing new principals while the ledger is full, would let
+  that flood deny every other tenant's reads instead.
+- **Alerts.** The burst and exhaustion alerts of a tenant's caller name its
+  organization and user, so they never go to the deployment's alert sink,
+  which addresses tenant zero's owners: they are written to the server log
+  (`ah_audit`, `data_access_alert`, with the organization). Routing them to
+  the organization's own owners is not built.
+- **Masking.** Always on: the caller is not a human UI, and hosted has no
+  step-up that could lift it. Hits (title, snippet, working directory, native
+  path, pull-request URLs) and excerpts (title, every turn) are masked as on a
+  single-user server, until a hosted step-up exists.
+- **Audit.** Every read, admitted or refused, appends a `data-source.read`
+  record to the caller's organization's `policy_decision_log` chain, in that
+  organization's signed tenant transaction (Hosted-Tenant-Isolation.md, class
+  R, `SELECT, INSERT`). The actor column is the tenant-scoped pseudonym of
+  the user (`hash_actor(org, "rest-credential:user:<id>")`); the detail names
+  the principal's kind (`rest-credential`) but never the user id, the query
+  or any content. A read that cannot be audited is not served (`503`).
+
+The attribution is made by the session search's handlers
+(`DataPrincipal::attributed_to_tenant`). The personal chat history answers
+`501` on a multi-tenant server until Fleet-Session-Archive FSA12, which is
+where its routes take the same attribution; the account-limits trees are not
+budgeted (§ "What SDS6 does not stop").
 
 ### Data sources, grants and routing as implemented (SDS7)
 

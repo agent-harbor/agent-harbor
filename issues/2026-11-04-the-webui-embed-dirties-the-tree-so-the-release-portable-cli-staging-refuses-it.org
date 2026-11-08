@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: resolved
   :recorded: 2026-11-04
+  :resolved: 2026-11-04
   :observed_in: release dry run 41732659870 on agents @ 99132e71e, job "Build Linux packages" (ID 126254595629, runner gpu-server-002-agent-harbor-002); recipe and script unchanged at agents @ a5d3c8c2d
   :area: =scripts/build-webui-csr-embed.sh= (=git add --force webui/app/dist/client/=); =scripts/stage-electron-linux-portable-cli.sh= via =just stage-electron-linux-portable-cli-x64= in =build-electron-linux-x64=; =releaseChannelEnv= in =nix/packages.nix=; =.github/workflows/release.yml= =build-linux=
   :owner: BPP-M2 (the home-pc driver); it blocks the v0.6.17 release cut that validates BPP-M1
@@ -119,3 +120,28 @@
     which added the staging recipe and its release selection.
   - =2026-11-04-release-docker-amd64-fetches-the-private-platform-input-from-github-and-fails-with-404.org=,
     the other BPP-M2c regression in the same dry run.
+
+* Resolved
+
+  Fixed in BPP-M2h with the first suggested direction: =build-linux= now runs
+  "Install JS dependencies for the Electron build" and "Build Electron Linux
+  app (x64) for the unified agent-harbor package" before "Build WebUI CSR
+  assets for embedding". =releaseChannelEnv= is unchanged. The embed's index
+  change cannot be told apart from a genuinely dirty tree by the guard (both
+  are =self.dirtyRev=), so tolerating it would weaken DBISO-AREQ11.
+
+  The staged release =ah= still embeds the WebUI: with no git-tracked bundle,
+  =webuiClientDir= makes the flake build it (=ah-webui-csr=), which is how the
+  dedicated Electron x64 job already ships it. The regression asserts that
+  =ah-webui-csr.drv= is in the staged =ah-portable-release= closure.
+
+  The order is now pinned: =release_staging_runs_before_webui_embed= in
+  =tests/electron_linux_release_channels.py= replays, in workflow order, every
+  =release.yml= job that stages the x64 CLI, modelling the embed by the exact
+  =git add --force= line of =scripts/build-webui-csr-embed.sh= and running the
+  real staging recipe. On the old order it fails with this issue's refusal;
+  on the new order it passes. specs/Packaging.md § "WebUI embedding and
+  verification" states the exception (approval pending). The second
+  direction (a WebUI input that does
+  not touch the index) was not taken: it would change how every embed
+  consumer, the Docker image among them, sees the bundle.

@@ -9,6 +9,8 @@ pub mod anti_halting;
 pub mod backends;
 pub mod breakage_outbox;
 pub mod browser_backend;
+pub mod build_info;
+pub mod capture_dir;
 pub mod collection_mode;
 pub mod compaction;
 pub mod config;
@@ -33,6 +35,9 @@ pub mod monitor_bootstrap;
 pub mod notification_injection;
 pub mod notification_socket;
 pub mod openai_responses_types;
+/// OpenTelemetry export: the proxy's LLM spans, their trace parentage and
+/// their shielded content (`specs/OpenTelemetry-Observability-Export.md`).
+pub mod otel;
 pub mod overload;
 pub mod pattern_backstop;
 pub mod proxy;

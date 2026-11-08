@@ -263,45 +263,51 @@ fn scrolling_up_and_back_to_the_bottom_past_the_cap() {
     );
 }
 
-/// The status row's `N/N` counter counts every line the session has output,
-/// so it keeps counting past the cap instead of stopping at the number of
-/// lines still held.
+/// The 1-based absolute number of the last line the viewer drew, from the
+/// first line of its last frame (`last_scroll_top`, absolute, §7.7).
+fn last_drawn_line(vm: &SessionViewerViewModel) -> usize {
+    vm.last_scroll_top + PTY_ROWS as usize
+}
+
+/// The absolute line numbering counts every line the session has output, so
+/// it keeps counting past the cap instead of stopping at the number of lines
+/// still held, and the viewport is placed in it (`specs/ah-agent-record.md`
+/// §7.7). The status row no longer shows it as an `N/N` counter
+/// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ2).
 #[test]
-fn scroll_counter_keeps_counting_past_the_cap() {
+fn absolute_line_numbering_keeps_counting_past_the_cap() {
     let mut vm = make_view_model();
     feed_past_the_cap(&mut vm);
     let _ = frame(&mut vm);
 
     let total = vm.recording_terminal_state.borrow().total_output_lines();
-    let scroll = vm.status_bar_indicators().scroll.expect("content is scrollable");
     assert_eq!(
-        (scroll.current, scroll.total),
-        (total, total),
-        "following: the last visible line is the newest of all output"
+        last_drawn_line(&vm),
+        total,
+        "following: the last drawn line is the newest of all output"
     );
 
     feed(&mut vm, b"\r\none more\r\n$ ");
     let _ = frame(&mut vm);
-    let scroll = vm.status_bar_indicators().scroll.expect("content is scrollable");
     assert_eq!(
-        (scroll.current, scroll.total),
-        (total + 2, total + 2),
-        "the counter advances with each new line past the cap"
+        vm.recording_terminal_state.borrow().total_output_lines(),
+        total + 2,
+        "the numbering advances with each new line past the cap"
     );
+    assert_eq!(last_drawn_line(&vm), total + 2);
 
     let _ = vm.run_operation(KeyboardOperation::ScrollUpOneScreen);
     let _ = frame(&mut vm);
-    let scroll = vm.status_bar_indicators().scroll.expect("content is scrollable");
     assert_eq!(
-        (scroll.current, scroll.total),
-        (total + 2 - PTY_ROWS as usize, total + 2),
-        "scrolled up one screen: the counter names the absolute last visible line"
+        last_drawn_line(&vm),
+        total + 2 - PTY_ROWS as usize,
+        "scrolled up one screen: the viewport is placed at its absolute line"
     );
 }
 
 /// A moment recorded past the cap is landed on: opening the task entry at it
 /// brings the line the moment was taken on into the window. The PTY is taller
-/// here so the inline task entry fits beside terminal lines.
+/// here so terminal lines fit above the task entry at the bottom.
 #[test]
 fn moment_recorded_past_the_cap_is_shown() {
     let mut vm = make_view_model_with_pty_rows(15);
@@ -376,11 +382,13 @@ fn viewer_follows_across_the_first_dropped_line() {
 }
 
 /// A moment whose line has dropped off the top of the scrollback lands the
-/// window on the oldest line still held, never above it, and the inline task
-/// entry is not drawn (`specs/ah-agent-record.md` section 7.7).
+/// window on the oldest line still held, never above it, with the task entry
+/// at the bottom of the pane, not between terminal lines
+/// (`specs/ah-agent-record.md` sections 6.0.1 and 7.7). The PTY is tall
+/// enough for terminal lines to show above the entry.
 #[test]
 fn moment_that_dropped_off_lands_on_the_oldest_held_line() {
-    let mut vm = make_view_model();
+    let mut vm = make_view_model_with_pty_rows(TALL_PTY_ROWS);
     feed(&mut vm, b"line 1\r\nline 2\r\n");
     let moment = vm
         .recording_terminal_state
@@ -404,7 +412,30 @@ fn moment_that_dropped_off_lands_on_the_oldest_held_line() {
     );
     assert_eq!(
         structure.task_entry_height, 0,
-        "the inline task entry has no line to sit on"
+        "no task entry is drawn between terminal lines"
+    );
+
+    // Rendered, the box is at the bottom, its last row just above the status
+    // row, and the terminal lines above it show no branch marker: the line it
+    // would mark is gone.
+    let buffer = frame_sized(&mut vm, WIDTH, TALL_PTY_ROWS + 1);
+    let rows: Vec<String> = (0..TALL_PTY_ROWS)
+        .map(|y| {
+            (0..WIDTH)
+                .map(|x| buffer[(x, y)].symbol())
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect();
+    let entry_top = (TALL_PTY_ROWS - vm.task_entry.full_height()) as usize;
+    assert!(
+        rows[entry_top + 1].contains("New Task"),
+        "the box's title is on its second row, at the bottom of the pane: {rows:#?}"
+    );
+    assert!(
+        rows.iter().all(|row| !row.contains("branched here")),
+        "no branch marker is drawn for a line that is gone: {rows:#?}"
     );
 }
 
@@ -415,7 +446,7 @@ const DROPPED_MOMENT_NOTICE: &str =
 
 /// A viewer wide enough for the dropped-moment notice on its status row.
 const WIDE: u16 = 100;
-/// A PTY tall enough for the inline task entry to sit beside terminal lines
+/// A PTY tall enough for terminal lines to fit above the task entry
 /// at a held moment (as in `moment_recorded_past_the_cap_is_shown`).
 const TALL_PTY_ROWS: u16 = 15;
 
@@ -617,5 +648,104 @@ fn dropped_moment_notice_clears_on_the_live_recorders_keys() {
     assert!(
         !notice_shown(&mut vm),
         "a key written to the agent clears it"
+    );
+}
+
+/// A full-screen agent's frames (captured into the recorder's frame
+/// scrollback on the alternate screen) are the session's oldest lines: the
+/// viewer reaches them with Home until the main scrollback passes its cap,
+/// and then they are the first lines discarded, so Home lands on the oldest
+/// held main line and the absolute numbering still counts the frame lines
+/// (`specs/ah-agent-record.md` section 7.7).
+#[test]
+fn full_screen_agent_frames_are_discarded_first_past_the_cap() {
+    let mut vm = make_view_model();
+    feed(&mut vm, b"\x1b[?1049h");
+    for n in 0..3 {
+        feed(
+            &mut vm,
+            format!("\x1b[H\x1b[2Jframe {n} line A\r\nframe {n} line B").as_bytes(),
+        );
+    }
+    feed(&mut vm, b"\x1b[?1049l");
+    let frame_lines = vm.recording_terminal_state.borrow().frame_scrollback_line_count();
+    assert_eq!(frame_lines, 6, "three frames of two lines were captured");
+
+    let _ = vm.run_operation(KeyboardOperation::MoveToBeginningOfDocument);
+    let top = content_rows(&frame(&mut vm));
+    assert_eq!(
+        top.first().map(String::as_str),
+        Some("frame 0 line A"),
+        "below the cap, Home shows the agent's first frame"
+    );
+    let _ = vm.run_operation(KeyboardOperation::MoveToEndOfDocument);
+
+    feed_past_the_cap(&mut vm);
+    let live = content_rows(&frame(&mut vm));
+    assert_eq!(
+        live,
+        ["line 28", "line 29", "line 30", MARKER, PROMPT.trim_end()],
+        "the pane follows the agent's main screen past the cap"
+    );
+
+    let _ = vm.run_operation(KeyboardOperation::MoveToBeginningOfDocument);
+    assert_eq!(
+        content_rows(&frame(&mut vm)),
+        ["line 18", "line 19", "line 20", "line 21", "line 22"],
+        "past the cap the frames are gone first: Home shows the oldest held main lines"
+    );
+
+    let _ = vm.run_operation(KeyboardOperation::MoveToEndOfDocument);
+    let _ = frame(&mut vm);
+    assert_eq!(
+        vm.recording_terminal_state.borrow().total_output_lines(),
+        frame_lines + 32,
+        "the numbering counts the discarded frame lines, the 30 numbered lines, the \
+         marker and the prompt"
+    );
+}
+
+/// A full reset (`ESC c`) from the agent clears the pane but not the output
+/// recorded before it: Home still reaches the first line, the moment taken
+/// before the reset still shows its own line, and the absolute numbering keeps counting
+/// the lines before the reset, the screen rows at it included
+/// (`specs/ah-agent-record.md` section 7.7). Fails if the reset empties the
+/// viewer's scrollback and restarts its numbering.
+#[test]
+fn full_reset_keeps_the_output_before_it_scrollable() {
+    let mut vm = make_view_model();
+    feed(&mut vm, b"before 1\r\nbefore 2\r\nbefore 3\r\nbefore 4");
+    let moment = vm
+        .recording_terminal_state
+        .borrow_mut()
+        .record_snapshot(AhrSnapshot::new(1_000).with_label("before-reset".to_string()));
+    feed(&mut vm, b"\x1bcafter\r\n$ ");
+
+    let live = content_rows(&frame(&mut vm));
+    assert_eq!(
+        live[..2],
+        ["after", "$"],
+        "the pane shows the agent's screen after the reset"
+    );
+    assert_eq!(
+        vm.recording_terminal_state.borrow().total_output_lines(),
+        usize::from(PTY_ROWS) * 2,
+        "the numbering counts the five screen rows before the reset and the five after it"
+    );
+
+    let _ = vm.run_operation(KeyboardOperation::MoveToBeginningOfDocument);
+    assert_eq!(
+        content_rows(&frame(&mut vm))[..4],
+        ["before 1", "before 2", "before 3", "before 4"],
+        "Home reaches the output from before the reset"
+    );
+    assert_eq!(
+        vm.recording_terminal_state
+            .borrow()
+            .line_content_by_line_index(moment.line)
+            .as_deref()
+            .map(str::trim_end),
+        Some("before 4"),
+        "the moment taken before the reset keeps its line"
     );
 }

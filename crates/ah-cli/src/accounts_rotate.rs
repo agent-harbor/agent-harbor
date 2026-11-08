@@ -206,18 +206,9 @@ fn override_selection(
                 // none, and reporting 0 would read as "scored lowest" rather
                 // than "not scored".
                 score: score.unwrap_or(f64::NAN),
-                readings: ah_credentials::claude_rotation::PickReadings {
-                    five_hour_used_percent: candidate
-                        .limits
-                        .rolling_5h
-                        .as_ref()
-                        .and_then(|info| info.usage_percent),
-                    weekly_used_percent: candidate
-                        .limits
-                        .weekly
-                        .as_ref()
-                        .and_then(|info| info.usage_percent),
-                },
+                // As the policy reads them: a superseded 5-hour row (an
+                // absent 5-hour limit, AL48-SEL) is never reported as a share.
+                readings: ah_credentials::claude_rotation::PickReadings::of(&candidate.limits),
                 concurrent_sessions: candidate.concurrent_sessions,
             },
             // The policy did not rank anything here.
@@ -387,12 +378,21 @@ impl RotateArgs {
                 Some(percent) => format!("{percent}%"),
                 None => "unknown".to_string(),
             };
+            // An account with no 5-hour limit (AL48-SEL, milestone AL52) has
+            // no 5-hour share to report: `fiveHour` is null, not "unknown",
+            // and `fiveHourLimit` says why.
+            let five_hour = if account.readings.no_five_hour_cap() {
+                Value::Null
+            } else {
+                Value::from(share(account.readings.five_hour_used_percent))
+            };
             json!({
                 "account": account.account_name,
                 "score": account.score,
                 "fiveHourUsedPercent": account.readings.five_hour_used_percent,
                 "weeklyUsedPercent": account.readings.weekly_used_percent,
-                "fiveHour": share(account.readings.five_hour_used_percent),
+                "fiveHour": five_hour,
+                "fiveHourLimit": account.readings.five_hour_limit.as_str(),
                 "weekly": share(account.readings.weekly_used_percent),
             })
         };
@@ -432,9 +432,18 @@ impl RotateArgs {
             Some(percent) => format!("{percent}% used"),
             None => "usage unknown".to_string(),
         };
+        // `5h 40% used`, or `no 5h cap` for an account with no 5-hour limit
+        // (AL48-SEL): its superseded share is never printed.
+        let five_hour = |readings: &ah_credentials::claude_rotation::PickReadings| {
+            if readings.no_five_hour_cap() {
+                "no 5h cap".to_string()
+            } else {
+                format!("5h {}", share(readings.five_hour_used_percent))
+            }
+        };
         writeln!(
             out,
-            "{}: {} '{}' (5h {}, weekly {})",
+            "{}: {} '{}' ({}, weekly {})",
             store.home.display(),
             if selection.overridden.is_some() {
                 "rotating to"
@@ -442,7 +451,7 @@ impl RotateArgs {
                 "selected"
             },
             pick.chosen.account_name,
-            share(pick.chosen.readings.five_hour_used_percent),
+            five_hour(&pick.chosen.readings),
             share(pick.chosen.readings.weekly_used_percent),
         )?;
         if selection.overridden.is_some() {
@@ -493,7 +502,7 @@ impl RotateArgs {
                     format!(
                         "{} ({})",
                         account.account_name,
-                        share(account.readings.five_hour_used_percent)
+                        five_hour(&account.readings)
                     )
                 })
                 .collect();
@@ -502,8 +511,8 @@ impl RotateArgs {
         if !pick.excluded.is_empty() {
             writeln!(
                 out,
-                "  excluded by the policy: {} (inactive, expired, in back-off or at the \
-                 concurrency cap)",
+                "  excluded by the policy: {} (inactive, expired, in back-off, at the \
+                 concurrency cap, or held at a limit)",
                 pick.excluded.join(", ")
             )?;
         }

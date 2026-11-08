@@ -373,23 +373,12 @@ where
         .collect()
 }
 
+/// The daemon is outside every session: it inherits none of the variables a
+/// session sets for its agent's processes (the one list,
+/// [`ah_core::session_shim_environment`], which says why for each).
 #[cfg(any(unix, windows))]
 fn is_recorder_scoped_env_key(key: &OsStr) -> bool {
-    let key = key.to_string_lossy();
-    key.starts_with("AH_CMDTRACE_")
-        || matches!(
-            key.as_ref(),
-            "AH_RECORDER_IPC_SOCKET"
-                // The daemon is outside every session: the sessions it
-                // launches advertise their own spawn route.
-                | "AH_DAEMON_SPAWN_SOCKET"
-                | "AH_DAEMON_SPAWN_OWNER_PID"
-                | "AH_DAEMON_SPAWN_PID_FILE"
-                | "LD_PRELOAD"
-                | "DYLD_INSERT_LIBRARIES"
-                | "STACKABLE_HOOKS_LOG"
-                | "STACKABLE_HOOKS_FORK_PROBE_DIR"
-        )
+    ah_core::session_shim_environment::is_session_shim_variable(key)
 }
 
 #[cfg(test)]
@@ -424,6 +413,27 @@ mod tests {
         let dangling: Vec<OsString> =
             ["ah", "server", "--log-file"].iter().map(OsString::from).collect();
         assert_eq!(daemon_log_file_from_args(&dangling), None);
+    }
+
+    /// The test-suite identity reaches the daemon: it is what binds a daemon a
+    /// test auto-starts to the test run (`ah_cli::daemon::test_run_binding`,
+    /// `specs/Auto-Daemonization.md` § "Test-run binding"), and what the
+    /// suite's guard finds it by (`scripts/check-test-daemons.sh`).
+    #[test]
+    fn detached_daemon_spawn_keeps_the_test_suite_identity() {
+        let identity = [
+            os_pair("AH_TEST_SUITE_RUN_ID", "0123456789abcdef"),
+            os_pair("AH_TEST_SUITE_OWNER_PID", "4242"),
+            os_pair("AH_TEST_SUITE_OWNER_START_TIME", "987654"),
+            os_pair("AH_TEST_HARNESS", "1"),
+            os_pair("NEXTEST", "1"),
+        ];
+        let env = sanitized_detached_daemon_env(identity.clone(), [])
+            .into_iter()
+            .collect::<HashMap<_, _>>();
+        for (key, value) in identity {
+            assert_eq!(env.get(&key), Some(&value), "{key:?} must reach the daemon");
+        }
     }
 
     #[test]

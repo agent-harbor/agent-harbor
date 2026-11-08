@@ -25,6 +25,11 @@
 //! every `ah sandbox` run. `AH_LEAK_GC_ENABLED=0` turns all of them off.
 //! `ah health` runs the same selection without destroying anything and prints
 //! what it would do.
+//!
+//! Under the test harness the ZFS half, which inventories every dataset and
+//! snapshot on the host, runs only when the test turned it on explicitly
+//! (`AH_LEAK_GC_ENABLED=1`, [`zfs_pass_allowed`]); the orphaned-sandbox half
+//! runs as before.
 
 use std::time::Duration;
 #[cfg(unix)]
@@ -33,6 +38,7 @@ use std::time::SystemTime;
 #[cfg(unix)]
 pub use ah_snapshot_service::leak_gc_pass::{
     LEAK_GC_ENABLED_ENV, LEAK_GC_INTERVAL_ENV, deployment_id, enabled, interval, zfs_pass,
+    zfs_pass_allowed,
 };
 /// How long an orphaned sandbox must have existed before it is ended.
 pub const ORPHAN_MIN_AGE_ENV: &str = "AH_LEAK_GC_ORPHAN_MIN_AGE_SECS";
@@ -68,9 +74,11 @@ pub fn sweep_orphaned_sandboxes() -> sandbox_core::orphans::SweepReport {
     report
 }
 
-/// One full pass, destroying what the policy selects.
+/// One full pass, destroying what the policy selects. `ledger` is `None` when
+/// the ZFS half does not run ([`zfs_pass_allowed`]) or when the ledger could
+/// not be read; `zfs` says which.
 #[cfg(unix)]
-fn run_pass(ledger: Option<&ah_fs_snapshots::leak_gc::LedgerNames>) {
+fn run_pass(ledger: Option<&ah_fs_snapshots::leak_gc::LedgerNames>, zfs: bool) {
     #[cfg(target_os = "linux")]
     {
         let report = sweep_orphaned_sandboxes();
@@ -81,6 +89,9 @@ fn run_pass(ledger: Option<&ah_fs_snapshots::leak_gc::LedgerNames>) {
                 "ended orphaned sandboxes"
             );
         }
+    }
+    if !zfs {
+        return;
     }
     match zfs_pass(true, SystemTime::now(), ledger) {
         Ok(Some(outcome)) => ah_snapshot_service::leak_gc_pass::log_outcome(&outcome),
@@ -102,14 +113,22 @@ pub fn spawn_periodic() -> Option<tokio::task::JoinHandle<()>> {
         return None;
     }
     let every = interval();
+    let zfs = zfs_pass_allowed();
+    if !zfs {
+        tracing::info!(
+            target: "ah::leak_gc",
+            "leak GC's host-wide ZFS pass off under the test harness (set {LEAK_GC_ENABLED_ENV}=1 to run it)"
+        );
+    }
     Some(tokio::spawn(async move {
         let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         tick.tick().await;
         loop {
             tick.tick().await;
-            let ledger = ledger_names().await;
-            if let Err(error) = tokio::task::spawn_blocking(move || run_pass(ledger.as_ref())).await
+            let ledger = if zfs { ledger_names().await } else { None };
+            if let Err(error) =
+                tokio::task::spawn_blocking(move || run_pass(ledger.as_ref(), zfs)).await
             {
                 tracing::warn!(target: "ah::leak_gc", error = %error, "leak GC pass panicked");
             }

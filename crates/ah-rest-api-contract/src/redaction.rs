@@ -130,21 +130,42 @@ pub fn external_share_policy(
     }
 }
 
-/// Best-effort secret/credential patterns and their replacements.
+/// Secrets recognised by their own shape: a value matching one of these is a
+/// credential wherever it appears, so the match never extends past the value.
+/// That makes them safe on structured text such as a JSON log record, where
+/// the [`CONTEXT_PATTERNS`] could run past a field into the rest of the line.
 ///
-/// Each entry is `(regex, replacement)`. Replacements may reference capture
-/// groups (`$1`) to keep a non-sensitive key prefix while masking its value.
-/// Patterns are intentionally conservative: they may over-match (false
-/// positives are acceptable for a shared view) but should not miss real secrets.
-const SECRET_PATTERNS: &[(&str, &str)] = &[
+/// Each entry is `(regex, replacement)`. Anthropic (`sk-ant-…`), OpenAI
+/// (`sk-…`), xAI (`xai-…`) keys, JWTs and PEM blocks are matched first by the
+/// shared detectors in `ah_domain_types::secret_patterns` (see
+/// `redact_secrets`), which the chat-history tokenizer uses too.
+const TOKEN_PATTERNS: &[(&str, &str)] = &[
     // Agent Harbor's own credentials: LLM proxy device (`ahpx_`) and service
     // (`ahps_`) tokens and capability tokens (`ahct_`). A service token may
     // hold any ASCII graphic character (`ServiceToken::new`), so the token
     // runs to the next delimiter, and it is matched wherever it starts (it
     // may follow `=`, `%3D` or another word) — over-matching is accepted
-    // here. First, so the key/value pattern below does not leave the token's
-    // prefix behind.
+    // here. Before the key/value pattern, so that pattern does not leave the
+    // token's prefix behind.
     (r#"ah(?:px|ps|ct)_[^\s"'<>,;)\]}]+"#, "[AH_TOKEN_REDACTED]"),
+    // GitHub personal access tokens (classic + fine-grained).
+    (r"ghp_[A-Za-z0-9]{36}", "[GITHUB_TOKEN_REDACTED]"),
+    (r"github_pat_[A-Za-z0-9_]{22,}", "[GITHUB_PAT_REDACTED]"),
+    // AWS access key IDs.
+    (r"AKIA[A-Z0-9]{16}", "[AWS_KEY_REDACTED]"),
+    // Slack tokens.
+    (r"xox[bpa]-[A-Za-z0-9\-]+", "[SLACK_TOKEN_REDACTED]"),
+    // Stripe keys.
+    (r"sk_live_[A-Za-z0-9]{24,}", "[STRIPE_KEY_REDACTED]"),
+    (r"sk_test_[A-Za-z0-9]{24,}", "[STRIPE_TEST_KEY_REDACTED]"),
+];
+
+/// Secrets recognised by what precedes them (a key, a header, a scheme). They
+/// mask the rest of a free-text token, so they may over-match (false positives
+/// are acceptable for a shared view) but should not miss real secrets. Applied
+/// after the [`TOKEN_PATTERNS`]. Replacements may reference capture groups
+/// (`$1`) to keep a non-sensitive key prefix while masking its value.
+const CONTEXT_PATTERNS: &[(&str, &str)] = &[
     // General api_key=/token:/password= style key/value pairs.
     (
         r"(?i)(api[_-]?key|token|secret|password|passwd|pwd|auth|credential)\s*[=:]\s*\S+",
@@ -155,15 +176,7 @@ const SECRET_PATTERNS: &[(&str, &str)] = &[
         r"Bearer\s+[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+",
         "Bearer [JWT_REDACTED]",
     ),
-    // GitHub personal access tokens (classic + fine-grained).
-    (r"ghp_[A-Za-z0-9]{36}", "[GITHUB_TOKEN_REDACTED]"),
-    (r"github_pat_[A-Za-z0-9_]{22,}", "[GITHUB_PAT_REDACTED]"),
-    // Anthropic (`sk-ant-…`), OpenAI (`sk-…`), xAI (`xai-…`) keys, JWTs and
-    // PEM blocks are matched first by the shared detectors in
-    // `ah_domain_types::secret_patterns` (see `redact_secrets`), which the
-    // chat-history tokenizer uses too.
-    // AWS access key IDs and secret access keys.
-    (r"AKIA[A-Z0-9]{16}", "[AWS_KEY_REDACTED]"),
+    // AWS secret access keys.
     (
         r"(?i)(aws_secret_access_key\s*[=:]\s*)[A-Za-z0-9/+=]{40}",
         "$1[AWS_SECRET_REDACTED]",
@@ -180,11 +193,6 @@ const SECRET_PATTERNS: &[(&str, &str)] = &[
         r"(?i)(x-api-key|authorization|x-auth-token)\s*[=:]\s*[A-Fa-f0-9]{32,}",
         "$1=[HEX_TOKEN_REDACTED]",
     ),
-    // Slack tokens.
-    (r"xox[bpa]-[A-Za-z0-9\-]+", "[SLACK_TOKEN_REDACTED]"),
-    // Stripe keys.
-    (r"sk_live_[A-Za-z0-9]{24,}", "[STRIPE_KEY_REDACTED]"),
-    (r"sk_test_[A-Za-z0-9]{24,}", "[STRIPE_TEST_KEY_REDACTED]"),
     // Basic auth base64 blobs.
     (
         r"(?i)(basic\s+)[A-Za-z0-9+/]{20,}={0,2}",
@@ -197,39 +205,61 @@ struct CompiledPattern {
     replacement: &'static str,
 }
 
-static COMPILED: LazyLock<Vec<CompiledPattern>> = LazyLock::new(|| {
-    SECRET_PATTERNS
+fn compile(patterns: &'static [(&'static str, &'static str)]) -> Vec<CompiledPattern> {
+    patterns
         .iter()
         .filter_map(|(pattern, replacement)| {
             Regex::new(pattern).ok().map(|re| CompiledPattern { re, replacement })
         })
         .collect()
-});
+}
+
+static TOKENS: LazyLock<Vec<CompiledPattern>> = LazyLock::new(|| compile(TOKEN_PATTERNS));
+static CONTEXT: LazyLock<Vec<CompiledPattern>> = LazyLock::new(|| compile(CONTEXT_PATTERNS));
+
+/// Apply `patterns` in order to `text`.
+fn replace_all<'a>(
+    mut text: std::borrow::Cow<'a, str>,
+    patterns: &[CompiledPattern],
+) -> std::borrow::Cow<'a, str> {
+    for pattern in patterns {
+        if pattern.re.is_match(&text) {
+            text = std::borrow::Cow::Owned(
+                pattern.re.replace_all(&text, pattern.replacement).into_owned(),
+            );
+        }
+    }
+    text
+}
 
 /// Scrub best-effort secrets/credentials from a free-text string, returning a
 /// new string with matches replaced by descriptive placeholders. Non-sensitive
 /// text is returned unchanged.
 pub fn redact_secrets(input: &str) -> String {
+    replace_all(redact_secret_tokens(input), &CONTEXT).into_owned()
+}
+
+/// Scrub only the secrets recognised by their own shape (Agent Harbor tokens,
+/// provider API keys, JWTs, PEM blocks, GitHub, AWS, Slack and Stripe keys).
+/// Unlike [`redact_secrets`] it never masks text *after* a key such as
+/// `token=`, so it leaves the structure of a formatted record intact — a JSON
+/// log line stays valid JSON — and is what a log writer applies to every
+/// record. Error text that is stored or shown as free text should go through
+/// [`redact_secrets`] instead.
+pub fn redact_secret_tokens(input: &str) -> std::borrow::Cow<'_, str> {
     // The shared detectors first: they match whole PEM blocks (body included)
     // and the key shapes the history tokenizer also refuses to index.
-    let mut result = ah_domain_types::secret_patterns::replace_secrets(input, |kind| {
+    let shared = ah_domain_types::secret_patterns::replace_secrets(input, |kind| {
         std::borrow::Cow::Borrowed(shared_placeholder(kind))
     });
-    for pattern in COMPILED.iter() {
-        if pattern.re.is_match(&result) {
-            result = std::borrow::Cow::Owned(
-                pattern.re.replace_all(&result, pattern.replacement).into_owned(),
-            );
-        }
-    }
-    result.into_owned()
+    replace_all(shared, &TOKENS)
 }
 
 /// Returns `true` when `input` matches at least one known secret pattern.
 /// Useful for assertions and pre-mint visibility previews.
 pub fn contains_known_secret(input: &str) -> bool {
     ah_domain_types::secret_patterns::contains_secret(input)
-        || COMPILED.iter().any(|pattern| pattern.re.is_match(input))
+        || TOKENS.iter().chain(CONTEXT.iter()).any(|pattern| pattern.re.is_match(input))
 }
 
 /// The placeholder for a secret found by the shared detectors.
@@ -451,6 +481,37 @@ mod tests {
             assert!(!out.contains("EXAMPLE") || !raw.contains("EXAMPLE"));
             assert_ne!(out, raw, "should have redacted: {raw}");
         }
+    }
+
+    /// The shape-only scrub a log writer applies replaces the token alone: it
+    /// leaves `key=value` fields and the rest of a JSON line untouched, and
+    /// borrows when there is nothing to scrub.
+    #[test]
+    fn secret_tokens_are_scrubbed_without_touching_their_context() {
+        let line = r#"{"fields":{"auth":"ok","token_count":5,"error":"refused ahpx_abc0123456789"},"target":"t"}"#;
+        assert_eq!(
+            redact_secret_tokens(line),
+            r#"{"fields":{"auth":"ok","token_count":5,"error":"refused [AH_TOKEN_REDACTED]"},"target":"t"}"#
+        );
+        for shaped in [
+            "AKIAIOSFODNN7EXAMPLE",
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+            "ahps_service-0123",
+            "sk-abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRST1234",
+        ] {
+            let out = redact_secret_tokens(shaped);
+            assert_ne!(out, shaped, "a shaped secret is scrubbed: {shaped}");
+        }
+        let plain = "credential=work-account token_count=5 auth: ok";
+        assert!(matches!(
+            redact_secret_tokens(plain),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(
+            redact_secrets("credential=work-account"),
+            "credential=[REDACTED]",
+            "the free-text scrub still masks after a key"
+        );
     }
 
     #[test]

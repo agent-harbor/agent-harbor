@@ -178,8 +178,11 @@
 *** Deliverables
     - [X] The foreground launch starts the runner detached and execs
       =ah session attach --launched <id>= in the same terminal (03e88e29f).
-    - [ ] The runner serves a session socket whose snapshot carries the
-      cursor and terminal modes.
+    - [X] The runner serves a session socket whose snapshot carries the
+      cursor and terminal modes (9fed8f1834): a private, owner-only
+      =ah-sess/<short-id>/runner.sock=, painted from a terminal model on the
+      viewer's =RequestScreenBacklog=
+      (=specs/Live-Upgrades-M3-Snapshot-Attach-Design.md=).
     - [X] The launch's exit status is the agent's (03e88e29f).
     - [X] Closing the pane leaves the session running detached (OD-1,
       03e88e29f).
@@ -203,6 +206,10 @@
       file: crates/ah-cli/tests/live_upgrades_m3.rs
       description: Killing the pane of a foreground launch leaves the agent running and its session attachable.
       status: passing (2026-11-03, reported by lu-m3)
+    - test_name: late_attach_after_eviction_shows_the_current_screen
+      file: crates/ah-cli/tests/live_upgrades_m3.rs
+      description: A viewer attaching after 4.5 MB of output evicted the agent's hide-cursor sequence shows the current screen with the cursor hidden.
+      status: passing (2026-11-07, nixos-ci-bare-002, 9fed8f1834; with the 14 other live_upgrades_m3 tests)
 
 ** LU-M4: Viewers upgrade in place behind an "upgrading" placeholder
    :PROPERTIES:
@@ -221,17 +228,72 @@
       the fallback to the previous build.
     - [ ] The =--check-viewer= pre-flight before the =execve=, and the wait
       while the session reports =RunnerReplacing=.
+    - [ ] Running an older build outside the newer session (§ Running an
+      older build).
+      - [X] The one variable list (=ah_core::session_shim_environment=),
+        applied to the auto-spawned daemon, every activation hand-over (the
+        daemon rollback included) and the activation's version probe;
+        verified by =upgrade_apply_hands_an_older_daemon_over_to_the_installed_version=.
+      - [ ] The viewer fallback and the agent rollback, when they exist
+        (=rollback_launch_has_no_shim_environment=).
     - [ ] A respawn operation on the =Multiplexer= trait, used for crashed
       viewers only (upgrades stay on =execve=): tmux =respawn-pane -k=,
       kill-then-spawn in the same =AhPane=, and zellij, screen, WezTerm and
       kitty wherever their control interface allows, each backend's spec
       recording its primitive or why it has none.
+      - [X] =Multiplexer::respawn_pane= (=NotAvailable= by default), tmux
+        =respawn-pane -k= (=respawn_pane_replaces_the_process_in_place= in
+        =ah-mux=, which runs only with =CI= unset, as every tmux runtime
+        test there), and the native =AhMultiplexer::respawn_pane= /
+        =AhPane::respawn= (=respawn_replaces_the_process_in_place=).
+      - [ ] zellij, screen, WezTerm and kitty; the crash detection that calls
+        it (needs LU-M3's viewer); the named =crashed_viewer_is_respawned_in_place_<backend>= tests.
 
 *** Verification
     - =viewer_upgrade_in_place_tmux=, =viewer_upgrade_in_place_native=,
       =viewer_upgrade_falls_back_to_previous_build=,
-      =crashed_viewer_is_respawned_in_place_<backend>=. (=viewer_and_agent_upgrade_at_once=
+      =crashed_viewer_is_respawned_in_place_<backend>=,
+      =rollback_launch_has_no_shim_environment=. (=viewer_and_agent_upgrade_at_once=
       needs LU-M6 and is verified there.)
+
+*** Hand-off to the LU-M4 session (written 2026-11-07 by lu-m3)
+    - Design: =specs/Live-Upgrades-M4-Design.md= (proposal for review by
+      ah-live-upgrades; =Live-Upgrades.md= is not edited there). Sections:
+      Placeholder, Hand-over, Respawn, Rollback constraint, Named tests, Open
+      questions.
+    - Rollback constraint: an older =ah= launched from inside a newer session
+      inherits both shims and spins at 100% CPU (nixos-ci-bare-003:viewer-enter
+      relay). A rollback must not launch an older =ah= inside the newer shim
+      environment. Design section "Rollback constraint" states the rule; the
+      named test =rollback_launch_has_no_shim_environment= pins it.
+    - Named tests: six =#[ignore]= tests in =crates/ah-cli/tests/live_upgrades_m4.rs=
+      (=viewer_upgrade_in_place_tmux=, =viewer_upgrade_in_place_native=,
+      =viewer_upgrade_falls_back_to_previous_build=,
+      =crashed_viewer_is_respawned_in_place_tmux=,
+      =crashed_viewer_is_respawned_in_place_native=,
+      =rollback_launch_has_no_shim_environment=). Each =panic!=s with an LU-M4
+      message until implemented; remove the =#[ignore]= with the implementation.
+    - RESOLVED (2026-11-07, LU-M4 session): which server the foreground
+      viewer's socket reaches. Every process of the late-attach test ran the
+      test build (runner =ah claude --no-sandbox …= under =systemd --user=);
+      the guess about a daemon with its own =ah= was wrong. The runner, which
+      records through =ah_tui::record::execute=, bound no follower socket
+      (=session_socket: None=), so viewers attached through the daemon's
+      terminal WebSocket, which replays retained frames and drops the
+      viewer's request. Since 9fed8f1834 the runner serves
+      =ah-sess/<short-id>/runner.sock= and viewers take the local route to
+      it; the hand-over can build on =serve_follower=-style followers of the
+      runner (ah-tui's follower socket and the passthrough recorder's now
+      share ah-recorder's backlog and snapshot helpers).
+    - Viewer/runner split to build on: viewer = =ah session attach --launched=
+      (session_cmd.rs =run_attached_terminal=, session_attach_terminal.rs);
+      follower = show_execution.rs =run_follower_with_options=; wire =
+      ah-passthrough-protocol FollowerToServer / ServerToFollower over the
+      runner's follower socket (ah-tui record.rs =setup_session_socket=).
+      Exit status: =FollowerOptions::exit_status_tx=.
+    - Done: the screen-snapshot change for the cursor check (9fed8f1834,
+      on top of the red tests of =d84964f71=).
+
 
 ** LU-M5: The activity record, safe checkpoints and the restart capture
    :PROPERTIES:
@@ -271,6 +333,26 @@
       schedules do not), the restart capture with redaction and draft
       exclusion, and the discrepancy rules (38a57e490). Fed by live signals
       in the items below.
+    - [X] Wire compatibility across builds (LU-AREQ7): the successor decodes
+      every event an older runner sends. Observed 2026-11-04 on gpu-server-001:
+      =Failed to decode inner SessionEvent from SessionEventSeq ...
+      OffsetSkipsVariableBytes(13)= for an older recorder after a hand-over.
+      Golden bytes of every =SessionEvent= variant the previous pin sends;
+      test =old_runner_events_decode_in_the_successor=.
+      Progress: the awaiting-input frame of the older three-field build (the
+      gpu-server-001 case) decodes since e3b7735bf; the park and its kind are
+      kept locally and only the park goes upstream, so the sequence stays
+      contiguous (=crates/ah-core/tests/awaiting_input_mixed_build.rs=).
+      Done: =crates/ah-rest-api-contract/tests/session_event_wire_golden.rs=
+      holds the bytes pin 11's own build (efe2c0ec9c0) writes for one sample
+      of every variant, checked in both directions, and
+      =just test-pin-compatibility= runs it with the older-layout decoders and
+      the =ahead= database tests on every pin candidate. Pin 12's review
+      found that 9825f3f6 had reshaped =SessionGitCommitAttributedEvent=, and
+      the golden test fails on that layout;
+      the patch id now travels as the appended =SessionGitCommitPatchId=, and
+      9825f3f6's frames still decode
+      (=crates/ah-core/tests/commit_patch_id_mixed_build.rs=).
     - [ ] =tool_executions= for every agent from the agent's direct command
       relays (background keepers and watchers are recorded but do not block,
       LU-AREQ8).
@@ -305,8 +387,8 @@
 
 ** LU-M6: Agent upgrade policies, version transitions and the restart binary rule
    :PROPERTIES:
-   :status: planned
-   :implementer: a new worker session
+   :status: in_progress
+   :implementer: this session (ah-live-upgrades), as the manager assigned it
    :reviewer: a separate adversarial reviewer session
    :parallel: yes, after LU-M3 and LU-M5
    :depends_on: LU-M3, LU-M5
@@ -319,9 +401,33 @@
 *** Deliverables
     - [ ] Pending-upgrade detection (agent executable), and =runner behind=
       (information only, OD-14).
+      - [X] One launch-resolution table every executor resolves through
+        (=ah_agents::binary_resolver::launch_resolution=,
+        =resolve_agent_binary=), and the same resolution from given inputs
+        for a daemon (=resolve_launch_executable=). Antigravity's entry is
+        its launch's: =AH_ANTIGRAVITY_BINARY= as written, then =PATH=.
+      - [X] The agent record (=ah_agents::agent_record=), with the file
+        identity that tells an in-place install, written by the launch that
+        resolves the agent (the inner =ah <agent>=, through
+        =AH_RUNNER_AGENT_FILE=) or by the runner when it spawns the agent
+        itself; every recorded session's manifest at its default path,
+        removed with the agent file when the runner exits; the policy and
+        =pending agent <from>→<to>= in =ah upgrade status=.
+      - [X] The pending state on the daemon's session rows
+        (=agent_upgrade_pending=) and in the =UPGRADE= column (=pending
+        agent <reported>→?=, =--upgrade-pending=), from the daemon's recheck
+        on a current-version change and every 10 minutes, which runs nothing
+        a record names (the spec's security requirement, a manager decision
+        of 2026-11-06).
+      - [X] =runner behind= (LU-M7, 6874e72a5).
     - [ ] =[upgrades]= configuration: =agent-policy= (=new-sessions=, the
       default, and =eager=) and =wait-for-background=. No runner policy: an
       Agent Harbor update alone never restarts an agent (OD-14).
+      - [X] The section and its accessors (=ah_config_types::upgrades=), with
+        per-agent =policy=, unknown keys refused, a bad value reported naming
+        its key; =specs/Configuration.md= § =[upgrades]=.
+      - [ ] Read by the daemon and shown by =ah upgrade status=; acted on by
+        the version transitions below.
     - [ ] =PrepareUpgrade=, the native-session-file copy, the
       =RunnerReplacing= fence and input rule, the hand-off file and =--adopt=
       (workspace, sandbox, mounts, account), initial-prompt stripping, the
@@ -352,10 +458,26 @@
       =upgrade_with_two_viewers=; =viewer_and_agent_upgrade_at_once=;
       =draft_survives_the_restart_<agent>=;
       =upgrade_waits_for_background_up_to_the_bound=.
+    - test_name: an_agent_launch_claims_its_runners_record
+      file: crates/ah-cli/tests/agent_record_launch.rs
+      description: A real ah agent start with a stand-in claude writes its runner's empty agent-file claim with the executable its own resolution chose; a second launch leaves the record.
+      status: passing (failed with the launch hook disabled, 2026-11-06)
+    - test_name: upgrade_status_reports_a_pending_agent_upgrade
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
+      description: Against a real daemon and runner, once the recorded profile link names a newer build, the daemon's row reads pending agent ?→?, --upgrade-pending lists it, and ah upgrade status probes pending agent ?→2.1.320.
+      status: passing (failed with detection disabled, 2026-11-06)
+    - test_name: the_recheck_never_runs_what_the_record_names
+      file: crates/ah-agents/src/agent_record.rs
+      description: The security requirement — with every executable on the recorded PATH leaving a mark when run, the daemon's recheck finds the Codex upgrade pending against the first codex on PATH and leaves no mark; the ranked resolution does run them.
+      status: passing (failed with the recheck on the ranked resolution, 2026-11-06)
+    - test_name: the_daemons_agent_recheck_runs_nothing_and_rechecks_on_schedule
+      file: crates/ah-cli/src/upgrade_cmd.rs
+      description: The daemon's recheck marks the pending session, runs nothing, keeps its judgement for 10 minutes, and judges again once the interval passes or the installed version changes.
+      status: passing (2026-11-06)
 
 ** LU-M7: `ah upgrade` and the fleet procedure
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :implementer: this session (CLI), with the dotfiles change after LU-M1 and LU-M2
    :reviewer: a separate adversarial reviewer session
    :parallel: no
@@ -367,12 +489,38 @@
    =2026-11-03-home-switch-never-hands-the-per-user-daemon-over=.
 
 *** Deliverables
-    - [ ] The =reconnecting= display state (OD-5), an additive field of the
+    - [X] The =reconnecting= display state (OD-5), an additive field of the
       session view: shown for a =running= session whose recorder has not
-      reconnected since the daemon started (moved here from LU-M2).
-    - [ ] =ah upgrade status=, =ah upgrade apply= and =ah upgrade <agent>…
-      [--asap | --now] [--no-probe]= (OD-13); the =UPGRADE= column; WebUI and
-      hub fields.
+      reconnected since the daemon started (moved here from LU-M2). Shown by
+      =ah session list= as a column after the status and by =ah session show=
+      as a =Recorder:= line; local to the daemon, not uploaded to the hub
+      (§ Display). The WebUI badge comes with the =UPGRADE= state below.
+    - [X] =ah upgrade status [--json]=: the installed version, the daemon's
+      build and each running session's runner build and agent version
+      (§ Display). The policy and the agent upgrade state follow LU-M6.
+    - [ ] =ah upgrade apply= and =ah upgrade <agent>… [--asap | --now]
+      [--no-probe]= (OD-13); the =UPGRADE= column; WebUI and hub fields.
+      - [X] The =UPGRADE= column's =runner behind=: judged by the daemon as
+        =ah upgrade status= judges a runner, carried as =runner_behind= beside
+        =reconnecting= on list and detail responses, printed by =ah
+        session list=, and =--runner-behind= filters every running session
+        on the client.
+      - [X] =ah upgrade apply= step (1): a daemon =behind= (or =unknown=
+        under an installed version) is handed over by repeating the
+        activation the current pointer records, which now records its
+        runtime pin; steps (2) and (3) print =not available in this build=
+        until LU-M4 and LU-M6.
+      - [X] The WebUI badges: the session list's cards and the session
+        page's header show =reconnecting= and the =UPGRADE= state
+        (=pending agent <reported>→?=, else =runner behind=) of a running
+        session, from the same fields the CLI reads (=session-upgrade-state-vm=).
+      - [X] The hub fields: a session's registration with each connected
+        server carries =runnerBehind= and =agentUpgradePending= as its daemon
+        judges them, and a change of either registers it again; the hub
+        stores them and lists them while the session runs, judging nothing
+        itself (§ Display; REST-Service/API.md =PUT /api/v1/sessions/{id}/direct=).
+      - [ ] Steps (2) and (3) of =apply=, =--policy=, the agent forms, and the
+        agent upgrade states in the column (the ones a policy acting gives).
     - [ ] dotfiles: the per-user activation on =home-switch= (once the pin has
       LU-M1 and LU-M2), then =ah upgrade apply=.
     - [ ] The fleet procedure in dotfiles =docs/agent-harbor-deployment.md=.
@@ -380,6 +528,46 @@
 *** Verification
     - =upgrade_apply_end_to_end=, =upgrade_asap_waits_and_now_interrupts=;
       the Fleet Test Plan's three stages.
+    - test_name: a_session_awaiting_its_live_recorder_reads_reconnecting
+      file: crates/ah-server/tests/daemon_restart_adoption.rs
+      description: After a restart, a session whose recorder lives reads running and reconnecting over REST until its control link is back; one whose recorder is gone reads stopped.
+      status: passing (failed with the fix disabled, 2026-11-05)
+    - test_name: without_startup_reconciliation_only_a_live_recorder_reads_reconnecting
+      file: crates/ah-server/tests/daemon_restart_adoption.rs
+      description: After a hot hand-over, which reconciles nothing, only a session whose recorder process runs reads reconnecting, and it stops once that process exits.
+      status: passing (failed with the fix disabled, 2026-11-05)
+    - test_name: session_list_marks_and_filters_the_sessions_whose_runner_is_behind
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
+      description: Against a real daemon and runners, the session whose live reference names a root outside the installed version reads runner_behind on list and detail, ah session list prints runner behind after the status, and --runner-behind lists it alone.
+      status: passing (failed with the fix disabled, 2026-11-06)
+    - test_name: upgrade_apply_hands_an_older_daemon_over_to_the_installed_version
+      file: crates/ah-cli/tests/daemon_hot_upgrade_m3.rs
+      description: With no daemon apply hands nothing over; a daemon of an older build is handed over by repeating the recorded activation, its pin recorded; a second apply keeps the successor.
+      status: passing (failed with the fix disabled, 2026-11-06)
+    - test_name: session_list_and_show_render_a_reconnecting_session
+      file: crates/ah-cli/src/session_cmd.rs
+      description: ah session list prints reconnecting after the unchanged status and show prints a Recorder: line.
+      status: passing (failed with the fix disabled, 2026-11-05)
+    - test_name: the_hub_lists_the_upgrade_state_a_direct_sessions_daemon_reports
+      file: crates/ah-rest-server/tests/direct_session_upgrade_marks.rs
+      description: A hub with a marks source of its own lists and shows the marks each direct session's daemon registered, never asks its source about them, replaces them on re-registration, and shows none once the session ended.
+      status: passing (failed with the reported marks unstored, and with the hub judging direct sessions itself, 2026-11-07)
+    - test_name: a_session_is_registered_again_when_its_upgrade_state_changes
+      file: crates/ah-server/tests/direct_upstream_m20.rs
+      description: The daemon sends a session's marks only when set and registers it again when either changes, and not otherwise.
+      status: passing (failed with the marks left out of the re-registration key, 2026-11-07)
+    - test_name: sessionUpgradeState (7 cases)
+      file: webui/shared/src/viewmodel/session-upgrade-state-vm.test.ts
+      description: The WebUI reads the UPGRADE state as the CLI prints it: pending agent <reported>→? (? for none or a stand-in) wins over runner behind, reconnecting beside either, nothing for a session that is not running.
+      status: passing (failed before the change, 2026-11-07)
+    - test_name: SessionCard ViewModel Tests > Upgrade state; M7 Session Card Component Tests > Upgrade state
+      file: webui/app/src/viewmodel/__tests__/session-card-vm.test.ts, webui/app/src/components/task-feed/session/SessionCard.test.tsx
+      description: The card carries the state of a running session by its live status, and the rendered card shows the reconnecting and upgrade badges in its status line.
+      status: passing (each failed before the change, the render test with the card's badge removed, 2026-11-07)
+    - test_name: the_header_shows_a_running_sessions_upgrade_state; the_header_drops_reconnecting_once_the_recorder_is_back; the_header_drops_the_upgrade_state_once_the_session_ends
+      file: webui/app/src/pages/__tests__/task-details-mock-services.test.tsx
+      description: The real session page over fake services shows the upgrade and reconnecting badges in its header, reads the session again while it shows reconnecting until the recorder is back, and drops the badges when its stream reports the end.
+      status: passing (failed before the change, and the last two with the re-read or the end check disabled, 2026-11-07)
 
 ** LU-W1: Windows: the agent's ConPTY under a headless runner, the console as a follower
    :PROPERTIES:

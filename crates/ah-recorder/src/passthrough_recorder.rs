@@ -78,6 +78,7 @@ use crate::apply_recorded_child_logging_defaults;
 use crate::command_exec::{SpawnAck, SpawnRequest};
 #[cfg(unix)]
 use crate::pty_utils::{PtyMasterHandle, PtyMasterReader, PtyMasterWriter};
+use crate::screen_snapshot::ScreenModel;
 use crate::{AhrWriter, PtyEvent, RecordingSession, WriterConfig};
 #[cfg(not(windows))]
 use crate::{PtyRecorder, PtyRecorderConfig};
@@ -592,7 +593,6 @@ pub fn default_mitm_proxy_env(listen_addr: SocketAddr) -> HashMap<String, String
 ///   earliest surviving byte, advanced by each evicted frame's raw count. This
 ///   is the value advertised to a freshly-attached follower as its
 ///   `earliest_buffered_byte` seek floor.
-#[derive(Default)]
 pub struct SessionBacklog {
     /// `(wire-framed bytes, framed len, raw PTY byte count)` per frame.
     frames: VecDeque<(Vec<u8>, usize, usize)>,
@@ -604,11 +604,31 @@ pub struct SessionBacklog {
     total_raw_bytes: u64,
     max_frames: usize,
     max_bytes: usize,
+    /// The terminal the stream has produced so far, fed under the same lock as
+    /// the frames, so a snapshot and a subscription taken together agree
+    /// (Live-Upgrades LU-M3, `specs/Live-Upgrades-M3-Snapshot-Attach-Design.md`).
+    screen: ScreenModel,
+}
+
+/// The terminal state a late screen follower is painted from.
+pub struct ScreenSnapshot {
+    /// Escape stream that repaints the screen on an empty terminal of `size`.
+    pub bytes: Vec<u8>,
+    /// The terminal's size `(cols, rows)` the bytes were drawn for.
+    pub size: (u16, u16),
+    /// Raw PTY output offset the snapshot stands at: where the live bytes that
+    /// follow it start.
+    pub raw_offset: u64,
 }
 
 impl SessionBacklog {
-    /// Create a new backlog with the given retention limits.
+    /// Create a new backlog with the given retention limits and an 80x24 model.
     pub fn new(max_frames: usize, max_bytes: usize) -> Self {
+        Self::with_screen(max_frames, max_bytes, 80, 24)
+    }
+
+    /// A backlog whose terminal model is `cols` x `rows`: the agent's grid.
+    pub fn with_screen(max_frames: usize, max_bytes: usize, cols: u16, rows: u16) -> Self {
         Self {
             frames: VecDeque::new(),
             total_bytes: 0,
@@ -616,6 +636,28 @@ impl SessionBacklog {
             total_raw_bytes: 0,
             max_frames,
             max_bytes,
+            screen: ScreenModel::new(cols, rows),
+        }
+    }
+
+    /// Feed PTY output into the terminal model. Called for every `PtyData`
+    /// frame, in the same order as [`Self::push`].
+    pub fn record_output(&mut self, data: &[u8]) {
+        self.screen.process(data);
+    }
+
+    /// Resize the terminal model to the agent's new grid.
+    pub fn record_resize(&mut self, cols: u16, rows: u16) {
+        self.screen.resize(cols, rows);
+    }
+
+    /// The terminal state now, as a snapshot a late screen follower paints
+    /// from. Its `raw_offset` is the cumulative output the model has seen.
+    pub fn screen_snapshot(&self) -> ScreenSnapshot {
+        ScreenSnapshot {
+            bytes: self.screen.snapshot(),
+            size: self.screen.size(),
+            raw_offset: self.total_raw_bytes,
         }
     }
 
@@ -686,6 +728,7 @@ impl SessionSocket {
     /// * `max_frames` - Maximum frames to keep in backlog
     /// * `max_bytes` - Maximum bytes to keep in backlog
     /// * `send_timeout_ms` - Timeout for sending to slow followers
+    /// * `(cols, rows)` - The agent's terminal size, for the screen model
     async fn start(
         path: &PathBuf,
         inject_tx: mpsc::UnboundedSender<Vec<u8>>,
@@ -693,6 +736,7 @@ impl SessionSocket {
         max_frames: usize,
         max_bytes: usize,
         send_timeout_ms: u64,
+        (cols, rows): (u16, u16),
     ) -> Result<Self> {
         // A socket file nobody serves is a leftover and is replaced; one that
         // another live recorder serves is never taken over (or removed when
@@ -722,7 +766,9 @@ impl SessionSocket {
 
         info!(path = %path.display(), "Session socket started");
 
-        let backlog = Arc::new(Mutex::new(SessionBacklog::new(max_frames, max_bytes)));
+        let backlog = Arc::new(Mutex::new(SessionBacklog::with_screen(
+            max_frames, max_bytes, cols, rows,
+        )));
         let (tx, _) = broadcast::channel::<Vec<u8>>(1024);
 
         let backlog_clone = backlog.clone();
@@ -849,44 +895,20 @@ impl SessionSocket {
         failure
     }
 
-    /// Broadcast PTY data to all connected followers
+    /// Broadcast PTY data to all connected followers. The raw byte count is
+    /// exactly what the recording appends as a `RecData`, so the backlog's
+    /// offsets advance in lockstep with the recording (Session-Sharing M14).
     fn broadcast_data(&self, data: Vec<u8>) {
-        // Raw PTY byte count for the backlog's recording-byte-offset accounting
-        // (Session-Sharing M14): this is exactly what the recording appends as a
-        // `RecData`, so it advances `global_byte_off` / `anchor_byte` in lockstep.
-        let raw_bytes = data.len();
-        let msg = TaskManagerMessage::PtyData(data);
-        let framed = msg.to_length_prefixed_bytes();
-        // Hold the backlog lock across both the push and the tx.send. A
-        // late-joining follower in `serve_follower_inner` acquires the same
-        // lock to atomically subscribe + snapshot, which guarantees every
-        // frame is delivered exactly once (via snapshot or live, never
-        // neither). Releasing the lock before the send re-opens the race
-        // where a frame broadcast between a follower's snapshot and
-        // subscribe is silently lost.
-        if let Ok(mut bg) = self.backlog.lock() {
-            bg.push(framed.clone(), raw_bytes);
-            match self.tx.send(framed) {
-                Ok(n) => {
-                    trace!("Broadcast sent to {} receivers", n);
-                }
-                Err(_) => {
-                    // No receivers yet, data is in backlog for when they connect
-                    trace!("No active receivers, data added to backlog");
-                }
-            }
-        }
+        publish_follower_frame(&self.backlog, &self.tx, &TaskManagerMessage::PtyData(data));
     }
 
     /// Broadcast PTY resize event to all connected followers
     fn broadcast_resize(&self, cols: u16, rows: u16) {
-        let msg = TaskManagerMessage::PtyResize((cols, rows));
-        let framed = msg.to_length_prefixed_bytes();
-        if let Ok(mut bg) = self.backlog.lock() {
-            // Control frame — carries no raw PTY output bytes.
-            bg.push(framed.clone(), 0);
-            let _ = self.tx.send(framed);
-        }
+        publish_follower_frame(
+            &self.backlog,
+            &self.tx,
+            &TaskManagerMessage::PtyResize((cols, rows)),
+        );
     }
 
     /// Broadcast PTY exit event to all connected followers.
@@ -896,13 +918,7 @@ impl SessionSocket {
     fn broadcast_exit(&self, exit_code: Option<u32>) {
         // Use u32::MAX to represent unknown/missing exit code
         let code = exit_code.unwrap_or(u32::MAX);
-        let msg = TaskManagerMessage::PtyExit(code);
-        let framed = msg.to_length_prefixed_bytes();
-        if let Ok(mut bg) = self.backlog.lock() {
-            // Control frame — carries no raw PTY output bytes.
-            bg.push(framed.clone(), 0);
-            let _ = self.tx.send(framed);
-        }
+        publish_follower_frame(&self.backlog, &self.tx, &TaskManagerMessage::PtyExit(code));
     }
 }
 
@@ -975,6 +991,108 @@ pub struct SessionHub {
     pub send_timeout_ms: u64,
 }
 
+/// What a follower is sent first, and the live subscription that continues it.
+///
+/// Both halves are taken under one hold of the backlog lock, and every
+/// publisher ([`publish_follower_frame`]) holds that same lock across its push
+/// and its send. So each frame reaches the follower exactly once: in the first
+/// part, or through the subscription, never in both and never in neither.
+pub type FollowerStart = (Vec<Vec<u8>>, broadcast::Receiver<Vec<u8>>);
+
+/// Subscribe a follower that is painted from the retained frames: the floor
+/// (Session-Sharing M14, the recording offset of the first retained byte),
+/// then the backlog as it stands. `None` when the backlog lock is poisoned.
+pub fn subscribe_retained(
+    backlog: &Mutex<SessionBacklog>,
+    tx: &broadcast::Sender<Vec<u8>>,
+) -> Option<FollowerStart> {
+    let bg = backlog.lock().ok()?;
+    let floor = ServerToFollower::BacklogFloor {
+        recording_byte_offset: bg.earliest_raw_offset(),
+    }
+    .to_length_prefixed_bytes();
+    let frames = std::iter::once(floor).chain(bg.snapshot()).collect();
+    Some((frames, tx.subscribe()))
+}
+
+/// Subscribe a follower that is painted from the terminal model (the viewer's
+/// `RequestScreenBacklog`): the floor at the offset the snapshot stands at, the
+/// agent's size, then one `PtyData` that repaints the screen, cursor and modes
+/// included (`specs/Live-Upgrades-M3-Snapshot-Attach-Design.md`). The snapshot
+/// starts with a terminal reset, so it repaints over anything drawn before it.
+/// `None` when the backlog lock is poisoned.
+pub fn subscribe_screen(
+    backlog: &Mutex<SessionBacklog>,
+    tx: &broadcast::Sender<Vec<u8>>,
+) -> Option<FollowerStart> {
+    let bg = backlog.lock().ok()?;
+    Some((screen_frames(&bg), tx.subscribe()))
+}
+
+/// [`subscribe_screen`] for a follower that already holds a subscription and
+/// has fallen behind it (`Lagged`): a fresh snapshot and a receiver at the live
+/// tail, taken under the backlog lock, repaint it without a gap. A writer
+/// holds only its receiver, never the sender, so the channel still closes when
+/// the session ends. `None` when the backlog lock is poisoned.
+pub fn resubscribe_screen(
+    backlog: &Mutex<SessionBacklog>,
+    rx: &broadcast::Receiver<Vec<u8>>,
+) -> Option<FollowerStart> {
+    let bg = backlog.lock().ok()?;
+    Some((screen_frames(&bg), rx.resubscribe()))
+}
+
+/// The frames [`subscribe_screen`] sends, built under the caller's lock.
+fn screen_frames(bg: &SessionBacklog) -> Vec<Vec<u8>> {
+    let snapshot = bg.screen_snapshot();
+    let (cols, rows) = snapshot.size;
+    vec![
+        ServerToFollower::BacklogFloor {
+            recording_byte_offset: snapshot.raw_offset,
+        }
+        .to_length_prefixed_bytes(),
+        ServerToFollower::Resize { cols, rows }.to_length_prefixed_bytes(),
+        ServerToFollower::PtyData(snapshot.bytes).to_length_prefixed_bytes(),
+    ]
+}
+
+/// Publish one frame to a session's followers: into the terminal model (PTY
+/// output and resizes), into the retained frames, and onto the live broadcast,
+/// all under one hold of the backlog lock (see [`FollowerStart`]).
+///
+/// Only `PtyData` carries raw PTY bytes in the recording's offset coordinate;
+/// every other frame is a control frame and advances no offset.
+pub fn publish_follower_frame(
+    backlog: &Mutex<SessionBacklog>,
+    tx: &broadcast::Sender<Vec<u8>>,
+    msg: &TaskManagerMessage,
+) {
+    let framed = msg.to_length_prefixed_bytes();
+    let raw_bytes = match msg {
+        TaskManagerMessage::PtyData(bytes) => bytes.len(),
+        _ => 0,
+    };
+    match backlog.lock() {
+        Ok(mut bg) => {
+            match msg {
+                TaskManagerMessage::PtyData(bytes) => bg.record_output(bytes),
+                TaskManagerMessage::PtyResize((cols, rows)) => bg.record_resize(*cols, *rows),
+                _ => {}
+            }
+            bg.push(framed.clone(), raw_bytes);
+            if tx.send(framed).is_err() {
+                // No follower yet: the frame waits in the backlog.
+                trace!("No active followers; frame kept in the backlog");
+            }
+        }
+        Err(_) => {
+            // A poisoned replay cache must not take down the live followers.
+            warn!("Session backlog mutex poisoned; broadcasting without a backlog");
+            let _ = tx.send(framed);
+        }
+    }
+}
+
 /// Drive the session-socket protocol against a single connected follower
 /// stream.
 ///
@@ -998,6 +1116,10 @@ pub struct SessionHub {
 ///    `Keystrokes` to `hub.inject_tx` and `Resize` to `hub.resize_tx` (and
 ///    rebroadcasting the resize to peers + backlog so late joiners learn
 ///    the latest geometry).
+/// 4. On the follower's `RequestScreenBacklog` (a viewer's first frame),
+///    swaps the writer onto a fresh subscription taken with the screen
+///    snapshot ([`subscribe_screen`]), so a late viewer is painted from the
+///    terminal model even after the frames that set its modes were evicted.
 ///
 /// The reader returning EOF does **not** abort the writer future — the follower
 /// may be read-only (e.g. a piped consumer) and the broadcast continues until
@@ -1017,20 +1139,29 @@ where
     .await
 }
 
-async fn write_follower_frame<W>(writer: &mut W, frame: &[u8], send_timeout: Duration) -> bool
+/// Write one frame to a follower and flush it. `false` when the follower is
+/// gone, or did not take the frame within `send_timeout` when one is given.
+async fn write_follower_frame<W>(
+    writer: &mut W,
+    frame: &[u8],
+    send_timeout: Option<Duration>,
+) -> bool
 where
     W: AsyncWrite + Unpin,
 {
-    match tokio::time::timeout(send_timeout, writer.write_all(frame)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(e)) => {
-            debug!("Follower write error: {}", e);
-            return false;
-        }
-        Err(_) => {
-            debug!("Follower send timeout, evicting slow follower");
-            return false;
-        }
+    let written = match send_timeout {
+        Some(limit) => match tokio::time::timeout(limit, writer.write_all(frame)).await {
+            Ok(result) => result,
+            Err(_) => {
+                debug!("Follower send timeout, evicting slow follower");
+                return false;
+            }
+        },
+        None => writer.write_all(frame).await,
+    };
+    if let Err(e) = written {
+        debug!("Follower write error: {}", e);
+        return false;
     }
 
     if let Err(e) = writer.flush().await {
@@ -1073,69 +1204,75 @@ async fn serve_follower_inner<S>(
     // already-length-prefixed `TaskManagerMessage` bytes, which is exactly
     // the [`ServerToFollower`] wire encoding, so we can write them as-is
     // without re-encoding.
-    let (backlog_floor, frames, mut rx) = match backlog.lock() {
-        Ok(bg) => {
-            let rx = tx.subscribe();
-            let floor = bg.earliest_raw_offset();
-            let frames = bg.snapshot();
-            (floor, frames, rx)
-        }
-        Err(_) => {
-            warn!("Session backlog mutex poisoned; dropping follower");
-            return;
-        }
+    let Some((retained, mut rx)) = subscribe_retained(&backlog, &tx) else {
+        warn!("Session backlog mutex poisoned; dropping follower");
+        return;
     };
 
-    // Session-Sharing M14: advertise the recording-byte offset of the earliest
-    // byte in the backlog snapshot BEFORE the backlog frames. The follower sets
-    // this as its `earliest_buffered_byte` pre-backlog seek floor. Sending it
-    // first keeps the invariant "floor describes the bytes that follow". Older
-    // followers surface it as `ServerToFollower::Other` and ignore it.
-    let floor_frame = ServerToFollower::BacklogFloor {
-        recording_byte_offset: backlog_floor,
-    }
-    .to_length_prefixed_bytes();
-    if writer.write_all(&floor_frame).await.is_err() {
-        warn!("Failed to send backlog floor to follower, disconnecting");
-        return;
-    }
-
-    debug!(
-        backlog_floor,
-        "Sending {} backlog frames to new follower",
-        frames.len()
-    );
-    for frame in frames {
-        if writer.write_all(&frame).await.is_err() {
-            warn!("Failed to send backlog frame to follower, disconnecting");
-            return;
-        }
-    }
-    debug!("All backlog frames sent to follower");
-
     let (direct_tx, mut direct_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    // A screen request swaps the writer onto a fresh subscription and sends the
+    // screen snapshot taken with it (see the reader loop below).
+    let (swap_tx, mut swap_rx) = mpsc::unbounded_channel::<FollowerStart>();
     debug!("Follower subscribed to broadcast channel");
     // Keep both halves inside this future: dropping/joining the owning
     // follower must close its stream, including after a reader panic. A
     // detached writer task otherwise survives SessionSocket's retirement.
+    let writer_backlog = backlog.clone();
     let writer_future = async move {
         debug!("Follower writer task started");
-        // Drop slow followers: if they miss frames (Lagged) or cannot
-        // write within the timeout, close the connection.
+        // The retained frames are replayed here, with the reader already
+        // running, so a viewer's screen request is seen during the replay: the
+        // rest of the replay is then skipped, since the snapshot repaints it.
+        debug!("Sending {} backlog frames to new follower", retained.len());
+        let mut pending = None;
+        for frame in retained {
+            if let Ok(swap) = swap_rx.try_recv() {
+                pending = Some(swap);
+                break;
+            }
+            if writer.write_all(&frame).await.is_err() {
+                warn!("Failed to send backlog frame to follower, disconnecting");
+                return;
+            }
+        }
+        debug!("Backlog replay to follower done");
+        // A follower that cannot take a write within the timeout is dropped, and
+        // so is one that falls behind the broadcast (Lagged), unless it is
+        // painted from the screen: it is never timed out (a timeout mid-frame
+        // would leave it waiting for the rest of a frame), and a lag repaints
+        // it from a fresh snapshot.
         let send_timeout = Duration::from_millis(send_timeout_ms);
+        let mut screen = false;
         loop {
-            tokio::select! {
-                Some(frame) = direct_rx.recv() => {
-                    if !write_follower_frame(&mut writer, &frame, send_timeout).await {
-                        break;
+            let timeout = (!screen).then_some(send_timeout);
+            // A queued screen snapshot is handled before the subscription it
+            // replaces, so a lag on the old one cannot pre-empt it.
+            let (snapshot, new_rx) = if let Some(swap) = pending.take() {
+                swap
+            } else {
+                tokio::select! {
+                    biased;
+                    Some(frame) = direct_rx.recv() => {
+                        if !write_follower_frame(&mut writer, &frame, timeout).await {
+                            break;
+                        }
+                        continue;
                     }
-                }
-                result = rx.recv() => {
-                    match result {
+                    Some(swap) = swap_rx.recv() => swap,
+                    result = rx.recv() => match result {
                         Ok(frame) => {
-                            if !write_follower_frame(&mut writer, &frame, send_timeout).await {
+                            if !write_follower_frame(&mut writer, &frame, timeout).await {
                                 break;
                             }
+                            continue;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(n)) if screen => {
+                            debug!(n, "Screen follower lagged; repainting it from the model");
+                            let Some(swap) = resubscribe_screen(&writer_backlog, &rx) else {
+                                warn!("Session backlog mutex poisoned; evicting lagged follower");
+                                break;
+                            };
+                            swap
                         }
                         Err(broadcast::error::RecvError::Lagged(n)) => {
                             warn!("Follower lagged by {} messages, evicting", n);
@@ -1145,8 +1282,22 @@ async fn serve_follower_inner<S>(
                             debug!("Follower broadcast channel closed");
                             break;
                         }
-                    }
+                    },
                 }
+            };
+            // The snapshot was taken with `new_rx`, so the frames the old
+            // subscription still holds are already in it and are dropped.
+            rx = new_rx;
+            screen = true;
+            let mut written = true;
+            for frame in snapshot {
+                if !write_follower_frame(&mut writer, &frame, None).await {
+                    written = false;
+                    break;
+                }
+            }
+            if !written {
+                break;
             }
         }
         debug!("Follower writer task terminated");
@@ -1172,23 +1323,32 @@ async fn serve_follower_inner<S>(
                         continue;
                     }
                     debug!("Received resize from follower: {}x{}", cols, rows);
-                    // Re-encode through the typed protocol so the broadcast frame
-                    // matches what other followers expect — byte-identical to
-                    // `TaskManagerMessage::PtyResize((c, r)).to_length_prefixed_bytes()`.
-                    // Same atomicity contract as `broadcast_data` etc.: hold the
-                    // backlog lock across both push and `tx.send`.
-                    let frame = ServerToFollower::Resize { cols, rows }.to_length_prefixed_bytes();
-                    if let Ok(mut bg) = backlog.lock() {
-                        // Control frame — carries no raw PTY output bytes.
-                        bg.push(frame.clone(), 0);
-                        let _ = tx.send(frame);
-                    }
+                    // Rebroadcast to peers and the backlog so late joiners learn
+                    // the latest geometry; the frame is byte-identical to
+                    // `ServerToFollower::Resize`.
+                    publish_follower_frame(
+                        &backlog,
+                        &tx,
+                        &TaskManagerMessage::PtyResize((cols, rows)),
+                    );
                     let _ = resize_tx.send((cols, rows));
                 }
                 Ok(FollowerToServer::Ping(id)) => {
                     debug!(id, "Received passthrough latency ping from follower");
                     let frame = ServerToFollower::Pong(id).to_length_prefixed_bytes();
                     let _ = direct_tx.send(frame);
+                }
+                Ok(FollowerToServer::RequestScreenBacklog) => {
+                    // Take the snapshot and the subscription under one lock, so the
+                    // live frames that follow start exactly where the snapshot stops.
+                    let Some(swap) = subscribe_screen(&backlog, &tx) else {
+                        warn!("Session backlog mutex poisoned; ignoring screen request");
+                        continue;
+                    };
+                    if swap_tx.send(swap).is_err() {
+                        debug!("Follower writer has gone; screen request dropped");
+                        break;
+                    }
                 }
                 Ok(FollowerToServer::Other(_)) => {
                     // Ignore other message types from follower (matches
@@ -1502,6 +1662,7 @@ impl PassthroughRecorder {
                     config.session_socket_max_frames,
                     config.session_socket_max_bytes,
                     config.follower_send_timeout_ms,
+                    (config.pty_cols, config.pty_rows),
                 )
                 .await?,
             )
@@ -1532,7 +1693,7 @@ impl PassthroughRecorder {
         // (the child's own output is captured verbatim, including any ANSI
         // sequences the child emits).
         #[cfg(not(windows))]
-        let (pty_writer, recorder_handle, child_killer, rx, residual_process_group) =
+        let (pty_writer, recorder_handle, child_killer, rx, residual_process_group, pty_control) =
             Self::spawn_pty_backend(&config)?;
         #[cfg(windows)]
         let (pty_writer, recorder_handle, child_killer, rx, reader_threads) =
@@ -1553,6 +1714,9 @@ impl PassthroughRecorder {
         if let Some(process_group) = residual_process_group {
             recording_session.set_residual_process_group(process_group);
         }
+        // Followers' resizes (the viewers' effective grid) reach this PTY.
+        #[cfg(not(windows))]
+        recording_session.set_pty_control(&pty_control);
 
         // Enable event fusion buffer for snapshot/session-event correlation.
         // The fusion buffer correlates snapshots with session file events via
@@ -1714,6 +1878,7 @@ impl PassthroughRecorder {
         Box<dyn portable_pty::ChildKiller + Send + Sync>,
         mpsc::UnboundedReceiver<PtyEvent>,
         Option<crate::pty_utils::ResidualPtyProcessGroup>,
+        crate::pty::PtyController,
     )> {
         // SC17: merge any MITM proxy env + trace-shim env on top of the
         // caller's baseline env before handing to portable-pty. The
@@ -1737,13 +1902,14 @@ impl PassthroughRecorder {
         info!("Command spawned in PTY");
 
         let pty_writer = recorder.take_writer();
-        let (recorder_handle, child_killer, _pty_control) = recorder.start_capture_and_get_killer();
+        let (recorder_handle, child_killer, pty_control) = recorder.start_capture_and_get_killer();
         Ok((
             pty_writer,
             recorder_handle,
             child_killer,
             rx,
             residual_process_group,
+            pty_control,
         ))
     }
 
@@ -2005,6 +2171,7 @@ impl PassthroughRecorder {
                     config.session_socket_max_frames,
                     config.session_socket_max_bytes,
                     config.follower_send_timeout_ms,
+                    (config.pty_cols, config.pty_rows),
                 )
                 .await?,
             )
@@ -2081,6 +2248,7 @@ impl PassthroughRecorder {
                     config.session_socket_max_frames,
                     config.session_socket_max_bytes,
                     config.follower_send_timeout_ms,
+                    (config.pty_cols, config.pty_rows),
                 )
                 .await?,
             )
@@ -2398,10 +2566,22 @@ impl PassthroughRecorder {
                 resize = self.resize_rx.recv(), if resize_rx_open => {
                     match resize {
                         Some((cols, rows)) => {
-                            debug!("Processing resize event: {}x{}", cols, rows);
-                            // PTY resize would be handled here if we had pty_control
-                            // For now, just log it
-                            warn!("PTY resize requested but not yet implemented");
+                            // The effective grid of the session's active viewers
+                            // (TSIZE-AREQ5): the agent gets SIGWINCH from it.
+                            match session.resize_pty(cols, rows) {
+                                Ok(true) => debug!(cols, rows, "resized the PTY"),
+                                Ok(false) => debug!(
+                                    cols,
+                                    rows,
+                                    "this session's PTY is not local; resize not applied here"
+                                ),
+                                Err(error) => warn!(
+                                    cols,
+                                    rows,
+                                    error = %format!("{error:#}"),
+                                    "could not resize the PTY"
+                                ),
+                            }
                         }
                         None => {
                             resize_rx_open = false;
@@ -3018,6 +3198,7 @@ impl PassthroughRecorder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::screen_snapshot::ScreenModel;
     use crate::{RECORDED_CHILD_DEFAULT_RUST_BACKTRACE, RECORDED_CHILD_DEFAULT_RUST_LOG};
     use std::io::Write as _;
 
@@ -3525,6 +3706,195 @@ mod tests {
         ) -> std::task::Poll<std::io::Result<()>> {
             std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
         }
+    }
+
+    /// Push one PTY output chunk as `SessionSocket::broadcast_data` does: into
+    /// the terminal model and into the retained frames.
+    fn push_output(backlog: &Mutex<SessionBacklog>, data: &[u8]) {
+        let framed = TaskManagerMessage::PtyData(data.to_vec()).to_length_prefixed_bytes();
+        let mut bg = backlog.lock().unwrap();
+        bg.record_output(data);
+        bg.push(framed, data.len());
+    }
+
+    fn follower_hub(backlog: Arc<Mutex<SessionBacklog>>) -> Arc<SessionHub> {
+        let (tx, _) = broadcast::channel(16);
+        let (inject_tx, _inject_rx) = mpsc::unbounded_channel();
+        let (resize_tx, _resize_rx) = mpsc::unbounded_channel();
+        Arc::new(SessionHub {
+            tx,
+            backlog,
+            inject_tx,
+            resize_tx,
+            send_timeout_ms: 1000,
+        })
+    }
+
+    /// Every server frame that arrives within `wait`.
+    async fn drain_frames<S>(stream: &mut S, wait: Duration) -> Vec<ServerToFollower>
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        let mut frames = Vec::new();
+        while let Ok(Ok(frame)) =
+            tokio::time::timeout(wait, ServerToFollower::read_from(stream)).await
+        {
+            frames.push(frame);
+        }
+        frames
+    }
+
+    /// A model of 80x24 fed the PTY output a follower received, as a viewer's
+    /// own screen model is.
+    fn replay(frames: &[ServerToFollower]) -> ScreenModel {
+        let mut model = ScreenModel::new(80, 24);
+        for frame in frames {
+            if let ServerToFollower::PtyData(bytes) = frame {
+                model.process(bytes);
+            }
+        }
+        model
+    }
+
+    /// A viewer that asks for the screen is sent the recorder's terminal model,
+    /// not the retained frames: the agent hid its cursor before a filler that
+    /// evicted that sequence, and the late viewer must still see it hidden.
+    #[tokio::test]
+    async fn screen_follower_is_sent_the_model_not_the_retained_frames() {
+        use tokio::io::AsyncWriteExt as _;
+        let backlog = Arc::new(Mutex::new(SessionBacklog::with_screen(2, 1 << 20, 80, 24)));
+        push_output(&backlog, b"\x1b[?25l");
+        for _ in 0..4 {
+            push_output(&backlog, b"filler line\r\n");
+        }
+        let (server, mut follower) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(serve_follower(server, follower_hub(backlog)));
+        follower
+            .write_all(&FollowerToServer::RequestScreenBacklog.to_length_prefixed_bytes())
+            .await
+            .expect("write the request");
+        let frames = drain_frames(&mut follower, Duration::from_millis(300)).await;
+        served.abort();
+        let model = replay(&frames);
+        assert!(
+            model.screen().hide_cursor(),
+            "a late screen follower must get the hidden cursor ({} frames received)",
+            frames.len()
+        );
+    }
+
+    /// A follower that asks for no screen still gets the retained frames it
+    /// always got: the floor first, then the backlog as it stands.
+    #[tokio::test]
+    async fn plain_follower_still_gets_retained_frames() {
+        let backlog = Arc::new(Mutex::new(SessionBacklog::with_screen(2, 1 << 20, 80, 24)));
+        push_output(&backlog, b"\x1b[?25l");
+        for _ in 0..4 {
+            push_output(&backlog, b"filler line\r\n");
+        }
+        let expected = backlog.lock().unwrap().snapshot();
+        let (server, mut follower) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(serve_follower(server, follower_hub(backlog)));
+        let frames = drain_frames(&mut follower, Duration::from_millis(300)).await;
+        served.abort();
+        assert!(matches!(
+            frames.first(),
+            Some(ServerToFollower::BacklogFloor { .. })
+        ));
+        let retained: Vec<Vec<u8>> = frames
+            .iter()
+            .filter(|frame| !matches!(frame, ServerToFollower::BacklogFloor { .. }))
+            .map(ServerToFollower::to_length_prefixed_bytes)
+            .collect();
+        assert_eq!(retained, expected);
+    }
+
+    /// A screen follower that falls behind the broadcast is repainted from the
+    /// model, not evicted: a viewer behind a slow terminal keeps its session.
+    #[tokio::test]
+    async fn lagging_screen_follower_is_repainted_not_evicted() {
+        use tokio::io::AsyncWriteExt as _;
+        let backlog = Arc::new(Mutex::new(SessionBacklog::with_screen(
+            1024,
+            1 << 20,
+            80,
+            24,
+        )));
+        // A broadcast of four frames, so the follower lags quickly.
+        let (tx, _) = broadcast::channel(4);
+        let (inject_tx, _inject_rx) = mpsc::unbounded_channel();
+        let (resize_tx, _resize_rx) = mpsc::unbounded_channel();
+        let hub = Arc::new(SessionHub {
+            tx: tx.clone(),
+            backlog: backlog.clone(),
+            inject_tx,
+            resize_tx,
+            send_timeout_ms: 5_000,
+        });
+        // A small pipe: the writer blocks as soon as the follower stops reading.
+        let (server, mut follower) = tokio::io::duplex(256);
+        let served = tokio::spawn(serve_follower(server, hub));
+        follower
+            .write_all(&FollowerToServer::RequestScreenBacklog.to_length_prefixed_bytes())
+            .await
+            .expect("write the request");
+        let first = drain_frames(&mut follower, Duration::from_millis(300)).await;
+        assert!(!first.is_empty(), "the follower got its snapshot");
+
+        // The follower reads nothing while fifty frames go past a broadcast of
+        // four: its subscription lags.
+        for i in 0..50 {
+            publish_follower_frame(
+                &backlog,
+                &tx,
+                &TaskManagerMessage::PtyData(format!("line-{i}\r\n").into_bytes()),
+            );
+        }
+        let mut frames = drain_frames(&mut follower, Duration::from_millis(500)).await;
+        publish_follower_frame(
+            &backlog,
+            &tx,
+            &TaskManagerMessage::PtyData(b"after-the-lag\r\n".to_vec()),
+        );
+        frames.extend(drain_frames(&mut follower, Duration::from_millis(500)).await);
+        served.abort();
+        let contents = replay(&frames).screen().contents();
+        assert!(
+            contents.contains("line-49"),
+            "the lagged follower must be repainted with the current screen:\n{contents}"
+        );
+        assert!(
+            contents.contains("after-the-lag"),
+            "the lagged follower must still receive live output:\n{contents}"
+        );
+    }
+
+    /// The snapshot carries the terminal's size as the recorder knows it now,
+    /// so a viewer that attaches after a resize paints the grid the agent has.
+    #[tokio::test]
+    async fn snapshot_follows_a_resize() {
+        use tokio::io::AsyncWriteExt as _;
+        let backlog = Arc::new(Mutex::new(SessionBacklog::with_screen(16, 1 << 20, 80, 24)));
+        push_output(&backlog, b"before\r\n");
+        backlog.lock().unwrap().record_resize(100, 30);
+        push_output(&backlog, b"after\r\n");
+        let (server, mut follower) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(serve_follower(server, follower_hub(backlog)));
+        follower
+            .write_all(&FollowerToServer::RequestScreenBacklog.to_length_prefixed_bytes())
+            .await
+            .expect("write the request");
+        let frames = drain_frames(&mut follower, Duration::from_millis(300)).await;
+        served.abort();
+        let size = frames.iter().find_map(|frame| match frame {
+            ServerToFollower::Resize { cols, rows } => Some((*cols, *rows)),
+            _ => None,
+        });
+        assert_eq!(
+            size,
+            Some((100, 30)),
+            "the snapshot must start with the resize"
+        );
     }
 
     /// EOF on the follower's input keeps live output streaming. Cancelling and
@@ -4843,6 +5213,7 @@ mod tests {
             config.session_socket_max_frames,
             config.session_socket_max_bytes,
             config.follower_send_timeout_ms,
+            (config.pty_cols, config.pty_rows),
         )
         .await
         .expect("Failed to start session socket");

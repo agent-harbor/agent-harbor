@@ -14,6 +14,7 @@
  * `specs/Click-To-Open-File.md`).
  */
 
+import { Present } from '../common/Present';
 import { For, Show, createSignal, type JSX } from 'solid-js';
 
 import type { LinkSpan, LinkTarget } from '../../lib/hit-test.js';
@@ -148,7 +149,7 @@ export function LinkifiedText(props: LinkifiedTextProps): JSX.Element {
     <span class={props.class} data-testid="linkified-text">
       <For each={segments()}>
         {segment => (
-          <Show when={segment.span} fallback={<span>{segment.text}</span>}>
+          <Present when={segment.span} fallback={<span>{segment.text}</span>}>
             {span => (
               <FileLink
                 span={span()}
@@ -156,7 +157,7 @@ export function LinkifiedText(props: LinkifiedTextProps): JSX.Element {
                 {...(props.onOpenFileLink ? { onOpenFileLink: props.onOpenFileLink } : {})}
               />
             )}
-          </Show>
+          </Present>
         )}
       </For>
     </span>

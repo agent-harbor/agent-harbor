@@ -594,7 +594,10 @@ describe('SessionCard ViewModel Tests', () => {
           session: createTestSession({ prompt: '' }),
         }),
       );
-      expect(vm.truncatedPrompt).toBe('');
+      // A session whose prompt the server does not know is titled by its
+      // agent (and host, when it names one): specs/WebUI-PRD.md, "Sessions
+      // beside tasks".
+      expect(vm.truncatedPrompt).toBe('claude-code session');
       expect(vm.prompt).toBe('');
     });
 
@@ -606,9 +609,9 @@ describe('SessionCard ViewModel Tests', () => {
         }),
       );
       expect(vm.prompt).toBe('');
-      expect(vm.truncatedPrompt).toBe('');
+      expect(vm.truncatedPrompt).toBe('claude-code session');
       expect(vm.viewProps.prompt).toBe('');
-      expect(vm.viewProps.truncatedPrompt).toBe('');
+      expect(vm.viewProps.truncatedPrompt).toBe('claude-code session');
     });
 
     // Note: Status display mapping (status → icons/colors) is now a View-layer
@@ -665,7 +668,41 @@ describe('SessionCard ViewModel Tests', () => {
       const local = new SessionCardVM(
         createTestConfig({ session: createTestSession({ prompt: '' }) }),
       );
-      expect(local.truncatedPrompt).toBe('');
+      expect(local.truncatedPrompt).toBe('claude-code session');
+    });
+  });
+
+  // Live Upgrades: the session list shows what `ah session list` prints in
+  // its UPGRADE column, and `reconnecting`.
+  describe('Upgrade state', () => {
+    it('carries the upgrade state of a running session to the view', () => {
+      const vm = new SessionCardVM(
+        createTestConfig({
+          session: createTestSession({
+            agent: { type: 'claude-code', version: '2.1.312' },
+            agent_upgrade_pending: true,
+            reconnecting: true,
+          }),
+        }),
+      );
+      expect(vm.viewProps.upgradeState).toEqual({
+        reconnecting: true,
+        upgrade: { kind: 'agent-pending', label: 'pending agent 2.1.312→?' },
+      });
+    });
+
+    it('follows the live status, not the one the session was listed with', () => {
+      const vm = new SessionCardVM(
+        createTestConfig({
+          session: createTestSession({ status: 'running', runner_behind: true }),
+          sessionStatus: 'completed',
+        }),
+      );
+      expect(vm.viewProps.upgradeState).toBeNull();
+    });
+
+    it('has none for a session with no mark', () => {
+      expect(new SessionCardVM(createTestConfig()).viewProps.upgradeState).toBeNull();
     });
   });
 });

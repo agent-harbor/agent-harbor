@@ -8,8 +8,12 @@
 //! - `GET /api/v1/search/sessions?q=&limit=&agent=&stream=`: the sessions of
 //!   the caller's tenant whose recording matches `q`, ranked
 //!   (`ah_local_db::chat_history::session_index`, "Ranking"), as the
-//!   `agent_harbor` hits of the §5 schema. An imported session's hit carries
-//!   `imported: true` and its origin. With `stream=true` the hits arrive as
+//!   `agent_harbor` hits of the §5 schema. A hit carries the session's
+//!   provenance where it has one (an imported session's origin host, native
+//!   id and path), and `has_filesystem_snapshots` from the session's own
+//!   snapshot state (`ah_local_db::SessionStore::ids_with_filesystem_snapshots`),
+//!   never from how the session was created. With `stream=true` the hits
+//!   arrive as
 //!   the §3.1 stream: Server-Sent Events when the client accepts
 //!   `text/event-stream`, newline-delimited JSON otherwise.
 //! - `GET /api/v1/sessions/{id}/excerpt?around=&context=&max=`: the turns of
@@ -23,16 +27,18 @@
 //! caller may address (its tenant and, on a team-scoped server, its team), so
 //! no tenant finds another tenant's sessions.
 //!
-//! On a single-user server both routes are data endpoints of the
-//! `session-history` source (`crate::data_auth::data_endpoint_sources`,
+//! Both routes are data endpoints of the `session-history` source
+//! (`crate::data_auth::data_endpoint_sources`,
 //! `specs/Sensitive-Data-Sources.md` § "Daemon authentication as implemented
-//! (SDS5)"): the data-auth layer admits only a session capability token that
-//! lists the source, a UI credential or a validated REST credential, and
-//! every read is charged to the principal's read budget, masked and audited
-//! here (`crate::data_access`, SDS6), as the chat-history reads are. A
-//! multi-tenant server keeps its tenant authentication and scoping, with no
-//! per-principal budget, masking or audit, since its `RestCredential`
-//! principal is shared by every tenant.
+//! (SDS5)"), and every read is charged to the principal's read budget, masked
+//! and audited here (`crate::data_access`, SDS6), as the chat-history reads
+//! are. On a single-user server the data-auth layer admits only a session
+//! capability token that lists the source, a UI credential or a validated
+//! REST credential. A multi-tenant server keeps its tenant authentication and
+//! scoping; its REST caller is charged per (organization, user), always
+//! masked (it has no step-up), and audited in its organization's chain
+//! (Fleet-Session-Archive FSA11; SDS § "Read budgets on a multi-tenant
+//! server").
 //!
 //! Executors are not asked yet: the federated fan-out of §3.3 item 2 is
 //! planned, and a streamed search reports the server as its only node.
@@ -62,6 +68,7 @@ use crate::data_access::{ContentRead, ReadKind, ReadRequest, budget::Charge, mas
 use crate::data_auth::{DataPrincipal, SESSION_SEARCH_PATH, data_endpoint_sources};
 use crate::error::{ServerError, ServerResult};
 use crate::handlers::chat_history::response_bytes;
+use crate::middleware::tenant::AuthenticatedTenantPrincipal;
 use crate::session_index::{self, CATCH_UP_BUDGET, indexes_rowless_recordings};
 use crate::state::AppState;
 
@@ -111,11 +118,16 @@ fn validated_query(raw: Option<&str>, name: &str) -> ServerResult<String> {
     Ok(query.to_string())
 }
 
-/// Begin the SDS6 content read of a session search route on a single-user
-/// server: the principal's budget is checked (and a human's step-up policy
-/// applied) before any content is read, as for the chat-history reads.
-/// `None` on a multi-tenant server, which authenticates and scopes by tenant
-/// and has no per-principal read budget (module docs).
+/// Begin the SDS6 content read of a session search route: the principal's
+/// budget is checked (and a human's step-up policy applied) before any
+/// content is read, as for the chat-history reads.
+///
+/// On a multi-tenant server the data-auth layer's `RestCredential` is first
+/// attributed to the request's organization and the user the tenant
+/// middleware authenticated (`caller`), so the read is charged to that
+/// (organization, user)'s ledger and recorded under that user's pseudonym in
+/// the organization's chain; it is always masked, since a REST caller is not
+/// a human UI and hosted has no step-up.
 ///
 /// # Errors
 ///
@@ -125,12 +137,14 @@ async fn begin_session_history_read<'a>(
     state: &'a AppState,
     org_id: &str,
     principal: Option<&DataPrincipal>,
+    caller: Option<&AuthenticatedTenantPrincipal>,
     kind: ReadKind,
     resource: &str,
-) -> ServerResult<Option<ContentRead<'a>>> {
-    if matches!(state.config.deployment_mode, DeploymentMode::MultiTenant) {
-        return Ok(None);
-    }
+) -> ServerResult<ContentRead<'a>> {
+    let attributed = matches!(state.config.deployment_mode, DeploymentMode::MultiTenant)
+        .then(|| principal.cloned().map(|p| p.attributed_to_tenant(org_id, caller)))
+        .flatten();
+    let principal = attributed.as_ref().or(principal);
     let sources =
         data_endpoint_sources(&axum::http::Method::GET, SESSION_SEARCH_PATH).unwrap_or_default();
     state
@@ -147,7 +161,6 @@ async fn begin_session_history_read<'a>(
             },
         )
         .await
-        .map(Some)
 }
 
 /// Mask the content fields of a search hit: the title, the snippet and the
@@ -188,6 +201,7 @@ pub async fn search_sessions(
     Extension(team): Extension<TeamContext>,
     State(state): State<AppState>,
     principal: Option<Extension<DataPrincipal>>,
+    caller: Option<Extension<AuthenticatedTenantPrincipal>>,
     headers: HeaderMap,
     Query(params): Query<SessionSearchParams>,
 ) -> ServerResult<Response> {
@@ -202,6 +216,7 @@ pub async fn search_sessions(
         &state,
         &org_id,
         principal.as_ref().map(|Extension(principal)| principal),
+        caller.as_ref().map(|Extension(caller)| caller),
         ReadKind::List,
         "search/sessions",
     )
@@ -227,28 +242,39 @@ pub async fn search_sessions(
     tx.commit().await.map_err(ah_local_db::Error::from)?;
 
     let addressable = addressable_sessions(&state, &team, &org_id, &found.hits).await?;
-    let mut hits: Vec<SessionSearchHit> = found
+    let ranked: Vec<SessionIndexHit> = found
         .hits
         .into_iter()
         .filter(|hit| addressable.contains(&hit.session_id))
         .take(limit)
-        .map(hit_of)
         .collect();
-    if let Some(read) = read {
-        let mut masked = 0usize;
-        if read.masks() {
-            for hit in &mut hits {
-                mask_hit(hit, &mut masked);
-            }
+    let ranked_ids: Vec<String> = ranked.iter().map(|hit| hit.session_id.clone()).collect();
+    let with_snapshots = ah_local_db::SessionStore::for_database(&state.db, &tenant)
+        .ids_with_filesystem_snapshots(&ranked_ids)
+        .await
+        .map_err(|error| {
+            ServerError::Internal(format!("reading the sessions' snapshot state: {error}"))
+        })?;
+    let mut hits: Vec<SessionSearchHit> = ranked
+        .into_iter()
+        .map(|hit| {
+            let has_snapshots = with_snapshots.contains(&hit.session_id);
+            hit_of(hit, has_snapshots)
+        })
+        .collect();
+    let mut masked = 0usize;
+    if read.masks() {
+        for hit in &mut hits {
+            mask_hit(hit, &mut masked);
         }
-        let items: Vec<String> = hits.iter().map(hit_session_id).collect();
-        let charge = Charge {
-            sessions: 0,
-            snippets: items.len() as u64,
-            bytes: response_bytes(&hits)?,
-        };
-        read.commit(charge, items, masked).await?;
     }
+    let items: Vec<String> = hits.iter().map(hit_session_id).collect();
+    let charge = Charge {
+        sessions: 0,
+        snippets: items.len() as u64,
+        bytes: response_bytes(&hits)?,
+    };
+    read.commit(charge, items, masked).await?;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if params.stream.unwrap_or(false) {
         return Ok(stream_response(
@@ -308,10 +334,11 @@ async fn addressable_sessions(
     Ok(visible)
 }
 
-/// The §5 `agent_harbor` hit of one ranked session.
-fn hit_of(hit: SessionIndexHit) -> SessionSearchHit {
+/// The §5 `agent_harbor` hit of one ranked session; `has_filesystem_snapshots`
+/// is the session's own snapshot state. The provenance fields are whatever
+/// the session's entry states (an imported session's), absent otherwise.
+fn hit_of(hit: SessionIndexHit, has_filesystem_snapshots: bool) -> SessionSearchHit {
     let metadata = hit.metadata;
-    let imported = metadata.imported;
     SessionSearchHit::AgentHarbor(Box::new(AgentHarborSessionHit {
         session_id: hit.session_id,
         task_id: None,
@@ -326,11 +353,10 @@ fn hit_of(hit: SessionIndexHit) -> SessionSearchHit {
         updated_at: session_index::parse_time(&metadata.updated_at),
         matched_snippet: hit.snippet,
         score: hit.score,
-        has_filesystem_snapshots: !imported,
-        imported,
-        native_session_id: metadata.native_session_id.filter(|_| imported),
-        native_file_path: metadata.native_path.filter(|_| imported),
-        node_hostname: metadata.origin_host.filter(|_| imported),
+        has_filesystem_snapshots,
+        native_session_id: metadata.native_session_id,
+        native_file_path: metadata.native_path,
+        node_hostname: metadata.origin_host,
         working_directory: metadata.working_directory,
         matched_in: hit.matched_kind.map(kind_name),
         pull_requests: metadata.pull_requests,
@@ -415,13 +441,14 @@ fn to_json(value: &impl Serialize) -> String {
 
 /// `GET /api/v1/sessions/{id}/excerpt`.
 ///
-/// On a single-user server an excerpt is charged as one transcript read:
-/// repeated excerpts with different `around` text would otherwise read a
-/// whole session without touching the transcript budget.
+/// An excerpt is charged as one transcript read: repeated excerpts with
+/// different `around` text would otherwise read a whole session without
+/// touching the transcript budget.
 pub async fn session_excerpt(
     Extension(tenant): Extension<TenantContext>,
     State(state): State<AppState>,
     principal: Option<Extension<DataPrincipal>>,
+    caller: Option<Extension<AuthenticatedTenantPrincipal>>,
     Path(session_id): Path<String>,
     Query(params): Query<SessionExcerptParams>,
 ) -> ServerResult<Json<SessionExcerptResponse>> {
@@ -434,6 +461,7 @@ pub async fn session_excerpt(
         &state,
         &org_id,
         principal.as_ref().map(|Extension(principal)| principal),
+        caller.as_ref().map(|Extension(caller)| caller),
         ReadKind::Transcript,
         &resource,
     )
@@ -458,18 +486,16 @@ pub async fn session_excerpt(
     let mut excerpt = excerpt_of(&state, &store, &org_id, &session_id, &query, context, max)
         .await?
         .ok_or_else(|| ServerError::SessionNotFound(session_id.clone()))?;
-    if let Some(read) = read {
-        let mut masked = 0usize;
-        if read.masks() {
-            mask_excerpt(&mut excerpt, &mut masked);
-        }
-        let charge = Charge {
-            sessions: 1,
-            snippets: 0,
-            bytes: response_bytes(&excerpt)?,
-        };
-        read.commit(charge, vec![excerpt.session_id.clone()], masked).await?;
+    let mut masked = 0usize;
+    if read.masks() {
+        mask_excerpt(&mut excerpt, &mut masked);
     }
+    let charge = Charge {
+        sessions: 1,
+        snippets: 0,
+        bytes: response_bytes(&excerpt)?,
+    };
+    read.commit(charge, vec![excerpt.session_id.clone()], masked).await?;
     Ok(Json(excerpt))
 }
 

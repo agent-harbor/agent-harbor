@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-10-23
-  :observed_in: agent-harbor v0.6.16 release run 39737446693 (tag fa112aba76b); release.yml at e500fafa82d
+  :observed_in: agent-harbor v0.6.16 release run 39737446693 (tag fa112aba76b); release.yml at e500fafa82d; dry run 42074316354 attempts 1 and 2 @ 7ee08caec2
   :area: .github/workflows/release.yml (verify-linux-packages, "Download Linux artifacts")
   :END:
 
@@ -41,3 +41,102 @@
     slowest pool.
   - Consider making =publish= wait for this job, as it already waits for
     =verify-electron-linux= through =build-and-upload-repos=.
+
+* 2026-11-07: recurrence in dry run 42074316354, every check passing
+
+  Observed in agent-harbor =release.yml= =workflow_dispatch= dry run
+  42074316354 (agents @ 7ee08caec2, whose =verify-linux-packages= job is
+  unchanged: =timeout-minutes: 60=, one =actions/download-artifact@v4= of
+  =linux-packages=). Read from the jobs API, the check-run annotations and the
+  job log on 2026-11-07.
+
+  - Job 127746367263 (runner garm-g1hhkmsrw1h4) started at 06:17:06Z.
+    "Download Linux artifacts" ran from 06:18:40Z to 07:16:24Z, 57 minutes,
+    for the =linux-packages= artifact of 11,595,906,770 bytes (the AppImage
+    alone is 3,188,734,792 bytes), about 3.4 MB/s.
+  - The three checks then ran and passed in 71 s (07:16:25Z to 07:17:36Z):
+    "Verify .deb package (Ubuntu 24.04)", "Verify .rpm package (Fedora 40)"
+    and "Verify AppImage (Ubuntu 24.04)" (=ah --version= and the embedded
+    WebUI served at =/=).
+  - The job nevertheless concluded =cancelled= at 07:17:40Z with "The job has
+    exceeded the maximum execution time of 1h0m0s". Every step, "Complete
+    job" included, is reported =success=; the timeout appears only in the
+    job's conclusion and annotation.
+
+  This time the checks finished just as the limit was reached, so the
+  outcome is a false failure rather than skipped checks; a slightly slower
+  download would have cut them off, as in the v0.6.16 rerun. Three
+  observations, three outcomes (truncated download, cut-off check, false
+  failure), all from the same cause.
+
+  The expectation is grounded in specs/Packaging.md § "WebUI embedding and
+  verification (all =ah=-bearing channels)", Verification contract: the
+  distro install verifiers (=scripts/verify-{deb,rpm}-install.sh=) and the
+  AppImage check are part of the release pipeline's post-build verification,
+  so the job that runs them must be able to finish on the release runners.
+  The spec does not set a time budget; the job's own work is about 3 minutes
+  (checkout, the three checks), and the rest is artifact transfer that
+  varies by runner, the same reason =build-and-upload-repos= was raised from
+  60 to 120 minutes in 1d18b77ee25.
+
+* 2026-11-08: attempt 2 of 42074316354 truncated the download and reported success
+
+  Observed in attempt 2 of the same dry run (agents @ 7ee08caec2), job
+  128405429624 on runner gpu-server-002-agent-harbor-002. Read from the jobs
+  API and the job log on 2026-11-08.
+
+  - "Download Linux artifacts" (=actions/download-artifact@v4=) announced the
+    whole artifact and then ran for 10.5 minutes:
+
+    #+begin_src text
+    12:36:30Z - linux-packages (ID: 13481962708, Size: 11595906770, Expected Digest: sha256:890307a15c7ffd4742f2bbc794d66480ebbc7a75db3083ee0b4f4e4962ebb9af)
+    12:36:30Z Starting download of artifact to: .../agent-harbor/dist
+    #+end_src
+
+    It printed no "Artifact download completed successfully." line (attempt
+    1 printed one at 07:16:24Z) and the step concluded =success= at
+    12:47:01Z.
+  - "List artifacts" then showed one file, still at the 0600 mode of a file
+    being written:
+
+    #+begin_src text
+    total 959104
+    -rw-------  1 github-runner-agent-harbor-002 github-runners 986732529 Nov  7 14:46 agent-harbor-1.0-1.x86_64.rpm
+    #+end_src
+
+    In attempt 1 that same file is 3,258,172,401 bytes, so the download
+    stopped partway through it. Attempt 1's listing holds 13 files: besides
+    that rpm, a 2,201,631,676-byte =agent-harbor_1.0_amd64.deb= and the
+    3,188,734,792-byte AppImage.
+  - "Find package files" failed: "Error: agent-harbor-fs .deb package not
+    found in dist/". The three container checks were skipped.
+
+  This is a fourth outcome of the same cause, and the worst one: the
+  download step itself passed with about 8.5% of the artifact on disk. The
+  job failed only because the file it happened to be writing was not one of
+  the three it verifies; had the truncation fallen after the three small
+  =agent-harbor-fs= packages and the AppImage, the checks would have run
+  against whatever reached =dist/=, and a truncated file the checks did not
+  open would have gone unnoticed (inferred from the step order, not
+  observed).
+
+  *Expected, in addition to the above.* A download that does not deliver the
+  whole artifact fails "Download Linux artifacts" itself, instead of
+  reporting success. specs/Packaging.md § "WebUI embedding and verification
+  (all =ah=-bearing channels)", Verification contract, makes the distro
+  install verifiers part of the release's post-build proof; a step that can
+  pass with a partial artifact lets that proof run on, or skip, files the
+  release did not build. The spec says nothing about artifact transfer, so
+  the mechanism is not specified. Proposed: compare the files in =dist/=
+  against the artifact's size or the "Expected Digest" the action prints,
+  or download a small artifact that holds only the three verified files (the
+  first suggested direction above), which also removes the timeout.
+
+  The publish job still does not need =verify-linux-packages=, so neither
+  outcome blocks a release: =build-and-upload-repos=, which publish does
+  need, downloads the same artifact under the 120-minute limit set for the
+  v0.6.8 run 38148718163.
+
+  *Decision, 2026-11-08 (operator, Zahary Karadjov):* "File issue, no change
+  now". v0.6.17 is tagged with this job unchanged (=timeout-minutes: 60=, one
+  download of the whole artifact).

@@ -202,6 +202,17 @@ impl LaunchFixture {
         self.launch_from(log, role, &repo, &[])
     }
 
+    /// [`Self::launch`] with `extra` environment variables set.
+    fn launch_with_env(
+        &self,
+        log: &mut TestLog,
+        role: &str,
+        extra: &[(&str, &str)],
+    ) -> (bool, String) {
+        let repo = self.repo.clone();
+        self.launch_in(log, role, &repo, &[], extra)
+    }
+
     /// [`Self::launch`] with `--cwd <cwd>` (and the process started there)
     /// and `extra` flags appended.
     fn launch_from(
@@ -210,6 +221,18 @@ impl LaunchFixture {
         role: &str,
         cwd: &Path,
         extra: &[&str],
+    ) -> (bool, String) {
+        self.launch_in(log, role, cwd, extra, &[])
+    }
+
+    /// [`Self::launch_from`] with `env` environment variables also set.
+    fn launch_in(
+        &self,
+        log: &mut TestLog,
+        role: &str,
+        cwd: &Path,
+        extra: &[&str],
+        env: &[(&str, &str)],
     ) -> (bool, String) {
         let repo = cwd.to_string_lossy().to_string();
         let mut args = vec![
@@ -246,6 +269,7 @@ impl LaunchFixture {
         for key in git {
             command.env_remove(key);
         }
+        command.envs(env.iter().copied());
         let output = command.output().expect("run the ah binary");
         let stdout = String::from_utf8_lossy(&output.stdout).to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).to_string();
@@ -289,11 +313,15 @@ fn set_executable(path: &Path) {
 // ---------------------------------------------------------------------------
 
 /// Golden files of the assembled full and lite prompts for each built-in role
-/// and two representative Extension sets: none, and the two fixture practices
-/// (a file-form practice with base, role and task fragments, an interpolated
-/// option and a role- and tier-limited fragment; and a prompt-program practice
-/// filling the `build-tool` slot). Any drift in a base prompt, a role prompt, a
-/// fragment or the assembly rule shows as a golden diff in review.
+/// and three representative Extension sets: none (the base and role prompts
+/// alone); the built-in Extensions that are enabled by default (what a user
+/// who configures nothing receives: the base prompt, the
+/// `spec-driven-development` practice EP3 moved the spec-driven guidance into,
+/// and the role prompt); and the two fixture practices (a file-form practice
+/// with base, role and task fragments, an interpolated option and a role- and
+/// tier-limited fragment; and a prompt-program practice filling the
+/// `build-tool` slot). Any drift in a base prompt, a role prompt, a fragment or
+/// the assembly rule shows as a golden diff in review.
 ///
 /// Anti-vacuity: the cell first proves the two sets assemble differently and
 /// that the fixtures' markers land where their targets say, so a golden file
@@ -316,7 +344,30 @@ fn e2e_practices_prompt_golden_per_combination() {
         ),
         load(&fixtures.join("computed-guidance"), &[]),
     ];
-    let sets: [(&str, &[AssemblyExtension]); 2] = [("none", &[]), ("practices", &practices)];
+    let temp = tempfile::tempdir().expect("tempdir");
+    let catalog = ah_extensions::builtin::BuiltinCatalog::discover(&ah_lib)
+        .with_cache_root(temp.path().join("builtin-cache"));
+    let defaults: Vec<AssemblyExtension> = catalog
+        .entries()
+        .filter(|entry| entry.manifest.declared_default_enabled())
+        .map(|entry| {
+            let dir = catalog
+                .materialized_dir(&entry.manifest.name)
+                .expect("materialize")
+                .expect("a directory");
+            AssemblyExtension::load(&dir, BTreeMap::new(), "built-in").expect("load")
+        })
+        .collect();
+    assert_eq!(
+        defaults.iter().map(AssemblyExtension::name).collect::<Vec<_>>(),
+        vec!["spec-driven-development"],
+        "the built-ins enabled by default"
+    );
+    let sets: [(&str, &[AssemblyExtension]); 3] = [
+        ("none", &[]),
+        ("default", &defaults),
+        ("practices", &practices),
+    ];
     let update = std::env::var_os("AH_UPDATE_GOLDEN").is_some();
     let mut mismatches = Vec::new();
     let mut compared = 0;
@@ -351,6 +402,11 @@ fn e2e_practices_prompt_golden_per_combination() {
                 } else {
                     assert!(snapshot.task_text.is_empty());
                     assert!(!snapshot.system_text.contains("EP2-FIXTURE"));
+                    assert_eq!(
+                        snapshot.system_text.contains("the `spec-driven-development` practice"),
+                        set == "default",
+                        "{set}/{role}/{tier}: only the default set carries the default practice"
+                    );
                 }
                 let rendered = format!(
                     "<!-- golden: role={role} tier={tier} set={set} delivery={} \
@@ -387,7 +443,7 @@ fn e2e_practices_prompt_golden_per_combination() {
             }
         }
     }
-    assert_eq!(compared, 2 * BUILT_IN_ROLES.len() * TIERS.len());
+    assert_eq!(compared, sets.len() * BUILT_IN_ROLES.len() * TIERS.len());
     assert!(
         mismatches.is_empty(),
         "assembled prompts drifted from their golden files (rerun with AH_UPDATE_GOLDEN=1 \
@@ -632,7 +688,25 @@ fn e2e_practices_base_prompt_mandatory() {
                 .materialized_dir(&entry.manifest.name)
                 .expect("materialize")
                 .expect("a directory");
-            AssemblyExtension::load(&dir, BTreeMap::new(), "built-in").expect("load")
+            // A required option without a default (`agents-branch-workflow`'s
+            // `repository-class`) needs a value to assemble; take its first
+            // allowed value.
+            let options: BTreeMap<String, String> = entry
+                .manifest
+                .options
+                .iter()
+                .filter(|option| option.required && option.default.is_none())
+                .map(|option| {
+                    let value = option.enum_values.first().cloned().unwrap_or_else(|| {
+                        panic!(
+                            "{}: required option {} has no enum",
+                            entry.manifest.name, option.key
+                        )
+                    });
+                    (option.key.clone(), value)
+                })
+                .collect();
+            AssemblyExtension::load(&dir, options, "built-in").expect("load")
         })
         .collect();
     assert!(
@@ -812,7 +886,10 @@ fn e2e_role_prompt_resolves_from_the_repository_of_a_subdirectory_launch() {
 /// each fail assembly before launch, through the real `ah` binary over an
 /// Extension store and scoped TOML, each naming what failed. A control launch
 /// with the same Extensions intact passes assembly. A fragment naming an admin
-/// `ah-db://` virtual file, which a local launch cannot read, refuses too.
+/// `ah-db://` virtual file refuses when no local database holds the file and
+/// when the launch is configured to use a remote server (whose files a local
+/// launch cannot read), and passes assembly once the local deployment's
+/// database holds it.
 ///
 /// @tag ah-cli
 /// @tag enabled-practices
@@ -915,10 +992,11 @@ fn e2e_practices_prompt_assembly_refuses_missing_assets() {
         "the option resolved: {stderr}"
     );
 
-    // An admin `ah-db://` virtual-file fragment: only the server, which holds
-    // the organization's virtual files, can read it, so a local launch refuses
-    // naming the route that resolves it rather than dropping the fragment.
-    // (Its server-side resolution is a cell of
+    // An admin `ah-db://` virtual-file fragment. A local launch with no server
+    // configured reads it from this machine's database (the local deployment's,
+    // tenant zero); one configured to use a remote server cannot read that
+    // server's files and refuses naming the route that resolves them. (The
+    // server-side resolution and the delivered text are cells of
     // `tests/e2e-tests/loop-modes/tests/enabled_practices_ep2.rs`.)
     let virtual_file = LaunchFixture::new();
     let dir = virtual_file.store().join("org-guidance");
@@ -931,8 +1009,55 @@ fn e2e_practices_prompt_assembly_refuses_missing_assets() {
     )
     .expect("manifest");
     virtual_file.write_user("[extensions.org-guidance]\nenabled = true\n");
+    // No local database holds the file: a missing virtual file refuses.
     let (ok, stderr) = virtual_file.launch(&mut log, "reviewer");
-    assert!(!ok, "an ah-db:// fragment refuses a local launch");
+    assert!(!ok, "a missing virtual file refuses a local launch");
+    assert!(
+        stderr.contains("ah-db://$org/prompts/guidance.md") && stderr.contains("does not exist"),
+        "names the missing virtual file: {stderr}"
+    );
+    assert!(
+        !stderr.contains(PAST_ASSEMBLY),
+        "refused before launch: {stderr}"
+    );
+    // The local deployment's database holds it: assembly reads it.
+    tokio::runtime::Runtime::new().expect("a runtime").block_on(async {
+        let db = ah_local_db::Database::open_sqlite_path(
+            &virtual_file.home.join("daemon.sqlite"),
+            &Default::default(),
+        )
+        .await
+        .expect("create the local database");
+        ah_local_db::ConfigFilesStore::new(db.pool())
+            .upsert_file(
+                ah_local_db::DEFAULT_TENANT_ID,
+                &ah_local_db::NewConfigFile {
+                    scope: ah_local_db::FileScope::Org,
+                    scope_key: String::new(),
+                    name: "prompts/guidance.md".to_string(),
+                    content: "## Org guidance\n\nCite the org policy.\n".to_string(),
+                    content_type: None,
+                    updated_by: Some("admin".to_string()),
+                },
+            )
+            .await
+            .expect("write the org virtual file");
+    });
+    let (ok, stderr) = virtual_file.launch(&mut log, "reviewer");
+    assert!(
+        !ok && stderr.contains(PAST_ASSEMBLY),
+        "the local virtual file was read and assembled: {stderr}"
+    );
+    // A launch configured to use a remote server cannot read its files.
+    let (ok, stderr) = virtual_file.launch_with_env(
+        &mut log,
+        "reviewer",
+        &[("AH_REMOTE_SERVER", "http://127.0.0.1:9")],
+    );
+    assert!(
+        !ok,
+        "a remote server's ah-db:// fragment refuses a local launch"
+    );
     assert!(
         stderr.contains("ah-db://$org/prompts/guidance.md") && stderr.contains("--server"),
         "names the virtual file and the route that resolves it: {stderr}"

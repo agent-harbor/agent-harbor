@@ -74,6 +74,7 @@
 * Related
 
   - Account-Limits-Dashboard AL47 (the home screen's "Portal pages" menu):
-    =milestones/2026-10-21-Account-Limits-Dashboard.milestones.org=.
+    =milestones/2026-11-04-Account-Limits-Dashboard-Hub-and-Later.milestones.org=.
   - Portal layout ownership: this is portal-wide navigation, outside the
-    account-limits campaign; AL47 flags the same remit question.
+    account-limits campaign; AL47 flagged the same remit question, and the
+    operator kept AL47 in the account-limits campaign on 2026-11-04.

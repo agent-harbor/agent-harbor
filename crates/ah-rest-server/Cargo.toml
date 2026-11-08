@@ -112,6 +112,8 @@ ah-fs-snapshots-daemon = { workspace = true }
 ah-fs-snapshots-traits = { workspace = true }
 # SDS9: the history adapters the daemon runs (`history_sync`).
 ah-history-adapters = { workspace = true }
+# The next-item selector that orders `GET /api/v1/inbox`.
+ah-inbox = { workspace = true }
 ah-ipc = { workspace = true }
 # Base and role prompts resolve through the ah-lib chain; prompt programs run
 # under the workflow-command contract (EP2).
@@ -135,7 +137,11 @@ config-core = { workspace = true }
 
 # Database
 ah-auth = { path = "../../platform/crates/ah-auth" }
+ah-badge-attribution = { workspace = true }
 ah-device-id = { workspace = true }
+# The LLM traffic visualizer's model behind `/sessions/{id}/llm-traffic`
+# (`specs/LLM-Traffic-Visualizer.md`).
+ah-llm-traffic = { workspace = true, features = ["utoipa"] }
 ah-local-db = { workspace = true }
 ah-logging = { workspace = true }
 # Manager-Decision-Making M1: the delivery layer that carries out a Manager
@@ -149,6 +155,7 @@ ah-notification-routing = { workspace = true }
 # signed-in principal to their request-category grants + mint-authority role.
 # Consumed by the server-side `GranteeResolver` that replaces the header seam.
 ah-org-context = { workspace = true }
+ah-otel = { workspace = true }
 # Experimental Plugin Framework: relay plugin WebUI frames over the SSE/WS
 # fan-out (behind experimental.plugins). See specs/Plugin-Framework.md.
 ah-passthrough-protocol = { workspace = true }
@@ -262,6 +269,7 @@ libc = { workspace = true }
 # sha2 + x509-parser power the IID verifier and SAN parsing; time
 # is rcgen's transitive — surfaced here so we can set NotBefore/After
 # windows on minted leaf certs.
+ciborium = "0.2"
 ed25519-dalek = { version = "2.2", default-features = false, features = [
   "std",
   "rand_core",
@@ -278,6 +286,7 @@ rcgen = { workspace = true }
 rustls-pemfile = { workspace = true }
 sha2 = { workspace = true }
 time = "0.3"
+whoami = { workspace = true }
 x509-parser = { version = "0.16", features = ["verify"] }
 # Inbound message API adapter keys are wiped from memory on drop.
 zeroize = "1.6"
@@ -392,11 +401,17 @@ sqlx = { version = "0.8", default-features = false, features = [
 ] }
 
 [dev-dependencies]
+# Login-First Onboarding M3: the onboarding vault-sync tests build the managed
+# browser profile another device seals (its metadata here, its Chromium cookies
+# through browser-credentials-migration) and push it with the real sync client.
+agent-browser-profiles = { workspace = true }
 agent-client-protocol-schema = { workspace = true }
 ah-access-pointd = { workspace = true }
 # Phase E.2 integration test for the placement-info REST endpoint
 # constructs a fake adapter manifest via ah-ampa-manifest.
 ah-ampa-manifest = { workspace = true }
+# Step 2b tests: the repo's software ES256 authenticator (a real signer, no mock).
+ah-authenticator = { path = "../ah-authenticator" }
 ah-cli = { workspace = true }
 # The agent-process cancellation barrier regression test needs a real
 # contained process owner (`AgentProcessHandle::spawn_contained_command_for_test`)
@@ -428,16 +443,20 @@ ah-migrate = { path = "../ah-migrate" }
 # handlers run (the rest-server can't impersonate a second tenant via
 # HTTP in single-user mode).
 ah-notification-routing = { workspace = true }
+# NI-M1: the session-state scenario files, replayed through the shipped inbox fold.
+ah-scenario-format = { workspace = true }
 ah-starting-point = { workspace = true, features = ["test-support"] }
 ah-test-paths = { workspace = true }
 # Stand-in executables the tests write and then run are written without the
 # ETXTBSY race (`write_executable`).
 ah-test-process-tree = { workspace = true }
+ah-vault-sync-client = { workspace = true }
 # Email-Channel M1: anyhow for the fixture's Result type.
 anyhow = { workspace = true }
 # M16: the task-graph tests install a stub AdmissionFunding, whose trait is
 # declared with #[async_trait] and must be implemented with the same macro.
 async-trait = { workspace = true }
+browser-credentials-migration = { workspace = true }
 # Email-Channel M1: DKIM signing in the integration test fixture
 # (the test builds a fresh signed `.eml` per scenario so the
 # Message-ID is deterministic per test).

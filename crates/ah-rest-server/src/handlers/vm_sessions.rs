@@ -1775,6 +1775,7 @@ async fn record_vm_session_state(
                     head_snapshot: None,
                     activity: Default::default(),
                     description: None,
+                    handle: None,
                     withheld: Vec::new(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{session_id}"),
@@ -3273,6 +3274,7 @@ fn execute_agent_request_for_launch(
         credential_reference: None,
         credential_projection: None,
         output_files: req.output_files.clone(),
+        prompt_snapshot: None,
     }
 }
 

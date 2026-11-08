@@ -31,6 +31,20 @@ pub enum AgentSessionUiMode {
     AgentActivity,
 }
 
+/// What the status row needs to know about a session that its event streams
+/// do not tell the viewer (`specs/Session-Viewer-Status-Bar.md`). Unknown
+/// facts keep their defaults: the default gutter, and a session that takes
+/// snapshots.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SessionStatusRowFacts {
+    /// The session's third-party agent, whose row inset the native views'
+    /// status row matches at both ends (SVSB-AREQ5).
+    pub agent_software: Option<ah_domain_types::AgentSoftware>,
+    /// Whether the session takes filesystem snapshots: the changes segment
+    /// and the recorded-changes command follow it (SVSB-AREQ1).
+    pub fs_snapshot_mode: crate::view_model::session_indicators::FsSnapshotMode,
+}
+
 /// Bundles all dependencies required to run an agent session loop.
 pub struct AgentSessionDependencies {
     pub recording_terminal_state: Rc<RefCell<TerminalState>>,
@@ -72,6 +86,9 @@ pub struct AgentSessionDependencies {
     /// view's footer switch affordance. `None` when the agent identity is
     /// unknown/generic — the affordance then falls back to "Switch to Native TUI".
     pub agent_display_name: Option<String>,
+    /// The session's agent and snapshot mode, for the status row's gutter and
+    /// its changes segment. Defaults when unknown.
+    pub status_row_facts: SessionStatusRowFacts,
     /// Live PTY-byte stream from an in-process follower (Session-Sharing M12 /
     /// `ah session view`). When present, the agent-session loop feeds each chunk
     /// into the native SessionViewer's vt100 grid (`SwitchableSession::feed_pty_bytes`)
@@ -107,6 +124,13 @@ pub struct AgentSessionDependencies {
     /// [`crate::view_model::session_viewer_model::SessionViewerViewModel::set_earliest_buffered_byte`].
     /// `None` for the leader / mock / local sessions (no follower stream).
     pub backlog_floor_rx: Option<crossbeam_channel::Receiver<u64>>,
+    /// What an in-process follower (`ah session view`) reports besides the
+    /// output on [`Self::live_pty_rx`]: the agent's terminal size, which the
+    /// native grid takes at its place in the output, and the snapshot-moment
+    /// index once it arrives (`crate::follower_updates`). `None` for every
+    /// session without such a follower.
+    pub follower_updates_rx:
+        Option<crossbeam_channel::Receiver<crate::follower_updates::FollowerUpdate>>,
     /// Live contract-`SessionEvent` stream from a joined **shared** session
     /// (`ah session join` S3). When present, the agent-session loop folds each
     /// event into the Agent Activity model via
@@ -148,12 +172,14 @@ impl Clone for AgentSessionDependencies {
             session_share_api: self.session_share_api.clone(),
             session_id: self.session_id.clone(),
             agent_display_name: self.agent_display_name.clone(),
+            status_row_facts: self.status_row_facts,
             live_pty_rx: None, // Receivers cannot be cloned, so we set to None
             keystroke_tx: self.keystroke_tx.clone(),
             recording_moment_index: self.recording_moment_index.clone(),
             recording_seek_rpc: self.recording_seek_rpc.clone(),
             earliest_buffered_byte: self.earliest_buffered_byte,
             backlog_floor_rx: None, // Receivers cannot be cloned, so we set to None
+            follower_updates_rx: None,
             live_session_event_rx: None, // Receivers cannot be cloned, so we set to None
             shared_view_banner: self.shared_view_banner.clone(),
             has_native_view: self.has_native_view,
@@ -187,12 +213,14 @@ impl AgentSessionDependencies {
             session_share_api: None,
             session_id: None,
             agent_display_name: None,
+            status_row_facts: SessionStatusRowFacts::default(),
             live_pty_rx: None,
             keystroke_tx: None,
             recording_moment_index: None,
             recording_seek_rpc: None,
             earliest_buffered_byte: 0,
             backlog_floor_rx: None,
+            follower_updates_rx: None,
             live_session_event_rx: None,
             shared_view_banner: None,
             has_native_view: true,
@@ -227,12 +255,14 @@ impl AgentSessionDependencies {
             session_share_api: None,
             session_id: None,
             agent_display_name: None,
+            status_row_facts: SessionStatusRowFacts::default(),
             live_pty_rx: None,
             keystroke_tx: None,
             recording_moment_index: None,
             recording_seek_rpc: None,
             earliest_buffered_byte: 0,
             backlog_floor_rx: None,
+            follower_updates_rx: None,
             live_session_event_rx: None,
             shared_view_banner: None,
             has_native_view: true,

@@ -1946,12 +1946,13 @@ pub struct AccessPointArgs {
     #[arg(long = "no-access-point-loop", hide = true)]
     pub no_access_point_loop: bool,
 
-    /// Idle-shutdown timer in seconds, forwarded to the unified
-    /// server's accept loop (matches `ah daemon serve --idle-timeout`).
-    /// Hidden — only the auto-daemonization spawner sets this; end
-    /// users hit the 24-hour default.
-    #[arg(long = "idle-timeout", default_value = "86400", hide = true)]
-    pub idle_timeout: u64,
+    /// Idle-shutdown timer in seconds of the per-user daemon
+    /// (`--no-access-point-loop`), overriding `daemon.idle-timeout-secs`
+    /// (matches `ah daemon serve --idle-timeout`; `0` disables idle
+    /// shutdown). Ignored by the full server, which never idles out.
+    /// Hidden — `ah acp --idle-timeout` and tests set it.
+    #[arg(long = "idle-timeout", hide = true)]
+    pub idle_timeout: Option<u64>,
 
     /// Upstream URL the daemon's ACP gateway forwards to when
     /// `--no-access-point-loop` is set (matches
@@ -1964,6 +1965,14 @@ pub struct AccessPointArgs {
     /// the auto-daemonize path or hot upgrade.
     #[arg(long = "daemon-child", hide = true)]
     pub daemon_child: bool,
+
+    /// Internal: set only by the per-user startup service (`ah server
+    /// autostart`). The run-at-startup setting (`daemon.autostart`) is read
+    /// first, and unless it is true the process exits 0 without starting a
+    /// daemon (CLI/server.md § `ah server start`). On-demand spawns and
+    /// hot-upgrade successors never pass it.
+    #[arg(long = "at-startup", hide = true)]
+    pub at_startup: bool,
 
     /// Override the PID file path (test/dev helper). When unset, the
     /// platform-specific default from `ah_server::paths` is used.
@@ -2469,7 +2478,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
-            idle_timeout_secs: self.idle_timeout,
+            idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
@@ -2589,7 +2598,7 @@ impl AccessPointArgs {
             recordings_dir: self.recordings_dir.clone(),
             remote_server: self.remote_server.clone(),
             target_tokens_per_sec,
-            idle_timeout_secs: self.idle_timeout,
+            idle_shutdown: self.idle_shutdown_policy(),
             upgrade_from: self.upgrade_from.clone(),
             svid_issuer: shared_svid_issuer,
             executor_presence: shared_executor_presence,
@@ -3290,6 +3299,31 @@ impl AccessPointArgs {
             return Ok(None);
         }
         default_token_signing_key_path().map(Some)
+    }
+
+    /// Whether this process idles out (Auto-Daemonization.md §_Activity and
+    /// idle shutdown_).
+    ///
+    /// The per-user daemon (`--no-access-point-loop`) does, after
+    /// `--idle-timeout` or `daemon.idle-timeout-secs`, with or without
+    /// `--fleet-listen` (the VM-session path adds it); a tracked executor on
+    /// its fleet listener holds it up instead. Only the full server, the fleet
+    /// access point, never idles out, and an `--idle-timeout` given to it is
+    /// reported as ignored rather than silently dropped.
+    fn idle_shutdown_policy(&self) -> crate::daemon::idle::IdleShutdownPolicy {
+        if self.no_access_point_loop {
+            return crate::daemon::idle::IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: self.idle_timeout,
+            };
+        }
+        if let Some(secs) = self.idle_timeout {
+            warn!(
+                idle_timeout_secs = secs,
+                "--idle-timeout is ignored without --no-access-point-loop: the full server \
+                 never idles out"
+            );
+        }
+        crate::daemon::idle::IdleShutdownPolicy::Never
     }
 
     async fn load_token_signing_key(
@@ -4886,6 +4920,16 @@ pub async fn handle_executor_connection(
 
     // Add executor to registry
     registry.add(executor).await;
+    // Logged only now: the gateway holds the executor's ownership claim and has
+    // answered its Hello, so a connection refused above is never reported as
+    // accepted (specs/Fleet-Observability.md § 3.4).
+    info!(
+        event = "executor_accepted",
+        executor_id = %executor_id,
+        remote = %remote_addr,
+        org_id = %authoritative_tenant_id,
+        "the gateway accepted an executor connection"
+    );
 
     // And make it placeable. Fleet assignment resolves
     // `fleet.required_hosts` against the REST host registry, so an executor
@@ -5011,6 +5055,7 @@ pub async fn handle_executor_connection(
     // M8.e: when this connection last asked its executor to re-announce its
     // features (`None`: no request is outstanding).
     let mut reannounce_requested_at: Option<Instant> = None;
+    let mut heartbeat_rejections = HeartbeatRejections::default();
     loop {
         tokio::select! {
             biased;
@@ -5176,7 +5221,9 @@ pub async fn handle_executor_connection(
                         }
                         match message {
                             Ok(ControlMessage::Heartbeat(hb)) => {
-                                if hb.validate_tenant(&authoritative_tenant_id).is_ok() {
+                                let tenant_check = hb.validate_tenant(&authoritative_tenant_id);
+                                heartbeat_rejections.observe(&executor_id, tenant_check.as_ref().err());
+                                if tenant_check.is_ok() {
                                     if let Some(exec_lock) = registry
                                         .get_in(&executor_id, &authoritative_tenant_id)
                                         .await
@@ -6762,6 +6809,53 @@ async fn send_invalid_request(
     Ok(())
 }
 
+/// The heartbeats of one executor connection that fail validation, logged as
+/// `executor_heartbeat_rejected` once per streak (specs/Fleet-Observability.md
+/// § 3.1, § 3.4): WARN for the first rejection after an accepted heartbeat (or
+/// the connection's start), DEBUG for each repeat, so an executor that keeps
+/// sending a bad heartbeat every few seconds does not flood the log.
+#[derive(Debug, Default)]
+struct HeartbeatRejections {
+    streak: u64,
+}
+
+impl HeartbeatRejections {
+    /// Record one heartbeat's validation outcome: `None` when it was accepted.
+    fn observe(
+        &mut self,
+        executor_id: &str,
+        rejection: Option<&ah_connectivity::control_messages::TenantValidationError>,
+    ) {
+        use ah_connectivity::control_messages::TenantValidationError;
+        let Some(rejection) = rejection else {
+            self.streak = 0;
+            return;
+        };
+        self.streak = self.streak.saturating_add(1);
+        // The claimed organization is not echoed: it is the peer's text, and
+        // the reason says what was wrong with it.
+        let reason = match rejection {
+            TenantValidationError::Mismatch { .. } => "tenant_mismatch",
+            TenantValidationError::Missing => "tenant_missing",
+        };
+        if self.streak == 1 {
+            warn!(
+                event = "executor_heartbeat_rejected",
+                executor_id = %executor_id,
+                reason,
+                "an executor heartbeat failed validation and was ignored (repeats are DEBUG)"
+            );
+        } else {
+            debug!(
+                event = "executor_heartbeat_rejected",
+                executor_id = %executor_id,
+                reason,
+                rejected = self.streak,
+                "an executor heartbeat failed validation again"
+            );
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7411,7 +7505,10 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            database: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -7445,7 +7542,10 @@ mod tests {
             fleet: None,
             acp_sock: None,
             task_manager_sock: None,
+            database: None,
             build: None,
+            commit: None,
+            log_file: None,
         };
         crate::daemon::write_pid_file_atomic(&pid_file, &contents).unwrap();
         let endpoint = crate::daemon::RestEndpoint {
@@ -7619,6 +7719,50 @@ mod tests {
         }
     }
 
+    /// The full server never idles out, whatever `--idle-timeout` says; the
+    /// per-user daemon (`--no-access-point-loop`, with or without a fleet
+    /// listener) takes the flag as its override, and without it reads
+    /// `daemon.idle-timeout-secs`.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn only_the_per_user_daemon_idles_out() {
+        use crate::daemon::idle::IdleShutdownPolicy;
+        let policy = |args: &[&str]| {
+            let mut argv = vec!["test"];
+            argv.extend_from_slice(args);
+            TestCli::parse_from(argv).args.idle_shutdown_policy()
+        };
+        assert_eq!(policy(&[]), IdleShutdownPolicy::Never);
+        assert_eq!(policy(&["--idle-timeout", "5"]), IdleShutdownPolicy::Never);
+        assert_eq!(
+            policy(&["--no-access-point-loop"]),
+            IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: None
+            }
+        );
+        assert_eq!(
+            policy(&["--no-access-point-loop", "--idle-timeout", "5"]),
+            IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: Some(5)
+            }
+        );
+        // The VM-session path starts the per-user daemon with a fleet
+        // listener; it is still the per-user daemon and still idles out (its
+        // tracked executors hold it instead).
+        assert_eq!(
+            policy(&[
+                "--no-access-point-loop",
+                "--fleet-listen",
+                "127.0.0.1:0",
+                "--idle-timeout",
+                "5"
+            ]),
+            IdleShutdownPolicy::PerUserDaemon {
+                timeout_override_secs: Some(5)
+            }
+        );
+    }
+
     #[test]
     #[serial_test::parallel(env)]
     fn test_parse_acp_uds_with_fleet() {
@@ -7688,9 +7832,10 @@ mod tests {
             rest_port: None,
             no_rest: true,
             no_access_point_loop: false,
-            idle_timeout: 86_400,
+            idle_timeout: None,
             remote_server: None,
             daemon_child: false,
+            at_startup: false,
             pid_file: None,
             control_sock: None,
             webui_pid_file: None,
@@ -7745,9 +7890,10 @@ mod tests {
             rest_port: None,
             no_rest: true,
             no_access_point_loop: false,
-            idle_timeout: 86_400,
+            idle_timeout: None,
             remote_server: None,
             daemon_child: false,
+            at_startup: false,
             pid_file: None,
             control_sock: None,
             webui_pid_file: None,
@@ -8559,5 +8705,80 @@ mod tests {
         for answer in [&no_key, &other_executor, &other_org, &replay] {
             assert!(!format!("{answer:?}").contains("gateway-test-token"));
         }
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_rejection_tests {
+    use super::HeartbeatRejections;
+    use ah_connectivity::control_messages::TenantValidationError;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("captured").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A streak of rejected heartbeats is one WARN `executor_heartbeat_rejected`
+    /// with its reason, then DEBUG repeats; an accepted heartbeat ends the
+    /// streak, so the next rejection warns again (Fleet-Observability.md § 3.1).
+    #[test]
+    fn rejected_heartbeats_warn_once_per_streak() {
+        let captured = Captured::default();
+        let sink = captured.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || sink.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish();
+        let mismatch = TenantValidationError::Mismatch {
+            expected: "org-a".to_string(),
+            actual: "org-b".to_string(),
+        };
+        tracing::subscriber::with_default(subscriber, || {
+            let mut rejections = HeartbeatRejections::default();
+            rejections.observe("exec-1", Some(&mismatch));
+            rejections.observe("exec-1", Some(&mismatch));
+            rejections.observe("exec-1", Some(&mismatch));
+            rejections.observe("exec-1", None);
+            rejections.observe("exec-1", Some(&TenantValidationError::Missing));
+        });
+
+        let text = String::from_utf8_lossy(&captured.0.lock().expect("captured")).into_owned();
+        let lines = |level: &str| -> Vec<String> {
+            text.lines()
+                .filter(|line| {
+                    line.contains(&format!(" {level} "))
+                        && line.contains("event=\"executor_heartbeat_rejected\"")
+                })
+                .map(str::to_string)
+                .collect()
+        };
+        let warned = lines("WARN");
+        assert_eq!(warned.len(), 2, "{text}");
+        assert!(warned[0].contains("executor_id=exec-1"), "{}", warned[0]);
+        assert!(
+            warned[0].contains("reason=\"tenant_mismatch\""),
+            "{}",
+            warned[0]
+        );
+        assert!(
+            warned[1].contains("reason=\"tenant_missing\""),
+            "{}",
+            warned[1]
+        );
+        assert_eq!(lines("DEBUG").len(), 2, "the repeats are DEBUG: {text}");
+        assert!(
+            !text.contains("org-b"),
+            "the claimed organization is not echoed: {text}"
+        );
     }
 }

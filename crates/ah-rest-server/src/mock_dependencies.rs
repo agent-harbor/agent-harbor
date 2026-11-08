@@ -349,6 +349,9 @@ impl MockServerDependencies {
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: Default::default(),
+            reconnect_window: Default::default(),
+            upgrade_marks: Default::default(),
+            inbox: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(
@@ -867,6 +870,7 @@ impl SessionStore for ScenarioSessionStore {
                     head_snapshot: None,
                     activity: Default::default(),
                     description: None,
+                    handle: None,
                     withheld: Vec::new(),
                     links: SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
@@ -2232,6 +2236,9 @@ impl RealAgentDependencies {
             workspace_events: Default::default(),
             side_effects: Default::default(),
             cache_warmth: Default::default(),
+            reconnect_window: Default::default(),
+            upgrade_marks: Default::default(),
+            inbox: Default::default(),
             voice_always_on: Arc::new(crate::state::VoiceAlwaysOnStore::new()),
             voice_calls: Arc::new(crate::state::VoiceCallStore::new()),
             manager_thinking_assistants: Arc::new(

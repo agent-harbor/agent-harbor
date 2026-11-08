@@ -22,5 +22,15 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+# The badge-attribution verification drives the real executor-side producer
+# (start..end commit attribution over a real Git repository) into the
+# derivations.
+ah-badge-attribution = { workspace = true }
 ah-command-trace-server = { workspace = true }
+# Badge M2: the cross-session deduplication verification replays real
+# sessions into the real per-user ledger (`ah_local_db::BadgeLedgerStore`) on
+# a migrated SQLite database. `ah-local-db` does not depend on this crate.
+ah-local-db = { workspace = true }
 llm-api-proxy = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }

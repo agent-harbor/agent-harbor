@@ -1210,7 +1210,7 @@ Needs a real Mac; nothing here is claimed until the operator runs it.
 
 ** GA8: ah health desktop checks and grant fix actions; ah desktop doctor deprecated (HLTH-AREQ1, HLTH-AREQ2)
 :PROPERTIES:
-:status: planned
+:status: in_progress
 :depends_on: GA7
 :requires: desktop.automation
 :complexity: medium
@@ -1251,6 +1251,43 @@ Proposed, unclaimed (recommended owner: the CLI/health owner working with the GA
   file: crates/ah-cli/tests/desktop_doctor_alias.rs
   description: Planned. Same stdout and exit status as before in both formats (the assertions of desktop_substrate_selection.rs:234-282 pass unchanged), notice on stderr only, --request-permissions reaches the same service as fix-accessibility. Kept until GA9.
   status: pending
+
+*** Implementation status (2026-11-04, uncommitted on credential-acquisition)
+
+- [X] Registry (=checks.rs=), =desktop=, =daemon=, =proxy-trust= entries; additive =issues= and =desktop_automation= keys; =--checks= and =--skip-desktop= (D3).
+- [X] Grant service seam (=grants.rs=): =DaemonGrants= (control socket, read-only, never starts), =NotApplicableGrants=, debug-only =ScriptedGrants= (=scripted_grants.rs=, =AH_TEST_HEALTH_FAKE_GRANTS=); daemon =RequestGrant= wire message and =DesktopBackend::request_grant= (ah-core, ah-server; user's own client only).
+- [X] =ah health fix-accessibility=, =fix-screen-recording= (=grant_fix.rs=), =fix-daemon= (=daemon_fix.rs=): dry-run, =--json=, =--yes=, =--no-open-settings=, idempotence, not-applicable exit 0, exit codes 0/1/2, root refusal on macOS.
+- [X] =ah desktop doctor= alias: same stdout and exit codes, notice on stderr; =--request-permissions= runs the =fix-accessibility= request.
+- [X] =cli_doc_flag_parity= for the three commands: they are documented and accepted, and the test is green. The one earlier failure, =ah session attach --launched=, is closed: the flag is documented in =CLI/session.md= (the operator's choice, not an exemption; see Test results).
+- [~] Screen Recording probe and request in =NativeMacBackend= (=daemon/desktop_input.rs=): written, NOT compiled on macOS here; verify with =cargo check -p ah-cli= on macOS.
+- [ ] =ah health fix-daemon= on macOS through launchd: NOT built (no per-user LaunchAgent exists); the restart is stop-then-start on every platform.
+- [ ] Daemon hand-over (=Daemon-Hot-Upgrades.md=) before restart: NOT built; =--yes= is required to stop a running daemon.
+- [ ] =desktop.identity-unstable= finding: NOT built (no signal for an unsigned build yet).
+- [ ] =health_daemon_grants.rs= (real daemon, FakeBackend, process-boundary test): NOT written; the daemon side is covered by =desktop_rpc_authorization.rs= (4 new GA8 tests).
+- [ ] =tests/computer-use/*= and the docs page migrated to =ah health --checks desktop --json=: NOT done.
+- [ ] Spec status markers in =CLI/repo.md=, =CLI/desktop.md=, =Computer-Use.md=: NOT flipped (still proposed).
+- [ ] Root refusal on macOS (=ah health fix-accessibility= run as root) and the no-=sudo=/=osascript=/=tccutil= spy test (planned case of =health_desktop_grants.rs=): NOT written. The Linux code path spawns none of them (checked by grep); the spy runner does not exist yet.
+- [X] =fix-daemon= on Linux and Windows is not-applicable (exit 0, no daemon touched); regression test =fix_daemon_is_not_applicable_on_linux= (operator review, 2026-11-04).
+
+Test results (2026-11-04, this worktree, after merging origin/agents 94a9a852b91; nextest through =scripts/run-test-suite.sh=, since =cargo test= is disabled in this dev shell):
+- =health_registry_json=, =health_desktop_grants=, =desktop_doctor_alias=, =cli_doc_flag_parity=: 33 of 33 pass (re-run 2026-11-04 on the GA8 commits with the =CLI/session.md= documentation of =ah session attach --launched= in place; the earlier =--launched= failure is closed). The flag was added by 03e88e29fb4 on origin/agents (=crates/ah-cli/src/session_cmd.rs=) and is now documented in =CLI/session.md=, the parity test's source of truth.
+- =ah health= and =ah desktop= lib filters (=health doctor grant desktop=): 509 of 509 pass.
+- ah-core (=desktop grant=): 13 of 13 pass. ah-server =desktop_rpc_authorization=: 35 of 35 pass. ah-server lib (=desktop=): 1 of 1 pass.
+- clippy =-D warnings= (ah-core, ah-server, ah-cli, all targets): clean. =cargo fmt --check=: clean.
+- Red check for =fix_daemon_is_not_applicable_on_linux= (operator review): with the applicability block removed it fails (exit 1 where 0 is required); with it in place it passes.
+- Mutation check: disabling the already-granted early return fails =granted_grant_is_idempotent_and_makes_no_request= (restored afterwards).
+- Red baseline on the unchanged binary: 28 of 29 new tests fail (one passes by coincidence: =checks_rejects_an_unknown_check_id=, which clap already answers with exit 2).
+
+Pending operator decisions (recorded, not blocking; the spec's current wording is implemented):
+- =ah desktop doctor= on macOS (D2 "keeps printing exactly its present output"): the alias now prints the daemon-held grant report, so the macOS accessibility details text changed and Screen Recording is probed (it was a fixed "available-but-unverified" row). Options: (a) keep the new report on macOS and record the change as the intended GA8 outcome, the same report as =ah health=; or (b) keep the old macOS-local output in the alias until GA9 and feed =ah health= the daemon report, accepting two reports during the alias period. Not changed silently; the choice is the operator's.
+- =ah health fix-daemon= on Linux: the deliverable says not-applicable on Linux and Windows, and the fix exits 0 there. The spec does not say whether a Linux daemon restart through the detached spawn path should happen instead; the implementation follows the deliverable text (not-applicable). Confirm or change.
+- Capability class shapes (observe/capture/input and the read umbrella).
+- Read rate-limit scope.
+- Consent timing.
+- Request tag rename (verb to op).
+- D2 notice wording: "removed in a later release" (no release number chosen); the notice goes to stderr in every format.
+- The GuiAssert substrate on macOS: grant-backed report and request, not GuiAssert's =permissions= verb.
+- Screen Recording: the OS does not distinguish denied from not-determined, so the daemon records its own requests; to verify live.
 
 *** NEEDS-LIVE (GA8)
 

@@ -563,7 +563,13 @@ uses.
 - **AHR events.** The proxy publishes each part (request, response) in chunks
   of at most 256 KiB on the notification socket; the recorder writes each as an
   `LlmTraffic` session event (`exchangeId`, `part`, `chunkIndex`/`chunkCount`,
-  the part's head on chunk 0, the body chunk). The `LlmRequest` of every
+  the part's head on chunk 0, the body chunk). Both heads carry the
+  exchange's times in Unix milliseconds: `startedAtMs` (the proxy opened it),
+  `respondedAtMs` (the response head arrived; absent without a response) and
+  `endedAtMs` (it finished or broke off). The chunk timestamps have whole-second
+  resolution, too coarse to tell overlapping calls apart
+  ([LLM-Traffic-Visualizer.md § Timing](LLM-Traffic-Visualizer.md#timing)).
+  Recordings made before these fields existed lack them. The `LlmRequest` of every
   captured inference call carries the same `exchangeId` in its `capture`.
   Where the proxy path emits no `LlmRequest` of its own for a call (the
   forwarding proxy's Responses API, over HTTP and WebSocket), the captured
@@ -580,6 +586,9 @@ uses.
   reassembles the exchanges, joins each to its `LlmRequest`, reports missing
   chunks and the cap notice (`ah_recorder::llm_traffic`, the library the
   investigator uses).
+  `ah session traffic` shows the same traffic as a conversation, with
+  sub-agents in lanes, in the terminal and in the WebUI
+  ([LLM-Traffic-Visualizer.md](LLM-Traffic-Visualizer.md)).
 
 #### Coverage notes
 

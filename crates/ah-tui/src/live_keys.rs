@@ -155,6 +155,15 @@ pub fn leader_caption_short(keymap: &KeymapConfig) -> Option<String> {
         .map(|leader| format!("{leader} AH commands"))
 }
 
+/// The caption's shortest form, the leader alone (`Ctrl+^`), which the status
+/// row shows when it is too narrow for [`leader_caption_short`] beside the
+/// halts and changes in their compact forms
+/// (`specs/Session-Viewer-Status-Bar.md` § "When the row is too narrow", step
+/// 5).
+pub fn leader_caption_key(keymap: &KeymapConfig) -> Option<String> {
+    primary_key_label(keymap, KeyboardOperation::AhLeader)
+}
+
 /// The leader-mode status row, as separate items in display order:
 /// `? All commands`, then each [`FollowerHint`] of
 /// [`LIVE_RECORDER_COMMANDS`] with its resolved key, then `Esc Cancel`
@@ -188,11 +197,39 @@ pub struct PaletteEntry {
     pub keys: String,
 }
 
-/// The palette's rows: every command of [`LIVE_RECORDER_COMMANDS`], then the
-/// inbox commands while `inbox_available`.
-pub fn palette_entries(keymap: &KeymapConfig, inbox_available: bool) -> Vec<PaletteEntry> {
+/// Which of the live recorder's conditional commands a session offers. A
+/// command it does not offer is neither listed in the palette nor resolved as
+/// a follower of the leader.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveCommandAvailability {
+    /// An inbox source is attached: `keys:inbox-next` / `keys:inbox-prev`
+    /// (LRK-AREQ7).
+    pub inbox: bool,
+    /// The session takes filesystem snapshots: `keys:show-recorded-changes`
+    /// (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1).
+    pub recorded_changes: bool,
+}
+
+impl LiveCommandAvailability {
+    /// Whether `operation` is offered.
+    pub fn offers(self, operation: KeyboardOperation) -> bool {
+        match operation {
+            KeyboardOperation::ShowRecordedChanges => self.recorded_changes,
+            KeyboardOperation::InboxNext | KeyboardOperation::InboxPrev => self.inbox,
+            _ => true,
+        }
+    }
+}
+
+/// The palette's rows: every command of [`LIVE_RECORDER_COMMANDS`] the
+/// session offers, then the inbox commands while an inbox is available.
+pub fn palette_entries(
+    keymap: &KeymapConfig,
+    available: LiveCommandAvailability,
+) -> Vec<PaletteEntry> {
     let leader = primary_key_label(keymap, KeyboardOperation::AhLeader);
-    let behind_leader = LIVE_RECORDER_COMMANDS.iter().map(|cmd| {
+    let offered = LIVE_RECORDER_COMMANDS.iter().filter(|cmd| available.offers(cmd.operation));
+    let behind_leader = offered.map(|cmd| {
         let keys = match (&leader, primary_key_label(keymap, cmd.operation)) {
             (Some(leader), Some(key)) => format!("{leader} {key}"),
             (None, Some(key)) => key,
@@ -200,12 +237,15 @@ pub fn palette_entries(keymap: &KeymapConfig, inbox_available: bool) -> Vec<Pale
         };
         (cmd.operation, keys)
     });
-    let inbox = INBOX_STEPS.iter().filter(|_| inbox_available).map(|step| {
-        (
-            step.operation(),
-            primary_key_label(keymap, step.operation()).unwrap_or_default(),
-        )
-    });
+    let inbox = INBOX_STEPS
+        .iter()
+        .filter(|step| available.offers(step.operation()))
+        .map(|step| {
+            (
+                step.operation(),
+                primary_key_label(keymap, step.operation()).unwrap_or_default(),
+            )
+        });
     behind_leader
         .chain(inbox)
         .map(|(operation, keys)| PaletteEntry {
@@ -387,26 +427,62 @@ mod tests {
             ..KeymapConfig::default()
         };
         assert_eq!(leader_caption(&no_leader), None);
-        let entries = palette_entries(&no_leader, false);
+        assert_eq!(leader_caption_key(&no_leader), None);
+        assert_eq!(leader_caption_key(&keymap).as_deref(), Some("Ctrl+^"));
+        let entries = palette_entries(&no_leader, ALL);
         assert_eq!(
             entries[0].keys, "F4",
             "without a leader the bare key is shown"
         );
     }
 
+    /// Every conditional command offered, with an inbox attached.
+    const ALL: LiveCommandAvailability = LiveCommandAvailability {
+        inbox: true,
+        recorded_changes: true,
+    };
+    /// A session that takes snapshots, without an inbox.
+    const NO_INBOX: LiveCommandAvailability = LiveCommandAvailability {
+        inbox: false,
+        recorded_changes: true,
+    };
+
     /// The palette lists every command once, and the inbox commands only while
     /// an inbox is available, with their bare keys.
     #[test]
     fn palette_lists_every_command_and_inbox_only_when_available() {
         let keymap = KeymapConfig::default();
-        let without = palette_entries(&keymap, false);
+        let without = palette_entries(&keymap, NO_INBOX);
         assert_eq!(without.len(), LIVE_RECORDER_COMMANDS.len());
         assert!(
             without.iter().all(|e| e.keys.starts_with("Ctrl+^ ")),
             "{without:#?}"
         );
-        let with = palette_entries(&keymap, true);
+        let with = palette_entries(&keymap, ALL);
         let inbox: Vec<_> = with.iter().skip(without.len()).map(|e| e.keys.as_str()).collect();
         assert_eq!(inbox, vec!["Alt+]", "Alt+["]);
+    }
+
+    /// A session without snapshots is not offered the recorded-changes
+    /// command (`specs/Session-Viewer-Status-Bar.md` SVSB-AREQ1); every other
+    /// command stays.
+    #[test]
+    fn palette_offers_recorded_changes_only_with_snapshots() {
+        let keymap = KeymapConfig::default();
+        let lists_it = |available| {
+            palette_entries(&keymap, available)
+                .iter()
+                .any(|e| e.operation == KeyboardOperation::ShowRecordedChanges)
+        };
+        assert!(lists_it(NO_INBOX));
+        let no_snapshots = LiveCommandAvailability {
+            inbox: false,
+            recorded_changes: false,
+        };
+        assert!(!lists_it(no_snapshots));
+        assert_eq!(
+            palette_entries(&keymap, no_snapshots).len(),
+            LIVE_RECORDER_COMMANDS.len() - 1
+        );
     }
 }
