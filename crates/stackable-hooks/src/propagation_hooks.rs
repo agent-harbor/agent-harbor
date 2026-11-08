@@ -117,6 +117,10 @@ fn propagation_hooks_enabled() -> bool {
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 #[ctor::ctor]
 fn share_exec_image_observations_with_forked_children() {
+    // An inactive copy's exec hooks never run, so it needs no table.
+    if !crate::dyld_insert_libraries::this_copy_is_active() {
+        return;
+    }
     crate::image_compat::share_observations_with_forked_children();
 }
 

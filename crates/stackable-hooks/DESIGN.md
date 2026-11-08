@@ -1,4 +1,4 @@
-<!-- cspell:ignore LINKMAP NOLOAD -->
+<!-- cspell:ignore LINKMAP NOLOAD replacee replacees -->
 
 # stackable-hooks Design Document
 
@@ -114,6 +114,67 @@ This design ensures that:
 - Libraries can be loaded in any order
 - All hooks execute regardless of which library won the interpose slot
 - The hook execution order is deterministic (based on priorities, not load order)
+
+#### macOS: several copies of one library
+
+The scheme above is for **different** libraries. Two copies of **one**
+library (two files of the same build, or two builds of it, such as an agent
+given a command-trace shim by its launcher and another by the propagation
+of an outer session's shim) do not work under it, because of how dyld
+chains interposers of the same function:
+
+- each copy's `__interpose` replacee is bound with every earlier copy's
+  interposing applied, so the first copy's replacee is the real function
+  and each later copy's is the previous copy's dispatcher;
+- every image's calls reach the copy loaded **last**, and a copy's own
+  calls (which dyld does not interpose with its own tuples) reach another
+  copy's dispatcher;
+- a lookup of the real function by scanning the images
+  (`resolve_by_scanning`) is interposed the same way, so it returned the
+  other copy's dispatcher, which both copies then cached as "real".
+
+`HOOK_DEPTH` is per copy, so a hook's own libc call (the spawn hook's probe
+of the target image, which `posix_spawn`s) ran the other copy's dispatcher
+with a depth of zero, whose hook made the same call back into the first
+copy, until the stack overflowed (issue
+`2026-11-08-on-macos-live-anti-halting-concludes-an-mcp-server-and-misses-an-acp-agents-stall`).
+
+So exactly one copy is active:
+
+1. **Role** (`copy_role`, decided once in a constructor): the copies of a
+   library are the loaded `MH_DYLIB` images that interpose something,
+   export `__STACKABLE_PROPAGATION_REGISTRY` and have the same install-name
+   file name (`LC_ID_DYLIB`) as this one. With one, this copy is `Alone`
+   and nothing below applies. Otherwise the last loaded one is `Active`
+   (it is where every other image's calls arrive) and the others are
+   `Inactive`. Another library built on stackable-hooks has a different
+   install name and keeps its hooks.
+2. **Inactive copies pass calls through**: they register no hook nodes and no
+   propagation node, and their dispatchers call the real function at once
+   (resolved as in 3, cached in the copy itself). The active copy's own
+   calls reach them and so reach the real function, exactly as a single
+   copy's own calls do. `this_copy_is_active()` lets the library built on
+   stackable-hooks skip its own initialisation in an inactive copy (the
+   command-trace shim's recorder connection and self-report).
+3. **The real function**: with several copies, `resolve_original` starts
+   from the copy's own tuple's replacee and, while that lies in a copy of
+   the library, replaces it with the replacee of that copy's tuple whose
+   replacement it is (`resolve_past_copies`). With one copy it scans as
+   before.
+
+**Limitations:** a copy loaded later with `dlopen` is not counted (both it
+and the earlier copy then consider themselves the active one, and a hooked
+`posix_spawn` overflows the stack as it did before this guard); copies older
+than this guard do not take part (an older copy beside a current one still
+runs its hooks: loaded after the current one it is harmless, since the
+current one is then an inactive pass-through, but loaded before it the two
+still overflow the stack); and the role is per library, not per symbol, so a
+symbol hooked only by an inactive copy (a different build that hooks more)
+is not hooked. Both crashes were measured on macOS 26 with a C program
+spawning `/bin/zsh` (2026-11-08); neither arises from Agent Harbor's own
+launches, which never `dlopen` the shim and, by the launcher rule in
+`specs/Command-Execution-Tracing.md`, hand a child the shim its parent
+already runs.
 
 #### Linux (`ld_preload.rs`)
 

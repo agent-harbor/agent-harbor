@@ -22,10 +22,21 @@ extern "C" {
         options: u32,
     ) -> *mut c_void;
     fn NSAddressOfSymbol(symbol: *mut c_void) -> *mut c_void;
+    /// `<mach-o/getsect.h>`: a section's contents in a loaded image, with the
+    /// image's slide applied.
+    fn getsectiondata(
+        header: *const MachHeader,
+        segment: *const c_char,
+        section: *const c_char,
+        size: *mut libc::c_ulong,
+    ) -> *mut u8;
 }
 
 const NSLOOKUPSYMBOLINIMAGE_OPTION_BIND: u32 = 0x00000001;
 const NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR: u32 = 0x00000008;
+
+/// `MH_DYLIB` (`<mach-o/loader.h>`): the file type of a dynamic library.
+const MH_DYLIB: u32 = 0x6;
 
 /// Returns true when debug logging is enabled via `STACKABLE_HOOKS_LOG=1`.
 /// Checked once at first call via `libc::getenv` (avoids reentrancy through
@@ -264,11 +275,24 @@ unsafe fn resolve_by_scanning(mach_symbol: &'static str, dispatch: *const c_void
 /// # Safety
 /// Caller must ensure `dispatch` points to a valid trampoline inside the current image and that
 /// the returned symbol address is used with the correct signature for `symbol`.
+///
+/// `replacee` is this copy's own `__interpose` tuple's replacee for `symbol`
+/// (what dyld bound it to). With several copies of this library loaded it is
+/// where the real function is found (DESIGN.md, macOS, "Several copies"):
+/// a scan of the images then returns another copy's dispatcher, because dyld
+/// applies that copy's interposing to this copy's lookups.
 pub unsafe fn resolve_original(
     symbol: &'static str,
     mach_symbol: &'static str,
     dispatch: *const c_void,
+    replacee: *const c_void,
 ) -> *const c_void {
+    if copy_role() != CopyRole::Alone {
+        let real = resolve_past_copies(replacee);
+        if !real.is_null() {
+            return real;
+        }
+    }
     // Always use resolve_by_scanning to avoid issues with multiple libraries
     // interposing the same function
     let ptr = resolve_by_scanning(mach_symbol, dispatch);
@@ -279,6 +303,247 @@ pub unsafe fn resolve_original(
         );
     }
     ptr
+}
+
+/// The replacee dyld bound into an `__interpose` tuple of this image.
+///
+/// Read with a volatile load: the tuple is a Rust `static` whose initializer
+/// names the hooked function, so an ordinary field read may be folded by the
+/// optimiser into a reference to that symbol through this image's own symbol
+/// pointer, which dyld binds by its own rules for an image's ordinary
+/// imports, not necessarily to the value it wrote into the tuple.
+/// [`resolve_past_copies`] needs the value in the tuple (DESIGN.md, macOS, "Several copies").
+#[doc(hidden)]
+pub fn bound_replacee(tuple: &'static Interpose) -> *const c_void {
+    // SAFETY: `tuple` is a valid, aligned, initialised static; dyld writes it
+    // only while binding the image, before any code of the image runs.
+    unsafe { core::ptr::read_volatile(core::ptr::addr_of!(tuple.replacee)) as *const c_void }
+}
+
+/// This copy's part when several copies of one stackable-hooks library (two
+/// files of the same library, or two builds of it) are loaded into one
+/// process (DESIGN.md, macOS, "Several copies").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyRole {
+    /// The only copy of this library in the process.
+    Alone,
+    /// One of several, and the one whose hooks run: the copy loaded last,
+    /// which dyld makes every other image's calls reach first.
+    Active,
+    /// One of several, and not the last loaded: its hooks are not
+    /// registered, and its dispatchers pass every call to the real function.
+    Inactive,
+}
+
+/// [`copy_role`]'s answer: 0 not decided, then 1 + the role's index.
+static COPY_ROLE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// This copy's [`CopyRole`]. Decided once, by this library's constructor
+/// (or by a hooked call or a registration that runs before it), from the
+/// images dyld loaded with the process. A copy loaded later by `dlopen` is
+/// not seen.
+pub fn copy_role() -> CopyRole {
+    match COPY_ROLE.load(Ordering::Acquire) {
+        1 => CopyRole::Alone,
+        2 => CopyRole::Active,
+        3 => CopyRole::Inactive,
+        _ => {
+            // SAFETY: reads dyld's image list and the images' own headers.
+            let role = unsafe { decide_copy_role() };
+            COPY_ROLE.store(
+                match role {
+                    CopyRole::Alone => 1,
+                    CopyRole::Active => 2,
+                    CopyRole::Inactive => 3,
+                },
+                Ordering::Release,
+            );
+            role
+        }
+    }
+}
+
+/// Whether this copy's hooks run: it is the only copy of this library in the
+/// process, or the active one of several. A library built on
+/// stackable-hooks skips its own initialisation (connecting to a server,
+/// reporting the process) in an inactive copy, so that a process with two
+/// copies of it behaves as with one.
+pub fn this_copy_is_active() -> bool {
+    copy_role() != CopyRole::Inactive
+}
+
+#[ctor::ctor]
+fn decide_copy_role_at_load() {
+    let _ = copy_role();
+}
+
+/// The images dyld loaded, as headers, in load order.
+unsafe fn loaded_images() -> impl Iterator<Item = *const MachHeader> {
+    (0.._dyld_image_count())
+        .map(|index| _dyld_get_image_header(index))
+        .filter(|header| !header.is_null())
+}
+
+/// `image`'s `__DATA,__interpose` tuples (empty when it has none).
+unsafe fn interpose_tuples<'a>(image: *const MachHeader) -> &'a [Interpose] {
+    let mut size: libc::c_ulong = 0;
+    let data = getsectiondata(
+        image,
+        c"__DATA".as_ptr(),
+        c"__interpose".as_ptr(),
+        &mut size,
+    );
+    if data.is_null() || !(data as *const Interpose).is_aligned() {
+        return &[];
+    }
+    core::slice::from_raw_parts(
+        data as *const Interpose,
+        size as usize / core::mem::size_of::<Interpose>(),
+    )
+}
+
+/// Whether `image` is a stackable-hooks library: a dynamic library that
+/// interposes something and exports the propagation registry every version
+/// since 0.6.16 has (the marker the Linux resolver counts copies by too).
+/// The main program is not counted: a program built with stackable-hooks
+/// (a test of it) is not a library the loader inserted.
+unsafe fn is_stackable_library(image: *const MachHeader) -> bool {
+    if header_fields(image).0 != MH_DYLIB || interpose_tuples(image).is_empty() {
+        return false;
+    }
+    !NSLookupSymbolInImage(
+        image,
+        c"___STACKABLE_PROPAGATION_REGISTRY".as_ptr(),
+        NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR,
+    )
+    .is_null()
+}
+
+/// `image`'s file type and number of load commands (`struct mach_header_64`
+/// in `<mach-o/loader.h>`; libc deprecates its own copy of the structure in
+/// favour of another crate, while its layout is fixed by the ABI).
+#[allow(deprecated)]
+unsafe fn header_fields(image: *const MachHeader) -> (u32, u32) {
+    ((*image).filetype, (*image).ncmds)
+}
+
+/// `LC_ID_DYLIB` (`<mach-o/loader.h>`): a library's own install name.
+const LC_ID_DYLIB: u32 = 0xd;
+
+/// The file name of `image`'s install name (`LC_ID_DYLIB`), which names the
+/// library rather than the file it was loaded from: cargo's `deps/` artifact
+/// and the copy it places one level up, or an installed shim and a
+/// development build of it, share it, while two different libraries built on
+/// stackable-hooks do not.
+unsafe fn library_name<'a>(image: *const MachHeader) -> Option<&'a [u8]> {
+    let mut command = (image as *const u8).add(core::mem::size_of::<MachHeader>());
+    for _ in 0..header_fields(image).1 {
+        let cmd = (command as *const u32).read_unaligned();
+        let size = (command as *const u32).add(1).read_unaligned() as usize;
+        if size < 8 {
+            return None;
+        }
+        if cmd == LC_ID_DYLIB {
+            // `struct dylib_command`: cmd, cmdsize, then `dylib.name`, the
+            // offset of the NUL-terminated name from the command's start.
+            let offset = (command as *const u32).add(2).read_unaligned() as usize;
+            if offset >= size {
+                return None;
+            }
+            let name = core::ffi::CStr::from_ptr(command.add(offset) as *const c_char).to_bytes();
+            return Some(match name.iter().rposition(|byte| *byte == b'/') {
+                Some(slash) => &name[slash + 1..],
+                None => name,
+            });
+        }
+        command = command.add(size);
+    }
+    None
+}
+
+/// Whether `image` is a copy of the library named `name` ([`library_name`]).
+unsafe fn is_copy_of(image: *const MachHeader, name: &[u8]) -> bool {
+    is_stackable_library(image) && library_name(image) == Some(name)
+}
+
+/// The image that contains `address`, as its header.
+unsafe fn image_of(address: *const c_void) -> *const MachHeader {
+    let mut info = MaybeUninit::<libc::Dl_info>::uninit();
+    if libc::dladdr(address, info.as_mut_ptr()) == 0 {
+        return core::ptr::null();
+    }
+    info.assume_init().dli_fbase as *const MachHeader
+}
+
+/// This copy's own image, found from a function that is not exported.
+unsafe fn this_image() -> *const MachHeader {
+    image_of(this_image as *const c_void)
+}
+
+/// Several **copies of one library** are what this guards: two different
+/// libraries built on stackable-hooks (the command-trace shim and the
+/// AgentHarborFS interpose shim) each keep their hooks, as before.
+unsafe fn decide_copy_role() -> CopyRole {
+    let this_copy = this_image();
+    if this_copy.is_null() {
+        return CopyRole::Alone;
+    }
+    let Some(name) = library_name(this_copy) else {
+        return CopyRole::Alone;
+    };
+    let mut copies = 0usize;
+    let mut last = core::ptr::null();
+    for image in loaded_images() {
+        if is_copy_of(image, name) {
+            copies += 1;
+            last = image;
+        }
+    }
+    if copies <= 1 {
+        CopyRole::Alone
+    } else if last == this_copy {
+        CopyRole::Active
+    } else {
+        CopyRole::Inactive
+    }
+}
+
+/// The most copies [`resolve_past_copies`] passes through: far more than any
+/// process loads, so a malformed chain cannot loop for ever.
+const MAX_CHAINED_COPIES: usize = 16;
+
+/// The real function behind `replacee`, the replacee dyld bound in a copy's
+/// own `__interpose` tuple.
+///
+/// dyld chains the interposers of one function in load order: the first
+/// copy's replacee is the real function, and each later copy's replacee is
+/// the previous copy's replacement (its dispatcher). So while `replacee` lies
+/// in a copy of this library, it is replaced by the replacee of that copy's
+/// tuple whose replacement it is. Another library built on stackable-hooks
+/// ends the walk, as the real function would. Null when the chain cannot be followed (a
+/// copy without such a tuple); the caller then scans as with one copy.
+unsafe fn resolve_past_copies(replacee: *const c_void) -> *const c_void {
+    let Some(name) = library_name(this_image()) else {
+        return core::ptr::null();
+    };
+    let mut current = replacee;
+    for _ in 0..MAX_CHAINED_COPIES {
+        if current.is_null() {
+            return core::ptr::null();
+        }
+        let image = image_of(current);
+        if image.is_null() || !is_copy_of(image, name) {
+            return current;
+        }
+        let Some(tuple) = interpose_tuples(image)
+            .iter()
+            .find(|tuple| tuple.replacement as *const c_void == current)
+        else {
+            return core::ptr::null();
+        };
+        current = tuple.replacee as *const c_void;
+    }
+    core::ptr::null()
 }
 
 /// # Safety
@@ -682,6 +947,7 @@ macro_rules! __stackable_hook_impl {
                         concat!(stringify!($real_fn), "\0"),
                         concat!("_", stringify!($real_fn), "\0"),
                         [<__stackable_dispatch_ $real_fn>] as *const () as *const ::core::ffi::c_void,
+                        $crate::dyld_insert_libraries::bound_replacee(&[<__STACKABLE_INTERPOSE_ $real_fn>]),
                     );
                     #[cfg(debug_assertions)]
                     if $crate::dyld_insert_libraries::debug_logging_enabled() {
@@ -771,6 +1037,28 @@ macro_rules! __stackable_hook_impl {
             #[allow(unreachable_code)] // Required for hooks on diverging functions (e.g., exit -> !)
             #[allow(clippy::diverging_sub_expression)] // Required for hooks on diverging functions
             pub unsafe extern "C" fn [<__stackable_dispatch_ $real_fn>]($($v : $t),*) -> $r {
+                // An inactive copy (one of several, not the last loaded)
+                // passes the call straight to the real function: dyld routes
+                // the active copy's own calls here, so running the shared
+                // chain would re-enter the active copy's hooks from inside
+                // them (DESIGN.md, macOS, "Several copies"). The real
+                // function is cached in the copy, not in the shared registry.
+                if !$crate::dyld_insert_libraries::this_copy_is_active() {
+                    static PRIVATE_REAL: ::core::sync::atomic::AtomicPtr<::core::ffi::c_void> =
+                        ::core::sync::atomic::AtomicPtr::new(::core::ptr::null_mut());
+                    let mut real = PRIVATE_REAL.load(::core::sync::atomic::Ordering::Acquire);
+                    if real.is_null() {
+                        real = $crate::dyld_insert_libraries::resolve_original(
+                            concat!(stringify!($real_fn), "\0"),
+                            concat!("_", stringify!($real_fn), "\0"),
+                            [<__stackable_dispatch_ $real_fn>] as *const () as *const ::core::ffi::c_void,
+                            $crate::dyld_insert_libraries::bound_replacee(&[<__STACKABLE_INTERPOSE_ $real_fn>]),
+                        ) as *mut ::core::ffi::c_void;
+                        PRIVATE_REAL.store(real, ::core::sync::atomic::Ordering::Release);
+                    }
+                    let real_fn: unsafe extern "C" fn($($t),*) -> $r = ::core::mem::transmute(real);
+                    return $crate::__stackable_call_real_with_abi!($real_fn, real_fn, $($v),*);
+                }
                 let shared = [<__stackable_get_shared_ $real_fn>]();
                 if !$crate::dyld_insert_libraries::hooks_enabled() {
                     return [<__stackable_call_real_ $real_fn>](shared, $($v),*);
@@ -804,6 +1092,12 @@ macro_rules! __stackable_hook_impl {
             }
 
             unsafe fn [<__stackable_register_node_ $real_fn _ $hook_fn>]() {
+                // An inactive copy's hooks never run: the active copy's
+                // registration is the one in the shared registry, so a call
+                // runs each hook once however many copies are loaded.
+                if !$crate::dyld_insert_libraries::this_copy_is_active() {
+                    return;
+                }
                 let shared = [<__stackable_get_shared_ $real_fn>]();
                 let node = &mut [<__STACKABLE_NODE_ $real_fn _ $hook_fn>] as *mut _;
 
