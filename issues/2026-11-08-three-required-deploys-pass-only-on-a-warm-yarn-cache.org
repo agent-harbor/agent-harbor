@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open -- deterministic on a cold install, invisible while a cache happens to be warm
+  :status: CONFIRMED deterministic -- 3 attempts, same sha: attempt 1 warm and green, attempts 2 and 3 cold and identically red
   :recorded: 2026-11-08
   :observed_in: =Deploy sites= run 42459344766 attempt 2, on promotion sha 897c19db38
   :area: .github/workflows/reusable-deploy-site.yml (Install JS deps), electron + keytar postinstall on NixOS runners
@@ -92,3 +92,24 @@
   The right instrument was a single-job re-run, and the right prior restraint
   was not pushing to =agents= while a promotion run was being evaluated. Both
   are cheap; I did neither.
+
+* Confirmed deterministic, 2026-11-08: three attempts on one sha
+
+  | attempt | install | Docs    | Website | WebUI     | Storybook |
+  |---------+---------+---------+---------+-----------+-----------|
+  |       1 | warm    | success | success | cancelled | success   |
+  |       2 | cold    | failure | failure | failure   | failure   |
+  |       3 | cold    | failure | failure | failure   | failure   |
+
+  Same commit, same workflow, three attempts. Every cold install failed, every
+  job the same way, on the same unqualified
+  =YN0009: electron@npm:33.4.11 couldn't be built successfully=.
+
+  Two things follow. *Re-running cannot recover these checks*: the packages are
+  downloaded and cached, but a build that failed is not cached as built, so each
+  attempt tries again and fails again. And *the warm pass is not evidence the
+  tree is sound* -- it is evidence that some earlier run on that machine left
+  the right directory behind.
+
+  So the fix is not optional and it is not a retry. It is declining a download
+  the host cannot use, which =release.yml= has done at line 92 all along.
