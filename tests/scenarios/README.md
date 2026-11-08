@@ -86,7 +86,6 @@ Complex multi-feature scenarios:
 Task CLI workflow scenarios (ah task subcommand):
 
 - `task_create_new_branch.yaml` - Branch creation
-- `task_follow_up_append.yaml` - Follow-up task handling
 - `task_metadata_only_commit.yaml` - Metadata commit behavior
 - `task_push_behaviors.yaml` - Push behavior testing
 - `task_multi_agent_follow.yaml` - Multi-agent scenarios
