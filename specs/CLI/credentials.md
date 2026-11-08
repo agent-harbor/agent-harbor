@@ -877,7 +877,14 @@ OUTPUT
   "Thu 15:00", "Oct 31, 09:30"), with no share (milestone AL51), and still
   counts as 0 % for AVAILABLE and the order; the single-account view prints
   "reset 14:05 — not observed since". `--json` serves the window unchanged
-  (`used_percent` 0, `status` `unknown`). OTHER is any
+  (`used_percent` 0, `status` `unknown`). ☐ Planned (AL54): on a terminal with
+  `NO_COLOR` unset or empty, each share in 5H, WEEKLY and OTHER is coloured by
+  severity (green below 75 %, amber from 75 %, red from 90 % and when limited);
+  off a terminal or under `NO_COLOR` the bytes are unchanged. The table draws no
+  bar. ☐ Planned (AL55): dead accounts (retired, or a login expired or signed
+  out for 7 days) are left out of the table with a one-line counting footer,
+  `--dead` and `--all` list them, and `--json` still carries every account
+  (Account-Limits-Dashboard.md § Dead accounts). OTHER is any
   other window ("opus 88% ↺3d4h", "2 windows ≤35%") or a credits balance
   ("credits 50.00", "credits 12.50 usd", "credits unlimited"; a balance,
   never a percentage). A window the account does not have prints "-".
@@ -1138,6 +1145,11 @@ ah credentials delete <ACCOUNT> [--force] [--json]
 DESCRIPTION
   Remove an account or vault credential and delete both plaintext and encrypted files.
   Errors on unknown accounts. `delete` is an alias of `remove`.
+
+  `remove` acts on this device's registry only. An account the hub's fleet view lists
+  because a device that is gone still names it cannot be removed here. ☐ Pending (AL55-hub,
+  blocked until the operator assigns its owner): `ah account-limits forget <ACCOUNT>` would
+  hide it from the hub's listing, reversibly ([account-limits.md](account-limits.md)).
 
   When `ah credentials email-forwarding setup` recorded a login mailbox for the account, the
   mailbox is revoked on its recorded server first. If that revoke fails, the account is kept and

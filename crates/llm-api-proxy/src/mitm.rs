@@ -1527,7 +1527,8 @@ pub(crate) trait UpstreamRequestHooks: Send + Sync {
     /// Decide on an upstream fault answer before anything of it reaches the
     /// agent: replay the request (after a wait, with headers looked up
     /// again through [`UpstreamRequestHooks::rewrite_upstream_headers`]) or
-    /// pass the answer on. `body` is the answer's whole body; `history` is
+    /// pass the answer on. `body` is the answer's whole body, decoded from its
+    /// `Content-Encoding` (empty when it does not decode; decision Q116); `history` is
     /// what this request's earlier attempts did, and the hooks note in it
     /// what they must remember across them (the remote proxy: the accounts
     /// that answered a fault). The remote proxy's runtime switching and
@@ -1701,9 +1702,10 @@ mod local_answer_tests {
 pub(crate) struct PassOnRewrite {
     /// Headers set on the answer, each replacing every header of its name.
     pub(crate) headers: Vec<(HeaderName, HeaderValue)>,
-    /// The answer's new body, when it changes. The agent's framing is not
-    /// affected: an upstream `content-length` is never forwarded
-    /// (`should_forward_response_header`).
+    /// The answer's new body, when it changes, written from the fault body's
+    /// decoded content: it is passed on without the provider's
+    /// `content-encoding`. The agent's framing is not affected: an upstream
+    /// `content-length` is never forwarded (`should_forward_response_header`).
     pub(crate) body: Option<Vec<u8>>,
 }
 
@@ -1720,6 +1722,10 @@ impl PassOnRewrite {
         *rebuilt.status_mut() = response.status();
         *rebuilt.version_mut() = response.version();
         *rebuilt.headers_mut() = response.headers().clone();
+        // The new body is written from the fault body's decoded content
+        // ([`fault_body_content`]), so it is sent without the provider's
+        // coding (decision Q116).
+        rebuilt.headers_mut().remove(http::header::CONTENT_ENCODING);
         reqwest::Response::from(rebuilt)
     }
 }
@@ -1877,9 +1883,17 @@ async fn send_upstream_with_replays(
 }
 
 /// Read a fault answer's body, up to [`MAX_REPLAY_INSPECTED_BODY_BYTES`],
-/// and return an equivalent response to pass on with it. `None` for the
-/// body when it is larger: the returned response then streams the part
-/// read followed by the rest.
+/// and return an equivalent response to pass on with it: the same status,
+/// headers and (still encoded) bytes the HTTP client received (the
+/// provider's own, except a `gzip` body, which `reqwest` already decoded). `None` for the body
+/// when it is larger: the returned response then streams the part read
+/// followed by the rest.
+///
+/// The body returned is the one to classify: its content decoded from the
+/// answer's `Content-Encoding` ([`fault_body_content`]), because the agent's
+/// `Accept-Encoding` was forwarded upstream and the provider answers errors
+/// compressed (`specs/Remote-LLM-Proxy-Account-Selection.md` § Fault bodies
+/// are read decoded, decision Q116).
 async fn buffer_fault_body(
     response: reqwest::Response,
 ) -> Result<(reqwest::Response, Option<Vec<u8>>)> {
@@ -1906,7 +1920,43 @@ async fn buffer_fault_body(
             return Ok((rebuild(reqwest::Body::wrap_stream(rest)), None));
         }
     }
-    Ok((rebuild(reqwest::Body::from(body.clone())), Some(body)))
+    let content = fault_body_content(&headers, &body);
+    Ok((rebuild(reqwest::Body::from(body)), Some(content)))
+}
+
+/// The content of a buffered fault body `raw`, decoded from every coding
+/// its `Content-Encoding` headers name (several header lines form one list,
+/// RFC 9110 § 5.3) through [`crate::content_coding::decode_content_coding`],
+/// to at most [`MAX_REPLAY_INSPECTED_BODY_BYTES`].
+///
+/// A body that does not decode (an unknown coding, a corrupt stream) or
+/// decodes past the bound matches no classification rule: its content
+/// is empty, so only the answer's status and headers inform the decision,
+/// and the answer itself is still passed on unchanged (decision Q116).
+fn fault_body_content(headers: &http::HeaderMap, raw: &[u8]) -> Vec<u8> {
+    let codings: Vec<&str> = headers
+        .get_all(http::header::CONTENT_ENCODING)
+        .iter()
+        // A value that is not text names no coding the proxy knows: it is
+        // kept in the list as one, so the body is not read as identity.
+        .map(|value| value.to_str().unwrap_or("?"))
+        .collect();
+    let content_encoding = (!codings.is_empty()).then(|| codings.join(","));
+    match crate::content_coding::decode_content_coding(
+        content_encoding.as_deref(),
+        raw,
+        MAX_REPLAY_INSPECTED_BODY_BYTES,
+    ) {
+        Some(content) => content.into_owned(),
+        None => {
+            tracing::debug!(
+                content_encoding = content_encoding.as_deref().unwrap_or("identity"),
+                encoded_bytes = raw.len(),
+                "a fault body could not be decoded within the inspection bound; it is classified as unrecognised"
+            );
+            Vec::new()
+        }
+    }
 }
 
 /// Whether a request is an OpenAI Responses inference call (`POST
@@ -2118,6 +2168,9 @@ async fn inspect_responses_answer(
         let mut headers = response.headers().clone();
         headers.insert(http::header::RETRY_AFTER, HeaderValue::from(secs));
         headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+        // The hand-off body is written from the decoded content, so it goes
+        // out without the provider's coding (decision Q116).
+        headers.remove(http::header::CONTENT_ENCODING);
         let mut handed = http::Response::new(reqwest::Body::from(body));
         *handed.status_mut() = response.status();
         *handed.version_mut() = response.version();
@@ -10858,6 +10911,71 @@ data: [DONE]
     }
 
     // ---- M5 follow-up: gzip/deflate Content-Encoding handling -----------------
+
+    /// Decision Q116: a buffered fault body is classified on its decoded
+    /// content and passed on as the provider's bytes. Several
+    /// `content-encoding` lines form one list; an undecodable body is empty
+    /// content (it matches no rule), and the response still carries it.
+    #[tokio::test]
+    async fn a_fault_body_is_classified_decoded_and_passed_on_encoded() {
+        use std::io::Write as _;
+        let plain = br#"{"type":"error","error":{"message":"OAuth authentication is currently not allowed for this organization."}}"#;
+        let gzip_then_zstd = {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(plain).unwrap();
+            zstd::stream::encode_all(&encoder.finish().unwrap()[..], 3).unwrap()
+        };
+        let mut response = http::Response::new(reqwest::Body::from(gzip_then_zstd.clone()));
+        *response.status_mut() = http::StatusCode::FORBIDDEN;
+        response
+            .headers_mut()
+            .append("content-encoding", HeaderValue::from_static("gzip"));
+        response
+            .headers_mut()
+            .append("content-encoding", HeaderValue::from_static("zstd"));
+        let (passed_on, content) =
+            buffer_fault_body(reqwest::Response::from(response)).await.unwrap();
+        assert_eq!(content.as_deref(), Some(&plain[..]));
+        assert_eq!(
+            passed_on.headers().get_all("content-encoding").iter().count(),
+            2
+        );
+        assert_eq!(
+            passed_on.bytes().await.unwrap().as_ref(),
+            &gzip_then_zstd[..]
+        );
+
+        let mut corrupt = http::Response::new(reqwest::Body::from(&b"not brotli"[..]));
+        corrupt.headers_mut().insert("content-encoding", HeaderValue::from_static("br"));
+        let (passed_on, content) =
+            buffer_fault_body(reqwest::Response::from(corrupt)).await.unwrap();
+        assert_eq!(content.as_deref(), Some(&b""[..]));
+        assert_eq!(passed_on.bytes().await.unwrap().as_ref(), b"not brotli");
+    }
+
+    /// Decision Q116: a body the proxy rewrites is written from the decoded
+    /// content, so it is passed on without the provider's coding; a rewrite
+    /// of headers alone keeps the provider's bytes and coding.
+    #[test]
+    fn a_rewritten_fault_body_drops_the_providers_coding() {
+        let encoded = |headers_only: bool| {
+            let mut response = http::Response::new(reqwest::Body::from(&b"\x1b\x00"[..]));
+            response
+                .headers_mut()
+                .insert("content-encoding", HeaderValue::from_static("br"));
+            PassOnRewrite {
+                headers: vec![(http::header::RETRY_AFTER, HeaderValue::from(5_u64))],
+                body: (!headers_only).then(|| b"{}".to_vec()),
+            }
+            .apply(reqwest::Response::from(response))
+        };
+        let rewritten = encoded(false);
+        assert!(rewritten.headers().get("content-encoding").is_none());
+        assert_eq!(rewritten.headers()["retry-after"], "5");
+        let headers_only = encoded(true);
+        assert_eq!(headers_only.headers()["content-encoding"], "br");
+    }
 
     /// `BodyCodec::from_header` classifies only the round-trippable single-step
     /// codecs; identity / unknown / compound encodings are scanned as-is.

@@ -1,9 +1,10 @@
 #+TITLE: Account Limits Dashboard (Hub and Later) Milestones
+# cspell:ignore rebaseline underutilization includer focusable xagent minimised desynced claudeai navigations entrys holderless
 
 * Document
   :PROPERTIES:
-  :next_steps: AL39-AL49 are partially completed: each is implemented and its automated verification passes, and each waits on its just-recipe legs (the snapshot daemon needs the operator's sudo) and its NEEDS-LIVE step. The operator's decisions of 2026-11-04 (spec Open Questions) answer AL44's held element (Open Question 23, Option B, implemented by AL51), confirm AL45's reading (Open Question 24, Option A), keep AL47 in this campaign, approve AL48's live shape-only capture (Open Question 25 stays open until it runs), decide OQ-SF1 (60 s) and OQ-SF2 (1000 ms, connection establishment only) for AL49, and bring the AL48 selection note into this campaign as AL52. Next: AL50 (claude.ai usage JSON carrying only limits[]), AL51 (a rolled-over window shows its reset time only) and AL52 (account selection reads an absent 5-hour limit, AL48-SEL), all planned; AL52's decision row (unknown as before AL48, verified Ultra preferred for multi-slot launches, the concurrency cap) awaits the operator.
-  :last_updated: 2026-11-04
+  :next_steps: AL39-AL49 are partially completed: each is implemented and its automated verification passes, and each waits on its just-recipe legs (the snapshot daemon needs the operator's sudo) and its NEEDS-LIVE step. The operator's decisions of 2026-11-04 (spec Open Questions) answer AL44's held element (Open Question 23, Option B, implemented by AL51), confirm AL45's reading (Open Question 24, Option A), keep AL47 in this campaign, approve AL48's live shape-only capture (Open Question 25 stays open until it runs), decide OQ-SF1 (60 s) and OQ-SF2 (1000 ms, connection establishment only) for AL49, and bring the AL48 selection note into this campaign as AL52. Next: AL50 (claude.ai usage JSON carrying only limits[]), AL51 (a rolled-over window shows its reset time only) and AL52 (account selection reads an absent 5-hour limit, AL48-SEL), all planned; AL52's decision row (unknown as before AL48, verified Ultra preferred for multi-slot launches, the concurrency cap) awaits the operator. AL53 (refresh on view), AL54 (usage numbers coloured by severity, no bars) and AL55 (dead accounts, device side) are planned from the operator's requirements of 2026-11-04; the operator scoped AL55 to the device side on 2026-11-05, and spec Open Questions 26-31 stay open. AL55-hub (the hub side of dead accounts) is blocked, pending the operator's assignment of ownership; Open Question 31 stays open with it.
+  :last_updated: 2026-11-05
   :current_milestone: AL50
   :executive_summary: AL39-AL49 implemented, live steps and just legs pending; AL50-AL52 planned after the operator decisions of 2026-11-04.
   :END:
@@ -3359,6 +3360,565 @@
     - =crates/ah-account-limits/src/five_hour_limit.rs= (=five_hour_limit_state=, =FiveHourLimitState=).
     - =specs/Credentials-Management.md= § Integration into selection (=#mas-integration=), § Five-hour admission (=#mas-admission=), § Banked reset credits.
 
+
+** AL53: Opening the dashboard refreshes stale and no-data rows without waiting for them
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL25 AL26 AL41 AL43 AL44
+   :external_prereqs: none
+   :complexity: medium
+   :END:
+
+*** Goal
+    The operator's requirement (1) of 2026-11-04, verbatim: "ASYNC REFRESH
+    on load: auto-refresh state/no-data rows when the page loads, but render
+    the table immediately and update each row async as data arrives — never
+    block the table on the refresh. on page load, the WebUI/TUI must
+    AUTO-REFRESH the state and no-data rows (accounts with no usage reading
+    yet), but MUST NOT block the table on them: render the table immediately
+    with what is known, and update each state/no-data row asynchronously as
+    its refreshed data arrives. (This is the operators prior request; it is
+    what makes freshly-onboarded accounts populate on load instead of
+    showing a stale no-data row.)"
+
+    Recorded as AL-AREQ14. Accepted when:
+    - (a) opening =/portal/account-limits= or the TUI limits page draws the
+      table from the list first, then asks the device daemon, once, to
+      refresh the rows with no reading, a rolled-over window or a stale
+      window (no data first, then rolled over, then stale by oldest
+      reading); held, no-limit-source and already refreshing rows (and, once
+      AL55 lands, dead ones) are not asked for;
+    - (b) the daemon runs them as trigger =view=
+      (=POST /api/v1/account-limits/refresh:view=): the stale turn's
+      active-path walk and bounds (no probe outside its unattended bounds),
+      the per-host cap with AL44's waits, its own spacing
+      =view-refresh-after= (2 minutes, the proposal of Open Question 26, which is open) in place of the 15-minute
+      =auto-refresh-after=, and no gate on the newest reading's age;
+      =refresh-on-view= is on by default and independent of =auto-refresh=;
+    - (c) no duplicate refresh: an account with any run in flight (manual,
+      stale, scheduled or view) is skipped =in_progress=; a second view
+      within =view-refresh-after= (another tab, a reload, the TUI) is skipped
+      =recent=; the surface leaves out accounts the hub shows refreshing on
+      any device;
+    - (d) each accepted row reads "queued", then "Refreshing…", then its
+      reading, on its own; a skipped row keeps its cell, its detail saying
+      why;
+    - (e) on the hub's own WebUI (=503=) and against an older daemon (=404=)
+      nothing more is sent and the table is unchanged.
+
+*** Spec Changes
+    - =specs/Account-Limits-Dashboard.md=: AL-AREQ14; § "Refresh on view
+      (AL53, planned)" after "The fallback chain of an active refresh", with
+      the superseding note on "The page does not POST a refresh of a stale
+      card"; Implementation Status (a ☐ row); Open Question 26 (open; Option A proposed); Planned Changes
+      14. Written before the code (2026-11-05).
+    - =specs/WebUI-PRD.md= § Account Limits Page and =specs/TUI-PRD.md= (the
+      Limits button): ☐ notes; rewritten to the built behaviour when it lands.
+    - When implemented: =specs/Configuration.md= and the configuration keys
+      inventory gain =refresh-on-view= and =view-refresh-after=, and the
+      REST API table gains the route.
+
+*** Status
+    Planned (2026-11-05). Nothing is implemented. Open Question 26 is open; the proposal is 2 minutes between on-view refreshes of the same account, =refresh-on-view= on by default and independent of
+    =auto-refresh=. Findings that shaped the spec:
+    - AL25's stale turn already covers an account with no window
+      (=AccountLimitsScheduler::stale_reading= returns true with no window),
+      but only on the 30-second tick, after =auto-refresh-after= since the
+      newest reading and since each path's last attempt, and not at all with
+      =auto-refresh = false=.
+    - The WebUI never POSTs on its own (=routes/portal/account-limits.tsx=,
+      by § "The WebUI refreshes live", because a manual POST skips rule 5 and
+      may probe); the TUI's =AccountLimitsApi= has no refresh method. Hence a
+      separate trigger and route rather than the manual POST: an older
+      daemon ignores an unknown body field and would run a manual "Refresh
+      all".
+    - =ManualRefresh::running= consults only manual in-flight marks, not
+      =AccountLimitsScheduler::in_flight()=; a manual POST during a stale
+      turn is stopped only by the host-lock re-judgement for paced or
+      backing-off paths. The view trigger checks both sets.
+
+*** Deliverables
+    - [X] Spec: the sections above (2026-11-05).
+    - [ ] Contract: =AccountLimitsViewRefreshRequest {accounts}= (at most 500
+      ids), the reasons =recent=, =not_stale=, =not_held= and =disabled= in
+      =refresh_reason=, trigger =view= on the wire; OpenAPI and the
+      TypeScript client (=refreshAccountLimitsOnView=) regenerated.
+    - [ ] Daemon: =RefreshTrigger::View=; =ManualRefresh::refresh_on_view=
+      (classify again, skip held/no-source/not-held/in-flight of either set,
+      =view-refresh-after=, claim, =spawn_run= with =run_within_host_cap=);
+      the scheduler's stale walk reused with the view spacing and no
+      reading-age gate; =refresh-on-view= (=BoolSafe(false)=) and
+      =view-refresh-after= in =[credentials.account-limits]=. A hub answers
+      =503=.
+    - [ ] WebUI: the view model's =viewRefreshTargets= (the order of (a)) and
+      the page's single send after the first rendered rows (or when the tab
+      first becomes visible); "queued" and the detail's "Not refreshed on
+      open: …" line; =404= and =503= remembered for the page's life.
+    - [ ] TUI: =AccountLimitsApi::refresh_on_view= (no-op default), sent by
+      the feed after the first =Snapshot=; wired by =ah-cli= to the local
+      daemon with the connection-bound GUI token, never starting a daemon;
+      =queued= in the Data cell.
+    - [ ] Tests below, each with its falsifying mutation run red and restored.
+    - [ ] The NEEDS-LIVE step below.
+
+*** Verification
+    Rust runs are inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=; WebUI runs with the app's vitest, tsc, eslint and prettier. Invented fixtures only (accounts such as =claude:alpha-1=, =codex:beta-2=); no test calls a real provider.
+
+    - test_name: the table renders before the view refresh answers (AL53)
+      file: webui/app/src/routes/portal/__tests__/account-limits-view-refresh.test.tsx
+      description: A client whose =listAccountLimits= resolves and whose view-refresh POST never resolves: every row is in the DOM; the POST was sent once, after the rows rendered, with the no-data, rolled-over and stale ids in that order and no held, no-source or refreshing id; a stream reconnect, a polling re-read and a sort change send nothing more.
+      status: pending
+      falsifying_mutation: awaiting the POST before the first render (the rows absent while it is pending): red; sending it on every list re-read: red.
+    - test_name: view refresh rows update one by one (AL53)
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: An accepted no-data row reads "queued", then "Refreshing…" on =refresh_started=, then its reading on =window_updated=, while the other rows keep theirs; a skipped row keeps its cell and its detail says "Not refreshed on open: backing off until 14:32"; a =503= answer adds no banner or row note.
+      status: pending
+      falsifying_mutation: a skipped view row showing the AL44 amber row note: red.
+    - test_name: test_al53_view_refresh_keeps_the_unattended_bounds
+      file: crates/ah-rest-server/src/account_limits/manual.rs
+      description: Against the fixture provider, a view refresh of a setup-token account with =probe.enabled= false makes no probe; of an OAuth account with a path backing off passes it over; of a held or fresh account, or one this device does not hold, skips it (=not_stale=, =not_held=); the fixture's inference endpoints count zero calls.
+      status: pending
+      falsifying_mutation: the view refresh run as a manual one (probe allowed): red.
+    - test_name: test_al53_no_duplicate_refresh_across_triggers
+      file: crates/ah-rest-server/src/account_limits/manual.rs
+      description: With a stale turn in flight for an account, a view refresh skips it =in_progress=; two view POSTs 10 s apart (two tabs) cost one call, the second skipped =recent= until =view-refresh-after=; a manual POST during a view refresh answers the view's refresh id.
+      status: pending
+      falsifying_mutation: =running= consulting only the manual marks (the scheduler's in-flight runs ignored): red.
+    - test_name: test_al53_view_refresh_waits_for_the_host_cap
+      file: crates/ah-rest-server/tests/account_limits_refresh.rs
+      description: Nine accounts on one host under a fake clock: six are called in the first minute, the rest after the cap frees, none ends =host_cap= within two waits; the POST answered =202= before any provider call.
+      status: pending
+      falsifying_mutation: the view run bypassing =run_within_host_cap=: red.
+    - test_name: test_al53_a_hub_and_an_older_daemon_refresh_nothing
+      file: crates/ah-rest-server/tests/account_limits_refresh.rs
+      description: A server with no scheduler answers the route =503=; =refresh-on-view = false= answers =202= with every account =disabled= and no call; a body sent to =POST /refresh= with an unknown =accounts= field is still a manual refresh of every account (why the route is separate).
+      status: pending
+    - test_name: tui_al53_the_first_frame_draws_before_the_view_refresh
+      file: crates/ah-tui/tests/account_limits_page.rs
+      description: A stub =AccountLimitsApi= whose =refresh_on_view= never completes: the first frame holds every row; the call came after the first =Snapshot= with the target ids; =queued= then =refreshing…= in the Data cell from the stream.
+      status: pending
+      falsifying_mutation: the feed calling =refresh_on_view= before reading the list: red.
+    - test_name: e2e_webui_account_limits_refreshes_a_new_account_on_open
+      file: webui/e2e-tests/tests/portal/e2e_webui_account_limits_dashboard.spec.ts
+      description: A real browser against the real Rust handler and the fixture provider: a registry account with no reading reads "no data yet" on first paint, then its windows without a reload; one provider call however many tabs open.
+      status: pending
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, after a re-pin that carries AL53; reported by account kind only, never an account name, id or token):
+
+    1. Add an account (=ah credentials login= or an import), then open =/portal/account-limits= at once. Success: the table appears immediately; the new account's row reads "queued" or "Refreshing…", then its limits, without a reload.
+    2. Open a second tab and =ah tui= (=F7=) within two minutes. Success: no second refresh of that account (its detail's last refresh is the first one's).
+    3. Open the hub's own WebUI. Success: the table appears, nothing refreshes and no error is shown.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-rest-server/src/account_limits/scheduler.rs= (=stale_reading=, =stale_turn=, =active_paths=, =unattended_probe_allowed=, =in_flight=, =RefreshTrigger=); =crates/ah-rest-server/src/account_limits/manual.rs= (=refresh_all=, =claim=, =running=, =spawn_run=, =run_within_host_cap=).
+    - =crates/ah-rest-api-contract/src/account_limits.rs= (=AccountLimitsRefreshRequest=, =AccountLimitsRefreshAccepted=, =refresh_reason=).
+    - =webui/app/src/routes/portal/account-limits.tsx=; =webui/shared/src/viewmodel/account-limits-vm.ts= (=windowFreshnessAt=, =refreshRequested=, =applyRefreshStarted=); =webui/app/src/components/portal/AccountLimitsDashboard.tsx=.
+    - =crates/ah-tui/src/account_limits/= (=mod.rs= =AccountLimitsApi=, =page.rs= the feed); =crates/ah-account-limits-hub/src/dense.rs= (=awaits_first_observation=, =rolled_over=); =crates/ah-cli/src/credentials/status.rs= (=post_refresh=, the GUI token).
+
+** AL54: Usage as a number coloured by severity, with no bars
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL28 AL42 AL43 AL44 AL48 AL51
+   :external_prereqs: Open Questions 27 and 28 (spec decisions, open)
+   :complexity: medium
+   :END:
+
+*** Goal
+    The operator's requirement (2) of 2026-11-04, verbatim: "COLOR-CODED
+    NUMERIC values: the usage bars are hard to read; show the %-consumed as
+    a numeric value color-coded by severity (green->amber->red by threshold)
+    for both the 5h and weekly columns, in WebUI + TUI + ah credentials
+    status (bars optional/secondary)."
+
+    Open Questions 27 and 28 are open, and the build waits for both. The thresholds are Option A's, as proposed. This milestone is drafted for numbers only, with no bar and no toggle (Option C of Open Question 28), on the WebUI, the TUI, =ah account-limits= and =ah credentials status=.
+
+    Recorded as AL-AREQ15. It supersedes AL44's bars, the part of AL44 that
+    removed the percentage beside them, and AL43's "no percentage is printed
+    in a row". Accepted when:
+    - (a) one severity rule, =ah_account_limits::usage_severity= and the
+      view model's =usageSeverityOf=, asserted against shared vectors:
+      =limited= (status =limited= or ≥ 100 %) red, =near= (≥ 90 %) red,
+      =high= (≥ 75 % or a provider =warning=) amber, =ok= (< 75 %) green,
+      =unknown= (no share) with no colour; the thresholds are the scheduler's
+      =HIGH_USAGE_PERCENT= and =NEAR_LIMIT_PERCENT=;
+    - (b) WebUI: the 5h and weekly cells print =42%= in the severity's text
+      colour, then the pace word (=under=, =over=, =full=) in the secondary
+      text colour, the ETA under them; no meter, no marker, no track and no
+      "Bars" toggle, in the table or in the row detail's per-window meters;
+      the accessible name and hover say the band and the pace in words,
+      with the ideal share;
+    - (c) TUI: =42%= in the severity's tone, then the pace word, the ETA on
+      the second line; no eighth-block track and no =│= marker; under
+      =NO_COLOR= or without colour, =near= bold and =limited= bold and
+      underlined, with =full=;
+    - (d) the TUI layout loses its bar step: a usage column is as wide as its
+      widest cell (=42% under=, =100% full=, =no 5h cap= 9 cells, =reset at
+      14:05= 14), never wider than today's, and at 70 columns every row
+      keeps its account, both numbers with their pace words, both resets and
+      the bankable count;
+    - (e) =ah credentials status= and =ah account-limits=: the share coloured
+      on a terminal with =NO_COLOR= unset or empty, byte-for-byte today's
+      output otherwise (neither draws a bar today); =--json= unchanged;
+    - (f) the pace does not vanish: the word beside the number (new on the
+      WebUI), the ETA, the WebUI's hover text and both row details keep it;
+      only the marker's graphic is dropped; =ah credentials status= showed
+      no pace and still shows none;
+    - (g) unchanged: AL51's =reset at 14:05= cell, AL48's "No 5h cap", "no
+      data yet", credits and the MiniMax =?= take no severity colour and keep
+      their text; every order is unchanged;
+    - (h) contrast: every number colour is at least 4.5:1 on the table's
+      backgrounds in the light and dark themes.
+
+*** Spec Changes
+    - =specs/Account-Limits-Dashboard.md=: AL-AREQ15; § "Numeric usage
+      coloured by severity (AL54, planned)" in § WebUI dashboard, with "Where
+      the pace goes when the bar goes" and the golden frames; Implementation
+      Status (a ☐ row); Open Questions 27 (thresholds) and 28 (bars), both open; Planned Changes 15. Written
+      before the code (2026-11-05).
+    - =specs/WebUI-PRD.md= § Account Limits Page, =specs/TUI-PRD.md=,
+      =specs/CLI/account-limits.md= § The table and =specs/CLI/credentials.md=
+      § ah credentials status: ☐ notes; when implemented, the "Dense table"
+      text of the dashboard spec (AL44's bars and "no percentage is
+      printed") and of WebUI-PRD and § "TUI limits page" ("Bars in a
+      terminal", "Narrow terminals") are rewritten to the number.
+
+*** Status
+    Planned (2026-11-05). Nothing is implemented. Open Questions 27 (Option A proposed) and 28 (bars, drafted to Option C) are open, and the build waits for both. Findings that shaped the spec:
+    - every surface takes its colour from the pace, not the consumption: the WebUI's
+      =PACE_FILL= (=AccountLimitsDashboard.tsx=, =PaceTone= from
+      =toLimitBarModel=) and the TUI's =bar_view= (=dense::Pace= to =Tone=),
+      so a heavily used window early in its period reads green;
+    - the pace today: on the WebUI, the fill's colour, the marker, the ETA
+      (=ETA_TEXT=), the hover text (=description=, "ideal burn 55% by now
+      (under ideal burn)") and the detail's =0.40× ideal pace=; on the TUI,
+      the bar's tone, the marker, the word after the bar (=WORD_WIDTH= 5),
+      the ETA and the detail; =ah account-limits= prints the word
+      (=bar_cell=: =42% under=); =ah credentials status= prints none;
+    - the numbers already exist on the CLI (=42% under= in
+      =credentials::dense_table=; =72% ↺1h12m= in =window_cell_in= of
+      =status.rs=), without colour; neither the CLI tables nor the TUI read
+      =NO_COLOR= today;
+    - the TUI's =LAYOUTS= shorten the bar from 10 cells to six before the
+      account is cut; with the word, a usage column is 16 or 12 cells;
+    - the WebUI row detail draws a bar per window too (=Meter=, =TONE_BAR=),
+      with its share printed beside it;
+    - the only usage thresholds in the code are the scheduler's 75 % and
+      90 % (=crates/ah-account-limits/src/schedule.rs=);
+    - the light theme's status tokens fail 4.5:1 as text (on =#f3f3f3=:
+      success 3.0:1, warning 2.7:1, error 4.4:1); the dark theme's pass
+      (≥ 7:1). Text tokens =#166534=, =#854d0e= and =#b91c1c= (6.4, 6.2 and
+      5.8:1) are proposed.
+
+*** Deliverables
+    - [X] Spec: the sections above (2026-11-05); Open Questions 27 and 28 open.
+    - [ ] =ah_account_limits::usage_severity= and =UsageSeverity=; shared vectors =crates/ah-account-limits/tests/fixtures/severity/vectors.json=; =usageSeverityOf= in the view model.
+    - [ ] WebUI: =LimitBarModel.severity=, =percentLabel= and the pace word printed; =LimitBar= draws the number and the word, its meter, fill and marker removed (=PACE_FILL= retired); the row detail's =Meter= without its bar (=TONE_BAR= retired); no toggle; the text tokens =--status-*-text= in =webui/app/src/app.css=.
+    - [ ] TUI: =dense::Bar= gains its severity; =BarView= prints the number and the word, =bar_cells= and the marker retired; =Layout= without its =bar= width and =LAYOUTS= without the bar step; the theme honours =NO_COLOR= with modifiers.
+    - [ ] CLI: =ah account-limits= and =ah credentials status= colour the share only on a terminal without =NO_COLOR=.
+    - [ ] Golden frames: =account_limits_page__al43_dense_table_70=, =…_100= and =…_160=, =…_al43_fallback_detail_100=, =…_al48_no_five_hour_cap_100= and =…_al51_rolled_over_100= re-recorded, each changing in its usage cells and column widths only (each change named in Status); new =…_al54_numbers_100=, =…_al54_numbers_70= and =…_al54_no_color_100=.
+    - [ ] Tests below, each with its falsifying mutation run red and restored.
+    - [ ] The NEEDS-LIVE step below.
+
+*** Verification
+    Rust runs are inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=; WebUI runs with the app's vitest, tsc, eslint and prettier. Invented fixtures only.
+
+    - test_name: test_al54_usage_severity_vectors
+      file: crates/ah-account-limits/src/severity.rs
+      description: The shared vectors (74.9 ok, 75 high, 89.9 high, 90 near, 100 limited, status warning at 10 % high, status limited with no share limited, no share unknown) give the stated severity.
+      status: pending
+      falsifying_mutation: the amber threshold at 80: red.
+    - test_name: usage severity matches the shared vectors (AL54)
+      file: webui/app/src/viewmodel/__tests__/account-limits-vm.test.ts
+      description: =usageSeverityOf= over the same vectors; =toLimitBarModel= gives =percentLabel= =42%=, =pace= =under= and =severity= =ok= for a 42 % window under its marker, =near= and =under= for 92 % under its marker (colour red, word under), its description naming the ideal share; and no severity for a rolled-over, no-cap or credits cell.
+      status: pending
+      falsifying_mutation: the severity read from the pace: red.
+    - test_name: AccountLimitsDashboard numeric cells without bars (AL54)
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: The cell's text is =42% under= with the =ok= class on the number; its accessible name names the band and the pace in words; no =role="meter"= element, fill or marker is in the table or in an opened row detail; the toolbar has no "Bars" control; the reset-only and "No 5h cap" cells keep their text and carry no severity class.
+      status: pending
+      falsifying_mutation: a meter drawn under the number: red; the pace word left out of the cell: red.
+    - test_name: light and dark theme contrast of the severity text tokens (AL54)
+      file: webui/app/src/__tests__/account-limits-contrast.test.ts
+      description: Reads the tokens from =app.css= and asserts at least 4.5:1 for each =--status-*-text= on =--surface-card=, =--surface-page= and =--surface-inset= in both themes.
+      status: pending
+      falsifying_mutation: =--status-warning-text= set to =#ca8a04= in the light theme: red.
+    - test_name: tui_al54_numbers_and_the_no_color_frame
+      file: crates/ah-tui/tests/account_limits_page.rs
+      description: Golden frames at 100 and 70 columns: =42% under=, =78% over= and =100% full= in their tones, no =█=, =░= or =│= marker in a usage cell, =reset at 11:50= and =no 5h cap= unchanged; at 70 columns every row keeps its account, both numbers with their words, both resets and the bankable count; with =NO_COLOR=1= the same text with bold and underline only.
+      status: pending
+      falsifying_mutation: the collapse dropping the pace word before the account is cut: red; a track drawn after the number: red.
+    - test_name: test_al54_credentials_status_has_colour_only_on_a_terminal
+      file: crates/ah-cli/src/credentials/status.rs
+      description: The table rendered for a terminal holds the SGR colour of each band around the share; for a pipe, and for a terminal with =NO_COLOR=1=, it is byte-identical to the pre-AL54 rendering of the same list; =--json= unchanged.
+      status: pending
+      falsifying_mutation: colour emitted off a terminal: red.
+    - test_name: test_al54_account_limits_table_gives_the_share_its_colour
+      file: crates/ah-cli/src/credentials/dense_table.rs
+      description: =42% under= coloured green on the number only, =91% over= red, =reset at 14:05= and =no 5h cap= without colour, on a terminal; unstyled off one.
+      status: pending
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, after a re-pin that carries AL54; reported by severity band only, never an account name, id or token):
+
+    1. On =/portal/account-limits= in the light and the dark theme, read each 5h and weekly number at a glance. Success: the numbers are legible, amber from 75 % and red from 90 %, a held account reads red, each number has its pace word, and no bar is drawn.
+    2. =ah tui= (=F7=) in a colour terminal 70 columns wide and with =NO_COLOR=1=, and =ah credentials status= on a terminal and piped to =cat=. Success: the same numbers, no bar; colour only where the terminal takes it.
+
+*** Modules to Study & Entry Points
+    - =webui/shared/src/viewmodel/account-limits-vm.ts= (=toLimitBarModel=, =LimitBarModel=, =PaceTone=, =PACE_WORDS=, =statusTone=); =webui/app/src/components/portal/AccountLimitsDashboard.tsx= (=LimitBar=, =Meter=, =PACE_FILL=, =TONE_BAR=, =ETA_TEXT=); =webui/app/src/app.css= (the status tokens).
+    - =crates/ah-account-limits-hub/src/dense.rs= (=bar_of=, =BarCell=, =Bar=, =Pace=); =crates/ah-tui/src/account_limits/view_model.rs= (=bar_view=) and =view.rs= (=tone_style=, =Layout=, =LAYOUTS=, =fit=, =bar_cells=); =crates/ah-tui/src/theme.rs=; =crates/ah-tui/tests/snapshots/= (the frames).
+    - =crates/ah-cli/src/credentials/status.rs= (=window_cell_in=, =other_cell=, =render_table_with=); =crates/ah-cli/src/credentials/dense_table.rs= (=bar_cell=); =crates/ah-account-limits/src/schedule.rs= (=HIGH_USAGE_PERCENT=, =NEAR_LIMIT_PERCENT=).
+
+** AL55: Retired, expired and signed-out accounts are collapsed out of the listing (device side)
+   :PROPERTIES:
+   :status: planned
+   :depends_on: AL6 AL30 AL39 AL40 AL41 AL42 AL43
+   :external_prereqs: none
+   :complexity: medium
+   :END:
+
+*** Goal
+    The operator's requirement (3) of 2026-11-04, verbatim: "DEAD/ORPHANED
+    ACCOUNT handling: the fleet view currently shows orphaned test entries
+    that no device holds and that cannot be retired/removed via credential
+    verbs (... OAuth expired, signed out, no holder). The dashboard should by
+    default HIDE or clearly separate dead accounts
+    (expired/signed-out/no-holder/retired), so test-pollution and dead
+    entries do not clutter the real listing; add a filter or a purge path.
+    Spec-first; coordinate the orphan-cleanup side with the hub owner."
+
+    The operator's scope decision of 2026-11-05, verbatim: "take OPTION 3
+    scope: spec + build the DEVICE side only — dashboard hides
+    retired/expired/signed-out by default, holderless entries stay listed,
+    with a filter. Record the hub-side (per-entry registry status,
+    holders/dead on hub reads, reversible forget/undo + tombstone table +
+    409 for live-device-held + audit event) as AL55-hub, status: pending
+    operator assignment of ownership." The hub side is AL55-hub, below.
+
+    Recorded as AL-AREQ16 (Open Questions 29 and 30, open). Accepted when:
+    - (a) one pure classification, =ah_account_limits::dead_reasons= and
+      the view model's =deadReasonsOf=, asserted against shared vectors and
+      evaluated by each surface at its clock: =retired= (the served
+      =registry_status= is =retired=; at once) and =expired= / =signed_out=
+      (every =credentials[]= entry signed out, invalid or past its re-login
+      expiry, and its newest window, passed expiry or =created_at_ms= more
+      than 7 days old, =dead-after=); a fresh sign-in makes it live at once;
+    - (b) a device's own list serves =registry_status= on each account
+      (additive); a server that has received device rosters leaves it out;
+    - (c) an entry that no device holds is not dead: such an account
+      stays listed as today, and nothing is forgotten, deleted or hidden on
+      the hub;
+    - (d) the WebUI and the TUI show dead accounts in one collapsed group
+      with a count, "Dead accounts (N)", at the end of the table, out of
+      every order, of "Available now" and of AL53's refresh on view; a
+      "Dead" state filter and a toggle show them; =ah account-limits= and
+      =ah credentials status= leave them out with a one-line counting
+      footer, =--dead= and =--all= list them, =--json= carries every
+      account as served;
+    - (e) on the hub's fleet view (what every surface shows when a hub is
+      configured) =expired= and =signed_out= are classified from the served
+      facts and windows; =retired= and entries no device holds are not, and stay
+      listed (spec § Dead accounts, "What AL55 can and cannot classify on
+      the hub's view");
+    - (f) Open Question 19 stands: no age bound on the roster union.
+
+*** Spec Changes
+    - =specs/Account-Limits-Dashboard.md=: AL-AREQ16; § "Dead accounts (AL55,
+      planned)" in § Hub as the source of truth, with "Which list a surface
+      shows" and "What AL55 can and cannot classify on the hub's view", and
+      § "AL55-hub: hub-side dead-account support (blocked)" after it;
+      Implementation Status (two ☐ rows); Open Questions 29 and 30
+      (open) and 31 (open, with AL55-hub); Planned Changes 16
+      and 17. Written before the code (2026-11-05).
+    - =specs/WebUI-PRD.md=, =specs/TUI-PRD.md=, =specs/CLI/account-limits.md=
+      (=--dead=, =--all=; =forget= marked AL55-hub, pending) and
+      =specs/CLI/credentials.md= (the status table; =remove= reaches this
+      device's registry only): ☐ notes.
+
+*** Status
+    Planned (2026-11-05). Nothing is implemented. Open Questions 29 (Option A proposed) and 30 (7 days, and retired at once, proposed) are open. The operator scoped this milestone to the device side on 2026-11-05; the hub side moved to
+    AL55-hub. Findings that shaped the spec:
+    - with a hub configured every display surface shows the hub's fleet
+      view: the CLI and the TUI read it directly
+      (=crates/ah-cli/src/credentials/hub_view.rs=), the WebUI through the
+      daemon's relay; a device's own list is shown only with no hub, under
+      =--local= (=?view=local=) or as the marked fallback copy;
+    - the registry status reaches no view: =registry_accounts= in
+      =handlers/account_limits.rs= reads each account's registry entry but
+      serves no status; =vault_credentials[].local_copy= (=retired=, set in
+      =ah_credentials::vault_account::view= only for a retired copy with a
+      holder record) is served on a device's own list, and no surface reads
+      it;
+    - the roster carries no registry status (=DaemonMembers::roster=), and
+      the hub lists the union of the devices' latest rosters
+      (=AccountLimitStore::roster_union=, =read_accounts_from=) with no
+      device per account, so on the hub's view a =Retired= copy
+      (=AccountStatus::Retired=) is indistinguishable from a live account;
+      the relaying daemon's own retired copy says nothing about the other
+      devices' copies (another device holds the login);
+    - signed out and expired are served per device on both views
+      (=credentials[].signed_in= and the expiry columns), facts from gone
+      devices included; a device writes a lapsed re-login expiry as
+      =signed_out= (AL6, =signed_in_state= in
+      =crates/ah-credentials/src/account_limits/facts.rs=), but a gone
+      device never derives again, so only its expiry columns show a later
+      lapse;
+    - =ah credentials remove= and =retire= act on the running device's
+      registry and vault; an account named only by a gone device's roster
+      is beyond them. That is the operator's orphaned test entry, which
+      AL55 classifies only when its facts say expired or signed out, and
+      AL55-hub otherwise.
+
+*** Deliverables
+    - [X] Spec: the sections above (2026-11-05), with Open Questions 29 and 30 open.
+    - [ ] =ah_account_limits::dead_reasons= (pure, over =registry_status=, =credentials[]=, the windows, =created_at_ms= and =DEAD_AFTER_MS= 7 days) with shared vectors =crates/ah-account-limits/tests/fixtures/dead/vectors.json=; =deadReasonsOf= in the view model over the same vectors.
+    - [ ] Device daemon: =registry_status= on each account of its own list (=registry_accounts=), left out once device rosters were received; OpenAPI and the TypeScript client regenerated.
+    - [ ] WebUI: the collapsed group, the "Dead" state filter, the "Show dead accounts" toggle, dead accounts out of every order, "Available now" and the view-refresh targets.
+    - [ ] TUI: the =▸ N dead accounts (d)= line and =d=, kept in =tui-state.toml=.
+    - [ ] CLI: the footer, =--dead= (with REASON) and =--all= on =ah account-limits= and =ah credentials status=.
+    - [ ] Tests below, each with its falsifying mutation run red and restored.
+    - [ ] The NEEDS-LIVE step below.
+
+*** Verification
+    Rust runs are inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=; WebUI runs with the app's vitest, tsc, eslint and prettier. Invented fixtures only (devices =dev-a=, =dev-gone=; accounts =claude:alpha-1=, =codex:lab-old=, =claude:ci-tmp-7=).
+
+    - test_name: test_al55_dead_reasons_vectors
+      file: crates/ah-account-limits/src/dead.rs
+      description: The shared vectors: =registry_status= =retired= is =retired= at once; every facts entry signed out and no window for 8 days is =signed_out=, for 6 days live; every entry's refresh expiry passed 8 days ago with no window since is =expired=; one device signed out and another signed in is live; a fresh signed-in facts entry after 8 signed-out days is live; no facts entry is live; =inactive= is live.
+      status: pending
+      falsifying_mutation: =signed_out= on any one entry (not every entry) read as dead: red; the 7-day grace applied to =retired=: red.
+    - test_name: test_al55_own_list_serves_registry_status
+      file: crates/ah-rest-server/tests/account_limits_hub_view.rs
+      description: A device daemon whose registry holds =claude:alpha-1= active and =codex:lab-old= retired serves each with its =registry_status=; a hub store with rosters from =dev-a= and =dev-gone= serves no =registry_status= on the union, and still lists every roster's accounts (Open Question 19).
+      status: pending
+      falsifying_mutation: the hub's union filled with its own registry's status: red.
+    - test_name: dead accounts collapse into one group (AL55)
+      file: webui/app/src/components/portal/__tests__/AccountLimitsDashboard.test.tsx
+      description: A retired and a signed-out-for-8-days account are not in the main rows; the group reads "Dead accounts (2)" collapsed (=aria-expanded= false) and opens with their reasons in words; the "Dead" filter lists only them; "Available now" counts none of them; an account no device holds, with no facts, stays in the main rows; no "Forget" control exists.
+      status: pending
+      falsifying_mutation: dead accounts left in the 5h underutilization order: red.
+    - test_name: one adaptive layout with a dead group (AL55 update)
+      file: webui/app/src/__tests__/account-limits-one-layout.test.tsx
+      description: The group is rows of the same table under the same headers, in every data state, and absent when no account is dead.
+      status: pending
+    - test_name: tui_al55_the_dead_line_and_its_toggle
+      file: crates/ah-tui/tests/account_limits_page.rs
+      description: The golden frame =al55_dead_collapsed_100= ends with =▸ 2 dead accounts (d)=; =d= opens it; the choice survives a restart through =tui-state.toml=.
+      status: pending
+      falsifying_mutation: the line counting live accounts: red.
+    - test_name: test_al55_cli_leaves_dead_accounts_out
+      file: crates/ah-cli/tests/account_limits_hub_view.rs
+      description: =ah account-limits= and =ah credentials status= against the fixture hub leave the signed-out and expired accounts out with the footer and keep the one no device holds; =--dead= lists them with REASON; =--all= lists every account; =--json= carries every account as served.
+      status: pending
+      falsifying_mutation: the footer counting an account no device holds: red.
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, after a re-pin that carries AL55; reported by count and reason only, never an account name, id, device id or token):
+
+    1. Open =/portal/account-limits= (the hub's fleet view). Success: entries expired or signed out for more than a week are in the collapsed "Dead accounts (N)" group with their reasons, not in the main table; entries no device holds whose facts say neither stay listed, as expected until AL55-hub.
+    2. Run =ah account-limits --local= on a device with a retired copy. Success: the retired copy is in the group.
+    3. Sign in to one dead account again. Success: it returns to the main table at the next read.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-rest-server/src/handlers/account_limits.rs= (=registry_accounts=, =read_accounts_from=); =crates/ah-local-db/src/account_limits.rs= (=roster_union=).
+    - =crates/ah-credentials/src/types.rs= (=AccountStatus::Retired=); =crates/ah-credentials/src/account_limits/facts.rs= (=signed_in_state=, the re-login expiry); =crates/ah-credentials/src/vault_account/view.rs= (=local_copy=).
+    - =webui/shared/src/viewmodel/account-limits-vm.ts= (=AccountStateFilter=, =matchesStateFilter=, =filterAccounts=, =toDashboardModel=); =crates/ah-tui/src/account_limits/=; =crates/ah-cli/src/credentials/status.rs=, =dense_table.rs=, =hub_view.rs=.
+
+** AL55-hub: hub-side dead-account support
+   :PROPERTIES:
+   :status: blocked
+   :depends_on: AL39 AL40 AL55
+   :external_prereqs: the operator's assignment of ownership (escalated 2026-11-05); Open Question 31
+   :complexity: large
+   :owner: unassigned
+   :END:
+
+*** Goal
+    The hub side of AL-AREQ16, split from AL55 by the operator's scope
+    decision of 2026-11-05 (quoted in AL55's Goal). Accepted when:
+    - (a) each roster entry carries the registry =status=
+      (=DaemonMembers::roster= sends it; the hub stores it and keeps it
+      through the roster read);
+    - (b) the hub's list, one account and SSE =snapshot= serve =holders[]=
+      (=device_id=, =roster_received_at_ms=, =registry_status=) and =dead=
+      (=null= or =reasons= and =since_ms=), by =ah_account_limits::dead_reasons=
+      extended with =no_live_holder= (every holder's roster older than
+      =holder-gone-after=), judging =retired=, =expired= and =signed_out=
+      over the live holders only; surfaces use the served =dead=;
+    - (c) a reversible forget and undo:
+      =POST= and =DELETE /api/v1/account-limits/{account_id}/forget=,
+      =ah account-limits forget <ACCOUNT> [--undo]=, the WebUI's "Forget"
+      in a dead account's detail, the daemon's relay forwarding both
+      routes (AL40); a returning device's roster or =--undo= lists the
+      account again;
+    - (d) a tombstone table =account_limit_forgotten= on SQLite and
+      PostgreSQL; nothing is deleted;
+    - (e) any account a live device holds is refused
+      =409 has_live_holder= naming its devices;
+    - (f) an =accounts_forgotten= audit event (=forgotten_by=), also sent on
+      the stream;
+    - (g) the =holder-gone-after= setting (7 days proposed), with
+      =dead-after= as a setting of the server that classifies;
+    - (h) who may forget is decided (Open Question 31).
+
+*** Spec Changes
+    - =specs/Account-Limits-Dashboard.md= § "AL55-hub: hub-side dead-account
+      support (blocked)", Implementation Status (a ☐ row), Open Question 31
+      and Planned Changes 17 (2026-11-05). With the work: the REST API table
+      (the forget routes, =accounts_forgotten=) and § "Which accounts the hub
+      lists" (the tombstone rule); =specs/CLI/account-limits.md= (=forget=).
+
+*** Status
+    Pending: the operator's assignment of ownership (escalated 2026-11-05;
+    the same question as the pending orphan test-account purge). Owner:
+    unassigned. Nothing is implemented, and nothing here may start until
+    the operator assigns it; Open Question 31 is decided with that
+    assignment. The coordination list that AL55 first addressed to a hub
+    owner is the content of this milestone: (1) store each roster entry's
+    =status=; (2) a roster read keeping each account's devices and times,
+    and =holders= / =dead= on the hub's list, one account and =snapshot=;
+    (3) the forget routes, the tombstone table (SQLite and PostgreSQL) and
+    the =409 has_live_holder= refusal; (4) the =accounts_forgotten= event
+    and its audit record; (5) the authorization of Open Question 31;
+    (6) =holder-gone-after= and =dead-after= as server settings.
+
+*** Deliverables
+    - [X] Spec: § "AL55-hub" and Open Question 31 (2026-11-05).
+    - [ ] Device: the roster entry's =status= sent by =DaemonMembers::roster=.
+    - [ ] Hub: =status= kept by =roster_union=; =holders= and =dead= on the hub's reads; =holder-gone-after= and =dead-after= settings.
+    - [ ] Hub: the forget routes, the =account_limit_forgotten= migrations (SQLite, PostgreSQL), the listing rule, =409 has_live_holder=, =accounts_forgotten=; the relay of the two routes (AL40).
+    - [ ] CLI: =ah account-limits forget [--undo]=; WebUI: the "Forget" button with its confirmation.
+    - [ ] Tests below, each with its falsifying mutation run red and restored.
+    - [ ] The NEEDS-LIVE step below.
+
+*** Verification
+    Rust runs are inside =scripts/nix-env.sh= with =AH_TEST_RESOURCE_GUARD=1 cargo nextest run=, the PostgreSQL legs with the snapshot daemon; WebUI runs with the app's vitest, tsc, eslint and prettier. Invented fixtures only (devices =dev-a=, =dev-gone=; accounts =claude:alpha-1=, =codex:lab-old=).
+
+    - test_name: test_al55hub_the_hub_serves_holders_and_dead
+      file: crates/ah-rest-server/tests/account_limits_hub_view.rs
+      description: A real hub store with rosters from =dev-a= (now) and =dev-gone= (8 days ago, the fixture clock): =codex:lab-old=, named only by =dev-gone=, is served =dead= =no_live_holder= with both rosters' times; =claude:alpha-1=, named by both, is live; a roster entry's =status= =retired= reaches =holders[].registry_status=; the roster union still lists both (Open Question 19).
+      status: pending
+      falsifying_mutation: =roster_union= dropping old rosters (an age bound): red.
+    - test_name: test_al55hub_forget_is_reversible_and_refused_for_a_live_holder
+      file: crates/ah-rest-server/tests/account_limits_hub_view.rs
+      description: On SQLite and PostgreSQL: forgetting =codex:lab-old= removes it from the list and records and sends =accounts_forgotten=, deleting no window or facts row; =dev-gone= pushing a roster naming it lists it again; =--undo= after a forget lists it again; forgetting =claude:alpha-1= answers =409 has_live_holder= naming =dev-a=; a proxy service token is refused =403=.
+      status: pending
+      falsifying_mutation: the forget deleting the account's rows: red; the forget accepted for a live holder: red.
+    - test_name: test_al55hub_cli_forget
+      file: crates/ah-cli/tests/account_limits_hub_view.rs
+      description: =ah account-limits forget= against the fixture hub exits 0 for an account no device holds and 1 for a live holder, naming the devices; =--undo= exits 0.
+      status: pending
+
+*** Manual steps required
+    NEEDS-LIVE (the operator, after a re-pin that carries AL55-hub; reported by count and reason only, never an account name, id, device id or token):
+
+    1. Open =/portal/account-limits=. Success: entries no device holds are in the "Dead accounts (N)" group with their reasons.
+    2. Forget one of them, from the WebUI or =ah account-limits forget=. Success: it leaves the group; =--undo= brings it back.
+    3. Try to forget an account a live device holds. Success: refused, naming the device and the credential verb.
+
+*** Modules to Study & Entry Points
+    - =crates/ah-local-db/src/account_limits.rs= (=roster_union=, =device_roster=, =DeviceRosterAccount=) and =migrations/20261031000100_account_limit_hub_view.up.sql=; =crates/ah-rest-server/src/handlers/account_limits.rs= (=read_accounts_from=, =add_device_status=).
+    - =crates/ah-rest-server/src/account_limits/sync.rs= (=DaemonMembers::roster=, =ROSTER_RESEND_PERIOD_MS=); =crates/ah-rest-server/src/account_limits/relay.rs=.
 
 * References
   - [[file:2026-10-21-Account-Limits-Dashboard.milestones.org][2026-10-21-Account-Limits-Dashboard.milestones.org]]: AL1-AL38, the original file this one was split from on 2026-11-04, with the plan's Introduction and the AL0 review responses.

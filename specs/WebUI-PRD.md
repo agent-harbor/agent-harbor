@@ -2721,6 +2721,28 @@ and it is unrelated to `/portal/usage` (Agent Harbor's own billing usage).
   after provider API: error (status_5xx)"). The page never asks for a refresh
   on its own (Account-Limits-Dashboard.md § "The fallback chain of an active
   refresh", "The WebUI refreshes live").
+- ☐ **Refresh on view (AL53, planned).** Once the table is drawn, the page asks
+  its daemon to refresh the rows with no reading, a rolled-over window or a
+  stale one (`POST /api/v1/account-limits/refresh:view`, trigger `view`, under
+  the unattended bounds), and each row turns "queued", "Refreshing…" and then
+  to its reading on its own; nothing waits for it, and the hub's own WebUI
+  sends nothing after its `503`. This replaces "never asks for a refresh on
+  its own" for page opens only
+  ([Account-Limits-Dashboard.md § Refresh on view](Account-Limits-Dashboard.md#refresh-on-view-al53-planned)).
+- ☐ **Numeric usage (AL54, planned).** The 5-hour and weekly cells print the
+  share (`42%`) in the severity colour of the shared thresholds (green below
+  75 %, amber from 75 %, red from 90 % and when limited), with light-theme
+  text tokens that meet 4.5:1, followed by the pace word (`42% under`). No
+  bar is drawn, in the table or the row detail, and there is no toggle (Open Question 28 is open); the pace stays in the word, the ETA and the hover
+  text. It supersedes AL44's bars and its "no printed percentage"
+  ([Account-Limits-Dashboard.md § Numeric usage coloured by severity](Account-Limits-Dashboard.md#numeric-usage-coloured-by-severity-al54-planned)).
+- ☐ **Dead accounts (AL55, planned).** Retired accounts and logins expired or
+  signed out for 7 days leave the main table for a collapsed "Dead accounts
+  (N)" group, with a "Dead" state filter and a "Show dead accounts" toggle.
+  On the hub's fleet view a retired copy cannot be told apart yet, and
+  entries that no device holds stay listed; holders and a "Forget" button
+  are AL55-hub, blocked until the operator assigns its owner
+  ([Account-Limits-Dashboard.md § Dead accounts](Account-Limits-Dashboard.md#dead-accounts-al55-planned)).
 - ☐ **Fleet view from the hub (AL41).** The page's reads return the hub's
   fleet view through the daemon's relay, and a header line or warning
   banner says where the data comes from, including when it is the local

@@ -14,6 +14,7 @@ pub mod capture_dir;
 pub mod collection_mode;
 pub mod compaction;
 pub mod config;
+pub mod content_coding;
 pub mod converters;
 /// TPWI M20: the credential broker as a **process**, and the
 /// `upstream_request_builder` seam the proxy reaches it through.

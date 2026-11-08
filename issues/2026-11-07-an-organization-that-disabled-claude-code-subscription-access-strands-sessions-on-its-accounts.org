@@ -130,3 +130,73 @@
   Expected: a fault body is classified on its decoded content, for every
   =Content-Encoding= the agent may offer (=gzip=, =deflate=, =br=, =zstd=),
   and the response passed on to the agent is unchanged.
+
+* Fix (2)
+
+  The issue stays *open* until the fleet proxy runs a build carrying this
+  fix; nothing here has been deployed.
+
+  =specs/Remote-LLM-Proxy-Account-Selection.md= § Fault bodies are read
+  decoded (decision Q116): every decision read from a buffered fault body
+  reads its decoded content, for identity, =gzip=/=x-gzip=, =deflate=, =br=,
+  =zstd= and a stacked list undone in order, bounded at 64 KiB of decoded
+  content; a body that does not decode or passes the bound recognises
+  nothing (only status and headers decide) and is still passed on. The
+  agent is passed the provider's bytes and headers unchanged; a body the
+  proxy rewrites itself (the earliest-reset =usage_limit_reached= body, the
+  overload hand-off) is written from the decoded content and sent without
+  =content-encoding=.
+
+  - =crates/llm-api-proxy/src/content_coding.rs= (new):
+    =decode_content_coding=, the one bounded decoder (=brotli-decompressor=,
+    =zstd= and =flate2=, already direct dependencies). The account-limits
+    usage-body decoder now calls it.
+  - =buffer_fault_body= (=mitm.rs=) decodes once when it buffers the body
+    and hands the decoded content to =replay_decision= (the remote proxy's
+    =decide_replay=: the organization refusal, =ACCOUNT_403_BODY_MARKERS=,
+    the =401= class, =classify_upstream_fault='s usage-limit bodies) and to
+    the overload =503= check; the response passed on still streams the
+    original bytes.
+  - Correction to the cause above: =reqwest= 0.12 decodes =gzip= whatever
+    set =Accept-Encoding= (its decompression layer, =tower-http='s
+    =Decompression=, decodes any response whose =content-encoding= is exactly
+    =gzip= and drops that header and =content-length=; =gzip= is the one
+    =reqwest= decompression feature the workspace builds, checked with
+    =cargo tree -e features=), so a =gzip= refusal was already recognised
+    and reaches the agent decoded; =br=, =zstd= and =deflate= were not.
+
+  Verification:
+  - =llm-api-proxy::remote_account_selection=
+    =a_compressed_organization_refusal_is_recognised_and_passed_on_unchanged=
+    (=403= and =401= as =br=, =403= as =zstd=, =deflate=, =gzip=, the agent
+    offering =gzip, deflate, br, zstd=): marked unhealthy, switched and
+    replayed; the named session given the refusal receives the provider's
+    encoded bytes and =content-encoding=. It fails with the decoding
+    reverted (the =br= refusal reaches the agent).
+  - =llm-api-proxy::remote_claude=
+    =a_held_login_its_organization_refuses_is_marked_and_the_session_moves=
+    now also runs the held login's refusal as =br= (=401=, =403=) and
+    =zstd=; it fails with the decoding reverted.
+  - =content_coding= unit tests: each codec, stacked lists, unknown codings,
+    corrupt and truncated input, output past the bound for each codec.
+  - =mitm= unit tests: a buffered fault body (two =content-encoding= lines,
+    =gzip= then =zstd=) is classified decoded and passed on as the encoded
+    bytes; a corrupt one is empty content and still passed on; a rewritten
+    body drops the provider's =content-encoding=. Each fails with its piece
+    reverted.
+
+  Once deployed, each of the three accounts is marked =organization_refused=
+  at its first refusal, so no manual pool change is needed; the mark is
+  written to the store's =account-health.json= and restored when
+  =serve-remote= starts, so it survives a restart until an operator
+  verifies the account.
+
+  Not covered:
+  - Local mode (=proxy.rs=) strips the agent's =Accept-Encoding=, so
+    =reqwest= negotiates and decodes =gzip= itself; its body classifiers
+    already read decoded text and are unchanged.
+  - The Responses stream hold-back reads a =200= event stream's raw bytes;
+    a compressed event stream is not inspected for an overload event (a
+    stream, not a buffered fault body).
+  - A refusal answered to a WebSocket upgrade is still not recognised (its
+    body is never read).
