@@ -97,6 +97,12 @@ impl MonitorPresence {
         self
     }
 
+    /// Whether this presence hands its writes to the daemon
+    /// ([`Self::with_forwarder`]); asserted by the call sites' tests.
+    pub fn has_forwarder(&self) -> bool {
+        self.forwarder.is_some()
+    }
+
     /// Presence in the daemon database at `database`, opened **read-only**
     /// for a caller that only asks [`Self::attached`] — the LLM API proxy,
     /// which owns no part of that database. It never creates the file and

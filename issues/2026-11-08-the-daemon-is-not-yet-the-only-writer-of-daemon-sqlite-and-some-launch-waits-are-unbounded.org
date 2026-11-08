@@ -1,0 +1,101 @@
+#+TITLE: The daemon is not yet the only writer of daemon.sqlite, and some launch waits are still unbounded
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agents @ 1e84a21f43b
+  :area: crates/ah-cli (run_sessions, detach, session_priority, agent/*), crates/ah-local-db, crates/ah-server (rpc), crates/ah-cli/src/daemon/runtime.rs
+  :related: [[file:2026-11-07-a-launch-waits-on-daemon-sqlite-for-the-notification-store.org][2026-11-07-a-launch-waits-on-daemon-sqlite-for-the-notification-store]]
+  :END:
+
+* Observed
+
+  The 2026-11-07 issue was closed with a narrower scope than its title: the agent
+  notification channel's writes go through the daemon, a launch's own writes are
+  bounded and named, and the daemon survives a low descriptor limit. What follows is
+  everything that issue found and did not do. The spec for the part that landed is
+  =specs/Agent-Notification-Channel.md= § "The daemon is the single writer" (route,
+  trust boundary, rollout rules); its approval is with the operator.
+
+* Expected
+
+  Every wait a launch makes on the daemon or its database ends with a named cause,
+  and viewers (=ah= launchers, recorders, reviewers) do not hold =daemon.sqlite='s
+  write lock, so the daemon is the only writer, with older pinned viewers tolerated
+  during a rollout.
+
+* Not yet moved behind the daemon (each needs a route decision)
+
+  - Run and session rows: =run_sessions.rs=, =review/run.rs=, =detach.rs=,
+    =session_priority.rs=, =agent/start.rs=. Bounded and named today, still written
+    by the launching process.
+  - Session cost, report and history: =session_cost.rs=, =session_report.rs=,
+    =agent/session_affinity.rs=, =agent/prompt_assembly.rs=, =sub_session_reporting.rs=,
+    =branch_context.rs=, =sandbox_jobs.rs=.
+  - Workspace enrollment and migration: =workspace_db_layer.rs=,
+    =workspace_enrollment.rs=, =workspace_migrate.rs=.
+  - Account-limit workers: =credentials/usage_refresh.rs=, =agent/limit_rollover.rs=,
+    =daemon/account_limits_import.rs=, =daemon/account_limits_sync.rs=,
+    =daemon/account_limits_scheduler.rs= (these also still use the default pool of
+    ten, not the daemon's bounded four).
+  - Other: =agent/launch_wait=, =server/enrollment_pool.rs=, =supervisor_notify.rs=,
+    =agent_session_safety_prompt.rs=, the store open in =ah-fs-snapshots/src/cleanup.rs=.
+  - Every =NotificationStore::open_at_url= still returns a writable pool; only the
+    calls routed through a forwarder are forwarded.
+
+  Approach to reuse: the queue-write protocol (=ah-notification-routing/src/queue_forward.rs=,
+  =ControlRequest::QueueWrite=, the sandbox-peer refusal, the direct-write fallback and
+  the 4 s daemon budget). Each kind of write needs its own operation or a generic
+  statement route, which is a design decision.
+
+* Unbounded or unnamed launch waits
+
+  - Default-pool opens with the 60 s busy timeout and an indefinite migration wait:
+    =agent/prompt_assembly.rs= (when virtual fragments are referenced),
+    =workspace_db_layer.rs= (reached from =config.rs= on every command's config load),
+    =agent/workspace.rs= (starting-point selector), =agent/branch.rs= (=--branch=).
+  - The terminal write's follow-ups after a lock timeout (=record_badge_attribution=,
+    =reconcile_parent_task=, the Git freeze) each wait their own bound.
+  - The pool's 30 s connection-acquire timeout is neither matched nor named.
+  - The forwarder's dial (=ah_ipc::connect= in =ah-server/src/queue_forwarder.rs=) is
+    outside its deadline.
+
+* A skipped registration returns as success
+
+  =RunSessions::write_session= returns =Ok(())= after a lock timeout, so
+  =register_launch_session= returns normally. =detach::warn_if_name_unrecorded= runs
+  only when the open returned =None=, so a =--name= whose row was never written is not
+  warned about, and the =tasks.create= row written earlier stays orphaned (the cleanup
+  runs only on =Err=). The later =session_tenant= error says "could not resolve capture
+  tenant", which blames the wrong thing. Expected: a skipped registration is reported
+  as one, the name warning fires, and the task row is cleaned up.
+
+* Residuals of the queue-write route
+
+  - The daemon's admission budget for =state.db= (=daemon/runtime.rs=, =ConnectionBudget=)
+    is sized from a pool of ten while the daemon's opens use four.
+  - A hanging old daemon (accepts, never answers) costs each monitor heartbeat the 5 s
+    deadline and never gets one through; presence then lapses after 30 s and the TUI
+    and proxy may deliver alongside the monitor.
+  - Frame length is read as a =u32= and allocated before the steering gate runs
+    (pre-existing); nothing caps the new payload's strings or vectors, and =max_events=
+    is honoured as sent.
+  - The forwarder trusts the control socket path in the pid file after only a
+    liveness check; its reply (a drain) becomes agent input.
+  - A drain or claim reply lost exactly at the 4 s / 5 s boundary can still lose
+    events; an idempotency token is not designed.
+  - A sandboxed caller that heartbeats pays a refused round trip and an =ah_audit=
+    warning each time; whether the monitor runs sandboxed was not determined.
+  - Windows admits every control-socket peer (no sandbox attestation); the pipe ACL is
+    the only boundary.
+  - The fd test loads idle control sockets and one write, not the SQLite handle mix of
+    the incident; a failed =setrlimit= and the macOS ceiling are untested.
+  - =just lint-rust= fails in this workspace's =just= shell (=cargo-clippy is not on
+    PATH=); =nix develop= has it.
+  - A shallow partial clone cannot lazily fetch blobs through the "repro pool transport"
+    (=upload-pack: not our ref=); fetching the blobs by id from =origin= worked.
+
+* Resolution
+
+  Open.

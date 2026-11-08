@@ -1595,6 +1595,25 @@ mod tests {
         text
     }
 
+    /// The injector's database route claims through the daemon, not by writing
+    /// the file itself.
+    ///
+    /// Fails if `Injector::new` stops handing the claimer the daemon forwarder.
+    #[tokio::test]
+    async fn the_injectors_database_route_claims_through_the_daemon() {
+        let ledger = Ledger::new().await;
+        let injector = Injector::new(
+            ledger.scope(None),
+            InjectionBoundary::NextTurn,
+            "claude_code",
+        );
+        assert!(
+            injector.database.has_forwarder(),
+            "a recorder that claims on the database itself would hold the write lock the \
+             daemon is meant to be the only holder of"
+        );
+    }
+
     /// The injector claims a batch, asks for it to be typed and keeps the
     /// claim only when it was: a notice the loop did not type is released and
     /// stays queued, a typed one is not offered again. A handed-down endpoint

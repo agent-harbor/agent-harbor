@@ -3011,6 +3011,13 @@ mod tests {
         )
         .expect("the session's own monitor records its presence");
         assert_eq!(handed.endpoint, Some(PathBuf::from(&socket)));
+        // The database fallback of the heartbeat goes to the daemon too: a
+        // monitor that dropped the forwarder would write the file itself every
+        // five seconds for the life of the session.
+        assert!(
+            handed.presence.has_forwarder(),
+            "the monitor's presence must be built with the daemon forwarder"
+        );
         let elsewhere = own_reader_presence(
             &target,
             Path::new("/unused/daemon.sqlite"),

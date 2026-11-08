@@ -380,6 +380,14 @@ impl AgentEventQueue {
         &self.pool
     }
 
+    /// Whether this queue hands its writes to the daemon
+    /// ([`Self::with_forwarder`]). A viewer's call site that drops the
+    /// forwarder silently goes back to writing the file itself, so the sites
+    /// assert this in a test.
+    pub fn has_forwarder(&self) -> bool {
+        self.forwarder.is_some()
+    }
+
     /// The allowlist this queue admits against.
     pub fn allowlist(&self) -> &AdmissionAllowlist {
         &self.allowlist

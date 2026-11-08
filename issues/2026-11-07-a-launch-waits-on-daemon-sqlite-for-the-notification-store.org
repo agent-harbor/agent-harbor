@@ -2,8 +2,9 @@
 
 * Issue
   :PROPERTIES:
-  :status: in-progress
+  :status: resolved
   :recorded: 2026-11-07
+  :resolved: 2026-11-08
   :observed_in: high-mem-server, fleet pin 6zr8x8g9 (ah 0.6.16), =ah claude ... -- --version= probes
   :area: crates/ah-cli/src/session_progress.rs (opening the notification store at launch), crates/ah-notification-routing (migration lock), crates/ah-local-db
   :related: [[file:2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced.org][2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced]]
@@ -98,7 +99,7 @@
     =genesis_schema.rs='s =migrations_over_a_current_database_wait_for_an_unrelated_writer=
     comment is corrected; the package passes (275/275).
 
-* Still open
+* Still open (as of the first push; superseded by the Resolution below)
 
   - *Direct writers to =daemon.sqlite= outside the daemon are not moved.* Viewers
     and launchers still open the database and write it in about 70 call sites
@@ -144,7 +145,7 @@
     non-current open under the same lock, and the timeout branch's stderr line,
     have no test yet.
 
-* Status against the three parts of the scope (2026-11-08)
+* Status against the three parts of the scope (2026-11-08, first push; superseded by the Resolution below)
 
   1. *Viewers stop writing daemon.sqlite; the daemon is the only writer.* Not met.
      No writer has been moved behind the daemon's API or IPC. What changed is
@@ -200,7 +201,7 @@
   - The bounded =RunSessions::open= (launch registration) was written, reverted for
     lack of a regression test, and is still to do.
 
-* Hand-off (2026-11-08): part (2) remaining, part (1), and the 256-fd test
+* Hand-off (2026-11-08): part (2) remaining, part (1), and the 256-fd test (carried out; see the Resolution)
 
 ** Part (2): bound the launch-path writes after the open (not started)
 
@@ -352,8 +353,22 @@
     (=cargo-clippy is not on PATH=); clippy ran with =nix develop= over the seven
     changed packages and was clean after three fixes.
 
-** Status
 
-  Left open: part 1 is partial (the notification channel moved, the groups above
-  did not) and the launch residuals above stand. Closing needs the manager's call
-  on whether the listed unmoved writers are a separate issue.
+* Resolution
+
+  Closed 2026-11-08 with the scope that landed (commits =e5d11e52fab=, merged to
+  =agents= by =1e84a21f43b=):
+
+  - *Viewer progress-channel writes go through the daemon.* The queue-write route over
+    the control socket, with the direct-write fallback and tolerance of older viewers;
+    the writers moved are listed above.
+  - *Launch waits are bounded and name their cause,* on the terminal and in the log:
+    the pool's busy timeout under a bounded open, the =RunSessions= writes, the daemon
+    start and join waits.
+  - *The daemon survives a low inherited descriptor limit* (the Linux scenario test).
+
+  Everything else this issue found, and nothing it fixed, moved to
+  [[file:2026-11-08-the-daemon-is-not-yet-the-only-writer-of-daemon-sqlite-and-some-launch-waits-are-unbounded.org][2026-11-08-the-daemon-is-not-yet-the-only-writer-of-daemon-sqlite-and-some-launch-waits-are-unbounded]]:
+  the unmoved writers, the unbounded default-pool opens, the skipped registration that
+  returns as success, and the residuals of the route. The spec section's approval is
+  with the operator.

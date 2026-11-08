@@ -273,6 +273,12 @@ impl InjectionClaimer {
         self
     }
 
+    /// Whether the database route hands its claims to the daemon
+    /// ([`Self::with_forwarder`]); asserted by the call sites' tests.
+    pub fn has_forwarder(&self) -> bool {
+        self.forwarder.is_some()
+    }
+
     /// The session's queue on the database route: `Ok(None)` while there is
     /// no database or no such session (looked up again next time).
     async fn database_queue(
