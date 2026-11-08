@@ -147,7 +147,12 @@ Release builds abort on a panic. Two things follow, and both are rules:
   that thread may hold the log's lock, nor one on the helper thread that
   writes the record, and the hook waits at most 2 s for the
   record, so a log locked by a stopped process does not keep the panicking one
-  from aborting. `ah` installs this hook at startup
+  from aborting. Before it writes, the hook waits, also at most 2 s, until the
+  background writer has written the records queued before the panic, as the
+  kept notices do ([A terminal another program draws on](#a-terminal-another-program-draws-on)):
+  the panic record follows what led up to it, and an abort does not discard
+  that lead-up. The two waits may hold an abort back by up to about 4 s.
+  `ah` installs this hook at startup
   (`ah_logging::record_panic`), and so does the capture wrapper
   `llm-api-proxy` when it logs to a file (`ah_logging::install_panic_hook`).
   The session-file audit worker replaces it on purpose, because its panic

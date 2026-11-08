@@ -1165,9 +1165,12 @@ const LOG_WRITER_THREAD: &str = "ah-log-writer";
 /// panic on the log-writer thread itself is not recorded: that thread may
 /// hold the log's lock. The hook waits at most [`SYNC_RECORD_DEADLINE`] for
 /// the record, so a log locked by a stopped process does not keep this one
-/// from aborting. Every failure is ignored: a panic hook has nowhere to report
-/// one. A build that unwinds (development, tests) records every panic too,
-/// caught ones included.
+/// from aborting. Before that, the records still queued for the background
+/// writer are written ([`flush_log_queue`], bounded the same way), so the
+/// panic record follows the records logged before the panic, as the kept
+/// notices of a stop do, and an abort does not discard them. Every failure is
+/// ignored: a panic hook has nowhere to report one. A build that unwinds
+/// (development, tests) records every panic too, caught ones included.
 pub fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
     let thread = std::thread::current();
     let thread_name = thread.name().unwrap_or("unnamed");
@@ -1179,6 +1182,7 @@ pub fn record_panic(info: &std::panic::PanicHookInfo<'_>) {
     let Some(path) = CURRENT_LOG_FILE_PATH.get() else {
         return;
     };
+    flush_log_queue();
     let payload = info.payload();
     let message = payload
         .downcast_ref::<String>()
@@ -1304,9 +1308,10 @@ fn flush_marker_ticket(buffer: &[u8]) -> Option<u64> {
 
 /// Wait until the background log writer has written every record queued
 /// before this call, at most [`SYNC_RECORD_DEADLINE`]; for a writer of
-/// records outside that queue ([`write_kept_notices_to_log_file`]) whose
-/// records must come after them. Does nothing without a file log, once its
-/// writer was told to stop, or on that writer's own thread.
+/// records outside that queue ([`write_kept_notices_to_log_file`],
+/// [`record_panic`]) whose records must come after them. Does nothing
+/// without a file log, once its writer was told to stop, or on that writer's
+/// own thread.
 ///
 /// A marker with a ticket goes through the queue, behind those records;
 /// the writer reports each marker it reaches, and the queue keeps its order,

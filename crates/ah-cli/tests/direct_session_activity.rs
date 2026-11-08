@@ -204,10 +204,19 @@ async fn claude_stop_hook_projects_awaiting_input(passthrough: bool) {
 import json, os, pathlib, subprocess, sys, time
 if '--version' in sys.argv:
     print('2.1.272 (Claude Code)'); sys.exit(0)
+# Claude Code runs the hooks of every settings source, so the process
+# settings (`--settings`, which may hold only the status line) add to the
+# user's file, where an isolated launch writes its hooks.
+documents = []
+user_settings = pathlib.Path.home() / '.claude/settings.json'
+if user_settings.exists():
+    documents.append(json.loads(user_settings.read_text()))
 if '--settings' in sys.argv:
-    settings = json.loads(sys.argv[sys.argv.index('--settings') + 1])
-else:
-    settings = json.loads((pathlib.Path.home() / '.claude/settings.json').read_text())
+    documents.append(json.loads(sys.argv[sys.argv.index('--settings') + 1]))
+settings = {{'hooks': {{}}}}
+for document in documents:
+    for name, groups in document.get('hooks', {{}}).items():
+        settings['hooks'].setdefault(name, []).extend(groups)
 def hook(name):
     for group in settings.get('hooks', {{}}).get(name, []):
         for entry in group.get('hooks', []):

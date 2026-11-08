@@ -4,7 +4,7 @@
   :PROPERTIES:
   :status: open
   :recorded: 2026-10-23
-  :observed_in: agent-harbor v0.6.16 release run 39737446693 (tag fa112aba76b); release.yml at e500fafa82d; dry run 42074316354 attempts 1 and 2 @ 7ee08caec2
+  :observed_in: agent-harbor v0.6.16 release run 39737446693 (tag fa112aba76b); release.yml at e500fafa82d; dry run 42074316354 attempts 1 and 2 @ 7ee08caec2; release run 42434308640 (v0.6.17 @ e02ab8096) attempts 1 and 2, including build-and-upload-repos
   :area: .github/workflows/release.yml (verify-linux-packages, "Download Linux artifacts")
   :END:
 
@@ -33,6 +33,14 @@
   The job downloads only what it verifies, so the download costs minutes on
   any runner and the 60-minute budget goes to the container checks.
 
+* Evidence
+
+  The jobs API and the logs of the jobs named above
+  (=gh api repos/agent-harbor/agent-harbor/actions/jobs/<id>/logs=): the
+  "Download Linux artifacts" step's start and end, the artifact size the
+  action prints, and the "List artifacts" listing. The dated sections below
+  add the later runs.
+
 * Suggested direction
 
   - Upload the three verified files as their own small artifact from
@@ -41,6 +49,14 @@
     slowest pool.
   - Consider making =publish= wait for this job, as it already waits for
     =verify-electron-linux= through =build-and-upload-repos=.
+
+* Related
+
+  - =.github/workflows/release.yml=: =verify-linux-packages= (=timeout-minutes:
+    60=) and =build-and-upload-repos= (=timeout-minutes: 120=), which download
+    the =linux-packages= and =linux-repo-packages= artifacts whole.
+  - =specs/Packaging.md= § "WebUI embedding and verification (all
+    =ah=-bearing channels)", Verification contract.
 
 * 2026-11-07: recurrence in dry run 42074316354, every check passing
 
@@ -140,3 +156,68 @@
   *Decision, 2026-11-08 (operator, Zahary Karadjov):* "File issue, no change
   now". v0.6.17 is tagged with this job unchanged (=timeout-minutes: 60=, one
   download of the whole artifact).
+
+* 2026-11-08: the v0.6.17 release run truncated a job the publish job needs
+
+  Observed in release run 42434308640 (tag =v0.6.17= on =e02ab8096=). Read
+  from the jobs API and the job logs on 2026-11-08. This time the silent
+  truncation hit =build-and-upload-repos=, which the publish job requires, so
+  attempt 1 of the release could not publish.
+
+  - *build-and-upload-repos, attempt 1* (job 128685215484, runner
+    garm-dto7ljpxgs1q). "Download Linux CLI packages"
+    (=actions/download-artifact@v4=, artifact =linux-repo-packages=) started
+    at 09:12:58Z:
+
+    #+begin_src text
+    09:12:59Z - linux-repo-packages (ID: 13611354013, Size: 8462600094, Expected Digest: sha256:b8eb2d578321eae275cf13dfa1d5c210b180592944f5b46c1f923f43d37f8f7b)
+    09:12:59Z Starting download of artifact to: .../agent-harbor/dist/packages
+    #+end_src
+
+    It printed no "SHA256 digest of downloaded artifact" and no "Artifact
+    download completed successfully." line, and the jobs API reports the step
+    =success= at 10:08:05Z, after 55 minutes. The next download, of
+    =electron-linux-x64=, printed both lines two minutes later. "List
+    downloaded packages" then showed the last file written from the first
+    artifact cut short:
+
+    #+begin_src text
+    -rw-r--r-- 1 runner runner 1619673209 Nov  8 10:07 agent-harbor_1.0_amd64.deb
+    #+end_src
+
+    The APT, YUM, Alpine and Arch repositories were built from that
+    directory without complaint. "Verify APT repository installation"
+    (=scripts/verify-apt-repo.sh=) then failed installing the package:
+
+    #+begin_src text
+    dpkg-deb (subprocess): cannot copy archive member from '/var/cache/apt/archives/agent-harbor_1.0_amd64.deb' to decompressor pipe: unexpected end of file or stream
+    dpkg-deb (subprocess): decompressing archive '/var/cache/apt/archives/agent-harbor_1.0_amd64.deb' (size=1619673209) member 'data.tar': lzma error: internal error (bug)
+    dpkg-deb: error: <decompress> subprocess returned error exit status 2
+    #+end_src
+
+    The job failed with exit code 100 and the steps after it, the upload
+    among them, were skipped, so nothing was uploaded. The release attempt
+    failed here. This time an installation check caught the truncated
+    file; had it been one that no check installs, the repositories would
+    have been signed and uploaded with it (inferred from the step order,
+    not observed).
+  - *build-and-upload-repos, attempt 2* (job 128725042979, persistent runner
+    gpu-server-001-agent-harbor-002) passed. Its "Download Linux CLI
+    packages" step alone took 83 minutes (12:04:45Z to 13:27:54Z) of the job's
+    120.
+  - *verify-linux-packages* timed out at 60 minutes in both attempts, both
+    times still in "Download Linux artifacts" (=linux-packages=, 11,630,906,532
+    bytes): job 128685215470 on garm-ta7pspyyjj98 (09:08:57Z to 10:08:29Z)
+    and job 128700177704 on garm-ofuznnyly4b1 (10:15:04Z to 11:14:43Z). The
+    three container checks never ran, in either attempt.
+
+  So the same transfer problem has now reached a required job. The
+  truncation is the more serious half: a download step that reports
+  =success= with part of its artifact on disk lets the repositories be built
+  and signed from whatever arrived, and only a check that happens to open the
+  short file stops it. The expectation recorded on 2026-11-08 above (a
+  partial download fails the download step itself) applies to
+  =build-and-upload-repos= as much as to this job. The proposed checks
+  (compare =dist/= with the artifact's size or its "Expected Digest") would
+  have failed attempt 1 at 10:08 with the cause named, instead of at 10:12
+  in =dpkg-deb=.

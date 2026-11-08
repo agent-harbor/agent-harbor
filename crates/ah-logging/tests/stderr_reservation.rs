@@ -64,7 +64,7 @@ fn child(scenario: &str, log: &Path) -> ! {
         ah_logging::LogFormat::Plaintext,
         log,
         ah_logging::FileLoggingConfig {
-            max_file_size_bytes: if scenario == "queued" {
+            max_file_size_bytes: if scenario.starts_with("queued") {
                 QUEUED_MAX_FILE_SIZE
             } else {
                 MAX_FILE_SIZE
@@ -118,6 +118,20 @@ fn child(scenario: &str, log: &Path) -> ! {
             ah_logging::write_kept_notices_to_log_file();
             // A signal's default action ends the process: no destructor runs,
             // and what is still queued is lost.
+            std::process::exit(0);
+        }
+        "queued-panic" => {
+            for record in 0..QUEUED_RECORDS {
+                tracing::info!("queued record {record}");
+            }
+            // At once, while the background writer still has them queued.
+            let _ = std::thread::Builder::new()
+                .name("while-the-agent-runs".to_string())
+                .spawn(|| panic!("injected panic after queued records"))
+                .expect("spawn")
+                .join();
+            // A release build aborts right after the panic hook: no
+            // destructor runs, and what is still queued is lost.
             std::process::exit(0);
         }
         other => panic!("unknown scenario {other}"),
@@ -313,5 +327,41 @@ fn the_kept_notices_follow_the_records_queued_before_the_stop() {
     assert!(
         notice_at.is_some_and(|notice| Some(notice) > last_record_at),
         "the kept notice follows the queued records ({summary})"
+    );
+}
+
+/// A panic is recorded after the records logged before it, as the kept
+/// notices are on a stop: the panic hook waits for the background writer's
+/// queue first. A release build aborts right after the hook, and the records
+/// still queued would otherwise land after the panic record, or not at all.
+#[test]
+fn the_panic_record_follows_the_records_queued_before_the_panic() {
+    child_if_asked();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = dir.path().join("reserved.log");
+    let output = run_child(
+        "the_panic_record_follows_the_records_queued_before_the_panic",
+        "queued-panic",
+        &log,
+    );
+    assert!(output.status.success(), "the child succeeds: {output:?}");
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let last_record = format!("queued record {}", QUEUED_RECORDS - 1);
+    let last_record_at = lines.iter().position(|line| line.ends_with(&last_record));
+    let panic_at = lines
+        .iter()
+        .position(|line| line.contains("ERROR panic") && line.contains("injected panic"));
+    let summary = format!(
+        "{} lines; last queued record at {last_record_at:?}, panic at {panic_at:?}",
+        lines.len()
+    );
+    assert!(
+        last_record_at.is_some(),
+        "every record queued before the panic is in the log file ({summary})"
+    );
+    assert!(
+        panic_at.is_some_and(|panic| Some(panic) > last_record_at),
+        "the panic record follows the queued records ({summary})"
     );
 }
