@@ -179,15 +179,24 @@ builds abort, see [Panics](#panics)), the reservation never ends: the hook
 writes the kept notices and its own at once, before the abort
 ([LLM-Request-Capture.md § The wrapper's own log](LLM-Request-Capture.md#the-wrappers-own-log)).
 
-A stop (`SIGTERM`, `SIGINT`, `SIGHUP`) while stderr is reserved means the
-terminal is being shut down or interrupted, so the kept notices go to the log
-file instead: a reservation ended with `StderrReservation::end_into_log_file`
-writes them there, and a process that the signal is about to end, whose
-reservation never ends, writes them with
-`ah_logging::write_kept_notices_to_log_file`. Each notice becomes one WARN
-record of target `ah_logging` in the log's own format, written synchronously
-through the same writer rules as the panic record (bounded by the same 2 s
-wait), and scrubbed of secrets. Without a log file they go to stderr.
+A process that exits because of a stop (`SIGTERM`, `SIGINT`, `SIGHUP`) it
+received while stderr was reserved is leaving a terminal that is being shut
+down or interrupted, so the kept notices go to the log file instead: a
+reservation ended with `StderrReservation::end_into_log_file` writes them
+there, and a process that the signal is about to end, whose reservation never
+ends, writes them with `ah_logging::write_kept_notices_to_log_file`. A stop the
+process outlives is not one: a Ctrl-C the program on the terminal handles,
+after which both carry on, leaves the notices for stderr when the reservation
+ends, as without a signal. Which exits count is the caller's to decide
+([LLM-Request-Capture.md § The wrapper's own log](LLM-Request-Capture.md#the-wrappers-own-log)).
+Each notice becomes one WARN record of target `ah_logging` in the log's own
+format, written synchronously through the same writer rules as the panic
+record (bounded by the same 2 s wait), and scrubbed of secrets. Before they
+are written, the records still queued for the background log writer are
+written, so the notices follow every record logged before them; that wait is
+bounded by 2 s too, and it is never made from a signal handler (the caller of
+`write_kept_notices_to_log_file` is an ordinary thread). Without a log file
+they go to stderr.
 
 ## Default Log Levels
 
