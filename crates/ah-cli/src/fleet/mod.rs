@@ -29,10 +29,10 @@
 //! # Why failures are written to the row
 //!
 //! §2.4.2 is explicit that a self-enrollment failure "is recorded on the
-//! enrollment row and surfaced by `ah enroll status`, but it **never** fails
+//! enrollment row and surfaced by `ah login status`, but it **never** fails
 //! the user's actual command". A process-local error would not survive the
 //! daemon, which may stop or be restarted at any time — so the row carries
-//! [`EnrollmentEntry::last_error`] and `ah enroll status` reads it back off
+//! [`EnrollmentEntry::last_error`] and `ah login status` reads it back off
 //! disk.
 
 use std::path::PathBuf;
@@ -330,7 +330,7 @@ fn staged_capability_is_usable(paths: &EnrollmentPaths, name: &str) -> bool {
 pub async fn reconcile_once(ctx: &FleetContext) -> Result<(ReconcileSummary, EnrollmentRegistry)> {
     let registry_path = ctx.paths.registry_path();
 
-    // Serialize the whole read-modify-write against `ah enroll install`'s.
+    // Serialize the whole read-modify-write against the unattended `ah login`'s.
     // Acquired off the runtime because `flock` blocks the calling thread.
     let lock_path = registry_path.clone();
     let _lock = tokio::task::spawn_blocking(move || RegistryLock::acquire(&lock_path))
@@ -518,7 +518,7 @@ async fn ensure_auto_row(
     // First enrollment has no retry loop to fail closed out of — the next
     // reconciliation pass is the retry — so the classification is flattened
     // here. `RemintRefusal`'s `Display` still names the withholding policy, and
-    // §2.4.2 wants that recorded on the row and surfaced by `ah enroll status`,
+    // §2.4.2 wants that recorded on the row and surfaced by `ah login status`,
     // which is exactly what the caller does with this error.
     let mint = mint_self_enroll_token(session, device_id.as_str(), &device_name).await?;
 
@@ -539,7 +539,7 @@ async fn ensure_auto_row(
         fleet_url: Some(mint.fleet_url.clone()),
         // The bootstrap-redeeming path is the SPIFFE provider's: it redeems the
         // staged token at `POST /api/v1/executors/enroll`, writes the SVID, and
-        // only then dials. Same code path `ah enroll install --bootstrap-token`
+        // only then dials. Same code path `ah login --bootstrap-token`
         // produces, which is what makes the operator and automatic flows one
         // mechanism rather than two.
         identity_provider: IdentityProviderKind::Spiffe,
@@ -591,7 +591,7 @@ fn auto_row_skeleton(name: &str, server: &str) -> EnrollmentEntry {
     EnrollmentEntry::new(name, server).with_source(EnrollmentSource::Auto)
 }
 
-/// Record a per-row failure so `ah enroll status` can report it (§2.4.2).
+/// Record a per-row failure so `ah login status` can report it (§2.4.2).
 ///
 /// When no row exists yet the failure still needs a home, so a bare auto row is
 /// created to carry it. That row has no `bootstrap_source` and no identity
@@ -599,7 +599,7 @@ fn auto_row_skeleton(name: &str, server: &str) -> EnrollmentEntry {
 /// is a diagnostic, not an enrollment.
 fn record_failure(registry: &mut EnrollmentRegistry, name: &str, server: &str, error: &str) {
     // A fleet's refusal may quote the credential it was sent, and the row is
-    // shown by `ah enroll status` (specs/Fleet-Observability.md FOBS-AREQ4).
+    // shown by `ah login status` (specs/Fleet-Observability.md FOBS-AREQ4).
     let error = ah_rest_api_contract::redaction::redact_secrets(error);
     if let Some(row) = registry.get_mut(name) {
         // Defensive: `reconcile_once` already refuses to reach an operator row,
@@ -690,7 +690,7 @@ async fn mint_self_enroll_token(
     if !status.is_success() {
         // The 403 body names the withholding policy (§2.4.5) and the 409 names
         // the outstanding enrollment; both are exactly what an operator needs
-        // in `ah enroll status`, so carry the server's own words rather than
+        // in `ah login status`, so carry the server's own words rather than
         // paraphrasing them.
         if let Some(refusal) = policy_denial(status, &body) {
             return Err(refusal);
@@ -779,7 +779,7 @@ fn summarize(body: &[u8]) -> String {
 
 /// Write the `bootstrap.json` the SPIFFE connector redeems.
 ///
-/// Same shape `ah enroll install --bootstrap-token` writes
+/// Same shape `ah login --bootstrap-token` writes
 /// (`crate::enroll::write_bootstrap_source`): `vm_id` is the
 /// server-authoritative executor identity that the QUIC `Hello` must present,
 /// and `enrollment.token` is the single-use capability. Mode 0600, written to a
@@ -981,7 +981,7 @@ async fn remint_auto_enrollment(
 ) -> std::result::Result<EnrollmentEntry, RemintRefusal> {
     let registry_path = ctx.paths.registry_path();
 
-    // Same lock the reconciler and `ah enroll install` take: a re-mint is a
+    // Same lock the reconciler and `ah login --bootstrap-token-file` take: a re-mint is a
     // read-modify-write of the whole registry and must not interleave with one.
     let lock_path = registry_path.clone();
     let _lock = tokio::task::spawn_blocking(move || RegistryLock::acquire(&lock_path))
@@ -1038,7 +1038,7 @@ async fn remint_auto_enrollment(
         Err(refusal) => {
             // The diagnostic belongs on the row as well as in the runtime
             // status: the row survives the daemon that observed the refusal, so
-            // `ah enroll status` can still explain a machine that is not
+            // `ah login status` can still explain a machine that is not
             // enrolled after a restart. The registry lock is already held.
             record_failure(
                 &mut registry,
@@ -1542,7 +1542,7 @@ mod tests {
         });
 
         // Stage the operator's own registry there, the way
-        // `ah enroll --state-dir <dir> install` would have.
+        // `ah login --state-dir <dir> --bootstrap-token-file <PATH>` would have.
         let mut staged = EnrollmentRegistry::default();
         staged.upsert(operator_row("ops", "https://ops.example.com"));
         staged
@@ -1588,7 +1588,7 @@ mod tests {
         );
     }
 
-    /// A fleet's refusal is stored in the registry row that `ah enroll
+    /// A fleet's refusal is stored in the registry row that `ah login
     /// status` shows; text quoting a credential is kept scrubbed
     /// (specs/Fleet-Observability.md FOBS-AREQ4).
     #[test]

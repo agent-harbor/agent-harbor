@@ -9,7 +9,7 @@
 //! self-enrollment (Executor-Enrollment.md §2.4): instead of a human copying a
 //! token out of a web UI, an operator runs one command against a named
 //! `[servers.<name>]` catalog entry and gets back the single-use bootstrap
-//! token plus the fleet QUIC URL to feed into `ah enroll install
+//! token plus the fleet QUIC URL to feed into `ah login
 //! --bootstrap-token <token> --fleet-url <url>` on the machine being enrolled
 //! (Executor-Enrollment.md §2.3).
 //!
@@ -68,7 +68,7 @@ pub(crate) struct MintResponse {
 
 /// `POST /api/v1/executors/bootstrap-token` on `target` for `executor_id`.
 ///
-/// Shared by `ah executors mint-token` and `ah enroll install --api-key-file`
+/// Shared by `ah executors mint-token` and `ah login --api-key-file`
 /// (Self-Hosted-Fleet.md §3.2). The response is decoded in two steps so that a
 /// body of an unexpected shape fails with the decoder's message alone: the
 /// generic REST helper quotes the whole body on a decode failure, and this
@@ -128,7 +128,7 @@ impl MintTokenArgs {
             println!("executor_id:     {}", resp.executor_id);
             println!("expires_at_unix: {}", resp.expires_at_unix);
             println!(
-                "\nEnroll the target host with:\n  ah enroll install --remote-server {base_url} \
+                "\nEnroll the target host with:\n  ah login --server {base_url} \
                  --fleet-url {} --bootstrap-token {}",
                 resp.fleet_url, resp.bootstrap_token
             );

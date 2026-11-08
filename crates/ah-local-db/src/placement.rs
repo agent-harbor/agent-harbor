@@ -173,7 +173,7 @@ impl SessionPlacementRequest {
 ///
 /// * the requesting principal **is** its owner, or
 /// * it has been **widened** — an `executor_team_authorizations` row grants it
-///   to a team the requesting principal is a live member of (`ah enroll share
+///   to a team the requesting principal is a live member of (`ah login share
 ///   --team <id>`).
 ///
 /// An executor with a NULL `owner_user_id` (every operator and cloud-VM
@@ -737,7 +737,7 @@ impl<'pool> ExecutorPlacementMatcher<'pool> {
     /// (Executor-Enrollment.md §2.4.5) "the resulting executor is created
     /// owner-scoped: placement only considers it for sessions whose requesting
     /// principal is its enrolling user, unless the user explicitly widens it
-    /// with `ah enroll share --team <id>`".
+    /// with `ah login share --team <id>`".
     ///
     /// This is what a session-launch path wants, and [`Self::with_scope`] is
     /// not. `with_scope` answers "which executors belong to this org's fleet",

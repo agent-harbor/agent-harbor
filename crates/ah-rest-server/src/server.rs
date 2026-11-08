@@ -1958,7 +1958,7 @@ impl Server {
                 post(handlers::executor_enrollment::self_enroll),
             )
             // Fleet Connect M1 — widen an owner-scoped enrollment to a team
-            // the caller is a live member of (`ah enroll share --team <id>`).
+            // the caller is a live member of (`ah login share --team <id>`).
             .route(
                 "/executors/:id/share",
                 post(handlers::executor_enrollment::share_executor),

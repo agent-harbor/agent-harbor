@@ -35,7 +35,7 @@ use ah_cli::enroll::paths::EnrollmentPaths;
 use ah_cli::service::{self, ServiceState};
 
 /// Regression guard that runs on every platform, elevated or not:
-/// `ah enroll daemon <verb>` must no longer be an M9 `TODO` print.
+/// `ah login service <verb>` must no longer be an M9 `TODO` print.
 ///
 /// Deliberately makes no claim about the exit status — on a host with
 /// no service supervisor at all (a bare container without systemd) the
@@ -43,7 +43,7 @@ use ah_cli::service::{self, ServiceState};
 /// back is the stub text.
 ///
 /// Unlike the [`scm`] tests below this one cannot use a throwaway
-/// service name: `ah enroll daemon` has no `--service-name` flag, so
+/// service name: `ah login service` has no `--service-name` flag, so
 /// `enable`/`disable`/`restart` necessarily drive the *real*
 /// per-host registration. It therefore refuses to run the mutating
 /// verbs when that registration already exists — re-pointing a
@@ -66,7 +66,7 @@ fn enroll_daemon_subcommands_are_no_longer_m9_todo_stubs() {
         ci_skip_tracker::record_skipped_test(
             "enroll_daemon_subcommands_are_no_longer_m9_todo_stubs::mutating_verbs",
             "a real enrollment-daemon service is registered on this host; enable/disable/\
-             restart would clobber it, and `ah enroll daemon` has no throwaway-name flag",
+             restart would clobber it, and `ah login service` has no throwaway-name flag",
         );
     } else {
         verbs.extend(["enable", "disable", "restart"]);
@@ -75,14 +75,14 @@ fn enroll_daemon_subcommands_are_no_longer_m9_todo_stubs() {
     for verb in verbs {
         let out = std::process::Command::new(&ah)
             .args([
-                "enroll",
+                "login",
                 "--state-dir",
                 &state.path().to_string_lossy(),
-                "daemon",
+                "service",
                 verb,
             ])
             .output()
-            .unwrap_or_else(|e| panic!("spawn `ah enroll daemon {verb}`: {e}"));
+            .unwrap_or_else(|e| panic!("spawn `ah login service {verb}`: {e}"));
         let combined = format!(
             "{}{}",
             String::from_utf8_lossy(&out.stdout),
@@ -90,7 +90,15 @@ fn enroll_daemon_subcommands_are_no_longer_m9_todo_stubs() {
         );
         assert!(
             !combined.contains("TODO(M9)"),
-            "`ah enroll daemon {verb}` still prints the M9 stub: {combined}"
+            "`ah login service {verb}` still prints the M9 stub: {combined}"
+        );
+        // The stub check alone would also pass for a command line that no
+        // longer parses; a usage error is not "a clear error from the
+        // service manager".
+        assert!(
+            out.status.code() != Some(2) && !combined.contains("unrecognized subcommand"),
+            "`ah login service {verb}` must reach the service manager, not fail to parse: \
+             {combined}"
         );
     }
 }

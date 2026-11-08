@@ -30,6 +30,9 @@
 #      `--api-key-file`, so the key's path never reaches ExecStart or the
 #      script; an enrollment with both or neither credential fails the
 #      module's assertions with a message naming it.
+#   9. Login-First-Onboarding M6: each declarative enrollment runs the
+#      unattended `ah login --server … --enrollment … --unless-enrolled`,
+#      never the retired `ah enroll`.
 #
 # Run with:
 #
@@ -445,6 +448,42 @@ let
     else
       throw "§3.2 assertion failed: an enrollment with both or neither of bootstrapTokenFile/apiKeyFile must fail the module assertions with a message naming it; got both=${builtins.toJSON both} neither=${builtins.toJSON neither}";
 
+  # Login-First-Onboarding M6: every declarative enrollment is made by the
+  # unattended form of `ah login` (CLI/login.md § Unattended enrollment and
+  # enrollment management), with the retired `ah enroll` nowhere in it.
+  assertEnrollmentsUseLogin =
+    let
+      sc = credsConfig.systemd.services.ah-enrollment-daemon.serviceConfig;
+      # Quoting is the shell's business; compare the words.
+      script = lib.replaceStrings [ "'" ] [ "" ] (
+        builtins.unsafeDiscardStringContext (builtins.head sc.ExecStartPre).text
+      );
+      invocations = lib.filter (lib.hasInfix "/bin/ah ") (lib.splitString "\n" script);
+      enrolls =
+        name: server: credential:
+        lib.any (
+          line:
+          lib.hasInfix "/bin/ah login --state-dir " line
+          && lib.hasInfix " --server ${server} --enrollment ${name} " line
+          && lib.hasInfix " --identity-provider spiffe --unless-enrolled" line
+          && lib.hasInfix credential line
+        ) invocations;
+    in
+    if
+      builtins.length invocations == 2
+      &&
+        enrolls "hub" "https://hub.example.test:3001"
+          "--bootstrap-token-file \"$CREDENTIALS_DIRECTORY\"/bootstrap-token-hub"
+      &&
+        enrolls "edge" "https://edge.example.test:3001"
+          "--api-key-file \"$CREDENTIALS_DIRECTORY\"/api-key-edge"
+      && !(lib.any (lib.hasInfix "/bin/ah enroll") invocations)
+      && !(lib.any (lib.hasInfix " --remote-server ") invocations)
+    then
+      true
+    else
+      throw "M6 assertion failed: each declarative enrollment must run `ah login --state-dir … --server <remoteServer> --enrollment <name> --identity-provider spiffe --unless-enrolled` with its credential flag, and never `ah enroll`; script:\n${script}";
+
   allChecks = [
     assertWantedByEmpty
     assertExecStartContainsSuffix
@@ -461,6 +500,7 @@ let
     assertServiceAccountDeclared
     assertEnrollmentCredentials
     assertExactlyOneEnrollmentCredential
+    assertEnrollmentsUseLogin
   ];
 
 in

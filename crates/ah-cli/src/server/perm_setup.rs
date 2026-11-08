@@ -116,7 +116,7 @@ pub struct GroupIds {
     "required Unix group '{group}' is missing on this host. \
      Run the enrollment-daemon postinstall script (packaging/linux/postinstall.sh) \
      or, on NixOS, enable `services.agent-harbor.enrollment-daemon`. \
-     See `ah enroll daemon --help` for setup instructions."
+     See `ah login service --help` for setup instructions."
 )]
 pub struct MissingGroupError {
     pub group: String,

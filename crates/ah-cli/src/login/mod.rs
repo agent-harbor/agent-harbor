@@ -66,7 +66,7 @@ pub enum UnlockMethod {
 // flags (`--state-dir`, `--control-socket`) before the subcommand.
 pub struct LoginArgs {
     // Manage this machine's enrollments instead of signing in
-    // (`ah enroll` is folded into `ah login`; CLI/login.md).
+    // (CLI/login.md § Unattended enrollment and enrollment management).
     #[command(subcommand)]
     pub command: Option<enrollment::LoginCommands>,
 
@@ -135,8 +135,8 @@ pub struct LoginArgs {
     /// In the unattended form (with `--unless-enrolled`, `--fleet-url`,
     /// `--enrollment`, an identity option, …) the key instead mints a
     /// bootstrap token for this host at `--server` and installs an operator
-    /// enrollment with it, as `ah enroll install --api-key-file` does
-    /// (Self-Hosted-Fleet §3.2). Not combinable with `--bootstrap-token[-file]`.
+    /// enrollment with it (Self-Hosted-Fleet §3.2). Not combinable with
+    /// `--bootstrap-token[-file]`.
     #[arg(
         long = "api-key-file",
         value_name = "PATH",
@@ -337,7 +337,7 @@ impl LoginArgs {
                 print_line(&format!("Logged in to {server}."));
                 if fleet_summary.is_some() {
                     print_line(
-                        "This computer is joining your fleet; run `ah enroll status` to check.",
+                        "This computer is joining your fleet; run `ah login status` to check.",
                     );
                 }
                 // "Offer to add one" when logging in by URL with no catalog entry.
@@ -408,7 +408,7 @@ impl LoginArgs {
             }
             print_line(&format!("Logged in to {server}."));
             if fleet_summary.is_some() {
-                print_line("This computer is joining your fleet; run `ah enroll status` to check.");
+                print_line("This computer is joining your fleet; run `ah login status` to check.");
             }
             if synced {
                 print_line(

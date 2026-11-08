@@ -8088,7 +8088,7 @@ pub struct Executor {
     pub org_id: Option<String>,
 
     /// Provenance of the enrollment that put this executor in the fleet:
-    /// `"operator"` for a row a human installed with `ah enroll install`
+    /// `"operator"` for a row a human installed with the unattended `ah login`
     /// (Executor-Enrollment.md §2.3), `"auto"` for one the signed-in user's
     /// per-user daemon enrolled on their behalf (§2.4).
     ///

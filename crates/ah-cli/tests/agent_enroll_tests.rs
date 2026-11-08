@@ -561,12 +561,13 @@ fn test_parity_execution_mode_determination() {
 }
 
 // =============================================================================
-// M9 Deprecation Test (`ah executor enroll` → `ah enroll install`)
+// M9 Deprecation Test (`ah executor enroll` → the unattended `ah login`)
 // =============================================================================
 
 /// `ah executor enroll --remote-server <url>` must:
 ///   1. exit 0,
-///   2. print a deprecation note to stderr containing "use `ah enroll install`",
+///   2. print a deprecation note to stderr naming its replacement,
+///      "use `ah login --server <URL> --bootstrap-token-file <PATH>`",
 ///   3. write the equivalent entry into enrollments.toml (the install
 ///      side effect, sans the long-running QUIC connection).
 #[test]
@@ -607,7 +608,7 @@ fn legacy_ah_executor_enroll_forwards_with_warning() {
         output.status
     );
     assert!(
-        stderr.contains("use `ah enroll install`"),
+        stderr.contains("use `ah login --server <URL> --bootstrap-token-file <PATH>`"),
         "missing deprecation note in stderr: {stderr}"
     );
 
