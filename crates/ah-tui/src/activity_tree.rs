@@ -57,10 +57,13 @@ pub(crate) struct TreeClasses {
 /// it. For another agent the tree feeds `background` (the supervisor's adopted
 /// children) only where the declaration observes it. An agent the spec does
 /// not name observes nothing, so its checkpoint is never reached on a guess.
+/// `hook_sub_agents` is whether the recorder receives the agent's sub-agent
+/// hooks (the passthrough recorder does; the native one refuses them).
 pub(crate) fn activity_observability(
     agent_software: Option<&str>,
     tree: &TreeFeed,
     ledger: bool,
+    hook_sub_agents: bool,
 ) -> (ah_agent_activity::Observability, TreeClasses) {
     let declaration = agent_software.and_then(ah_agent_activity::declaration_for_software);
     let Some(declaration) = declaration else {
@@ -83,6 +86,11 @@ pub(crate) fn activity_observability(
         background: declaration.observability.background && listed && !ledger,
     };
     let mut observability = declaration.observability;
+    // Sub-agents come from the transcript ledger or from the agent's own hooks
+    // (the passthrough recorder forwards them); without either, nothing ever
+    // reports one, so reading the class as empty would open a checkpoint under
+    // a running sub-agent. It is unobservable instead (OD-19 (c)).
+    observability.sub_agents = observability.sub_agents && (ledger || hook_sub_agents);
     observability.tool_executions = classes.tool_executions;
     observability.background = classes.background;
     if ledger {
@@ -179,13 +187,19 @@ mod tests {
     #[test]
     fn declared_tool_executions_need_relays() {
         for agent in ["codex", "grok", "opencode"] {
-            let (without_tree, _) = activity_observability(Some(agent), &TreeFeed::None, false);
+            let (without_tree, _) =
+                activity_observability(Some(agent), &TreeFeed::None, false, false);
             assert!(!without_tree.tool_executions, "{agent}: nothing feeds it");
-            let (without_relays, classes) =
-                activity_observability(Some(agent), &TreeFeed::Listed { relay: None }, false);
+            let (without_relays, classes) = activity_observability(
+                Some(agent),
+                &TreeFeed::Listed { relay: None },
+                false,
+                false,
+            );
             assert!(!without_relays.tool_executions, "{agent}: no relay to see");
             assert!(!classes.tool_executions);
-            let (with_relays, classes) = activity_observability(Some(agent), &with_relay(), false);
+            let (with_relays, classes) =
+                activity_observability(Some(agent), &with_relay(), false, false);
             assert!(with_relays.tool_executions, "{agent}: the relays feed it");
             assert!(classes.tool_executions);
         }
@@ -196,12 +210,26 @@ mod tests {
     /// agent the spec does not name observes nothing through the tree.
     #[test]
     fn an_undeclared_class_stays_unobservable() {
-        let (agy, classes) = activity_observability(Some("agy"), &with_relay(), false);
+        let (agy, classes) = activity_observability(Some("agy"), &with_relay(), false, false);
         assert!(!agy.tool_executions);
         assert!(!classes.tool_executions);
-        let (unknown, classes) = activity_observability(Some("gemini"), &with_relay(), false);
+        let (unknown, classes) =
+            activity_observability(Some("gemini"), &with_relay(), false, false);
         assert_eq!(unknown, ah_agent_activity::Observability::none());
         assert_eq!(classes, TreeClasses::default());
+    }
+
+    /// Claude Code without its ledger and without the sub-agent hooks (the
+    /// native recorder with no session watcher) cannot see a sub-agent, so the
+    /// class blocks the checkpoint rather than read as empty.
+    #[test]
+    fn sub_agents_need_the_ledger_or_the_hooks() {
+        let (no_feed, _) = activity_observability(Some("claude"), &with_relay(), false, false);
+        assert!(!no_feed.sub_agents, "nothing would report a sub-agent");
+        let (hooks, _) = activity_observability(Some("claude"), &with_relay(), false, true);
+        assert!(hooks.sub_agents, "the passthrough recorder's hooks feed it");
+        let (ledger, _) = activity_observability(Some("claude"), &with_relay(), true, false);
+        assert!(ledger.sub_agents, "the ledger reads them");
     }
 
     /// Claude Code's ledger owns both classes: the tree feeds neither, even with
@@ -209,14 +237,14 @@ mod tests {
     /// agent's declaration does not observe (agy's stays its own child).
     #[test]
     fn the_ledger_owns_claude_codes_classes() {
-        let (claude, classes) = activity_observability(Some("claude"), &with_relay(), true);
+        let (claude, classes) = activity_observability(Some("claude"), &with_relay(), true, false);
         assert!(
             claude.tool_executions && claude.background,
             "the ledger observes them"
         );
         assert_eq!(classes, TreeClasses::default(), "the tree feeds neither");
         let (agy, classes) =
-            activity_observability(Some("agy"), &TreeFeed::Listed { relay: None }, false);
+            activity_observability(Some("agy"), &TreeFeed::Listed { relay: None }, false, false);
         assert!(!agy.background && !classes.background);
     }
 }

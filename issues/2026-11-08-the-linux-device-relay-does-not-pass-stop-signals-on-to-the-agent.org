@@ -1,0 +1,88 @@
+#+TITLE: The Linux device relay does not pass stop signals on to the agent
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor @ origin/agents f790e6aba7; code reading, not measured
+  :area: crates/llm-api-proxy/src/remote/relay.rs, crates/ah-proc-contain/src/forward_signals.rs
+  :END:
+
+* Observed
+
+  The capture wrapper's device relay (=llm-api-proxy raw-tls-mitm-launch
+  --remote-proxy=, =relay::run_launch= in
+  =crates/llm-api-proxy/src/remote/relay.rs=) starts the agent and waits for
+  it with a plain wait, on Linux as on every platform:
+
+  : let status = child.status().await;
+
+  The local launch on Linux (=run_raw_tls_mitm_launch= in
+  =crates/llm-api-proxy/src/main.rs=, through
+  =llm_api_proxy::terminal_reservation::run_agent_as_stand_in=) runs the agent
+  through =ah_proc_contain::forward_signals::run_as_stand_in= instead:
+  =SIGHUP=, =SIGINT= and =SIGTERM= sent to the wrapper are passed on to the
+  agent, the agent is killed when the wrapper dies (=PR_SET_PDEATHSIG=), and
+  the wrapper exits with the agent's code. The relay has none of that:
+
+  - A =SIGTERM= or =SIGHUP= addressed to the relay's PID ends the relay. The
+    agent is not in the signal's path and keeps running, re-parented to the
+    nearest subreaper or =init=; nothing kills it, as the relay does not set
+    =PR_SET_PDEATHSIG= for it. Its relay listener and the credential shim's
+    link went with the relay, so its next provider request fails.
+  - The terminal's Ctrl-C reaches the whole foreground process group, the
+    relay included, and ends the relay. An agent that reads Ctrl-C as
+    "interrupt the turn" (as interactive agents do) survives it without its
+    proxy.
+  - Whatever =run_launch= does after the agent's exit (aborting the shim and
+    relay tasks, the final traffic report, the refused-tunnel summary,
+    decision Q104) never runs.
+
+  Since 2026-11-08, while the agent runs with the relay's stdio
+  (=--inherit-child-stdio=), the relay handles the three signals with
+  =llm_api_proxy::terminal_reservation::KeptNoticesOnStop=: it writes the
+  notices it holds back from the agent's terminal to its log file, then
+  re-raises the signal with its default action. The relay still dies, and the
+  agent is still left behind as described above.
+
+* Expected
+
+  specs/LLM-Request-Capture.md "When capture runs: the default and the
+  opt-outs": "A captured launch must look the same to its caller as an
+  uncaptured one, in which the agent replaces the launcher process [...] A
+  session stop, a closed terminal or a killed launcher therefore ends the
+  agent as it did before capture was on by default." The device relay is a
+  captured launch like the local one.
+
+  On Linux the relay should behave as the local launch does: =SIGTERM=,
+  =SIGHUP= and =SIGINT= sent to it reach the agent once (a Ctrl-C the agent
+  received itself not a second time), the relay waits for the agent, runs its
+  own clean-up and exits with the agent's code, and the agent does not
+  outlive a relay that died.
+
+* Evidence
+
+  Inferred from the wait above; not measured. A reproduction on Linux: start
+  =llm-api-proxy raw-tls-mitm-launch --remote-proxy ... --inherit-child-stdio
+  -- sh -c 'trap "touch $MARKER; exit 0" TERM; while :; do sleep 1; done'=,
+  =kill -TERM= the relay's PID: the marker is never written and =pgrep= still
+  finds the shell. The same against the local launch writes the marker.
+
+* Suggested direction
+
+  Run the relay's agent through =run_as_stand_in= on Linux, as the local
+  launch does (=terminal_reservation::run_agent_as_stand_in=, which also ends
+  the stderr reservation by the rule the local launch follows), on a blocking
+  thread that lives until it returns (the parent-death signal belongs to the
+  forking thread). =KeptNoticesOnStop= is then no longer needed on Linux; the
+  relay's clean-up after the agent's exit must stay bounded, as a stop now
+  waits for it.
+
+* Related
+
+  - issues/2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent.org
+    (the same gap on macOS, for the local launch and the relay alike: there
+    =forward_signals= does not exist yet).
+  - issues/2026-10-13-a-group-addressed-kill-to-a-forwarding-launcher-reaches-its-command-twice.org
+    (the Linux forwarding's double-delivery limit, which the relay would
+    inherit).

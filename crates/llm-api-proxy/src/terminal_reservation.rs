@@ -4,26 +4,70 @@
 //! The capture wrapper (`raw-tls-mitm-launch --inherit-child-stdio`) shares
 //! the agent's terminal and reserves its stderr while the agent runs
 //! (`ah_logging::reserve_stderr`): ah-logging's notices wait for the agent's
-//! exit. A stop (`SIGTERM`, `SIGINT`, `SIGHUP`) means that terminal is being
-//! shut down or interrupted, so the notices kept until then go to the log
-//! file instead (specs/LLM-Request-Capture.md  "The wrapper's own log").
+//! exit. A wrapper that exits because of a stop (`SIGTERM`, `SIGINT`,
+//! `SIGHUP`) is leaving a terminal that is being shut down or interrupted, so
+//! the notices kept until then go to the log file instead. A stop the wrapper
+//! outlives is not one: when the agent survives it (a Ctrl-C an interactive
+//! agent handles) and later exits normally, the notices go to stderr after
+//! its exit, as without a signal (specs/LLM-Request-Capture.md  "The
+//! wrapper's own log").
 //!
 //! Where the wrapper passes stops on to the agent and outlives them (the local
-//! launch on Linux, `ah_proc_contain::forward_signals`), it ends the
-//! reservation after the agent's exit with [`end_reservation`]. Where it does
-//! not (the device relay; the local launch on other Unix platforms, issue
+//! launch on Linux, [`run_agent_as_stand_in`]), it ends the reservation after
+//! the agent's exit, into the log file only when it exits because of a stop
+//! ([`exits_because_of_a_stop`]). Where it does not (the device relay, issue
+//! `2026-11-08-the-linux-device-relay-does-not-pass-stop-signals-on-to-the-agent`;
+//! the local launch on other Unix platforms, issue
 //! `2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent`),
-//! the stop ends it at once: [`KeptNoticesOnStop`] writes the notices first.
+//! the stop ends the wrapper at once: [`KeptNoticesOnStop`] writes the notices
+//! first.
 
-/// End the wrapper's stderr reservation once the agent has exited: after a
-/// stop the wrapper received while the agent ran (`stopped`), the kept
-/// notices go to the log file; otherwise to stderr, which is the operator's
-/// again.
+/// End the wrapper's stderr reservation once the agent has exited: when the
+/// wrapper exits because of a stop (`stopped`), the kept notices go to the
+/// log file; otherwise to stderr, which is the operator's again.
 pub fn end_reservation(reservation: Option<ah_logging::StderrReservation>, stopped: bool) {
     match reservation {
         Some(reservation) if stopped => reservation.end_into_log_file(),
         reservation => drop(reservation),
     }
+}
+
+/// The local launch on Linux: run `agent` as this process's stand-in
+/// (`ah_proc_contain::forward_signals::run_as_stand_in`), which passes stops
+/// on to it, then end `reservation` ([`end_reservation`]): into the log file
+/// when this process exits because of a stop ([`exits_because_of_a_stop`]),
+/// else to stderr. Returns the exit code to report for the agent. Blocking,
+/// on a thread that lives until it returns (see `run_as_stand_in`).
+#[cfg(target_os = "linux")]
+pub fn run_agent_as_stand_in(
+    agent: &mut std::process::Command,
+    reservation: Option<ah_logging::StderrReservation>,
+) -> std::io::Result<i32> {
+    use ah_proc_contain::forward_signals;
+    let status = forward_signals::run_as_stand_in(agent)?;
+    let exit_code = forward_signals::stand_in_exit_code(status);
+    let stopped = exits_because_of_a_stop(
+        forward_signals::termination_signal_received_while_forwarding(),
+        exit_code,
+    );
+    end_reservation(reservation, stopped);
+    Ok(exit_code)
+}
+
+/// The stops a wrapper sharing the agent's terminal handles.
+#[cfg(unix)]
+const STOPS: [libc::c_int; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
+
+/// Whether a wrapper that passed stops on to the agent and outlived them
+/// exits because of one: it received a stop while the agent ran
+/// (`received`), and it exits with `exit_code` `128 + N` for a stop `N`,
+/// because the agent ended on a stop too (killed by one, or exiting with the
+/// code a shell reports for that). An agent that survived the stop and later
+/// exited on its own leaves another code, and the wrapper, which outlived the
+/// stop, then exits as without one.
+#[cfg(unix)]
+pub fn exits_because_of_a_stop(received: Option<libc::c_int>, exit_code: i32) -> bool {
+    received.is_some() && STOPS.iter().any(|stop| exit_code == 128 + stop)
 }
 
 #[cfg(unix)]
@@ -33,8 +77,7 @@ pub use stop_signals::KeptNoticesOnStop;
 mod stop_signals {
     use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
-    /// The stops a wrapper sharing the agent's terminal handles.
-    const STOPS: [libc::c_int; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
+    use super::STOPS;
 
     /// The write end of the pipe the handler wakes the watcher thread
     /// through; `-1` until the first [`KeptNoticesOnStop`] is installed.
@@ -302,6 +345,24 @@ mod tests {
                 drop(guard);
                 std::process::exit(0);
             }
+            // The local launch on Linux: the stand-in agent is a shell that
+            // stops its parent, this wrapper, which passes the stop on.
+            #[cfg(target_os = "linux")]
+            "agent-survives-sigint" | "agent-ends-on-sigterm" => {
+                let script = if scenario == "agent-survives-sigint" {
+                    // Ignores the SIGINT it is passed and exits normally.
+                    "trap '' INT; kill -INT $PPID; sleep 0.5; exit 0"
+                } else {
+                    // Ends on the SIGTERM it is passed.
+                    "kill -TERM $PPID; exec sleep 30"
+                };
+                let mut agent = Command::new("sh");
+                agent.args(["-c", script]);
+                let code = super::run_agent_as_stand_in(&mut agent, Some(reservation))
+                    .expect("the agent runs");
+                drop(guard);
+                std::process::exit(code);
+            }
             other => panic!("unknown scenario {other}"),
         }
     }
@@ -375,6 +436,74 @@ mod tests {
         );
         assert!(output.status.success(), "the child succeeds: {output:?}");
         assert_notice_in_log_not_on_stderr(&output, &log);
+    }
+
+    /// A Ctrl-C the agent survives is not a stop: the local launch on Linux
+    /// passes the `SIGINT` on, the agent handles it and later exits normally,
+    /// and the wrapper, which never stopped, writes the kept notices to
+    /// stderr after the agent's exit, as without a signal.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_sigint_the_agent_survives_leaves_the_kept_notices_for_stderr() {
+        child_if_asked();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let log = dir.path().join("wrapper.log");
+        let output = run_child(
+            "terminal_reservation::tests::a_sigint_the_agent_survives_leaves_the_kept_notices_for_stderr",
+            "agent-survives-sigint",
+            &log,
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "the wrapper exits with the agent's code: {output:?}"
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.lines().any(|line| line.contains(NOTICE)),
+            "the kept notice is on stderr after the agent's exit:\n{stderr}"
+        );
+        let text = std::fs::read_to_string(&log).unwrap_or_default();
+        assert!(
+            !text.lines().any(|line| line.contains(NOTICE)),
+            "the kept notice is not in the log file:\n{text}"
+        );
+    }
+
+    /// A stop the local launch on Linux passes on and the agent ends on ends
+    /// the wrapper too (it exits with `128 + SIGTERM`): the kept notices go
+    /// to the log file, not to the terminal being shut down.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stop_the_agent_ends_on_writes_the_kept_notices_to_the_log_file() {
+        child_if_asked();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let log = dir.path().join("wrapper.log");
+        let output = run_child(
+            "terminal_reservation::tests::a_stop_the_agent_ends_on_writes_the_kept_notices_to_the_log_file",
+            "agent-ends-on-sigterm",
+            &log,
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(128 + libc::SIGTERM),
+            "the wrapper reports the agent's end on the stop: {output:?}"
+        );
+        assert_notice_in_log_not_on_stderr(&output, &log);
+    }
+
+    /// The wrapper exits because of a stop only when it received one and
+    /// exits with a stop's `128 + N`, whichever stop the agent ended on.
+    #[test]
+    fn only_an_exit_on_a_stop_after_one_was_received_is_a_stop() {
+        use super::exits_because_of_a_stop as stop;
+        for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
+            assert!(stop(Some(libc::SIGINT), 128 + signal), "{signal}");
+            assert!(!stop(None, 128 + signal), "no stop received: {signal}");
+        }
+        for code in [0, 1, 2, 128, 128 + libc::SIGKILL, 128 + libc::SIGQUIT] {
+            assert!(!stop(Some(libc::SIGTERM), code), "exit code {code}");
+        }
     }
 
     /// A signal ignored when the handlers are installed (`nohup`) stays

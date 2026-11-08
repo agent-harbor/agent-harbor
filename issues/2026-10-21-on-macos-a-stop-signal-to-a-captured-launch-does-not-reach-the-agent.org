@@ -5,10 +5,15 @@
   :status: open
   :recorded: 2026-10-21
   :observed_in: agent-harbor @ 9824a26d15 (HL4, request capture on by default); code reading, not measured on a macOS host
-  :area: crates/ah-proc-contain/src/forward_signals.rs, crates/ah-cli/src/agent/start.rs, crates/llm-api-proxy/src/main.rs
+  :area: crates/ah-proc-contain/src/forward_signals.rs, crates/ah-cli/src/agent/start.rs
   :END:
 
 * Observed
+
+  This issue is =ah agent start= on macOS, the launcher that waits for the
+  capture wrapper. The wrapper's own wait for the agent on macOS (the local
+  launch and the device relay) is
+  issues/2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent.org.
 
   Since HL4 (milestones/2026-10-16-Host-Home-Launch-Composition.milestones.org)
   request capture is on by default, so a monitored launch is no longer one
@@ -19,16 +24,12 @@
   parent dies (=PR_SET_PDEATHSIG=) and exits with the child's code.
 
   That module is compiled only on Linux (=#[cfg(target_os = "linux")] pub mod
-  forward_signals;= in =crates/ah-proc-contain/src/lib.rs=). Both callers fall
-  back to a plain wait elsewhere:
+  forward_signals;= in =crates/ah-proc-contain/src/lib.rs=). =ah agent start=
+  falls back to a plain wait elsewhere, in
+  =AgentStartArgs::run_prepared_command_and_exit= (=start.rs=):
+  =#[cfg(not(target_os = "linux"))] let code = cmd.status().await …=
 
-  - =AgentStartArgs::run_prepared_command_and_exit= (=start.rs=):
-    =#[cfg(not(target_os = "linux"))] let code = cmd.status().await …=
-  - the agent launch at the end of =llm-api-proxy='s wrapper mode
-    (=main.rs=): =#[cfg(not(target_os = "linux"))] let exit_code =
-    child.status().await?…=
-
-  Neither installs a handler for =SIGTERM= or =SIGHUP=, so on macOS a
+  It installs no handler for =SIGTERM= or =SIGHUP=, so on macOS a
   =SIGTERM= addressed to the launcher's PID (a daemon stopping the session,
   =kill <pid>=, a supervisor) kills =ah agent start= with the default action.
   The proxy and the agent are not in the signal's path and keep running,
@@ -36,8 +37,9 @@
   that does not read the hangup from its own TTY. Nothing kills the children
   when their parent dies, because macOS has no =PR_SET_PDEATHSIG=.
 
-  The terminal's own Ctrl-C still works: the kernel sends it to the whole
-  foreground process group, which the agent shares.
+  The terminal's own Ctrl-C still reaches the agent: the kernel sends it to
+  the whole foreground process group, which the agent shares. (It also ends
+  the capture wrapper, which the other issue covers.)
 
   Consequence: on macOS a stopped captured launch leaves the agent (and its
   capture proxy) running, still able to edit the working copy and spend
@@ -57,8 +59,10 @@
   of agent launchers in a branch view ("=SIGHUP=, =SIGINT= and =SIGTERM= sent
   to it are passed on").
 
-  On macOS, =SIGTERM=, =SIGHUP= and =SIGINT= sent to the launcher should reach
-  the agent once, and the agent should not outlive a launcher that died.
+  On macOS, =SIGTERM=, =SIGHUP= and =SIGINT= sent to =ah agent start= should
+  reach its child (the capture wrapper, or the agent itself when capture is
+  off) once, and the child should not outlive a launcher that died. The
+  wrapper passing them on to the agent is the other issue's part.
 
 * Evidence
 
@@ -88,6 +92,10 @@
 
 * Related
 
+  - issues/2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent.org
+    (the same gap one level down: the capture wrapper waiting for the agent,
+    including the terminal's Ctrl-C and the device relay). A port of
+    =forward_signals= to macOS serves both issues.
   - issues/2026-10-13-a-group-addressed-kill-to-a-forwarding-launcher-reaches-its-command-twice.org
     (the Linux forwarding's double-delivery limit).
   - issues/2026-10-12-a-non-interactive-agent-launch-swallows-sigterm-in-its-stdin-wrapper.org

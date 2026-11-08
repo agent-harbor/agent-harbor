@@ -139,3 +139,20 @@
   runners strip a foreign preload before they start (=scripts/lib/foreign_preload.sh=,
   now also called by =scripts/run_addon_gate.sh=); the engine and its monitor
   contract are not changed.
+
+* 2026-11-08: still present with agent-harbor-cli 0.6.17, in =repro lock refresh=
+
+  Shim =/nix/store/b4w23maa0xx1ais71xaqypr2bsr0lbc4-agent-harbor-cli-0.6.17/lib/libah_command_trace_shim.so=,
+  reprobuild 0.2.19 (=/nix/store/s3izn8451fa3frnf5nrvz8688rma4ypc-reprobuild-0.2.19=),
+  nixos-ci-bare-003, from a Claude Code session. =repro lock refresh= in a
+  =codetracer-flow-recorder= checkout never finished: its
+  =__repro-extract-interface= child (=LD_PRELOAD= = reprobuild's monitor shim,
+  then this shim) spun three times for 15, 28 and 43 CPU-minutes, its
+  =/proc/<pid>/io= =rchar= frozen and =wchar= 0, with no child processes.
+  =ptrace= is refused on this host (=ptrace_scope= 1), so it was sampled with
+  =perf record -e cpu-clock:u -g -p <pid>= (=perf_event_paranoid= 2) for 10 s:
+  44% =__stackable_dispatch_connect=, 42% =connect=, 14%
+  =stackable_hooks::ld_preload::later_copy_original=, all under
+  =CommandTraceClient<IO>::connect= in =libah_command_trace_shim.so=, which is
+  the loop described above. The same command with
+  =env -u LD_PRELOAD -u AH_CMDTRACE_SOCKET= finished in under a minute.

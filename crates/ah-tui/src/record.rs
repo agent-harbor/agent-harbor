@@ -7730,6 +7730,27 @@ async fn send_sse_event(sink: &mut impl SessionEventSink, event: SessionEvent) -
     Ok(())
 }
 
+/// The `session.activity.checkpoint` event for `tracker`, when its checkpoint
+/// blockers changed since `publisher` last looked (LU-M5). Runs for every agent:
+/// the daemon that decides an upgrade reads only the runner's events.
+fn checkpoint_events(
+    publisher: &mut ah_agent_activity::CheckpointPublisher,
+    tracker: &ah_agent_activity::ActivityTracker,
+    now_ms: u64,
+) -> Vec<SessionEvent> {
+    publisher
+        .observe(tracker, now_ms)
+        .map(|payload| {
+            SessionEvent::session_activity_observation(
+                ah_agent_activity::CHECKPOINT_EVENT,
+                payload.to_string(),
+                now_ms,
+            )
+        })
+        .into_iter()
+        .collect()
+}
+
 /// Records and sends what the session's state feed emitted, in order (the
 /// native recorder; NI-M3).
 fn emit_state_feed_events(
@@ -10406,6 +10427,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         args.agent_software.as_deref(),
         &crate::activity_tree::TreeFeed::None,
         state_feed.is_some(),
+        true,
     );
     // The session's activity record, shared by the hook task and the codex settle task (LU-M5).
     let activity = std::sync::Arc::new(std::sync::Mutex::new(
@@ -13072,6 +13094,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         args.agent_software.as_deref(),
         &tree_feed,
         state_feed.is_some(),
+        // The native recorder refuses the sub-agent hooks (`IpcCommand::SubAgent`).
+        false,
     );
     let (tree_tx, mut tree_rx) = mpsc::unbounded_channel::<Vec<ah_agent_activity::Signal>>();
     #[cfg(target_os = "linux")]
@@ -13094,6 +13118,16 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         drop(tree_tx);
     }
     let mut activity = ah_agent_activity::ActivityTracker::new(observability);
+    // The declaration's idle-prompt pattern; empty where no test measured it.
+    let idle_prompt = args
+        .agent_software
+        .as_deref()
+        .and_then(ah_agent_activity::declaration_for_software)
+        .map_or("", |declaration| declaration.idle_prompt);
+    // LU-M5: the checkpoint the daemon can query, published on every change.
+    let mut checkpoint_publisher = ah_agent_activity::CheckpointPublisher::new();
+    let mut checkpoint_tick = tokio::time::interval(std::time::Duration::from_secs(1));
+    checkpoint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // M11: the watched agent's own wording for a command it left running in
     // the background, read in its results only (none without a watcher).
     let mut background_launches = recorder_watcher_agent_type
@@ -14489,6 +14523,22 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     None => signals.into_iter().for_each(|signal| activity.apply(signal)),
                 }
             }
+            _ = checkpoint_tick.tick() => {
+                let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+                // The screen is a generic signal of the record (`ui`): read once a second,
+                // inside the 5 s quiet period of a checkpoint.
+                // While the turn runs the turn already blocks; reading the screen then
+                // would overwrite a question a park recorded with a weaker reading.
+                if activity.record().turn != ah_agent_activity::Turn::Running {
+                    activity.apply(ah_agent_activity::Signal::Screen(ah_agent_activity::classify_screen(
+                        &session.visible_text(),
+                        idle_prompt,
+                        question_pipe.as_ref().is_some_and(|pipe| pipe.question_on_screen()),
+                    )));
+                }
+                let emitted = checkpoint_events(&mut checkpoint_publisher, &activity, now_ms);
+                emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
+            }
             _ = fusion_flush_tick.tick(), if session_watcher_active => {
                 if let Some(feed) = state_feed.as_mut() {
                     let emitted = feed.step(&mut activity, |feed, now_ms| feed.tick(now_ms).into_iter().collect());
@@ -15231,14 +15281,19 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             tui_injection.turn_started();
                             vec![SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)]
                         };
-                        if let Some(feed) = state_feed.as_mut() {
-                            let signal = if awaiting_input {
-                                ah_agent_activity::Signal::ParkedAt { kind: ah_agent_activity::ParkKind::TurnEnded, at_ms: now }
-                            } else {
-                                ah_agent_activity::Signal::TurnStarted
-                            };
-                            let emitted = feed.step(&mut activity, |_, _| vec![signal]);
-                            emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
+                        // The hook's boundary is the turn signal of every agent: the
+                        // checkpoint needs `turn = ended` for those without the ledger too.
+                        let signal = if awaiting_input {
+                            ah_agent_activity::Signal::ParkedAt { kind: ah_agent_activity::ParkKind::TurnEnded, at_ms: now }
+                        } else {
+                            ah_agent_activity::Signal::TurnStarted
+                        };
+                        match state_feed.as_mut() {
+                            Some(feed) => {
+                                let emitted = feed.step(&mut activity, |_, _| vec![signal]);
+                                emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
+                            }
+                            None => activity.apply(signal),
                         }
                         // The park and its kind are recorded and sent in order; the first
                         // failure answers the hook, so the pair is never half-sent silently.
@@ -20595,6 +20650,30 @@ mod activity_wiring_tests {
     fn other_pipe_events_send_no_signal() {
         let legacy = SessionEvent::session_awaiting_input("native-question:1", 1_000);
         assert!(signal_for_pipe_event(&legacy).is_none());
+    }
+
+    /// LU-M5: the runner publishes the checkpoint as a
+    /// `session.activity.checkpoint` observation when the blockers change, and
+    /// only then.
+    #[test]
+    fn checkpoint_events_publish_only_changes() {
+        let mut activity =
+            ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::all());
+        let mut publisher = ah_agent_activity::CheckpointPublisher::new();
+        activity.apply(ah_agent_activity::Signal::TurnStarted);
+        let first = checkpoint_events(&mut publisher, &activity, 1_000);
+        assert_eq!(first.len(), 1, "the first look publishes");
+        assert!(
+            checkpoint_events(&mut publisher, &activity, 2_000).is_empty(),
+            "an unchanged record publishes nothing"
+        );
+        activity.apply(ah_agent_activity::Signal::Screen(
+            ah_agent_activity::Ui::IdlePrompt,
+        ));
+        activity.apply(ah_agent_activity::Signal::Parked(
+            ah_agent_activity::ParkKind::TurnEnded,
+        ));
+        assert_eq!(checkpoint_events(&mut publisher, &activity, 3_000).len(), 1);
     }
 }
 

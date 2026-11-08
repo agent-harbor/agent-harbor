@@ -31,6 +31,13 @@ const RELEASED: &str = "STDERR-RESERVATION-RELEASED";
 /// exceeds it.
 const MAX_FILE_SIZE: u64 = 512;
 
+/// The log file's size limit in the `queued` scenario: room for every queued
+/// record, which one oversized record still exceeds.
+const QUEUED_MAX_FILE_SIZE: u64 = 512 * 1024;
+
+/// How many records the `queued` scenario logs just before the stop.
+const QUEUED_RECORDS: usize = 2000;
+
 fn write_stderr(text: &str) {
     use std::io::Write as _;
     let mut stderr = std::io::stderr().lock();
@@ -57,7 +64,11 @@ fn child(scenario: &str, log: &Path) -> ! {
         ah_logging::LogFormat::Plaintext,
         log,
         ah_logging::FileLoggingConfig {
-            max_file_size_bytes: MAX_FILE_SIZE,
+            max_file_size_bytes: if scenario == "queued" {
+                QUEUED_MAX_FILE_SIZE
+            } else {
+                MAX_FILE_SIZE
+            },
             retained_files: 2,
         },
     )
@@ -94,6 +105,19 @@ fn child(scenario: &str, log: &Path) -> ! {
             ah_logging::write_kept_notices_to_log_file();
             // A signal's default action ends the process: no destructor runs,
             // the reservation never ends.
+            std::process::exit(0);
+        }
+        "queued" => {
+            for record in 0..QUEUED_RECORDS {
+                tracing::info!("queued record {record}");
+            }
+            // Last in the queue: its notice exists only once the background
+            // writer has reached the end of what was logged before the stop.
+            tracing::info!("{}", "x".repeat(2 * QUEUED_MAX_FILE_SIZE as usize));
+            // At once, while the background writer still has them queued.
+            ah_logging::write_kept_notices_to_log_file();
+            // A signal's default action ends the process: no destructor runs,
+            // and what is still queued is lost.
             std::process::exit(0);
         }
         other => panic!("unknown scenario {other}"),
@@ -252,5 +276,42 @@ fn a_process_ending_on_a_stop_writes_the_kept_notices_to_the_log_file() {
         log_has_kept_notice(&log),
         "the kept notice is in the log file:\n{}",
         std::fs::read_to_string(&log).unwrap_or_default()
+    );
+}
+
+/// The background log writer's queue is flushed before the kept notices are
+/// written: the records logged before the stop reach the log file, ahead of
+/// the notices, even when the process ends right after, and a notice the
+/// writer produces on the way (for an oversized record queued last) is among
+/// the notices written.
+#[test]
+fn the_kept_notices_follow_the_records_queued_before_the_stop() {
+    child_if_asked();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = dir.path().join("reserved.log");
+    let output = run_child(
+        "the_kept_notices_follow_the_records_queued_before_the_stop",
+        "queued",
+        &log,
+    );
+    assert!(output.status.success(), "the child succeeds: {output:?}");
+    let text = std::fs::read_to_string(&log).unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    let last_record = format!("queued record {}", QUEUED_RECORDS - 1);
+    let last_record_at = lines.iter().position(|line| line.ends_with(&last_record));
+    let notice_at = lines
+        .iter()
+        .position(|line| line.contains("WARN") && line.contains("omitted oversized log record"));
+    let summary = format!(
+        "{} lines; last queued record at {last_record_at:?}, notice at {notice_at:?}",
+        lines.len()
+    );
+    assert!(
+        last_record_at.is_some(),
+        "every record queued before the stop is in the log file ({summary})"
+    );
+    assert!(
+        notice_at.is_some_and(|notice| Some(notice) > last_record_at),
+        "the kept notice follows the queued records ({summary})"
     );
 }

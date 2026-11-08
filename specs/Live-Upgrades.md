@@ -829,6 +829,45 @@ from the code or the specs but not yet observed.
 >   through it. macOS has no reader yet (`tool_executions` unobservable there
 >   unless the ledger observes it).
 
+The daemon reads the checkpoint from the runner's events, as follows.
+
+> **Amended in LU-M5 (2026-11-08): how the daemon queries the checkpoint.**
+>
+> - Every runner publishes `session.activity.checkpoint { safe, blockers,
+holds_since }` whenever the blockers of its activity record change (at
+>   most once a second), for every agent. `blockers` names each reason the
+>   record is not a checkpoint: `turn_running`, `tool_execution`, `sub_agent`,
+>   `menu`, `dialog`, `question`, `unobservable:<field>`. `holds_since` is
+>   when the condition began to hold, in the runner's clock, and null while a
+>   blocker stands.
+> - The runner does not publish the quiet period: it depends on the reader's
+>   clock. The daemon decides a checkpoint is **reached** when the latest
+>   report is safe and `holds_since` is 5 s old (`session_checkpoint_reached`).
+>   A session with no report (an older runner) has an unknown checkpoint, which
+>   an upgrade reads as not reached. The runner repeats an unchanged report
+>   every 15 s, and a report older than 45 s (a runner that died, or was
+>   replaced by one that publishes none) is not reached either. The runner's
+>   and the daemon's clocks are compared, so a runner on another host whose
+>   clock runs behind shortens the quiet period by the skew.
+> - The runner samples its record once a second, so a blocker that appears and
+>   ends between two samples does not restart the quiet period. A new runner
+>   starts with the turn unobservable and reaches a checkpoint only after its
+>   first turn-end hook.
+> - `sub_agents` is observable only where something reports them: Claude
+>   Code's transcript ledger, or the sub-agent hooks the passthrough recorder
+>   receives. The native recorder without a session watcher refuses those
+>   hooks, so there the class is unobservable and blocks the checkpoint.
+> - The PTY screen feeds `ui` once a second: a line starting with the
+>   declaration's `idle_prompt` (and not a numbered menu option) is the idle
+>   prompt (the last such line decides); a question the recorder's recognizer
+>   sees is a question; anything else is unreadable. A picker whose rows are
+>   neither numbered nor recognised as a question cannot be told from the
+>   prompt by its text. An agent whose idle prompt no test has measured has an
+>   empty pattern, so its `ui` is unobservable and its session reaches no
+>   `eager` checkpoint (OD-19 (c)). Only Claude Code's prompt is declared today.
+> - A turn-end or prompt-resumed hook boundary updates the record's `turn` for
+>   every agent, not only for the one whose transcript ledger runs.
+
 ### The agent's own report, and discrepancies
 
 Where an agent's declaration names a report (its task list, its hook events,
