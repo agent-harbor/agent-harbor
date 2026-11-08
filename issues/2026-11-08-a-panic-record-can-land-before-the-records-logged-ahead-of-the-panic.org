@@ -1,0 +1,40 @@
+#+TITLE: A panic record can land before the records logged ahead of the panic
+
+* Issue
+  :PROPERTIES:
+  :status: fixed (2026-11-08, see * Fix)
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor @ origin/agents 5b4e8be40b; confirmed by the test of the fix
+  :area: crates/ah-logging/src/lib.rs
+  :END:
+
+* Observed
+
+  =ah_logging::record_panic= (the panic hook of every process that logs to a
+  file, the capture wrapper among them) writes the panic record straight to
+  the log file (=write_record_now=). The records logged just before the panic
+  may still be waiting in the background writer's queue. They then land after
+  the panic record. A release build aborts right after the hook, so the
+  records still queued are lost, and with them the lead-up to the panic.
+
+  The kept notices of a stop had the same gap until a4e4353f2a, which made
+  =write_kept_notices_to_log_file= flush the queue first (=flush_log_queue=).
+  Question 10 of =notes/ux-hunt-queue-handoff.md= asked whether the panic
+  record should wait the same way.
+
+* Expected
+
+  specs/Logging-Guidelines.md gives the rule for a writer of records outside
+  the queue: the kept notices "follow every record logged before" the call,
+  and the g49 decision was "flush the writer's queue before the stop notices".
+  A panic record is the same kind of last record before a process may end,
+  and the same reason applies: whoever reads the log reads the panic after
+  what led up to it.
+
+* Fix
+
+  =record_panic= calls =flush_log_queue= before it writes. That call is
+  already bounded (=SYNC_RECORD_DEADLINE=, 2 s), skipped on the writer's own
+  thread (where =record_panic= returns early anyway), and skipped once the
+  writer was told to stop or without a file log. A panic therefore may wait up
+  to about 4 s before an abort, as a stop already may.
