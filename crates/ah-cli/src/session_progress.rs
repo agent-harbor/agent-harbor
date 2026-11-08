@@ -355,20 +355,51 @@ impl ProgressChannel {
         // run may never have started one. `open_at_url` migrates idempotently,
         // and the alternative (refusing) would mean the channel only ever works
         // on a machine that happens to have run a server.
-        let store =
-            match NotificationStore::open_at_url(&format!("sqlite:{}", database.display())).await {
-                Ok(store) => store,
-                Err(error) => {
-                    warn!(
-                        component = "ah-cli",
-                        operation = "session_progress",
-                        database = %database.display(),
-                        "could not open the notification store; publishing no notifications: \
-                         {error:#}"
-                    );
-                    return None;
-                }
-            };
+        //
+        // The channel is optional for the run, so the open is bounded: a store
+        // that must wait on the daemon's write lock gives up after
+        // `LAUNCH_DATABASE_LOCK_WAIT` and the run starts without it, with the
+        // cause named (`specs/Agent-Notification-Channel.md` § "Opening the
+        // queue does not take the daemon's write lock").
+        let url = format!("sqlite:{}", database.display());
+        let store = match tokio::time::timeout(
+            crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT,
+            NotificationStore::open_at_url(&url),
+        )
+        .await
+        {
+            Ok(Ok(store)) => store,
+            Ok(Err(error)) => {
+                warn!(
+                    component = "ah-cli",
+                    operation = "session_progress",
+                    database = %database.display(),
+                    "could not open the notification store; publishing no notifications: \
+                     {error:#}"
+                );
+                return None;
+            }
+            Err(_elapsed) => {
+                let message = format!(
+                    "the notification channel is unavailable for this run: opening the daemon \
+                     database at {} did not finish within {:?}, because another writer holds \
+                     its lock or it is still being migrated; the run publishes no notifications",
+                    database.display(),
+                    crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT
+                );
+                warn!(
+                    component = "ah-cli",
+                    operation = "session_progress",
+                    database = %database.display(),
+                    "{message}"
+                );
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!("ah: {message}\n"),
+                );
+                return None;
+            }
+        };
         let mut allowlist = AdmissionAllowlist::new();
         register_m3_producers(&mut allowlist);
         // M6's kind has its own registrar because it has its own detector

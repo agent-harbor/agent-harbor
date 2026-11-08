@@ -98,6 +98,7 @@ async fn the_startup_pass_logs_each_persisted_session_it_stops() {
         db.pool(),
         &tenant,
         None,
+        &std::collections::HashSet::new(),
         "2026-11-03T06:08:34Z",
     )
     .await

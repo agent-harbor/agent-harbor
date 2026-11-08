@@ -188,7 +188,18 @@ where
 pub struct SimResponse {
     pub status: u16,
     pub headers: Vec<(String, String)>,
-    pub body: String,
+    /// The body's bytes as sent: a compressed body (with its
+    /// `content-encoding` among `headers`) is sent as it is.
+    pub body: Vec<u8>,
+}
+
+/// Whether a request's `Accept-Encoding` values offer `coding` (a list
+/// member, ignoring quality values; RFC 9110 § 12.5.3).
+pub fn offers_coding(accept_encoding: &[String], coding: &str) -> bool {
+    accept_encoding
+        .iter()
+        .flat_map(|value| value.split(','))
+        .any(|member| member.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(coding))
 }
 
 impl SimResponse {
@@ -197,7 +208,7 @@ impl SimResponse {
         Self {
             status: 200,
             headers: vec![("content-type".into(), "application/json".into())],
-            body: PROVIDER_BODY.to_string(),
+            body: PROVIDER_BODY.into(),
         }
     }
 }
@@ -361,13 +372,14 @@ impl ProviderSim {
             .iter()
             .map(|(name, value)| format!("{name}: {value}\r\n"))
             .collect();
-        let response = format!(
-            "HTTP/1.1 {} {reason}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{}",
+        let mut response = format!(
+            "HTTP/1.1 {} {reason}\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n",
             answer.status,
             answer.body.len(),
-            answer.body
-        );
-        let _ = stream.write_all(response.as_bytes()).await;
+        )
+        .into_bytes();
+        response.extend_from_slice(&answer.body);
+        let _ = stream.write_all(&response).await;
         let _ = stream.shutdown().await;
     }
 

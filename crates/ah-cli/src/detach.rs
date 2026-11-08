@@ -746,7 +746,12 @@ pub async fn launch_detached_run_in_user_unit(
     // not onto the `systemd-run` command line: a command line is visible in
     // `/proc/<pid>/cmdline` to every local user, and the unit's `Environment`
     // property would then hold the values in plain view.
-    let mut env: Vec<(OsString, OsString)> = std::env::vars_os().collect();
+    let mut env: Vec<(OsString, OsString)> = std::env::vars_os()
+        // The native multiplexer names the viewer's respawn spec to the process
+        // it spawns in a pane; that is the launch's viewer, not the session, and
+        // an `ah session attach` the agent ran must not take it for its own.
+        .filter(|(name, _)| name != crate::viewer_respawn::NATIVE_SPEC_ENV)
+        .collect();
     env.push((OsString::from(DETACHED_CHILD_ENV), OsString::from("1")));
     env.extend(child_env);
     let env_file = run_dir.join(RUNNER_ENV_FILE_NAME);

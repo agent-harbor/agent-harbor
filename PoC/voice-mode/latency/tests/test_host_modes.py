@@ -17,12 +17,22 @@ everyday load).
   Each checker takes the mode explicitly (--host-mode m1-mini), requires
   the export to be m1-mini's and to carry the everyday-use label, and the
   STT prompt rounds must alternate their conditions.
+- The operator's answers of 2026-11-07 (by Zahary Karadjov), in m1-mini mode
+  only: Q1, a disagreement between turn-end runs counts when a measured
+  event-loop stall explains it (turn_bench.explain_by_stall), and only then;
+  Q2, gpu-server-002's load is recorded per run beside m1-mini's with no
+  limit (its GPU-idle, client and recovery checks unchanged), and an export
+  taken under the superseded 2026-11-04 rule is accepted as recorded; Q3,
+  the brain bench gets the m1-mini mode (its variants alternate within each
+  repeat). In m4 mode each of these is as before.
 
 Doubles, and why each is justified: the exports are synthetic, built by the
 benches' real export functions (bench.export, turn_bench.build_export,
-stt_prompt_bench.build_export) from run records shaped as the benches write
-them (the helpers of test_check_results.py, test_turn_bench.py and
-test_check_stt_prompt.py, whose headers justify them): a real export is
+stt_prompt_bench.build_export, brain_bench.export) from run records shaped as the benches write
+them (the helpers of test_check_results.py, test_turn_bench.py,
+test_check_stt_prompt.py and test_check_brain_results.py, whose headers
+justify them; a turn-end stall is written into such a record as the real
+2026-11-05 m1-mini export recorded one, which a test below also checks): a real export is
 hours of real-time runs on hosts whose load the test cannot choose. The real
 exports are checked by the commands in the milestones' Verification entries.
 """
@@ -36,12 +46,15 @@ import sys
 
 import pytest
 
+import brain_bench
 import bench
+import check_brain_results as brain_checker
 import check_results
 import check_stt_prompt_results as stt_checker
 import check_turn_results as turn_checker
 import guard
 import stt_prompt_bench
+import test_check_brain_results as tcb
 import test_check_results as tcr
 import test_check_stt_prompt as tcs
 import test_turn_bench as ttb
@@ -155,8 +168,13 @@ def test_m1_mini_counts_a_run_under_everyday_load():
     ("the conductor failed", lambda b, m: b.update(rc=1), "conductor exit 1"),
     ("a timeout", lambda b, m: b.update(rc="timeout"), "conductor exit timeout"),
     ("another talker client", lambda b, m: m.update(talker_clients_max=2), "talker had 2 clients during the run"),
-    ("a busy talker host", lambda b, m: b.update(server_before=dict(SERVER, loadavg=[30.0, 30.0, 30.0])),
-     "talker host load before 30.00 > 24.00"),
+    ("no talker host load", lambda b, m: b.update(server_after={"host": "gpu-server-002", "error": "ssh: timeout"}),
+     "talker host load after: not recorded (ssh: timeout)"),
+    ("a busy talker GPU", lambda b, m: b.update(server_before=dict(SERVER, gpus=[dict(SERVER["gpus"][0], util_pct=40)])),
+     "talker host GPU busy before: GPU 0 40%"),
+    ("a talker still recovering", lambda b, m: b.update(talker_recovery={"oom_recoveries": 1, "replays": 1,
+                                                                         "oom_failures": 0}),
+     "talker recovered from an earlier run's GPU out-of-memory"),
 ])
 def test_m1_mini_still_rejects(what, change, want):
     b, meta = bench_record(dict(M1))
@@ -447,3 +465,469 @@ def test_stt_prompt_m4_mode_is_unchanged():
     assert stt_checker.check(loaded, md, tcs.README, tcs.NAME) == []  # blocked, as before, not a failure
     problems = stt_checker.check(export, md, tcs.README, tcs.NAME, "m1-mini")
     assert any("is not guard.EverydayThreshold's" in p for p in problems)
+
+
+# --------------------------------------------------------------------------
+# Q2 (decided 2026-11-07 by Zahary Karadjov): gpu-server-002's load in m1-mini mode
+# --------------------------------------------------------------------------
+
+BUSY = dict(SERVER, loadavg=[199.0, 150.0, 90.0])
+
+
+def test_m1_mini_records_the_talker_hosts_load_without_a_limit():
+    t = guard.EverydayThreshold()
+    assert t.as_dict()["server_load_fraction"] is None
+    b, meta = bench_record(dict(M1))
+    b.update(server_before=BUSY, server_after=BUSY)
+    assert t.run_reasons(b, meta) == []
+    assert t.ready_reasons(M1, BUSY, {"clients": 0}) == []
+    assert t.server_reasons(BUSY, "after", check_gpu=False) == []
+
+
+@pytest.mark.parametrize("load,want", [(24.0, []), (24.01, ["talker host load before 24.01 > 24.00"])])
+def test_the_m4_talker_host_limit_is_unchanged(load, want):
+    snap = dict(SERVER, loadavg=[load] * 3)
+    assert guard.IdleThreshold().server_reasons(snap, "before", check_gpu=True) == want
+    b, meta = bench_record(m4(2.0))
+    b.update(server_before=snap)
+    assert guard.IdleThreshold().run_reasons(b, meta) == want
+    assert guard.IdleThreshold().ready_reasons(m4(2.0), snap, {"clients": 0}) == [r.replace("before", "now")
+                                                                                     for r in want]
+
+
+def test_the_superseded_m1_mini_rule_is_the_2026_11_04_one_exactly():
+    old = guard.EverydayThreshold(server_load_fraction=1.0)
+    b, meta = bench_record(dict(M1))
+    b.update(server_after=BUSY)
+    assert old.run_reasons(b, meta) == ["talker host load after 199.00 > 24.00"]
+    assert guard.threshold_from_dict(old.as_dict()) == old
+    assert guard.recorded_threshold(old.as_dict(), "m1-mini")[0]
+    assert "2026-11-04" in guard.recorded_threshold(old.as_dict(), "m1-mini")[1]
+    assert guard.recorded_threshold(guard.EverydayThreshold().as_dict(), "m1-mini") == (True, None)
+    # Never a loosened one, never another mode's, and nothing superseded in m4 mode.
+    assert not guard.recorded_threshold(guard.EverydayThreshold(server_load_fraction=2.0).as_dict(), "m1-mini")[0]
+    assert not guard.recorded_threshold(guard.EverydayThreshold(gpu_util_max=50).as_dict(), "m1-mini")[0]
+    assert not guard.recorded_threshold(old.as_dict(), "m4")[0]
+    assert not guard.recorded_threshold(guard.IdleThreshold(server_load_fraction=2.0).as_dict(), "m4")[0]
+    assert guard.recorded_threshold(guard.IdleThreshold().as_dict(), "m4") == (True, None)
+
+
+def test_only_talker_host_load_rejections_are_counted_for_q6():
+    assert guard.only_talker_host_load(["talker host load after 24.69 > 24.00"])
+    assert not guard.only_talker_host_load(["talker host load after 24.69 > 24.00",
+                                            "talker recovered from an earlier run's GPU out-of-memory during the run"])
+    assert not guard.only_talker_host_load(["talker host load after: not recorded (x)"])
+    assert not guard.only_talker_host_load([])
+
+
+def test_an_m1_mini_export_shows_both_hosts_load_per_run(tmp_path, capsys):
+    js, readme = _results_export(tmp_path)
+    doc = json.loads(js.read_text())
+    md = js.with_suffix(".md").read_text()
+    assert bench.PER_RUN_LOAD_HEADING in md and "no limit" in md
+    section = md.split(bench.PER_RUN_LOAD_HEADING, 1)[1]
+    assert all(f"| {r['name']} | {r['load_before']['loadavg'][0]:.2f} |" in section for r in doc["runs"])
+    assert check_results.check(js, 5, readme, host_mode="m1-mini") == []
+    # A run row dropped from the table fails.
+    gone = doc["runs"][7]["name"]
+    js.with_suffix(".md").write_text("\n".join(ln for ln in md.splitlines() if not ln.startswith(f"| {gone} |")))
+    assert check_results.check(js, 5, readme, host_mode="m1-mini") == [
+        f"{js.with_suffix('.md').name}: no per-run load row for {gone}"]
+    # And without the section at all.
+    js.with_suffix(".md").write_text(md.replace(bench.PER_RUN_LOAD_HEADING, "## Loads"))
+    assert any("no '## Load per run'" in p for p in check_results.check(js, 5, readme, host_mode="m1-mini"))
+
+
+def test_an_m4_export_has_no_per_run_table_and_its_talker_limit_holds(tmp_path):
+    js, readme = _results_export(tmp_path, everyday=False, stem="m4-gpu")
+    assert bench.PER_RUN_LOAD_HEADING not in js.with_suffix(".md").read_text()
+    tcr.mutate(js, lambda d: d["runs"][2].update(server_after=dict(SERVER, loadavg=[30.0] * 3)))
+    assert any("talker host load after 30.00 > 24.00" in p for p in check_results.check(js, 5, readme))
+
+
+def test_an_m1_mini_run_on_a_busy_talker_host_counts(tmp_path):
+    js, readme = _results_export(tmp_path)
+    tcr.mutate(js, lambda d: d["runs"][2].update(server_after=BUSY))
+    assert check_results.check(js, 5, readme, host_mode="m1-mini") == []
+
+
+def _superseded(doc):
+    """An export as the 2026-11-04 rule wrote it: its threshold, and two
+    rejected attempts (one for the talker host's load only, one also for a
+    recovering talker)."""
+    doc["threshold"] = guard.EverydayThreshold(server_load_fraction=1.0).as_dict()
+    r = copy.deepcopy(doc["runs"][0])
+    doc["rejected"] = [dict(r, name="a1", accepted=False, rejected=["talker host load after 24.69 > 24.00"]),
+                       dict(r, name="a2", accepted=False, rejected=[
+                           "talker host load after 30.00 > 24.00",
+                           "talker recovered from an earlier run's GPU out-of-memory during the run (1 OOM "
+                           "recoveries, 0 replays)"])]
+
+
+def test_an_export_under_the_superseded_rule_is_accepted_as_recorded_with_a_note(tmp_path, capsys):
+    js, readme = _results_export(tmp_path)
+    md = js.with_suffix(".md")
+    # The 2026-11-04 exporter wrote no per-run table: not required of such an export.
+    md.write_text(md.read_text().replace(bench.PER_RUN_LOAD_HEADING, "## Loads"))
+    tcr.mutate(js, _superseded)
+    assert check_results.check(js, 5, readme, host_mode="m1-mini") == []
+    assert check_results.main([str(js), "--readme", str(readme), "--host-mode", "m1-mini"]) == 0
+    out = capsys.readouterr().out
+    assert "taken under the m1-mini rule of 2026-11-04" in out
+    assert "1 of its 2 rejected attempts were set aside only for the talker host's load" in out
+    assert "Q6" in out
+    # The superseded rule is not an m4 rule.
+    assert any("is not guard.IdleThreshold()" in p for p in check_results.check(js, 5, readme))
+
+
+def test_the_current_rule_rechecks_runs_an_old_export_accepted(tmp_path):
+    js, readme = _results_export(tmp_path)
+    tcr.mutate(js, lambda d: (_superseded(d), d["runs"][1]["load_after"].pop("memory_pressure")))
+    assert any("memory pressure after not recorded" in p for p in check_results.check(js, 5, readme,
+                                                                                       host_mode="m1-mini"))
+
+
+def test_stt_prompt_m1_mini_rows_show_gpu_server_002s_load_and_count_it_without_a_limit():
+    export, md = _stt_export()
+    for r in export["rounds"]:
+        r["server_before"] = r["server_after"] = dict(r["server_before"], loadavg=[88.5, 60.0, 40.0])
+    export = stt_prompt_bench.build_export(export["records"], export["rounds"], export["meta"],
+                                           guard.EverydayThreshold())
+    md = stt_prompt_bench.markdown(export, tcs.NAME)
+    assert export["latency"]["status"] == "measured" and export["latency"]["accepted_rounds"] == [1, 2, 3]
+    assert "with no limit" in md
+    assert stt_checker.check(export, md, tcs.README, tcs.NAME, "m1-mini") == []
+    # A row that does not show gpu-server-002's load fails.
+    bad = md.replace("| 88.5 | 88.5 |", "| – | – |", 1)
+    assert bad != md
+    problems = stt_checker.check(export, bad, tcs.README, tcs.NAME, "m1-mini")
+    assert problems and all("does not show gpu-server-002's load" in p for p in problems), problems
+    # On m4 the same load blocks the latency, as before.
+    m4_export, _ = tcs.make(m4_load=2.0)
+    for r in m4_export["rounds"]:
+        r["server_before"] = r["server_after"] = dict(r["server_before"], loadavg=[88.5, 60.0, 40.0])
+    m4_export = stt_prompt_bench.build_export(m4_export["records"], m4_export["rounds"], m4_export["meta"])
+    assert m4_export["latency"]["status"] == "blocked"
+
+
+def test_stt_prompt_m1_mini_accepts_the_superseded_rule_as_recorded():
+    export, md = _stt_export()
+    export["threshold"] = guard.EverydayThreshold(server_load_fraction=1.0).as_dict()
+    assert stt_checker.check(export, md, tcs.README, tcs.NAME, "m1-mini") == []
+    export["threshold"] = guard.EverydayThreshold(server_load_fraction=3.0).as_dict()
+    assert any("is not guard.EverydayThreshold's" in p for p in stt_checker.check(export, md, tcs.README, tcs.NAME,
+                                                                                  "m1-mini"))
+
+
+# --------------------------------------------------------------------------
+# Q1 (decided 2026-11-07 by Zahary Karadjov): a turn-end disagreement a stall explains
+# --------------------------------------------------------------------------
+
+STALLED = ("vad0.2-gate", "c300a")
+
+
+def _arrivals(rec):
+    for e in rec["events"]:
+        if e["kind"] == "verdict":
+            e.setdefault("arrived", e["t"])
+
+
+def _stall(rec, stall=0.44, feed=0.42, behind=0.14, late=0.07, p=None):
+    """In `rec`, the first verdict goes stale because speech resumed first, as
+    in vad0.2-gate r1 of the 2026-11-05 m1-mini export: the judgement is
+    submitted at a pause, speech resumes 18 frames (0.36 s of audio) later,
+    `behind` s late on the wall clock (the loop stalled), and the verdict
+    arrives `late` s after that. The loop lag and feed lag the record carries
+    are `stall` and `feed`."""
+    ev = rec["events"]
+    j = next(i for i, e in enumerate(ev) if e["kind"] == "judging")
+    judging = ev[j]
+    v = next(i for i, e in enumerate(ev) if e["kind"] == "verdict" and e["seq"] == judging["seq"])
+    verdict = dict(ev[v])
+    resumed_t = judging["t"] + 0.36 + behind
+    verdict.update(t=round(resumed_t + late, 4), frame=judging["frame"] + 18 + round((behind + late) / 0.02),
+                   arrived=round(resumed_t + late, 4), outcome="stale: speech resumed")
+    if p is not None:
+        verdict["p"] = p
+    resumed = {"kind": "resumed", "t": round(resumed_t, 4), "frame": judging["frame"] + 18}
+    rest = [e for e in ev[v + 1:] if not (e["kind"] == "turn_complete" and e.get("how") == "smart turn"
+                                          and e["frame"] == ev[v]["frame"])]
+    rec["events"] = ev[:j + 1] + [resumed, verdict] + rest
+    rec.update(loop_lag_max_inference=stall, loop_lag_max=stall, feed_lag=feed)
+
+
+def _stall_export(host_mode="m1-mini", other_step=None, **stall):
+    """The synthetic turn-end export with STALLED's utterance stalled in r1."""
+    export = ttb.synth_export(load_before=3.0)
+    runs = copy.deepcopy(export["runs"])
+    utts = export["utterances"]
+    labels = {u["id"]: u["labels"] for u in utts}
+    for r in runs:
+        if host_mode == "m1-mini":
+            r["load_before"] = r["load_after"] = dict(M1, loadavg=[12.0] * 3)
+        for rec in r["records"]:
+            _arrivals(rec)
+        if r["config"] == STALLED[0]:
+            rec = next(x for x in r["records"] if x["utt"] == STALLED[1])
+            if r["repeat"] == 1:
+                _stall(rec, **stall)
+                r["feed_lag_max"] = max(r["feed_lag_max"], rec["feed_lag"])
+            elif other_step is not None:
+                v = next(e for e in rec["events"] if e["kind"] == "verdict")
+                v["arrived"] = round(v["submitted"] + other_step, 4)
+        r["analyses"] = [turn_bench.analyze(labels[x["utt"]], x) for x in r["records"]]
+    threshold = guard.EverydayThreshold() if host_mode == "m1-mini" else guard.IdleThreshold()
+    export = turn_bench.build_export(runs, utts, {"stamp": "s", "host": host_mode, "generated": "now"}, threshold)
+    for r in export["runs"]:
+        r.pop("analyses")
+    return export
+
+
+def test_a_stalled_run_makes_one_gate_decision_differ():
+    export = _stall_export()
+    d = export["determinism"][STALLED[0]]
+    assert not d["identical"] and d["differing_utterances"] == [STALLED[1]]
+    assert all(v["identical"] for n, v in export["determinism"].items() if n != STALLED[0])
+
+
+def test_m1_mini_counts_a_disagreement_a_measured_stall_explains(tmp_path, capsys):
+    rc, out = _turn_check(tmp_path, _stall_export(), capsys, "m1-mini")
+    assert rc == 0, out
+    assert f"EXPLAINED (m1-mini, Q1): {STALLED[0]} {STALLED[1]} differs between runs" in out
+    assert "the event loop stalled 0.44 s" in out
+
+
+def test_m4_keeps_the_strict_rule_for_the_same_disagreement(tmp_path, capsys):
+    rc, out = _turn_check(tmp_path, _stall_export(host_mode="m4"), capsys, "m4")
+    assert rc == 1, out
+    assert f"FAIL: {STALLED[0]}: decisions differ between runs ({STALLED[1]}), so they cannot count at any load" in out
+    assert "EXPLAINED" not in out
+
+
+@pytest.mark.parametrize("what,kw,want", [
+    ("no stall at all", dict(stall=0.004, feed=0.0), "no event-loop stall over 0.1 s recorded"),
+    ("a loop stall without a feed lag", dict(feed=0.05), "no event-loop stall over 0.1 s recorded"),
+    ("a stall outside the verdict's window", dict(behind=0.05), "so the stall is not shown inside this verdict's window"),
+    ("a verdict later than the stall", dict(stall=0.2, late=0.3, behind=0.15),
+     "not less than the 0.200 s stall"),
+    ("Smart Turn answered differently", dict(p=0.7), "Smart Turn's verdicts differ between the runs"),
+    ("the other run was as slow", dict(other_step=0.9), "would not have been in time either"),
+])
+def test_m1_mini_still_fails_a_disagreement_no_stall_explains(tmp_path, capsys, what, kw, want):
+    rc, out = _turn_check(tmp_path, _stall_export(**kw), capsys, "m1-mini")
+    assert rc == 1, (what, out)
+    assert f"FAIL: {STALLED[0]}: decisions differ between runs ({STALLED[1]}), and no measured event-loop stall " \
+           "explains it" in out, (what, out)
+    assert want in out, (what, out)
+    assert "EXPLAINED" not in out
+
+
+def test_m1_mini_fails_a_stalled_run_that_differs_elsewhere_too(tmp_path, capsys):
+    export = _stall_export()
+    run = next(r for r in export["runs"] if r["config"] == STALLED[0] and r["repeat"] == 1)
+    rec = next(x for x in run["records"] if x["utt"] == STALLED[1])
+    end = next(e for e in rec["events"] if e["kind"] == "turn_complete" and e["how"] == "smart turn")
+    end["how"] = "silence fallback"  # a different end decision as well
+    runs = copy.deepcopy(export["runs"])
+    labels = {u["id"]: u["labels"] for u in export["utterances"]}
+    for r in runs:
+        r["analyses"] = [turn_bench.analyze(labels[x["utt"]], x) for x in r["records"]]
+    export = turn_bench.build_export(runs, export["utterances"], export["meta"], guard.EverydayThreshold())
+    for r in export["runs"]:
+        r.pop("analyses")
+    rc, out = _turn_check(tmp_path, export, capsys, "m1-mini")
+    assert rc == 1 and "the end or the retractions differ" in out, out
+
+
+def _stalled_runs(labels):
+    """vad0.2-gate's runs of the stall export, analysed against `labels` for
+    STALLED's utterance (explain_by_stall's input)."""
+    export = _stall_export()
+    runs = [r for r in copy.deepcopy(export["runs"]) if r["config"] == STALLED[0]]
+    for r in runs:
+        r["analyses"] = [turn_bench.analyze(labels, x) for x in r["records"] if x["utt"] == STALLED[1]]
+    return runs
+
+
+def test_m1_mini_fails_a_stalled_run_that_differs_at_a_pause_no_stale_verdict_judged():
+    """The stall explains the pause its stale verdict judged, and only that
+    one: a second pause held in the stalled run alone, with the end, the
+    retractions and every verdict unchanged, is not explained."""
+    labels = copy.deepcopy(next(u["labels"] for u in _stall_export()["utterances"] if u["id"] == STALLED[1]))
+    labels["pauses"].append({"start": 1.6, "end": 1.8, "secs": 0.2, "inserted_ms": 200})
+    runs = _stalled_runs(labels)
+    assert turn_bench.explain_by_stall(runs, STALLED[1], labels)["explained"]  # the stall alone is explained
+    stalled = next(r for r in runs if r["repeat"] == 1)
+    rec = next(x for x in stalled["records"] if x["utt"] == STALLED[1])
+    i = next(i for i, e in enumerate(rec["events"]) if e["kind"] == "pause" and e["frame"] > 100)
+    rec["events"].insert(i, {"kind": "pause", "t": rec["events"][i]["t"] - 0.6, "frame": rec["t0_frame"] + 85})
+    stalled["analyses"] = [turn_bench.analyze(labels, rec)]
+    other = next(r for r in runs if r["repeat"] == 2)
+    assert [p["outcome"] for p in stalled["analyses"][0]["pauses"]][1] != \
+           [p["outcome"] for p in other["analyses"][0]["pauses"]][1]
+    e = turn_bench.explain_by_stall(runs, STALLED[1], labels)
+    assert not e["explained"]
+    assert any("pauses [1] differ, which no stale verdict judged" in w for w in e["why"]), e["why"]
+
+
+def test_m1_mini_fails_when_the_runs_without_a_stale_verdict_disagree_too():
+    """With three runs, the two that did not stall must agree with each
+    other: a disagreement between them is not the stall's."""
+    labels = next(u["labels"] for u in _stall_export()["utterances"] if u["id"] == STALLED[1])
+    runs = _stalled_runs(labels)
+    third = copy.deepcopy(next(r for r in runs if r["repeat"] == 2))
+    third.update(name=third["name"].replace("-r2", "-r3"), repeat=3)
+    rec = next(x for x in third["records"] if x["utt"] == STALLED[1])
+    end = next(e for e in rec["events"] if e["kind"] == "turn_complete" and e["frame"] > 100)
+    end["how"] = "silence fallback"
+    third["analyses"] = [turn_bench.analyze(labels, rec)]
+    assert turn_bench.explain_by_stall(runs, STALLED[1], labels)["explained"]
+    e = turn_bench.explain_by_stall(runs + [third], STALLED[1], labels)
+    assert not e["explained"]
+    assert any("the runs without a stale verdict" in w and "disagree too" in w for w in e["why"]), e["why"]
+
+
+def test_the_real_m1_mini_turn_end_export_is_explained_by_its_stall():
+    """The export of 2026-11-05 (latency/results/): vad0.2-gate's h300a, r1."""
+    path = turn_checker.HERE / "results" / "2026-11-05-m1-mini-turn-end.json"
+    export = json.loads(path.read_text())
+    labels = {u["id"]: u["labels"] for u in export["utterances"]}
+    runs = [dict(r, analyses=[turn_bench.analyze(labels[x["utt"]], x) for x in r["records"]])
+            for r in export["runs"] if r["config"] == "vad0.2-gate"]
+    e = turn_bench.explain_by_stall(runs, "h300a", labels["h300a"])
+    assert e["explained"], e["why"]
+    (st,) = e["stalls"]
+    assert st["run"].endswith("vad0.2-gate-r1") and st["loop_stall"] == 0.4434 and st["feed_lag"] == 0.4198
+    assert st["late_by"] == 0.0669 and st["feed_behind_in_window"] == 0.1549 and st["other_runs_steps"] == [0.1111]
+
+
+def test_conductor_readme_lines_per_host_mode(tmp_path, capsys):
+    """Each export is held to its own mode's line: the m1-mini choice is
+    final while the m4 export's stays provisional."""
+    m1 = _turn_export(80.0, "m1-mini")
+    m4_loaded = _turn_export(4.5, "m4")
+    both = (f"Chosen turn-end configuration (m1-mini, everyday use): `{m1['choice']['config']}`, final.\n"
+            f"Chosen turn-end configuration (m4, idle host): `{m4_loaded['choice']['config']}`, provisional.\n")
+    for export, mode, want in ((m1, "m1-mini", 0), (m4_loaded, "m4", 3)):
+        stem = ttb.write(tmp_path, export)
+        (tmp_path / "conductor-README.md").write_text(both)
+        rc = turn_checker.main([str(stem) + ".json", "--readme", str(tmp_path / "latency-README.md"),
+                                "--conductor-readme", str(tmp_path / "conductor-README.md"), "--host-mode", mode])
+        out = capsys.readouterr().out
+        assert rc == want, out
+    # The lines swapped: each mode now fails on its own line.
+    swapped = both.replace("final", "XX").replace("provisional", "final").replace("XX", "provisional")
+    for export, mode in ((m1, "m1-mini"), (m4_loaded, "m4")):
+        stem = ttb.write(tmp_path, export)
+        (tmp_path / "conductor-README.md").write_text(swapped)
+        rc = turn_checker.main([str(stem) + ".json", "--readme", str(tmp_path / "latency-README.md"),
+                                "--conductor-readme", str(tmp_path / "conductor-README.md"), "--host-mode", mode])
+        out = capsys.readouterr().out
+        assert rc == 1 and "not marked provisional exactly when it is" in out, out
+
+
+# --------------------------------------------------------------------------
+# Q3 (decided 2026-11-07 by Zahary Karadjov): the brain bench on m1-mini
+# --------------------------------------------------------------------------
+
+def test_brain_plan_alternates_the_variants_on_m1_mini_only():
+    cases = brain_bench.CASES
+    assert brain_bench.plan(3, cases) == [(v, u, k) for k in (1, 2, 3) for v, u in cases]  # m4: as before
+    alt = brain_bench.plan(3, cases, alternate=True)
+    assert sorted(alt) == sorted(brain_bench.plan(3, cases)) and len(alt) == 18
+    assert alt[:6] == [("late", "branch", 1), ("early", "branch", 1), ("early-facts", "branch", 1),
+                       ("late", "repos", 1), ("early", "repos", 1), ("early-facts", "repos", 1)]
+    assert [alt[i][0] for i in (6, 12)] == ["early", "early-facts"]  # the first variant rotates by repeat
+
+
+def _brain_export(tmp_path, everyday=True, order=None, mutate_run=None):
+    out = tmp_path / "cache"
+    stamp = "s"
+    seq = brain_bench.plan(3, brain_bench.CASES, alternate=True) if order is None else order
+    (out / "runs").mkdir(parents=True, exist_ok=True)
+    for i, (variant, utt, k) in enumerate(seq):
+        data = tcb.run_data(stamp, variant, utt, k)
+        b = data["bench"]
+        if everyday:
+            b["load_before"] = dict(M1, at=1000.0 + 60 * i, loadavg=[40.0 + i, 30.0, 30.0])
+            b["load_after"] = dict(M1, at=1030.0 + 60 * i)
+            b["server_before"] = dict(tcb.server(), loadavg=[60.0 + i, 50.0, 40.0])
+            b["server_after"] = dict(tcb.server(), loadavg=[70.0, 50.0, 40.0])
+            t = guard.EverydayThreshold()
+            b["threshold"] = t.as_dict()
+            b["rejected"] = t.run_reasons(b, data["meta"]) + brain_bench.measurement_reasons(
+                data, data["brain_trace"], brain_bench.VARIANTS[variant][0], b["expected"])
+            b["accepted"] = not b["rejected"]
+        if mutate_run:
+            mutate_run(i, data)
+        (out / "runs" / f"{b['name']}.json").write_text(json.dumps(data))
+    args = tcb.args_of(out, stamp)
+    args.host_mode = "m1-mini" if everyday else "m4"
+    js, md = brain_bench.export(args, tmp_path / "results" / "m1-brain")
+    readme = tmp_path / "README.md"
+    readme.write_text(f"see [results/{md.name}](results/{md.name})\n")
+    return js, readme
+
+
+def test_an_m1_mini_brain_export_passes_in_m1_mini_mode_only(tmp_path, capsys):
+    js, readme = _brain_export(tmp_path)
+    doc = json.loads(js.read_text())
+    assert doc["host_mode"] == "m1-mini" and len(doc["runs"]) == 18
+    md = js.with_suffix(".md").read_text()
+    assert guard.EVERYDAY_LABEL in md and "gpu-server-002 load before/after" in md
+    assert brain_checker.check(js, 3, readme, "m1-mini") == []
+    assert brain_checker.main([str(js), "--readme", str(readme), "--host-mode", "m1-mini"]) == 0
+    assert "m1-mini mode: Everyday-use figures" in capsys.readouterr().out
+    problems = brain_checker.check(js, 3, readme)  # m4: as strict as before
+    assert any("loosens guard.IdleThreshold" in p for p in problems)
+    assert any("conductor host load before 40.00 > 2.50" in p for p in problems)
+    assert any("an m1-mini export, checked with --host-mode m4" in p for p in problems)
+
+
+def test_an_m4_brain_export_fails_m1_mini_mode_and_passes_m4(tmp_path):
+    out = tmp_path / "cache"
+    tcb.write_runs(out, "s")
+    js, md = brain_bench.export(tcb.args_of(out, "s"), tmp_path / "results" / "m4-brain")
+    readme = tmp_path / "README.md"
+    readme.write_text(f"see [results/{md.name}](results/{md.name})\n")
+    assert json.loads(js.read_text())["host_mode"] == "m4"
+    assert brain_checker.check(js, 3, readme) == []
+    problems = brain_checker.check(js, 3, readme, "m1-mini")
+    assert any("is not guard.EverydayThreshold's" in p for p in problems)
+    assert any("conductor host before is 'm4', not m1-mini" in p for p in problems)
+    assert any("everyday-use figures" in p for p in problems)
+
+
+@pytest.mark.parametrize("what,fn,want", [
+    ("a failed run kept", lambda d: d["runs"][3].update(rc=1), "conductor exit 1"),
+    ("a run without memory pressure", lambda d: d["runs"][4]["load_after"].pop("memory_pressure"),
+     "memory pressure after not recorded"),
+    ("a run without gpu-server-002's load", lambda d: d["runs"][5].update(server_after={"error": "ssh"}),
+     "talker host load after: not recorded"),
+    ("a load control", lambda d: d.update(load_control={"decision": "pass"}), "a load control in an m1-mini export"),
+    ("a loosened threshold", lambda d: d["threshold"].update(gpu_util_max=90), "is not guard.EverydayThreshold's"),
+    ("the superseded rule", lambda d: d.update(threshold=guard.EverydayThreshold(server_load_fraction=1.0).as_dict()),
+     "is not guard.EverydayThreshold's"),
+])
+def test_m1_mini_brain_mode_rejects(tmp_path, what, fn, want):
+    js, readme = _brain_export(tmp_path)
+    tcb.edit(js, fn)
+    problems = brain_checker.check(js, 3, readme, "m1-mini")
+    assert any(want in p for p in problems), (what, problems)
+
+
+def test_m1_mini_brain_mode_rejects_runs_that_did_not_alternate(tmp_path):
+    js, readme = _brain_export(tmp_path, order=brain_bench.plan(3, brain_bench.CASES))
+    problems = brain_checker.check(js, 3, readme, "m1-mini")
+    assert any("did not alternate the variants" in p for p in problems), problems
+
+
+def test_m1_mini_brain_mode_needs_the_label_and_both_loads_per_run(tmp_path):
+    js, readme = _brain_export(tmp_path)
+    md = js.with_suffix(".md")
+    text = md.read_text()
+    md.write_text(text.replace(guard.EVERYDAY_LABEL, "Figures."))
+    assert any("everyday-use figures" in p for p in brain_checker.check(js, 3, readme, "m1-mini"))
+    name = json.loads(js.read_text())["runs"][2]["name"]
+    md.write_text("\n".join(ln for ln in text.splitlines() if not ln.startswith(f"| {name} |")))
+    assert brain_checker.check(js, 3, readme, "m1-mini") == [f"{md.name}: no row for {name} with both hosts' load"]

@@ -1,0 +1,53 @@
+#+TITLE: The access point forwards =terminal/create= without the follower rewrite in =late_session_join_after_work= on macOS
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor 405632a1a1 (agents) plus uncommitted test-only changes, macOS 26 aarch64 (m3), =just test-rust-package-focused ah-cli --test acp_session_joining=; Linux not checked
+  :area: crates/ah-cli/src/agent/access_point.rs (=terminal/create= interception), crates/ah-agents/src/terminal_interceptor.rs (=intercept_terminal_create_with_handler=)
+  :END:
+
+* Observed
+
+  #+begin_example
+  panicked at crates/ah-cli/tests/acp_session_joining.rs:1259:5:
+  assertion `left == right` failed: All terminal commands should be follower commands (rewritten by access-point)
+    left: 0
+   right: 3
+  #+end_example
+
+  The client's log (=tests/logs/session_join_late/<run>/client1.log=)
+  receives the mock agent's commands unrewritten:
+
+  #+begin_example
+  create_terminal {"command":"sh","args":["-c","ls -la src/"],"cwd":null}
+  create_terminal {"command":"sh","args":["-c","cargo test --lib"],"cwd":null}
+  #+end_example
+
+  so the access point either did not intercept, or the interceptor failed and
+  the original was forwarded (=access_point.rs= logs that at =warn=). The
+  access point's log file is empty at the default level, and a run with
+  =RUST_LOG=debug= timed out waiting for the access point's socket (10 s), so
+  which of the two happened is not established. The other seven tests of the
+  binary pass. The failure persisted after the test environment was cleared
+  of the calling agent session's =AH_*= variables (=scripts/run-test-suite.sh=,
+  2026-11-08).
+
+* Expected
+
+  The test's own comments: the access point intercepts every raw
+  =terminal/create= of the mock agent (launched with =--disable-follower=)
+  and rewrites it to =ah show-sandbox-execution= against the session socket.
+
+* Evidence
+
+** To reproduce
+
+  #+begin_src sh
+  just test-rust-package-focused ah-cli --test acp_session_joining -E 'test(=late_session_join_after_work)'
+  #+end_src
+
+* Related
+
+  - None found: no open issue names this test or the follower rewrite.

@@ -146,10 +146,14 @@ abort, with or without the stopgap.
 
 The pre-commit selection (`scripts/hooks/clippy-scope.py`):
 
-1. Each staged `.rs` file or package `Cargo.toml`, and each path the index
-   deletes (prek passes no deletions, so the selector asks git), maps to the
-   workspace member whose manifest directory contains it, the deepest one
-   when members nest. Membership comes from
+1. Each staged `.rs` file or package `Cargo.toml`, added, changed or
+   deleted, maps to the workspace member whose manifest directory contains
+   it, the deepest one when members nest. The selector reads the staged
+   paths from git (`--staged`) rather than from prek, which passes no
+   deletions and, under the configuration's top-level `exclude: ^vendor/`,
+   no vendored path to any hook; so the hook runs on every commit
+   (`always_run`), and a commit with no Rust input stops after one
+   `git diff`, before `cargo metadata`. Membership comes from
    `cargo metadata --no-deps --locked`.
 2. A member that compiles a file of another package through a literal
    `#[path = "..."]` or `include!("...")` (also
@@ -186,9 +190,31 @@ The pre-commit selection (`scripts/hooks/clippy-scope.py`):
    selector itself. A Rust source that no member owns, and that is not inside
    another Cargo package, also selects the whole workspace, because a member
    may compile it through `#[path]` or `include!`.
-6. Nothing is linted for a source inside a crate that is not a workspace
-   member (`PoC/`, `[workspace].exclude`), since no clippy run of this
-   workspace lints it, nor for a change with no Rust input.
+6. A source inside a crate that is not a workspace member (`vendor/`,
+   `third_party/`, `PoC/`, `[workspace].exclude`) is never linted itself, but
+   it selects every member that compiles against it, then step 3 adds their
+   dependents. Members reach such a crate by path, through a `[patch]` (as
+   `vendor/agent-client-protocol-schema` is patched in), through another
+   non-member, or through a registry or git crate the patch redirects
+   (`agent-client-protocol`), so the selector looks the crate up by its
+   manifest's name and version among the working tree's `Cargo.lock` entries
+   that have no `source` (how Cargo locks a path package), and takes the
+   members whose locked graph reaches it. A change to that manifest itself
+   matches by name alone, so a version bump the lock does not follow yet
+   still selects those members, and their `--locked` run refuses the stale
+   lock. A crate no member compiles is not in
+   the lock and selects nothing. The whole workspace is linted instead when the
+   crate's `Cargo.toml` or the lock cannot be read or parsed. Both clippy
+   hooks run on every commit or push and read the change from git, so the
+   top-level `exclude: ^vendor/` does not hide such a change; at pre-push a
+   change reaching no member is a push that lints nothing.
+7. A selection that reaches half the members clippy lints or more (members minus
+   the `--exclude`d packages, which neither run lints) lints the whole
+   workspace instead. Cargo unifies features over the selected packages only,
+   so a narrow run that large rebuilds dependencies with feature sets the
+   whole-workspace run does not share, and took longer than the whole
+   workspace (769 s against 719 s, warm).
+8. Nothing is linted for a change with no Rust input.
 
 The `platform/` crates that are members of this workspace are selected like
 any other member, but the outer repository stages the submodule as one gitlink,
@@ -210,9 +236,11 @@ because a member's submodule is not checked out, or git cannot be read), the
 hook fails; it never passes having linted nothing.
 
 `verify-clippy-scope` (`scripts/test_clippy_scope.py`) tests the selection and
-runs the real hook through prek in a throwaway repository: a lint in a touched
-crate, or in a crate that depends on it, blocks the commit, and a lint in an
-unrelated crate does not.
+runs the real hooks through prek in a throwaway repository: a lint in a touched
+crate, in a crate that depends on it, or in a crate compiling a changed vendored
+path dependency blocks the commit, a lint in an unrelated crate does not, a
+selection of half the members lints them all, and the pre-push hook runs on a
+vendored change.
 
 ### Pre-push: what the push changes
 
@@ -313,7 +341,9 @@ every passing pre-push lint and decides what the retry lints:
    directory also matches a changed file by name), or through a tracked
    symlink. Those readers count for a changed `.rs` file too
    (`include_bytes!("../../other/src/x.rs")` from a package that does not
-   depend on `other`). An incoming change that no package compiles (`issues/`, most of
+   depend on `other`). The widened set is then promoted like the pre-commit
+   one (step 7): half the members clippy lints or more lints the whole
+   workspace. An incoming change that no package compiles (`issues/`, most of
    `docs/` and `specs/`) lints nothing. The remote tip is the one git reports
    for the ref being pushed to (prek's `PRE_COMMIT_FROM_REF`).
 3. **Anything else: the whole workspace**, as before: a first push, a
@@ -365,6 +395,51 @@ incoming file no crate compiles lints nothing; a pass over an assume-unchanged
 file is not recorded; a conflict resolved by hand, an incoming `clippy.toml`, an incoming edit of the
 hook entry or of anything else in its configuration file, a changed `RUSTFLAGS` and a corrupted cache each lint the whole
 workspace. The cache tests cover the 14-day expiry and the 200-entry cap.
+
+## Hooks that start cargo: docs-only commits and the free-disk floor
+
+Two hooks need Cargo to build something before they can check a file:
+`milestone-lint` and `milestone-status-gate` run `ah lint`, so they build
+`ah-cli` first, and the clippy hooks run `cargo clippy`. A cold build of `ah-cli`
+writes about 10 GiB, and a spec-only commit once took a Mac from 11G to 1.2G
+free, below Nix's `min-free`
+(`issues/2026-11-08-the-milestone-hooks-build-ah-for-a-docs-only-commit-and-no-hook-checks-free-disk-before-cargo.org`).
+Two rules follow.
+
+**A commit that stages only documentation builds no Rust.** The milestone
+hooks run `scripts/hooks/ah_lint_gate.py`. When every staged path is under
+`specs/`, `docs/`, `milestones/` or `issues/`, or is a `*.md` or `*.org` file,
+it starts no cargo. It lints with the `ah` already in `$CARGO_TARGET_DIR`
+(default `target`) only if that binary is newer than every tracked file that is not
+documentation (file times, so a pull or a branch switch makes it stale), so a
+binary older than the linter's rules never gates.
+With no such binary it prints `ah lint deferred` and exits 0: CI lints every
+milestone file (`prek run --all-files`, with a clean index, which is not a
+docs-only commit), and `just lint-milestone-files` lints them now. Any other
+run, including a commit that stages code, builds `ah` first, always, with
+`--locked`, as before.
+
+**A hook about to start a cargo build refuses below a free-disk floor.**
+`scripts/hooks/cargo_disk_guard.py` reads the free space of the filesystem
+that holds the target directory (the nearest existing ancestor, since cargo
+creates the directory lazily) and exits 78 with the path, the free space, the
+floor and the remedy when it is below the floor:
+
+| Platform         | Default floor                                       |
+| ---------------- | --------------------------------------------------- |
+| Linux and others | 15 GiB                                              |
+| macOS            | 42 GiB: Nix's `min-free` (32) plus 10 for the build |
+
+`AH_HOOK_MIN_FREE_DISK_GB=<GiB>` replaces the floor; `0` or `none` turns the
+check off. That moves the line; it does not create space. See
+[Cargo-Target-Disk-Policy.md](./Cargo-Target-Disk-Policy.md) for what to
+reclaim. The clippy entry runs the guard only after it has decided there is
+something to lint, so a push that lints nothing is never refused. If `df` cannot
+be read the guard warns and lets the build run.
+
+`just test-ah-lint-gate` runs the scenario tests (synthetic repositories, stub
+`cargo`, `ah` and `df`; nothing builds and no disk is filled), and
+`just test-milestone-hook-target-contract` pins the build policy itself.
 
 ## cspell (Spell Checking) Issues
 

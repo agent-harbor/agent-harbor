@@ -615,6 +615,12 @@ mod tests {
             Some("anthropic-ratelimit-unified")
         ));
         assert!(is_header_reading(S::ProxyHeader, None));
+        // The setup-token probe's own tag (`proxy_header` source): still a
+        // header reading, so it cannot flip an `absent` back alone either.
+        assert!(is_header_reading(
+            S::ProxyHeader,
+            Some(crate::SETUP_TOKEN_PROBE_SOURCE_DETAIL)
+        ));
         // `ah credentials verify`'s probe: `provider_api` with the family.
         assert!(is_header_reading(
             S::ProviderApi,

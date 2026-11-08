@@ -134,6 +134,11 @@ pub enum SessionCommands {
     /// that session is running. Resolves local → fleet → share link, so
     /// locality is not something the user has to know or state.
     Attach(SessionAttachArgs),
+    /// Internal: what a viewer's tmux pane runs when its process dies — start
+    /// a crashed viewer again in the pane, or let the pane end
+    /// (`specs/Live-Upgrades.md` § Restart in place).
+    #[command(name = "viewer-exited", hide = true)]
+    ViewerExited(SessionViewerExitedArgs),
     /// List session filesystem snapshots.
     Snapshots(SessionSnapshotsArgs),
     /// Create a manual session filesystem snapshot.
@@ -606,6 +611,18 @@ pub struct SessionJoinArgs {
     pub as_user: Option<String>,
 }
 
+/// `ah session viewer-exited` — the tmux `pane-died` hook a viewer arms its
+/// pane with (`crate::viewer_respawn`).
+#[derive(Args, Debug, Clone)]
+pub struct SessionViewerExitedArgs {
+    /// The respawn spec the viewer wrote.
+    #[arg(long = "spec", value_name = "SPEC_FILE")]
+    pub spec: PathBuf,
+    /// The tmux pane whose process died.
+    #[arg(long = "pane", value_name = "PANE")]
+    pub pane: String,
+}
+
 /// `ah session attach <SESSION_ID>` — see `specs/CLI/session.md`.
 ///
 /// The flag set is deliberately small. Everything about WHERE the session is
@@ -619,10 +636,42 @@ pub struct SessionAttachArgs {
     pub rest: RestTargetArgs,
     /// The session to attach to (omitted with `--running` or `--launched`).
     #[arg(
-        required_unless_present_any = ["running", "launched"],
-        conflicts_with_all = ["running", "launched"]
+        required_unless_present_any = ["running", "launched", "resume_viewer", "check_viewer", "respawned_viewer"],
+        conflicts_with_all = ["running", "launched", "resume_viewer", "check_viewer", "respawned_viewer"]
     )]
     pub session_id: Option<String>,
+    /// Internal: start again as the viewer whose respawn spec the file holds,
+    /// with the launcher and environment it records — what a multiplexer runs
+    /// in the pane of a crashed viewer (`specs/Live-Upgrades.md` § Restart in
+    /// place).
+    #[arg(
+        long = "respawned-viewer",
+        value_name = "SPEC_FILE",
+        hide = true,
+        conflicts_with_all = ["running", "launched", "split", "title", "check_viewer", "resume_viewer"]
+    )]
+    pub respawned_viewer: Option<PathBuf>,
+    /// Internal: resume as the viewer whose restart state the file holds — the
+    /// second half of an in-place viewer upgrade, run by `execve` from the old
+    /// viewer (`specs/Live-Upgrades.md` § Restart in place). The file is removed
+    /// once read.
+    #[arg(
+        long = "resume-viewer",
+        value_name = "STATE_FILE",
+        hide = true,
+        conflicts_with_all = ["running", "launched", "split", "title", "check_viewer"]
+    )]
+    pub resume_viewer: Option<PathBuf>,
+    /// Internal: the pre-flight of an in-place viewer upgrade — read the restart
+    /// state, follow the session it names, print `ready` and exit
+    /// (`specs/Live-Upgrades.md` § Failure).
+    #[arg(
+        long = "check-viewer",
+        value_name = "STATE_FILE",
+        hide = true,
+        conflicts_with_all = ["running", "launched", "split", "title"]
+    )]
+    pub check_viewer: Option<PathBuf>,
     /// The viewer of a launch whose run was started detached: `ah <agent>` in a
     /// terminal execs this (`specs/Live-Upgrades.md` § What the foreground
     /// viewer still owes the person who launched it).
@@ -1579,6 +1628,9 @@ pub async fn handle_session_command(
         }
         SessionCommands::View(args) => handle_session_view(config, args).await,
         SessionCommands::Join(args) => handle_session_join(config, args).await,
+        SessionCommands::ViewerExited(args) => {
+            crate::viewer_respawn::on_tmux_pane_died(&args.spec, &args.pane)
+        }
         SessionCommands::Attach(args) => {
             let session_id = args.session_id.clone();
             let result = handle_session_attach(config, args).await;
@@ -1942,6 +1994,7 @@ fn session_id_slots(
         SessionCommands::New(_)
         | SessionCommands::List(_)
         | SessionCommands::Join(_)
+        | SessionCommands::ViewerExited(_)
         | SessionCommands::Export(_)
         | SessionCommands::Migrate(_)
         | SessionCommands::Import(_)
@@ -2172,9 +2225,53 @@ async fn handle_session_share(config: &Config, json: bool, args: SessionShareArg
 /// to be told which of the two endings happened, and
 /// `specs/Logging-Guidelines.md` reserves stdout for exactly this.
 #[allow(clippy::disallowed_methods)]
-async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Result<()> {
+async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> Result<()> {
     use crate::session_attach_resolve::{AttachRoute, ResolutionInputs, resolve_attach};
     use crate::session_attach_terminal::run_attached_terminal;
+
+    // LU-M4: the two halves of an in-place viewer upgrade, run in the new build
+    // by the old viewer (`specs/Live-Upgrades.md` § Viewer Upgrades). The check
+    // only proves this build can follow the session; the resume becomes the
+    // viewer the state describes, duties included, and attaches as it did.
+    if let Some(state_file) = &args.check_viewer {
+        return crate::viewer_upgrade::answer_check(state_file).await;
+    }
+    // The crash path: become the viewer the respawn spec records.
+    if let Some(spec_file) = &args.respawned_viewer {
+        #[cfg(unix)]
+        return Err(crate::viewer_respawn::exec_respawned(spec_file));
+        #[cfg(not(unix))]
+        anyhow::bail!(
+            "{}: a viewer is respawned only on Unix",
+            spec_file.display()
+        );
+    }
+    // A resumed viewer follows the socket its state names, the one its check
+    // proved it can follow, rather than resolving the route again.
+    let mut resumed_socket: Option<PathBuf> = None;
+    if let Some(state_file) = args.resume_viewer.take() {
+        let state = crate::viewer_upgrade::RestartState::read(&state_file)?;
+        if let Err(error) = std::fs::remove_file(&state_file) {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "viewer_upgrade",
+                path = %state_file.display(),
+                error = %error,
+                "could not remove the viewer's restart state"
+            );
+        }
+        if let Some(mode) = state.terminal {
+            crate::viewer_upgrade::restore_terminal_on_exit(mode);
+        }
+        if state.launched {
+            args.launched = Some(state.session_id);
+        } else {
+            args.session_id = Some(state.session_id);
+        }
+        args.read_only = state.read_only;
+        args.backlog = state.backlog;
+        resumed_socket = Some(state.socket);
+    }
 
     // Self-Hosted-Fleet M6: `--running` and `--split` place the attachment in
     // the user's multiplexer instead of running it in this terminal. The
@@ -2199,7 +2296,15 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     // or one discoverable under this machine's session-socket directory. A
     // detached run has none (its viewers attach through the daemon), so a miss
     // falls through to the daemon route, as for any other attach.
-    let local_socket = discover_session_socket(&session_id, None).ok();
+    let local_socket = if let Some(socket) = resumed_socket.filter(|socket| {
+        cfg!(unix) && ah_recorder::passthrough_recorder::session_socket_is_served(socket)
+    }) {
+        Some(socket)
+    } else if launched {
+        launched_runner_socket(&session_id).await
+    } else {
+        discover_session_socket(&session_id, None).ok()
+    };
 
     // The fleet is asked ONLY when local missed. `resolve_attach` guarantees
     // it would not consult the callback on a local hit; not making the call at
@@ -2299,12 +2404,15 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         let exit = run_attached_terminal(
             stream,
             args.read_only,
-            prediction_mode,
-            prediction_threshold,
-            // The terminal crosses the network behind the daemon.
-            crate::show_execution::PredictionTransport::RemoteViaDaemon,
+            crate::session_attach_terminal::Prediction {
+                mode: prediction_mode,
+                threshold: prediction_threshold,
+                // The terminal crosses the network behind the daemon.
+                transport: crate::show_execution::PredictionTransport::RemoteViaDaemon,
+            },
             Some(stop_on_close(&session_id)),
             snapshots,
+            None,
         )
         .await?;
         report_attach_exit(&session_id, exit);
@@ -2332,16 +2440,36 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             let socket = local_socket.context("local route without a resolved socket")?;
             let stream = crate::session_attach_terminal::connect_local(&socket).await?;
             let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
-            run_attached_terminal(
+            // A viewer of the runner's own socket upgrades in place (LU-M4);
+            // the other routes reach the session through a daemon or a server,
+            // which a new build would have to resolve again.
+            let upgrade = crate::viewer_upgrade::ViewerUpgrade::for_local_attach(
+                &session_id,
+                &socket,
+                launched,
+                args.read_only,
+                args.backlog.clone(),
+            );
+            // A crashed viewer is started again in its pane (LU-M4); one that
+            // ends cleanly disarms first, so its pane ends as it would have.
+            let respawn = arm_viewer_respawn(&session_id, &socket, launched, &args);
+            let exit = run_attached_terminal(
                 stream,
                 args.read_only,
-                prediction_mode,
-                prediction_threshold,
-                crate::show_execution::PredictionTransport::Local,
+                crate::session_attach_terminal::Prediction {
+                    mode: prediction_mode,
+                    threshold: prediction_threshold,
+                    transport: crate::show_execution::PredictionTransport::Local,
+                },
                 Some(stop_on_close(&session_id)),
                 snapshots,
+                upgrade,
             )
-            .await?
+            .await?;
+            if let Some(spec_file) = &respawn {
+                crate::viewer_respawn::disarm(spec_file);
+            }
+            exit
         }
         AttachRoute::Fleet { session_id, server } => {
             let close_target = session_id.clone();
@@ -2372,18 +2500,21 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             run_attached_terminal(
                 stream,
                 args.read_only,
-                prediction_mode,
-                prediction_threshold,
-                // A fleet attach crosses a network, which is exactly the case
-                // predictive echo exists for. This machine's own daemon does
-                // not.
-                if via_local_daemon {
-                    crate::show_execution::PredictionTransport::Local
-                } else {
-                    crate::show_execution::PredictionTransport::RemoteViaDaemon
+                crate::session_attach_terminal::Prediction {
+                    mode: prediction_mode,
+                    threshold: prediction_threshold,
+                    // A fleet attach crosses a network, which is exactly the case
+                    // predictive echo exists for. This machine's own daemon does
+                    // not.
+                    transport: if via_local_daemon {
+                        crate::show_execution::PredictionTransport::Local
+                    } else {
+                        crate::show_execution::PredictionTransport::RemoteViaDaemon
+                    },
                 },
                 Some(stop_on_close(&close_target)),
                 snapshots,
+                None,
             )
             .await?
         }
@@ -2423,6 +2554,79 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         exit_as_the_agent_did(status);
     }
     Ok(())
+}
+
+/// Arm this viewer's pane for a crash respawn when the viewer is the pane's
+/// own process (`crate::viewer_respawn`); returns the spec file to remove on a
+/// clean exit. The respawned viewer is started as this one was: the same
+/// session, duties and mode.
+fn arm_viewer_respawn(
+    session_id: &str,
+    socket: &std::path::Path,
+    launched: bool,
+    args: &SessionAttachArgs,
+) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let spec_file = crate::viewer_respawn::spec_path(socket.parent()?)?;
+        let mut argv: Vec<String> = vec!["session".into(), "attach".into()];
+        if launched {
+            argv.extend(["--launched".to_string(), session_id.to_string()]);
+        } else {
+            argv.push(session_id.to_string());
+        }
+        if args.read_only {
+            argv.push("--read-only".into());
+        }
+        if let Some(backlog) = &args.backlog {
+            argv.extend(["--backlog".to_string(), backlog.clone()]);
+        }
+        match crate::viewer_respawn::RespawnSpec::for_this_viewer(session_id, socket, argv) {
+            Ok(spec) => {
+                crate::viewer_respawn::arm(&spec_file, &spec);
+                Some(spec_file)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    component = "ah-cli",
+                    operation = "viewer_respawn",
+                    error = %format!("{error:#}"),
+                    "the viewer's pane is not armed for a crash respawn"
+                );
+                None
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (session_id, socket, launched, args);
+        None
+    }
+}
+
+/// How long the viewer of a launch waits for its runner's session socket.
+const LAUNCHED_SOCKET_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The runner's session socket, for the viewer of a launch (`--launched`).
+///
+/// The launch execs its viewer once the runner has survived its grace period,
+/// which can be before the runner serves `runner.sock`. A viewer that resolved
+/// its route at that moment fell through to the daemon's terminal WebSocket
+/// for its whole life, and a viewer on that route can neither repaint from the
+/// runner's screen nor upgrade in place (`specs/Live-Upgrades.md` § Viewer
+/// Upgrades). The runner of a launch always serves the socket on Unix, so the
+/// viewer waits for it, up to [`LAUNCHED_SOCKET_WAIT`], before it falls back.
+async fn launched_runner_socket(session_id: &str) -> Option<PathBuf> {
+    let deadline = std::time::Instant::now() + LAUNCHED_SOCKET_WAIT;
+    loop {
+        if let Ok(socket) = discover_session_socket(session_id, None) {
+            return Some(socket);
+        }
+        if cfg!(not(unix)) || std::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 /// What the viewer's close command does: stop the session through the same

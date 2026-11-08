@@ -1,0 +1,62 @@
+#+TITLE: Two durable_execution_m5 tests leave their command =queued=: a redelivered or freshly enqueued command is never claimed by its gateway
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor 405632a1a1 (agents) plus uncommitted test-only changes, macOS 26 aarch64 (m3), =just test-rust-package-focused ah-cli --test durable_execution_m5= in the dev shell; Linux not checked
+  :area: crates/ah-cli/tests/durable_execution_m5.rs (=gateway_failover_reconnect_reassign_redeliver=, =non_idempotent_exec_dispatch_crash_reports_outcome_unknown=), crates/ah-cli/src/agent/command_dispatch_worker.rs (=drain_pass=), crates/ah-local-db/src/commands.rs (=claim_next_for=)
+  :END:
+
+* Observed
+
+  Both tests fail deterministically (three runs, ~1 s each) with the command
+  row still =queued= after eight =drain_once= passes 50 ms apart:
+
+  #+begin_example
+  panicked at crates/ah-cli/tests/durable_execution_m5.rs:685:5:
+  assertion `left == right` failed: the redelivered command completes on the new gateway
+    left: Some(Queued)
+   right: Some(Succeeded)
+
+  panicked at crates/ah-cli/tests/durable_execution_m5.rs:1346:5:
+  assertion `left == right` failed: the gateway worker surfaced the executor's OutcomeUnknown to the commands row
+    left: Some(Queued)
+   right: Some(OutcomeUnknown)
+  #+end_example
+
+  The sixteen other tests of the binary pass, among them
+  =command_dispatched_by_connection_owner=, which stands the executor up with
+  the same =stand_up_executor= helper and delivers its command. What the two
+  failing tests do and it does not: they take the executor's gateway lease
+  with =ExecutorGatewayStore::claim(CELL, executor, "org", gateway, ..)=
+  before draining, and in the failover case the command was first claimed by
+  another gateway with an expired claim (=reclaim_expired_claims= requeues
+  it). =stand_up_executor= publishes the connection untenanted
+  (=ExecutorPresenceRegistry::set_connection=), while every command is
+  enqueued for org ="org"= (=mk_cmd=); =claim_next_for= builds no org filter
+  for an untenanted binding, so that alone should not hide the row. A
+  =next_attempt_at= backoff set by the requeue, or a lease check in the
+  dispatch path, are the next candidates. The binary installs no tracing
+  subscriber, so =RUST_LOG= showed nothing.
+
+* Expected
+
+  As each test's own comments state
+  (=specs/Durable-Execution-State-and-HA.md= M5): a command a dead gateway
+  left claimed is redelivered by the gateway that takes the executor's lease,
+  and a redelivered non-idempotent command the executor reports
+  =OutcomeUnknown= for moves the =commands= row to =outcome_unknown=.
+
+* Evidence
+
+** To reproduce
+
+  #+begin_src sh
+  just test-rust-package-focused ah-cli --test durable_execution_m5 \
+    -E 'test(=gateway_failover_reconnect_reassign_redeliver) | test(=non_idempotent_exec_dispatch_crash_reports_outcome_unknown)'
+  #+end_src
+
+* Related
+
+  - None found: no open issue names =durable_execution_m5=.

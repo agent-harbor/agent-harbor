@@ -88,6 +88,12 @@ pub struct ScanOutcome {
 }
 
 impl DetachScanner {
+    /// Whether the keys seen so far end inside a sequence: a detach prefix or a
+    /// leader whose command is not complete yet.
+    pub fn is_pending(&self) -> bool {
+        self.prefix_seen || self.leader_pending.is_some()
+    }
+
     pub fn scan(&mut self, input: &[u8]) -> ScanOutcome {
         let mut forward = Vec::with_capacity(input.len());
         for (index, &byte) in input.iter().enumerate() {
@@ -209,7 +215,7 @@ impl RawModeGuard {
 impl Drop for RawModeGuard {
     fn drop(&mut self) {
         if self.engaged {
-            let _ = crossterm::terminal::disable_raw_mode();
+            crate::viewer_upgrade::leave_raw_mode();
         }
     }
 }
@@ -261,7 +267,19 @@ pub fn tui_program_override(value: Option<std::ffi::OsString>) -> Option<std::ff
 struct ViewerState {
     screen: std::sync::Arc<std::sync::Mutex<crate::attach_screen::AttachScreen>>,
     suspended: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// What the viewer is busy with beyond showing the agent: nothing
+    /// ([`HOLDER_IDLE`]), an interaction of the user's ([`HOLDER_INTERACTING`]:
+    /// a pending `Ctrl+^` chord, the palette, the AH TUI) or an upgrade
+    /// ([`HOLDER_UPGRADING`]). Each waits for the other to end
+    /// (`specs/Live-Upgrades.md` § Trigger).
+    holder: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    /// What the status row reports after its caption (a failed upgrade).
+    notice: std::sync::Arc<std::sync::Mutex<Option<String>>>,
 }
+
+const HOLDER_IDLE: u8 = 0;
+const HOLDER_INTERACTING: u8 = 1;
+const HOLDER_UPGRADING: u8 = 2;
 
 impl ViewerState {
     fn new(agent_rows: u16, agent_cols: u16) -> Self {
@@ -270,7 +288,52 @@ impl ViewerState {
                 crate::attach_screen::AttachScreen::new(agent_rows, agent_cols),
             )),
             suspended: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            holder: std::sync::Arc::new(std::sync::atomic::AtomicU8::new(HOLDER_IDLE)),
+            notice: std::sync::Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Take the viewer for an interaction of the user's; `false` while an
+    /// upgrade holds it. Taking it again while interacting succeeds.
+    fn begin_interaction(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        match self.holder.compare_exchange(HOLDER_IDLE, HOLDER_INTERACTING, SeqCst, SeqCst) {
+            Ok(_) | Err(HOLDER_INTERACTING) => true,
+            Err(_) => false,
+        }
+    }
+
+    fn end_interaction(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _ = self.holder.compare_exchange(HOLDER_INTERACTING, HOLDER_IDLE, SeqCst, SeqCst);
+    }
+
+    /// Take the viewer for an upgrade; `false` while the user is interacting.
+    fn begin_upgrade(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.holder
+            .compare_exchange(HOLDER_IDLE, HOLDER_UPGRADING, SeqCst, SeqCst)
+            .is_ok()
+    }
+
+    fn end_upgrade(&self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        let _ = self.holder.compare_exchange(HOLDER_UPGRADING, HOLDER_IDLE, SeqCst, SeqCst);
+    }
+
+    fn notice(&self) -> Option<String> {
+        self.notice.lock().ok().and_then(|notice| notice.clone())
+    }
+
+    fn set_notice(&self, text: Option<String>) {
+        if let Ok(mut notice) = self.notice.lock() {
+            *notice = text;
+        }
+    }
+
+    /// The status row for a `rows` by `cols` window, with the current notice.
+    fn status_row(&self, rows: u16, cols: u16) -> Vec<u8> {
+        attach_chrome::status_row(rows, cols, self.notice().as_deref())
     }
 
     fn feed(&self, bytes: &[u8]) {
@@ -379,7 +442,7 @@ impl<W: AsyncWrite + Unpin> AsyncWrite for ScreenWriter<W> {
         if this.chrome_lost && this.chrome.is_empty() {
             this.chrome_lost = false;
             let (cols, rows) = (this.window)();
-            this.chrome = attach_chrome::status_row(rows, cols);
+            this.chrome = this.state.status_row(rows, cols);
         }
         while !this.chrome.is_empty() {
             match std::pin::Pin::new(&mut this.inner).poll_write(cx, &this.chrome) {
@@ -414,7 +477,13 @@ async fn paint(bytes: &[u8]) {
 /// Repaint the agent's screen from the model, then the status row.
 async fn repaint_agent(state: &ViewerState) {
     let (cols, rows) = current_viewport();
-    paint(&attach_chrome::repaint(&state.snapshot(), rows, cols)).await;
+    paint(&attach_chrome::repaint(
+        &state.snapshot(),
+        rows,
+        cols,
+        state.notice().as_deref(),
+    ))
+    .await;
 }
 
 /// What the palette made of one chunk of keys.
@@ -521,15 +590,22 @@ async fn run_tui(state: &ViewerState) {
     // that expects a terminal it can configure, so the viewer lets go of raw
     // mode for the child's run; crossterm keeps the saved state, so re-entering
     // raw mode is only meaningful after this explicit disable.
-    let _ = crossterm::terminal::disable_raw_mode();
+    crate::viewer_upgrade::leave_raw_mode();
     let program = tui_program_override(std::env::var_os(TUI_COMMAND_ENV));
     let status =
         tokio::task::spawn_blocking(move || -> std::io::Result<std::process::ExitStatus> {
             match program {
-                Some(program) => std::process::Command::new(program).status(),
+                // The pane's respawn spec is this viewer's, not the TUI's: a viewer
+                // the TUI opened must not take it for its own.
+                Some(program) => std::process::Command::new(program)
+                    .env_remove(crate::viewer_respawn::NATIVE_SPEC_ENV)
+                    .status(),
                 None => {
                     let ah = std::env::current_exe()?;
-                    std::process::Command::new(ah).arg("tui").status()
+                    std::process::Command::new(ah)
+                        .arg("tui")
+                        .env_remove(crate::viewer_respawn::NATIVE_SPEC_ENV)
+                        .status()
                 }
             }
         })
@@ -555,6 +631,113 @@ async fn run_tui(state: &ViewerState) {
     repaint_agent(state).await;
 }
 
+/// Compare the viewer's build with the host's current build every
+/// [`crate::viewer_upgrade::POLL_INTERVAL`] and move to the current one when
+/// they differ (`specs/Live-Upgrades.md` § Viewer Upgrades). An upgrade waits
+/// for an interaction of the user's to end. A build whose upgrade failed is
+/// not tried again by this viewer; a later build is.
+async fn watch_for_upgrades(upgrade: crate::viewer_upgrade::ViewerUpgrade, state: ViewerState) {
+    use crate::viewer_upgrade::{POLL_INTERVAL, current_build, pending_upgrade};
+    let mut failed: Vec<std::path::PathBuf> = Vec::new();
+    loop {
+        tokio::time::sleep(POLL_INTERVAL).await;
+        let Some(target) = pending_upgrade(&upgrade.own_root, current_build()) else {
+            continue;
+        };
+        if failed.iter().any(|root| root == target.root()) || !state.begin_upgrade() {
+            continue;
+        }
+        let reason = upgrade_in_place(&upgrade, &state, &target).await;
+        // Still here: the new build was not run. The viewer stays on its build
+        // and says so where the user looks.
+        tracing::warn!(
+            component = "ah-cli",
+            operation = "viewer_upgrade",
+            version = %target.version(),
+            reason = %reason,
+            "the viewer stays on its build"
+        );
+        failed.push(target.root().to_path_buf());
+        state.set_notice(Some(format!(
+            "viewer upgrade to {} failed: {reason}",
+            target.version()
+        )));
+        state.suspended.store(false, std::sync::atomic::Ordering::SeqCst);
+        state.end_upgrade();
+        repaint_agent(&state).await;
+    }
+}
+
+/// Hold the pane with the placeholder, hand the restart state to `target`,
+/// check it, and `execve` it (§ Restart in place, § Failure). Returns only when
+/// the new build was not run, with the reason; the state file is gone then.
+async fn upgrade_in_place(
+    upgrade: &crate::viewer_upgrade::ViewerUpgrade,
+    state: &ViewerState,
+    target: &crate::viewer_upgrade::UpgradeTarget,
+) -> String {
+    use crate::viewer_upgrade::{CHECK_BUDGET, check_new_build};
+    // The agent's output keeps reaching the screen model, not the terminal,
+    // so it cannot draw over the placeholder.
+    state.suspended.store(true, std::sync::atomic::Ordering::SeqCst);
+    let rows_text = state.screen.lock().map(|screen| screen.rows_text()).unwrap_or_default();
+    let (cols, rows) = current_viewport();
+    paint(&attach_chrome::placeholder(
+        &rows_text,
+        rows,
+        cols,
+        &upgrade.title,
+        &target.version(),
+    ))
+    .await;
+
+    // The state goes away on every path but the `execve`, an abort of this
+    // task (a detach or the session's end during the check) included.
+    let state_file = StateFile(upgrade.state_file.clone());
+    let mut restart = upgrade.state.clone();
+    restart.terminal = crate::viewer_upgrade::user_terminal_mode();
+    if let Err(error) = restart.write(&state_file.0) {
+        return format!("its restart state could not be written: {error:#}");
+    }
+    if let Err(reason) = check_new_build(target, &state_file.0, CHECK_BUDGET).await {
+        return reason;
+    }
+    exec_in_place(target, state_file)
+}
+
+/// A restart state file, removed when dropped unless it was handed to the new
+/// build.
+struct StateFile(std::path::PathBuf);
+
+impl Drop for StateFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Replace this process with the checked new build. The terminal stays raw: the
+/// state file carries the mode to restore, and the new viewer restores it when
+/// it exits ([`crate::viewer_upgrade::RestartState::terminal`]).
+#[cfg(unix)]
+fn exec_in_place(target: &crate::viewer_upgrade::UpgradeTarget, state_file: StateFile) -> String {
+    let error = crate::viewer_upgrade::exec_new_build(target, &state_file.0);
+    format!("it could not be run: {error}")
+}
+
+#[cfg(not(unix))]
+fn exec_in_place(_target: &crate::viewer_upgrade::UpgradeTarget, _state_file: StateFile) -> String {
+    "a viewer upgrades in place only on Unix".to_string()
+}
+
+/// How a viewer predicts the echo of its keys (`crate::show_execution`).
+#[derive(Debug, Clone, Copy)]
+pub struct Prediction {
+    pub mode: PredictionMode,
+    /// The measured round trip above which prediction turns on.
+    pub threshold: Duration,
+    pub transport: PredictionTransport,
+}
+
 /// Run an attached terminal over `stream` until the user detaches or the
 /// session ends.
 ///
@@ -567,14 +750,17 @@ async fn run_tui(state: &ViewerState) {
 /// `read_only` suppresses the input path entirely rather than filtering it:
 /// a viewer has nothing to send, and not opening the path at all is one fewer
 /// place for a bypass to hide. The executor enforces this again regardless.
+///
+/// With `upgrade`, the viewer moves to the host's current build in place when
+/// it changes ([`watch_for_upgrades`]); on success this process is replaced and
+/// the call never returns.
 pub async fn run_attached_terminal<S>(
     stream: S,
     read_only: bool,
-    prediction_mode: PredictionMode,
-    prediction_threshold: Duration,
-    prediction_transport: PredictionTransport,
+    prediction: Prediction,
     on_close: Option<OnClose>,
     snapshots: SnapshotModeCell,
+    upgrade: Option<crate::viewer_upgrade::ViewerUpgrade>,
 ) -> Result<AttachExit>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -586,7 +772,7 @@ where
     let (window_cols, window_rows) = current_viewport();
     let (agent_cols, agent_rows) = attach_chrome::agent_viewport(window_rows, window_cols);
     let state = ViewerState::new(agent_rows, agent_cols);
-    paint(&attach_chrome::status_row(window_rows, window_cols)).await;
+    paint(&state.status_row(window_rows, window_cols)).await;
 
     // The follower reads its "stdin" from here; we feed it the user's keys
     // minus the commands and the detach sequence.
@@ -629,6 +815,12 @@ where
                     }
                     return;
                 }
+                // A chord the user has started is an interaction an upgrade waits
+                // for; while an upgrade holds the viewer, the keys still reach the
+                // agent, and only the viewer's own commands wait.
+                if scanner.is_pending() {
+                    input_state.begin_interaction();
+                }
                 let mut next = outcome.command;
                 let mut rest = outcome.rest;
                 while let Some(command) = next.take() {
@@ -640,6 +832,9 @@ where
                                 on_close();
                             }
                         }
+                        // The placeholder owns the screen during an upgrade.
+                        Command::SwitchTui | Command::Palette
+                            if !input_state.begin_interaction() => {}
                         Command::SwitchTui => run_tui(&input_state).await,
                         Command::Palette => {
                             // While the palette is open, the agent's output goes to the
@@ -657,9 +852,16 @@ where
                         }
                     }
                 }
+                if !scanner.is_pending() {
+                    input_state.end_interaction();
+                }
             }
         }))
     };
+
+    // LU-M4: the viewer moves to the current build in place when it changes.
+    let upgrade_task =
+        upgrade.map(|upgrade| tokio::spawn(watch_for_upgrades(upgrade, state.clone())));
 
     let (exit_tx, exit_rx) = crossbeam_channel::bounded::<u32>(1);
     let follower = tokio::spawn(run_follower_with_options(
@@ -669,9 +871,9 @@ where
             stdout: ScreenWriter::new(tokio::io::stdout(), state.clone(), current_viewport),
         },
         FollowerOptions {
-            prediction_mode,
-            prediction_transport,
-            prediction_threshold,
+            prediction_mode: prediction.mode,
+            prediction_transport: prediction.transport,
+            prediction_threshold: prediction.threshold,
             control_rx: Some(control_rx),
             exit_status_tx: Some(exit_tx),
             // The viewer paints from the recorder's screen, so a late attach shows
@@ -698,9 +900,13 @@ where
     if let Some(task) = input_task {
         task.abort();
     }
+    if let Some(task) = upgrade_task {
+        task.abort();
+    }
     resize_task.abort();
-    // The scrolling region is the terminal's again.
-    paint(b"\x1b[r").await;
+    // The scrolling region is the terminal's again, and the cursor is shown:
+    // an upgrade placeholder this viewer drew may have hidden it.
+    paint(b"\x1b[r\x1b[?25h").await;
     Ok(exit)
 }
 
@@ -726,7 +932,7 @@ fn spawn_resize_forwarder(
             // While the AH TUI has the terminal, the status row belongs to the
             // viewer's screen, not the TUI's: it is repainted when the TUI exits.
             if !state.suspended.load(std::sync::atomic::Ordering::SeqCst) {
-                paint(&attach_chrome::status_row(window_rows, window_cols)).await;
+                paint(&state.status_row(window_rows, window_cols)).await;
             }
             if control_tx.send(FollowerToServer::Resize { cols, rows }).is_err() {
                 return;
@@ -805,7 +1011,7 @@ mod tests {
         let mut writer = ScreenWriter::new(Vec::<u8>::new(), state.clone(), fixed_window);
         writer.write_all(b"\x1bcSNAPSHOT").await.expect("write");
         writer.flush().await.expect("flush");
-        let chrome = attach_chrome::status_row(30, 100);
+        let chrome = attach_chrome::status_row(30, 100, None);
         let mut expected = b"\x1bcSNAPSHOT".to_vec();
         expected.extend_from_slice(&chrome);
         assert_eq!(
