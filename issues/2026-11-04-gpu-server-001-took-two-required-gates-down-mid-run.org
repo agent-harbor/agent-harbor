@@ -699,8 +699,11 @@
   | 42443142995| 6.1 min   | FAIL                                           | FAIL                                  |
   | 897c19db38 | *0.1 min* | *PASS*                                         | FAIL                                  |
 
-  =electron_stager_survives_collection= has now failed twice out of twice, and
-  the second time the whole step took *six seconds*:
+  =electron_stager_survives_collection= has now failed *three times out of
+  three* -- run f87f021eed repeated it at 6.5 minutes with the same
+  =Missing executable /nix/store/...-ah-portable/bin/ah=, while its sibling
+  =unrooted_path_is_deleted_rooted_path_is_kept= passed again -- and the second
+  time the whole step took *six seconds*:
 
   #+begin_example
   AssertionError: ['bash', 'scripts/stage-electron-linux-portable-cli.sh'] exited 1, expected 0
