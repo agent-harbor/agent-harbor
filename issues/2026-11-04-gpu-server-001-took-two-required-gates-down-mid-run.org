@@ -941,3 +941,39 @@
    cheap they are. What should not happen is another pass reading this as a
    flaky test: it is a precise report that a GC root is not holding, from a
    test built to detect exactly that.
+
+* Eighteenth entry: =Build package | x86_64-linux= was SIGKILLed at 100 minutes
+
+  On 3a45bd4883 the job failed in =Build, push to Attic, and collect metadata=
+  after *100.2 minutes* with:
+
+  #+begin_example
+  agent-harbor-cli>    Compiling atty v0.2.14            15:21:01
+  [ERROR] Nix build failed for .#packages.x86_64-linux.agent-harbor   15:30:57
+  ##[error]Process completed with exit code 137.
+  #+end_example
+
+  Exit *137* is 128+9: SIGKILL. Compilation was proceeding normally and then
+  stopped for ten minutes before the kill, and there is no
+  "The action has timed out" annotation, so this is not a GitHub timeout -- the
+  process was killed from outside.
+
+  Two candidates, and the log cannot separate them because neither writes to
+  it:
+
+  1. the kernel OOM killer, whose message goes to =dmesg=; a workspace build
+     this size on a shared host is a plausible target, and the ninth entry
+     already records this host collecting garbage under =min-free=;
+  2. =runquota=, which this fleet pins as a flake input
+     (=nixos-modules/reprobuild/runquota-src=) and which exists to bound a
+     run's resources. A quota enforcer killing a 100-minute build fits the
+     ten-minute stall before SIGKILL at least as well as OOM does.
+
+  =dmesg= on =gpu-server-002= and the runquota service's log separate them in
+  one command each. Worth doing before anyone treats this as a build problem:
+  the same job *succeeded* on the two trees before this one, and nothing in
+  this tree touches the Rust build.
+
+  It is the nineteenth required-gate failure in this ledger that is not about
+  the tree, and the third distinct resource mechanism after the disk floor and
+  the segfaulting linker.
