@@ -977,3 +977,53 @@
   It is the nineteenth required-gate failure in this ledger that is not about
   the tree, and the third distinct resource mechanism after the disk floor and
   the segfaulting linker.
+
+* Correction to the seventeenth entry: the host is ruled out by the sibling test
+
+  That entry sent the next reader to =dmesg=, =TMPDIR= and
+  =/nix/var/nix/gcroots/auto= on =gpu-server-002=, on the theory that an
+  =--out-link= root was not taking effect there. *The sibling test rules all
+  three out*, and I should have noticed before writing them down.
+
+  =unrooted_path_is_deleted_rooted_path_is_kept= runs =ah_nix_gc_roots_begin=
+  and =ah_nix_build_rooted= against the *real* nix -- its own comment says "the
+  real nix, not the stub: this case is about the helper alone" -- and then
+  asserts the negative directly:
+
+  #+begin_src sh
+    if "$AH_TEST_NIX_STORE" --delete {output} >/dev/null 2>&1; then
+      echo "the store deleted a rooted path" >&2
+      exit 70
+    fi
+  #+end_src
+
+  It *passes* on the same runner, in the same job, in every run where
+  =electron_stager_survives_collection= fails. So on that host
+  =ah_nix_build_rooted= does hold a root, =gcroots/auto= is writable, and
+  =TMPDIR= is somewhere Nix will register from. A host-level fault would fail
+  both.
+
+** So the question is narrower than the seventeenth entry said
+
+   What differs between the two cases is only how =nix= is reached:
+
+   | case                    | =nix= is            | root created by            | delete attempted by |
+   |-------------------------+---------------------+----------------------------+---------------------|
+   | =unrooted_path_...=     | the real nix        | =ah_nix_build_rooted=      | the test's own script |
+   | =electron_stager_...=   | =STUB_NIX=          | the stub forwarding =--out-link= to the real nix | the stub, immediately after |
+
+   So the thing to establish is whether the out-link actually exists when the
+   stub's =--delete= runs. The stub strips the =.#attr= installable and passes
+   the remaining arguments through, which should include
+   =--out-link <dir>/<name>=; if that is so, the delete must be refused, and it
+   is not. One =ls -l= of =$AH_NIX_GC_ROOTS_DIR= between the stub's build and
+   its delete settles it, and that is a change to the test harness rather than
+   a question for the host.
+
+** What I got wrong, and why it is worth saying
+
+   I had the mechanism right and the locus wrong: I reasoned from "the delete
+   succeeded" straight to "the root is not holding on this runner" without
+   checking the one test in the same file that measures exactly that. The
+   sibling's result was in the logs I had already read. Three host checks sent
+   to the next reader would have come back clean and cost them the time.
