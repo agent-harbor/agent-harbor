@@ -381,7 +381,11 @@ An empty value is the same as none. A value that does not parse leaves the
 default in force: the log file's first records include a warning naming the
 variable, the value and the parse error, and the wrapper says the same in one
 line on stderr when it sets up its log, before the agent starts (as for a log
-file that cannot be opened, below). Whatever the filter, the
+file that cannot be opened, below). The stderr line is scrubbed of secrets
+exactly as the record is (`redact_secret_tokens`), so neither echoes a
+credential pasted into the variable. The value is scrubbed before it is
+quoted, so a key after a newline, which the quoting shows as `\n`, is
+caught as well. Whatever the filter, the
 credential-bearing targets stay
 capped. A launch that logs to its stdout or stderr still follows `RUST_LOG`
 and ignores `AH_LLM_API_PROXY_LOG`.
@@ -410,7 +414,11 @@ when it received one while the agent ran
 (`forward_signals::termination_signal_received_while_forwarding`) and the
 agent ended on a stop too, so that the wrapper exits with `128 + N` for
 `SIGHUP`, `SIGINT` or `SIGTERM` (the agent killed by one, or exiting with the
-code a shell reports for that). Only then does the reservation end into the
+code a shell reports for that). An agent killed by `SIGKILL` (exit 137) after
+the wrapper received a `SIGTERM` and passed it on counts too: the `SIGTERM`
+was escalated, as a supervisor does with an agent that does not end on it.
+After a `SIGINT` or `SIGHUP`, or with no stop received, 137 is an exit like
+any other. Only then does the reservation end into the
 log file. The device relay (on Linux, issue
 `2026-11-08-the-linux-device-relay-does-not-pass-stop-signals-on-to-the-agent`)
 and every launch on other Unix platforms (issue
@@ -420,7 +428,9 @@ exits because of the stop. While the agent runs, such a wrapper handles the
 three signals (`KeptNoticesOnStop`): it writes the kept
 notices to the log file (`ah_logging::write_kept_notices_to_log_file`), then
 restores the signal's default action and raises it again, so it ends as it
-did before. The handler only wakes a watcher thread, which does the writing;
+did before. Writing them may hold the stop back by up to about 4 s before the
+signal is raised again: up to 2 s for the records still queued for the log
+writer, then up to 2 s for the notices themselves. The handler only wakes a watcher thread, which does the writing;
 a signal it caught is acted on even if the agent exits meanwhile. A signal the wrapper inherited ignored (`nohup`) stays ignored.
 Kept notices without a log file (it could not be opened) go to stderr, as at
 the agent's exit.

@@ -300,6 +300,23 @@ impl PassthroughConfig {
             return None;
         }
 
+        // A launch whose OWN environment carries the skip guard is one Agent
+        // Harbor marked as not to be rewritten: `ah agent start`'s launch of
+        // the capture wrapper, the wrapper's launch of `ah tui acp-client`
+        // (both carry the guard so the agent itself runs locally, SSH-Remote-
+        // Sessions §4.5). `from_env` sees only the CALLING process's
+        // environment, which for a parent-side `posix_spawn` hook is the
+        // launcher's, not the launch's: without this check a mark set on the
+        // launched program's environment was missed, and on macOS, where Rust
+        // launches with `posix_spawn`, `ah agent start` routed the whole agent
+        // launch to the remote command-exec service. Allowlist mode keeps its
+        // own handling: there a guard in a child's environment is a leak from a
+        // denied helper (`env_without_rewrite_skip`), not a mark.
+        if !self.allowlist_mode() && envp_carries_skip_guard(envp) {
+            passthrough_debug_log("rewrite-skip-child-guard", None);
+            return None;
+        }
+
         // Real program = the exec TARGET, not the possibly-spoofed argv[0].
         let program: Vec<u8> = if !exec_path.is_null() {
             CStr::from_ptr(exec_path).to_bytes().to_vec()
@@ -857,6 +874,19 @@ pub(crate) unsafe fn collect_env(envp: *const *mut c_char) -> Vec<Vec<u8>> {
     out
 }
 
+/// Whether the environment a launch is given (`envp`; null means this
+/// process's `environ`) sets the rewrite skip guard to a truthy value.
+///
+/// # Safety
+///
+/// As for [`collect_env`].
+unsafe fn envp_carries_skip_guard(envp: *const *mut c_char) -> bool {
+    collect_env(envp).iter().any(|entry| {
+        env_key_matches(entry, ENV_SKIP)
+            && is_truthy(std::str::from_utf8(&entry[ENV_SKIP.len() + 1..]).ok())
+    })
+}
+
 fn env_key_matches(env: &[u8], key: &str) -> bool {
     env.strip_prefix(key.as_bytes()).is_some_and(|rest| rest.first() == Some(&b'='))
 }
@@ -913,6 +943,45 @@ mod tests {
         let cfg = cfg_with_allowlist_socket(Some("/nonexistent/ah-allowlist-does-not-exist.sock"));
         assert!(!cfg.command_is_allowed("/usr/bin/node index.js"));
         assert!(!cfg.command_is_allowed("git config --get remote.origin.url"));
+    }
+
+    /// A launch given the skip guard in its own environment is not rewritten
+    /// outside allowlist mode (`ah agent start` launching the capture wrapper
+    /// with `posix_spawn`, whose hook reads the parent's environment), and the
+    /// guard reaches the child unchanged; a launch without it is rewritten.
+    #[test]
+    fn a_launch_given_the_skip_guard_is_not_rewritten() {
+        let cfg = cfg_with_allowlist_socket(None);
+        let program = CString::new("/bin/sh").unwrap();
+        let arg0 = CString::new("sh").unwrap();
+        let argv: Vec<*mut c_char> = vec![arg0.as_ptr() as *mut c_char, std::ptr::null_mut()];
+        let guard = CString::new(format!("{}=1", ENV_SKIP)).unwrap();
+        let path = CString::new("PATH=/usr/bin").unwrap();
+        let guarded: Vec<*mut c_char> = vec![
+            path.as_ptr() as *mut c_char,
+            guard.as_ptr() as *mut c_char,
+            std::ptr::null_mut(),
+        ];
+        let plain: Vec<*mut c_char> = vec![path.as_ptr() as *mut c_char, std::ptr::null_mut()];
+
+        assert!(
+            unsafe { cfg.rewrite(program.as_ptr(), argv.as_ptr(), guarded.as_ptr()) }.is_none(),
+            "a launch carrying {ENV_SKIP}=1 must run as given"
+        );
+        assert!(
+            unsafe { cfg.env_without_rewrite_skip(guarded.as_ptr()) }.is_none(),
+            "outside allowlist mode the guard is passed on, not scrubbed"
+        );
+        let off = CString::new(format!("{}=0", ENV_SKIP)).unwrap();
+        let disabled: Vec<*mut c_char> = vec![off.as_ptr() as *mut c_char, std::ptr::null_mut()];
+        assert!(
+            unsafe { cfg.rewrite(program.as_ptr(), argv.as_ptr(), disabled.as_ptr()) }.is_some(),
+            "a falsy guard does not stop the rewrite"
+        );
+        assert!(
+            unsafe { cfg.rewrite(program.as_ptr(), argv.as_ptr(), plain.as_ptr()) }.is_some(),
+            "a launch without the guard is rewritten"
+        );
     }
 
     #[test]

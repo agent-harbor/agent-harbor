@@ -85,9 +85,12 @@ use sync_host::{
 
 const SUITE: &str = "chat-history-backfill-outcomes";
 const PASSPHRASE: &str = "backfill-outcomes-passphrase";
-/// Imported from the source browser; the source-browser cases.
+/// A Gemini profile imported from the source browser; the source-browser
+/// cases. Its Google session is device-bound (DBSC), so it never reaches the
+/// vault (`specs/Credential-Minting-and-Sync.md`, sync policy by tier).
 const DANA: &str = "dana.example@example.test";
-/// Refreshed on another device and pushed; the vault case.
+/// A ChatGPT profile refreshed on another device and pushed; the vault case.
+/// ChatGPT's session cookie is not device-bound, so the profile syncs.
 const ERIN: &str = "erin.example@example.test";
 
 /// One simulated device: its own home, credentials, vault, browser profiles
@@ -261,6 +264,20 @@ fn google_cookie(name: &str, created: i64) -> Cookie {
     }
 }
 
+/// A ChatGPT cookie created at `created` (Unix seconds).
+fn chatgpt_cookie(name: &str, created: i64) -> Cookie {
+    Cookie {
+        domain: ".chatgpt.com".to_string(),
+        ..google_cookie(name, created)
+    }
+}
+
+/// A ChatGPT sign-in: its one session cookie
+/// (`specs/Encrypted-Chat-History-Database.md` §6.5 "Stale sessions").
+fn chatgpt_session(created: i64) -> Vec<Cookie> {
+    vec![chatgpt_cookie("__Secure-next-auth.session-token", created)]
+}
+
 fn google_session(created: i64) -> Vec<Cookie> {
     vec![
         google_cookie("SID", created),
@@ -353,7 +370,8 @@ while IFS= read -r request; do
 done
 "#;
 
-/// Stand-in host for a signed-out profile, whatever its name.
+/// Stand-in host for a signed-out profile, whatever its name and provider:
+/// it answers for the provider the listing request names.
 const SIGNED_OUT_HOST: &str = r#"#!/bin/sh
 printf '%s\n' '{"jsonrpc":"2.0","method":"ready"}'
 while IFS= read -r request; do
@@ -364,7 +382,9 @@ while IFS= read -r request; do
   esac
   id="$(printf '%s\n' "$request" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')"
   test -n "$id" || exit 13
-  printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32003,"message":"Signed out of gemini: the sign-in page is showing","data":{"provider":"gemini"}}}\n' "$id"
+  provider="$(printf '%s\n' "$request" | sed -n 's/.*"provider":"\([a-z]*\)".*/\1/p')"
+  test -n "$provider" || exit 14
+  printf '{"jsonrpc":"2.0","id":%s,"error":{"code":-32003,"message":"Signed out of %s: the sign-in page is showing","data":{"provider":"%s"}}}\n' "$id" "$provider" "$provider"
 done
 "#;
 
@@ -525,13 +545,15 @@ impl Device {
             .unwrap_or_else(|e| panic!("{label}: stdout is not JSON ({e})"))
     }
 
-    /// Backfill a signed-out profile and return its `staleness` block.
+    /// Backfill a signed-out `provider` profile and return its `staleness`
+    /// block.
     fn staleness(
         &self,
         log: &mut FailureLog,
         label: &str,
         host: &Path,
         relay: &MockVaultRelay,
+        provider: &str,
         profile: &str,
     ) -> Value {
         let output = self.backfill(
@@ -540,7 +562,7 @@ impl Device {
             host,
             &[
                 "--service",
-                "gemini",
+                provider,
                 "--browser-profile",
                 profile,
                 "--vault-server",
@@ -565,6 +587,12 @@ impl Device {
 /// it), when the source browser holds a newer session (it rotated its
 /// cookies), and not when every copy is as old as the profile's. Running the
 /// printed refresh makes the session current again.
+///
+/// The vault case is a ChatGPT profile: a Google session is device-bound
+/// (DBSC) and `ah credentials push` refuses it
+/// (`specs/Credential-Minting-and-Sync.md`, sync policy by tier), so a Gemini
+/// profile never has a vault copy to be newer. The Gemini profile covers the
+/// source-browser cases and asserts that refusal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn backfill_names_stale_session_to_refresh() {
     let mut log = FailureLog::new(SUITE, "backfill_names_stale_session_to_refresh");
@@ -616,13 +644,14 @@ async fn backfill_names_stale_session_to_refresh() {
     );
     assert_eq!(provenance["browserFamily"], "chromium", "{metadata}");
 
-    // --- Device A: ERIN, written directly; push both to the vault. Besides
-    // the session, the profile holds a non-session Google cookie (`NID`, which
-    // a browser re-sets all the time) newer than any session cookie in this
-    // test, so only a comparison of session cookies sees the vault copy below
-    // as newer; comparing every cookie would call ERIN current.
-    let mut erin_cookies = google_session(base);
-    erin_cookies.push(google_cookie("NID", base + 3_600));
+    // --- Device A: ERIN, a ChatGPT profile written directly; push both.
+    // Besides the session, the profile holds a non-session ChatGPT cookie
+    // (`oai-did`, which the site re-sets all the time) newer than any session
+    // cookie in this test, so only a comparison of session cookies sees the
+    // vault copy below as newer; comparing every cookie would call ERIN
+    // current.
+    let mut erin_cookies = chatgpt_session(base);
+    erin_cookies.push(chatgpt_cookie("oai-did", base + 3_600));
     device_a.write_profile(ERIN, &erin_cookies);
     device_a.enroll(&mut log, &relay, "device-a");
     let pushed = device_a.run_json(
@@ -630,16 +659,33 @@ async fn backfill_names_stale_session_to_refresh() {
         "push from A",
         &["credentials", "--json", "push", "--server", &relay.base_url],
     );
-    for name in [DANA, ERIN] {
-        let id = ah_vault::object_id(name, "browser-profile");
-        assert!(strings(&pushed["pushed"]).contains(&id), "{pushed}");
-    }
+    assert!(
+        strings(&pushed["pushed"]).contains(&ah_vault::object_id(ERIN, "browser-profile")),
+        "{pushed}"
+    );
+    // DANA's Google session is device-bound: refused, never sealed.
+    assert!(
+        !strings(&pushed["pushed"]).contains(&ah_vault::object_id(DANA, "browser-profile")),
+        "{pushed}"
+    );
+    let dana_refused = format!("{DANA}/browser-profile: device-bound (DBSC) session");
+    assert!(
+        strings(&pushed["registry"]["refused"])
+            .iter()
+            .any(|r| r.starts_with(&dana_refused)),
+        "{pushed}"
+    );
 
     // --- Case 1, not stale: every copy of DANA's session is as old as the
-    // profile's, so the account itself is signed out.
-    let current = device_a.staleness(&mut log, "dana current", &host, &relay, DANA);
+    // profile's, so the account itself is signed out. The only copy is the
+    // source browser's; the vault holds none.
+    let current = device_a.staleness(&mut log, "dana current", &host, &relay, "gemini", DANA);
     assert_eq!(current["state"], "current", "{current}");
     assert_eq!(current["newerCopies"], serde_json::json!([]), "{current}");
+    assert!(
+        strings(&current["notes"]).contains(&"vault: it holds no copy of this profile".to_string()),
+        "{current}"
+    );
     assert_eq!(
         current["profileNewestSessionCookieAt"],
         rfc3339(base),
@@ -654,7 +700,7 @@ async fn backfill_names_stale_session_to_refresh() {
         &["credentials", "--json", "pull", "--server", &relay.base_url],
     );
     let refreshed_at = base + 1_200;
-    device_b.write_profile_cookies(ERIN, &google_session(refreshed_at));
+    device_b.write_profile_cookies(ERIN, &chatgpt_session(refreshed_at));
     let pushed_b = device_b.run_json(
         &mut log,
         "push from B",
@@ -666,7 +712,8 @@ async fn backfill_names_stale_session_to_refresh() {
     );
 
     // --- Case 2, the vault is newer: A's ERIN is stale; pull refreshes it.
-    let stale_vault = device_a.staleness(&mut log, "erin vault newer", &host, &relay, ERIN);
+    let stale_vault =
+        device_a.staleness(&mut log, "erin vault newer", &host, &relay, "chatgpt", ERIN);
     assert_eq!(stale_vault["state"], "stale", "{stale_vault}");
     assert_eq!(stale_vault["profile"], ERIN, "{stale_vault}");
     let copies = stale_vault["newerCopies"].as_array().expect("newerCopies");
@@ -688,7 +735,7 @@ async fn backfill_names_stale_session_to_refresh() {
         &host,
         &[
             "--service",
-            "gemini",
+            "chatgpt",
             "--browser-profile",
             ERIN,
             "--vault-server",
@@ -701,7 +748,7 @@ async fn backfill_names_stale_session_to_refresh() {
     );
     let stdout = String::from_utf8_lossy(&text.stdout);
     assert!(
-        stdout.contains(&format!("gemini/{ERIN}: not-authenticated"))
+        stdout.contains(&format!("chatgpt/{ERIN}: not-authenticated"))
             && stdout.contains(&format!("session is stale for profile '{ERIN}'"))
             && stdout.contains("refresh with: ah credentials pull"),
         "text mode must name the stale profile and its refresh (see the test log)"
@@ -712,7 +759,8 @@ async fn backfill_names_stale_session_to_refresh() {
         "pull on A",
         &["credentials", "--json", "pull", "--server", &relay.base_url],
     );
-    let after_pull = device_a.staleness(&mut log, "erin after pull", &host, &relay, ERIN);
+    let after_pull =
+        device_a.staleness(&mut log, "erin after pull", &host, &relay, "chatgpt", ERIN);
     assert_eq!(after_pull["state"], "current", "{after_pull}");
 
     // --- Case 3, the source browser is newer: Chrome rotated DANA's cookie.
@@ -720,7 +768,8 @@ async fn backfill_names_stale_session_to_refresh() {
     ChromiumCookieStore::new(&source)
         .write_cookies(&[google_cookie("__Secure-1PSIDTS", rotated_at)])
         .expect("rotate the source session cookie");
-    let stale_source = device_a.staleness(&mut log, "dana source newer", &host, &relay, DANA);
+    let stale_source =
+        device_a.staleness(&mut log, "dana source newer", &host, &relay, "gemini", DANA);
     assert_eq!(stale_source["state"], "stale", "{stale_source}");
     let copies = stale_source["newerCopies"].as_array().expect("newerCopies");
     assert_eq!(copies.len(), 1, "{stale_source}");
@@ -752,7 +801,8 @@ async fn backfill_names_stale_session_to_refresh() {
             "Google Chrome:Default",
         ],
     );
-    let refreshed = device_a.staleness(&mut log, "dana after import", &host, &relay, DANA);
+    let refreshed =
+        device_a.staleness(&mut log, "dana after import", &host, &relay, "gemini", DANA);
     assert_eq!(refreshed["state"], "current", "{refreshed}");
     assert_eq!(
         refreshed["profileNewestSessionCookieAt"],

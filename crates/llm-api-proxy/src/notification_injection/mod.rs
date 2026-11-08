@@ -1175,3 +1175,59 @@ pub async fn note_complete_body_checked(
         .await?;
     Some(whole(&note))
 }
+
+#[cfg(test)]
+mod wiring_tests {
+    use super::*;
+
+    /// The proxy claims and moves its reader cursor through the daemon that owns
+    /// the database, not by writing the file itself
+    /// (`specs/Agent-Notification-Channel.md` § "The daemon is the single
+    /// writer").
+    ///
+    /// Fails if `open_session_queue` stops handing its queue the daemon
+    /// forwarder: the proxy would then hold the daemon database's write lock on
+    /// every note, the contention the single-writer rule removes. A real,
+    /// migrated database with a recorded session; nothing is faked.
+    ///
+    /// @tag notifications
+    /// @tag agent-notification-channel
+    #[tokio::test]
+    async fn the_proxys_session_queue_hands_its_writes_to_the_daemon() {
+        let root = tempfile::tempdir().expect("scratch directory");
+        let database = root.path().join("daemon.sqlite");
+        let url = format!("sqlite:{}", database.display());
+        drop(
+            ah_local_db::Database::open(&url, &Default::default())
+                .await
+                .expect("migrate the local database"),
+        );
+        let store = NotificationStore::open_at_url(&url).await.expect("migrate notifications");
+        sqlx::query("INSERT INTO sessions (id, status, started_at, org_id) VALUES (?, ?, ?, ?)")
+            .bind("ses-wiring")
+            .bind("running")
+            .bind("2026-11-08T00:00:00Z")
+            .bind("org-wiring")
+            .execute(store.pool())
+            .await
+            .expect("record the session");
+        let ledger = root.path().join("synthesized-turns.jsonl");
+        let injector = NoteInjector::new(ProxyNoteSpec {
+            agent: "goose".into(),
+            agent_version: None,
+            session_id: "ses-wiring".into(),
+            org_id: "org-wiring".into(),
+            database,
+            ledger: Some(ledger),
+            endpoint: None,
+        })
+        .expect("injector");
+
+        let found = injector
+            .open_session_queue()
+            .await
+            .expect("the queue opens")
+            .expect("the session is recorded");
+        assert!(found.queue.has_forwarder());
+    }
+}

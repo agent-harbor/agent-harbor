@@ -13,17 +13,35 @@
 #
 # A caller sources this file and runs `ah_nix_gc_roots_begin` in its top-level
 # shell, then calls `ah_nix_build_rooted` for each output. The roots are out-links
-# in a private temporary directory, removed by an EXIT trap: the collector drops a
-# root whose link is gone, so nothing outlives the caller. The directory is
+# in a scratch directory under this tree, removed by an EXIT trap: the collector
+# drops a root whose link is gone, so nothing outlives the caller. The directory is
 # canonical because a symlink in the out-link path is what Nix refuses for lock
 # files (see scripts/nix-override-shim.sh); roots get the same treatment.
+#
+# They live under the tree and never in TMPDIR, because `--out-link` records an
+# *indirect* root: a link under /nix/var/nix/gcroots/auto pointing at the out-link,
+# which the daemon resolves when it decides what is live. A systemd service with
+# `PrivateTmp=yes` gets its own /tmp and /var/tmp, so an out-link there is readable
+# by the build and dangling for the daemon -- and a root the daemon cannot resolve
+# is silently ignored, which leaves the output collectable the moment the build
+# returns. Every self-hosted runner here is such a service
+# (`systemctl show github-runner-agent-harbor-001 -p PrivateTmp` prints yes), which
+# is why `lint` failed `unrooted_path_is_deleted_rooted_path_is_kept` on
+# gpu-server-001 while the same script passed in a shell on that host: run inside
+# `systemd-run -p PrivateTmp=yes`, `nix-store --delete` took a rooted path; run
+# outside it, the same delete was refused.
 
 # Create the roots directory and arrange its removal when this shell exits. Not
 # for a subshell: its EXIT trap would remove the roots when the subshell ends, and
 # `$(...)` around a later `ah_nix_build_rooted` runs in one.
 ah_nix_gc_roots_begin() {
-  local parent
-  parent="$(cd "${TMPDIR:-/tmp}" && pwd -P)" || return 1
+  local tree parent
+  # This tree: not $PWD, which a caller may have moved, and not TMPDIR, which may
+  # be private to the service running the build (see above). `target/` is ignored
+  # by Git, and canonical here because `mkdir -p` accepts a symlinked `target`.
+  tree="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)" || return 1
+  mkdir -p "$tree/target" || return 1
+  parent="$(cd "$tree/target" && pwd -P)" || return 1
   AH_NIX_GC_ROOTS_DIR="$(mktemp -d "${parent}/ah-nix-gc-roots.XXXXXX")" || return 1
   trap 'rm -rf -- "$AH_NIX_GC_ROOTS_DIR"' EXIT
 }

@@ -290,17 +290,23 @@ async fn without_a_daemon_the_viewer_writes_directly() {
     assert_eq!(stored.id, 1);
 }
 
-/// A drain the daemon cannot finish inside its budget behind someone's long
-/// transaction is rolled back with the cursor, so the viewer, told it failed,
-/// loses nothing: after the lock is released the same events are still waiting.
-/// (Were the daemon to keep going after its viewer gave up, it could commit the
-/// cursor move and have the reply thrown away.)
+/// A drain the daemon cannot finish inside its budget is rolled back with its
+/// cursor, so the viewer, told it failed, loses nothing.
+///
+/// The lock is held for 4.5 s: past the daemon's write budget (4 s,
+/// `DAEMON_WRITE_BUDGET`) but inside its pool's 5 s busy timeout, and inside the
+/// viewer's own deadline. A daemon that kept waiting on the lock would take it
+/// the moment it frees and commit the drain, consuming the events; the budget
+/// makes it give up first. The same events must still be waiting afterwards.
+///
+/// Fails if the daemon's executor stops bounding a write by its budget (the
+/// drain then succeeds at 4.5 s instead of being refused).
 #[tokio::test(flavor = "multi_thread")]
-async fn a_drain_that_failed_behind_a_held_lock_leaves_its_events_for_the_next_drain() {
+async fn a_drain_the_daemon_gave_up_on_behind_a_held_lock_leaves_its_events_for_the_next_drain() {
     let mut log = FailureLog::new(SUITE, "drain-rolled-back");
     let namespace = Namespace::new();
     namespace.start_daemon(&mut log);
-    // Longer than the daemon's budget, so the daemon is the one to give up.
+    // Longer than the lock is held, so the daemon is the one to give up.
     let viewer = namespace.viewer(Duration::from_secs(15)).await;
     for round in 0..2 {
         viewer
@@ -314,8 +320,12 @@ async fn a_drain_that_failed_behind_a_held_lock_leaves_its_events_for_the_next_d
     }
 
     let mut blocker = hold_write_lock(&namespace.database).await;
+    let release = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(4500)).await;
+        sqlx::query("ROLLBACK").execute(&mut blocker).await.expect("release");
+    });
     let outcome = viewer.drain_for_reader(ORG, SESSION, "native-hook", 10).await;
-    sqlx::query("ROLLBACK").execute(&mut blocker).await.expect("release");
+    release.await.expect("the lock is released");
     match outcome {
         Err(QueueError::Daemon {
             kind: RefusalKind::Failed,

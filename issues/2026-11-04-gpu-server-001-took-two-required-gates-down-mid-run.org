@@ -909,38 +909,44 @@
    is the one construction with no window. And the stub forwards those
    arguments to the real =nix=, so the out-link really is requested.
 
-** So the question is narrow, and it is about the runner
+** Answered: the root was in a /tmp the daemon cannot see
 
-   Why does an =--out-link= root not protect the path on the Linux CI runner,
-   when the same code protects it on the hosts where this test passes?
+   =TMPDIR= was the right area and the wrong reason. =--out-link= records an
+   *indirect* root -- a link under =/nix/var/nix/gcroots/auto= pointing at the
+   out-link -- and the *daemon* resolves that link to decide what is live. Every
+   self-hosted runner here is a systemd service with =PrivateTmp=yes=, so the
+   out-link under =${TMPDIR:-/tmp}= lives in a /tmp that exists only inside the
+   job's mount namespace: readable by the build, dangling for the daemon, and a
+   root the daemon cannot resolve is ignored without a word.
 
-   The helper's own comments point at the likely area. =AH_NIX_GC_ROOTS_DIR= is
-   made under =${TMPDIR:-/tmp}= with =cd ... && pwd -P=, deliberately
-   canonical, because "a symlink in the out-link path is what Nix refuses for
-   lock files ... roots get the same treatment". That is a hazard the authors
-   already met once. Worth checking on =gpu-server-002= in this order:
+   One script, one host (gpu-server-001), one store path, differing only in the
+   namespace it ran in:
 
-   1. what =TMPDIR= is inside that job, and whether its canonical form still
-      sits where Nix will register an auto-root for it;
-   2. whether =/nix/var/nix/gcroots/auto= is writable by the job's user, since
-      a failure to register there is silent -- the build succeeds, the link
-      exists, and nothing holds;
-   3. whether the runner's automatic collection (=min-free=, the ninth entry's
-      subject) is itself removing the auto-root between registration and the
-      stub's delete.
+   #+begin_example
+   inside systemd-run -p PrivateTmp=yes : delete SUCCEEDED -> root did NOT hold
+   outside it, shared /tmp             : delete refused   -> root HELD
+   #+end_example
 
-   (2) is the one that would make this deterministic rather than racy, and
-   deterministic is what four-for-four in six seconds looks like.
+   The three checks this entry proposed were all wrong, and worth recording as
+   wrong: the canonical form of =TMPDIR= was fine; =/nix/var/nix/gcroots/auto=
+   registration *succeeded* (the link was there, with the job able to read its own
+   out-link); and no automatic collection ran on that host at all that day --
+   =journalctl -u nix-daemon= has zero =deleting garbage= lines for 2026-11-08,
+   against 164G free and =min-free = 32G=. Nothing had to collect the path for the
+   test to fail: =nix-store --delete= itself consults the roots, found none it
+   could resolve, and took it.
 
-** Not fixed here
+   What also has to be retracted is this ledger's earlier use of
+   =unrooted_path_is_deleted_rooted_path_is_kept= passing in the same job as an
+   argument that the host was not at fault. On ddca13f39a that case failed too,
+   from the same cause, and it is the stronger of the two signals because it runs
+   the real =nix= against the real helper.
 
-   Every step above is reading, not running: this workspace is aarch64-darwin
-   and the case is =#[cfg]=-equivalent gated to Linux by the guard added in
-   9d55794feb. One command on any Linux host settles it --
-   =just test-nix-gc-roots= -- and the three checks above are ordered by how
-   cheap they are. What should not happen is another pass reading this as a
-   flaky test: it is a precise report that a GC root is not holding, from a
-   test built to detect exactly that.
+   Fixed by moving the roots under the tree: see
+   [[file:2026-11-08-a-gc-root-in-a-private-tmp-is-no-root-at-all.org]]. The
+   finding is larger than =lint=: the helper was written to stop release dry run
+   41948982353 losing a built output, that release runs on these runners, and so
+   it had been protecting nothing there since it was added.
 
 * Eighteenth entry: =Build package | x86_64-linux= was SIGKILLed at 100 minutes
 

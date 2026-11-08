@@ -2277,8 +2277,13 @@ fn log_filter(
             Some(directives) => match EnvFilter::try_new(directives) {
                 Ok(filter) => Some(filter),
                 Err(error) => {
+                    // Scrubbed before it is quoted: the quoting escapes a
+                    // newline as `\n` and a quote as `\"`, which would hide
+                    // a key after it from the scrubber's word boundary, or
+                    // end a token's match early.
+                    let shown = ah_rest_api_contract::redaction::redact_secret_tokens(directives);
                     note = Some(format!(
-                        "{PROXY_LOG_ENV}={directives:?} is not a log filter ({error}); this \
+                        "{PROXY_LOG_ENV}={shown:?} is not a log filter ({error}); this \
                          log keeps the default filter {DEFAULT_LOG_FILTER}"
                     ));
                     None
@@ -2308,7 +2313,8 @@ fn log_filter(
 /// than falling back to a terminal the agent draws on; the reason is the one
 /// line written to stderr, before the agent starts. An
 /// `AH_LLM_API_PROXY_LOG` that does not parse is said the same way, in one
-/// line on stderr, as well as in a WARN record in the log file. A process
+/// line on stderr scrubbed as the records are, as well as in a WARN record in
+/// the log file. A process
 /// that logs to a file also records its panics there
 /// (`ah_logging::install_panic_hook`).
 fn init_tracing(destination: LogDestination) -> Option<ah_logging::LoggingGuard> {
@@ -2330,9 +2336,12 @@ fn init_tracing(destination: LogDestination) -> Option<ah_logging::LoggingGuard>
                     ah_logging::install_panic_hook();
                     if let Some(note) = note {
                         // The agent has not started: the terminal is still
-                        // the operator's, who set the variable.
+                        // the operator's, who set the variable. The line is
+                        // scrubbed as the record is by the log's writer, so a
+                        // credential pasted into the variable is not echoed.
                         use std::io::Write as _;
-                        let _ = writeln!(std::io::stderr().lock(), "llm-api-proxy: {note}");
+                        let said = ah_rest_api_contract::redaction::redact_secret_tokens(&note);
+                        let _ = writeln!(std::io::stderr().lock(), "llm-api-proxy: {said}");
                         tracing::warn!("{note}");
                     }
                     Some(guard)
@@ -12427,37 +12436,35 @@ timeline:
         }
     }
 
-    /// An `AH_LLM_API_PROXY_LOG` that does not parse is said in one line on
-    /// stderr when the log file is set up, before the agent starts and so
-    /// before the wrapper reserves the terminal, in the style of a log file
-    /// that cannot be opened; the log file's WARN record says it too. The
-    /// test re-runs itself as a child, which sets up the wrapper's real file
-    /// logging (`init_tracing`) with the variable set.
-    #[test]
-    fn an_invalid_ah_llm_api_proxy_log_is_said_on_stderr_before_the_agent_starts() {
-        const CHILD_LOG: &str = "AH_TEST_INVALID_PROXY_LOG_FILE";
-        const INVALID: &str = "llm_api_proxy=verbose";
-        if let Some(log) = std::env::var_os(CHILD_LOG) {
+    /// The variable that makes a test binary a child that only sets up the
+    /// wrapper's real file logging (`init_tracing`) at the path it holds.
+    const INIT_TRACING_CHILD_LOG: &str = "AH_TEST_INVALID_PROXY_LOG_FILE";
+
+    /// In the child of [`run_init_tracing_child`]: set up the file log and
+    /// exit. Elsewhere: return.
+    fn init_tracing_if_a_child() {
+        if let Some(log) = std::env::var_os(INIT_TRACING_CHILD_LOG) {
             let guard = super::init_tracing(LogDestination::File(PathBuf::from(log)));
             assert!(guard.is_some(), "the log file opens");
             drop(guard);
             std::process::exit(0);
         }
+    }
+
+    /// Re-run `test` of this binary as a child with `AH_LLM_API_PROXY_LOG`
+    /// set to `value`, logging to a file in a temp dir. Returns its stderr,
+    /// the log file's text and the path of the report written for the run.
+    fn run_init_tracing_child(test: &str, value: &str) -> (String, String, PathBuf) {
         let dir = tempfile::tempdir().expect("temp dir");
         let log = dir.path().join("wrapper.log");
         let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
-            .args([
-                "--exact",
-                "tests::an_invalid_ah_llm_api_proxy_log_is_said_on_stderr_before_the_agent_starts",
-                "--test-threads=1",
-                "--nocapture",
-            ])
-            .env(CHILD_LOG, &log)
-            .env(super::PROXY_LOG_ENV, INVALID)
+            .args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .env(INIT_TRACING_CHILD_LOG, &log)
+            .env(super::PROXY_LOG_ENV, value)
             .env_remove("RUST_LOG")
             .output()
             .expect("the child runs");
-        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
         let log_text = std::fs::read_to_string(&log).unwrap_or_default();
         let report = write_unit_test_log(
             "invalid-proxy-log",
@@ -12470,6 +12477,23 @@ timeline:
             output.status.success(),
             "the child succeeds; see {}",
             report.display()
+        );
+        (stderr, log_text, report)
+    }
+
+    /// An `AH_LLM_API_PROXY_LOG` that does not parse is said in one line on
+    /// stderr when the log file is set up, before the agent starts and so
+    /// before the wrapper reserves the terminal, in the style of a log file
+    /// that cannot be opened; the log file's WARN record says it too. The
+    /// test re-runs itself as a child, which sets up the wrapper's real file
+    /// logging (`init_tracing`) with the variable set.
+    #[test]
+    fn an_invalid_ah_llm_api_proxy_log_is_said_on_stderr_before_the_agent_starts() {
+        const INVALID: &str = "llm_api_proxy=verbose";
+        init_tracing_if_a_child();
+        let (stderr, log_text, report) = run_init_tracing_child(
+            "tests::an_invalid_ah_llm_api_proxy_log_is_said_on_stderr_before_the_agent_starts",
+            INVALID,
         );
         let notices: Vec<&str> =
             stderr.lines().filter(|line| line.contains(super::PROXY_LOG_ENV)).collect();
@@ -12491,6 +12515,62 @@ timeline:
                 .lines()
                 .any(|line| line.contains("WARN") && line.contains(super::PROXY_LOG_ENV)),
             "the log file has the WARN record too; see {}",
+            report.display()
+        );
+    }
+
+    /// The stderr line for an `AH_LLM_API_PROXY_LOG` that does not parse is
+    /// scrubbed exactly as the log file's WARN record is
+    /// (`redact_secret_tokens`, the scrub of `ah_logging`'s writer): a
+    /// credential pasted into the variable reaches neither, and the line says
+    /// what the record says. That holds for a key after a newline too, which
+    /// the quoted value shows as `\n`, a word character before the key.
+    #[test]
+    fn the_stderr_line_for_an_invalid_ah_llm_api_proxy_log_is_scrubbed_like_the_log_record() {
+        const DEVICE_TOKEN: &str = "ahpx_canaryDEVICE0123456789";
+        const OPENAI_KEY: &str = "sk-canaryOPENAI0123456789abcdef";
+        init_tracing_if_a_child();
+        for (value, leaks) in [
+            (
+                format!("llm_api_proxy={DEVICE_TOKEN}"),
+                ["ahpx_", "canaryDEVICE"],
+            ),
+            (
+                format!("llm_api_proxy=x\n{OPENAI_KEY}"),
+                ["sk-canary", "canaryOPENAI"],
+            ),
+        ] {
+            assert_scrubbed_like_the_log_record(&value, leaks);
+        }
+    }
+
+    /// Run the child with `AH_LLM_API_PROXY_LOG` set to `value`: none of
+    /// `leaks` reaches its stderr or its log, and its one stderr line ends
+    /// the log's WARN record.
+    fn assert_scrubbed_like_the_log_record(value: &str, leaks: [&str; 2]) {
+        let (stderr, log_text, report) = run_init_tracing_child(
+            "tests::the_stderr_line_for_an_invalid_ah_llm_api_proxy_log_is_scrubbed_like_the_log_record",
+            value,
+        );
+        for leaked in leaks {
+            assert!(
+                !stderr.contains(leaked) && !log_text.contains(leaked),
+                "{leaked} reached stderr or the log; see {}",
+                report.display()
+            );
+        }
+        let notices: Vec<&str> =
+            stderr.lines().filter(|line| line.contains(super::PROXY_LOG_ENV)).collect();
+        assert_eq!(
+            notices.len(),
+            1,
+            "one stderr line names the variable; see {}",
+            report.display()
+        );
+        let said = notices[0].strip_prefix("llm-api-proxy: ").expect("the wrapper's line");
+        assert!(
+            log_text.lines().any(|line| line.contains("WARN") && line.ends_with(said)),
+            "the WARN record says what the stderr line says; see {}",
             report.display()
         );
     }

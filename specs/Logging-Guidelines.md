@@ -195,8 +195,11 @@ record (bounded by the same 2 s wait), and scrubbed of secrets. Before they
 are written, the records still queued for the background log writer are
 written, so the notices follow every record logged before them; that wait is
 bounded by 2 s too, and it is never made from a signal handler (the caller of
-`write_kept_notices_to_log_file` is an ordinary thread). Without a log file
-they go to stderr.
+`write_kept_notices_to_log_file` is an ordinary thread). The two waits
+together may hold a stop back by up to about 4 s before the process ends. The
+wait puts a marker into the writer's queue; a queue that is full drops the
+marker like a record, and it is counted as one in the dropped records notice
+while the wait ends at its deadline. Without a log file they go to stderr.
 
 ## Default Log Levels
 

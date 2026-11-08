@@ -347,7 +347,9 @@ the entry's session or API key, including the attach WebSocket.
   is an OSS session when its refresh token carries `token_use = oss_refresh`
   (an OSS server answers the hosted endpoint with `401`, so the response alone
   cannot tell), and otherwise tries the platform endpoint and falls back to the
-  grant when the server does not serve it. The new pair replaces the old one in one atomic write, under
+  grant when the server does not serve it. Every grant returns a pair distinct from every earlier one,
+  even two grants for one subject in one second (each OSS token carries `iat` and a per-grant `jti`,
+  RFC 7519 §4.1.6–4.1.7), so a renewal is observable. The new pair replaces the old one in one atomic write, under
   the session store's lock and after re-reading the store, so concurrent
   commands neither lose each other's sessions nor spend one refresh token
   twice. A refused refresh fails the command with
