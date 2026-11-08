@@ -763,7 +763,8 @@ ah server remote-tasks
   Turning it off does NOT make the machine local-only: the platform session,
   credential sync, the fleet view, and `ah session attach` to sessions on other
   machines all keep working. This machine simply contributes no capacity. It
-  does not affect `ah enroll install` rows, which stay operator-managed.
+  does not affect operator enrollments (the unattended `ah login`), which stay
+  operator-managed.
 
   `status` reports enabled | disabled | not-signed-in | policy-denied, plus the
   live enrollment state when there is one.
@@ -803,7 +804,7 @@ DESCRIPTION
   Run the per-host enrollment-daemon. The daemon reads
   `$STATE/agent-harbor/enrollment-daemon/enrollments.toml`, maintains one
   internal QUIC connection per enrollment, and serves the control-socket
-  protocol that `ah enroll {reload,status,pause,resume,…}` uses to drive
+  protocol that `ah login {reload,status,pause,resume,…}` uses to drive
   hot-reload without restarting the daemon.
 
 OPTIONS
@@ -870,146 +871,25 @@ bootstrap` target differ. The plist's `ProgramArguments` invoke
   `packaging/linux/`; `ah server install` is currently a macOS-only
   helper.
 
-### ah enroll
+### ah enroll (removed)
 
-```text
-ah enroll [GLOBAL OPTIONS] <SUBCOMMAND>
+`ah enroll` was folded into `ah login` (Login-First-Onboarding M6) and no
+longer exists. An operator enrollment is written by the unattended form of
+`ah login` and removed by `ah logout --enrollment <NAME>`, and the enrollments
+and their service unit are managed by `ah login list | status | pause |
+resume | set-default | reload | share --team | service …`: see
+[login.md § Unattended enrollment and enrollment management](login.md#unattended-enrollment-and-enrollment-management).
+[login.md § Planned Changes](login.md#planned-changes) maps each former
+`ah enroll` form to its `ah login` one.
 
-DESCRIPTION
-  Management of the per-host enrollment-daemon's enrollment registry.
-
-  Every form is also available as `ah login` (CLI/login.md § Planned Changes,
-  which maps each one), through the same implementation; `ah enroll` is to be
-  removed.
-
-  NOTE: You do not need `ah enroll` to use your own machine with Agent Harbor.
-  Signing in with `ah login` enrolls this host automatically for as long as the
-  server runs, and `ah server autostart enable` is the whole of the "keep it
-  enrolled across reboots" decision (Executor-Enrollment.md §2.4). `ah enroll`
-  is for the cases automatic enrollment deliberately does not cover: a shared
-  build machine or cloud VM administered on someone else's behalf, a host
-  enrolled with a server nobody is interactively signed in to, an air-gapped
-  deployment, or a machine whose enrollment must outlive any user session.
-
-  All mutating subcommands write
-  `$STATE/agent-harbor/enrollment-daemon/enrollments.toml` atomically
-  and signal the running daemon over its control socket so it
-  hot-reloads its connection pool. Reading subcommands prefer the live
-  daemon's status; if the daemon is offline they fall back to the
-  on-disk registry.
-
-GLOBAL OPTIONS
-  --state-dir <PATH>         Override the state-directory root
-                             (default: $XDG_STATE_HOME-derived).
-  --control-socket <PATH>    Override the daemon's control-socket path
-                             (default: $XDG_RUNTIME_DIR-derived).
-
-SUBCOMMANDS
-  install --remote-server <URL>
-          [--fleet-url <URL>]
-          [--bootstrap-token <TOKEN> | --bootstrap-token-file <PATH>
-           | --api-key-file <PATH>]
-          [--unless-enrolled]
-          [--name <ID>]
-          [--identity-provider spiffe|files|vault|exec]
-          [--identity-spiffe-socket <PATH>]
-          [--identity-cert <PATH> --identity-key <PATH>]
-          [--default]
-                       Add or update an enrollment row. Idempotent keyed by
-                       --name (defaults to the URL host).
-
-                       --bootstrap-token <TOKEN> stages a short-lived, single-use
-                       enrollment capability (minted by `ah executors mint-token`
-                       or copied out of the hosted executor-setup UI). It is
-                       written mode 0600 and redeemed by the enrollment daemon at
-                       `POST {remote-server}/api/v1/executors/enroll`; the daemon
-                       mints no token of its own (contrast the automatic
-                       self-enroll path, Executor-Enrollment.md §2.4.2). May also
-                       be supplied via `AH_EXECUTOR_BOOTSTRAP_TOKEN`. Requires
-                       `--identity-provider spiffe`.
-
-                       --bootstrap-token-file <PATH> reads the token from a file
-                       (whitespace trimmed) so it never appears in a process
-                       listing; mutually exclusive with --bootstrap-token.
-
-                       --api-key-file <PATH> mints the token at install time
-                       instead of taking one: it reads an API key from the file
-                       (whitespace trimmed) and calls
-                       `POST {remote-server}/api/v1/executors/bootstrap-token`
-                       with `Authorization: ApiKey <key>`, as `ah executors
-                       mint-token` does, for executor id = this host's
-                       hostname. The minted token is staged like
-                       --bootstrap-token, and the minted `fleet_url` is used
-                       when --fleet-url is absent. A headless host can thus
-                       hold a long-lived, revocable key rather than a token
-                       that expires within 15 minutes (Self-Hosted-Fleet.md
-                       §3.2). Neither the key nor the token is printed or
-                       logged; a refused or unanswered mint (60 s) fails the
-                       install and writes nothing. With --unless-enrolled, an
-                       enrollment that already holds an SVID makes no mint
-                       request, and neither does a promotion of an `auto` row
-                       that already holds an SVID (Executor-Enrollment.md
-                       §2.4.4). Mutually exclusive with --bootstrap-token and
-                       --bootstrap-token-file; requires
-                       `--identity-provider spiffe`. The unattended form of
-                       `ah login` takes the same flag with the same meaning
-                       (CLI/login.md § Unattended enrollment and enrollment
-                       management).
-
-                       --unless-enrolled leaves an enrollment of this name that
-                       already holds an SVID untouched (the token is not even
-                       read, nor minted with --api-key-file). Declarative
-                       setups run the same install at every
-                       boot with it: the first run enrolls, later runs keep the
-                       live identity instead of replacing it with a spent token.
-                       The NixOS enrollment-daemon module's `enrollments`
-                       option does exactly this (Self-Hosted-Fleet.md §3.2).
-
-                       --fleet-url <URL> is the dedicated QUIC gateway the daemon
-                       dials with the redeemed SVID (the `fleet_url` the mint
-                       returns; for hosted Agent Harbor this is
-                       `https://exec.agent-harbor.com:443`). It is distinct from
-                       `--remote-server`, which is the HTTPS origin the token is
-                       redeemed against.
-
-                       Running `install` against a server that already has an
-                       automatic (`source=auto`) row PROMOTES that row to
-                       `source=operator` in place, keeping its existing SVID,
-                       so the enrollment stops being daemon-managed.
-
-  list                 Print one row per enrollment with state, remote-server,
-                       and source (`auto` = daemon-managed, created by
-                       `ah login`; `operator` = created by `ah enroll install`).
-  status [<NAME>]      Detailed status for one or all enrollments, including
-                       the reason an automatic enrollment is not connected
-                       (offline, expired login, permission denied).
-  share --team <ID>    Widen an owner-scoped automatic enrollment so the named
-                       team's sessions may be placed on this machine.
-  pause <NAME>         Pause an enrollment — keep config, disconnect.
-  resume <NAME>        Resume a paused enrollment.
-  set-default <NAME>   Mark which enrollment local sessions use by default.
-  uninstall <NAME>     Remove the enrollment AND wipe its identity material
-                       under `$STATE/agent-harbor/enrollment-daemon/<NAME>/`.
-  reload               Force the daemon to re-read enrollments.toml now.
-
-  daemon enable        Enable + start the OS service unit (systemd/launchd/SCM).
-  daemon disable       Stop + disable the OS service unit.
-  daemon status        Print whether the daemon is running.
-  daemon restart       Force a restart (rare; reload covers most cases).
-```
-
-BEHAVIOR:
-
-- `install` writes to `enrollments.toml` (atomic temp + rename, mode 0640
-  owned by the calling user). After the write, it pokes the daemon's
-  control socket with a `reload` verb; if no daemon is running the install
-  still succeeds — the next `ah enroll daemon enable` will pick the entry
-  up at startup.
-- `uninstall` removes the entry from the TOML and recursively deletes
-  the per-enrollment subdirectory so a future `install` with the same
-  name cannot inherit a stale SVID.
-- See `Executor-Enrollment.md` §2.3 for the full semantics and the
-  underlying control-socket protocol.
+You do not need either to use your own machine with Agent Harbor. Signing in
+with `ah login` enrolls this host automatically for as long as the server
+runs, and `ah server autostart enable` is the whole of the "keep it enrolled
+across reboots" decision (Executor-Enrollment.md §2.4). Operator enrollments
+are for the cases automatic enrollment deliberately does not cover: a shared
+build machine or cloud VM administered on someone else's behalf, a host
+enrolled with a server nobody is interactively signed in to, an air-gapped
+deployment, or a machine whose enrollment must outlive any user session.
 
 ### ah executors mint-token
 
@@ -1025,9 +905,9 @@ DESCRIPTION
   same resolution `ah servers add` / `ah login` use) and calls
   `POST /api/v1/executors/bootstrap-token`, printing the single-use bootstrap
   token, the fleet QUIC URL, the server-namespaced executor id and the token's
-  expiry. The output is exactly what the target host needs for
-  `ah enroll install --remote-server <URL> --fleet-url <FLEET_URL>
-  --bootstrap-token <TOKEN>`.
+  expiry. The output is exactly what the target host needs for the unattended
+  `ah login --server <URL> --fleet-url <FLEET_URL> --bootstrap-token <TOKEN>`,
+  and it ends with that line ready to paste.
 
   This is the counterpart to automatic self-enrollment (Executor-Enrollment.md
   §2.4): self-enrollment adds the caller's OWN machine with no ceremony and is
@@ -1059,7 +939,8 @@ OPTIONS
 `ah executors` is an alias of `ah executor`; both spellings reach this command.
 See `Executor-Enrollment.md` §2.3 for how the minted token is redeemed. A host
 that should mint its own token with an API key, with no catalog entry, uses
-`ah enroll install --api-key-file <PATH>` instead (§ `ah enroll` above).
+the unattended `ah login --server <URL> --api-key-file <PATH>` instead
+([login.md § Unattended enrollment and enrollment management](login.md#unattended-enrollment-and-enrollment-management)).
 
 ### ah servers proxy
 
@@ -1165,7 +1046,8 @@ EXAMPLES
 
 ### ah executor enroll
 
-> **Deprecated since M9.** Prefer `ah enroll install` for declarative
+> **Deprecated since M9.** Prefer the unattended `ah login`
+> (`ah login --server <URL> --bootstrap-token-file <PATH>`) for declarative
 > management and `ah server enrollment-agent` for the long-running
 > daemon. The legacy alias prints a deprecation note to stderr and
 > forwards the equivalent install side effect (writes to

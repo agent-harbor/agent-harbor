@@ -199,3 +199,50 @@
     runs at 256. No downward retry exists yet.
   - The bounded =RunSessions::open= (launch registration) was written, reverted for
     lack of a regression test, and is still to do.
+
+* Hand-off (2026-11-08): part (2) remaining, part (1), and the 256-fd test
+
+** Part (2): bound the launch-path writes after the open (not started)
+
+  The open is already bounded as a whole (=open_with_migration_lock_wait=,
+  =timeout_at(deadline + 250 ms)=, names the lock holder). What still waits is
+  every write a launch makes after it, through the pool's fixed 60 s
+  =busy_timeout= (=SQLITE_RUNTIME_CONNECTION_PRAGMAS=, =connection.rs= ~79 and
+  ~1521). The writes are in =run_sessions.rs= (=register_launch=, =set_status=,
+  =write_session=, =record_owner_pid=, =finish_run=, =stop_run=, and others) and
+  =session_progress.rs= publishes.
+
+  The one lever that covers all of them is a per-pool busy timeout. =PoolConfig=
+  has no such field, and it is built as a literal at 85 sites, so adding one is a
+  wide change. The smaller alternative is a wrapper per write, about 25 call
+  sites. Choose one before writing the failing test. The test should hold a write
+  lock on a migrated file, run a launch write, and assert it fails with a named
+  cause within the bound.
+
+** Part (1): viewers' writes behind the daemon (not started)
+
+  Route decision needed first (see the inventory above). Suggested order:
+  1. Notification channel (=session_progress.rs= publish and mirror). The daemon
+     already hosts the REST notification routes, and the append-only supervisor
+     endpoint (=supervisor_notify.rs=) and the monitor drain endpoint
+     (=AH_NOTIFICATION_MONITOR_SOCKET=) show the socket pattern.
+  2. Anti-halting ladder events and =agent_session_events=.
+  3. Run registration and session rows (=run_sessions.rs=).
+
+  Constraints: an older pinned viewer still writes directly during a rollout, so
+  the daemon must accept those writes (the spec now says so, in
+  =Agent-Notification-Channel.md= § "Opening the queue does not take the daemon's
+  write lock"). Test plan: several viewer processes holding write transactions
+  and a launch that must not hang, on isolated =AH_HOME= and a private tmux
+  socket, following =launch_with_held_database_migration_lock.rs=. The ah-cli
+  test build is slow on a loaded host; run it through
+  =just test-rust-package-focused ah-cli <filter>=.
+
+** Daemon-level test: low inherited descriptor limit (not written)
+
+  Linux only. Start the daemon with a soft =RLIMIT_NOFILE= of 256 set in =pre_exec=,
+  using the daemon-spawn harness in =daemon_hot_upgrade_m3.rs= or a similar test.
+  Then read =/proc/<pid>/limits=, and assert that the soft limit is at least the
+  hard limit capped by the platform ceiling, and that the daemon log has the
+  =raised the daemon's open-file soft limit= line with both values. The macOS
+  ceiling (10240) is not verified on hardware: m1 refused this checkout's key.

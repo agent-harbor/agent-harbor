@@ -3993,8 +3993,33 @@ mod tests {
         write_agent_shim(&bin.join("codex"));
         std::fs::create_dir_all(home.join(".codex")).expect("codex dir");
         std::fs::write(home.join(".codex/auth.json"), "{}").expect("codex auth");
-        // A local Chrome profile with a Claude session.
-        ChromiumCookieStore::new(xdg_config.join("google-chrome").join("Default"))
+        // A local Chrome profile with a Claude session, seeded where *this*
+        // platform's registry says Chrome lives: `chromium.rs` lists
+        // `(BaseDir::XdgConfig, "google-chrome")` for Linux and
+        // `(BaseDir::AppSupport, "Google/Chrome")` for macOS. Seeding only the
+        // XDG path left the detector finding nothing on macOS, so the wizard
+        // never gained its `BrowserMigration` step and this test failed there
+        // with `left: [Connect, RunModes, Multiplexer, Agents]` against a right
+        // that ends in `BrowserMigration`, while passing on Linux. The same
+        // mistake, and the same fix, as
+        // `ah-core`'s `test_detect_browser_profiles_marks_services_already_in_managed_profile`.
+        #[cfg(target_os = "linux")]
+        let chrome_profile = xdg_config.join("google-chrome").join("Default");
+        #[cfg(target_os = "macos")]
+        let chrome_profile = home
+            .join("Library")
+            .join("Application Support")
+            .join("Google")
+            .join("Chrome")
+            .join("Default");
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let chrome_profile: std::path::PathBuf = {
+            // Windows resolves Chrome through `BaseDir::LocalAppData`, which
+            // this test's `EnvGuard` does not override; left unguessed.
+            println!("  skipped: no seeded Chrome location for this platform");
+            return;
+        };
+        ChromiumCookieStore::new(chrome_profile)
             .write_cookies(&[session_cookie(".claude.ai", "sessionKey")])
             .expect("local cookies");
 
