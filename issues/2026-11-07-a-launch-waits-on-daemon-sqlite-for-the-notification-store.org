@@ -170,10 +170,13 @@
   2. *A launch times out with a named cause.* Partly met. The notification-store
      open is bounded at =LAUNCH_DATABASE_LOCK_WAIT= and names its cause on the
      terminal and in the log. The session registration in =RunSessions::open=
-     is bounded only by its migration-lock wait, and its connection busy handler
-     still waits up to 60 s; a timeout there was written, then reverted because
-     it had no regression test. The launch's later session and event writes are
-     not bounded at all.
+     is already bounded as a whole: =ah_local_db::Database::open_with_migration_lock_wait=
+     wraps the entire open in =timeout_at(deadline + 250 ms)= and names the lock
+     holder (=connection.rs=, =open_with_migration_lock_wait=). An outer timeout
+     there was written and reverted: it added nothing, and its comment was wrong.
+     The launch's later session and event writes, made after the open, still use
+     the pool's 60 s busy timeout and are not bounded at all. That is the open
+     gap.
 
   3. *The daemon raises RLIMIT_NOFILE at startup and bounds its SQLite pool.*
      Met in code, with tests for the raise. The raise runs at daemon startup
