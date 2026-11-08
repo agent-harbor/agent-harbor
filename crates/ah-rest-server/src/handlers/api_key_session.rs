@@ -91,6 +91,18 @@ pub struct ApiKeySessionRequest {
     pub scopes: Vec<String>,
 }
 
+/// The access token's claims: the [`KeyBoundClaims`] the auth layer decodes,
+/// plus the issue time and a per-grant unique id (RFC 7519 §4.1.6, §4.1.7)
+/// that make every minted access token distinct, for the same reason as
+/// [`RefreshClaims::jti`]. The auth layer ignores both claims.
+#[derive(Debug, Clone, Serialize)]
+struct MintedAccessClaims {
+    #[serde(flatten)]
+    claims: KeyBoundClaims,
+    iat: usize,
+    jti: String,
+}
+
 /// Request body for `POST /api/v1/auth/token`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct TokenGrantRequest {
@@ -111,12 +123,23 @@ pub struct SessionTokenResponse {
 }
 
 /// Claims carried by a refresh JWT: only "this subject may be re-issued a
-/// session", nothing more.
+/// session", plus the claims that make each grant's token distinct.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RefreshClaims {
     sub: String,
     exp: usize,
     token_use: String,
+    /// When the token was issued and a per-grant unique id (RFC 7519 §4.1.6
+    /// `iat`, §4.1.7 `jti`). Without them a refresh token is a pure function
+    /// of the subject and the current second, so two grants in one second
+    /// returned byte-identical pairs and a renewal could not be told from no
+    /// renewal (Self-Hosted-Fleet.md § "Session renewal": every grant returns
+    /// a new pair). `default` keeps a token minted before these claims
+    /// decodable until it expires.
+    #[serde(default)]
+    iat: usize,
+    #[serde(default)]
+    jti: String,
     /// Self-Hosted-Fleet M3: the named API key the session chain started
     /// from, and its binding to that key's value. A refresh is refused once
     /// the key is removed or its value replaced.
@@ -198,19 +221,26 @@ fn mint_session(
         ))
     };
 
-    let access_claims = KeyBoundClaims {
-        claims: Claims {
-            sub: subject.to_string(),
-            exp: (now + ACCESS_TOKEN_TTL_SECS) as usize,
-            iss: state.config.jwt_issuers.as_ref().and_then(|issuers| issuers.first().cloned()),
-            aud: state.config.jwt_audiences.as_ref().and_then(|auds| auds.first().cloned()),
-            org_id: None,
-            project_id: None,
-            roles: Vec::new(),
-            active_team_id: None,
+    // One id per grant, shared by its two tokens: they are minted together
+    // and identify the same grant.
+    let grant_id = uuid::Uuid::new_v4().to_string();
+    let access_claims = MintedAccessClaims {
+        claims: KeyBoundClaims {
+            claims: Claims {
+                sub: subject.to_string(),
+                exp: (now + ACCESS_TOKEN_TTL_SECS) as usize,
+                iss: state.config.jwt_issuers.as_ref().and_then(|issuers| issuers.first().cloned()),
+                aud: state.config.jwt_audiences.as_ref().and_then(|auds| auds.first().cloned()),
+                org_id: None,
+                project_id: None,
+                roles: Vec::new(),
+                active_team_id: None,
+            },
+            api_key_name: named_key.map(|key| key.name.clone()),
+            api_key_binding: named_key.map(|key| key.binding.clone()),
         },
-        api_key_name: named_key.map(|key| key.name.clone()),
-        api_key_binding: named_key.map(|key| key.binding.clone()),
+        iat: now as usize,
+        jti: grant_id.clone(),
     };
     let access_token = encode(
         &Header::new(Algorithm::HS256),
@@ -223,6 +253,8 @@ fn mint_session(
         sub: subject.to_string(),
         exp: (now + REFRESH_TOKEN_TTL_SECS) as usize,
         token_use: REFRESH_TOKEN_USE.to_string(),
+        iat: now as usize,
+        jti: grant_id,
         api_key_name: named_key.map(|key| key.name.clone()),
         api_key_binding: named_key.map(|key| key.binding.clone()),
     };
