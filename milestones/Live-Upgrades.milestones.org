@@ -474,6 +474,32 @@
       =idle_prompt_<agent>= over them. The declarations carry the prompt and its
       =PromptFrame=. Not measured: permission and question dialogs the agent
       raises (the one-turn scenario has no tool call), and amp.
+    - [ ] Negative screens for the idle prompts: the agent-raised dialogs of
+      codex, grok, opencode and agy (a permission or question dialog, a
+      trust or update prompt), captured as fixtures that must classify as not
+      the idle prompt. Review of 862cd45103e found the rules would read some
+      as the prompt, and none was driven (the one-turn scenario has no tool
+      call):
+      - codex, Claude Code, agy: a dialog that hides the composer but whose
+        options are not numbered leaves a stale echo (=› say hi=) as the last
+        matching row, which reads as idle. Candidate fix: accept the input row
+        only near the bottom of the screen, and capture the dialogs to size
+        that window.
+      - opencode =BarBlock=: its permission and question panels may use the
+        same =┃= border and =╹▀= edge, and sit below the composer.
+      - grok =Boxed=: an approve or choice box may be =│ ❯ …│= over a =╰= row.
+      - agy =Ruled=: a wrapped or multi-line draft reads as unknown (safe).
+      - The recorder's question recognizer covers all four agents and wins over
+        the prompt, but nothing here shows it sees these dialogs. Lab steps:
+        =specs/evidence/live-upgrades-lu-m5/lab/idle-prompt-lab.sh= (=up
+        <agent>=, =shot <agent> <seconds>=, =send <agent> <keys>=, =down
+        <agent>=; set =AH_LLM_API_PROXY_BIN=; send the text and the Enter
+        a second apart; end a codex app-server daemon before removing its
+        home). Make the scenario call a tool (an =agentToolUse= step) and set
+        each agent's permission mode to ask (codex =approval_policy =
+        "on-request"=, grok =permission_mode= not =always-approve=, opencode
+        default permissions, agy =toolPermission= unset), then capture the
+        dialog, a trust dialog and an update prompt. A red test first.
     - [ ] Turn state from the LLM stream in local-proxy mode. Publishing it
       from the hub's =serve-remote= needs its own spec change
       (Remote-LLM-Proxy.md) first and is not part of this milestone.

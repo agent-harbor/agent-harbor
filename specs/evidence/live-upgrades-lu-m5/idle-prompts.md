@@ -45,6 +45,11 @@ The configurations that worked:
 | opencode 1.19.4 | `┃` | `BarBlock` | No glyph: a block of `┃` rows (the placeholder `Ask anything…` on the home screen) whose last row, `┃  Build · <model> <provider>`, sits on a `╹▀▀▀` edge. The message bubbles use `┃` too, but no `╹▀` edge below them. |
 | agy 1.3.5 | `>` | `Ruled` | `>` at the first column between two full-width `────` rules, above `? for shortcuts`. The history echoes `> say hi`. Its dialogs use the same `>` pointer (the model picker's `> gpt-6-astra (current)`, the settings error's `> Exit and fix manually`) without rules around them. |
 
+## Reproducing
+
+`lab/idle-prompt-lab.sh` and `lab/lab_pids.py` are the harness used (`AH_LLM_API_PROXY_BIN`
+names the mock binary; `LAB_ROOT` the scratch directory).
+
 ## Limits
 
 - A slash-command picker in grok leaves the input box on screen holding the
