@@ -404,24 +404,26 @@ A stop ends the reservation differently. When the wrapper exits because of a
 terminal is being shut down (a session stop, a closed terminal) or
 interrupted, so the kept notices go to the log file, not to stderr, before the
 wrapper exits (`llm_api_proxy::terminal_reservation`,
-`ah_logging::StderrReservation::end_into_log_file`). A stop the wrapper
-outlives is not one: when the agent survives it (an interactive agent reads
-Ctrl-C as "interrupt the turn") and later exits normally, the kept notices go
-to stderr after the agent's exit, as without a signal.
+`ah_logging::StderrReservation::end_into_log_file`). A `SIGTERM` or `SIGHUP`
+it received is always a stop, even when the agent traps or survives it and
+exits on its own: a session stop, a supervisor or a closed terminal sent it,
+and the terminal is going away. A `SIGINT` the wrapper outlives is not one:
+when the agent survives it (an interactive agent reads Ctrl-C as "interrupt
+the turn") and later exits normally, the kept notices go to stderr after the
+agent's exit, as without a signal.
 On Linux the local launch and the device relay pass the stop on to the agent
 and outlive it (see above), then exit with the agent's code; the relay runs
 its clean-up after the agent's exit (the final traffic report, the
-refused-tunnel summary) after a stop too. The wrapper exits because of the stop
-when it received one while the agent ran
-(`forward_signals::termination_signals_received_while_forwarding`) and the
-agent ended on a stop too, so that the wrapper exits with `128 + N` for
-`SIGHUP`, `SIGINT` or `SIGTERM` (the agent killed by one, or exiting with the
-code a shell reports for that). An agent killed by `SIGKILL` (exit 137) after
-the wrapper received a `SIGTERM` and passed it on counts too, whether or not
-another stop came before it (a Ctrl-C the agent survived): the `SIGTERM`
-was escalated, as a supervisor does with an agent that does not end on it.
-After only a `SIGINT` or `SIGHUP`, or with no stop received, 137 is an exit
-like any other. Only then does the reservation end into the
+refused-tunnel summary) after a stop too. The wrapper exits because of the
+stop when it received a `SIGTERM` or `SIGHUP` while the agent ran
+(`forward_signals::termination_signals_received_while_forwarding`), however
+the agent ended, whether or not a `SIGINT` came before it. This covers an
+agent killed by `SIGKILL` (exit 137) after a `SIGTERM`, as a supervisor
+escalates. After only a `SIGINT`, it exits because of the stop when the agent
+ended on a stop too, so that the wrapper exits with `128 + N` for `SIGHUP`,
+`SIGINT` or `SIGTERM` (the agent killed by one, or exiting with the code a
+shell reports for that); 137 is then an exit like any other, as is every
+code with no stop received. Only then does the reservation end into the
 log file. Every launch on other Unix platforms, local or relay (issue
 `2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent`),
 does not pass stops on, so the signal ends the wrapper at once: there it always
