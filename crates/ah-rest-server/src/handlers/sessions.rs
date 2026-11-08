@@ -43,7 +43,7 @@ use ah_fs_snapshots_traits::{
 use ah_local_db::{
     AuditEventStore, AuditEventType, CreateAuditEventParams, FsOperation, FsSnapshotRecord,
     FsSnapshotStore, RecordingsIndexStore, TaskId, TaskLaunchParamsRecord, TaskStore,
-    TenantContext,
+    TenantContext, TenantId,
 };
 use ah_rest_api_contract::redaction::{RedactionPolicy, redact_value};
 use ah_rest_api_contract::*;
@@ -1702,21 +1702,12 @@ struct LegacySessionEventSummary {
 }
 
 impl LegacySessionEventSummary {
-    /// Take the recorder's `session.activity.state` (NI-M3). A state other
+    /// Take the recorder's `session.activity.state` (NI-M3), read with the
+    /// inbox fold's parser ([`crate::inbox::PublishedState`]). A state other
     /// than `waiting_on_operator` releases the park, as the inbox fold does.
     /// A payload that does not parse changes nothing.
     fn apply_activity_state(&mut self, payload: &[u8]) {
-        #[derive(serde::Deserialize)]
-        struct Published {
-            state: SessionState,
-            source: String,
-            since: u64,
-            #[serde(default)]
-            counts: std::collections::BTreeMap<String, u64>,
-            #[serde(default)]
-            unobservable: Vec<String>,
-        }
-        let Ok(published) = serde_json::from_slice::<Published>(payload) else {
+        let Some(published) = crate::inbox::PublishedState::parse(payload) else {
             tracing::warn!("ignoring a session.activity.state payload that does not parse");
             return;
         };
@@ -1726,8 +1717,8 @@ impl LegacySessionEventSummary {
             self.activity.awaiting_input_source = None;
         }
         self.activity.state = Some(published.state.as_str().to_owned());
-        self.activity.state_source = Some(published.source);
-        self.activity.state_since = Some(published.since);
+        self.activity.state_source = published.source;
+        self.activity.state_since = published.since;
         self.activity.state_counts = Some(published.counts);
         self.activity.state_unobservable = Some(published.unobservable);
     }
@@ -1770,9 +1761,18 @@ impl LegacySessionEventSummary {
                     Some(String::from_utf8_lossy(&wait.request).into_owned());
                 self.legacy_state(SessionState::WaitingOnOperator, wait.timestamp);
             }
-            SessionEvent::SessionResumed(_)
-            | SessionEvent::UserInput(_)
-            | SessionEvent::ToolUse(_) => {
+            // Once the recorder publishes its state, a tool call or user
+            // input does not release the park, as in the inbox fold
+            // (`crate::inbox::WaitFold`): a sub-agent's tool calls arrive as
+            // `tool_use` while the main agent's question is open. A resume
+            // still does, and so does any of them for a recorder that
+            // publishes no state.
+            SessionEvent::SessionResumed(_) => {
+                self.activity.awaiting_input = false;
+                self.activity.awaiting_input_source = None;
+                self.legacy_state(SessionState::Working, event.timestamp());
+            }
+            SessionEvent::UserInput(_) | SessionEvent::ToolUse(_) if !self.state_published => {
                 self.activity.awaiting_input = false;
                 self.activity.awaiting_input_source = None;
                 self.legacy_state(SessionState::Working, event.timestamp());
@@ -4723,14 +4723,9 @@ fn append_legacy_recording_sessions(
     live_recorder_session_ids: &HashSet<String>,
     sessions: &mut Vec<Session>,
 ) -> usize {
-    if !allow_unscoped_sessions(state) {
-        return 0;
-    }
-    if filters.project_id.is_some() || filters.task_id.is_some() || filters.agent.is_some() {
-        return 0;
-    }
-    let org_id = tenant_id_string(tenant_ctx);
-    if filters.org_id.as_deref().is_some_and(|filter_tenant| filter_tenant != org_id) {
+    if !allow_unscoped_sessions(state)
+        || !recording_only_sessions_admitted(filters, &tenant_id_string(tenant_ctx))
+    {
         return 0;
     }
     let Some(recordings_dir) = state.config.recordings_dir.as_ref() else {
@@ -4748,24 +4743,248 @@ fn append_legacy_recording_sessions(
         let Some(summary) = legacy_recording_summary(recordings_dir, session_id) else {
             continue;
         };
-        let legacy = legacy_internal_session_from_summary_and_recorders(
-            tenant_ctx,
-            session_id,
-            summary,
-            |id| live_recorder_session_ids.contains(id),
-        )
-        .session;
-        if filters
-            .status
-            .as_deref()
-            .is_some_and(|status| !status.eq_ignore_ascii_case(&legacy.status.to_string()))
-        {
+        let Some(legacy) = recording_only_session(tenant_ctx, session_id, summary, filters, |id| {
+            live_recorder_session_ids.contains(id)
+        }) else {
             continue;
-        }
+        };
         existing_ids.insert(session_id.clone());
         sessions.push(legacy);
     }
     sessions.len().saturating_sub(initial_len)
+}
+
+/// Whether the session list's rules admit, under `filters`, the sessions
+/// that exist only as a recording for a caller of organization `org_id`:
+/// such a session carries no project, task or agent, and belongs to the
+/// caller's organization.
+fn recording_only_sessions_admitted(filters: &FilterQuery, org_id: &str) -> bool {
+    filters.project_id.is_none()
+        && filters.task_id.is_none()
+        && filters.agent.is_none()
+        && filters.org_id.as_deref().is_none_or(|filter_org| filter_org == org_id)
+}
+
+/// The session a recording alone describes, as the session list shows it
+/// (reconciled with `live_recorder`), or `None` when the list's status
+/// filter excludes it.
+fn recording_only_session(
+    tenant_ctx: &TenantContext,
+    session_id: &str,
+    summary: LegacySessionEventSummary,
+    filters: &FilterQuery,
+    live_recorder: impl Fn(&str) -> bool,
+) -> Option<Session> {
+    let session = legacy_internal_session_from_summary_and_recorders(
+        tenant_ctx,
+        session_id,
+        summary,
+        live_recorder,
+    )
+    .session;
+    let excluded = filters
+        .status
+        .as_deref()
+        .is_some_and(|status| !status.eq_ignore_ascii_case(&session.status.to_string()));
+    (!excluded).then_some(session)
+}
+
+/// The summaries of every recording in a recordings directory, each read
+/// again only when its `events.ahr` changes (its length or modification
+/// time). The inbox reads every recording on each of its reads, and the
+/// cache-expiry notifier reads the inbox on every park and release, so
+/// without it each of those would parse every recording on the host.
+#[derive(Debug, Default)]
+pub(crate) struct RecordingSummaries {
+    entries: std::sync::Mutex<HashMap<String, CachedRecordingSummary>>,
+}
+
+#[derive(Debug)]
+struct CachedRecordingSummary {
+    len: u64,
+    modified: SystemTime,
+    /// `None` for a recording with no session-info events.
+    summary: Option<LegacySessionEventSummary>,
+}
+
+impl RecordingSummaries {
+    /// The session ids whose summaries are cached, for tests that check
+    /// which recordings were read.
+    #[cfg(test)]
+    pub(crate) fn cached_session_ids(&self) -> HashSet<String> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    /// The session ids of every recording with an `events.ahr`. Blocking IO,
+    /// but no recording is read: it costs one directory listing and one
+    /// `stat` per recording.
+    fn recorded_session_ids(recordings_dir: &FsPath) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(recordings_dir) else {
+            return Vec::new();
+        };
+        entries
+            .flatten()
+            .filter(|entry| entry.path().is_dir())
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_string))
+            .filter(|session_id| {
+                legacy_recording_events_metadata(&ahr_events::events_ahr_path(
+                    recordings_dir,
+                    session_id,
+                ))
+                .is_some()
+            })
+            .collect()
+    }
+
+    /// The session id and summary of each recording in `session_ids`.
+    /// Blocking IO: call it on a blocking thread. A recording that changes
+    /// while it is read is read again next time, because its length or time
+    /// no longer matches. The cache keeps only the recordings asked for, so a
+    /// removed recording, or one whose session the store now holds, is
+    /// forgotten.
+    fn scan(
+        &self,
+        recordings_dir: &FsPath,
+        session_ids: &[String],
+    ) -> Vec<(String, LegacySessionEventSummary)> {
+        let mut seen = HashSet::new();
+        let mut summaries = Vec::new();
+        for session_id in session_ids {
+            let session_id = session_id.as_str();
+            let events_path = ahr_events::events_ahr_path(recordings_dir, session_id);
+            let Some(metadata) = legacy_recording_events_metadata(&events_path) else {
+                continue;
+            };
+            let len = metadata.len();
+            let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+            seen.insert(session_id.to_string());
+            let cached = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .get(session_id)
+                .filter(|cached| cached.len == len && cached.modified == modified)
+                .map(|cached| cached.summary.clone());
+            let summary = cached.unwrap_or_else(|| {
+                let summary = legacy_recording_summary(recordings_dir, session_id);
+                self.entries.lock().unwrap_or_else(|poison| poison.into_inner()).insert(
+                    session_id.to_string(),
+                    CachedRecordingSummary {
+                        len,
+                        modified,
+                        summary: summary.clone(),
+                    },
+                );
+                summary
+            });
+            if let Some(summary) = summary {
+                summaries.push((session_id.to_string(), summary));
+            }
+        }
+        self.entries
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .retain(|session_id, _| seen.contains(session_id));
+        summaries
+    }
+}
+
+/// The sessions `GET /api/v1/sessions` lists from their recording alone (no
+/// store row for the caller's organization and team), for the inbox: the
+/// list's tenant and filter rules (only for a caller that may see unscoped
+/// sessions, which is single-user mode; none under a project, task or agent
+/// filter, or under another organization's filter) and its recorder
+/// reconciliation, but over **every** recording. The list reads only a page
+/// window of the newest recordings; the inbox has no pages, and a parked
+/// session stops writing to its recording, so a window would drop it.
+///
+/// `listed` are the sessions the caller already has from the store; they are
+/// not repeated. Only recordings whose session neither `listed` nor the store
+/// holds are read, so the inbox does not parse the growing recordings of the
+/// sessions it already has; only sessions `candidate` accepts are kept. The
+/// recordings are read on a blocking thread, through `summaries`, which
+/// re-reads only recordings that changed.
+///
+/// See `specs/Inbox-Prioritization.md` § How the server serves it and
+/// `issues/2026-11-08-the-inbox-misses-sessions-that-exist-only-as-a-recording.org`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn recording_only_inbox_sessions(
+    state: &AppState,
+    summaries: &Arc<RecordingSummaries>,
+    org_id: &str,
+    team: Option<&str>,
+    allow_unscoped: bool,
+    filters: &FilterQuery,
+    listed: &[Session],
+    candidate: impl Fn(&SessionStatus) -> bool,
+) -> anyhow::Result<Vec<Session>> {
+    if !allow_unscoped || !recording_only_sessions_admitted(filters, org_id) {
+        return Ok(Vec::new());
+    }
+    let Some(recordings_dir) = state.config.recordings_dir.clone() else {
+        return Ok(Vec::new());
+    };
+    // Built only here, where the caller may see unscoped sessions, so an
+    // organization id that is no tenant id never fails the whole inbox.
+    let tenant_ctx = TenantContext::new(
+        TenantId::new(org_id)
+            .map_err(|error| anyhow::anyhow!("the inbox's organization {org_id:?}: {error}"))?,
+    );
+    // Which recordings have no store row, before any is read: the daemon
+    // writes a recording for every recorded session, so most recordings
+    // belong to sessions the store holds, and theirs are the ones that grow
+    // (their cache entries would miss on every read).
+    let recordings = recordings_dir.clone();
+    let recorded_ids =
+        tokio::task::spawn_blocking(move || RecordingSummaries::recorded_session_ids(&recordings))
+            .await?;
+    let listed = listed.iter().map(|session| session.id.as_str()).collect::<HashSet<_>>();
+    let unlisted = recorded_ids
+        .into_iter()
+        .filter(|session_id| !listed.contains(session_id.as_str()))
+        .collect::<Vec<_>>();
+    if unlisted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let persisted = state
+        .session_store
+        .existing_session_ids_for_team(&unlisted, org_id, team, allow_unscoped)
+        .await?;
+    let unrecorded_in_store = unlisted
+        .into_iter()
+        .filter(|session_id| !persisted.contains(session_id))
+        .collect::<Vec<_>>();
+    let summaries = Arc::clone(summaries);
+    let (recorded, live) = tokio::task::spawn_blocking(move || {
+        let recorded = summaries.scan(&recordings_dir, &unrecorded_in_store);
+        // A running recorder revives a recording whose status is final (or
+        // missing, which reads as completed); read the process table only
+        // when such a recording exists.
+        let may_be_revived = recorded
+            .iter()
+            .any(|(_, summary)| summary.status.as_ref().is_none_or(SessionStatus::is_terminal));
+        let live = if may_be_revived {
+            live_agent_record_session_ids()
+        } else {
+            HashSet::new()
+        };
+        (recorded, live)
+    })
+    .await?;
+    Ok(recorded
+        .into_iter()
+        .filter_map(|(session_id, summary)| {
+            recording_only_session(&tenant_ctx, &session_id, summary, filters, |id| {
+                live.contains(id)
+            })
+        })
+        .filter(|session| candidate(&session.status))
+        .collect())
 }
 
 fn legacy_recording_candidates_for_list(
@@ -4774,14 +4993,8 @@ fn legacy_recording_candidates_for_list(
     filters: &FilterQuery,
 ) -> Vec<String> {
     if !allow_unscoped_sessions(state)
-        || filters.project_id.is_some()
-        || filters.task_id.is_some()
-        || filters.agent.is_some()
+        || !recording_only_sessions_admitted(filters, &tenant_id_string(tenant_ctx))
     {
-        return Vec::new();
-    }
-    let org_id = tenant_id_string(tenant_ctx);
-    if filters.org_id.as_deref().is_some_and(|filter_org| filter_org != org_id) {
         return Vec::new();
     }
     state
@@ -16266,6 +16479,76 @@ mod tests {
         );
     }
 
+    /// NI-M3, NI-AREQ1: once the recorder publishes `session.activity.state`,
+    /// a tool call or user input does not release the park in the session
+    /// view, as it does not in the inbox fold: a sub-agent's tool calls reach
+    /// the server as `tool_use` while the main agent's question is open. A
+    /// resume, a published state other than `waiting_on_operator` or a final
+    /// status still releases it, and a recorder that publishes no state keeps
+    /// the old release (`legacy-park`).
+    #[test]
+    fn test_ni_m3_a_tool_call_does_not_release_a_park_in_the_session_summary_once_the_state_is_published()
+     {
+        let state = |state: &str, at: u64| {
+            SessionEvent::session_activity_observation(
+                ah_agent_activity::STATE_EVENT,
+                serde_json::json!({"state": state, "source": "native-question", "since": at})
+                    .to_string(),
+                at,
+            )
+        };
+        let tool = |at: u64| {
+            SessionEvent::tool_use(
+                "Bash".to_string(),
+                "ls".to_string(),
+                "toolu_sub_1".to_string(),
+                ah_rest_api_contract::SessionToolStatus::Started,
+                at,
+            )
+        };
+        let input = |at: u64| {
+            SessionEvent::user_input("sub-agent prompt".to_string(), "text", None, None, at)
+        };
+        let open = [
+            state("waiting_on_operator", 1_800_000_001_000),
+            SessionEvent::session_awaiting_input("question-pipe", 1_800_000_002_000),
+            tool(1_800_000_003_000),
+            input(1_800_000_004_000),
+        ];
+        let summary = legacy_session_summary_from_events(&open);
+        assert!(
+            summary.activity.awaiting_input,
+            "a sub-agent's tool call is not the operator's answer"
+        );
+        assert_eq!(
+            summary.activity.state.as_deref(),
+            Some("waiting_on_operator")
+        );
+        for release in [
+            SessionEvent::session_resumed(
+                ah_rest_api_contract::SessionDeliverer::Human,
+                1_800_000_005_000,
+            ),
+            state("working", 1_800_000_005_000),
+            SessionEvent::status(SessionStatus::Completed, 1_800_000_005_000),
+        ] {
+            let summary = legacy_session_summary_from_events(open.iter().chain([&release]));
+            assert!(!summary.activity.awaiting_input, "{release:?}");
+        }
+        // A recorder that publishes no state: any tool call releases.
+        let legacy = [
+            SessionEvent::session_awaiting_input("claude-stop-hook", 1_800_000_002_000),
+            tool(1_800_000_003_000),
+        ];
+        let summary = legacy_session_summary_from_events(&legacy);
+        assert!(!summary.activity.awaiting_input);
+        assert_eq!(summary.activity.state.as_deref(), Some("working"));
+        assert_eq!(
+            summary.activity.state_source.as_deref(),
+            Some("legacy-park")
+        );
+    }
+
     /// NI-M3: the recorder's `session.activity.state` reaches the session
     /// view as `activity.state` and its siblings, and a state other than
     /// `waiting_on_operator` releases the park, as the inbox fold does
@@ -16323,6 +16606,22 @@ mod tests {
         );
         assert!(!released.activity.awaiting_input);
         assert_eq!(released.activity.state.as_deref(), Some("working"));
+
+        // The session view reads the payload with the inbox fold's parser:
+        // a payload carrying only `state` releases the park in both, so one
+        // channel never shows a wait the other dropped.
+        let minimal = SessionEvent::session_activity_observation(
+            ah_agent_activity::STATE_EVENT,
+            r#"{"state":"working"}"#,
+            1_800_000_009_000,
+        );
+        let released = legacy_session_summary_from_events(parked.iter().chain([&minimal]));
+        assert!(!released.activity.awaiting_input, "a state-only payload");
+        assert_eq!(released.activity.state.as_deref(), Some("working"));
+        assert_eq!(
+            crate::inbox::WaitFold::of(parked.iter().chain([&minimal])).waiting(),
+            None
+        );
 
         // A malformed payload changes nothing.
         let summary = legacy_session_summary_from_events(&[

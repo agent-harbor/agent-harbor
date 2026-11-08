@@ -469,16 +469,27 @@ other than `waiting_on_operator` releases a wait (☐ NI-M3).
 in `crates/ah-rest-server/src/inbox.rs` with the pure selector in `crates/ah-inbox`:
 
 - **Candidates.** Every session the caller may list (the session list's scoping)
-  whose work has no final outcome and whose timeline says it waits. A `stopped`
+  whose work has no final outcome and whose timeline says it waits. That
+  includes a session the list shows from its recording alone, with no store
+  row (single-user mode, under the list's filter rules): the inbox lists what
+  the session list lists. It reads every recording, not the list's page window
+  of the newest ones: the inbox has no pages, and a parked session stops writing
+  to its recording. It parses only the recordings of sessions the store does
+  not hold, so the active sessions' growing recordings are not re-read on each
+  park and release. A `stopped`
   session is not final: one that stopped or went dormant on an unanswered question
   stays in the inbox, as
   [Agent-Question-Automation.md](Agent-Question-Automation.md#human-fallback-inline-card--inbox-on-stop)
   requires. No event marks a wait answered, so a fold
   over the timeline decides it: the agent parks (`session_awaiting_input`, its
   `session_awaiting_input_kind` refinement, `agent_question`, `login_required`) and
-  is released by a resume, user input, a tool call or a final status. The fold is
+  is released by a resume, a `session.activity.state` other than
+  `waiting_on_operator` or a final status, and, for a session whose recorder
+  publishes no state, by user input or a tool call too
+  ([Session-Activity-States.md](Session-Activity-States.md#where-the-state-is-computed-and-how-it-travels)). The fold is
   kept per session, hydrated from the session's history (store and recording) the
-  first time the inbox reads it and then fed the store's live events.
+  first time the inbox reads it and then fed each live event: the store's, and
+  for a recorded session the events the daemon's recording aggregator writes.
 - **Kinds.** A question or a pending-question refinement is a blocked question; a
   login request is a login request; any other park is an ended turn. A native
   agent's permission prompt reaches the server as a pending question, so it is

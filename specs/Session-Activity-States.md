@@ -284,28 +284,44 @@ gains a sub-agent report moves that agent onto the full rule.
 
 - **The REST server keeps it, and tools read it.** The session list and
   detail responses of the REST server and of the hub, and `ah session list
---json` / `ah session show --json`, carry these optional fields of
-  `activity` beside `awaiting_input` (a client that predates them ignores
-  them), so fleet managers and other tools read the state instead of
-  scraping panes:
+--json` / `ah session show --json`, carry these optional fields beside
+  `awaiting_input`, at the top level of the session object, where the
+  session's `activity` record is flattened (a client that predates them
+  ignores them), so fleet managers and other tools read the state instead
+  of scraping panes:
 
-  | Field                         | Value                                                                                                                                                                                                                                                                                                         |
-  | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-  | `activity.state`              | `idle`, `working`, `waiting_on_background`, `waiting_on_operator` or `ended` (§ States)                                                                                                                                                                                                                       |
-  | `activity.state_source`       | what decided it: `claude-task-ledger` (hooks and the transcript ledger), `turn-end-hook` (an agent with no sub-agent report), `native-question`, `session-status` (the session's terminal status: `ended`), `legacy-park` (no state published: `waiting_on_operator` from a park, `working` from its release) |
-  | `activity.state_since`        | when the session entered the state (epoch ms)                                                                                                                                                                                                                                                                 |
-  | `activity.state_counts`       | `{ sub_agents, tool_executions, background, watchers, schedules, queued_input }`                                                                                                                                                                                                                              |
-  | `activity.state_unobservable` | the classes this agent's signals cannot observe                                                                                                                                                                                                                                                               |
+  | Field                | Value                                                                                                                                                                                                                                                                                                         |
+  | -------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+  | `state`              | `idle`, `working`, `waiting_on_background`, `waiting_on_operator` or `ended` (§ States)                                                                                                                                                                                                                       |
+  | `state_source`       | what decided it: `claude-task-ledger` (hooks and the transcript ledger), `turn-end-hook` (an agent with no sub-agent report), `native-question`, `session-status` (the session's terminal status: `ended`), `legacy-park` (no state published: `waiting_on_operator` from a park, `working` from its release) |
+  | `state_since`        | when the session entered the state (epoch ms)                                                                                                                                                                                                                                                                 |
+  | `state_counts`       | `{ sub_agents, tool_executions, background, watchers, schedules, queued_input }`                                                                                                                                                                                                                              |
+  | `state_unobservable` | the classes this agent's signals cannot observe                                                                                                                                                                                                                                                               |
 
   `awaiting_input` remains the `needs_input` predicate (`state =
-waiting_on_operator`); a consumer keys on `activity.state` and falls back
-  to `awaiting_input` where it is absent. The inbox fold (`crates/ah-rest-server/src/inbox.rs`)
-  releases a wait when a `session.activity.state` other than
-  `waiting_on_operator` arrives after the park, which keeps a recorder that
-  predates this change (a park with no state) as before.
+waiting_on_operator`); a consumer keys on `state` and falls back to
+  `awaiting_input` where it is absent.
+
+  The inbox fold (`crates/ah-rest-server/src/inbox.rs`) and the session
+  view's `awaiting_input` release a park the same way, except on a final
+  status. Once a session has published a `session.activity.state`, its park
+  is released only by `SessionResumed`, a published state other than
+  `waiting_on_operator`, or a final status; a `tool_use` or `user_input`
+  event releases nothing. The session view releases on every final status,
+  since an exited agent reads `ended` (§ States); the inbox keeps a park
+  through `stopped`, as [Inbox-Prioritization.md](Inbox-Prioritization.md)
+  requires. Reconciling the two for a session stopped on a question is open. The
+  session watcher forwards the sub-agents' transcripts as well as the main
+  one, so a running sub-agent's tool calls arrive as `tool_use` while the
+  main agent's question is open, and a question needs input whatever else
+  runs (NI-AREQ1). The recorder's own state already tells the operator's
+  answer from that work: it publishes `working` when the question closes.
+  A session whose recorder publishes no state (a recorder that predates
+  this change, or an agent without the feed) keeps the earlier rule: any
+  tool call or user input after the park releases it.
 
 - **Hub registration.** A session registered with the hub carries its last
-  `activity.state` (coordinated with the hub-session-identity work), so a
+  `state` (coordinated with the hub-session-identity work), so a
   hub that has not replayed the session's events still classifies it.
 - **Live Upgrades.** The checkpoint reads the same tracker. The Claude Code
   declaration's `sub_agent_report` becomes "the task ledger (transcript)"
@@ -373,6 +389,7 @@ The required scenarios:
 | `monitor.yaml`                                 | a Monitor keeps the session out of the inbox but is a safe checkpoint; it ends at its deadline (T7)                             |
 | `subagent_finishes_and_resumes.yaml`           | a sub-agent's notification resumes the main agent with no operator input                                                        |
 | `question_while_subagents_run.yaml`            | a question asked while sub-agents run needs input at once, and stops needing it when answered                                   |
+| `subagent_tool_use_during_a_question.yaml`     | a running sub-agent's tool calls while a question is open do not answer it: the session needs input until the question closes   |
 | `turn_end_with_nothing_running.yaml`           | a plain turn end needs input and is a checkpoint                                                                                |
 | `scheduled_wakeup.yaml`                        | a pending wakeup keeps the session out of the inbox until it fires                                                              |
 | `agent_exit_ends_its_tasks.yaml`               | the agent process exits with tasks in the ledger: they end and the session is `ended` (T6)                                      |
