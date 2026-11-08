@@ -1059,6 +1059,17 @@ class PushGateTests(unittest.TestCase):
 #: The id of the pre-push hook that runs the gate's stale-submodule check.
 STALE_HOOK_ID = "submodule-checkout-current"
 STALE_FIX = "git submodule update --init platform"
+OPT_IN_DOC = ROOT / "docs" / "contributors" / "how-to-fix-pre-commit-issues.md"
+
+
+def documented_opt_in() -> str:
+    """The `sh` block of the contributor docs that opts in to `submodule.recurse`."""
+
+    blocks = re.findall(r"^```sh\n(.*?)^```$", OPT_IN_DOC.read_text(encoding="utf-8"), re.M | re.S)
+    found = [block for block in blocks if "submodule.recurse true" in block]
+    if len(found) != 1:
+        raise AssertionError(f"exactly one `sh` block of {OPT_IN_DOC.name} is expected to opt in, found {len(found)}")
+    return found[0]
 
 
 def repository_hook(config_text: str, hook_id: str) -> dict:
@@ -1247,15 +1258,39 @@ class StalePlatformCheckoutTests(unittest.TestCase):
         self.assertNotIn(STALE_FIX, output)
         self.assertNotIn("WARNING", output)
 
-    def recommended_config(self) -> None:
-        """What scripts/install-git-hooks.sh sets (scripts/test_install_git_hooks.py pins it)."""
+    def opt_in(self, *, earlier_push_section: bool = False, cwd: Path | None = None) -> None:
+        """The opt-in docs/contributors/how-to-fix-pre-commit-issues.md gives, run as written.
 
-        # In this order: git reads both, and the later one decides the push.
-        self.git(self.us, "config", "--local", "submodule.recurse", "true")
-        self.git(self.us, "config", "--local", "push.recurseSubmodules", "no")
+        The installer sets neither key (scripts/test_install_git_hooks.py,
+        `SubmoduleRecurseConfigTests`). With `earlier_push_section`, the
+        repository's `.git/config` already has a `[push]` section, where a
+        plain `git config push.recurseSubmodules no` would land: ahead of the
+        new `[submodule]` section, so git would read submodule.recurse last.
+        It runs under `sh -eu`, as a script that copies it would: a step that
+        stops it after `submodule.recurse` leaves every push pushing
+        `platform`. ``cwd`` is where it runs (the checkout by default).
+        """
 
-    def test_with_submodule_recurse_the_rebase_moves_platform_and_nothing_warns(self) -> None:
-        self.recommended_config()
+        if earlier_push_section:
+            self.git(self.us, "config", "--local", "push.followTags", "false")
+        self.sh(cwd or self.us, "sh", "-euc", documented_opt_in())
+        # git reads both keys, and the later one decides the push.
+        order = self.git(self.us, "config", "--get-regexp", r"^(submodule\.recurse|push\.recursesubmodules)$").stdout
+        self.assertEqual(order.splitlines()[-1:], ["push.recursesubmodules no"], order)
+
+    def pushes_an_unpushed_platform_pin(self) -> tuple[int, str, bool]:
+        """Pin a platform commit its remote lacks and push; returns (status, output, platform remote moved)."""
+
+        platform = self.us / "platform"
+        self.git(platform, "commit", "-q", "--allow-empty", "-m", "not for the platform remote")
+        self.git(self.us, "add", "platform")
+        self.git(self.us, "commit", "-q", "-m", "pin an unpushed platform commit")
+        before = self.git(self.platform_remote, "for-each-ref").stdout
+        status, output = self.push()
+        return status, output, self.git(self.platform_remote, "for-each-ref").stdout != before
+
+    def test_with_the_opt_in_the_rebase_moves_platform_and_nothing_warns(self) -> None:
+        self.opt_in()
         _, new_pin = self.our_change_rebased_onto_the_new_pin()
         self.assertEqual(self.head(self.us / "platform"), new_pin)
         self.assertEqual(self.git(self.us, "status", "--porcelain").stdout, "")
@@ -1263,19 +1298,47 @@ class StalePlatformCheckoutTests(unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertNotIn("WARNING", output)
 
-    def test_with_the_recommended_config_a_push_does_not_push_platform(self) -> None:
+    def test_with_the_opt_in_a_push_does_not_push_platform(self) -> None:
         # submodule.recurse alone makes `git push` push the commits the pin
         # needs, from platform's detached HEAD to its remote's branch.
-        self.recommended_config()
-        platform = self.us / "platform"
-        self.git(platform, "commit", "-q", "--allow-empty", "-m", "not for the platform remote")
-        self.git(self.us, "add", "platform")
-        self.git(self.us, "commit", "-q", "-m", "pin an unpushed platform commit")
-        before = self.git(self.platform_remote, "rev-parse", "main").stdout
-        status, output = self.push()
+        self.opt_in()
+        status, output, moved = self.pushes_an_unpushed_platform_pin()
         self.assertEqual(status, 0, output)
         self.assertNotIn("Pushing submodule", output)
-        self.assertEqual(self.git(self.platform_remote, "rev-parse", "main").stdout, before)
+        self.assertFalse(moved, output)
+
+    def test_with_the_opt_in_and_an_earlier_push_section_a_push_does_not_push_platform(self) -> None:
+        self.opt_in(earlier_push_section=True)
+        status, output, moved = self.pushes_an_unpushed_platform_pin()
+        self.assertEqual(status, 0, output)
+        self.assertNotIn("Pushing submodule", output)
+        self.assertFalse(moved, output)
+
+    def test_the_opt_in_from_a_linked_worktree_subdirectory_keeps_the_push(self) -> None:
+        # The repository's local configuration is the one its linked
+        # worktrees share; the opt-in has to write that one from anywhere.
+        worktree = self.tmp / "linked"
+        self.git(self.us, "worktree", "add", "-q", "-b", "linked", str(worktree))
+        (worktree / "sub").mkdir()
+        self.opt_in(earlier_push_section=True, cwd=worktree / "sub")
+        self.assertEqual(self.git(self.us, "config", "--local", "--get", "submodule.recurse").stdout.strip(), "true")
+        status, output, moved = self.pushes_an_unpushed_platform_pin()
+        self.assertEqual(status, 0, output)
+        self.assertNotIn("Pushing submodule", output)
+        self.assertFalse(moved, output)
+
+    def test_control_two_plain_settings_after_a_push_section_recurse_the_push(self) -> None:
+        # Why the documented opt-in does not simply run `git config` twice:
+        # push.recurseSubmodules goes into the existing [push] section, the new
+        # [submodule] section follows it, and git reads submodule.recurse last.
+        # Setting push.recurseSubmodules=no ahead of a later opt-in, as an
+        # installer could, ends the same way.
+        self.git(self.us, "config", "--local", "push.followTags", "false")
+        self.git(self.us, "config", "--local", "push.recurseSubmodules", "no")
+        self.git(self.us, "config", "--local", "submodule.recurse", "true")
+        status, output, moved = self.pushes_an_unpushed_platform_pin()
+        self.assertTrue(status != 0 or moved or "Pushing submodule" in output, output)
+        self.assertIn("platform", output)
 
     def test_an_uninitialised_submodule_is_not_reported_as_stale(self) -> None:
         # A fresh clone that never ran `git submodule update --init` has an

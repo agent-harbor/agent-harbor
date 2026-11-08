@@ -60,9 +60,10 @@ tree, not the pushed commit); otherwise the whole workspace is linted and nothin
 recorded.
 
 The commonest way to get there is a rebase or pull that moves the
-``platform`` pin: without ``submodule.recurse`` (which
-scripts/install-git-hooks.sh sets) git moves the gitlink but leaves the
-checkout at the old commit, so clippy reads the old platform sources. The plan
+``platform`` pin: without ``submodule.recurse`` (an opt-in, see
+docs/contributors/how-to-fix-pre-commit-issues.md) git moves the gitlink but
+leaves the checkout at the old commit, so clippy reads the old platform
+sources. The plan
 names each such submodule and ``git submodule update --init <path>``. prek
 hides a passing hook's output, so the ``submodule-checkout-current`` pre-push
 hook, which is verbose, runs ``warn-stale-submodules`` to print the same
