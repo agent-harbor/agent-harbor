@@ -24,7 +24,7 @@ use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 use crate::auto_propagation::strip_registered_injection;
-use crate::auto_propagation::{free_modified_envp, modify_envp_with_injection};
+use crate::auto_propagation::{free_modified_envp, modify_envp_with_injection, rebuild_required};
 #[allow(unused_imports)]
 use crate::{call_next, hook};
 
@@ -36,6 +36,37 @@ use crate::sip_rewrite::SipRewriteState;
 
 // Use a low priority (high number) so these hooks run after application hooks
 const PROPAGATION_PRIORITY: i32 = 1000;
+
+/// The environment block for a child of `envp`: NULL to pass `envp`
+/// unchanged, or a rebuilt block to pass and then free. `Err` when the block
+/// is required but could not be built ([`rebuild_required`]): the exec is
+/// refused rather than started without the hooks (Command-Execution-Tracing.md
+/// § 8).
+unsafe fn child_env(envp: *const *mut libc::c_char) -> Result<*mut *mut libc::c_char, ()> {
+    let modified = modify_envp_with_injection(envp);
+    if modified.is_null() && rebuild_required() {
+        Err(())
+    } else {
+        Ok(modified)
+    }
+}
+
+/// An `exec*` refused for want of a child environment: `ENOMEM`, as the
+/// kernel reports an exec it has no memory for.
+fn refuse_exec() -> libc::c_int {
+    // SAFETY: both accessors return this thread's errno.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        {
+            *libc::__errno_location() = libc::ENOMEM;
+        }
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        {
+            *libc::__error() = libc::ENOMEM;
+        }
+    }
+    -1
+}
 
 #[cfg(feature = "propagation-hooks-env-control")]
 const PROPAGATION_ENV_VAR: &str = "STACKABLE_PROPAGATION_HOOKS";
@@ -140,7 +171,9 @@ hook! {
             return call_next!(pathname, argv, envp);
         }
         // Modify the environment to include library injection
-        let modified_envp = modify_envp_with_injection(envp);
+        let Ok(modified_envp) = child_env(envp) else {
+            return refuse_exec();
+        };
 
         // On macOS a `#!/usr/bin/env NAME` script runs through `NAME`
         // directly, so the libraries reach it (`EnvScriptRewrite`).
@@ -210,9 +243,17 @@ hook! {
         if !propagation_hooks_enabled() {
             return call_next!(file, argv);
         }
-        // Note: execvp doesn't take an envp parameter, so we can't modify it here.
-        // However, we've already modified the process environment via setenv if needed.
-        // Just pass through to the next hook.
+        #[cfg(target_os = "linux")]
+        {
+            // glibc runs `execvp` through its internal `__execve` with the
+            // process environment, which this hook would never see again:
+            // passing it through let a caller that had cleared `environ`
+            // start an unhooked child. So the environment is rebuilt here
+            // and the real `execvpe` — the same `PATH` search and `ENOEXEC`
+            // retry — is given it (Command-Execution-Tracing.md § 8).
+            return exec_with_rebuilt_environ(|envp| crate::call_real!(execvpe, file, argv, envp));
+        }
+        #[cfg(not(target_os = "linux"))]
         call_next!(file, argv)
     }
 }
@@ -231,7 +272,12 @@ hook! {
         if !propagation_hooks_enabled() {
             return call_next!(path, argv);
         }
-        // Like execvp, this uses the current environment, so just pass through.
+        #[cfg(target_os = "linux")]
+        {
+            // As `execvp`: rebuilt here, then the real `execve`.
+            return exec_with_rebuilt_environ(|envp| crate::call_real!(execve, path, argv, envp));
+        }
+        #[cfg(not(target_os = "linux"))]
         call_next!(path, argv)
     }
 }
@@ -251,7 +297,9 @@ hook! {
         if !propagation_hooks_enabled() {
             return call_next!(file, argv, envp);
         }
-        let modified_envp = modify_envp_with_injection(envp);
+        let Ok(modified_envp) = child_env(envp) else {
+            return refuse_exec();
+        };
 
         let final_envp = if !modified_envp.is_null() {
             modified_envp as *const *mut libc::c_char
@@ -287,7 +335,9 @@ hook! {
         if !propagation_hooks_enabled() {
             return call_next!(dirfd, pathname, argv, envp, flags);
         }
-        let modified_envp = modify_envp_with_injection(envp);
+        let Ok(modified_envp) = child_env(envp) else {
+            return refuse_exec();
+        };
 
         let final_envp = if !modified_envp.is_null() {
             modified_envp as *const *mut libc::c_char
@@ -326,7 +376,9 @@ hook! {
         if !propagation_hooks_enabled() {
             return call_next!(pid, path, file_actions, attrp, argv, envp);
         }
-        let modified_envp = modify_envp_with_injection(envp);
+        let Ok(modified_envp) = child_env(envp) else {
+            return libc::ENOMEM;
+        };
 
         // A `#!/usr/bin/env NAME` script runs through `NAME` directly.
         #[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -396,7 +448,9 @@ hook! {
         if !propagation_hooks_enabled() {
             return call_next!(pid, file, file_actions, attrp, argv, envp);
         }
-        let modified_envp = modify_envp_with_injection(envp);
+        let Ok(modified_envp) = child_env(envp) else {
+            return libc::ENOMEM;
+        };
 
         // A `#!/usr/bin/env NAME` script (found in PATH) runs through `NAME`
         // directly; posix_spawnp takes the interpreter's absolute path as is.
@@ -446,4 +500,230 @@ hook! {
 
         result
     }
+}
+
+// ── Linux: the entry points glibc implements over its internal symbols ────
+//
+// `execv`/`execvp` above rebuild and call the real `execve`/`execvpe`,
+// because an application hook (the command-trace shim's) has already seen
+// them. The cost: no other library's `execve` hook sees that exec, and the
+// rebuild applies the latched table of the library whose propagation hook
+// ran first. Only the command-trace shim declares a table today, so that is
+// the whole configuration; a second library that declares one must make
+// these two go through the hooked `execve` instead (guarding against its own
+// hooks running twice). The ones below have no application hook, so they start the child
+// through the exported, hooked symbol instead — the whole chain runs, the
+// exec-time veto included. The variadic and stream-shaped ones (`execl*`,
+// `system`, `popen`, `wordexp`) are in `exec_wrappers.c`
+// (Command-Execution-Tracing.md § 8).
+
+/// Run `exec` with the process environment rebuilt for a child, and release
+/// the rebuilt block if `exec` returns. `errno` is what `exec` left.
+#[cfg(target_os = "linux")]
+unsafe fn exec_with_rebuilt_environ(
+    exec: impl FnOnce(*const *mut libc::c_char) -> libc::c_int,
+) -> libc::c_int {
+    extern "C" {
+        static mut environ: *mut *mut libc::c_char;
+    }
+    let current = environ as *const *mut libc::c_char;
+    let Ok(rebuilt) = child_env(current) else {
+        return refuse_exec();
+    };
+    let envp = if rebuilt.is_null() {
+        current
+    } else {
+        rebuilt as *const *mut libc::c_char
+    };
+    let result = exec(envp);
+    let saved = *libc::__errno_location();
+    if !rebuilt.is_null() {
+        free_modified_envp(rebuilt);
+    }
+    *libc::__errno_location() = saved;
+    result
+}
+
+/// The `/proc/self/fd/N` path of `fd`, NUL-terminated, in `buffer`.
+#[cfg(target_os = "linux")]
+fn proc_fd_path(fd: libc::c_int, buffer: &mut [u8; 32]) -> *const libc::c_char {
+    const PREFIX: &[u8] = b"/proc/self/fd/";
+    buffer[..PREFIX.len()].copy_from_slice(PREFIX);
+    let mut digits = [0u8; 12];
+    let mut value = fd.unsigned_abs();
+    let mut count = 0;
+    loop {
+        digits[count] = b'0' + (value % 10) as u8;
+        count += 1;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    for index in 0..count {
+        buffer[PREFIX.len() + index] = digits[count - 1 - index];
+    }
+    buffer[PREFIX.len() + count] = 0;
+    buffer.as_ptr().cast()
+}
+
+// fexecve: int fexecve(int fd, char *const argv[], char *const envp[])
+//
+// Reference: https://man7.org/linux/man-pages/man3/fexecve.3.html — glibc
+// runs the descriptor through `/proc/self/fd/N` (or `execveat`) internally.
+// Here the same path goes through the hooked `execve`.
+#[cfg(target_os = "linux")]
+hook! {
+    priority: PROPAGATION_PRIORITY,
+    unsafe fn fexecve(
+        fd: libc::c_int,
+        argv: *const *mut libc::c_char,
+        envp: *const *mut libc::c_char
+    ) -> libc::c_int => propagate_fexecve {
+        if !propagation_hooks_enabled() || fd < 0 {
+            return call_next!(fd, argv, envp);
+        }
+        let mut buffer = [0u8; 32];
+        let path = proc_fd_path(fd, &mut buffer);
+        crate::ld_preload::with_reentrancy(|| libc::execve(path, argv.cast(), envp.cast()))
+    }
+}
+
+// pidfd_spawn: int pidfd_spawn(int *pidfd, const char *path,
+//     const posix_spawn_file_actions_t *, const posix_spawnattr_t *,
+//     char *const argv[], char *const envp[])
+//
+// Reference: https://man7.org/linux/man-pages/man3/pidfd_spawn.3.html
+// (glibc 2.39). glibc creates the descriptor with the process
+// (`CLONE_PIDFD`) and execs with the `envp` it is given, so the rebuilt
+// environment is all this hook supplies; the exec-time veto is the
+// command-trace shim's own `pidfd_spawn` hook. Emulating the call over
+// `posix_spawn` and `pidfd_open` instead would race with a caller that has
+// `SIGCHLD` ignored, or another thread's `waitpid(-1)`, reaping the child
+// before its descriptor is opened.
+#[cfg(target_os = "linux")]
+hook! {
+    priority: PROPAGATION_PRIORITY,
+    unsafe fn pidfd_spawn(
+        pidfd: *mut libc::c_int,
+        path: *const libc::c_char,
+        file_actions: *const libc::posix_spawn_file_actions_t,
+        attrp: *const libc::posix_spawnattr_t,
+        argv: *const *mut libc::c_char,
+        envp: *const *mut libc::c_char
+    ) -> libc::c_int => propagate_pidfd_spawn {
+        if !propagation_hooks_enabled() {
+            return call_next!(pidfd, path, file_actions, attrp, argv, envp);
+        }
+        let Ok(modified_envp) = child_env(envp) else {
+            return libc::ENOMEM;
+        };
+        let final_envp = if modified_envp.is_null() { envp } else { modified_envp as *const _ };
+        let result = call_next!(pidfd, path, file_actions, attrp, argv, final_envp);
+        if !modified_envp.is_null() {
+            free_modified_envp(modified_envp);
+        }
+        result
+    }
+}
+
+#[cfg(target_os = "linux")]
+hook! {
+    priority: PROPAGATION_PRIORITY,
+    unsafe fn pidfd_spawnp(
+        pidfd: *mut libc::c_int,
+        file: *const libc::c_char,
+        file_actions: *const libc::posix_spawn_file_actions_t,
+        attrp: *const libc::posix_spawnattr_t,
+        argv: *const *mut libc::c_char,
+        envp: *const *mut libc::c_char
+    ) -> libc::c_int => propagate_pidfd_spawnp {
+        if !propagation_hooks_enabled() {
+            return call_next!(pidfd, file, file_actions, attrp, argv, envp);
+        }
+        let Ok(modified_envp) = child_env(envp) else {
+            return libc::ENOMEM;
+        };
+        let final_envp = if modified_envp.is_null() { envp } else { modified_envp as *const _ };
+        let result = call_next!(pidfd, file, file_actions, attrp, argv, final_envp);
+        if !modified_envp.is_null() {
+            free_modified_envp(modified_envp);
+        }
+        result
+    }
+}
+
+/// Make the process environment what a child of it would be given, for
+/// `exec_wrappers.c`'s `wordexp`.
+///
+/// `wordexp` runs command substitution through glibc's internal exec with the
+/// process environment, which no hook sees. Swapping `environ` for the
+/// duration of the call would leave the C library holding pointers into a
+/// block that is unmapped afterwards (and lose a `setenv` made meanwhile, by
+/// another thread or by `wordexp`'s own `${X=value}`), so instead the
+/// difference is written into the process environment with `setenv` and
+/// `unsetenv`, and stays: every entry the rebuild has is set to its value, and
+/// every variable the rebuild drops is unset. The process then carries the
+/// session's configuration it latched at load — what its children get anyway.
+///
+/// This allocates, as `setenv` does; `wordexp` is not an exec-time call and
+/// allocates itself. Returns 0, or -1 when an armed rebuild failed.
+#[cfg(target_os = "linux")]
+unsafe extern "C" fn apply_child_environment() -> libc::c_int {
+    extern "C" {
+        static mut environ: *mut *mut libc::c_char;
+    }
+    let Ok(rebuilt) = child_env(environ as *const *mut libc::c_char) else {
+        return -1;
+    };
+    if rebuilt.is_null() {
+        return 0;
+    }
+    let split = |entry: &[u8]| -> (Vec<u8>, Vec<u8>) {
+        let at = entry.iter().position(|byte| *byte == b'=').unwrap_or(entry.len());
+        (
+            entry[..at].to_vec(),
+            entry.get(at + 1..).unwrap_or_default().to_vec(),
+        )
+    };
+    let wanted: Vec<(Vec<u8>, Vec<u8>)> = crate::latched_env::entries(rebuilt)
+        .iter()
+        .map(|&raw| split(std::ffi::CStr::from_ptr(raw).to_bytes()))
+        .collect();
+    free_modified_envp(rebuilt);
+
+    for (name, value) in &wanted {
+        let (Ok(name), Ok(value)) = (
+            std::ffi::CString::new(name.as_slice()),
+            std::ffi::CString::new(value.as_slice()),
+        ) else {
+            continue;
+        };
+        let now = libc::getenv(name.as_ptr());
+        if now.is_null() || std::ffi::CStr::from_ptr(now) != value.as_c_str() {
+            libc::setenv(name.as_ptr(), value.as_ptr(), 1);
+        }
+    }
+    // Collected first: `unsetenv` rewrites the array being walked.
+    let dropped: Vec<std::ffi::CString> =
+        crate::latched_env::entries(environ as *const *mut libc::c_char)
+            .iter()
+            .map(|&raw| split(std::ffi::CStr::from_ptr(raw).to_bytes()).0)
+            .filter(|name| !wanted.iter().any(|(kept, _)| kept == name))
+            .filter_map(|name| std::ffi::CString::new(name).ok())
+            .collect();
+    for name in dropped {
+        libc::unsetenv(name.as_ptr());
+    }
+    0
+}
+
+/// Hand `exec_wrappers.c` the environment step its `wordexp` uses.
+#[cfg(target_os = "linux")]
+#[ctor::ctor]
+fn register_environ_callbacks() {
+    extern "C" {
+        fn stackable_hooks_set_environ_callback(apply: unsafe extern "C" fn() -> libc::c_int);
+    }
+    unsafe { stackable_hooks_set_environ_callback(apply_child_environment) };
 }
