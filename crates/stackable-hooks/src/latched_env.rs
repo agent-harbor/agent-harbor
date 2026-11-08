@@ -633,13 +633,40 @@ mod tests {
 
         // The preload is merged: the caller's value kept byte for byte, a
         // library it already names left where it is, a missing one appended.
+        //
+        // The space-separated form is glibc's alone, and so is this
+        // expectation: `is_injection_separator` counts `' '` only under
+        // `cfg!(target_env = "gnu")`, because that is where `LD_PRELOAD`
+        // accepts spaces -- macOS' `DYLD_INSERT_LIBRARIES` is colon-only. So
+        // off GNU the merge cannot see the `/shim.so` inside
+        // `/user.so /shim.so` and appends it, which is correct for the
+        // platform. Asserting the GNU reading everywhere failed the darwin leg
+        // on every run that reached it while passing on Linux.
         let out = rebuild(
             veto_table(true),
             &["LD_PRELOAD=/user.so /shim.so:/other.so"],
             Some("/shim.so"),
         );
+        if cfg!(target_env = "gnu") {
+            assert!(
+                out.contains(&"LD_PRELOAD=/user.so /shim.so:/other.so".to_string()),
+                "a space-separated library this value already names is not appended: {out:?}"
+            );
+        } else {
+            assert!(
+                out.contains(&"LD_PRELOAD=/user.so /shim.so:/other.so:/shim.so".to_string()),
+                "off GNU a space is not a separator, so the shim is appended: {out:?}"
+            );
+        }
+        // Colon-separated, so every platform reads it the same way: a library
+        // the value already names is left where it is.
+        let out = rebuild(
+            veto_table(true),
+            &["LD_PRELOAD=/user.so:/shim.so:/other.so"],
+            Some("/shim.so"),
+        );
         assert!(
-            out.contains(&"LD_PRELOAD=/user.so /shim.so:/other.so".to_string()),
+            out.contains(&"LD_PRELOAD=/user.so:/shim.so:/other.so".to_string()),
             "{out:?}"
         );
         let out = rebuild(veto_table(true), &["LD_PRELOAD=/user.so"], Some("/shim.so"));
