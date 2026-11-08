@@ -202,12 +202,12 @@
 # own directory -- gets hooks at all. Before that, an ordinary `git commit`
 # there ran neither its prek hooks nor anything else.
 #
-# Recommended repository configuration. The installer is what runs on every
-# dev-shell entry, so it also sets `submodule.recurse=true` in the repository's
-# local configuration (`ah_hooks_recommend_git_config`): without it `git
-# rebase`, `git pull --rebase`, `checkout` and `switch` move the `platform`
-# gitlink but leave its checkout at the old commit, and the pre-push clippy
-# gate then lints the old platform sources (scripts/hooks/clippy-push-gate.py).
+# It does not set `submodule.recurse` or `push.recurseSubmodules`.
+# `submodule.recurse=true` keeps the `platform` checkout at its pin after a
+# rebase or pull, but it also makes `git reset --hard` discard uncommitted
+# edits inside `platform`, so it is an opt-in
+# (docs/contributors/how-to-fix-pre-commit-issues.md); the
+# `submodule-checkout-current` pre-push hook warns about a stale checkout.
 #
 # The dev shell runs it on entry (nix/devshell.nix, `ah_install_prek_hooks`);
 # `just reinstall-pre-commit-hooks` runs it with `-f`. The behaviour of the
@@ -1812,56 +1812,6 @@ ah_hooks_install_atomically() {
   return "$status"
 }
 
-# --- Recommended repository configuration ------------------------------------
-#
-# `submodule.recurse=true`, in the local configuration (shared by the linked
-# worktrees). It makes rebase, pull, checkout, switch and reset move a
-# submodule's checkout with its gitlink, so after a rebase that moves the
-# `platform` pin the checkout is the pinned commit and the push lints what it
-# pushes. A value set in any scope, `false` included, is the user's choice and
-# is left alone; so a second run writes nothing.
-#
-# `submodule.recurse` also turns `git push` into `--recurse-submodules=on-demand`:
-# a push of this repository would first push the `platform` commits its pin
-# needs, from the submodule's detached HEAD to its remote (measured 2026-11-08,
-# git 2.51). That is not what the setting is for, so `push.recurseSubmodules=no`
-# is set beside it and the push stays as it was. git reads the two in config
-# order and the later one decides the push (builtin/push.c), so the result is
-# checked: if git would read submodule.recurse last -- `push.recurseSubmodules`
-# landed in an earlier `[push]` section of `.git/config` -- both are removed
-# again and the installer says what to run instead. A push.recurseSubmodules
-# set in any scope is the user's choice about submodule pushes, and
-# submodule.recurse would override it, so then nothing is set.
-#
-# Only the repository the installer was run in, and only one that declares
-# submodules: the nested installs (`ah_hooks_install_nested`) skip it. Setting
-# it never fails the install: a `.git/config` locked by another writer (the dev
-# shell also runs scripts/setup-git-spell-driver.py) is reported, and the next
-# entry tries again.
-ah_hooks_recommend_git_config() {
-  local top last
-  [ -z "${AH_GIT_HOOKS_NESTED:-}" ] || return 0
-  top="$(git rev-parse --show-toplevel 2>/dev/null)" || return 0
-  [ -f "$top/.gitmodules" ] || return 0
-  git config --get submodule.recurse >/dev/null 2>&1 && return 0
-  git config --get push.recurseSubmodules >/dev/null 2>&1 && return 0
-  if git config --local submodule.recurse true 2>/dev/null &&
-    git config --local push.recurseSubmodules no 2>/dev/null; then
-    # Every value of either key, in the order git reads them; the last decides.
-    # `|| last=`: under `set -euo pipefail` a failed read would otherwise end
-    # the install, and an unread order counts as the wrong one.
-    last="$(git config --get-regexp '^(submodule\.recurse|push\.recursesubmodules)$' 2>/dev/null | tail -n 1 | tr '[:upper:]' '[:lower:]')" || last=
-    if [ "$last" = "push.recursesubmodules no" ]; then
-      echo 1>&2 "install-git-hooks: set submodule.recurse=true (and push.recurseSubmodules=no, so a push does not push submodule commits) in this repository's git configuration, so a rebase or pull that moves a submodule pin also checks the pinned commit out. To opt out: git config --local submodule.recurse false"
-      return 0
-    fi
-  fi
-  git config --local --unset-all push.recurseSubmodules 2>/dev/null || true
-  git config --local --unset-all submodule.recurse 2>/dev/null || true
-  echo 1>&2 "install-git-hooks: could not set submodule.recurse=true with push.recurseSubmodules=no after it in this repository's git configuration; after a rebase or pull that moves a submodule pin, run 'git submodule update --init'."
-  return 0
-}
-
 # --- Nested checkouts -------------------------------------------------------
 #
 # Install the hooks of every declared submodule that carries its own hook
@@ -2005,11 +1955,6 @@ main() {
   # Everything from here to the end reads and writes the shared hooks
   # directory, so it runs under the install lock (see "Concurrent installs").
   ah_hooks_lock
-
-  # Before the branches below, every one of which may return: the setting is
-  # about checkouts, not hooks, and a developer whose hooks are bypassed still
-  # rebases.
-  ah_hooks_recommend_git_config
 
   # Whether core.hooksPath is set outside the repository (see below), asked once:
   # both branches act on the answer.
