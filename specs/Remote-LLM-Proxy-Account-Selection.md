@@ -279,7 +279,9 @@ Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ8.
 
 On an upstream `429`, `401` or `403` to a request the proxy forwarded, before
 anything is passed to the agent, the proxy reads the answer's body (at most
-64 KiB; a larger one is passed on untouched) and classifies the fault
+64 KiB; a larger one is passed on untouched) and classifies the fault on the
+body's decoded content
+([§ Fault bodies are read decoded](#fault-bodies-are-read-decoded))
 (`classify_upstream_fault`, with the limit book's held window as the cached
 reset). It then decides with `decide_rate_limit_action`:
 
@@ -375,6 +377,52 @@ replay; the body is the one the agent sent. Only a `401`, `403` or `429` is
 replayed, and only after its whole body (at most 64 KiB) has been read and
 before any byte of it is passed on; a response already streaming to the agent
 is never replayed.
+
+### Fault bodies are read decoded
+
+Serves: RLP-AREQ1. Decision Q116.
+
+The proxy forwards the agent's `Accept-Encoding` upstream unchanged, so the
+provider may compress a fault answer, and Anthropic does: a request offering
+`gzip, deflate, br, zstd` (Claude Code's) gets even a small `401` or `403`
+with `content-encoding: br`. Every decision read from a fault body (the
+organization refusal, the account-level `403` markers, the `401` class
+recorded as health evidence, the limit and usage-limit bodies of
+`classify_upstream_fault`, OpenAI's overload `503`, the `usage_limit_reached`
+reset rewrite) reads its **decoded content**:
+
+- the body is decoded once, when it is buffered (`buffer_fault_body`), from
+  every coding its `Content-Encoding` names: identity, `gzip`/`x-gzip`,
+  `deflate` (zlib-wrapped or raw), `br` and `zstd`, and a list of them
+  (several codings, or several header lines) undone last to first
+  ([RFC 9110 § 8.4](https://www.rfc-editor.org/rfc/rfc9110#section-8.4));
+- the decoded content is bounded by the same 64 KiB as the encoded body,
+  enforced while decoding, so a compressed body that expands past it is
+  never decoded to its end;
+- a body that does not decode (an unknown coding, a corrupt stream) or
+  whose content passes the bound is classified as **matching no rule**:
+  the decision sees an empty body, so only the status and headers inform
+  it (a `429`'s reset headers still do); passing the answer on is never
+  blocked by a body the proxy cannot read;
+- what is passed on to the agent is **unchanged**: the provider's encoded
+  bytes and its headers, `content-encoding` included. A `gzip` body is the
+  HTTP client's own exception, not this rule's: `reqwest` 0.12 is built
+  with its `gzip` decompression only, and decodes a response whose
+  `content-encoding` is exactly `gzip` whoever set `Accept-Encoding`,
+  dropping that header and `content-length`, so a `gzip` fault was already
+  classified decoded and reaches the agent decoded (as before this rule).
+  The one exception the proxy makes is
+  a body the proxy itself rewrites (the earliest-reset `usage_limit_reached`
+  body, Q94; the overload hand-off of
+  [Halt-Discovery.md § Provider overload absorption](Halt-Discovery.md#provider-overload-absorption)):
+  it is written from the decoded content and sent without
+  `content-encoding`.
+
+Before this rule the body was classified as the raw bytes the provider sent,
+so a brotli-compressed organization refusal was not recognised and three
+accounts stayed healthy and selected while refusing every request
+(2026-11-07,
+[issue](../issues/2026-11-07-an-organization-that-disabled-claude-code-subscription-access-strands-sessions-on-its-accounts.org)).
 
 ## Telemetry and health
 
@@ -530,8 +578,10 @@ kept handing the account out (2026-11-07, two accounts, at least four
 launches).
 
 The proxy recognises the answer by that phrase (case-insensitive, on a
-`401` or a `403`; `ah_credentials::account_health::is_organization_refusal`)
-and, on its **first** occurrence:
+`401` or a `403`; `ah_credentials::account_health::is_organization_refusal`),
+in the body's decoded content whatever coding the provider compressed it
+with ([§ Fault bodies are read decoded](#fault-bodies-are-read-decoded),
+Q116), and, on its **first** occurrence:
 
 - marks the account **unhealthy at once**, with no persistence window and
   no second-channel check (they could only confirm what the provider
@@ -1054,3 +1104,21 @@ hi claude` started on an account `ah credentials status` showed at 100 %
   roll-over, which already serves the request on a free account before the
   agent sees the `429`". A cold prompt cache on the alternate costs less
   than a turn the agent abandons.
+- **Q116. A fault body is classified on its decoded content.** _Resolved
+  (2026-11-07, fleet issue
+  [2026-11-07 an organization that disabled Claude Code subscription access](../issues/2026-11-07-an-organization-that-disabled-claude-code-subscription-access-strands-sessions-on-its-accounts.org),
+  reopened):_ every decision read from a buffered fault body reads it
+  decoded from its `Content-Encoding` (identity, `gzip`/`x-gzip`, `deflate`,
+  `br`, `zstd`, and a stacked list undone in order), bounded at 64 KiB of
+  decoded content; a body that does not decode or passes the bound
+  recognises nothing and is passed on. The agent is passed the provider's
+  bytes and headers unchanged; only a body the proxy rewrites is sent
+  decoded, without `content-encoding`
+  ([§ Fault bodies are read decoded](#fault-bodies-are-read-decoded)).
+  Rationale: the agent's `Accept-Encoding` is forwarded (the proxy must not
+  change what the agent negotiated), the proxy's HTTP client decodes only
+  `gzip` (the one `reqwest` decompression feature built), and Anthropic
+  compresses its errors with `br`; a
+  classifier fed the raw bytes missed the organization refusal on every
+  production request. Decoding only for the decision, rather than stripping
+  `Accept-Encoding` upstream, leaves the agent's traffic as it was.
