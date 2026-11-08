@@ -492,6 +492,34 @@
       =capture_is_redacted=, =discrepancy_is_logged=,
       =declaration_version_probe_<agent>=.
 
+*** Hand-off (written 2026-11-08 by lu-cursor-m4, at its context limit)
+    - Landed: 9997bd9096 (on =agents= through 7995b2aaed). The process-tree
+      feed of =tool_executions=, the =activity_observability= rule
+      (=crates/ah-tui/src/activity_tree.rs=), agy 1.3.5 measured, the mock's
+      agy title fix, two issues, and the amendment in Live-Upgrades.md
+      § Generic signals ("Amended in LU-M5").
+    - Lab: probe scripts and scenarios that worked on nixos-ci-bare-002 are
+      summarised with their setup in
+      =specs/evidence/live-upgrades-lu-m5/resume-behavior.md=. agy needs the
+      placeholder login files and a =run_command= with =WaitMsBeforeAsync=,
+      =toolSummary= and =toolAction=. amp needs a scenario role
+      (=server.roles.<r>.promptContains=), a =secrets.json= for the mock URL
+      to resume, and a mock that keeps threads (issue). Use bash, not zsh, for
+      =env $VARS= lines (zsh does not split them; amp then starts a real
+      device login).
+    - Review findings left open: the relay's in-place =execve= (issue
+      =2026-11-08-a-command-the-relay-runs-in-place-is-invisible-to-the-activity-record=);
+      a children-list read can miss a reparenting process for one listing
+      (flicker, held by the 5 s quiet period); the tree reads nothing in the
+      passthrough recorder or on macOS.
+    - Next, in this milestone's order: the remaining generic signals
+      (watchers per declaration, listening sockets, =ah agent
+      list-background=) and a checkpoint the daemon can query; the capture
+      before planned restarts (supervisor restart now, upgrades with LU-M6);
+      the version probe's real-executable runner. The checkpoint interface
+      with needs-input (nixos-ci-bare-002) had no answer as of lu-m5's last
+      report.
+
 ** LU-M6: Agent upgrade policies, version transitions and the restart binary rule
    :PROPERTIES:
    :status: in_progress
