@@ -1,0 +1,106 @@
+#+TITLE: Every required =dev= check, accounted for (run 42051550984)
+
+* Why this file exists
+
+  This campaign spent most of its length reporting on six "required gates".
+  That list was wrong. =dev='s branch protection requires *ten* status checks,
+  and two of the six -- =Commercial platform Postgres tests= and
+  =Sandbox isolation | x86_64-linux= -- are not among them, while four that are
+  (=webui=, both =Build package= jobs, three =deploy-site= checks) had never
+  been examined once.
+
+  #+begin_src sh
+    gh api /repos/agent-harbor/agent-harbor/branches/dev/protection \
+      --jq '.required_status_checks.contexts[]'
+  #+end_src
+
+  Postgres and Sandbox isolation are real signals and were genuinely green
+  eight and five runs running; they simply do not gate the promotion. This file
+  is the corrected accounting: one named cause per required check, from run
+  42051550984 (head =79abdc7f0=), the last full run before this was noticed.
+
+* The ten, and why each stood where it did
+
+  | required context                      | verdict   | cause                                        |
+  |---------------------------------------+-----------+----------------------------------------------|
+  | Build devshell \vert x86_64-linux     | success   | --                                           |
+  | Build devshell \vert aarch64-darwin   | success   | --                                           |
+  | lint                                  | failure   | =TS2300 Duplicate identifier 'description'=  |
+  | webui                                 | failure   | the same =TS2300=                            |
+  | Rust tests (linux leg)                | failure   | the same =TS2300=, via =build-loop-driver=   |
+  | Rust tests (darwin leg)               | failure   | a plain process-group member survived teardown |
+  | Rust tests (windows legs)             | cancelled | ephemeral runners vs the 240-minute cap      |
+  | Build package \vert aarch64-darwin    | failure   | =aws-lc-sys= cc-rs triple vs the nix wrapper |
+  | Build package \vert x86_64-linux      | cancelled | not reached; no verdict of its own           |
+  | Deploy Docs / WebUI / Website         | failure   | HTTP *504* fetching a third-party tarball    |
+
+* The consolidations worth keeping
+
+** One TypeScript duplicate broke three required checks
+
+   =js-libs/rest-client/src/types.ts= declared =description= twice:
+
+   #+begin_example
+   src/types.ts(961,3): error TS2300: Duplicate identifier 'description'.
+   src/types.ts(1053,3): error TS2300: Duplicate identifier 'description'.
+   #+end_example
+
+   It failed =lint= (the =webui type-check= hook), =webui= (its
+   =Type check WebUI code= step, in 0.1 min) and the *Linux Rust shard*, whose
+   =library-unit= step died not on a test but on
+   =FAIL build-loop-driver: just build-loop-driver= -- =loop-driver= consumes
+   those types. Every test summary in that shard passed.
+
+   *Already fixed upstream.* On current =agents= the hook passes here:
+   =webui type-check.........Passed=. Three required checks, one upstream fix,
+   no work needed from this campaign.
+
+** 504s from third-party download mirrors broke four more
+
+   The three =deploy-site= checks failed in =Setup Nix= (32-33 min), not in any
+   deploy:
+
+   #+begin_example
+   curl: (22) The requested URL returned error: 504        (x4, with retries)
+   error: cannot download codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz
+          from any mirror
+   error: Cannot build '/nix/store/...-codex-0.154.0.drv'. Reason: 1 dependency failed.
+   error: Cannot build '...-nix-shell-env.drv'.
+   #+end_example
+
+   And =Rust tests | windows-x64 (1/3)= failed the same way the same day, on a
+   different artefact: a 504 fetching =gcc-winlibs@16.1.0= from
+   =github.com/brechtsanders/winlibs_mingw/releases=
+   ([[file:2026-11-04-gpu-server-001-took-two-required-gates-down-mid-run.org]],
+   fourteenth entry).
+
+   Both are fixed-output derivations fetching third-party release tarballs at
+   build time, on every run, with no persistence -- so every run is a fresh
+   chance for somebody else's CDN to fail a required check. That is the same
+   fragility recorded for the Windows tool store in
+   [[file:2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org]],
+   and it is the strongest argument for caching those artefacts rather than
+   re-fetching them.
+
+** The two that are genuinely this repository's to fix
+
+   - =Build package | aarch64-darwin=: =aws-lc-sys v0.41.0='s cc-rs build calls
+     =clang --target=arm64-apple-macosx= against a wrapper that wants
+     =arm64-apple-darwin=, and the same dependency family segfaulted =ld.lld=
+     on Linux. See
+     [[file:2026-11-08-aws-lc-sys-breaks-the-darwin-package-build-and-has-form-on-linux.org]].
+   - =Rust tests= darwin leg: a =brokeAway: false= process-group member
+     survived a =ProcessGroupAndDescendants= teardown while the host reported
+     =RetirementUnconfirmed=. See
+     [[file:2026-11-08-a-plain-process-group-member-survives-teardown-on-macos.org]].
+
+* What this does not claim
+
+  =Build package | x86_64-linux= was *cancelled*, not failed, so it has no
+  verdict of its own and is the one required check still without evidence.
+
+  The figures above are run 42051550984's. A fresh run on =98f281bf29= (current
+  =agents= plus the sixth =cfg= gate) is in flight and will supersede them;
+  three of its causes are already known to be fixed and three were transient,
+  so the expectation is a materially shorter list. That is an expectation, not
+  a result.
