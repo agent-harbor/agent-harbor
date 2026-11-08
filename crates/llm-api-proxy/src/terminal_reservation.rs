@@ -1,0 +1,408 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! The capture wrapper (`raw-tls-mitm-launch --inherit-child-stdio`) shares
+//! the agent's terminal and reserves its stderr while the agent runs
+//! (`ah_logging::reserve_stderr`): ah-logging's notices wait for the agent's
+//! exit. A stop (`SIGTERM`, `SIGINT`, `SIGHUP`) means that terminal is being
+//! shut down or interrupted, so the notices kept until then go to the log
+//! file instead (specs/LLM-Request-Capture.md  "The wrapper's own log").
+//!
+//! Where the wrapper passes stops on to the agent and outlives them (the local
+//! launch on Linux, `ah_proc_contain::forward_signals`), it ends the
+//! reservation after the agent's exit with [`end_reservation`]. Where it does
+//! not (the device relay; the local launch on other Unix platforms, issue
+//! `2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent`),
+//! the stop ends it at once: [`KeptNoticesOnStop`] writes the notices first.
+
+/// End the wrapper's stderr reservation once the agent has exited: after a
+/// stop the wrapper received while the agent ran (`stopped`), the kept
+/// notices go to the log file; otherwise to stderr, which is the operator's
+/// again.
+pub fn end_reservation(reservation: Option<ah_logging::StderrReservation>, stopped: bool) {
+    match reservation {
+        Some(reservation) if stopped => reservation.end_into_log_file(),
+        reservation => drop(reservation),
+    }
+}
+
+#[cfg(unix)]
+pub use stop_signals::KeptNoticesOnStop;
+
+#[cfg(unix)]
+mod stop_signals {
+    use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+    /// The stops a wrapper sharing the agent's terminal handles.
+    const STOPS: [libc::c_int; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
+
+    /// The write end of the pipe the handler wakes the watcher thread
+    /// through; `-1` until the first [`KeptNoticesOnStop`] is installed.
+    /// Neither end is ever closed, nor the watcher stopped: a handler that
+    /// started before the handlers were removed may still write to it, and a
+    /// closed descriptor's number could by then name another file.
+    static WAKE: AtomicI32 = AtomicI32::new(-1);
+    /// The process that installed the handlers.
+    static INSTALLER: AtomicI32 = AtomicI32::new(0);
+    /// Whether a [`KeptNoticesOnStop`] is alive.
+    static INSTALLED: AtomicBool = AtomicBool::new(false);
+    /// Serialises the creation of the pipe and its watcher.
+    static WATCHER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// The default action of `signal`, now: what the process would have done
+    /// without the handler. Async-signal-safe.
+    fn take_default_action(signal: libc::c_int) {
+        // SAFETY: plain syscalls with integer arguments.
+        unsafe {
+            libc::signal(signal, libc::SIG_DFL);
+            libc::kill(libc::getpid(), signal);
+        }
+    }
+
+    extern "C" fn on_stop(signal: libc::c_int) {
+        // Async-signal-safe only: atomics, getpid, write, signal, kill.
+        // SAFETY: plain syscalls; the byte outlives the call.
+        unsafe {
+            let wake = WAKE.load(Ordering::SeqCst);
+            if libc::getpid() != INSTALLER.load(Ordering::SeqCst) || wake < 0 {
+                // A forked child between `fork` and `exec`: as without one.
+                take_default_action(signal);
+                return;
+            }
+            let byte = signal as u8;
+            if libc::write(wake, (&raw const byte).cast(), 1) != 1 {
+                take_default_action(signal);
+            }
+        }
+    }
+
+    /// A pipe whose ends are closed on `exec` and whose write end never
+    /// blocks: the handler must not block on a full pipe.
+    fn wake_pipe() -> std::io::Result<[libc::c_int; 2]> {
+        let mut fds = [0 as libc::c_int; 2];
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // SAFETY: a two-element array, as pipe2(2) takes.
+            if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            // SAFETY: a two-element array, as pipe(2) takes; then flags on
+            // the descriptors it made.
+            unsafe {
+                if libc::pipe(fds.as_mut_ptr()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+                libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+        // SAFETY: flags on the write end made above.
+        unsafe {
+            let flags = libc::fcntl(fds[1], libc::F_GETFL);
+            libc::fcntl(fds[1], libc::F_SETFL, flags | libc::O_NONBLOCK);
+        }
+        Ok(fds)
+    }
+
+    /// Start the watcher thread and its pipe, once per process.
+    fn ensure_watcher() -> std::io::Result<()> {
+        let _creating = WATCHER.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if WAKE.load(Ordering::SeqCst) >= 0 {
+            return Ok(());
+        }
+        let [watch, wake] = wake_pipe()?;
+        let spawned = std::thread::Builder::new()
+            .name("kept-notices-on-stop".to_string())
+            .spawn(move || watch_for_stops(watch));
+        if let Err(error) = spawned {
+            // SAFETY: the descriptors made above, never published.
+            unsafe {
+                libc::close(watch);
+                libc::close(wake);
+            }
+            return Err(error);
+        }
+        WAKE.store(wake, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// While alive, `SIGHUP`, `SIGINT` and `SIGTERM` write the notices
+    /// ah-logging kept while stderr is reserved to the log file
+    /// (`ah_logging::write_kept_notices_to_log_file`), then take their
+    /// default action, which ends the process as it did without this. A
+    /// signal ignored when it is installed (`nohup`) stays ignored. The
+    /// previous dispositions are restored when it is dropped. One at a time
+    /// per process.
+    ///
+    /// The handler only wakes a watcher thread through a pipe; the thread
+    /// writes the notices (file I/O is not async-signal-safe) and then
+    /// re-sends the signal with its default action. A signal the handler
+    /// caught is always acted on, even when the value is dropped meanwhile:
+    /// it ends the process, as it would have without the handler.
+    pub struct KeptNoticesOnStop {
+        previous: Vec<(libc::c_int, libc::sigaction)>,
+    }
+
+    impl KeptNoticesOnStop {
+        /// Install the handlers.
+        pub fn install() -> std::io::Result<Self> {
+            if INSTALLED
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::AlreadyExists,
+                    "the stop handlers of a reserved terminal are already installed",
+                ));
+            }
+            // From here on, dropping `installed` restores what it changed.
+            let mut installed = Self {
+                previous: Vec::with_capacity(STOPS.len()),
+            };
+            ensure_watcher()?;
+            INSTALLER.store(std::process::id() as i32, Ordering::SeqCst);
+            for signal in STOPS {
+                // SAFETY: a zeroed sigaction is a valid starting point; the
+                // handler only makes async-signal-safe calls.
+                unsafe {
+                    let mut old: libc::sigaction = std::mem::zeroed();
+                    if libc::sigaction(signal, std::ptr::null(), &mut old) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if old.sa_sigaction == libc::SIG_IGN {
+                        // Ignored it stays, and the agent inherits it so.
+                        continue;
+                    }
+                    let mut action: libc::sigaction = std::mem::zeroed();
+                    action.sa_sigaction = on_stop as *const () as usize;
+                    action.sa_flags = libc::SA_RESTART;
+                    libc::sigemptyset(&mut action.sa_mask);
+                    if libc::sigaction(signal, &action, &mut old) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    installed.previous.push((signal, old));
+                }
+            }
+            Ok(installed)
+        }
+
+        /// [`Self::install`] for a launch whose stderr is `reserved`; `None`
+        /// without a reservation. A failure is logged: the signals then keep
+        /// their default action, and the notices kept when one arrives are
+        /// lost, as before.
+        pub fn while_reserved(reserved: bool) -> Option<Self> {
+            if !reserved {
+                return None;
+            }
+            match Self::install() {
+                Ok(installed) => Some(installed),
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "cannot handle stop signals while the agent runs; notices kept from \
+                         its terminal are lost if one ends this process"
+                    );
+                    None
+                }
+            }
+        }
+    }
+
+    /// The watcher thread: on each stop the handler reports, the kept
+    /// notices go to the log file and the signal takes its default action.
+    fn watch_for_stops(watch: libc::c_int) {
+        loop {
+            let mut byte = 0u8;
+            // SAFETY: a one-byte buffer on this stack.
+            let read = unsafe { libc::read(watch, (&raw mut byte).cast(), 1) };
+            if read < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            if read != 1 {
+                return;
+            }
+            ah_logging::write_kept_notices_to_log_file();
+            take_default_action(libc::c_int::from(byte));
+        }
+    }
+
+    impl Drop for KeptNoticesOnStop {
+        fn drop(&mut self) {
+            for (signal, old) in &self.previous {
+                // SAFETY: restoring the disposition sigaction returned.
+                unsafe { libc::sigaction(*signal, old, std::ptr::null_mut()) };
+            }
+            INSTALLED.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    //! Each test re-runs itself as a child that logs to a file whose size
+    //! limit one record exceeds, so ah-logging keeps the notice of an omitted
+    //! oversized record while the child's stderr is reserved. No mock: the
+    //! child uses the real file logging, the real reservation and real
+    //! signals.
+
+    use std::os::unix::process::ExitStatusExt as _;
+    use std::path::Path;
+    use std::process::{Command, Output};
+
+    const CHILD_SCENARIO: &str = "AH_TEST_TERMINAL_RESERVATION_SCENARIO";
+    const CHILD_LOG: &str = "AH_TEST_TERMINAL_RESERVATION_LOG";
+    const MAX_FILE_SIZE: u64 = 512;
+    /// The notice ah-logging keeps (and the log file's own marker, which is
+    /// worded differently: "oversized log record omitted").
+    const NOTICE: &str = "omitted oversized log record";
+
+    fn wait_for_log(log: &Path, needle: &str) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if std::fs::read_to_string(log).is_ok_and(|text| text.contains(needle)) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn child(scenario: &str, log: &Path) -> ! {
+        let guard = ah_logging::init_to_file_with_config(
+            "terminal-reservation-test",
+            ah_logging::Level::INFO,
+            ah_logging::LogFormat::Plaintext,
+            log,
+            ah_logging::FileLoggingConfig {
+                max_file_size_bytes: MAX_FILE_SIZE,
+                retained_files: 2,
+            },
+        )
+        .expect("file logging");
+        let reservation = ah_logging::reserve_stderr();
+        tracing::info!("{}", "x".repeat(4 * MAX_FILE_SIZE as usize));
+        wait_for_log(log, "oversized log record omitted");
+        match scenario {
+            "signal" => {
+                // A second launch's handlers reuse the first one's watcher.
+                drop(super::KeptNoticesOnStop::install().expect("install"));
+                let _stop = super::KeptNoticesOnStop::install().expect("install again");
+                // SAFETY: a plain signal to this process.
+                unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                drop(reservation);
+                drop(guard);
+                std::process::exit(0);
+            }
+            "stopped" => {
+                super::end_reservation(Some(reservation), true);
+                drop(guard);
+                std::process::exit(0);
+            }
+            other => panic!("unknown scenario {other}"),
+        }
+    }
+
+    fn run_child(test_name: &str, scenario: &str, log: &Path) -> Output {
+        Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", test_name, "--test-threads=1", "--nocapture"])
+            .env(CHILD_SCENARIO, scenario)
+            .env(CHILD_LOG, log)
+            .env_remove("RUST_LOG")
+            .output()
+            .expect("the child runs")
+    }
+
+    fn child_if_asked() {
+        if let (Some(scenario), Some(log)) = (
+            std::env::var_os(CHILD_SCENARIO),
+            std::env::var_os(CHILD_LOG),
+        ) {
+            child(&scenario.to_string_lossy(), Path::new(&log));
+        }
+    }
+
+    fn assert_notice_in_log_not_on_stderr(output: &Output, log: &Path) {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains(NOTICE),
+            "the kept notice is not on the agent's terminal:\n{stderr}"
+        );
+        let text = std::fs::read_to_string(log).unwrap_or_default();
+        assert!(
+            text.lines().any(|line| line.contains(NOTICE)),
+            "the kept notice is in the log file:\n{text}"
+        );
+    }
+
+    /// Where the wrapper does not pass stops on to the agent (the device
+    /// relay; the local launch off Linux), a `SIGTERM` while the agent runs
+    /// ends the wrapper as before, but the notices it kept are written to its
+    /// log file first, not to the agent's terminal.
+    #[test]
+    fn a_stop_signal_while_reserved_writes_the_kept_notices_to_the_log_file() {
+        child_if_asked();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let log = dir.path().join("wrapper.log");
+        let output = run_child(
+            "terminal_reservation::tests::a_stop_signal_while_reserved_writes_the_kept_notices_to_the_log_file",
+            "signal",
+            &log,
+        );
+        assert_eq!(
+            output.status.signal(),
+            Some(libc::SIGTERM),
+            "the stop still ends the wrapper: {output:?}"
+        );
+        assert_notice_in_log_not_on_stderr(&output, &log);
+    }
+
+    /// Where the wrapper passes stops on (the local launch on Linux), it
+    /// outlives the stop until the agent exits; a reservation ended after a
+    /// stop writes the kept notices to the log file, not to the terminal.
+    #[test]
+    fn a_reservation_ended_by_a_stop_writes_the_kept_notices_to_the_log_file() {
+        child_if_asked();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let log = dir.path().join("wrapper.log");
+        let output = run_child(
+            "terminal_reservation::tests::a_reservation_ended_by_a_stop_writes_the_kept_notices_to_the_log_file",
+            "stopped",
+            &log,
+        );
+        assert!(output.status.success(), "the child succeeds: {output:?}");
+        assert_notice_in_log_not_on_stderr(&output, &log);
+    }
+
+    /// A signal ignored when the handlers are installed (`nohup`) stays
+    /// ignored, and the dispositions are restored when they are removed.
+    #[test]
+    #[serial_test::serial(process_state)]
+    fn an_ignored_stop_signal_stays_ignored() {
+        let disposition = |signal| {
+            // SAFETY: querying only.
+            unsafe {
+                let mut current: libc::sigaction = std::mem::zeroed();
+                libc::sigaction(signal, std::ptr::null(), &mut current);
+                current.sa_sigaction
+            }
+        };
+        // SAFETY: plain syscalls on this test's own process.
+        let previous = unsafe { libc::signal(libc::SIGHUP, libc::SIG_IGN) };
+        let installed = super::KeptNoticesOnStop::install().expect("install");
+        assert_eq!(disposition(libc::SIGHUP), libc::SIG_IGN);
+        assert_ne!(
+            disposition(libc::SIGTERM),
+            libc::SIG_DFL,
+            "SIGTERM is handled while installed"
+        );
+        drop(installed);
+        assert_eq!(disposition(libc::SIGHUP), libc::SIG_IGN);
+        assert_eq!(disposition(libc::SIGTERM), libc::SIG_DFL);
+        // SAFETY: as above.
+        unsafe { libc::signal(libc::SIGHUP, previous) };
+    }
+}

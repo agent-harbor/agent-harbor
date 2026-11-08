@@ -391,6 +391,25 @@ panic is recorded in the log file by the panic hook `ah` uses
 naming the log file in place of the standard library's message, also kept
 until the agent exits. A release build aborts on a panic, which on Linux ends
 the agent too: the hook then writes the kept notices and its own at once.
+A stop ends the reservation differently. When the wrapper received `SIGTERM`,
+`SIGINT` or `SIGHUP` while the agent ran, the session's terminal is being shut
+down (a session stop, a closed terminal) or interrupted, so the kept notices go
+to the log file, not to stderr, before the wrapper exits
+(`llm_api_proxy::terminal_reservation`, `ah_logging::StderrReservation::end_into_log_file`).
+On Linux the local launch passes the stop on to the agent and outlives it
+(see above): when the agent has exited after a stop
+(`forward_signals::termination_signal_received_while_forwarding`), the
+reservation ends into the log file. The device relay, and the local launch
+on other Unix platforms, do not pass stops on (issue
+`2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent`),
+so the signal ends the wrapper at once. There, while the agent runs, the
+wrapper handles the three signals (`KeptNoticesOnStop`): it writes the kept
+notices to the log file (`ah_logging::write_kept_notices_to_log_file`), then
+restores the signal's default action and raises it again, so it ends as it
+did before. The handler only wakes a watcher thread, which does the writing;
+a signal it caught is acted on even if the agent exits meanwhile. A signal the wrapper inherited ignored (`nohup`) stays ignored.
+Kept notices without a log file (it could not be opened) go to stderr, as at
+the agent's exit.
 Before the agent starts and after it exits the wrapper
 may write to stderr: a log file that cannot be opened is said in one line
 before the agent starts (the launch then keeps no log; it never falls back
@@ -403,7 +422,8 @@ relay), which is its caller's; the `[llm-api-proxy]` status lines a launch
 prints are suppressed with `--inherit-child-stdio`.
 (`a_launch_sharing_the_agents_terminal_logs_to_a_file`,
 `the_file_log_filter_ignores_an_inherited_rust_log` and
-`the_file_log_filter_follows_ah_llm_api_proxy_log` in `llm-api-proxy`;
+`the_file_log_filter_follows_ah_llm_api_proxy_log` in `llm-api-proxy`, and
+the tests of `llm_api_proxy::terminal_reservation`;
 `ah-logging/tests/stderr_reservation.rs`;
 `capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal`
 in `ah-cli/tests/recorder_terminal_input_e2e.rs`, which makes the wrapper

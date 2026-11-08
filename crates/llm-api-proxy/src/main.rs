@@ -3964,21 +3964,39 @@ async fn run_raw_tls_mitm_launch(
     // The agent draws on the terminal this process shares with it: while it
     // runs, nothing of this process's goes to stderr (its log is a file,
     // `LogDestination`; ah-logging's own notices and a panic's message wait).
+    // A stop received meanwhile sends the notices kept until the agent's exit
+    // to the log file instead (`llm_api_proxy::terminal_reservation`).
     let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
     spawn_test_panic_trigger();
     #[cfg(target_os = "linux")]
-    let exit_code = {
+    let (exit_code, stopped) = {
         let mut agent = child.into_std();
         let status = tokio::task::spawn_blocking(move || {
             ah_proc_contain::forward_signals::run_as_stand_in(&mut agent)
         })
         .await
         .map_err(std::io::Error::other)??;
-        ah_proc_contain::forward_signals::stand_in_exit_code(status)
+        (
+            ah_proc_contain::forward_signals::stand_in_exit_code(status),
+            ah_proc_contain::forward_signals::termination_signal_received_while_forwarding()
+                .is_some(),
+        )
     };
+    // Elsewhere a stop is not passed on and ends this process at once
+    // (issue 2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent).
     #[cfg(not(target_os = "linux"))]
-    let exit_code = child.status().await?.code().unwrap_or(128);
-    drop(stderr_reservation);
+    let (exit_code, stopped) = {
+        #[cfg(unix)]
+        let kept_notices_on_stop =
+            llm_api_proxy::terminal_reservation::KeptNoticesOnStop::while_reserved(
+                stderr_reservation.is_some(),
+            );
+        let exit_code = child.status().await?.code().unwrap_or(128);
+        #[cfg(unix)]
+        drop(kept_notices_on_stop);
+        (exit_code, false)
+    };
+    llm_api_proxy::terminal_reservation::end_reservation(stderr_reservation, stopped);
     // Graceful shutdown sequence:
     //
     // 1. Stop the accept loop so no new connection can enter the tracker.
