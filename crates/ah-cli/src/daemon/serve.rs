@@ -226,48 +226,6 @@ fn emit_daemon_serve_deprecation_banner() {
     warn!("{DAEMON_SERVE_DEPRECATION_BANNER}");
 }
 
-pub(super) fn should_reconcile_stale_recordings_on_startup(upgrade_from: Option<&Path>) -> bool {
-    if upgrade_from.is_some() {
-        return false;
-    }
-
-    let Some(store_path) = std::env::var_os("AH_ACTIVATION_STORE").map(PathBuf::from) else {
-        return true;
-    };
-
-    let store = match ah_activation_store::ActivationStore::open(&store_path) {
-        Ok(store) => store,
-        Err(error) => {
-            warn!(
-                path = %store_path.display(),
-                %error,
-                "failed to open activation store while checking live runners; keeping startup stale-session reconciliation enabled"
-            );
-            return true;
-        }
-    };
-    let references = match store.live_references() {
-        Ok(references) => references,
-        Err(error) => {
-            warn!(
-                path = %store_path.display(),
-                %error,
-                "failed to read activation live references; keeping startup stale-session reconciliation enabled"
-            );
-            return true;
-        }
-    };
-
-    // A leftover reference of a runner that was killed outright does not
-    // count (`specs/Live-Upgrades.md` § Defects, "Stale runner references").
-    !references.iter().any(|reference| {
-        matches!(
-            &reference.kind,
-            ah_activation_store::LiveReferenceKind::Runner
-        ) && !super::upgrade::runner_reference_process_gone(reference)
-    })
-}
-
 #[cfg(unix)]
 pub(super) struct RuntimeRootLiveReferenceGuard {
     store: ah_activation_store::ActivationStore,
