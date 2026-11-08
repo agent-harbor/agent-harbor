@@ -202,6 +202,13 @@
 # own directory -- gets hooks at all. Before that, an ordinary `git commit`
 # there ran neither its prek hooks nor anything else.
 #
+# It does not set `submodule.recurse` or `push.recurseSubmodules`.
+# `submodule.recurse=true` keeps the `platform` checkout at its pin after a
+# rebase or pull, but it also makes `git reset --hard` discard uncommitted
+# edits inside `platform`, so it is an opt-in
+# (docs/contributors/how-to-fix-pre-commit-issues.md); the
+# `submodule-checkout-current` pre-push hook warns about a stale checkout.
+#
 # The dev shell runs it on entry (nix/devshell.nix, `ah_install_prek_hooks`);
 # `just reinstall-pre-commit-hooks` runs it with `-f`. The behaviour of the
 # installed wrapper is specified by `scripts/test_install_git_hooks.py`.

@@ -2244,24 +2244,50 @@ impl LogDestination {
     }
 }
 
-/// The wrapper's own filter when `RUST_LOG` names none.
+/// The variable that sets the log file's filter: an `EnvFilter` directive
+/// string, as `RUST_LOG` takes, in place of [`DEFAULT_LOG_FILTER`].
+const PROXY_LOG_ENV: &str = "AH_LLM_API_PROXY_LOG";
+
+/// The wrapper's own filter when `RUST_LOG` (on stdout or stderr) or
+/// `AH_LLM_API_PROXY_LOG` (in a log file) names none.
 const DEFAULT_LOG_FILTER: &str = "info,llm_api_proxy=debug";
 
-/// The log filter for `destination`. A log on stdout or stderr follows
-/// `RUST_LOG` (`rust_log`) when it parses, else [`DEFAULT_LOG_FILTER`]. A log
-/// file always uses [`DEFAULT_LOG_FILTER`]: a launch logs to a file because
-/// its stdio is the agent's terminal, and the `RUST_LOG` it inherits there is
-/// the recorder's quiet default for that terminal (`error`,
+/// The log filter for `destination`, and a note for the log when a filter it
+/// was given does not parse. A log on stdout or stderr follows `RUST_LOG`
+/// (`rust_log`) when it parses, else [`DEFAULT_LOG_FILTER`]. A log file
+/// ignores `RUST_LOG`: a launch logs to a file because its stdio is the
+/// agent's terminal, and the `RUST_LOG` it inherits there is the recorder's
+/// quiet default for that terminal (`error`,
 /// `ah_recorder::pty::apply_recorded_child_logging_defaults`), not a choice
-/// for the file. Either way the credential-bearing targets are capped.
-fn log_filter(destination: &LogDestination, rust_log: Option<&str>) -> EnvFilter {
-    let inherited = match destination {
-        LogDestination::File(_) => None,
+/// for the file. Its filter is `AH_LLM_API_PROXY_LOG` (`proxy_log`) instead,
+/// when set and not empty; one that does not parse leaves
+/// [`DEFAULT_LOG_FILTER`] and is noted. Either way the credential-bearing
+/// targets are capped.
+fn log_filter(
+    destination: &LogDestination,
+    rust_log: Option<&str>,
+    proxy_log: Option<&str>,
+) -> (EnvFilter, Option<String>) {
+    let mut note = None;
+    let chosen = match destination {
+        LogDestination::File(_) => match proxy_log.filter(|directives| !directives.is_empty()) {
+            None => None,
+            Some(directives) => match EnvFilter::try_new(directives) {
+                Ok(filter) => Some(filter),
+                Err(error) => {
+                    note = Some(format!(
+                        "{PROXY_LOG_ENV}={directives:?} is not a log filter ({error}); this \
+                         log keeps the default filter {DEFAULT_LOG_FILTER}"
+                    ));
+                    None
+                }
+            },
+        },
         LogDestination::Stdout | LogDestination::Stderr => {
             rust_log.and_then(|directives| EnvFilter::try_new(directives).ok())
         }
     };
-    let mut env_filter = inherited.unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER));
+    let mut env_filter = chosen.unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER));
     // The directives are constants checked by
     // `credential_bearing_log_targets_parse`; a failed parse is impossible.
     for directive in CREDENTIAL_BEARING_LOG_TARGETS {
@@ -2269,7 +2295,7 @@ fn log_filter(destination: &LogDestination, rust_log: Option<&str>) -> EnvFilter
             env_filter = env_filter.add_directive(directive);
         }
     }
-    env_filter
+    (env_filter, note)
 }
 
 /// Install the log subscriber at `destination`. Every record passes
@@ -2281,7 +2307,11 @@ fn log_filter(destination: &LogDestination, rust_log: Option<&str>) -> EnvFilter
 /// line written to stderr, before the agent starts. A process that logs to a
 /// file also records its panics there (`ah_logging::install_panic_hook`).
 fn init_tracing(destination: LogDestination) -> Option<ah_logging::LoggingGuard> {
-    let env_filter = log_filter(&destination, std::env::var("RUST_LOG").ok().as_deref());
+    let (env_filter, note) = log_filter(
+        &destination,
+        std::env::var("RUST_LOG").ok().as_deref(),
+        std::env::var(PROXY_LOG_ENV).ok().as_deref(),
+    );
 
     match destination {
         LogDestination::File(path) => {
@@ -2293,6 +2323,9 @@ fn init_tracing(destination: LogDestination) -> Option<ah_logging::LoggingGuard>
             ) {
                 Ok(guard) => {
                     ah_logging::install_panic_hook();
+                    if let Some(note) = note {
+                        tracing::warn!("{note}");
+                    }
                     Some(guard)
                 }
                 Err(error) => {
@@ -3931,21 +3964,39 @@ async fn run_raw_tls_mitm_launch(
     // The agent draws on the terminal this process shares with it: while it
     // runs, nothing of this process's goes to stderr (its log is a file,
     // `LogDestination`; ah-logging's own notices and a panic's message wait).
+    // A stop received meanwhile sends the notices kept until the agent's exit
+    // to the log file instead (`llm_api_proxy::terminal_reservation`).
     let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
     spawn_test_panic_trigger();
     #[cfg(target_os = "linux")]
-    let exit_code = {
+    let (exit_code, stopped) = {
         let mut agent = child.into_std();
         let status = tokio::task::spawn_blocking(move || {
             ah_proc_contain::forward_signals::run_as_stand_in(&mut agent)
         })
         .await
         .map_err(std::io::Error::other)??;
-        ah_proc_contain::forward_signals::stand_in_exit_code(status)
+        (
+            ah_proc_contain::forward_signals::stand_in_exit_code(status),
+            ah_proc_contain::forward_signals::termination_signal_received_while_forwarding()
+                .is_some(),
+        )
     };
+    // Elsewhere a stop is not passed on and ends this process at once
+    // (issue 2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent).
     #[cfg(not(target_os = "linux"))]
-    let exit_code = child.status().await?.code().unwrap_or(128);
-    drop(stderr_reservation);
+    let (exit_code, stopped) = {
+        #[cfg(unix)]
+        let kept_notices_on_stop =
+            llm_api_proxy::terminal_reservation::KeptNoticesOnStop::while_reserved(
+                stderr_reservation.is_some(),
+            );
+        let exit_code = child.status().await?.code().unwrap_or(128);
+        #[cfg(unix)]
+        drop(kept_notices_on_stop);
+        (exit_code, false)
+    };
+    llm_api_proxy::terminal_reservation::end_reservation(stderr_reservation, stopped);
     // Graceful shutdown sequence:
     //
     // 1. Stop the accept loop so no new connection can enter the tracker.
@@ -4031,12 +4082,14 @@ async fn run_raw_tls_mitm_launch(
 /// thread of this process panics once that file appears, so a test can make
 /// the wrapper panic while the agent runs
 /// (`capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal`
-/// in `ah-cli`). Unset, as in every real launch, it does nothing.
+/// in `ah-cli`). Unset, as in every real launch, it does nothing. Compiled
+/// only into a build with debug assertions (development and test builds):
+/// the release build that ships has neither the hook nor its variable.
+#[cfg(debug_assertions)]
 fn spawn_test_panic_trigger() {
-    let Some(trigger) = std::env::var_os("AH_LLM_API_PROXY_TEST_PANIC_TRIGGER") else {
+    let Some(trigger) = test_panic_trigger(|name| std::env::var_os(name)) else {
         return;
     };
-    let trigger = PathBuf::from(trigger);
     let _ = std::thread::Builder::new()
         .name("test-panic-trigger".to_string())
         .spawn(move || {
@@ -4045,6 +4098,17 @@ fn spawn_test_panic_trigger() {
             }
             panic!("injected capture-wrapper panic (AH_LLM_API_PROXY_TEST_PANIC_TRIGGER)");
         });
+}
+
+/// A build without debug assertions has no test hooks.
+#[cfg(not(debug_assertions))]
+fn spawn_test_panic_trigger() {}
+
+/// The file the test hook `AH_LLM_API_PROXY_TEST_PANIC_TRIGGER` names, as
+/// `var` reads the environment.
+#[cfg(debug_assertions)]
+fn test_panic_trigger(var: impl FnOnce(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    var("AH_LLM_API_PROXY_TEST_PANIC_TRIGGER").map(PathBuf::from)
 }
 
 fn expand_child_env_templates(
@@ -12283,9 +12347,6 @@ timeline:
         );
     }
 
-    /// `serve-remote` requires its listener options, and `serve-remote
-    /// rotate-ca` needs only the state directory and public names (and
-    /// refuses listener options).
     /// A launch that logs to a file uses the wrapper's own filter, whatever
     /// `RUST_LOG` it inherited (under a recorder, `error`); a log on stdout or
     /// stderr follows `RUST_LOG`.
@@ -12293,18 +12354,82 @@ timeline:
     fn the_file_log_filter_ignores_an_inherited_rust_log() {
         use super::{LogDestination, log_filter};
         let file = LogDestination::File(PathBuf::from("/var/log/ah/session.log"));
-        let to_file = log_filter(&file, Some("error")).to_string();
+        let to_file = log_filter(&file, Some("error"), None).0.to_string();
         assert!(to_file.contains("llm_api_proxy=debug"), "{to_file}");
         assert!(
             !to_file.split(',').any(|directive| directive == "error"),
             "{to_file}"
         );
         for terminal in [LogDestination::Stdout, LogDestination::Stderr] {
-            let filter = log_filter(&terminal, Some("error")).to_string();
+            let filter = log_filter(&terminal, Some("error"), None).0.to_string();
             assert!(!filter.contains("llm_api_proxy=debug"), "{filter}");
-            let unset = log_filter(&terminal, None).to_string();
+            let unset = log_filter(&terminal, None, None).0.to_string();
             assert!(unset.contains("llm_api_proxy=debug"), "{unset}");
         }
+    }
+
+    /// `AH_LLM_API_PROXY_LOG` sets the log file's filter in place of the
+    /// default, whatever `RUST_LOG` says, and keeps the credential-bearing
+    /// caps. An empty value is unset; one that does not parse leaves the
+    /// default and a note for the log file that names it. A log on stdout or
+    /// stderr follows `RUST_LOG` and ignores it.
+    #[test]
+    fn the_file_log_filter_follows_ah_llm_api_proxy_log() {
+        use super::{LogDestination, log_filter};
+        let file = LogDestination::File(PathBuf::from("/var/log/ah/session.log"));
+
+        let (raised, note) = log_filter(&file, Some("error"), Some("trace"));
+        let raised = raised.to_string();
+        assert!(
+            raised.split(',').any(|directive| directive == "trace"),
+            "{raised}"
+        );
+        assert!(!raised.contains("llm_api_proxy=debug"), "{raised}");
+        assert!(
+            raised.contains("tungstenite::handshake::client=debug"),
+            "the credential-bearing caps stay: {raised}"
+        );
+        assert_eq!(note, None);
+
+        let (empty, note) = log_filter(&file, None, Some(""));
+        assert!(empty.to_string().contains("llm_api_proxy=debug"));
+        assert_eq!(note, None, "an empty value is unset");
+
+        let (fallback, note) = log_filter(&file, None, Some("llm_api_proxy=verbose"));
+        assert!(
+            fallback.to_string().contains("llm_api_proxy=debug"),
+            "an invalid value leaves the default: {fallback}"
+        );
+        let note = note.expect("an invalid value is noted");
+        assert!(
+            note.contains("AH_LLM_API_PROXY_LOG") && note.contains("llm_api_proxy=verbose"),
+            "{note}"
+        );
+
+        for terminal in [LogDestination::Stdout, LogDestination::Stderr] {
+            let (filter, note) = log_filter(&terminal, Some("error"), Some("trace"));
+            let filter = filter.to_string();
+            assert!(
+                !filter.split(',').any(|directive| directive == "trace"),
+                "{filter}"
+            );
+            assert_eq!(note, None);
+        }
+    }
+
+    /// The panic trigger is a test hook of a build with debug assertions,
+    /// which tests are: it follows `AH_LLM_API_PROXY_TEST_PANIC_TRIGGER`. A
+    /// build without them does not compile it in.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn the_panic_trigger_follows_its_variable() {
+        use super::test_panic_trigger;
+        let trigger = test_panic_trigger(|name| {
+            assert_eq!(name, "AH_LLM_API_PROXY_TEST_PANIC_TRIGGER");
+            Some("/tmp/trigger".into())
+        });
+        assert_eq!(trigger, Some(PathBuf::from("/tmp/trigger")));
+        assert_eq!(test_panic_trigger(|_| None), None);
     }
 
     #[test]
@@ -12317,6 +12442,9 @@ timeline:
         }
     }
 
+    /// `serve-remote` requires its listener options, and `serve-remote
+    /// rotate-ca` needs only the state directory and public names (and
+    /// refuses listener options).
     #[test]
     fn serve_remote_cli_parses_the_token_verifier_choice() {
         let base = [

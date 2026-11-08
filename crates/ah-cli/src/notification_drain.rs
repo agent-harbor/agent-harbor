@@ -359,7 +359,31 @@ async fn open_session_queue(
     org_id: &str,
     session_id: &str,
 ) -> Result<SessionQueue> {
-    Ok(ah_notification_routing::open_session_queue(database, org_id, session_id).await?)
+    // The endpoint's drains, claims and cursor moves are writes of the daemon
+    // database; they go to the daemon that owns it, and are made here only when
+    // it is unavailable (`specs/Agent-Notification-Channel.md` § "The daemon is
+    // the single writer").
+    Ok(
+        match ah_notification_routing::open_session_queue(database, org_id, session_id).await? {
+            SessionQueue::Found {
+                queue,
+                target,
+                pool,
+            } => SessionQueue::Found {
+                queue: queue.with_forwarder(daemon_forwarder(database)),
+                target,
+                pool,
+            },
+            other => other,
+        },
+    )
+}
+
+/// The forwarder of this process's writes to `database` to its daemon.
+fn daemon_forwarder(database: &Path) -> Arc<crate::queue_forwarder::DaemonQueueForwarder> {
+    Arc::new(crate::queue_forwarder::DaemonQueueForwarder::for_database(
+        database,
+    ))
 }
 
 /// Everything one endpoint is scoped to, fixed when it is bound.
@@ -753,7 +777,8 @@ impl NotificationDrainScope {
             .latest_id(&target.org_id, &target.session_id)
             .await
             .map_err(|error| format!("the session queue cannot be read: {error}"))?;
-        Ok((target, MonitorPresence::new(pool), through.min(newest)))
+        let presence = MonitorPresence::new(pool).with_forwarder(daemon_forwarder(&self.database));
+        Ok((target, presence, through.min(newest)))
     }
 
     /// Record that the session's own monitor is alive, having written out

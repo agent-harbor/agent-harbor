@@ -241,7 +241,8 @@ impl AgentMonitorArgs {
         // a matter of which methods this file happens to call.
         let queue = AgentEventQueue::new(pool.clone(), AdmissionAllowlist::new());
 
-        let presence = own_reader_presence(&target, pool, |name| std::env::var(name).ok());
+        let presence =
+            own_reader_presence(&target, &database, pool, |name| std::env::var(name).ok());
 
         let since = match (self.since, presence.as_ref()) {
             (Some(since), _) => since,
@@ -329,7 +330,8 @@ impl AgentMonitorArgs {
                 .busy_timeout(Duration::from_secs(5)),
         );
         let queue = AgentEventQueue::new(pool.clone(), AdmissionAllowlist::new());
-        let presence = own_reader_presence(&target, pool, |name| std::env::var(name).ok());
+        let presence =
+            own_reader_presence(&target, database, pool, |name| std::env::var(name).ok());
         let since = match (self.since, presence.as_ref()) {
             (Some(since), _) => since,
             (None, Some(presence)) => own_monitor_start(&queue, presence, &target).await,
@@ -386,12 +388,22 @@ impl AgentMonitorArgs {
 /// is read through `variable` so the choice is testable.
 pub(crate) fn own_reader_presence(
     target: &ResolvedAgentSession,
+    database: &Path,
     pool: sqlx::SqlitePool,
     variable: impl Fn(&str) -> Option<String>,
 ) -> Option<OwnReaderPresence> {
     use crate::notification_drain::{DrainReader, inherited_endpoint_for};
     enclosing_session_from(&variable).filter(|enclosing| *enclosing == target.session_id)?;
-    let presence = OwnReaderPresence::new(MonitorPresence::new(pool), target);
+    // The heartbeat runs every few seconds for the life of the session, so it
+    // is the steadiest writer of the file a monitor can be: it goes to the daemon
+    // that owns the file (`specs/Agent-Notification-Channel.md` § "The daemon is
+    // the single writer") and is written here only when that daemon is
+    // unavailable.
+    let forwarder = std::sync::Arc::new(
+        crate::queue_forwarder::DaemonQueueForwarder::for_database(database),
+    );
+    let presence =
+        OwnReaderPresence::new(MonitorPresence::new(pool).with_forwarder(forwarder), target);
     Some(
         match inherited_endpoint_for(DrainReader::Monitor, &target.session_id, &variable) {
             Some(socket) => {
@@ -2989,6 +3001,7 @@ mod tests {
         let socket = monitor_socket();
         let handed = own_reader_presence(
             &target,
+            Path::new("/unused/daemon.sqlite"),
             pool.clone(),
             environment(&[
                 (ENV_SESSION_ID, "ses_own"),
@@ -3000,6 +3013,7 @@ mod tests {
         assert_eq!(handed.endpoint, Some(PathBuf::from(&socket)));
         let elsewhere = own_reader_presence(
             &target,
+            Path::new("/unused/daemon.sqlite"),
             pool.clone(),
             environment(&[
                 (ENV_SESSION_ID, "ses_own"),
@@ -3015,6 +3029,7 @@ mod tests {
         assert!(
             own_reader_presence(
                 &target,
+                Path::new("/unused/daemon.sqlite"),
                 pool,
                 environment(&[
                     (ENV_SESSION_ID, "ses_supervisor"),

@@ -3511,11 +3511,28 @@ impl AgentLaunch {
             // agent is not told about it. Unix only: a Windows named pipe
             // leaves no file for `ah session attach` to discover, and there
             // an unattested peer may steer it (LU-W1 owns that platform).
-            session_socket: cfg!(unix).then(|| {
-                crate::session_cmd::launch_runner_session_socket(&session_id)
-                    .display()
-                    .to_string()
-            }),
+            // Its directory is created private to this user first, and one
+            // that cannot be (another account owns it) means no socket: the
+            // viewers then attach through the daemon.
+            session_socket: cfg!(unix)
+                .then(|| {
+                    crate::session_cmd::ensure_local_session_socket_dir(&session_id)
+                        .map_err(|error| {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                error = %error,
+                                "cannot create the session's socket directory; the runner \
+                                 serves no follower socket"
+                            );
+                        })
+                        .ok()
+                })
+                .flatten()
+                .map(|_| {
+                    crate::session_cmd::launch_runner_session_socket(&session_id)
+                        .display()
+                        .to_string()
+                }),
             private_session_socket: true,
             parent_recorder_socket: None,
             runner_manifest: None,

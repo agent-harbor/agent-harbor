@@ -321,13 +321,28 @@ How the REST server does it (`crates/ah-rest-server/src/cache_warmth.rs`):
   A captured `LlmRequest` adds a request (its timestamp is the request's start,
   where the capture measured it); an agent activity event (thought, tool call or
   result, file edit or read, plan update, turn completion, or the agent parking
-  for the user at the end of its turn) moves the activity-only anchor; a status change recomputes. A session the tracker has
+  for the user at the end of its turn) moves the activity-only anchor; a
+  `model_selected` records the model the session selected at that time; a status
+  change recomputes. A session the tracker has
   not seen is rebuilt from its history (the store's events and its recording)
   on its first event or read.
 - **Surface identification inputs.** The host is the one the capture reported
   for the session, else the host of the session's own endpoint
   (`llmProvider.baseUrl`), else its agent's provider host. The model is the
-  request's, or for activity alone the session's configured model. The auth
+  request's. For activity alone it is the model the session ran at its last
+  activity: the last `model_selected` at or before it, else the session's
+  configured model, else the first `model_selected` after it (a Claude Code
+  launch that named no model reports its model from its transcript, once its
+  first turn is under way). A `model_selected` the tracker sees after it first
+  read the session counts like any other. A selection of another model after
+  the anchor is a model switch (§ Invalidation), unless a later one returns to
+  the anchor's model before now. Models are compared without a date snapshot,
+  a routing prefix, a Bedrock region or a reasoning-effort suffix
+  (`gpt-5.2-codex/high`): a change of effort is not a switch. An ACP agent
+  acknowledges a selection when it is made, so its switch is seen while the
+  session waits. Claude Code writes no transcript record for `/model`, so a
+  native session's switch is seen only on its next turn's first answer, stamped
+  when the recorder read that record. The auth
   mode is API key when the session names its own endpoint and key, else the mode
   of the request's serving credentials account, else API key when the server
   hands the agent its provider's API-key variable. The account's mode is its

@@ -595,6 +595,50 @@ impl ProxySetup {
             .expect("write account credentials");
     }
 
+    /// Remove an account from the proxy host's registry the way `ah
+    /// credentials remove` does for an account the vault does not hold
+    /// (`remove_account` in `crates/ah-cli/src/credentials/commands.rs`):
+    /// the registry entry, saved, then its key files. The running proxy
+    /// reads the registry again for every account it resolves.
+    pub async fn remove_account(&self, agent: ah_credentials::AgentSoftware, name: &str) {
+        let config = self.credentials_config();
+        let registry = ah_credentials::AccountRegistry::new(config.clone());
+        registry.load().await.expect("load registry");
+        registry
+            .remove_account_by_name_and_agent(name, &agent)
+            .await
+            .expect("remove account")
+            .expect("the account is in the registry");
+        registry.save().await.expect("save registry");
+        for encrypted in [true, false] {
+            let path =
+                ah_credentials::storage::credential_file_path(&config, name, &agent, encrypted)
+                    .expect("credential path");
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    /// Set an account's registry status (for example
+    /// `AccountStatus::Inactive`), as the registry records it when the
+    /// account is disabled, retired or its login expired, and save it.
+    pub async fn set_account_status(
+        &self,
+        agent: ah_credentials::AgentSoftware,
+        name: &str,
+        status: ah_credentials::AccountStatus,
+    ) {
+        let registry = ah_credentials::AccountRegistry::new(self.credentials_config());
+        registry.load().await.expect("load registry");
+        let mut account = registry
+            .remove_account_by_name_and_agent(name, &agent)
+            .await
+            .expect("take the account")
+            .expect("the account is in the registry");
+        account.status = status;
+        registry.add_account(account).await.expect("put the account back");
+        registry.save().await.expect("save registry");
+    }
+
     /// Set (or replace) the proxy host's default account for `agent` and
     /// rewrite the configuration file the running proxy re-reads.
     pub fn set_default_account(&mut self, agent: &str, account: &str) {

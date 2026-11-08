@@ -59,6 +59,16 @@ skip-worktree index entry hiding a difference (the hook lints the working
 tree, not the pushed commit); otherwise the whole workspace is linted and nothing is
 recorded.
 
+The commonest way to get there is a rebase or pull that moves the
+``platform`` pin: without ``submodule.recurse`` (an opt-in, see
+docs/contributors/how-to-fix-pre-commit-issues.md) git moves the gitlink but
+leaves the checkout at the old commit, so clippy reads the old platform
+sources. The plan
+names each such submodule and ``git submodule update --init <path>``. prek
+hides a passing hook's output, so the ``submodule-checkout-current`` pre-push
+hook, which is verbose, runs ``warn-stale-submodules`` to print the same
+warning on every push that has it; it never fails the push.
+
 The key holds every lint input that is not in the tree: the platform, the
 hook entry's text and arguments, the features and excluded packages, the
 identity of rustc, cargo, cargo-clippy and clippy-driver (resolved path and
@@ -87,12 +97,14 @@ Usage, from the hook entry::
 
     clippy-push-gate.py plan [--features=F] [--exclude P ...] -- MODE [ARGS...]
     clippy-push-gate.py record --token TOKEN [--features=F] [--exclude P ...] -- MODE [ARGS...]
+    clippy-push-gate.py warn-stale-submodules
 
 ``plan`` prints one line: ``skip``, or a record token (``-`` when the run must
 not be recorded) followed by the cargo package arguments. ``record`` stores a
 pass after clippy succeeded. Neither ever fails the hook by itself: a plan
 that cannot be computed lints the whole workspace, unrecorded, and a record
-that cannot be written is reported and dropped.
+that cannot be written is reported and dropped. ``warn-stale-submodules``
+prints the stale-submodule warning, or nothing, and always exits 0.
 """
 
 from __future__ import annotations
@@ -422,6 +434,78 @@ def _clean_working_tree() -> bool:
         if record and (record[:1].islower() or record[:1] == b"S"):
             return False
     return True
+
+
+@dataclass(frozen=True)
+class StaleSubmodule:
+    path: str
+    pinned: str
+    checked_out: str
+
+
+def stale_submodules() -> list[StaleSubmodule]:
+    """Every submodule checked out at a commit other than the one HEAD pins.
+
+    `git rebase` and `git pull --rebase` move the gitlink but not the
+    checkout unless `submodule.recurse` is set, so after a rebase onto a
+    commit that moves the `platform` pin the working tree differs from HEAD
+    there: clippy then reads the old platform sources, and the gate lints
+    the whole workspace and records nothing. A submodule that is not checked
+    out (no `.git`) is not stale, only absent.
+    """
+
+    if _commit("HEAD") is None:
+        return []
+    # The superproject's repository variables (GIT_DIR and the rest, which git
+    # exports to a hook) must not reach a command run in the submodule, as
+    # git-submodule itself clears them.
+    local = set(_git_out("rev-parse", "--local-env-vars").split())
+    env = {name: value for name, value in os.environ.items() if name not in local}
+    stale = []
+    for record in _git("ls-tree", "-r", "-z", "--full-tree", "HEAD").stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not record.startswith("160000 "):
+            continue
+        meta, _, path = record.partition("\t")
+        pinned = meta.split()[2]
+        checkout = ROOT / path
+        if not (checkout / ".git").exists():
+            continue
+        result = subprocess.run(
+            ["git", "-C", str(checkout), "rev-parse", "--verify", "--quiet", "HEAD"], env=env, capture_output=True, check=False
+        )
+        checked_out = result.stdout.decode().strip()
+        if result.returncode == 0 and checked_out != pinned:
+            stale.append(StaleSubmodule(path, pinned, checked_out))
+    return stale
+
+
+def stale_submodule_lines(stale: list[StaleSubmodule]) -> list[str]:
+    """What to tell the user about ``stale``: what differs, what it costs, the command."""
+
+    lines = [f"{s.path} is checked out at {s.checked_out[:12]}, but HEAD pins {s.pinned[:12]}" for s in stale]
+    lines.append(
+        "a rebase or pull moves a submodule's pin but not its checkout unless submodule.recurse is set; "
+        "clippy lints the checked-out sources, not the pushed ones, and with the working tree differing "
+        "from HEAD it lints the whole workspace and records no pass"
+    )
+    lines.append(f"to check out what HEAD pins: git submodule update --init {' '.join(s.path for s in stale)}")
+    return lines
+
+
+def warn_stale_submodules() -> None:
+    """The `submodule-checkout-current` pre-push hook: warn, never fail.
+
+    prek prints a passing hook's output only when the hook is `verbose`, so
+    this runs as a hook of its own, verbose, rather than inside the clippy
+    entry, whose output (cargo's included) a passing push hides.
+    """
+
+    stale = stale_submodules()
+    if not stale:
+        return
+    print("clippy-push-gate: WARNING: the push is not linted against the submodules it pins")
+    for line in stale_submodule_lines(stale):
+        print(f"clippy-push-gate: {line}")
 
 
 def _commit(ref: str) -> str | None:
@@ -807,6 +891,12 @@ def plan(mode_args: list[str], features: str, excludes: list[str]) -> str:
         return f"- {whole}"
     tree = _git_out("rev-parse", "HEAD^{tree}")
     if not _clean_working_tree():
+        # Said here too, where a failing push shows it; a passing push shows
+        # only the `submodule-checkout-current` hook's copy.
+        stale = stale_submodules()
+        if stale:
+            for line in stale_submodule_lines(stale):
+                _log(line)
         _log("the working tree differs from HEAD -> whole workspace, not recorded")
         return f"- {whole}"
     key = lint_key(tree, mode_args, features, excludes)
@@ -901,12 +991,18 @@ def record(token: str, mode_args: list[str], features: str, excludes: list[str])
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("action", choices=("plan", "record"))
+    parser.add_argument("action", choices=("plan", "record", "warn-stale-submodules"))
     parser.add_argument("--token", help="record: the token `plan` printed")
     parser.add_argument("--features", default="")
     parser.add_argument("--exclude", action="append", default=[], metavar="PACKAGE")
     parser.add_argument("mode_args", nargs="*", help="the hook's own arguments, after --")
     args = parser.parse_args(argv)
+    if args.action == "warn-stale-submodules":
+        try:
+            warn_stale_submodules()
+        except Exception as error:  # noqa: BLE001 - a warning must never stop a push
+            _log(f"cannot compare the submodule checkouts with HEAD ({type(error).__name__}: {error})")
+        return 0
     if args.action == "plan":
         try:
             print(plan(args.mode_args, args.features, args.exclude))

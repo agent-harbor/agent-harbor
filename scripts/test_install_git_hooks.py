@@ -3015,6 +3015,140 @@ class RealPreCommitStrandedShimTests(HookFixture):
         self.assertEqual(self.ran.read_text(encoding="utf-8").split(), ["prek"], self.log.hint())
 
 
+class SubmoduleRecurseConfigTests(HookFixture):
+    """The installer leaves `submodule.recurse` and `push.recurseSubmodules` alone.
+
+    `submodule.recurse=true` makes a rebase or pull that moves the `platform`
+    pin move its checkout too, but it also makes `git reset --hard`,
+    `checkout -- .` and `restore .` discard uncommitted edits inside
+    `platform`, and sessions edit it. So it is an opt-in, documented in
+    docs/contributors/how-to-fix-pre-commit-issues.md, and the stale checkout
+    it would prevent is caught by the `submodule-checkout-current` pre-push
+    warning instead (scripts/test_clippy_push_gate.py).
+
+    Nor does the installer set `push.recurseSubmodules=no` ahead of an opt-in.
+    git reads both keys and the later one decides the push, and a later `git
+    config submodule.recurse true` lands in a new `[submodule]` section after
+    an existing `[push]` one, so the pre-set key would not keep the push
+    (measured with git 2.54); the documented opt-in writes both in an order
+    that does.
+
+    The installer runs on every dev-shell entry and writes the configuration
+    every linked worktree shares, so each test also checks `.git/config` byte
+    for byte.
+    """
+
+    KEYS = ("submodule.recurse", "push.recurseSubmodules")
+
+    def setUp(self) -> None:
+        super().setUp()
+        # The user's own global and system configuration must not decide these
+        # tests; a test that wants a global value writes this file.
+        self.global_config = self.tmp / "global-gitconfig"
+        self.global_config.write_text("", encoding="utf-8")
+        (self.repo / ".gitmodules").write_text(
+            '[submodule "platform"]\n\tpath = platform\n\turl = https://example.invalid/platform.git\n',
+            encoding="utf-8",
+        )
+        self.config_file = self.repo / ".git" / "config"
+
+    def env(self, **overrides: str) -> dict[str, str]:
+        # `HookFixture.setUp` runs `git init` before this class's setUp has
+        # written the file.
+        if not hasattr(self, "global_config"):
+            return super().env(**overrides)
+        isolated = {"GIT_CONFIG_GLOBAL": str(self.global_config), "GIT_CONFIG_NOSYSTEM": "1"}
+        return super().env(**{**isolated, **overrides})
+
+    def config(self, *scope: str, key: str = "submodule.recurse") -> str | None:
+        result = self.run_cmd(["git", "config", *scope, "--get", key])
+        return result.stdout.strip() if result.returncode == 0 else None
+
+    def assert_neither_key_is_set(self, result: subprocess.CompletedProcess[str]) -> None:
+        for key in self.KEYS:
+            self.assertIsNone(self.config(key=key), f"{key}; {self.log.hint()}")
+            self.assertNotIn(key.lower(), self.config_file.read_text(encoding="utf-8").lower(), self.log.hint())
+        # Nor does it claim to have set them.
+        self.assertNotIn("set submodule.recurse", result.stderr, self.log.hint())
+
+    def assert_install_leaves_config_unchanged(self, **env: str) -> subprocess.CompletedProcess[str]:
+        before = self.config_file.read_bytes()
+        result = self.run_ok(["scripts/install-git-hooks.sh"], **env)
+        self.assertEqual(self.config_file.read_bytes(), before, self.log.hint())
+        return result
+
+    def test_an_install_sets_neither_key(self) -> None:
+        result = self.run_ok(["scripts/install-git-hooks.sh"])
+        self.assert_neither_key_is_set(result)
+
+    def test_an_install_in_ci_sets_neither_key(self) -> None:
+        # GITHUB_ACTIONS is how the installer tells CI's run from a developer's.
+        result = self.run_ok(["scripts/install-git-hooks.sh"], GITHUB_ACTIONS="true")
+        self.assert_neither_key_is_set(result)
+
+    def test_a_second_install_sets_neither_key(self) -> None:
+        self.install()
+        result = self.run_ok(["scripts/install-git-hooks.sh"])
+        self.assert_neither_key_is_set(result)
+
+    def test_a_nested_install_sets_neither_key(self) -> None:
+        result = self.run_ok(["scripts/install-git-hooks.sh"], AH_GIT_HOOKS_NESTED="1")
+        self.assert_neither_key_is_set(result)
+
+    def test_neither_is_set_when_a_hooks_path_outside_stops_the_install(self) -> None:
+        self.global_config.write_text(f"[core]\n\thooksPath = {self.tmp / 'shared-hooks'}\n", encoding="utf-8")
+        before = self.config_file.read_bytes()
+        result = self.run_cmd(["scripts/install-git-hooks.sh"])
+        self.assertEqual(self.config_file.read_bytes(), before, self.log.hint())
+        self.assertNotIn("set submodule.recurse", result.stderr, self.log.hint())
+
+    def test_a_linked_worktree_sets_neither_key_in_the_shared_config(self) -> None:
+        (self.repo / "f.txt").write_text("x", encoding="utf-8")
+        self.run_ok(["git", "add", "-A"])
+        self.run_ok(["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-q", "-m", "x"])
+        worktree = self.tmp / "linked"
+        self.run_ok(["git", "worktree", "add", "-q", str(worktree)])
+        result = self.run_cmd(["scripts/install-git-hooks.sh"], cwd=worktree)
+        self.assertEqual(result.returncode, 0, self.log.hint())
+        self.assert_neither_key_is_set(result)
+
+    def test_an_earlier_push_section_is_left_as_it_is(self) -> None:
+        self.run_ok(["git", "config", "--local", "push.default", "current"])
+        result = self.assert_install_leaves_config_unchanged()
+        self.assert_neither_key_is_set(result)
+        self.assertEqual(self.config("--local", key="push.default"), "current", self.log.hint())
+
+    def test_a_users_opt_in_is_kept(self) -> None:
+        self.run_ok(["git", "config", "--local", "submodule.recurse", "true"])
+        self.run_ok(["git", "config", "--local", "push.recurseSubmodules", "no"])
+        self.assert_install_leaves_config_unchanged()
+        self.assertEqual(self.config("--local"), "true", self.log.hint())
+        self.assertEqual(self.config("--local", key="push.recurseSubmodules"), "no", self.log.hint())
+
+    def test_a_users_global_opt_in_is_not_shadowed_locally(self) -> None:
+        self.global_config.write_text("[submodule]\n\trecurse = true\n", encoding="utf-8")
+        self.assert_install_leaves_config_unchanged()
+        self.assertIsNone(self.config("--local"), self.log.hint())
+        self.assertIsNone(self.config("--local", key="push.recurseSubmodules"), self.log.hint())
+        self.assertEqual(self.config(), "true", self.log.hint())
+
+    def test_a_local_false_is_kept(self) -> None:
+        self.run_ok(["git", "config", "--local", "submodule.recurse", "false"])
+        self.assert_install_leaves_config_unchanged()
+        self.assertEqual(self.config("--local"), "false", self.log.hint())
+
+    def test_a_push_recurse_setting_of_the_users_is_kept(self) -> None:
+        self.global_config.write_text("[push]\n\trecurseSubmodules = check\n", encoding="utf-8")
+        self.assert_install_leaves_config_unchanged()
+        self.assertIsNone(self.config("--local", key="push.recurseSubmodules"), self.log.hint())
+        self.assertEqual(self.config(key="push.recurseSubmodules"), "check", self.log.hint())
+
+    def test_a_repository_without_submodules_is_left_alone(self) -> None:
+        (self.repo / ".gitmodules").unlink()
+        result = self.run_ok(["scripts/install-git-hooks.sh"])
+        self.assert_neither_key_is_set(result)
+
+
 class NestedCheckoutTests(HookFixture):
     """A submodule with its own hook configuration gets its own hooks.
 

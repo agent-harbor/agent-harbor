@@ -64,14 +64,15 @@ pub use audio::{
     parse_audio_device_selection, wav_data_is_effectively_empty_or_silent,
 };
 pub use autostart::{
-    APP_ID, APP_NAME, AutostartAction, AutostartError, AutostartOutcome, AutostartPaths,
-    AutostartState, AutostartStatus, BACKGROUND_APP, CommandOutput, CommandRunner, CommandSpec,
-    LingerState, SYSTEMD_UNIT_NAME, StartScope, SystemCommandRunner, WINDOWS_RUN_KEY_PATH,
-    WINDOWS_RUN_VALUE_NAME, background_spec, background_spec_for_current_exe,
-    install_for_current_platform, install_linux, install_macos, install_windows,
-    render_linux_systemd_unit, render_macos_launchd_plist, render_windows_run_value,
-    status_for_current_platform, uninstall_for_current_platform, uninstall_linux, uninstall_macos,
-    uninstall_windows, windows_install_command, windows_uninstall_command,
+    APP_ID, APP_NAME, APPIMAGE_BACKGROUND_PROCESS_ARG, AutostartAction, AutostartError,
+    AutostartOutcome, AutostartPaths, AutostartState, AutostartStatus, BACKGROUND_APP,
+    CommandOutput, CommandRunner, CommandSpec, LingerState, SYSTEMD_UNIT_NAME, StartScope,
+    SystemCommandRunner, WINDOWS_RUN_KEY_PATH, WINDOWS_RUN_VALUE_NAME, appimage_background_spec,
+    background_spec, background_spec_for_current_exe, install_for_current_platform, install_linux,
+    install_macos, install_windows, render_linux_systemd_unit, render_macos_launchd_plist,
+    render_windows_run_value, status_for_current_platform, uninstall_for_current_platform,
+    uninstall_linux, uninstall_macos, uninstall_windows, windows_install_command,
+    windows_uninstall_command,
 };
 pub use tray::{
     RgbaColor, TRAY_ICON_SIZE, TRAY_MENU_NEW_CHAT_ID, TRAY_MENU_NEW_TASK_ID, TRAY_MENU_OPEN_APP_ID,
@@ -237,8 +238,13 @@ pub enum Tier1Mode {
     PreviewNotification { link: String },
     /// Render every tray activity state into one PNG sprite sheet.
     CaptureTrayGallery { output: PathBuf },
-    /// Install per-user login autostart for this Tier-1 binary.
-    Install { binary_path: Option<PathBuf> },
+    /// Install per-user login autostart: for `binary_path` (default: this
+    /// executable), or for a packaged AppImage, `appimage`
+    /// ([`autostart::appimage_background_spec`]). At most one is set.
+    Install {
+        binary_path: Option<PathBuf>,
+        appimage: Option<PathBuf>,
+    },
     /// Remove per-user login autostart for this Tier-1 binary.
     Uninstall,
     /// Print [`USAGE`] to stdout and exit successfully, without starting the
@@ -352,6 +358,8 @@ Usage:
   ah-background [OPTIONS] <DIAGNOSTIC>     Run one diagnostic mode instead
   ah-background install [--binary <PATH>]  Register per-user login autostart
                                            (default: this executable)
+  ah-background install --appimage <PATH>  Register <PATH> --background-process
+                                           for a packaged AppImage
   ah-background uninstall                  Remove per-user login autostart
   ah-background -h | --help                Print this help and exit
 
@@ -396,9 +404,9 @@ Tray options:
       Target rate for activity grading; 0 turns grading off. Env:
       AH_BACKGROUND_TRAY_TARGET_TOKENS_PER_SEC. Default: the daemon's.
 
-The shortcut, voice and tray options, --capture-visuals and install --binary
-also accept --option=<VALUE>. The other diagnostic options take their value
-as the next argument only.
+The shortcut, voice and tray options, --capture-visuals, install --binary and
+install --appimage also accept --option=<VALUE>. The other diagnostic options
+take their value as the next argument only.
 
 Diagnostic modes (at most one):
   --verify-hotkey-x11 [--verify-hotkey-x11-timeout-ms <MS>]
@@ -707,8 +715,11 @@ impl Tier1Config {
                     output_dir: PathBuf::from(value),
                 })?;
             } else if arg == "install" {
-                let binary_path = parse_install_args(&mut args)?;
-                config.set_mode(Tier1Mode::Install { binary_path })?;
+                let (binary_path, appimage) = parse_install_args(&mut args)?;
+                config.set_mode(Tier1Mode::Install {
+                    binary_path,
+                    appimage,
+                })?;
                 return Ok(config);
             } else if arg == "uninstall" {
                 ensure_no_command_args("uninstall", &mut args)?;
@@ -2191,9 +2202,12 @@ pub fn run(config: Tier1Config) -> anyhow::Result<()> {
         Tier1Mode::Preview { scenario } => preview_scenario(&scenario),
         Tier1Mode::PreviewNotification { link } => preview_notification(link),
         Tier1Mode::CaptureTrayGallery { output } => capture_tray_gallery(&output),
-        Tier1Mode::Install { binary_path } => {
+        Tier1Mode::Install {
+            binary_path,
+            appimage,
+        } => {
             record_full_app_binary();
-            install_autostart(binary_path)
+            install_autostart(binary_path, appimage)
         }
         Tier1Mode::Uninstall => uninstall_autostart(),
         Tier1Mode::Help => print_usage(),
@@ -2897,10 +2911,19 @@ fn visual_capture_backend_label() -> &'static str {
     }
 }
 
-fn install_autostart(binary_path: Option<PathBuf>) -> anyhow::Result<()> {
-    let spec = match binary_path {
-        Some(path) => autostart::background_spec(path),
-        None => autostart::background_spec_for_current_exe()?,
+fn install_autostart(
+    binary_path: Option<PathBuf>,
+    appimage: Option<PathBuf>,
+) -> anyhow::Result<()> {
+    let spec = match (binary_path, appimage) {
+        // The GUI passes its own environment: a GUI started with
+        // APPIMAGE_EXTRACT_AND_RUN has it set (the runtime reads any value).
+        (_, Some(image)) => autostart::appimage_background_spec(
+            image,
+            env::var_os("APPIMAGE_EXTRACT_AND_RUN").is_some_and(|value| !value.is_empty()),
+        ),
+        (Some(path), None) => autostart::background_spec(path),
+        (None, None) => autostart::background_spec_for_current_exe()?,
     };
     let outcome = install_for_current_platform(&spec)?;
     write_diagnostic(format_args!(
@@ -4877,32 +4900,48 @@ fn ensure_distinct_hotkeys(
     Ok(())
 }
 
-fn parse_install_args<I>(args: &mut I) -> anyhow::Result<Option<PathBuf>>
+/// `install [--binary <PATH> | --appimage <PATH>]`: the binary to register,
+/// or the AppImage whose `--background-process` start is registered.
+fn parse_install_args<I>(args: &mut I) -> anyhow::Result<(Option<PathBuf>, Option<PathBuf>)>
 where
     I: Iterator<Item = OsString>,
 {
     let mut binary_path = None;
+    let mut appimage = None;
     while let Some(arg) = args.next() {
         let arg = arg
             .into_string()
             .map_err(|_| anyhow!("install arguments must be valid UTF-8"))?;
-        let value = if let Some(value) = arg.strip_prefix("--binary=") {
-            value.to_owned()
-        } else if arg == "--binary" {
-            args.next()
-                .ok_or_else(|| anyhow!("install --binary requires a value"))?
-                .into_string()
-                .map_err(|_| anyhow!("install --binary value must be valid UTF-8"))?
-        } else {
-            return Err(anyhow!("unsupported install argument: {arg}"));
+        let (option, inline) = match arg.split_once('=') {
+            Some((option, value)) => (option.to_owned(), Some(value.to_owned())),
+            None => (arg.clone(), None),
         };
-
-        if binary_path.replace(PathBuf::from(value)).is_some() {
-            return Err(anyhow!("install --binary may only be provided once"));
+        let slot = match option.as_str() {
+            "--binary" => &mut binary_path,
+            "--appimage" => &mut appimage,
+            _ => return Err(anyhow!("unsupported install argument: {arg}")),
+        };
+        let value = match inline {
+            Some(value) => value,
+            None => args
+                .next()
+                .ok_or_else(|| anyhow!("install {option} requires a value"))?
+                .into_string()
+                .map_err(|_| anyhow!("install {option} value must be valid UTF-8"))?,
+        };
+        if slot.replace(PathBuf::from(value)).is_some() {
+            return Err(anyhow!("install {option} may only be provided once"));
         }
     }
+    if binary_path.is_some() && appimage.is_some() {
+        return Err(anyhow!("install takes --binary or --appimage, not both"));
+    }
+    // A login supervisor has no working directory to resolve it against.
+    if appimage.as_ref().is_some_and(|image| !image.is_absolute()) {
+        return Err(anyhow!("install --appimage requires an absolute path"));
+    }
 
-    Ok(binary_path)
+    Ok((binary_path, appimage))
 }
 
 fn ensure_no_command_args<I>(command: &str, args: &mut I) -> anyhow::Result<()>
@@ -5906,6 +5945,7 @@ mod tests {
             "--capture-visuals",
             "install",
             "--binary",
+            "--appimage",
             "uninstall",
         ];
         for arg in accepted {

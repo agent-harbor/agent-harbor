@@ -619,7 +619,14 @@ impl Injector {
     /// An injector for `scope` whose notices land at `boundary`, for the agent
     /// whose capability-record key is `agent`.
     pub fn new(scope: InjectionScope, boundary: InjectionBoundary, agent: &str) -> Self {
-        let database = InjectionClaimer::new(TUI_READER, scope.database_route());
+        // The recorder claims on the daemon database; the daemon that owns it
+        // performs the claim (`specs/Agent-Notification-Channel.md` § "The
+        // daemon is the single writer").
+        let database = InjectionClaimer::new(TUI_READER, scope.database_route()).with_forwarder(
+            std::sync::Arc::new(
+                ah_server::queue_forwarder::DaemonQueueForwarder::for_database(&scope.database),
+            ),
+        );
         let endpoint = scope
             .endpoint
             .clone()

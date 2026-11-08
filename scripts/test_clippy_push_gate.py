@@ -1056,5 +1056,341 @@ class PushGateTests(unittest.TestCase):
         self.assertEqual(set(CHECKING.findall(output)), ALL, output)
 
 
+#: The id of the pre-push hook that runs the gate's stale-submodule check.
+STALE_HOOK_ID = "submodule-checkout-current"
+STALE_FIX = "git submodule update --init platform"
+OPT_IN_DOC = ROOT / "docs" / "contributors" / "how-to-fix-pre-commit-issues.md"
+
+
+def documented_opt_in() -> str:
+    """The `sh` block of the contributor docs that opts in to `submodule.recurse`."""
+
+    blocks = re.findall(r"^```sh\n(.*?)^```$", OPT_IN_DOC.read_text(encoding="utf-8"), re.M | re.S)
+    found = [block for block in blocks if "submodule.recurse true" in block]
+    if len(found) != 1:
+        raise AssertionError(f"exactly one `sh` block of {OPT_IN_DOC.name} is expected to opt in, found {len(found)}")
+    return found[0]
+
+
+def repository_hook(config_text: str, hook_id: str) -> dict:
+    config = yaml.safe_load(config_text)
+    hooks = [hook for repo in config["repos"] for hook in repo.get("hooks", []) if hook.get("id") == hook_id]
+    if len(hooks) != 1:
+        raise AssertionError(f"exactly one `{hook_id}` hook is expected, found {len(hooks)}")
+    return hooks[0]
+
+
+class StalePlatformCheckoutTests(unittest.TestCase):
+    """A rebase that moves the `platform` pin, then a push, through the real hooks.
+
+    `git rebase` and `git pull --rebase` leave a submodule's checkout where it
+    was unless `submodule.recurse` is set, so after a rebase onto a commit that
+    moves the pin the working tree differs from HEAD at `platform`. The
+    clippy gate then lints the whole workspace against the old sources and
+    records nothing; prek shows a passing hook's output only on failure, so
+    the gate's own lines say so to nobody. The repository's
+    `submodule-checkout-current` hook (verbose, so prek prints it on a pass)
+    says it, and names the command; the push still goes through.
+
+    No cargo is involved: the fixture's `.pre-commit-config.yaml` holds only
+    that hook, and the gate's plan is run directly.
+    """
+
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="clippy-push-gate-submodule-"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        home = self.tmp / "home"
+        home.mkdir()
+        global_config = self.tmp / "gitconfig"
+        # Submodules are cloned from local paths, which git refuses by default.
+        global_config.write_text('[protocol "file"]\n\tallow = always\n', encoding="utf-8")
+        env = scrubbed_git_env()
+        env.pop("GITHUB_ACTIONS", None)
+        env.update(
+            {
+                "HOME": str(home),
+                "XDG_CACHE_HOME": str(home / ".cache"),
+                "NO_COLOR": "1",
+                "GIT_CONFIG_GLOBAL": str(global_config),
+                "GIT_CONFIG_NOSYSTEM": "1",
+                "GIT_AUTHOR_NAME": "Fixture",
+                "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+                "GIT_COMMITTER_NAME": "Fixture",
+                "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+                "GIT_EDITOR": "true",
+            }
+        )
+        self.env = env
+        self.prek = _tool("prek")
+
+        # The platform repository and the superproject's remote.
+        self.platform_remote = self.tmp / "platform.git"
+        self.git(self.tmp, "init", "-q", "--bare", "-b", "main", str(self.platform_remote))
+        self.platform_dev = self.tmp / "platform-dev"
+        self.git(self.tmp, "clone", "-q", str(self.platform_remote), str(self.platform_dev))
+        self.write(self.platform_dev, "README", "platform one\n")
+        self.git(self.platform_dev, "add", "-A")
+        self.git(self.platform_dev, "commit", "-q", "-m", "platform one")
+        self.git(self.platform_dev, "push", "-q", "origin", "HEAD:refs/heads/main")
+
+        self.remote = self.tmp / "remote.git"
+        self.git(self.tmp, "init", "-q", "--bare", "-b", "agents", str(self.remote))
+        seed = self.tmp / "seed"
+        self.git(self.tmp, "init", "-q", "-b", "agents", str(seed))
+        # The repository's hook as it is configured. A checkout without it
+        # (the tests' red run) gets a hook that does nothing, so its pushes
+        # still go through and the missing warning is what fails.
+        config_text = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
+        if f"id: {STALE_HOOK_ID}\n" in config_text:
+            hooks = [repository_hook(config_text, STALE_HOOK_ID)]
+        else:
+            hooks = [{"id": "nothing", "name": "nothing", "entry": "true", "language": "system",
+                      "always_run": True, "pass_filenames": False, "stages": ["pre-push"]}]
+        self.write(seed, ".pre-commit-config.yaml", yaml.safe_dump({"repos": [{"repo": "local", "hooks": hooks}]}, sort_keys=False))
+        for relative in HOOK_SCRIPTS:
+            if (ROOT / relative).exists():
+                (seed / relative).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / relative, seed / relative)
+        self.write(seed, "notes.txt", "one\n")
+        self.git(seed, "submodule", "add", "-q", str(self.platform_remote), "platform")
+        self.git(seed, "add", "-A")
+        self.git(seed, "commit", "-q", "-m", "fixture")
+        self.git(seed, "push", "-q", "--no-verify", str(self.remote), "agents")
+
+        self.us = self.clone("us")
+        self.sh(self.us, self.prek, "install", "--hook-type", "pre-push")
+        self.other = self.clone("other")
+
+    # -- helpers -----------------------------------------------------------
+
+    @staticmethod
+    def write(repo: Path, relative: str, text: str) -> None:
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def sh(self, cwd: Path, *argv: str, check: bool = True, env: dict[str, str] | None = None):
+        result = subprocess.run(list(argv), cwd=cwd, env=env or self.env, capture_output=True, text=True, timeout=300)
+        if check and result.returncode != 0:
+            self.fail(f"{argv} failed ({result.returncode}):\n{result.stdout}\n{result.stderr}")
+        return result
+
+    def git(self, cwd: Path, *args: str, check: bool = True):
+        return self.sh(cwd, "git", *args, check=check)
+
+    def clone(self, name: str) -> Path:
+        path = self.tmp / name
+        self.git(self.tmp, "clone", "-q", "-b", "agents", str(self.remote), str(path))
+        self.git(path, "submodule", "update", "-q", "--init", "platform")
+        return path
+
+    def head(self, repo: Path) -> str:
+        return self.git(repo, "rev-parse", "HEAD").stdout.strip()
+
+    def other_moves_the_pin(self) -> str:
+        """Platform gets a new commit and another session pushes a pin to it; returns it."""
+
+        self.write(self.platform_dev, "README", "platform two\n")
+        self.git(self.platform_dev, "commit", "-q", "-am", "platform two")
+        self.git(self.platform_dev, "push", "-q", "origin", "HEAD:refs/heads/main")
+        new_pin = self.head(self.platform_dev)
+        platform = self.other / "platform"
+        self.git(platform, "fetch", "-q", "origin")
+        self.git(platform, "checkout", "-q", new_pin)
+        self.git(self.other, "add", "platform")
+        self.git(self.other, "commit", "-q", "-m", "move the platform pin")
+        self.git(self.other, "push", "-q", "--no-verify", "origin", "agents")
+        return new_pin
+
+    def our_change_rebased_onto_the_new_pin(self) -> tuple[str, str]:
+        """Our commit, then `git pull --rebase` onto the moved pin; returns (old, new) pins."""
+
+        old_pin = self.head(self.us / "platform")
+        new_pin = self.other_moves_the_pin()
+        self.write(self.us, "notes.txt", "ours\n")
+        self.git(self.us, "commit", "-q", "-am", "our change")
+        self.git(self.us, "pull", "-q", "--rebase", "origin", "agents")
+        return old_pin, new_pin
+
+    def push(self) -> tuple[int, str]:
+        result = self.sh(self.us, "git", "push", "origin", "HEAD:refs/heads/agents", check=False)
+        return result.returncode, result.stdout + result.stderr
+
+    def plan(self) -> subprocess.CompletedProcess[str]:
+        env = {**self.env, "PRE_COMMIT_FROM_REF": "origin/agents", "PRE_COMMIT_TO_REF": "HEAD"}
+        return self.sh(
+            self.us, sys.executable, "scripts/hooks/clippy-push-gate.py", "plan", "--", "workspace", env=env
+        )
+
+    # -- tests ---------------------------------------------------------------
+
+    def test_the_repository_runs_the_check_on_every_push_and_shows_its_output(self) -> None:
+        hook = repository_hook((ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8"), STALE_HOOK_ID)
+        self.assertIn("scripts/hooks/clippy-push-gate.py", hook["entry"])
+        self.assertEqual(hook.get("stages"), ["pre-push"])
+        self.assertTrue(hook.get("always_run"))
+        # prek prints a passing hook's output only when the hook is verbose.
+        self.assertTrue(hook.get("verbose"))
+
+    def test_control_a_rebase_leaves_platform_at_the_old_pin(self) -> None:
+        old_pin, new_pin = self.our_change_rebased_onto_the_new_pin()
+        self.assertNotEqual(old_pin, new_pin)
+        self.assertEqual(self.head(self.us / "platform"), old_pin)
+        self.assertEqual(self.git(self.us, "rev-parse", "HEAD:platform").stdout.strip(), new_pin)
+        self.assertEqual(self.git(self.us, "status", "--porcelain").stdout, " M platform\n")
+
+    def test_the_push_warns_visibly_and_still_goes_through(self) -> None:
+        old_pin, new_pin = self.our_change_rebased_onto_the_new_pin()
+        status, output = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertIn("WARNING", output)
+        self.assertIn(STALE_FIX, output)
+        self.assertIn(f"platform is checked out at {old_pin[:12]}", output)
+        self.assertIn(f"HEAD pins {new_pin[:12]}", output)
+        self.assertEqual(self.git(self.remote, "rev-parse", "agents").stdout.strip(), self.head(self.us))
+
+    def test_the_named_command_clears_the_warning(self) -> None:
+        self.our_change_rebased_onto_the_new_pin()
+        self.git(self.us, *STALE_FIX.split()[1:])
+        self.assertEqual(self.git(self.us, "status", "--porcelain").stdout, "")
+        status, output = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertNotIn(STALE_FIX, output)
+        self.assertNotIn("WARNING", output)
+
+    def opt_in(self, *, earlier_push_section: bool = False, cwd: Path | None = None) -> None:
+        """The opt-in docs/contributors/how-to-fix-pre-commit-issues.md gives, run as written.
+
+        The installer sets neither key (scripts/test_install_git_hooks.py,
+        `SubmoduleRecurseConfigTests`). With `earlier_push_section`, the
+        repository's `.git/config` already has a `[push]` section, where a
+        plain `git config push.recurseSubmodules no` would land: ahead of the
+        new `[submodule]` section, so git would read submodule.recurse last.
+        It runs under `sh -eu`, as a script that copies it would: a step that
+        stops it after `submodule.recurse` leaves every push pushing
+        `platform`. ``cwd`` is where it runs (the checkout by default).
+        """
+
+        if earlier_push_section:
+            self.git(self.us, "config", "--local", "push.followTags", "false")
+        self.sh(cwd or self.us, "sh", "-euc", documented_opt_in())
+        # git reads both keys, and the later one decides the push.
+        order = self.git(self.us, "config", "--get-regexp", r"^(submodule\.recurse|push\.recursesubmodules)$").stdout
+        self.assertEqual(order.splitlines()[-1:], ["push.recursesubmodules no"], order)
+
+    def pushes_an_unpushed_platform_pin(self) -> tuple[int, str, bool]:
+        """Pin a platform commit its remote lacks and push; returns (status, output, platform remote moved)."""
+
+        platform = self.us / "platform"
+        self.git(platform, "commit", "-q", "--allow-empty", "-m", "not for the platform remote")
+        self.git(self.us, "add", "platform")
+        self.git(self.us, "commit", "-q", "-m", "pin an unpushed platform commit")
+        before = self.git(self.platform_remote, "for-each-ref").stdout
+        status, output = self.push()
+        return status, output, self.git(self.platform_remote, "for-each-ref").stdout != before
+
+    def test_with_the_opt_in_the_rebase_moves_platform_and_nothing_warns(self) -> None:
+        self.opt_in()
+        _, new_pin = self.our_change_rebased_onto_the_new_pin()
+        self.assertEqual(self.head(self.us / "platform"), new_pin)
+        self.assertEqual(self.git(self.us, "status", "--porcelain").stdout, "")
+        status, output = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertNotIn("WARNING", output)
+
+    def test_with_the_opt_in_a_push_does_not_push_platform(self) -> None:
+        # submodule.recurse alone makes `git push` push the commits the pin
+        # needs, from platform's detached HEAD to its remote's branch.
+        self.opt_in()
+        status, output, moved = self.pushes_an_unpushed_platform_pin()
+        self.assertEqual(status, 0, output)
+        self.assertNotIn("Pushing submodule", output)
+        self.assertFalse(moved, output)
+
+    def test_with_the_opt_in_and_an_earlier_push_section_a_push_does_not_push_platform(self) -> None:
+        self.opt_in(earlier_push_section=True)
+        status, output, moved = self.pushes_an_unpushed_platform_pin()
+        self.assertEqual(status, 0, output)
+        self.assertNotIn("Pushing submodule", output)
+        self.assertFalse(moved, output)
+
+    def test_the_opt_in_from_a_linked_worktree_subdirectory_keeps_the_push(self) -> None:
+        # The repository's local configuration is the one its linked
+        # worktrees share; the opt-in has to write that one from anywhere.
+        worktree = self.tmp / "linked"
+        self.git(self.us, "worktree", "add", "-q", "-b", "linked", str(worktree))
+        (worktree / "sub").mkdir()
+        self.opt_in(earlier_push_section=True, cwd=worktree / "sub")
+        self.assertEqual(self.git(self.us, "config", "--local", "--get", "submodule.recurse").stdout.strip(), "true")
+        status, output, moved = self.pushes_an_unpushed_platform_pin()
+        self.assertEqual(status, 0, output)
+        self.assertNotIn("Pushing submodule", output)
+        self.assertFalse(moved, output)
+
+    def test_control_two_plain_settings_after_a_push_section_recurse_the_push(self) -> None:
+        # Why the documented opt-in does not simply run `git config` twice:
+        # push.recurseSubmodules goes into the existing [push] section, the new
+        # [submodule] section follows it, and git reads submodule.recurse last.
+        # Setting push.recurseSubmodules=no ahead of a later opt-in, as an
+        # installer could, ends the same way.
+        self.git(self.us, "config", "--local", "push.followTags", "false")
+        self.git(self.us, "config", "--local", "push.recurseSubmodules", "no")
+        self.git(self.us, "config", "--local", "submodule.recurse", "true")
+        status, output, moved = self.pushes_an_unpushed_platform_pin()
+        self.assertTrue(status != 0 or moved or "Pushing submodule" in output, output)
+        self.assertIn("platform", output)
+
+    def test_an_uninitialised_submodule_is_not_reported_as_stale(self) -> None:
+        # A fresh clone that never ran `git submodule update --init` has an
+        # empty `platform` directory: absent, not at the wrong commit, and
+        # nothing the push lints reads from it.
+        fresh = self.tmp / "fresh"
+        self.git(self.tmp, "clone", "-q", "-b", "agents", str(self.remote), str(fresh))
+        self.sh(fresh, self.prek, "install", "--hook-type", "pre-push")
+        self.other_moves_the_pin()
+        self.write(fresh, "notes.txt", "fresh\n")
+        self.git(fresh, "commit", "-q", "-am", "a change from a fresh clone")
+        self.git(fresh, "pull", "-q", "--rebase", "origin", "agents")
+        self.assertEqual(list((fresh / "platform").iterdir()), [])
+        result = self.sh(fresh, "git", "push", "origin", "HEAD:refs/heads/agents", check=False)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn("Passed", output)
+        self.assertNotIn("WARNING", output)
+        self.assertNotIn(STALE_FIX, output)
+
+    def test_a_repository_without_submodules_or_commits_gets_no_warning(self) -> None:
+        bare = self.tmp / "plain"
+        self.git(self.tmp, "init", "-q", "-b", "agents", str(bare))
+        for relative in HOOK_SCRIPTS:
+            (bare / relative).parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(ROOT / relative, bare / relative)
+        check = [sys.executable, "scripts/hooks/clippy-push-gate.py", "warn-stale-submodules"]
+        # An unborn HEAD, then a commit with no gitlink and no .gitmodules.
+        for _ in range(2):
+            result = self.sh(bare, *check)
+            self.assertEqual((result.stdout, result.stderr), ("", ""))
+            self.git(bare, "add", "-A")
+            self.git(bare, "commit", "-q", "--allow-empty", "-m", "no submodules")
+
+    def test_an_ordinary_edit_is_not_reported_as_a_stale_submodule(self) -> None:
+        self.write(self.us, "notes.txt", "committed\n")
+        self.git(self.us, "commit", "-q", "-am", "our change")
+        self.write(self.us, "notes.txt", "edited, not committed\n")
+        status, output = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertNotIn("WARNING", output)
+        self.assertNotIn(STALE_FIX, output)
+
+    def test_the_gate_names_the_stale_submodule_and_keeps_its_plan(self) -> None:
+        old_pin, new_pin = self.our_change_rebased_onto_the_new_pin()
+        result = self.plan()
+        # The plan is what it was: the whole workspace, not recorded.
+        self.assertEqual(result.stdout.strip(), "- --workspace", result.stderr)
+        self.assertIn(f"platform is checked out at {old_pin[:12]}", result.stderr)
+        self.assertIn(STALE_FIX, result.stderr)
+        self.assertIn("the working tree differs from HEAD -> whole workspace, not recorded", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

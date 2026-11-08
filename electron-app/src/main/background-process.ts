@@ -17,12 +17,19 @@
  * (specs/Agent-Harbor-GUI.md § "Background Process Problems"; the record, the
  * notification and the status dialog are in `background-process-status.ts`).
  * It never restarts the process: each app launch makes one attempt.
+ *
+ * A packaged AppImage runs from a temporary mount that is gone once the app
+ * quits, so on the runtime's mount it registers and starts the image itself,
+ * `$APPIMAGE --background-process`, which the image's dispatcher
+ * (build-resources/linux-dispatcher.sh) sends to the bundled `ah-background`
+ * without Electron (specs/Agent-Harbor-GUI.md § "Background Process Login
+ * Start From an AppImage").
  */
 
 import { app } from 'electron';
 import { execFile, spawn, type ChildProcess, type StdioOptions } from 'child_process';
 import { accessSync, closeSync, constants, existsSync } from 'fs';
-import { delimiter, dirname, isAbsolute, join } from 'path';
+import { basename, delimiter, dirname, isAbsolute, join } from 'path';
 import {
   createBackgroundProcessStatus,
   openBackgroundProcessLog,
@@ -143,6 +150,39 @@ export function getBackgroundProcessBinaryPath(
   return installedLinuxBackground(layout.platform, ahBinary);
 }
 
+/** The argument the AppImage dispatcher sends to `ah-background`. */
+export const APPIMAGE_BACKGROUND_PROCESS_ARG = '--background-process';
+
+/**
+ * The AppImage whose `--background-process` start this app registers and
+ * spawns, or `null` to register and spawn the launcher itself
+ * (specs/Agent-Harbor-GUI.md § "Background Process Login Start From an
+ * AppImage", rules 1 to 3).
+ *
+ * Only a packaged Linux app with `APPIMAGE` set, whose `APPDIR` is one the
+ * image's own runtime made: its FUSE mount, `/tmp/.mount_<name><random>`, or
+ * the directory `APPIMAGE_EXTRACT_AND_RUN` extracts into,
+ * `$TMPDIR/appimage_extracted_<md5>` (AppImageKit `runtime.c`). Anything else
+ * keeps the launcher: a .deb or .rpm has no `APPIMAGE`, and NixOS's
+ * `appimage-run` extracts into `$XDG_CACHE_HOME/appimage-run/<sha256>/`,
+ * which persists, while `$APPIMAGE` may not be executable there (rule 2).
+ */
+export function appImageBackgroundTarget(
+  layout: BackgroundProcessLayout,
+  environment: NodeJS.ProcessEnv,
+): string | null {
+  if (!layout.isPackaged || layout.platform !== 'linux') return null;
+  const image = environment['APPIMAGE'];
+  const appDir = environment['APPDIR'];
+  if (!image || !isAbsolute(image) || !appDir) return null;
+  const name = basename(appDir);
+  if (name.startsWith('.mount_')) return image;
+  if (environment['APPIMAGE_EXTRACT_AND_RUN'] && name.startsWith('appimage_extracted_')) {
+    return image;
+  }
+  return null;
+}
+
 export interface EnsureBackgroundProcessOptions {
   /** The `ah` CLI Tier 1 hands voice prompts and daemon spawns to. */
   ahBinary: string;
@@ -160,8 +200,13 @@ export interface EnsureBackgroundProcessOptions {
   registerAutostart: boolean;
   /** Overrides the resolved binary (`null`: none was found). */
   binaryPath?: string | null;
-  /** Where to resolve the binary when `binaryPath` is not given. */
+  /**
+   * Where to resolve the binary when `binaryPath` is not given, and whether
+   * this is a packaged Linux app (see `appImageBackgroundTarget`).
+   */
   layout?: BackgroundProcessLayout;
+  /** This process's environment; tests pass the AppImage runtime's. */
+  environment?: NodeJS.ProcessEnv;
   /**
    * Where problems are reported (packaged apps only). Without it the app
    * keeps the development behaviour: a console warning, and the child's
@@ -185,9 +230,11 @@ export interface EnsureBackgroundProcessOptions {
 export function ensureBackgroundProcessRunning(options: EnsureBackgroundProcessOptions): void {
   const logger = options.logger ?? console;
   const status = options.status ?? null;
+  const layout = options.layout ?? currentBackgroundProcessLayout();
+  const environment = options.environment ?? process.env;
   const binary =
     options.binaryPath === undefined
-      ? getBackgroundProcessBinaryPath(options.layout, options.ahBinary)
+      ? getBackgroundProcessBinaryPath(layout, options.ahBinary)
       : options.binaryPath;
   if (!binary || !existsSync(binary)) {
     logger.warn(
@@ -198,14 +245,25 @@ export function ensureBackgroundProcessRunning(options: EnsureBackgroundProcessO
     if (status && binary) status.recordProblem({ state: 'missing', expectedPath: binary });
     return;
   }
-  const env: NodeJS.ProcessEnv = { ...process.env, AH_BACKGROUND_AH_BIN: options.ahBinary };
+  const env: NodeJS.ProcessEnv = { ...environment, AH_BACKGROUND_AH_BIN: options.ahBinary };
   if (options.appBinary) env['AH_BACKGROUND_APP_BIN'] = options.appBinary;
+  // The launcher in this app's directory still exists, so it is the one that
+  // registers; what it registers, and what is started, is the image when the
+  // directory is the image runtime's (`binary` is checked above either way: a
+  // dispatcher could not start a launcher that is missing from the image).
+  const image = appImageBackgroundTarget(layout, environment);
+  const program = image ?? binary;
+  const programArgs = image ? [APPIMAGE_BACKGROUND_PROCESS_ARG] : [];
+  // AppImageLauncher would otherwise ask again whether to integrate the image
+  // the user is running (fact A13); the dispatcher unsets it before Tier 1
+  // starts, so the app Tier 1 opens does not inherit it.
+  const spawnEnv: NodeJS.ProcessEnv = image ? { ...env, APPIMAGELAUNCHER_DISABLE: '1' } : env;
 
   if (options.registerAutostart) {
     // Idempotent: reports "unchanged" when the login item already points here.
     (options.execFileImpl ?? execFile)(
       binary,
-      ['install', '--binary', binary],
+      image ? ['install', '--appimage', image] : ['install', '--binary', binary],
       { env },
       (error, stdout, stderr) => {
         if (error) {
@@ -236,7 +294,11 @@ export function ensureBackgroundProcessRunning(options: EnsureBackgroundProcessO
 
   let child: ChildProcess;
   try {
-    child = (options.spawnImpl ?? spawn)(binary, [], { detached: true, stdio, env });
+    child = (options.spawnImpl ?? spawn)(program, programArgs, {
+      detached: true,
+      stdio,
+      env: spawnEnv,
+    });
   } catch (error) {
     // Most spawn failures arrive as an `error` event; the few Node throws
     // synchronously (bad arguments, no descriptors left) must not take the
@@ -245,7 +307,7 @@ export function ensureBackgroundProcessRunning(options: EnsureBackgroundProcessO
     const errno = error as NodeJS.ErrnoException;
     status?.recordProblem({
       state: 'failed-to-start',
-      expectedPath: binary,
+      expectedPath: program,
       spawnError: { code: errno.code ?? 'UNKNOWN', message: errno.message ?? String(error) },
       output,
     });
@@ -256,7 +318,7 @@ export function ensureBackgroundProcessRunning(options: EnsureBackgroundProcessO
   }
   if (status && output) {
     watchChild(child, {
-      binary,
+      binary: program,
       status,
       output,
       startupWindowMs: options.startupWindowMs ?? BACKGROUND_PROCESS_STARTUP_WINDOW_MS,
@@ -340,7 +402,13 @@ function watchChild(
 export interface StartBackgroundProcessOptions
   extends Pick<
     EnsureBackgroundProcessOptions,
-    'ahBinary' | 'appBinary' | 'startupWindowMs' | 'spawnImpl' | 'execFileImpl' | 'logger'
+    | 'ahBinary'
+    | 'appBinary'
+    | 'environment'
+    | 'startupWindowMs'
+    | 'spawnImpl'
+    | 'execFileImpl'
+    | 'logger'
   > {
   layout?: BackgroundProcessLayout;
   /** Defaults to `app.getPath('userData')`. */
@@ -372,6 +440,7 @@ export function startBackgroundProcess(
     appBinary: options.appBinary,
     registerAutostart: layout.isPackaged,
     layout,
+    environment: options.environment,
     status,
     startupWindowMs: options.startupWindowMs,
     spawnImpl: options.spawnImpl,

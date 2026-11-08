@@ -21,6 +21,10 @@ the dev shell it runs prek directly, as before. The first commit or push from
 outside the shell pays for evaluating it (`nix develop`), and its banner is
 printed with the hook output.
 
+The installer does not set `submodule.recurse` or `push.recurseSubmodules`.
+`submodule.recurse=true` is an opt-in, described with its costs under
+"Pre-push: a submodule left at the old pin" below.
+
 If the dev shell cannot be entered, the hook fails with
 `could not enter the Agent Harbor dev shell` and the status of
 `scripts/nix-env.sh`; fix `nix develop` in that checkout, or commit from inside
@@ -312,6 +316,72 @@ error line instead, as
 `clippy-push-gate: cargo metadata failed: error: ...`. The pre-commit
 `clippy` hook prints the same line (prefixed `clippy-scope:`) under cargo's
 full error.
+
+### Pre-push: a submodule left at the old pin
+
+`git rebase` and `git pull --rebase` move a submodule's gitlink but not its
+checkout unless `submodule.recurse` is set (an opt-in, below). A
+rebase onto a commit that moves the `platform` pin then leaves `git status`
+showing `platform` as modified, and the pre-push hook lints the whole workspace against
+the old platform sources and records nothing (rule 3 below). prek prints a
+passing hook's output only on failure, so the `submodule-checkout-current`
+pre-push hook (`verbose`, run before `clippy-workspace`) prints the warning on
+every such push, and the push goes on:
+
+```text
+clippy-push-gate: WARNING: the push is not linted against the submodules it pins
+clippy-push-gate: platform is checked out at 0123456789ab, but HEAD pins ba9876543210
+clippy-push-gate: a rebase or pull moves a submodule's pin but not its checkout unless submodule.recurse is set; ...
+clippy-push-gate: to check out what HEAD pins: git submodule update --init platform
+```
+
+Run the command it names and push again. The clippy hook's own output names
+the submodule the same way when a push fails. `scripts/test_clippy_push_gate.py`
+(`StalePlatformCheckoutTests`) moves the pin on a local remote, rebases onto it
+and pushes through the real hook.
+
+#### Opting in to `submodule.recurse`
+
+`submodule.recurse=true` makes `git rebase`, `git pull`, `checkout` and
+`switch` move the `platform` checkout along with its pin, so the warning above
+does not come up. It is not set for you, because of what else it does:
+
+- `git reset --hard`, `git checkout -- .` and `git restore .` also reset
+  `platform`'s working tree, discarding uncommitted edits to its tracked files
+  (untracked files stay);
+- `git fetch` also fetches in `platform`, and `git grep` searches it;
+- `git push` also pushes the `platform` commits the pin needs, from its
+  detached HEAD, unless `push.recurseSubmodules=no` is read after it.
+
+git reads both keys and the later one decides the push, and `git config`
+appends a new key to the last existing section of its name, so two plain `git
+config` commands give the wrong order whenever `.git/config` already has a
+`[push]` section; setting `push.recurseSubmodules=no` first does not keep a
+later local `submodule.recurse` from deciding the push either. These commands,
+run anywhere in the checkout or in one of its linked worktrees, write
+`push.recurseSubmodules` last in every case (in the repository's local
+configuration, which its linked worktrees share). They need git 2.31 or later
+(`--path-format`), and they hold under `set -e`: `--unset-all` exits 5 when
+the key is not set, which the `|| true` absorbs, and the `printf` must not be
+skipped, or every push pushes `platform`.
+
+```sh
+git config --local submodule.recurse true
+git config --local --unset-all push.recurseSubmodules || true
+printf '[push]\n\trecurseSubmodules = no\n' >>"$(git rev-parse --path-format=absolute --git-common-dir)/config"
+```
+
+<!-- cspell:ignore recursesubmodules -->
+
+Check the order: the last line of
+`git config --get-regexp '^(submodule\.recurse|push\.recursesubmodules)$'`
+must be `push.recursesubmodules no`. To opt out again, unset both:
+`git config --local --unset-all submodule.recurse` and
+`git config --local --unset-all push.recurseSubmodules`.
+`StalePlatformCheckoutTests` runs the block above as written with `sh -eu`,
+including in a repository with an earlier `[push]` section and from a linked
+worktree's subdirectory, and checks that a push then does not push
+`platform`.
 
 ### Pre-push: a retry reuses the pass it lost the race with
 

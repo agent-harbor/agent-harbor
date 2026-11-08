@@ -246,3 +246,114 @@
   hard limit capped by the platform ceiling, and that the daemon log has the
   =raised the daemon's open-file soft limit= line with both values. The macOS
   ceiling (10240) is not verified on hardware: m1 refused this checkout's key.
+
+* Outcome of the hand-off (2026-11-08, second pass)
+
+  Route decision: forward viewer writes over the daemon's existing control socket,
+  with a direct-write fallback for an old or absent daemon, and the daemon
+  tolerating old viewers' direct writes. Chosen by the manager agent
+  =agent-upgrades=; the spec section records it as not yet approved by a named
+  person. Spec amended: =specs/Agent-Notification-Channel.md= § "Opening the queue
+  does not take the daemon's write lock" (the bounded-writes bullet) and § "The
+  daemon is the single writer" (route, trust boundary, Windows exemption, the
+  daemon's write budget, the Unavailable fallback).
+
+** Part 2, launch waits: met, with the residuals below
+
+  - =ah_local_db::Database::open_with_migration_lock_wait(AtMost(bound))= now
+    bounds the pool's =busy_timeout=, not only the open
+    (=crates/ah-local-db/tests/bounded_open_bounds_writes.rs=; fails with the bound
+    removed).
+  - =RunSessions= writes are bounded and named on the terminal and in the log
+    (=run_sessions.rs=): after one lock timeout the writes that are not a run's end
+    are skipped for 30 s; the terminal status write is tried three times;
+    =with_database_path= (used to settle an unrecorded launch's row) is bounded.
+  - The launch's waits to start or join the daemon are capped at 30 s and named
+    (=within_launch_daemon_wait=, =detach.rs=, =session_priority.rs=).
+  - Scenario test =crates/ah-cli/tests/launch_with_busy_database_writers.rs=: four
+    processes take turns holding the daemon database's write lock for 15 s; the
+    launch starts its agent in about 8 s and names =daemon.sqlite= on stderr. With
+    the write bound reverted the agent did not start inside 60 s.
+
+** Part 1, viewers stop writing: the notification channel moved; the rest did not
+
+  Moved behind the daemon (=ControlRequest::QueueWrite=, =queue_forward.rs=):
+  =AgentEventQueue= append, supersede, retract (so every =ProgressChannel= producer:
+  =session.*=, the anti-halting =stall.*= events, =safety.prompt.parked=,
+  =workflow.milestone_landed=, =issue.confirmed=, proxy-silence incidents), the
+  workspace-feed mirror of =session.*=, the readers' cursor writes (drain, claim,
+  advance) for the drain endpoint, the TUI injector and the LLM proxy, and the
+  monitor's presence (heartbeat, record-delivery, withdraw).
+
+  Tests: =ah-notification-routing/tests/queue_forward.rs=, =queue_forward_cursors.rs=
+  (viewer pool is read-only, so a pass proves the viewer wrote nothing);
+  =ah-cli/tests/daemon_single_writer.rs= (real daemon: publish through it, an old
+  viewer's direct writes tolerated, a held lock named inside the deadline, no
+  daemon means a direct write, a timed-out drain consumes nothing);
+  =ah-server/tests/control_plane_steering_gate.rs= (a sandboxed peer cannot write a
+  queue).
+
+  *Not moved (each needs a route and a decision):*
+  - run and session rows: =run_sessions.rs=, =review/run.rs=, =detach.rs=,
+    =session_priority.rs=, =agent/start.rs= (bounded and named, still written by
+    the launching process);
+  - session, cost, report and history writes: =session_cost.rs=, =session_report.rs=,
+    =agent/session_affinity.rs=, =agent/prompt_assembly.rs=, =workspace_db_layer.rs=,
+    =workspace_enrollment.rs=, =workspace_migrate.rs=, =sub_session_reporting.rs=,
+    =branch_context.rs=, =sandbox_jobs.rs=;
+  - account limits: =credentials/usage_refresh.rs=, =agent/limit_rollover.rs=,
+    =daemon/account_limits_*.rs=;
+  - other: =agent/launch_wait=, =server/enrollment_pool.rs=, =supervisor_notify.rs=,
+    =agent_session_safety_prompt.rs=, =ah-fs-snapshots/src/cleanup.rs= (store open).
+  - Every =NotificationStore::open_at_url= still yields a writable pool; only calls
+    routed through a forwarder are forwarded.
+
+** Part 3, descriptor limit: met
+
+  =crates/ah-cli/tests/daemon_low_open_file_limit.rs= starts the real daemon under
+  =ulimit -S -n 256=, checks =/proc/<pid>/limits= (soft raised to the hard limit
+  capped at 2^20), the log line with =soft_before=256=, 300 concurrent control
+  connections (more than 256 descriptors), and a forwarded queue write under that
+  load. Weaker than the incident: the load is idle sockets plus one write, not the
+  SQLite handle mix; the macOS ceiling and a rejected =setrlimit= are not tested.
+
+** Residuals found by adversarial review (this pass)
+
+  - The daemon's 4 s write budget is shorter than the viewer's 5 s deadline, so a
+    lost drain/claim reply moves no cursor except when the two cross at the
+    boundary. A protocol-level answer (an idempotency token for drain and claim)
+    is not designed.
+  - The forwarder dial (=ah_ipc::connect=) is outside the deadline.
+  - A hanging old daemon (accepts, never answers) costs each monitor heartbeat
+    5 s and never gets a heartbeat through; presence then lapses after 30 s.
+  - A sandboxed caller that heartbeats pays a refused round trip plus an
+    =ah_audit= warning each time; whether the monitor runs sandboxed was not
+    determined.
+  - Frame length is read as a =u32= and allocated before the steering gate runs
+    (pre-existing); nothing caps the new payload's strings or vectors, and
+    =max_events= is honoured as sent.
+  - The forwarder trusts the pid file's control socket path.
+  - Windows is fail-open for sandbox attestation; the pipe ACL is the boundary.
+  - The daemon's admission budget for =state.db= is sized from a pool of ten while
+    its pools use four (=daemon/runtime.rs=, =ConnectionBudget=); the account-limits
+    workers still use the default pool.
+  - Launch waits not yet bounded or named: =agent/prompt_assembly.rs= (default
+    open), =workspace_db_layer.rs= (every command's config load),
+    =agent/workspace.rs= and =agent/branch.rs= (default opens), the terminal
+    write's follow-ups (=record_badge_attribution=, =reconcile_parent_task=)
+    after a lock timeout, and the pool's 30 s connection-acquire timeout.
+  - A skipped registration returns as success: =warn_if_name_unrecorded= is not
+    called, and the =tasks.create= row stays orphaned.
+  - Tests: the forwarder wiring in =notification_drain.rs=, the TUI injector, the
+    proxy and =monitor.rs= is not covered by a test that fails if
+    =.with_forwarder(...)= is removed (the monitor tests pass a dummy database
+    path); =MirrorToFeed= is not tested over a real socket.
+  - =just lint-rust= could not run in this session's =just= shell
+    (=cargo-clippy is not on PATH=); clippy ran with =nix develop= over the seven
+    changed packages and was clean after three fixes.
+
+** Status
+
+  Left open: part 1 is partial (the notification channel moved, the groups above
+  did not) and the launch residuals above stand. Closing needs the manager's call
+  on whether the listed unmoved writers are a separate issue.

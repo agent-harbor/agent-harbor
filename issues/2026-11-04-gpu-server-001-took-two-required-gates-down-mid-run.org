@@ -699,8 +699,11 @@
   | 42443142995| 6.1 min   | FAIL                                           | FAIL                                  |
   | 897c19db38 | *0.1 min* | *PASS*                                         | FAIL                                  |
 
-  =electron_stager_survives_collection= has now failed twice out of twice, and
-  the second time the whole step took *six seconds*:
+  =electron_stager_survives_collection= has now failed *three times out of
+  three* -- run f87f021eed repeated it at 6.5 minutes with the same
+  =Missing executable /nix/store/...-ah-portable/bin/ah=, while its sibling
+  =unrooted_path_is_deleted_rooted_path_is_kept= passed again -- and the second
+  time the whole step took *six seconds*:
 
   #+begin_example
   AssertionError: ['bash', 'scripts/stage-electron-linux-portable-cli.sh'] exited 1, expected 0
@@ -741,3 +744,123 @@
    deterministic and proved intermittent. A first failure gives you the
    mechanism; only a second tells you which kind of thing you have, and this
    ledger should be read with that in mind.
+
+* A pattern: build-time archive downloads are this campaign's commonest gate failure
+
+  Three different required checks, three different archives, three runs:
+
+  | check                              | archive it could not fetch                            | symptom      |
+  |------------------------------------+-------------------------------------------------------+--------------|
+  | =Rust tests \vert windows-x64= dev env | =gcc-winlibs@16.1.0= from a GitHub release page        | HTTP *504*   |
+  | =Deploy Docs/WebUI/Website=        | =codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz= | HTTP *504*, all mirrors |
+  | =webui=                            | the =runquota= flake input archive                     | stalled, <1 B/s |
+  | =Deploy WebUI=                     | the same =runquota= archive, same run                  | stalled, <1 B/s |
+
+  The third is run f87f021eed's, where =webui= had been green on the two trees
+  before it:
+
+  #+begin_example
+  unpacking 'github:metacraft-labs/runquota/bf799831...' into the Git cache...
+  warning: unable to download '.../runquota/archive/bf799831....tar.gz'   (x4)
+  error: ... while updating the flake input 'nixos-modules/reprobuild/runquota-src'
+  error: Failed to open archive (Source threw exception: unable to download ...)
+  #+end_example
+
+  None of the three is about this repository's code. All three are
+  *fixed-output derivations and install steps fetching third-party archives at
+  build time, on every run, with nothing persisting between runs*. Each run is
+  therefore a fresh opportunity for somebody else's CDN, release page or git
+  host to fail a required check, and across this campaign that has happened
+  more often than any defect in the tree.
+
+** Why this belongs in a ledger rather than in three issue files
+
+   Counted individually they look like bad luck. Counted together they are the
+   largest single cause of required-check failure recorded here -- larger than
+   the contended-host timeouts, larger than the wall-clock assertions, larger
+   than every genuine defect this campaign fixed. That is the fact worth
+   acting on, and it is invisible unless the three are put side by side.
+
+** What would actually reduce it
+
+   Not retries: every one of these already retried (four attempts each for the
+   gcc archive and the runquota input, and curl's own retry loop for the codex
+   tarball) and still failed. The fetches need to stop happening per run:
+
+   - the =repro= tool store cached, which
+     [[file:2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org]]
+     argues for on its own merits and which removes the gcc archive;
+   - the Nix store and flake-input cache warm from the Attic substituter rather
+     than from upstream git hosts, which removes the runquota fetch;
+   - the devshell's FOD inputs mirrored into Attic, which removes the codex
+     tarball.
+
+   All three are the same remedy in different clothes: fetch once into
+   infrastructure this fleet controls, then never again from the internet on a
+   gate's critical path.
+
+** The runquota instance is a stall, not an HTTP error, and it took two checks
+
+   Run f87f021eed lost *both* =webui= and =Deploy WebUI= in =Setup Nix=, each
+   after five attempts at the same archive:
+
+   #+begin_example
+   unable to download 'https://github.com/metacraft-labs/runquota/archive/bf799831....tar.gz':
+     Timeout was reached (28) Operation too slow. Less than 1 bytes/sec
+     transferred the last 30 seconds; retrying ... (attempt 1/5 .. 4/5)
+   #+end_example
+
+   =metacraft-labs/runquota= is *public* (=gh api /repos/metacraft-labs/runquota=
+   reports =visibility=public=), so this is neither a credential nor a 404. It
+   is a connection that moved under one byte per second for thirty seconds,
+   five times over.
+
+   That makes three instances with three different signatures -- an HTTP 504, a
+   504 from every mirror, and a sub-1-B/s stall -- and one cause. The remedy
+   does not change with the signature, which is rather the point: no retry
+   policy survives a link that delivers nothing, and all three fetches are
+   avoidable.
+
+** It also cost this campaign its only test of a fix
+
+   =Deploy WebUI= on this tree was the first run carrying
+   =ELECTRON_SKIP_BINARY_DOWNLOAD=1= for the deploy install
+   ([[file:2026-11-08-three-required-deploys-pass-only-on-a-warm-yarn-cache.org]]),
+   and it died in =Setup Nix= two steps before =Install JS deps=. So that fix
+   remains *unverified in CI*: the reasoning for it is unchanged and the
+   evidence for it (three cold attempts, one unqualified =YN0009=) still
+   stands, but nobody has yet seen it work. The next deploy run on a cold cache
+   is still the test.
+
+** The stall's full cost on run f87f021eed, which is the argument in one run
+
+   One archive that would not transfer took, in a single run:
+
+   | check                        | where it died        | what it would have told us |
+   |------------------------------+----------------------+----------------------------|
+   | =Deploy Docs site=           | =Setup Nix=          | (recovered by re-run: *success*) |
+   | =Deploy Website=             | =Setup Nix=          | (recovered: *success*)     |
+   | =Deploy WebUI=               | =Setup Nix=          | (recovered: *success*)     |
+   | =webui=                      | =Setup Nix=          | nothing yet                |
+   | =Rust tests \vert aarch64-darwin= | =Setup Nix=     | whether three darwin fixes and the lima rewrite work |
+   | =Rust tests \vert x86_64-linux=   | =Setup Nix=     | whether the FSS-AREQ-WARM5 alignment works |
+   | =Commercial platform Postgres tests= | =Setup Nix=  | its ninth consecutive pass |
+
+   Both Rust legs list =Setup Nix= as their first failed step with seven
+   =runquota= mentions each, and then every later step fails for want of a
+   devshell -- =Install Node.js dependencies=, =Build sandbox helper binary=,
+   =Clean CI skipped tests directory=, =Run library-unit tests=. None of those
+   is a real failure; they are one failure reported seven times.
+
+   So this run cost the campaign the test of five fixes, and the three deploys
+   were only recovered because a re-run happened to find a working link. That
+   is the whole case for not fetching on a gate's critical path, measured in a
+   single run rather than argued.
+
+** A note on reading these jobs
+
+   A leg that lists six failed steps has not failed six ways. =Setup Nix=
+   failing means no devshell, and every step after it fails identically for
+   that reason. The first failed step is the only one worth reading, and the
+   size of the log is the quickest tell: this darwin leg's log is 75 KB where a
+   leg that reaches its tests produces 2.5 MB.

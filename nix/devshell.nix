@@ -841,8 +841,14 @@
         # The CI test is GITHUB_ACTIONS, not CI: a package setup hook in this
         # shell (hypothesis's) exports CI=1 into every dev shell, so `CI` is
         # set here on every host and a CI-gated sweep would never run.
+        # The same gate prunes this shell's own target dir inside: LRU Cargo
+        # units down to a per-profile cap, never one used within the hour, by
+        # a running suite, or held (§ 7; detached, at most hourly, logs to
+        # <target>/.unit-prune/prune.log). scripts/run-test-suite.sh runs it
+        # around every suite as well.
         if [[ -z "''${GITHUB_ACTIONS:-}" && "''${AH_CARGO_TARGET_LRU:-1}" != 0 ]]; then
           "$_ah_repo_root/scripts/sweep-cargo-target-lru.sh" --background --keep="$CARGO_TARGET_DIR" >/dev/null 2>&1 || true
+          "$_ah_repo_root/scripts/prune-cargo-target-units.sh" --background --target="$CARGO_TARGET_DIR" >/dev/null 2>&1 || true
         fi
 
         # A caller may deliberately point several worktrees at one target

@@ -42,11 +42,13 @@ use std::sync::Arc;
 use ah_core::control_plane_wire::{
     AttachSessionTerminalRequest, CleanupArenaWorkspaceRequest, CleanupWorkspaceRequest,
     ClearTaskRequest, ControlRequest, ControlResponse, OpenSessionSocketTunnelRequest,
-    PrepareSessionRequest, RegisterExternalSessionRequest, SendPromptRequest,
-    SendSessionPromptRequest, StopSessionRequest, StopTaskRequest,
+    PrepareSessionRequest, QueueWriteWireRequest, RegisterExternalSessionRequest,
+    SendPromptRequest, SendSessionPromptRequest, StopSessionRequest, StopTaskRequest,
 };
 use ah_core::task_manager::TaskStopResult;
-use ah_server::rpc::server::{ControlPeer, SessionSocketResolver, serve_daemon_control_socket};
+use ah_server::rpc::server::{
+    ControlPeer, QueueWriter, SessionSocketResolver, serve_daemon_control_socket,
+};
 use ah_server::test_support::NullTaskManager;
 
 /// Serve one connection per accepted client on `socket`, with the peer the
@@ -59,6 +61,16 @@ use ah_server::test_support::NullTaskManager;
 /// tunnel request fails anyway, and a test that passed `None` would pass
 /// with the gate removed.
 async fn serve(socket: PathBuf, resolver: Option<SessionSocketResolver>) {
+    serve_with(socket, resolver, None).await;
+}
+
+/// [`serve`], with the queue writer the production daemon wires in for a
+/// viewer's `QueueWrite` (daemon-as-single-writer).
+async fn serve_with(
+    socket: PathBuf,
+    resolver: Option<SessionSocketResolver>,
+    queue_writer: Option<QueueWriter>,
+) {
     let listener = tokio::net::UnixListener::bind(&socket).expect("bind the control socket");
     loop {
         let Ok((stream, _)) = listener.accept().await else {
@@ -66,6 +78,7 @@ async fn serve(socket: PathBuf, resolver: Option<SessionSocketResolver>) {
         };
         let peer = ah_ipc::PeerProcess::of_unix_stream(&stream);
         let resolver = resolver.clone();
+        let queue_writer = queue_writer.clone();
         tokio::spawn(async move {
             let _ = serve_daemon_control_socket(
                 Arc::new(NullTaskManager),
@@ -73,7 +86,7 @@ async fn serve(socket: PathBuf, resolver: Option<SessionSocketResolver>) {
                 None,
                 resolver,
                 None,
-                ControlPeer::new(peer, None),
+                ControlPeer::new(peer, None).with_queue_writer(queue_writer),
                 None,
             )
             .await;
@@ -529,6 +542,76 @@ async fn a_sandboxed_peer_cannot_register_prepare_or_tear_down_a_session() {
             "{what} must be refused by the gate rather than by its handler, got {refusal:?}"
         );
     }
+
+    let _ = std::io::stdout().flush();
+}
+
+/// A viewer's `QueueWrite` reaches the daemon's queue writer only from a peer
+/// that attests unsandboxed.
+///
+/// The write names a session and an organization and appends to that session's
+/// queue, which its agent reads as instructions from Agent Harbor. A sandboxed
+/// agent that could send it could address another session's input. The writer
+/// here counts its calls, so the cell proves what matters: the sandboxed
+/// peer's request was refused **before** the writer ran, not merely answered
+/// with an error. The unsandboxed peer (this test process) reaches it.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::parallel(env)]
+async fn a_sandboxed_peer_cannot_write_a_session_queue_through_the_daemon() {
+    let dir = tempfile::tempdir().expect("scratch");
+    let socket = dir.path().join("tm.sock");
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = calls.clone();
+    let writer: QueueWriter = Arc::new(move |payload: Vec<u8>| {
+        let counted = counted.clone();
+        Box::pin(async move {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(payload)
+        })
+    });
+    tokio::spawn(serve_with(socket.clone(), None, Some(writer)));
+    wait_for(&socket).await;
+
+    let payload = br#"{"outcome":"mirrored"}"#.to_vec();
+    let socket_for_blocking = socket.clone();
+    let sandboxed_payload = payload.clone();
+    let frame = tokio::task::spawn_blocking(move || {
+        from_a_sandbox(
+            socket_for_blocking.as_path(),
+            ControlRequest::QueueWrite(QueueWriteWireRequest {
+                request_id: 20,
+                payload_json: sandboxed_payload,
+            }),
+        )
+    })
+    .await
+    .expect("the sandboxed peer ran");
+    let refusal = match decode(&frame).await {
+        ControlResponse::QueueWrite(r) => {
+            serde_json::from_slice::<Result<serde_json::Value, String>>(&r.result_json)
+                .expect("a QueueWrite result")
+                .expect_err("a refused queue write is an error")
+        }
+        other => panic!("expected a QueueWrite response, got {other:?}"),
+    };
+    assert!(
+        refusal.contains("a sandboxed process cannot steer a session"),
+        "the queue write must be refused by the gate, got {refusal:?}"
+    );
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "the daemon performed a queue write on behalf of a sandboxed peer"
+    );
+
+    // The same request from an unsandboxed process (this one) is performed.
+    let mut stream: ah_ipc::BoxedIpcStream =
+        Box::new(ah_ipc::connect(&socket).await.expect("connect to the control socket"));
+    let reply = ah_server::rpc::client::queue_write_on_stream(&mut stream, payload)
+        .await
+        .expect("an unsandboxed peer's queue write is performed");
+    assert_eq!(reply, serde_json::json!({"outcome": "mirrored"}));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     let _ = std::io::stdout().flush();
 }

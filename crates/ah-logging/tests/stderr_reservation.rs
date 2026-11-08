@@ -77,6 +77,25 @@ fn child(scenario: &str, log: &Path) -> ! {
                 .join();
             wait_for_log(log, "injected panic");
         }
+        "stopped" => {
+            tracing::info!("{}", "x".repeat(4 * MAX_FILE_SIZE as usize));
+            wait_for_log(log, "oversized log record omitted");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            write_stderr(RELEASED);
+            reservation.end_into_log_file();
+            drop(guard);
+            std::process::exit(0);
+        }
+        "dying" => {
+            tracing::info!("{}", "x".repeat(4 * MAX_FILE_SIZE as usize));
+            wait_for_log(log, "oversized log record omitted");
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            write_stderr(RELEASED);
+            ah_logging::write_kept_notices_to_log_file();
+            // A signal's default action ends the process: no destructor runs,
+            // the reservation never ends.
+            std::process::exit(0);
+        }
         other => panic!("unknown scenario {other}"),
     }
     // Let anything written to stderr so far arrive before the marker.
@@ -172,5 +191,66 @@ fn a_panic_while_stderr_is_reserved_goes_to_the_log_file() {
     assert!(
         after.contains("panicked") && after.contains(&log.display().to_string()),
         "once the reservation ends, stderr says a thread panicked and where the record is:\n{after}"
+    );
+}
+
+/// The notice of an omitted oversized record in the log file `log`, as
+/// ah-logging writes the notices it kept when a stop ends the reservation.
+fn log_has_kept_notice(log: &Path) -> bool {
+    std::fs::read_to_string(log).is_ok_and(|text| {
+        text.lines()
+            .any(|line| line.contains("WARN") && line.contains("omitted oversized log record"))
+    })
+}
+
+/// A reservation that a stop ends (`end_into_log_file`) writes the notices it
+/// kept to the log file, not to stderr: the terminal is going away with the
+/// session.
+#[test]
+fn a_stop_writes_the_kept_notices_to_the_log_file() {
+    child_if_asked();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = dir.path().join("reserved.log");
+    let output = run_child(
+        "a_stop_writes_the_kept_notices_to_the_log_file",
+        "stopped",
+        &log,
+    );
+    assert!(output.status.success(), "the child succeeds: {output:?}");
+    let (during, after) = split_at_release(&output);
+    assert!(
+        !during.contains("ah-logging") && !after.contains("ah-logging"),
+        "nothing of ah-logging's on stderr:\n{during}{after}"
+    );
+    assert!(
+        log_has_kept_notice(&log),
+        "the kept notice is in the log file:\n{}",
+        std::fs::read_to_string(&log).unwrap_or_default()
+    );
+}
+
+/// A process about to end on a stop signal, whose reservation never ends,
+/// writes the notices kept so far to the log file
+/// (`write_kept_notices_to_log_file`).
+#[test]
+fn a_process_ending_on_a_stop_writes_the_kept_notices_to_the_log_file() {
+    child_if_asked();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = dir.path().join("reserved.log");
+    let output = run_child(
+        "a_process_ending_on_a_stop_writes_the_kept_notices_to_the_log_file",
+        "dying",
+        &log,
+    );
+    assert!(output.status.success(), "the child succeeds: {output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !stderr.contains("ah-logging"),
+        "nothing of ah-logging's on stderr:\n{stderr}"
+    );
+    assert!(
+        log_has_kept_notice(&log),
+        "the kept notice is in the log file:\n{}",
+        std::fs::read_to_string(&log).unwrap_or_default()
     );
 }

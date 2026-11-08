@@ -467,8 +467,9 @@ Prometheus' `rate()` absorbs):
 - **Switches**, one per `account_switched` event a session records, by the
   session's agent and the event's `reason`: `rate_limit` (a request met a
   time-bounded limit), `known_limited` (moved before sending, decision Q94),
-  `account_unhealthy` (decision Q95, before sending or on a `401`) or
-  `auth_failure` (another account fault).
+  `account_unhealthy` (decision Q95, before sending or on a `401`),
+  `auth_failure` (another account fault), or `account_removed` and
+  `account_inactive` (decision Q118: the session's account left the pool).
 - **Shim outcomes**, by the session's agent, an `outcome` and a `reason`:
 
   | `outcome`     | Counted when                                                                                                                                     | `reason`                        |
@@ -490,7 +491,8 @@ Prometheus' `rate()` absorbs):
   is never judged, and a second request meeting an acknowledged M2 order is
   counted `next_turn` again without a new order. A switch made
   before anything was sent (`known_limited`, and `account_unhealthy` before
-  sending) sends the request with the new account directly and asks the
+  sending, and `account_removed` and `account_inactive`) sends the request
+  with the new account directly and asks the
   coordinator nothing, so it has no shim outcome; only a switch on a
   request's fault (`rate_limit`, `auth_failure`, `account_unhealthy` on a
   `401`) has exactly one of `ordered`, `answered` and `substituted` (and,
@@ -709,6 +711,7 @@ in the file named.
 | Q114 | A wait-out the agent's hold limit cannot serve switches to a permitted alternate; a `429` passed on is counted by cause; the build is in `/status`          | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 | Q115 | The relay also dials its proven address when a lookup answers without it; refusals name their cause; capture directories are `0700`                         | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
 | Q116 | A fault body is classified on its decoded content (gzip, deflate, br, zstd, stacked); the agent gets the bytes unchanged                                    | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q118 | An unnamed session whose account is removed or inactive is moved to another; the relay passes on its re-registration refusal, backing off to 5 min          | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 
 ## Open Questions
 
