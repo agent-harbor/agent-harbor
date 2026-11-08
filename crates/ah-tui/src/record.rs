@@ -7769,13 +7769,13 @@ fn checkpoint_look(
     publisher: &mut ah_agent_activity::CheckpointPublisher,
     snapshots: &mut ah_agent_activity::SnapshotPublisher,
     screen: &str,
-    idle_prompt: &str,
+    prompt: (&str, ah_agent_activity::PromptFrame),
     question_on_screen: bool,
     now_ms: u64,
 ) -> Vec<SessionEvent> {
     if activity.record().turn != ah_agent_activity::Turn::Running {
         activity.apply(ah_agent_activity::Signal::Screen(
-            ah_agent_activity::classify_screen(screen, idle_prompt, question_on_screen),
+            ah_agent_activity::classify_screen(screen, prompt.0, prompt.1, question_on_screen),
         ));
     }
     let mut events = checkpoint_events(publisher, activity, now_ms);
@@ -13180,11 +13180,13 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     }
     let mut activity = ah_agent_activity::ActivityTracker::new(observability);
     // The declaration's idle-prompt pattern; empty where no test measured it.
-    let idle_prompt = args
+    let (idle_prompt, prompt_frame) = args
         .agent_software
         .as_deref()
         .and_then(ah_agent_activity::declaration_for_software)
-        .map_or("", |declaration| declaration.idle_prompt);
+        .map_or(("", ah_agent_activity::PromptFrame::Bare), |declaration| {
+            (declaration.idle_prompt, declaration.prompt_frame)
+        });
     // LU-M5: the checkpoint the daemon can query, published on every change.
     let mut checkpoint_publisher = ah_agent_activity::CheckpointPublisher::new();
     let mut snapshot_publisher = ah_agent_activity::SnapshotPublisher::new();
@@ -14592,7 +14594,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                     &mut checkpoint_publisher,
                     &mut snapshot_publisher,
                     &session.visible_text(),
-                    idle_prompt,
+                    (idle_prompt, prompt_frame),
                     question_pipe.as_ref().is_some_and(|pipe| pipe.question_on_screen()),
                     now_ms,
                 );
@@ -20758,7 +20760,7 @@ mod activity_wiring_tests {
             &mut publisher,
             &mut snapshots,
             "",
-            "",
+            ("", ah_agent_activity::PromptFrame::Bare),
             false,
             1_000,
         );
@@ -20768,7 +20770,7 @@ mod activity_wiring_tests {
             &mut publisher,
             &mut snapshots,
             "",
-            "",
+            ("", ah_agent_activity::PromptFrame::Bare),
             false,
             2_000,
         );
@@ -20783,7 +20785,7 @@ mod activity_wiring_tests {
             &mut publisher,
             &mut snapshots,
             "",
-            "",
+            ("", ah_agent_activity::PromptFrame::Bare),
             false,
             3_000,
         );
@@ -20820,7 +20822,7 @@ mod activity_wiring_tests {
             &mut publisher,
             &mut snapshots,
             &terminal.visible_text(),
-            idle_prompt,
+            (idle_prompt, ah_agent_activity::PromptFrame::Bare),
             false,
             1_000,
         ))
@@ -20839,7 +20841,7 @@ mod activity_wiring_tests {
             &mut publisher,
             &mut snapshots,
             &terminal.visible_text(),
-            idle_prompt,
+            (idle_prompt, ah_agent_activity::PromptFrame::Bare),
             false,
             2_000,
         ))
@@ -20855,7 +20857,7 @@ mod activity_wiring_tests {
             &mut publisher,
             &mut snapshots,
             &terminal.visible_text(),
-            idle_prompt,
+            (idle_prompt, ah_agent_activity::PromptFrame::Bare),
             false,
             3_000,
         ))
@@ -20869,7 +20871,7 @@ mod activity_wiring_tests {
             &mut publisher,
             &mut snapshots,
             &terminal.visible_text(),
-            idle_prompt,
+            (idle_prompt, ah_agent_activity::PromptFrame::Bare),
             true,
             4_000,
         ))

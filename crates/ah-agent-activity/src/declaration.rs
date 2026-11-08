@@ -6,6 +6,7 @@
 //! fields the spec lists. Anything no test has measured is `Unmeasured`, never
 //! `false`: a conservative reader must not take an absence for a fact.
 
+use crate::screen::PromptFrame;
 use crate::tracker::Observability;
 
 /// A fact about an agent that a lab run measured, or that nothing has measured.
@@ -35,6 +36,8 @@ pub struct LiveUpgradeDeclaration {
     pub resume_argv: &'static str,
     /// The screen pattern of the idle input prompt; empty when nothing has measured it.
     pub idle_prompt: &'static str,
+    /// How the agent frames that input line (measured with the prompt).
+    pub prompt_frame: PromptFrame,
     /// The agent's own turn-finished signal, if it has one.
     pub turn_end_report: Option<&'static str>,
     /// How the agent reports sub-agents, if it does at all.
@@ -66,6 +69,7 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
         agent: "claude-code",
         resume_argv: "claude --resume {id}",
         idle_prompt: "❯ ",
+        prompt_frame: PromptFrame::Bare,
         turn_end_report: Some("Stop hook"),
         sub_agent_report: Some(
             "PreToolUse on the Agent tool opens a sub-agent, keyed by its tool_use_id; SubagentStop closes it, keyed through the parent transcript's toolUseResult.agentId",
@@ -93,7 +97,8 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "codex",
         resume_argv: "codex resume {id}",
-        idle_prompt: "",
+        idle_prompt: "› ",
+        prompt_frame: PromptFrame::Bare,
         turn_end_report: Some("notify agent-turn-complete"),
         sub_agent_report: None,
         background_store: "unknown beyond the process tree (app-server daemon outlives the TUI)",
@@ -117,7 +122,8 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "grok",
         resume_argv: "grok --resume {id}",
-        idle_prompt: "",
+        idle_prompt: "❯ ",
+        prompt_frame: PromptFrame::Boxed,
         turn_end_report: Some("Stop hook"),
         sub_agent_report: None,
         background_store: "none beyond the process tree",
@@ -141,7 +147,8 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "opencode",
         resume_argv: "opencode --session {id}",
-        idle_prompt: "",
+        idle_prompt: "┃",
+        prompt_frame: PromptFrame::BarBlock,
         turn_end_report: Some("root session.status idle (AH plugin)"),
         sub_agent_report: None,
         background_store: "none beyond the process tree",
@@ -165,7 +172,8 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "agy",
         resume_argv: "agy --conversation={id}",
-        idle_prompt: "",
+        idle_prompt: "> ",
+        prompt_frame: PromptFrame::Ruled,
         turn_end_report: Some("Stop hook"),
         sub_agent_report: None,
         background_store: "none beyond the process tree",
@@ -196,6 +204,7 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
         agent: "amp",
         resume_argv: "amp threads continue {id}",
         idle_prompt: "",
+        prompt_frame: PromptFrame::Bare,
         turn_end_report: None,
         sub_agent_report: None,
         background_store: "unknown",

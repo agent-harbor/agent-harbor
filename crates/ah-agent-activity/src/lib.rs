@@ -80,7 +80,7 @@ pub use process_tree::{
     IN_PLACE_ENV, ProcessTreeObserver, RELAY_BINARY, TreeProcess, is_relay_argv,
 };
 pub use record::{ActivityItem, ActivityRecord, Draft, Observed, Turn, Ui};
-pub use screen::classify_screen;
+pub use screen::{PromptFrame, classify_screen};
 pub use snapshot::{
     CAPTURE_EVENT, DISCREPANCY_EVENT, SNAPSHOT_EVENT, SNAPSHOT_HEARTBEAT_MS, SnapshotPublisher,
     record_from_snapshot, recovery_capture, snapshot_json,

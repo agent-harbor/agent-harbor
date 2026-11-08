@@ -865,22 +865,20 @@ holds_since }` whenever the blockers of its activity record change (at
 >   Code's transcript ledger, or the sub-agent hooks the passthrough recorder
 >   receives. The native recorder without a session watcher refuses those
 >   hooks, so there the class is unobservable and blocks the checkpoint.
-> - The PTY screen feeds `ui` once a second: a line starting with the
->   declaration's `idle_prompt` (and not a numbered menu option) is the idle
->   prompt (the last such line decides); a question the recorder's recognizer
->   sees is a question; anything else is unreadable. A picker whose rows are
->   neither numbered nor recognised as a question cannot be told from the
->   prompt by its text. An agent whose idle prompt no test has measured has an
->   empty pattern, so its `ui` is unobservable and its session reaches no
->   `eager` checkpoint (OD-19 (c)). Only Claude Code's prompt is declared today.
-> - Listening sockets and the `ah agent list-background` registry add no
->   signal of their own. `background` is observed only where a declaration
->   observes it (today only Claude Code's ledger, which owns it). A listening
->   socket cannot tell a server the agent started from the agent's own (a
->   proxy, an agent's local server), so reading them would list the agent's
->   infrastructure as work to re-arm. The registry's commands are the relay
->   keepers the process tree already lists. Both stay assumptions until a
->   per-agent measurement makes `background` observable for that agent.
+> - The PTY screen feeds `ui` once a second, read between turns. A declaration
+>   names the agent's idle prompt and how it frames it: a row that starts with
+>   the prompt (`❯` Claude Code, `›` Codex), a `│ ❯ …│` box closed by a `╰…╯`
+>   row (Grok), a `┃` block whose last row sits on a `╹▀▀▀` edge (OpenCode), or
+>   a `>` row between two rules (agy). The last such row decides, because a
+>   submitted message is echoed with the same glyph; a numbered option under
+>   the glyph (`❯ 1. Yes`, `› 2) No`) is a dialog; the terminal model drops the
+>   blank cells after an empty prompt, so a bare glyph is one. A question the
+>   recorder's recognizer sees is a question; anything else is unreadable. An
+>   agent whose idle prompt nobody measured (amp) has an empty pattern, so its
+>   `ui` is unobservable and its session reaches no `eager` checkpoint (OD-19
+>   (c)). The measurements are in
+>   `specs/evidence/live-upgrades-lu-m5/idle-prompts.md`. A picker that leaves
+>   the composer on screen (Grok's `/model`) reads as the prompt.
 > - A turn-end or prompt-resumed hook boundary updates the record's `turn` for
 >   every agent, not only for the one whose transcript ledger runs.
 

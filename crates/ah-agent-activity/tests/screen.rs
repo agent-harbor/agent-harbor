@@ -5,7 +5,12 @@
 //! signals): the agent's idle-prompt pattern tells the idle prompt from
 //! anything else, and a question the recorder's recognizer sees is a question.
 
-use ah_agent_activity::{Ui, classify_screen};
+use ah_agent_activity::{PromptFrame, Ui, classify_screen as classify_with_frame};
+
+/// The claude-code shape: a prompt at the start of the line.
+fn classify_screen(screen: &str, idle_prompt: &str, question_on_screen: bool) -> Ui {
+    classify_with_frame(screen, idle_prompt, PromptFrame::Bare, question_on_screen)
+}
 
 const CLAUDE_PROMPT: &str = "❯ ";
 

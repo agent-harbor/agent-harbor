@@ -465,14 +465,15 @@
         socket cannot tell the agent's own server from one it started, and
         the registry's commands are the keepers the tree lists. Revisit when
         a per-agent measurement makes =background= observable.
-    - [ ] Measure the idle prompts of codex, grok, opencode and agy (lab, on
+    - [X] Measure the idle prompts of codex, grok, opencode and agy (lab, on
       the scenario mock, per version): the screen pattern each declaration's
-      =idle_prompt= holds, and how a menu or dialog over it looks. Their
-      declarations carry an empty pattern today, so =ui= is unobservable and
-      those sessions can never reach a checkpoint (=unobservable:ui=), even
-      with tool executions observed. Results go in
-      =specs/evidence/live-upgrades-lu-m5/idle-prompts.md=; a red test per
-      agent first (=idle_prompt_<agent>= over a recorded screen).
+      =idle_prompt= holds, and how a menu or dialog over it looks. Done
+      2026-11-08 (codex 0.165.0, grok 1.0.70, opencode 1.19.4, agy 1.3.5):
+      =specs/evidence/live-upgrades-lu-m5/idle-prompts.md=, the real screens in
+      =crates/ah-agent-activity/tests/fixtures/idle-prompts/=, and
+      =idle_prompt_<agent>= over them. The declarations carry the prompt and its
+      =PromptFrame=. Not measured: permission and question dialogs the agent
+      raises (the one-turn scenario has no tool call), and amp.
     - [ ] Turn state from the LLM stream in local-proxy mode. Publishing it
       from the hub's =serve-remote= needs its own spec change
       (Remote-LLM-Proxy.md) first and is not part of this milestone.
