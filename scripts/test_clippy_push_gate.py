@@ -57,7 +57,12 @@ EXTRA = "pub fn extra() -> i32 {\n    2\n}\n"
 EXTRA_LINT = "pub fn extra() -> i32 {\n    return 2;\n}\n"
 LINT = re.compile(r"needless[-_]return")
 CHECKING = re.compile(r"Checking (\w+) v0\.1\.0")
-ALL = {"alpha", "beta", "gamma"}
+#: Untouched crates. A selection of half the lintable members or more lints
+#: the whole workspace (scripts/hooks/clippy-scope.py, PROMOTION_SHARE), so
+#: without them alpha and its dependent gamma (2 of 3) would lint everything
+#: and a narrowed run could not be told from a full one.
+SPARES = ("delta", "epsilon", "zeta", "eta")
+ALL = {"alpha", "beta", "gamma", *SPARES}
 
 #: The scripts the hook entry runs, copied into the fixture from this checkout.
 #: `dev-bin/cargo` is not on the fixture's PATH; it is there so that a push
@@ -65,6 +70,7 @@ ALL = {"alpha", "beta", "gamma"}
 HOOK_SCRIPTS = (
     "scripts/hooks/clippy-scope.py",
     "scripts/hooks/clippy-push-gate.py",
+    "scripts/hooks/cargo_disk_guard.py",
     "scripts/check-cargo-subcommand-toolchain.sh",
     "dev-bin/cargo",
 )
@@ -386,7 +392,7 @@ class MetadataFailureTests(unittest.TestCase):
 
 
 class PushGateTests(unittest.TestCase):
-    """The real pre-push hook, through `git push`, in a three-crate workspace."""
+    """The real pre-push hook, through `git push`, in a seven-crate workspace."""
 
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="clippy-push-gate-e2e-"))
@@ -432,7 +438,17 @@ class PushGateTests(unittest.TestCase):
         seed = self.tmp / "seed"
         seed.mkdir()
         files = {
-            "Cargo.toml": '[workspace]\nmembers = ["crates/*"]\nresolver = "2"\n',
+            # `schema` is a non-member under vendor/, patched in by path as the
+            # workspace patches agent-client-protocol-schema; delta compiles
+            # it. `unused` is a non-member no member compiles.
+            "Cargo.toml": (
+                '[workspace]\nmembers = ["crates/*"]\nexclude = ["vendor"]\nresolver = "2"\n\n'
+                '[patch.crates-io]\nschema = { path = "vendor/schema" }\n'
+            ),
+            "vendor/schema/Cargo.toml": '[package]\nname = "schema"\nversion = "0.4.0"\nedition = "2021"\n',
+            "vendor/schema/src/lib.rs": CLEAN,
+            "vendor/unused/Cargo.toml": '[package]\nname = "unused"\nversion = "0.1.0"\nedition = "2021"\n',
+            "vendor/unused/src/lib.rs": CLEAN,
             "crates/alpha/Cargo.toml": '[package]\nname = "alpha"\nversion = "0.1.0"\nedition = "2021"\n',
             "crates/beta/Cargo.toml": '[package]\nname = "beta"\nversion = "0.1.0"\nedition = "2021"\n',
             "crates/gamma/Cargo.toml": (
@@ -445,6 +461,18 @@ class PushGateTests(unittest.TestCase):
             "shared/extra.in": EXTRA,
             "crates/alpha/src/notes.rs": "// Not a module of alpha.\n",
             "crates/gamma/src/lib.rs": GAMMA,
+            **{
+                path: text
+                for name in SPARES
+                for path, text in (
+                    (
+                        f"crates/{name}/Cargo.toml",
+                        f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
+                        + ('\n[dependencies]\nschema = "0.4"\n' if name == "delta" else ""),
+                    ),
+                    (f"crates/{name}/src/lib.rs", CLEAN),
+                )
+            },
             ".gitignore": "/target/\n",
             ".pre-commit-config.yaml": self.hook_config(),
         }
@@ -609,6 +637,23 @@ class PushGateTests(unittest.TestCase):
         status, output, linted = self.push()
         self.assertEqual(status, 0, output)
         self.assertEqual(linted, {"alpha", "gamma"}, output)
+
+    def test_a_widened_selection_of_half_the_members_lints_the_whole_workspace(self) -> None:
+        # The crate selection takes alpha, gamma and delta (3 of 7); beta's
+        # compile-time read of body.in widens it to 4 of 7.
+        self.change_ours_and_lose_the_race()
+        self.other_pushes(
+            {
+                "crates/alpha/src/extra.rs": CLEAN,
+                "crates/delta/src/lib.rs": "pub fn value() -> i32 {\n    3\n}\n",
+                "crates/beta/src/body.in": "pub fn value() -> i32 {\n    3\n}\n",
+            }
+        )
+        self.rebase_onto_remote()
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertIn("whole workspace", output)
+        self.assertEqual(linted, ALL, output)
 
     def test_a_conflict_resolved_by_hand_lints_the_whole_workspace(self) -> None:
         self.change_ours_and_lose_the_race()
@@ -778,6 +823,21 @@ class PushGateTests(unittest.TestCase):
         self.assertIn("notes.rs", output)
         self.assertIn("beta", linted, output)
 
+    def test_a_push_changing_only_a_vendored_path_dependency_lints(self) -> None:
+        # delta compiles vendor/schema through the [patch]. The push touches
+        # a `.rs` path, so it lints the whole workspace.
+        self.commit(self.us, {"vendor/schema/src/lib.rs": "pub fn value() -> i32 {\n    7\n}\n"}, "vendored fix")
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, ALL, output)
+
+    def test_a_push_changing_only_a_crate_no_member_compiles_lints_nothing(self) -> None:
+        self.commit(self.us, {"vendor/unused/src/lib.rs": NEEDLESS_RETURN}, "unused crate")
+        status, output, linted = self.push()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(linted, set(), output)
+        self.assertIn("nothing to lint", output)
+
     def test_a_push_changing_no_file_a_crate_compiles_lints_nothing(self) -> None:
         self.commit(self.us, {"docs/notes.md": "notes\n"}, "docs")
         # The working tree is not what is pushed; that does not matter when
@@ -864,6 +924,7 @@ class PushGateTests(unittest.TestCase):
         for relative in (
             ".pre-commit-config.yaml",
             "scripts/hooks/clippy-push-gate.py",
+            "scripts/hooks/cargo_disk_guard.py",
             "scripts/hooks/clippy-scope.py",
             "scripts/check-cargo-subcommand-toolchain.sh",
             "dev-bin/cargo",

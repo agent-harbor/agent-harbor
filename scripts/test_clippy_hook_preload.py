@@ -160,7 +160,11 @@ def unprotected(name: str) -> str:
 
 
 #: Copied into the fixture: the scripts the entry runs.
-ENTRY_SCRIPTS = ("scripts/check-cargo-subcommand-toolchain.sh", "scripts/hooks/clippy-push-gate.py")
+ENTRY_SCRIPTS = (
+    "scripts/check-cargo-subcommand-toolchain.sh",
+    "scripts/hooks/clippy-push-gate.py",
+    "scripts/hooks/cargo_disk_guard.py",
+)
 
 
 def clippy_workspace_argv() -> list[str]:
