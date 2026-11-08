@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Length-prefixed JSON control-socket protocol used by
-//! `ah server enrollment-agent` and the `ah enroll {reload,status,…}`
+//! `ah server enrollment-agent` and the `ah login {reload,status,…}`
 //! client commands. M9 contract; M10 will extend the response shape
 //! for per-enrollment connection diagnostics.
 //!
@@ -106,7 +106,7 @@ pub struct EnrollmentStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     /// Provenance of the row (Executor-Enrollment.md §2.4.4), so
-    /// `ah enroll list` can tag which enrollments the user manages and which
+    /// `ah login list` can tag which enrollments the user manages and which
     /// the daemon manages on their behalf. `#[serde(default)]` keeps a client
     /// talking to a pre-Fleet-Connect daemon working: the absent field reads
     /// back as `operator`, which is all such a daemon could have had.

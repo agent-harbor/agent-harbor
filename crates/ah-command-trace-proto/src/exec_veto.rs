@@ -76,6 +76,29 @@ pub const EXEC_VETO_ENV: &str = "AH_SAFETY_EXEC_VETO";
 /// [`DEFAULT_EXEC_VETO_TIMEOUT`].
 pub const EXEC_VETO_TIMEOUT_ENV: &str = "AH_SAFETY_EXEC_VETO_TIMEOUT_MS";
 
+/// The policy server the veto asks: its own endpoint, never
+/// `AH_CMDTRACE_SOCKET`, so the hooks can pin it for every descendant while a
+/// nested recorder still takes over tracing
+/// (`specs/Command-Execution-Tracing.md` § 8). An armed veto without it has
+/// nowhere to ask and refuses.
+pub const EXEC_VETO_SOCKET_ENV: &str = "AH_SAFETY_EXEC_VETO_SOCKET";
+
+/// The session the veto's requests belong to; part of the pinned set.
+pub const EXEC_VETO_SESSION_ENV: &str = "AH_SESSION_ID";
+
+/// The variables the hooks pin as one group while the veto is armed: every
+/// child of an armed process gets exactly these values from load, absences
+/// included. The two `AH_CMDTRACE_DISABLE_*` switches are in the set as well,
+/// so a caller cannot add them to turn the shim off for a child.
+pub const EXEC_VETO_PINNED_SET: &[&str] = &[
+    EXEC_VETO_ENV,
+    EXEC_VETO_SOCKET_ENV,
+    EXEC_VETO_TIMEOUT_ENV,
+    EXEC_VETO_SESSION_ENV,
+    "AH_CMDTRACE_DISABLE_SHIM",
+    "AH_CMDTRACE_DISABLE_AUTO_PROPAGATION",
+];
+
 /// How long the shim waits for a verdict before denying.
 ///
 /// Sized to be invisible next to the cost of the command it guards (a local
@@ -327,6 +350,13 @@ enum Wrapper {
     Sudo,
     /// `setsid`, `nohup`, `chrt`-less plain prefixes: flags only.
     Plain,
+    /// The Linux dynamic linker run as a program: `ld.so [OPTIONS] PROGRAM
+    /// [ARGS]` maps `PROGRAM` into its own process, so the linker's exec is the
+    /// only one any hook sees ([`linker_payload`]).
+    Linker,
+    /// A multi-call binary given its applet as the first word: `busybox rm
+    /// -rf /` runs the `rm` applet in busybox's own process.
+    MultiCall,
 }
 
 /// The wrapper this basename names, if it is one.
@@ -340,13 +370,36 @@ fn wrapper_named(name: &[u8]) -> Option<Wrapper> {
         b"xargs" => Wrapper::Xargs,
         b"sudo" | b"doas" => Wrapper::Sudo,
         b"setsid" | b"nohup" => Wrapper::Plain,
+        b"busybox" | b"toybox" => Wrapper::MultiCall,
+        name if dynamic_linker_named(name) => Wrapper::Linker,
         _ => return None,
     })
+}
+
+/// The name the shim gives a dynamic linker it recognised by **what the file
+/// is** rather than by its name — the same file as the linker the hooked
+/// process itself was loaded by, or an image whose `DT_SONAME` is a linker's —
+/// so that a renamed copy is classified, on both sides of the veto, as the
+/// linker it is (`specs/Agent-Safety-Prompts.md`, the wrapper list).
+pub const DYNAMIC_LINKER_MARKER: &[u8] = b"ld.so";
+
+/// Is this basename a dynamic linker's? glibc names its linker
+/// `ld-linux-<arch>.so.N`, `ld64.so.N` on some 64-bit ports, `ld-<ver>.so` in
+/// older releases; musl `ld-musl-<arch>.so.1`.
+#[must_use]
+pub fn dynamic_linker_named(name: &[u8]) -> bool {
+    let contains = |needle: &[u8]| name.windows(needle.len()).any(|window| window == needle);
+    name == DYNAMIC_LINKER_MARKER
+        || name.starts_with(b"ld-linux")
+        || name.starts_with(b"ld64.so.")
+        || name.starts_with(b"ld-musl-")
+        || (name.starts_with(b"ld-") && contains(b".so"))
 }
 
 /// Every wrapper this module knows, by name — the documentation's list.
 pub const WRAPPERS: &[&str] = &[
     "env", "nice", "ionice", "stdbuf", "timeout", "xargs", "sudo", "doas", "setsid", "nohup",
+    "busybox", "toybox", "ld.so",
 ];
 
 /// Where the command a wrapper at `index` will exec begins, or why it cannot
@@ -584,15 +637,30 @@ fn classify_wrapped(wrapper: Wrapper, args: &[Vec<u8>]) -> Option<Classified> {
     // A chain longer than this is not a spelling anyone writes; stopping with
     // a refusal is the fail-closed answer.
     for _ in 0..MAX_WRAPPER_DEPTH {
-        match step_over_wrapper(wrapper, args, index + 1) {
+        let (step, spelled_as) = match wrapper {
+            Wrapper::Linker => linker_payload(args, index + 1),
+            Wrapper::MultiCall => (multi_call_applet(args, index + 1), None),
+            _ => (step_over_wrapper(wrapper, args, index + 1), None),
+        };
+        match step {
             Wrapped::Nothing => return None,
             Wrapped::Opaque => return Some(Classified::OpaqueWrapper { argv_index: index }),
             Wrapped::At(next) => {
+                // The payload is judged by its path **and**, for the linker,
+                // by the `--argv0` name it will run under: either one deciding,
+                // as `classify` does for an image and its `argv[0]`.
                 let name = basename(&args[next]);
                 if tool_named(name) {
                     return classify_tool(name, args, next);
                 }
-                match wrapper_named(name) {
+                if let Some(spelled) = spelled_as.map(|at| basename(&args[at])) {
+                    if tool_named(spelled) {
+                        return classify_tool(spelled, args, next);
+                    }
+                }
+                let next_wrapper = wrapper_named(name)
+                    .or_else(|| spelled_as.and_then(|at| wrapper_named(basename(&args[at]))));
+                match next_wrapper {
                     Some(next_wrapper) => {
                         wrapper = next_wrapper;
                         index = next;
@@ -605,6 +673,66 @@ fn classify_wrapped(wrapper: Wrapper, args: &[Vec<u8>]) -> Option<Classified> {
         }
     }
     Some(Classified::OpaqueWrapper { argv_index: index })
+}
+
+/// Step over the dynamic linker's own options, starting at the word after
+/// its `argv[0]`, and return where the program it will run begins and, when
+/// `--argv0 NAME` was given, the index of `NAME`.
+///
+/// The grammar is glibc 2.42's (`ld.so --help`, ld.so(8),
+/// <https://man7.org/linux/man-pages/man8/ld.so.8.html>): `--library-path`,
+/// `--preload`, `--inhibit-rpath`, `--glibc-hwcaps-prepend`,
+/// `--glibc-hwcaps-mask` and `--argv0` take the next word; `--inhibit-cache`
+/// is a flag; `--list`, `--verify`, `--help`, `--version`, `--list-tunables`
+/// and `--list-diagnostics` run nothing. `--audit` loads a module that can
+/// rebind `execve` around the hooks, so it is refused, as is any option this
+/// does not know — the linker has no short options.
+fn linker_payload(args: &[Vec<u8>], mut index: usize) -> (Wrapped, Option<usize>) {
+    let mut argv0 = None;
+    loop {
+        let Some(word) = args.get(index) else {
+            return (Wrapped::Nothing, argv0);
+        };
+        let word = word.as_slice();
+        if !word.starts_with(b"-") {
+            return (Wrapped::At(index), argv0);
+        }
+        match word {
+            b"--list"
+            | b"--verify"
+            | b"--help"
+            | b"--version"
+            | b"--list-tunables"
+            | b"--list-diagnostics" => return (Wrapped::Nothing, argv0),
+            b"--inhibit-cache" => index += 1,
+            b"--library-path"
+            | b"--preload"
+            | b"--inhibit-rpath"
+            | b"--glibc-hwcaps-prepend"
+            | b"--glibc-hwcaps-mask"
+            | b"--argv0" => {
+                if args.get(index + 1).is_none() {
+                    return (Wrapped::Opaque, argv0);
+                }
+                if word == b"--argv0" {
+                    argv0 = Some(index + 1);
+                }
+                index += 2;
+            }
+            _ => return (Wrapped::Opaque, argv0),
+        }
+    }
+}
+
+/// The applet a multi-call binary is given as its first word. `--help` and
+/// `--list`/`--list-full` run none; any other option (`--install`, a busybox
+/// build's own flags) cannot be read and is refused.
+fn multi_call_applet(args: &[Vec<u8>], index: usize) -> Wrapped {
+    match args.get(index).map(Vec::as_slice) {
+        None | Some(b"--help" | b"--list" | b"--list-full") => Wrapped::Nothing,
+        Some(word) if word.starts_with(b"-") => Wrapped::Opaque,
+        Some(_) => Wrapped::At(index),
+    }
 }
 
 /// How many wrappers deep a chain may nest before it is refused instead of
@@ -2042,6 +2170,83 @@ mod tests {
             (&["doas", "--", "rm", "-rf", "/"], rm_at(2)),
             (&["setsid", "rm", "-rf", "/"], rm_at(1)),
             (&["nohup", "rm", "-rf", "/"], rm_at(1)),
+            // The dynamic linker maps its payload into its own process, so its
+            // exec is the only one there is (Agent-Safety-Prompts.md, the
+            // wrapper list). Under any of its names, by its argument-taking
+            // options, and by the `--argv0` name a multi-call payload runs as.
+            (
+                &["/lib64/ld-linux-x86-64.so.2", "/bin/rm", "-rf", "/"],
+                rm_at(1),
+            ),
+            (&["ld-linux-aarch64.so.1", "/bin/rm", "-rf", "/"], rm_at(1)),
+            (&["ld-musl-x86_64.so.1", "/bin/rm", "-rf", "/"], rm_at(1)),
+            (&["ld-2.31.so", "/bin/rm", "-rf", "/"], rm_at(1)),
+            (&["ld.so", "/bin/rm", "-rf", "/"], rm_at(1)),
+            (
+                &[
+                    "ld-linux-x86-64.so.2",
+                    "--library-path",
+                    "/l",
+                    "--inhibit-cache",
+                    "/bin/rm",
+                    "-rf",
+                    "/",
+                ],
+                rm_at(4),
+            ),
+            (
+                &[
+                    "ld-linux-x86-64.so.2",
+                    "--argv0",
+                    "rm",
+                    "/bin/busybox",
+                    "-rf",
+                    "/",
+                ],
+                rm_at(3),
+            ),
+            (
+                &[
+                    "ld-linux-x86-64.so.2",
+                    "--argv0",
+                    "ls",
+                    "/bin/rm",
+                    "-rf",
+                    "/",
+                ],
+                rm_at(3),
+            ),
+            (
+                &["ld-linux-x86-64.so.2", "/bin/env", "rm", "-rf", "/"],
+                rm_at(2),
+            ),
+            (&["ld-linux-x86-64.so.2", "--list", "/bin/rm"], None),
+            (&["ld-linux-x86-64.so.2", "--verify", "/bin/rm"], None),
+            (&["ld-linux-x86-64.so.2", "/bin/ls", "-l"], None),
+            (
+                &[
+                    "ld-linux-x86-64.so.2",
+                    "--audit",
+                    "/a.so",
+                    "/bin/rm",
+                    "-rf",
+                    "/",
+                ],
+                Some(Classified::OpaqueWrapper { argv_index: 0 }),
+            ),
+            (
+                &["ld-linux-x86-64.so.2", "-x", "/bin/rm"],
+                Some(Classified::OpaqueWrapper { argv_index: 0 }),
+            ),
+            // A multi-call binary given its applet as the first word.
+            (&["busybox", "rm", "-rf", "/"], rm_at(1)),
+            (&["/bin/toybox", "rm", "-rf", "/"], rm_at(1)),
+            (&["busybox", "ls"], None),
+            (&["busybox", "--list"], None),
+            (
+                &["busybox", "--install", "-s", "/bin"],
+                Some(Classified::OpaqueWrapper { argv_index: 0 }),
+            ),
             // Nested.
             (
                 &["env", "nice", "-n", "5", "sudo", "rm", "-rf", "/"],

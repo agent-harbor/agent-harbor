@@ -215,7 +215,7 @@ impl WindowsScmActivator {
     /// 2. the raw id, so an operator who named the SCM service after
     ///    the executor still gets a hit.
     /// 3. `ah-enrollment-daemon` — the per-host service
-    ///    `ah enroll daemon enable` registers, which multiplexes every
+    ///    `ah login service enable` registers, which multiplexes every
     ///    enrollment on the host and is the common case.
     ///
     /// A pure function so the mapping is unit-testable on any host.
@@ -276,7 +276,7 @@ impl ServiceActivator for WindowsScmActivator {
         }
 
         // Fallback: no SCM registration exists for any candidate name
-        // (nobody ran `ah enroll daemon enable` on this host). Spawn a
+        // (nobody ran `ah login service enable` on this host). Spawn a
         // detached `ah server enrollment-agent` so the dispatch can
         // still proceed, and warn so the operator knows the service is
         // not installed — the same shape as the launchd fallback above.
@@ -285,7 +285,7 @@ impl ServiceActivator for WindowsScmActivator {
             executor = %service_name,
             candidates = %candidates.join(", "),
             "no SCM service registered for this executor; falling back to direct spawn \
-             (run `ah enroll daemon enable` from an elevated shell to install the service)"
+             (run `ah login service enable` from an elevated shell to install the service)"
         );
         let bin = match &self.ah_binary {
             Some(p) => p.clone(),

@@ -314,31 +314,40 @@ Low-priority hooks (priority 1000) on subprocess functions:
 
 - `execve`, `execvp`, `execv`, `execvpe` (Linux), `execveat` (Linux)
 - `posix_spawn`, `posix_spawnp`
+- Linux: `fexecve`, `pidfd_spawn`, `pidfd_spawnp`, and the glibc functions
+  that reach the kernel through internal symbols no hook sees (`execl`,
+  `execle`, `execlp`, `system`, `popen`, `wordexp`, with the `_IO_popen` and
+  `__libc_system` aliases), re-implemented in `exec_wrappers.c` over the
+  hooked entry points and exported through `exec_trampolines.rs`
+  (`specs/Command-Execution-Tracing.md` § 8)
 
 **Hook Flow:**
 
-1. Lock the propagation registry
-2. Traverse the linked list of nodes
-3. Collect paths where `enabled.load(Ordering::Acquire)` is `true`
-4. Unlock the registry
-5. Append each path the environment's `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`
-   does not already name to its value, keeping every existing entry in its
-   order (the variable is created when absent): the child must still load
-   the libraries its parent preloaded
-6. Create new environment array with that `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`
-7. Call next hook or real function with modified environment
-8. Free the temporary environment array
+1. Walk the registry without its lock (it only grows at its head; a lock
+   another thread held at a `fork` would never be released in the child),
+   at most 64 nodes, and collect the paths whose `enabled` flag is set
+2. Rebuild the child's environment from the caller's `envp` (`NULL` is an
+   empty environment on Linux, as for `execve(2)`) and the configuration the
+   libraries latched at load (`latched_env`): pinned variables at their
+   values from load, overridable ones restored when removed or emptied, and
+   `LD_AUDIT` dropped in a veto-armed process
+3. Keep the caller's `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` value byte for
+   byte and append each collected path it does not already name, by path or
+   by file identity (the variable is created when absent): the child must
+   still load the libraries its parent preloaded
+4. Call the next hook or the real function with that environment; in a
+   veto-armed process an environment that cannot be built refuses the exec
+   with `ENOMEM` instead of passing the caller's on
+5. Release the environment block
 
 #### Memory Management
 
-Environment modification:
-
-- `modify_envp_with_injection()` - Allocates new envp array via `libc::malloc`
-- Duplicates each string via `libc::strdup`
-- Returns new NULL-terminated array
-- `free_modified_envp()` - Frees each string and the array itself
-
-This ensures the modified environment doesn't reference temporary Rust data.
+The rebuild runs in the child of a `vfork`, and of a `fork` from a
+multithreaded process, so it allocates nothing from the heap and takes no
+lock: it measures the child's environment, maps exactly that much with
+`mmap(2)`, writes it there, and `free_modified_envp()` unmaps it. A block
+that grew between measuring and writing (another thread's `setenv`) is
+discarded rather than overrun.
 
 ### Rationale for Per-Library Tracking
 

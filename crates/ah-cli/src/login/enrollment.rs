@@ -4,8 +4,8 @@
 //! The enrollment half of `ah login` (Login-First-Onboarding M6;
 //! `specs/CLI/login.md` § Planned Changes).
 //!
-//! `ah enroll` is being folded into `ah login`, so one command connects a
-//! machine to a hub whether a person signs in or an operator enrolls a host
+//! `ah enroll` was folded into `ah login`, so one command connects a machine
+//! to a hub whether a person signs in or an operator enrolls a host
 //! unattended. This module is the `ah login` surface of that:
 //!
 //! - the **unattended form** — `ah login --bootstrap-token[-file]`, the
@@ -17,9 +17,8 @@
 //! - the **enrollment subcommands** — `ah login list | status | pause |
 //!   resume | set-default | reload | share --team | service …`.
 //!
-//! None of it is a second implementation. Every path calls the functions in
-//! [`crate::enroll`] that `ah enroll` runs, so the two commands cannot drift
-//! while both exist; phase B of the milestone removes `ah enroll`.
+//! The registry operations themselves live in [`crate::enroll`], shared with
+//! `ah logout --enrollment` and the daemons that read the same registry.
 //!
 //! Who may use the operator forms is decided where it is today
 //! (Executor-Enrollment.md §2.3.1): the enrollment registry and the
@@ -39,8 +38,7 @@ use crate::enroll::{DaemonArgs, PauseArgs, ResumeArgs, SetDefaultArgs, ShareArgs
 /// Where the enrollment registry and the enrollment-agent's control socket
 /// live, for the commands that manage enrollments. The defaults are the ones
 /// every process on the host resolves (`EnrollmentPaths::resolve_for_host`);
-/// the flags exist for hosts and tests that relocate them, as `ah enroll`'s
-/// global options of the same names do.
+/// the flags exist for hosts and tests that relocate them.
 #[derive(Debug, Clone, Default, Args)]
 pub struct EnrollmentLocationArgs {
     /// Override the enrollment state directory (registry and per-enrollment
@@ -206,15 +204,15 @@ pub(crate) fn validate_subcommand(args: &super::LoginArgs) -> Result<()> {
 /// `ah login --bootstrap-token[-file] …`: write this host's operator
 /// enrollment for the hub, unattended. With `--api-key-file` the bootstrap
 /// token is minted against the hub with that key first (after the
-/// `--unless-enrolled` guard), exactly as `ah enroll install --api-key-file`.
+/// `--unless-enrolled` guard) (Self-Hosted-Fleet.md §3.2).
 ///
 /// The hub is `--server` resolved as every `ah login` resolves it (a catalog
 /// name or a raw URL); no session is read or written, and no browser or device
 /// grant runs. The enrollment is named by `--enrollment`, else by the hub's
 /// host — the name the daemon gives the automatic enrollment for the same hub,
 /// which is what makes a bootstrap token against a hub this machine is already
-/// signed in to **promote** that automatic enrollment, as `ah enroll install`
-/// does (Executor-Enrollment.md §2.4.4).
+/// signed in to **promote** that automatic enrollment (Executor-Enrollment.md
+/// §2.4.4).
 pub async fn run_unattended(args: &super::LoginArgs, config: &ConfigResult) -> Result<()> {
     validate_unattended(args)?;
     let remote_server = super::resolve_server(args.server.as_deref(), config)?;

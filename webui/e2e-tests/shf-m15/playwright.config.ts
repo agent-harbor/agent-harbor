@@ -9,7 +9,7 @@
  *
  * No mock server and no dev server: each spec starts the real `ah` binaries
  * it needs (`shf-m14/fleet-harness.ts`, shared with M14) — an `ah server start` hub, an
- * `ah server enrollment-agent` executor enrolled through `ah enroll install`,
+ * `ah server enrollment-agent` executor enrolled through `ah login --bootstrap-token-file`,
  * a workstation `ah daemon serve` — and drives the WebUI the daemon serves
  * from the CSR build (`AH_WEBUI_DIR`), exactly as `ah webui` serves it.
  * Shaped after `tpwi-m22/playwright.config.ts`, including the

@@ -1,7 +1,7 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! An enrollment's `last_error` (what `ah enroll status` and the daemon's
+//! An enrollment's `last_error` (what `ah login status` and the daemon's
 //! status show) is scrubbed of credentials (specs/Fleet-Observability.md
 //! FOBS-AREQ4): a hub's refusal may quote the token it was sent.
 //!

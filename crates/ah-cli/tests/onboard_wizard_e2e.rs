@@ -501,10 +501,10 @@ fn wizard_on(user: &UserHost, root: &Path) -> tui_testing::TestedTerminalProgram
 /// Signing in through the wizard is what puts the machine in the fleet.
 ///
 /// The point of this test is the ABSENCE of an enrollment step: the user signs
-/// in, and the daemon enrolls the machine on their behalf. Nothing here runs
-/// `ah enroll`, and the invocation log is asserted to prove it rather than
-/// leaving "we did not call it" as a property of how the test happens to be
-/// written.
+/// in, and the daemon enrolls the machine on their behalf. Nothing here enrolls
+/// it by hand (an unattended `ah login`), and the invocation log is asserted to
+/// prove it rather than leaving "we did not call it" as a property of how the
+/// test happens to be written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn e2e_onboard_sign_in_enrolls_machine() -> Result<()> {
     let mut log = TestLog::create(SUITE, "e2e_onboard_sign_in_enrolls_machine")?;
@@ -607,10 +607,16 @@ async fn e2e_onboard_sign_in_enrolls_machine() -> Result<()> {
     // including the daemon's own children, so this covers the whole run rather
     // than just what the test typed.
     let invocations = std::fs::read_to_string(&user.invocations).unwrap_or_default();
-    assert!(
-        !invocations.contains("enroll"),
-        "no `ah enroll` may run anywhere in this test; the invocation log was:\n{invocations}"
-    );
+    // `enroll` also catches the unattended `ah login`'s `--enrollment` and
+    // `--unless-enrolled`; its token, identity and fleet options are named on
+    // their own.
+    for forbidden in ["enroll", "--bootstrap-token", "--identity-", "--fleet-url"] {
+        assert!(
+            !invocations.contains(forbidden),
+            "nothing may enroll this machine by hand (an unattended `ah login`) anywhere \
+             in this test, but the invocation log mentions {forbidden}:\n{invocations}"
+        );
+    }
 
     proxy.stop();
     Ok(())

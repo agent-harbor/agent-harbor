@@ -23,6 +23,9 @@ paste = "1.0"
 [dev-dependencies]
 tempfile = "3"
 
+[build-dependencies]
+cc = "1.0"
+
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 exec-image-compat = { workspace = true }
 

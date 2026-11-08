@@ -585,9 +585,11 @@ _Amended in LU-M4:_ how a crashed viewer is found and reopened.
   an error exit included, is a crash. A crashed viewer is reopened when its
   session's socket is still served, at most 3 times within 60 s; after that
   the dead pane stays with what the viewer printed.
-- Until zellij, screen, WezTerm and kitty record their primitive, a crashed
-  viewer on them is not reopened automatically; `ah session attach
---running` reopens it in a new window.
+- Zellij, screen, WezTerm and kitty have no primitive: each can keep a dead
+  pane, but none can start a new process in it from outside, and replacing
+  the pane moves the layout (each backend's spec, § Replacing a Pane's
+  Process). A crashed viewer on them is not reopened automatically yet;
+  `ah session attach --running` reopens it in a new window.
 
 ### Several viewers
 

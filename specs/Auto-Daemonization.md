@@ -98,7 +98,7 @@ demand, with the same lifecycle that `ah acp` already proves out**.
   Discovery_) extends naturally.
 - **Zero-ceremony fleet membership**: whenever the daemon is running and the
   user holds a platform session, the daemon enrolls this host with that server
-  automatically — no `ah enroll install`, no pasted bootstrap token. See
+  automatically — no unattended `ah login`, no pasted bootstrap token. See
   _Automatic fleet enrollment_ below and
   [Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine).
 - **Modes, not installs**: the service artifacts are laid down once by the
@@ -1483,7 +1483,7 @@ What belongs here is the daemon-side lifecycle:
    reconcile reads the shared login store, which any compatible daemon serves.
 3. **Failures never escalate.** A reconciliation error (offline, expired
    session, `executor.self_enroll` denied by tenant policy) is recorded on the
-   row, logged, and surfaced by `ah enroll status` and in the GUI's connection
+   row, logged, and surfaced by `ah login status` and in the GUI's connection
    indicator. It does **not** fail the command that spawned the daemon and does
    **not** stop the daemon from serving local work. A machine with no network
    is a fully functional Agent Harbor install.
@@ -1515,7 +1515,7 @@ enrollment depend on an operator having installed a service (which defeats the
 feature on a personal machine), or let `ah logout` tear down a row an operator
 asserted. A second transport is the cheaper of those costs, and it is only paid
 on hosts that already run a system enrollment service. Both processes resolve
-the same state directory, so `ah enroll list` and `ah enroll status` still show
+the same state directory, so `ah login list` and `ah login status` still show
 one row per enrollment across both owners.
 
 ## Resident modes — what the user actually chooses
@@ -1534,7 +1534,7 @@ Three scopes, with different owners:
 
 | Scope                                                                                                   | Installed by                                                                                                                                                                                      | Activated by                                                         | Needs privilege?                 |
 | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | -------------------------------- |
-| **System services** (`ah-fs-snapshots-daemon`; on VM images `ah-bootstrap`, the enrollment-daemon unit) | Installer / OS package, shipped **inactive** where activation is a policy choice ([Packaging.md](Packaging.md), [Executor-Enrollment.md §2.3.2](Executor-Enrollment.md#232-nixos-specific-notes)) | `systemctl enable`, `launchctl bootstrap`, `ah enroll daemon enable` | Yes — paid once, at install time |
+| **System services** (`ah-fs-snapshots-daemon`; on VM images `ah-bootstrap`, the enrollment-daemon unit) | Installer / OS package, shipped **inactive** where activation is a policy choice ([Packaging.md](Packaging.md), [Executor-Enrollment.md §2.3.2](Executor-Enrollment.md#232-nixos-specific-notes)) | `systemctl enable`, `launchctl bootstrap`, `ah login service enable` | Yes — paid once, at install time |
 | **Per-user startup service** (LaunchAgent / `systemd --user` unit / `HKCU\…\Run` entry)                 | The installer (Nix modules, packages), or AH itself where no installer did, because writing into the user's own login items needs no privilege                                                    | `daemon.autostart` (`ah server autostart enable`)                    | **No**                           |
 | **Data-only modes** (fleet enrollment rows, hotkey bindings, always-on voice)                           | Nothing — these are rows in `enrollments.toml` and config keys                                                                                                                                    | `ah server remote-tasks`, Tier-1 settings                            | **No**                           |
 
@@ -1597,7 +1597,7 @@ worth stating as a requirement rather than leaving to whoever writes the string:
   so "only you, until you share it" is not reassurance — it is the actual
   authorization rule, and saying it here is what makes the default defensible.
 - **Do not name the mechanism.** No "executor", no "enrollment", no "QUIC".
-  Those are real and specified, and they belong in `ah enroll status` and the
+  Those are real and specified, and they belong in `ah login status` and the
   fleet view, not in a consent checkbox.
 
 When the user is not signed in, the second checkbox is shown **disabled** with
@@ -2116,7 +2116,8 @@ inherits. The new spec inherits and extends those tests:
 - **Automatic fleet enrollment**: against a real `ah server` (no mocks below
   the LLM), start the daemon with no platform session and assert the server's
   executor list is empty; run `ah login` against that server and assert the
-  executor appears, `source=auto`, without any `ah enroll` invocation; stop the
+  executor appears, `source=auto`, without any operator enrollment (no
+  unattended `ah login`, no `ah login` enrollment subcommand); stop the
   daemon and assert the executor transitions to offline; restart and assert the
   **same** executor id returns rather than a second row.
 - **Reconciliation on logout**: with a live auto-enrollment, run `ah logout`
@@ -2125,7 +2126,7 @@ inherits. The new spec inherits and extends those tests:
   is left untouched.
 - **Offline tolerance**: with a platform session pointing at an unreachable
   server, assert `ah task` still runs a local session to completion and that
-  the enrollment failure is visible in `ah enroll status` and nowhere else.
+  the enrollment failure is visible in `ah login status` and nowhere else.
 - **Resident modes**: `ah server autostart enable` then `status` reports
   `run_at_startup: true`, `enabled`, and names a per-user registration; the
   registration's program path is rewritten after the binary moves; `disable`

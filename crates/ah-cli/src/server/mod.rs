@@ -122,7 +122,7 @@ pub enum ServerCommands {
     ///
     /// Reads `$STATE/agent-harbor/enrollment-daemon/enrollments.toml`
     /// and serves the control-socket protocol used by
-    /// `ah enroll {reload,status,pause,resume,…}`. The actual QUIC
+    /// `ah login {reload,status,pause,resume,…}`. The actual QUIC
     /// connection pool lands in M10; M9 ships the CLI surface and
     /// hot-reload plumbing.
     #[command(name = "enrollment-agent")]

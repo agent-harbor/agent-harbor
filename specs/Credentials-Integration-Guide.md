@@ -166,11 +166,12 @@ default-region = "us-east-1"
 
 ```sh
 # On each developer's laptop:
-ah enroll install \
-    --remote-server https://ap.example.com \
-    --name team \
+ah login \
+    --server https://ap.example.com \
+    --identity-provider spiffe \
+    --enrollment team \
     --default
-ah login --api-key <the shared key>
+ah login --server https://ap.example.com --api-key-file <file holding the shared key>
 ```
 
 For a team of <10 developers a shared API key is acceptable. Rotate
@@ -231,13 +232,13 @@ the RBAC engine (Phase 3.C); see §3.4 for the schema.
 
 ```sh
 # On every executor host
-sudo ah enroll daemon enable          # systemd unit comes up dormant
-ah enroll install \
-    --remote-server https://ap.example.com \
-    --name prod \
+sudo ah login service enable          # systemd unit comes up dormant
+ah login \
+    --server https://ap.example.com \
+    --enrollment prod \
     --identity-provider vault \
     --identity-vault-addr https://vault.example.com \
-    --identity-vault-auth-method approle \
+    --identity-vault-token  <vault-token> \
     --identity-vault-mount  pki \
     --identity-vault-role   ah-executor \
     --default
@@ -246,17 +247,18 @@ ah enroll install \
 The Vault-based `IdentityProvider` (SC20 Phase 3.E) authenticates to
 Vault, requests a fresh leaf from `pki/issue/ah-executor`, and
 schedules renewal at 2/3 of the cert's TTL. The CA chain in the
-response feeds the rustls trust store automatically.
+response feeds the rustls trust store automatically. `ah login` gives
+Vault a token (`--identity-vault-token`); it has no option for AppRole or
+Kubernetes auth yet.
 
 When SPIRE is preferred (more rotation control, native attestation):
 
 ```sh
-ah enroll install \
-    --remote-server https://ap.example.com \
-    --name prod \
+ah login \
+    --server https://ap.example.com \
+    --enrollment prod \
     --identity-provider spiffe \
     --identity-spiffe-socket /run/spire/sockets/agent.sock \
-    --expected-server-id spiffe://example.org/ah/serve \
     --default
 ```
 
@@ -424,13 +426,17 @@ Per
 
 ```sh
 # Inside the ah-server pod
-ah enroll install \
-    --remote-server https://ah.ah-system.svc:443 \
-    --name in-cluster \
+ah login \
+    --server https://ah.ah-system.svc:443 \
+    --enrollment in-cluster \
     --identity-provider k8s-projected-token \
     --k8s-audience ah-server \
     --default
 ```
+
+☐ Planned. `ah login --identity-provider` does not accept
+`k8s-projected-token`, and `--k8s-audience` does not exist yet: the
+providers it takes today are `spiffe`, `files`, `vault` and `exec`.
 
 The daemon reads the projected SA token from
 `/var/run/secrets/tokens/ah-server` (mounted by the Helm chart) and
@@ -467,7 +473,7 @@ Cross-tenant traffic is blocked at the cluster level.
 
 ### 4.6 Troubleshooting
 
-- **"`ah enroll install` reports `tokenreview.authentication.k8s.io
+- **"the unattended `ah login` reports `tokenreview.authentication.k8s.io
 forbidden`"** — the `ah-server` ServiceAccount needs
   `tokenreviews` `create` on the apiGroup `authentication.k8s.io`.
   The Helm chart bundles this; for hand-rolled installs add it.
@@ -604,16 +610,17 @@ ah server start \
     --executor-trust-ca /etc/pki/ah/root.crt
 
 # Executor
-ah enroll install \
-    --remote-server https://ap.example.com \
-    --name onprem \
+ah login \
+    --server https://ap.example.com \
+    --enrollment onprem \
     --identity-provider files \
     --identity-cert /etc/pki/ah/host1.crt \
     --identity-key  /etc/pki/ah/host1.key \
-    --trust-bundle  /etc/pki/ah/root.crt \
-    --expected-server-san DNS:ap.example.com \
     --default
 ```
+
+`ah login` takes no trust bundle or expected server SAN for an enrollment:
+a `files` enrollment verifies the access point under the WebPKI peer policy.
 
 The `FilesIdentityProvider` watches the cert file with inotify /
 kqueue; replacing the file is the rotation event. No daemon restart

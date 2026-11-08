@@ -154,6 +154,19 @@ screen -S "$SESSION" -X stuff "bash -lc 'cd /path/with'\\''quote && echo \\$VAR'
 - The `-l` flag loads the user's shell environment
 - The `-c` flag executes the provided command string
 
+## Replacing a Pane's Process (Respawn)
+
+GNU Screen has no primitive for it, so `respawn_pane` reports
+`NotAvailable`. With `zombie` set, a window whose process has exited stays
+open, and it can run its command again, but only when someone presses the
+resurrect key in that window. No `screen -X` command restarts the process of
+a given window. Killing the window and creating a new one changes its number
+and its place in the layout, which a respawn must keep. A crashed viewer in
+a Screen window is therefore not reopened in place
+([Live-Upgrades.md § Restart in place](../Live-Upgrades.md#restart-in-place)).
+Viewer upgrades do not depend on this: they replace the viewer's process
+with `execve` in every backend.
+
 ## Scripting Interactive Answers (Send Keys)
 
 Agent Harbor uses Screen's `stuff` command to send text and simulate keystrokes in windows.

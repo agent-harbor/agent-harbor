@@ -21,7 +21,7 @@
 //! * the hub is a real single-user `ah server start` **process** (REST and
 //!   fleet QUIC, BYO executors enabled, file-backed SQLite);
 //! * each executor is a real `ah server enrollment-agent` **process**,
-//!   enrolled through the real `ah enroll install` with a token minted by the
+//!   enrolled through the real `ah login --bootstrap-token-file` with a token minted by the
 //!   operator route, connected over mTLS QUIC;
 //! * the native session is a synthetic Claude Code transcript placed in the
 //!   executor's own store (`$CLAUDE_CONFIG_DIR/projects/<slug>/<id>.jsonl`),

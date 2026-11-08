@@ -6,15 +6,16 @@
 // here exercises a Windows-specific path.
 #![cfg(unix)]
 
-//! `ah enroll install --api-key-file` (Self-Hosted-Fleet.md §3.2): a headless
-//! host that holds a long-lived, revocable API key mints its own single-use
-//! bootstrap token at install time instead of being handed one that has
-//! expired by the time its unit starts.
+//! `ah login --api-key-file` in the unattended form (Self-Hosted-Fleet.md
+//! §3.2): a headless host that holds a long-lived, revocable API key mints its
+//! own single-use bootstrap token at install time instead of being handed one
+//! that has expired by the time its unit starts.
 //!
-//! The unattended form of `ah login` (Login-First-Onboarding M6;
-//! CLI/login.md § Unattended enrollment and enrollment management) takes the
-//! same `--api-key-file` and runs the same install, so every scenario here
-//! runs through both commands.
+//! These scenarios used to drive `ah enroll install --api-key-file`, which was
+//! folded into this form (Login-First-Onboarding M6; CLI/login.md
+//! § Unattended enrollment and enrollment management). The location options (`--state-dir`,
+//! `--control-socket`) are global to `ah login`, so every scenario runs twice:
+//! with them before the unattended options and after them.
 //!
 //! The server is a `wiremock` stand-in for
 //! `POST /api/v1/executors/bootstrap-token`, answering in the shape of
@@ -98,7 +99,7 @@ impl Drop for TestLog {
     }
 }
 
-/// A JWT-shaped bootstrap token carrying the claims `ah enroll install`
+/// A JWT-shaped bootstrap token carrying the claims the unattended `ah login`
 /// decodes locally (the signature is the server's to check, not the CLI's).
 fn bootstrap_token(vm_id: &str) -> String {
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
@@ -118,9 +119,11 @@ fn bootstrap_token(vm_id: &str) -> String {
 /// The command an install runs through.
 #[derive(Clone, Copy, Debug)]
 enum Form {
-    /// `ah enroll install --remote-server <URL> --name hub …`.
-    EnrollInstall,
-    /// `ah login --server <URL> --enrollment hub …`, the unattended form.
+    /// `ah login --server <URL> --enrollment hub … --state-dir … --control-socket …`:
+    /// the location options after the unattended ones.
+    LocationLast,
+    /// `ah login --state-dir … --control-socket … --server <URL> --enrollment hub …`,
+    /// the order the NixOS module uses.
     Login,
 }
 
@@ -151,22 +154,22 @@ impl Host {
         }
     }
 
-    /// Run `ah enroll install --api-key-file … --unless-enrolled` (or the
-    /// `ah login` equivalent, per `form`) against `server`, with the process's
+    /// Run `ah login --api-key-file … --unless-enrolled` (its options in the
+    /// order `form` names) against `server`, with the process's
     /// tracing at `trace` into `ah_log`.
     fn install(&self, form: Form, server: &str, ah_log: &Path, log: &mut TestLog) -> Output {
         let mut command = Command::new(ah_bin());
         command.arg("--log-file").arg(ah_log).args(["--log-level", "trace"]);
         match form {
-            Form::EnrollInstall => {
+            Form::LocationLast => {
                 command
-                    .arg("enroll")
+                    .arg("login")
+                    .args(["--server", server])
+                    .args(["--enrollment", "hub"])
                     .arg("--state-dir")
                     .arg(&self.state_dir)
                     .arg("--control-socket")
-                    .arg(&self.control_socket)
-                    .args(["install", "--remote-server", server])
-                    .args(["--name", "hub"]);
+                    .arg(&self.control_socket);
             }
             Form::Login => {
                 command
@@ -249,14 +252,14 @@ fn assert_no_secret_leaks(output: &Output, ah_log: &Path, secrets: &[&str]) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_key_install_mints_once_and_later_runs_keep_the_identity() {
     mints_once_and_later_runs_keep_the_identity(
-        Form::EnrollInstall,
+        Form::LocationLast,
         "api_key_install_mints_once_and_later_runs_keep_the_identity",
     )
     .await;
 }
 
-/// The same, through the unattended form of `ah login`, which also signs
-/// nobody in.
+/// The same, with the location options first (the NixOS module's order);
+/// the unattended form also signs nobody in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_login_m6_api_key_mints_once_and_later_runs_keep_the_identity() {
     mints_once_and_later_runs_keep_the_identity(
@@ -360,13 +363,13 @@ async fn mints_once_and_later_runs_keep_the_identity(form: Form, test_name: &str
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn api_key_install_reports_a_refused_mint_and_writes_nothing() {
     reports_a_refused_mint_and_writes_nothing(
-        Form::EnrollInstall,
+        Form::LocationLast,
         "api_key_install_reports_a_refused_mint_and_writes_nothing",
     )
     .await;
 }
 
-/// The same, through the unattended form of `ah login`.
+/// The same, with the location options first (the NixOS module's order).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_login_m6_api_key_reports_a_refused_mint_and_writes_nothing() {
     reports_a_refused_mint_and_writes_nothing(

@@ -71,10 +71,13 @@ ah server start --host 0.0.0.0 --port 8080
 ah login --server https://harbor.yourcompany.com
 
 # 3. (Optional) Mint a bootstrap token for a headless build server
-ah executors mint-token --name build-linux-01 --labels os=linux,arch=x86_64
+ah executors mint-token --server <server-name> --executor-id build-linux-01
 
-# 4. On build-linux-01: install the systemd / launchd / Windows executor service
-sudo ah enroll install --token <enrolment-token> --server https://harbor.yourcompany.com
+# 4. On build-linux-01: start the systemd / launchd / Windows enrollment service
+#    and enroll the host unattended with the token
+sudo ah login service enable
+sudo ah login --server https://harbor.yourcompany.com --fleet-url <fleet-url> \
+  --bootstrap-token-file /run/secrets/ah-bootstrap-token
 ```
 
 ---

@@ -12,7 +12,7 @@
 //! Nothing is faked: the hub is a real `ah server start` **process** (REST +
 //! fleet QUIC over one SVID CA, API-key authenticated, file-backed SQLite), the
 //! executor a real `ah server enrollment-agent` **process** enrolled through
-//! the real `ah enroll install --bootstrap-token-file`. The hub is stopped and
+//! the real `ah login --bootstrap-token-file`. The hub is stopped and
 //! started three times on the same database and identity paths:
 //!
 //! 1. **Pre-M3 durable configuration** — `--server-identity files` with an
@@ -118,7 +118,7 @@ fn mode(path: &Path) -> u32 {
     std::fs::metadata(path).map(|m| m.permissions().mode() & 0o777).unwrap_or(0)
 }
 
-/// Run `ah enroll install` for the executor from a token file.
+/// Run `ah login --bootstrap-token-file` for the executor from a token file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn test_oss_hub_restart_keeps_enrollments() -> Result<()> {

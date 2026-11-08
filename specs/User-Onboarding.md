@@ -867,7 +867,7 @@ its phrasing is normative rather than a copywriting detail:
   ([Executor-Enrollment.md §2.4.5](Executor-Enrollment.md#245-authorization-self-enrolling-your-own-machine-is-not-an-admin-action)),
   and stating it is what makes the checked-by-default choice defensible.
 - **Do not name the mechanism.** No "executor", "enrollment", "SVID", or
-  "QUIC". Those are real and specified, and they belong in `ah enroll status`
+  "QUIC". Those are real and specified, and they belong in `ah login status`
   and the fleet view — not in a consent checkbox.
 
 **Failure handling:** a failed registration or a failed reconciliation is
@@ -887,7 +887,7 @@ Both keys record the user's choice. `autostart` is the run-at-startup setting
 the startup service reads at login; `ah server autostart status` reports it
 together with the registration the platform supervisor holds. For
 `accept-remote-tasks` the live enrollment state is reported by
-`ah server remote-tasks status` and `ah enroll status`.
+`ah server remote-tasks status` and `ah login status`.
 
 #### Step 3: Terminal Multiplexer Selection (Mandatory)
 
@@ -2476,7 +2476,7 @@ In Step 6 (Agent Setup):
 - `e2e_onboard_sign_in_enrolls_machine` — drives the wizard against a **real**
   `ah server` and a real daemon (only the LLM is mocked), completes the device
   flow, and asserts the machine appears in `GET /api/v1/executors` without any
-  `ah enroll` invocation anywhere in the test
+  operator enrollment (no unattended `ah login`) anywhere in the test
 - `e2e_onboard_default_modes_take_effect` — asserts that after a default-path
   run the login registration exists and points at the current binary, that the
   machine accepts remote tasks (it appears in `GET /api/v1/executors`), and
