@@ -735,15 +735,25 @@ So the daemon binds itself to its test run
 - **Owner.** `scripts/run-test-suite.sh` exports its own identity:
   `AH_TEST_SUITE_RUN_ID`, `AH_TEST_SUITE_OWNER_PID` and
   `AH_TEST_SUITE_OWNER_START_TIME` (on Linux the kernel start time in clock
-  ticks, field 22 of `/proc/<pid>/stat`; elsewhere the start time `ps` reports). Every test
+  ticks, field 22 of `/proc/<pid>/stat`; without `/proc`, as on macOS, the
+  start second as `LC_ALL=C TZ=UTC0 ps -o lstart=` prints it followed by a
+  space and `UTC`, e.g. `Tue Nov  3 09:14:05 2026 UTC`). Every test
   process inherits it, and the spawner passes it on to the daemon (its
   environment sanitization strips only recorder-scoped variables). A daemon
   whose environment holds a well-formed owner pid and start time polls that
   process once a second and shuts down once it is gone, is a zombie, or its
   pid names a process with another start time. Nothing in the suite has to run
-  for this, so it holds when the suite is `SIGKILL`ed. Without `/proc` only the
-  pid's existence is checked: a reused pid keeps a daemon alive longer, never
-  ends one wrongly.
+  for this, so it holds when the suite is `SIGKILL`ed. Without `/proc` the
+  daemon parses the recorded value into seconds since the epoch and compares
+  it with the owner's kernel start second (`proc_pidinfo`'s
+  `pbi_start_tvsec`, the value `ps` formats). The C locale and UTC make the
+  spelling independent of the locale and time zone of whichever process reads
+  it, and the trailing `UTC` marker tells it from the local-time `lstart` that suites
+  recorded before 2026-11-05. Both sides are whole seconds, so only a pid
+  reused within the second the suite started goes unnoticed. A value without
+  the marker, or a start the daemon cannot read, falls back to the pid's
+  existence alone: a reused pid then keeps a daemon alive longer, never ends
+  one wrongly.
 - **Home.** Under the test harness only (`NEXTEST` or `AH_TEST_HARNESS` in
   the environment, `ah_domain_types::test_harness::under_test_harness`), the
   daemon also polls its `AH_HOME` and the directory holding its PID file, and
@@ -761,16 +771,44 @@ in its startup, before it awaits its shutdown arm) ends with `_exit`. Without
 the owner variables and outside the test harness nothing is watched: a
 production daemon's lifetime is unchanged.
 
-Two rules keep the binding effective. A test that scrubs its child's
+**Never the primary's state or log.** A daemon under the test harness
+(`NEXTEST`, `AH_TEST_HARNESS`, or a non-empty `AH_TEST_SUITE_RUN_ID`)
+refuses to start, with an error that names the path and this rule, when one
+of its state directories (the state base `ah_state_base_dir`, the directory
+of `Database::default_daemon_path`, the PID file's directory) is the user's
+own state directory or lies inside it other than in a dev-mode worktree
+namespace (`{dirname}-{8 hex}`), or when its log file lies directly in the
+user's own log directory, where the user's daemon writes `daemon.log`
+(`ah_server::primary_state_guard`). The user's locations are the product's
+own resolvers asked with the process's `HOME` (`APPDATA`/`LOCALAPPDATA` on
+Windows) and without the `XDG_*` variables, which `run-test-suite.sh` points
+at its run's own directories: Linux `~/.local/state/agent-harbor` and
+`~/.local/share/agent-harbor` (also the log directory), macOS
+`~/Library/Application Support/agent-harbor` and `~/Library/Logs`. The check
+runs in `ah server start` / `ah daemon serve` before the log or the database
+is opened, and in the spawner before it opens a `--log-file` as the
+daemon's stderr. Outside the test harness an explicit `--log-file` or
+`AH_HOME` is honoured as before.
+
+Three rules keep the binding effective. A test that scrubs its child's
 environment of `AH_*` variables keeps `AH_TEST_SUITE_*`. And a daemon of the
 run that is still running when the suite command ends outlived its test while
 its home stayed: `scripts/check-test-daemons.sh`, run by `run-test-suite.sh`
 before its process cleanup, finds such daemons by this run's
-`AH_TEST_SUITE_RUN_ID` in `/proc/<pid>/environ` (never by path), waits a
+`AH_TEST_SUITE_RUN_ID` (never by path) in `/proc/<pid>/environ`, or, without
+`/proc` (macOS), as a whole `AH_TEST_SUITE_RUN_ID=<id>` token of the
+environment `ps -E -ww -o command=` prints (`AH_TEST_DAEMON_GUARD_FORCE_PS=1`
+selects that path where `/proc` exists, for its tests). It waits a
 grace period (`AH_TEST_DAEMON_GRACE_SECONDS`, default 35: long enough for a daemon
 released just before the suite ended to finish its shutdown or `_exit`), prints each
 survivor (pid, start, test, `AH_HOME`, command line), stops it, and fails the
-run even when every test passed. Separately, a daemon under the test harness
+run even when every test passed. A daemon of the run found on the user's own
+state or log (its `AH_HOME`; without `AH_HOME` outside dev mode, the default
+its own `HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME` and `AH_DAEMON_DB_PATH`
+resolve; or a log file in the user's log directory) fails the run too, even if it has ended by the end
+of the grace period: the check that the daemon's own refusal held. Before
+2026-11-05 the guard read `/proc` only and passed silently on macOS.
+Separately, a daemon under the test harness
 runs no host-wide ZFS pass unless its test asks for one
 ([FS-Snapshots-Overview.md § Tests never reach a real dataset](FS-Snapshots/FS-Snapshots-Overview.md#tests-never-reach-a-real-dataset)).
 
@@ -2226,4 +2264,5 @@ inherits. The new spec inherits and extends those tests:
 - [`crates/ah-server/tests/readiness_handshake.rs`](../crates/ah-server/tests/readiness_handshake.rs): Daemon socket readiness and startup handshake verification
 - [`crates/ah-cli/tests/daemon_installed_version_activation.rs`](../crates/ah-cli/tests/daemon_installed_version_activation.rs): Package manager version activation and hot handoff
 - [`crates/ah-cli/tests/daemon_test_run_binding.rs`](../crates/ah-cli/tests/daemon_test_run_binding.rs): A daemon an `ah` command auto-starts under the test harness ends when its test-run owner is `SIGKILL`ed and when its test home is removed; outside the harness it does neither (§ Test-run binding)
-- [`crates/cargo-test-catalog/tests/check_test_daemons.rs`](../crates/cargo-test-catalog/tests/check_test_daemons.rs): The suite guard names and stops a daemon of its own run that outlived its test, fails, and leaves other runs' daemons alone
+- [`crates/cargo-test-catalog/tests/check_test_daemons.rs`](../crates/cargo-test-catalog/tests/check_test_daemons.rs): The suite guard names and stops a daemon of its own run that outlived its test, fails, and leaves other runs' daemons alone; it names a daemon of the run on the user's own state or log; each case also through the `ps` path used without `/proc`
+- [`crates/ah-cli/tests/daemon_refuses_primary_state_under_test.rs`](../crates/ah-cli/tests/daemon_refuses_primary_state_under_test.rs): Under the test harness `ah server start` refuses the user's own state directory and the user's own `daemon.log` before creating either, and starts on an isolated home (§ Test-run binding)

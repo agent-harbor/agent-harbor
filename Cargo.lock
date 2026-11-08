@@ -2842,6 +2842,7 @@ dependencies = [
 name = "ah-logging"
 version = "0.6.17"
 dependencies = [
+ "ah-domain-types",
  "ah-rest-api-contract",
  "anyhow",
  "chrono",
@@ -4172,6 +4173,7 @@ dependencies = [
  "ah-domain-types",
  "ah-ipc",
  "ah-local-db",
+ "ah-logging",
  "ah-passthrough-protocol",
  "ah-proc-contain",
  "ah-proc-inspect",

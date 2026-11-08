@@ -180,6 +180,20 @@ pub fn workspace_identifier(path: &Path) -> String {
     format!("{}-{}", dirname, hash)
 }
 
+/// Whether `component` has the shape [`workspace_identifier`] gives a
+/// worktree namespace (`{dirname}-{8 hex digits}`), the directory dev mode
+/// appends below the per-user state and log locations. A path component, so it
+/// contains no separator.
+pub fn is_worktree_namespace_component(component: &str) -> bool {
+    let Some((name, hash)) = component.rsplit_once('-') else {
+        return false;
+    };
+    !name.is_empty()
+        && !component.contains(['/', '\\'])
+        && hash.len() == 8
+        && hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
 /// Get the workspace identifier for the current git worktree.
 ///
 /// Returns `Some(identifier)` if in a git worktree, `None` otherwise.
@@ -597,9 +611,18 @@ pub fn ah_state_base_dir() -> Option<PathBuf> {
 /// The platform state base of [`ah_state_base_dir`], before worktree
 /// isolation and without the `AH_HOME` override.
 fn platform_state_base_dir() -> Option<PathBuf> {
-    fn non_empty(key: &str) -> Option<PathBuf> {
-        std::env::var_os(key).filter(|value| !value.is_empty()).map(PathBuf::from)
-    }
+    platform_state_base_dir_with(|key| std::env::var_os(key))
+}
+
+/// The platform state base of [`ah_state_base_dir`] (no `AH_HOME`, no
+/// worktree suffix) resolved from an injected environment: the per-user
+/// location the user's own daemon keeps its state in. The test-harness guard
+/// on a daemon's state directory (`ah_server::primary_state_guard`) asks it
+/// with the environment it treats as the user's.
+pub fn platform_state_base_dir_with(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<PathBuf> {
+    let non_empty = |key: &str| env(key).filter(|value| !value.is_empty()).map(PathBuf::from);
     #[cfg(target_os = "linux")]
     {
         let state = non_empty("XDG_STATE_HOME")

@@ -768,23 +768,28 @@ impl UserHost {
     /// under `%APPDATA%/agent-harbor`. A single hardcoded layout is wrong on
     /// every other platform — the previous `Library/Logs` spelling could never
     /// observe a Linux daemon.
+    ///
+    /// In dev mode (the dev shell exports `AH_DEV_MODE=1`, and the host does
+    /// not scrub it) the log moves into the worktree's namespace below that
+    /// directory (`ah_logging::log_dir_for`), as the daemon's state does. The
+    /// namespace is the one this test process resolves, which is the `ah`
+    /// child's only for a host without [`Self::with_workspace`] (the child
+    /// then runs in this process's working directory).
     pub fn daemon_log_path(&self) -> PathBuf {
+        assert!(
+            self.workspace.is_none(),
+            "daemon_log_path resolves the dev-mode namespace of this process's working directory"
+        );
         #[cfg(target_os = "macos")]
-        {
-            self.home.join("Library").join("Logs").join("daemon.log")
-        }
+        let primary = self.home.join("Library").join("Logs");
         #[cfg(target_os = "linux")]
-        {
-            self.home.join(".local").join("share").join("agent-harbor").join("daemon.log")
-        }
+        let primary = self.home.join(".local").join("share").join("agent-harbor");
         #[cfg(target_os = "windows")]
-        {
-            self.appdata.join("agent-harbor").join("daemon.log")
-        }
+        let primary = self.appdata.join("agent-harbor");
         #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-        {
-            self.home.join("agent-harbor.log")
-        }
+        let primary = self.home.clone();
+        ah_logging::log_dir_for(&primary, ah_domain_types::get_worktree_suffix().as_deref())
+            .join("daemon.log")
     }
 }
 

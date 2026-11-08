@@ -268,6 +268,10 @@ Log output destination is determined automatically based on binary type and prov
 - **Linux**: `~/.local/share/agent-harbor/{binary-name}.log`
 - **Windows**: `%APPDATA%\agent-harbor\{binary-name}.log`
 
+A dev build in dev mode inside a git worktree logs below the worktree's own
+`{dirname}-{hash}` directory instead, the component that isolates its state
+([Local-State-Channels.md](Local-State-Channels.md)).
+
 #### Optional CLI Parameters
 
 These parameters control log output format and file location:

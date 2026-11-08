@@ -22,6 +22,15 @@
 //!
 //! Each case uses a run id of its own, so the guards of real runs on the host
 //! never match these stand-ins, and these never match real daemons.
+//!
+//! Every case runs twice: reading `/proc` ([`Mode::Procfs`]) and reading
+//! `ps` as the guard does where there is no `/proc` ([`Mode::Ps`], selected
+//! with `AH_TEST_DAEMON_GUARD_FORCE_PS=1`; procps's `ps eww` prints what
+//! macOS's `ps -E` does). Before 2026-11-05 the guard exited 0 without
+//! `/proc`, and a macOS test daemon whose suite had died ran on for two days.
+//!
+//! The primary-state cases give the guard a fake `HOME`, so "the user's own
+//! state and log" are directories of the case.
 
 #![cfg(target_os = "linux")]
 
@@ -69,13 +78,65 @@ fn stand_in_daemon_sleeps() {
 /// A stand-in whose command line is `<dir>/ah … <subcommand…>` and whose
 /// environment carries `run_id` (none when `None`).
 fn spawn_stand_in(dir: &Path, run_id: Option<&str>, subcommand: [&str; 2]) -> Child {
+    spawn_stand_in_with(dir, run_id, subcommand, &dir.join("ah-home"), None)
+}
+
+/// [`spawn_stand_in`] with the stand-in's `AH_HOME`, and a `--log-file`
+/// argument. libtest takes what follows `--` as test-name filters, so the
+/// stand-in still runs only [`stand_in_daemon_sleeps`].
+fn spawn_stand_in_with(
+    dir: &Path,
+    run_id: Option<&str>,
+    subcommand: [&str; 2],
+    ah_home: &Path,
+    log_file: Option<&Path>,
+) -> Child {
+    let mut command = stand_in_command(dir, run_id, subcommand, log_file);
+    command.env("AH_HOME", ah_home);
+    command.spawn().expect("spawn a stand-in daemon")
+}
+
+/// A stand-in with only `env` (plus what the stand-in itself needs) as its
+/// environment. A small environment keeps `ps eww` complete: procps cuts a
+/// process's command line and environment at 128 KiB, and the dev shell's
+/// environment is larger than that, so on the `ps` path the variables that
+/// sort last (`XDG_*`) would otherwise read as unset.
+fn spawn_stand_in_env(
+    dir: &Path,
+    run_id: Option<&str>,
+    subcommand: [&str; 2],
+    log_file: Option<&Path>,
+    env: &[(&str, &Path)],
+) -> Child {
+    let mut command = stand_in_command(dir, run_id, subcommand, log_file);
+    command.env_clear().env(STAND_IN_ENV, "1");
+    if let Some(run_id) = run_id {
+        command.env("AH_TEST_SUITE_RUN_ID", run_id);
+    }
+    for (name, value) in env {
+        command.env(name, value);
+    }
+    command.spawn().expect("spawn a stand-in daemon")
+}
+
+/// The command of a stand-in whose command line is `<dir>/ah … <subcommand…>`
+/// and whose environment carries `run_id` (none when `None`).
+fn stand_in_command(
+    dir: &Path,
+    run_id: Option<&str>,
+    subcommand: [&str; 2],
+    log_file: Option<&Path>,
+) -> Command {
     let mut command = Command::new(std::env::current_exe().expect("this test binary"));
     command
         .arg0(dir.join("ah"))
-        .args(["--exact", "stand_in_daemon_sleeps", "--nocapture"])
+        .args(["--exact", "stand_in_daemon_sleeps", "--nocapture"]);
+    if let Some(log_file) = log_file {
+        command.arg("--").arg("--log-file").arg(log_file);
+    }
+    command
         .args(subcommand)
         .env(STAND_IN_ENV, "1")
-        .env("AH_HOME", dir.join("ah-home"))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -83,7 +144,7 @@ fn spawn_stand_in(dir: &Path, run_id: Option<&str>, subcommand: [&str; 2]) -> Ch
         Some(run_id) => command.env("AH_TEST_SUITE_RUN_ID", run_id),
         None => command.env_remove("AH_TEST_SUITE_RUN_ID"),
     };
-    command.spawn().expect("spawn a stand-in daemon")
+    command
 }
 
 /// Whether `child` still runs (reaping it if it has exited).
@@ -119,14 +180,49 @@ impl Drop for StandIns {
     }
 }
 
-fn run_guard(root: &Path, run_id: &str) -> std::process::Output {
-    Command::new(root.join("scripts/check-test-daemons.sh"))
+/// How the guard reads other processes.
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    Procfs,
+    /// As without `/proc` (macOS).
+    Ps,
+}
+
+impl Mode {
+    /// What the guard's report says it read processes through.
+    fn read_via(self) -> &'static str {
+        match self {
+            Self::Procfs => "(read via: /proc)",
+            Self::Ps => "(read via: ps)",
+        }
+    }
+}
+
+fn run_guard(root: &Path, run_id: &str, mode: Mode) -> std::process::Output {
+    run_guard_with_home(root, run_id, mode, None)
+}
+
+/// The guard, with `home` as its `HOME` (the user whose state it protects).
+fn run_guard_with_home(
+    root: &Path,
+    run_id: &str,
+    mode: Mode,
+    home: Option<&Path>,
+) -> std::process::Output {
+    let mut command = Command::new(root.join("scripts/check-test-daemons.sh"));
+    command
         .env("AH_TEST_SUITE_RUN_ID", run_id)
         .env("AH_TEST_DAEMON_GRACE_SECONDS", "1")
         .current_dir(root)
-        .stdin(Stdio::null())
-        .output()
-        .expect("run check-test-daemons.sh")
+        .stdin(Stdio::null());
+    match mode {
+        Mode::Procfs => command.env_remove("AH_TEST_DAEMON_GUARD_FORCE_PS"),
+        Mode::Ps => command.env("AH_TEST_DAEMON_GUARD_FORCE_PS", "1"),
+    };
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    command.output().expect("run check-test-daemons.sh")
 }
 
 fn record(log: &Path, label: &str, output: &std::process::Output) {
@@ -152,8 +248,17 @@ fn hint(log: &Path) -> String {
 
 #[test]
 fn a_daemon_of_this_run_that_outlived_its_test_fails_the_run_and_is_stopped() {
+    survivor_case(Mode::Procfs);
+}
+
+#[test]
+fn a_daemon_of_this_run_that_outlived_its_test_fails_the_run_and_is_stopped_without_procfs() {
+    survivor_case(Mode::Ps);
+}
+
+fn survivor_case(mode: Mode) {
     let root = workspace_root();
-    let log = unique_log_path(&root, "survivor");
+    let log = unique_log_path(&root, &format!("survivor-{mode:?}"));
     let dir = tempfile::Builder::new().prefix("ah-ctd-").tempdir().expect("stand-in dir");
     let run_id = format!("ctd-{}-{}", std::process::id(), nonce());
     let other_run = format!("{run_id}-other");
@@ -169,13 +274,22 @@ fn a_daemon_of_this_run_that_outlived_its_test_fails_the_run_and_is_stopped() {
     }
     let [owned, other, unmarked, owned_serve] = [0, 1, 2, 3].map(|index| stand_ins.0[index].id());
 
-    let output = run_guard(&root, &run_id);
+    let output = run_guard(&root, &run_id, mode);
     record(&log, "guard with survivors", &output);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(
         output.status.code(),
         Some(1),
         "a surviving daemon of the run must fail it; {}",
+        hint(&log)
+    );
+    assert!(
+        stderr.contains(&format!(
+            "outlived the tests that started them {}",
+            mode.read_via()
+        )),
+        "the guard must find the survivors {}; {}",
+        mode.read_via(),
         hint(&log)
     );
     for pid in [owned, owned_serve] {
@@ -220,7 +334,7 @@ fn a_daemon_of_this_run_that_outlived_its_test_fails_the_run_and_is_stopped() {
     );
 
     // With the survivors gone, the same run passes.
-    let output = run_guard(&root, &run_id);
+    let output = run_guard(&root, &run_id, mode);
     record(&log, "guard after the survivors are gone", &output);
     assert!(
         output.status.success(),
@@ -231,8 +345,17 @@ fn a_daemon_of_this_run_that_outlived_its_test_fails_the_run_and_is_stopped() {
 
 #[test]
 fn a_run_without_survivors_passes_and_touches_nothing() {
+    clean_case(Mode::Procfs);
+}
+
+#[test]
+fn a_run_without_survivors_passes_and_touches_nothing_without_procfs() {
+    clean_case(Mode::Ps);
+}
+
+fn clean_case(mode: Mode) {
     let root = workspace_root();
-    let log = unique_log_path(&root, "clean");
+    let log = unique_log_path(&root, &format!("clean-{mode:?}"));
     let dir = tempfile::Builder::new().prefix("ah-ctd-").tempdir().expect("stand-in dir");
     let run_id = format!("ctd-{}-{}", std::process::id(), nonce());
 
@@ -248,7 +371,7 @@ fn a_run_without_survivors_passes_and_touches_nothing() {
         wait_exec(child, dir.path());
     }
 
-    let output = run_guard(&root, &run_id);
+    let output = run_guard(&root, &run_id, mode);
     record(&log, "guard", &output);
     assert!(
         output.status.success(),
@@ -258,6 +381,152 @@ fn a_run_without_survivors_passes_and_touches_nothing() {
     assert!(
         stand_ins.0.iter_mut().all(running),
         "the guard must not stop daemons that are not this run's; {}",
+        hint(&log)
+    );
+}
+
+#[test]
+fn a_daemon_of_this_run_on_the_primary_state_or_log_fails_the_run() {
+    primary_case(Mode::Procfs);
+}
+
+#[test]
+fn a_daemon_of_this_run_on_the_primary_state_or_log_fails_the_run_without_procfs() {
+    primary_case(Mode::Ps);
+}
+
+/// Belt and braces for the daemon's own refusal
+/// (`ah_server::primary_state_guard`): a daemon of the run whose `AH_HOME` is
+/// the user's own state directory, or whose log is the user's own
+/// `daemon.log`, or which has no `AH_HOME` and resolves the user's default,
+/// is named as such; one in a dev-mode worktree namespace, or without
+/// `AH_HOME` on the suite's redirected `XDG_*` directories, is not.
+fn primary_case(mode: Mode) {
+    let root = workspace_root();
+    let log = unique_log_path(&root, &format!("primary-{mode:?}"));
+    let dir = tempfile::Builder::new().prefix("ah-ctd-").tempdir().expect("stand-in dir");
+    let run_id = format!("ctd-{}-{}", std::process::id(), nonce());
+    let home = dir.path().join("home");
+    let primary_state = home.join(".local/state/agent-harbor");
+    let primary_log = home.join(".local/share/agent-harbor/daemon.log");
+
+    let mut stand_ins = StandIns(vec![
+        spawn_stand_in_with(
+            dir.path(),
+            Some(&run_id),
+            ["server", "start"],
+            &primary_state,
+            None,
+        ),
+        spawn_stand_in_with(
+            dir.path(),
+            Some(&run_id),
+            ["server", "start"],
+            &dir.path().join("ah-home"),
+            Some(&primary_log),
+        ),
+        spawn_stand_in_with(
+            dir.path(),
+            Some(&run_id),
+            ["server", "start"],
+            &primary_state.join("wt-0123abcd"),
+            Some(&dir.path().join("ah-home/daemon.log")),
+        ),
+        // No AH_HOME, outside dev mode, the user's HOME and no XDG
+        // redirection: the default it resolves is the user's own.
+        spawn_stand_in_env(
+            dir.path(),
+            Some(&run_id),
+            ["server", "start"],
+            Some(&dir.path().join("ah-home/default.log")),
+            &[("HOME", &home)],
+        ),
+        // No AH_HOME either, but the suite's redirected XDG directories (as
+        // `run-test-suite.sh` exports them): its state is the run's, not the
+        // user's, and the daemon's own refusal allows it.
+        spawn_stand_in_env(
+            dir.path(),
+            Some(&run_id),
+            ["server", "start"],
+            Some(&dir.path().join("ah-home/redirected.log")),
+            &[
+                ("HOME", &home),
+                ("XDG_STATE_HOME", &dir.path().join("xdg-state")),
+                ("XDG_DATA_HOME", &dir.path().join("xdg-data")),
+            ],
+        ),
+    ]);
+    for child in &stand_ins.0 {
+        wait_exec(child, dir.path());
+    }
+    let [on_state, on_log, namespaced, defaulted, redirected] =
+        [0, 1, 2, 3, 4].map(|index| stand_ins.0[index].id());
+
+    let output = run_guard_with_home(&root, &run_id, mode, Some(&home));
+    record(&log, "guard with primary-state daemons", &output);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{}", hint(&log));
+    let (primary_section, _) = stderr
+        .split_once("outlived the tests")
+        .unwrap_or_else(|| panic!("the survivors are reported too; {}", hint(&log)));
+    assert!(
+        primary_section.contains(&format!(
+            "used the user's own daemon state directory or log {}",
+            mode.read_via()
+        )),
+        "the guard must report daemons on the user's own state or log; {}",
+        hint(&log)
+    );
+    for (pid, why) in [
+        (
+            on_state,
+            format!(
+                "its AH_HOME {} is the user's own state directory",
+                primary_state.display()
+            ),
+        ),
+        (
+            on_log,
+            format!(
+                "its log file {} is in the user's own log directory",
+                primary_log.display()
+            ),
+        ),
+        (
+            defaulted,
+            format!(
+                "it has no AH_HOME and no dev-mode namespace, so its state {} is the user's own",
+                primary_state.display()
+            ),
+        ),
+    ] {
+        assert!(
+            primary_section.contains(&format!("pid:     {pid}\n  why:     {why}\n")),
+            "the guard must name {pid} ({why}); {}",
+            hint(&log)
+        );
+    }
+    for (pid, what) in [
+        (namespaced, "a daemon in a worktree namespace"),
+        (
+            redirected,
+            "a daemon on the suite's redirected XDG directories",
+        ),
+    ] {
+        assert!(
+            !primary_section.contains(&format!("pid:     {pid}\n")),
+            "{what} is not on the user's own state; {}",
+            hint(&log)
+        );
+    }
+    // All of them outlived their (absent) tests and are stopped.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while stand_ins.0.iter_mut().any(running) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        !stand_ins.0.iter_mut().any(running),
+        "the guard must stop the survivors; {}",
         hint(&log)
     );
 }

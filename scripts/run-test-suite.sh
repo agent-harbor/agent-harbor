@@ -270,7 +270,15 @@ suite_owner_start_identity() {
     [[ "$#" -ge 20 ]] || return 1
     printf '%s\n' "${20}"
   else
-    ps -o lstart= -p "$$" 2>/dev/null | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//'
+    # No /proc (macOS): the start second as `lstart` in the C locale and in
+    # UTC, marked ` UTC`, e.g. `Tue Nov  3 09:14:05 2026 UTC`. The daemon
+    # compares it with the owner's kernel start second, so neither the locale
+    # nor the time zone of the process that reads it may change its spelling
+    # (test_run_binding::parse_utc_lstart).
+    local lstart
+    lstart="$(LC_ALL=C TZ=UTC0 ps -o lstart= -p "$$" 2>/dev/null | awk '{$1 = $1; print}')"
+    [[ -n "$lstart" ]] || return 1
+    printf '%s UTC\n' "$lstart"
   fi
 }
 
