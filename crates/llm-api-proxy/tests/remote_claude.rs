@@ -36,6 +36,8 @@
 //!
 //! Every token, key and account here is a fake test value.
 
+#[path = "support/content_encoding.rs"]
+mod content_encoding;
 #[path = "support/rotating_provider.rs"]
 mod rotating_provider;
 #[path = "support/remote_proxy.rs"]
@@ -172,13 +174,21 @@ async fn tunnel(
 /// Claude Code's `POST /v1/messages` with its placeholder access token as
 /// the bearer (subscription mode: the OAuth beta header).
 fn messages_request() -> String {
+    messages_request_offering(None)
+}
+
+/// [`messages_request`], with the agent's `Accept-Encoding` when given.
+fn messages_request_offering(accept_encoding: Option<&str>) -> String {
     let access = ah_credentials::held_placeholder::placeholder_access_token(chrono::Utc::now());
     let body =
         r#"{"model":"claude-sim","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}"#;
+    let accept = accept_encoding
+        .map(|value| format!("accept-encoding: {value}\r\n"))
+        .unwrap_or_default();
     format!(
         "POST /v1/messages HTTP/1.1\r\nHost: {ANTHROPIC_HOST}\r\ncontent-type: application/json\r\n\
          anthropic-version: 2023-06-01\r\nanthropic-beta: oauth-2025-04-20\r\n\
-         authorization: Bearer {access}\r\ncontent-length: {}\r\n\r\n{body}",
+         authorization: Bearer {access}\r\n{accept}content-length: {}\r\n\r\n{body}",
         body.len()
     )
 }
@@ -815,8 +825,19 @@ async fn a_held_claude_login_needs_a_ca_that_permits_its_token_host() {
 ///    the refused one is the host's default.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_login_its_organization_refuses_is_marked_and_the_session_moves() {
-    for status in [401_u16, 403] {
-        let name = format!("held_login_organization_refusal_{status}");
+    // Decision Q116: also compressed, as Anthropic answers Claude Code
+    // (which offers `gzip, deflate, br, zstd`) with `br`.
+    for (status, coding) in [
+        (401_u16, None),
+        (403, None),
+        (401, Some("br")),
+        (403, Some("br")),
+        (403, Some("zstd")),
+    ] {
+        let label =
+            coding.map_or_else(|| status.to_string(), |coding| format!("{status}-{coding}"));
+        let accept_encoding = coding.map(|_| "gzip, deflate, br, zstd");
+        let name = format!("held_login_organization_refusal_{label}");
         let mut log = TestLog::new(&name);
         let work = tempfile::tempdir().expect("tempdir");
         let sim = RotatingProviderSim::start(work.path(), Duration::from_secs(600)).await;
@@ -827,6 +848,14 @@ async fn a_held_login_its_organization_refuses_is_marked_and_the_session_moves()
         add_held(&setup, "spare", spare.claude_credentials_json()).await;
         setup.set_default_account("claude", "org-refused");
         sim.refuse_family_organization(refused.family, status);
+        if let Some(coding) = coding {
+            let encode: rotating_provider::BodyEncoder = match coding {
+                "br" => |body| content_encoding::encode_content("br", body),
+                "zstd" => |body| content_encoding::encode_content("zstd", body),
+                other => panic!("no encoder for {other}"),
+            };
+            sim.compress_errors(coding, encode);
+        }
         let proxy = setup.start(&mut log, &name).await;
         let ca_pem = setup.ca_pem();
 
@@ -836,18 +865,25 @@ async fn a_held_login_its_organization_refuses_is_marked_and_the_session_moves()
             &mut log,
             VALID_TOKEN,
             None,
-            &format!("org-{status}-1"),
+            &format!("org-{label}-1"),
         )
         .await;
         log.check(
             first["account"] == "org-refused",
-            format!("{status}: bound to the default: {first}"),
+            format!("{label}: bound to the default: {first}"),
         );
-        let response = tunnel(&proxy, &ca_pem, ANTHROPIC_HOST, &auth, &messages_request()).await;
+        let response = tunnel(
+            &proxy,
+            &ca_pem,
+            ANTHROPIC_HOST,
+            &auth,
+            &messages_request_offering(accept_encoding),
+        )
+        .await;
         log.check(
             response.status == 200 && !response.body_text().contains(ORGANIZATION_REFUSAL_MESSAGE),
             format!(
-                "{status}: the agent gets the spare's answer, not the refusal: {} {}",
+                "{label}: the agent gets the spare's answer, not the refusal: {} {}",
                 response.status,
                 response.body_text()
             ),
@@ -860,7 +896,7 @@ async fn a_held_login_its_organization_refuses_is_marked_and_the_session_moves()
             .collect();
         log.check(
             statuses == [status, 200],
-            format!("{status}: one refused attempt, then the replay on the spare: {statuses:?}"),
+            format!("{label}: one refused attempt, then the replay on the spare: {statuses:?}"),
         );
         let session_id = first["capture_session_id"].as_str().expect("capture_session_id");
         let events = std::fs::read_to_string(
@@ -870,7 +906,7 @@ async fn a_held_login_its_organization_refuses_is_marked_and_the_session_moves()
         log.line(format!("events: {events}"));
         log.check(
             events.contains("\"account_switched\"") && events.contains("\"account_unhealthy\""),
-            format!("{status}: the session switched because the login is unhealthy"),
+            format!("{label}: the session switched because the login is unhealthy"),
         );
         let health_path =
             setup.credentials_dir.join(ah_credentials::account_health::ACCOUNT_HEALTH_FILE);
@@ -894,7 +930,7 @@ async fn a_held_login_its_organization_refuses_is_marked_and_the_session_moves()
             }
             if std::time::Instant::now() > deadline {
                 log.fail(format!(
-                    "{status}: the refused login is never marked unhealthy"
+                    "{label}: the refused login is never marked unhealthy"
                 ));
             }
             sleep(Duration::from_millis(50)).await;
@@ -903,26 +939,37 @@ async fn a_held_login_its_organization_refuses_is_marked_and_the_session_moves()
         log.check(
             record["cause"] == "organization_refused"
                 && record["failure_class"] == "oauth_org_not_allowed",
-            format!("{status}: marked at its first refusal, needing an operator: {record}"),
+            format!("{label}: marked at its first refusal, needing an operator: {record}"),
         );
-        let next = tunnel(&proxy, &ca_pem, ANTHROPIC_HOST, &auth, &messages_request()).await;
+        let next = tunnel(
+            &proxy,
+            &ca_pem,
+            ANTHROPIC_HOST,
+            &auth,
+            &messages_request_offering(accept_encoding),
+        )
+        .await;
         let (fresh, _) = open(
             &proxy,
             &ca_pem,
             &mut log,
             VALID_TOKEN,
             None,
-            &format!("org-{status}-2"),
+            &format!("org-{label}-2"),
         )
         .await;
         log.check(
             next.status == 200
                 && sim.inferences().iter().filter(|request| request.status == status).count() == 1,
-            format!("{status}: the session's next request costs the refused login nothing"),
+            format!("{label}: the session's next request costs the refused login nothing"),
         );
         log.check(
             fresh["account"] == "spare",
-            format!("{status}: a new session is not given the refused default: {fresh}"),
+            format!("{label}: a new session is not given the refused default: {fresh}"),
+        );
+        log.check(
+            sim.compressed_errors() == usize::from(coding.is_some()),
+            format!("{label}: the refusal was sent compressed when a coding was offered"),
         );
         assert_no_issued_token(&mut log, "device", &response.body_text(), &sim);
     }

@@ -2,7 +2,7 @@
 
 * Issue
   :PROPERTIES:
-  :status: open
+  :status: in-progress
   :recorded: 2026-11-07
   :observed_in: high-mem-server, fleet pin 6zr8x8g9 (ah 0.6.16), =ah claude ... -- --version= probes
   :area: crates/ah-cli/src/session_progress.rs (opening the notification store at launch), crates/ah-notification-routing (migration lock), crates/ah-local-db
@@ -58,3 +58,88 @@
   Open the notification store off the launch's critical path (in the background,
   publishing once it is open), and find which of the long-running sessions holds
   the write lock for seconds at a time.
+
+* Root cause found in the code (not reproduced on the live host)
+
+  The live process (pid 1019773 on high-mem-server) could not be inspected: this
+  workstation's key is refused there (=publickey=). The mechanism below comes
+  from the code and from a scenario test, not from the host.
+
+  - =NotificationStore::open_at_url= set =journal_mode(WAL)= on the connect
+    options, so sqlx issued =PRAGMA journal_mode = WAL= on every pooled
+    connection. =ah-local-db= documents that assigning it while the file is
+    already in WAL can ask SQLite for a transition lock the busy handler cannot
+    wait on (=ensure_sqlite_file_uses_wal=). This matches the =PRAGMA journal_mode
+    = WAL (notification store)= line at 01:59:09 followed by the lock error.
+  - =run_migrations= took the write lock on every open, even when the schema was
+    already current (the =ON CONFLICT DO UPDATE= lock-row write ran
+    unconditionally), so every launch and every viewer open competed for the
+    file's one writer.
+  - =ProgressChannel::open= gave the store open no bound of its own; the 5 s
+    busy wait stacked on a 10 s pool acquire timeout.
+
+* What changed (this push)
+
+  - Spec: =specs/Agent-Notification-Channel.md= § "Opening the queue does not take
+    the daemon's write lock" (current-schema opens take no write lock; WAL is
+    assigned only when needed; launch opens are bounded by
+    =LAUNCH_DATABASE_LOCK_WAIT= with a named cause; the daemon is the single
+    writer as the target, with the gap recorded here).
+  - =crates/ah-notification-routing/src/store.rs=: =ensure_wal= assigns WAL only
+    when the file is not in it; =schema_is_current= validates a current schema in
+    a read-only transaction and returns before the migration path; the migration
+    compares against =CURRENT_SCHEMA_STATE=.
+  - =crates/ah-cli/src/session_progress.rs=: the notification store open is
+    bounded by =LAUNCH_DATABASE_LOCK_WAIT=; on timeout the run logs and prints
+    one named line and publishes nothing.
+  - Test: =crates/ah-notification-routing/tests/open_under_daemon_write_lock.rs=
+    (=opening_a_current_store_takes_no_write_lock=). It fails on the previous
+    =store.rs= (the open waited for the blocker) and passes with this change.
+    =genesis_schema.rs='s =migrations_over_a_current_database_wait_for_an_unrelated_writer=
+    comment is corrected; the package passes (275/275).
+
+* Still open
+
+  - *Direct writers to =daemon.sqlite= outside the daemon are not moved.* Viewers
+    and launchers still open the database and write it in about 70 call sites
+    (=grep -rn "Database::open_sqlite_path\|default_daemon_path\|NotificationStore::open"
+    crates apps=), among them =run_sessions.rs=, =session_progress.rs=,
+    =agent/session_affinity.rs=, =agent/prompt_assembly.rs=, =detach.rs=,
+    =session_report.rs=, =agent/limit_rollover.rs=, =credentials/usage_refresh.rs=
+    and =daemon/account_limits_*.rs=. Moving them behind the daemon's API or IPC
+    is a design change that needs a human decision on the route for each kind of
+    write; it is not done here.
+  - *The launch-level scenario test is not written.* The CLI-level test (several
+    viewers holding write transactions, a launch that must start its agent) needs
+    a full =ah-cli= test build, which this host takes most of an hour to produce.
+    The store-level test above reproduces the wait it targets.
+  - *Launch writes are not bounded.* The notification and feed opens are bounded
+    now; the session-row and event writes a launch makes after them still use the
+    daemon database's 60 s busy timeout, so a long write lock can still delay the
+    start. This needs the writes moved or bounded as the first item requires.
+  - *Descriptor exhaustion (manager evidence, 2026-11-08, m1 macOS).* After a
+    home-switch the pin-16 daemon crashed with =Too many open files (os error 24)=
+    on its IPC socket, and its log could not write. The default soft limit is 256.
+    The restarted daemon held 234 descriptors five seconds after start: 45 on
+    =daemon.sqlite= and 44 on its WAL, plus 15 unix sockets and 15 kqueues. Two
+    asks follow from it, neither done here: (a) the daemon raises its
+    =RLIMIT_NOFILE= soft limit to the hard limit at startup and logs both values;
+    the daemon has no such code today. (b) The SQLite pools get an explicit bound
+    per process; each viewer opening its own pool is the source of the handle
+    count. Both need a test that the daemon survives a low inherited descriptor
+    limit, which can run on Linux only.
+
+* Residual after this change (found by adversarial review)
+
+  - The launch bound covers the open only. Each publish after a successful open
+    (=note_slow=, =publish_finished=) still waits up to the pool's 5 s
+    =busy_timeout= on the daemon's write lock, outside =LAUNCH_DATABASE_LOCK_WAIT=.
+  - =ensure_wal= now refuses a file that does not reach WAL, but two processes
+    opening a fresh rollback-mode file at once can still race on the switch; the
+    migration lock that serialises first migrations is not taken for it.
+  - A timeout drops the open future, but statements already queued on sqlx's
+    SQLite worker still run; a first-ever migration that outlasts the bound keeps
+    the writer lock until they finish and roll back.
+  - The scenario test covers only the current-schema open under a held lock. A
+    non-current open under the same lock, and the timeout branch's stderr line,
+    have no test yet.
