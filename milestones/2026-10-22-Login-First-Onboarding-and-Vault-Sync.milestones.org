@@ -2,9 +2,9 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M3: Immediate Post-Login Account & Vault Synchronization in Onboarding Backend (M1 and M2 are complete). M6 (ah enroll folded into ah login, decided 2026-11-04) can start independently.
-  :last_updated: 2026-11-05
-  :current_milestone: M3
+  :next_steps: Implement M5: Desktop / WebUI Login-First Onboarding Wizard and E2E Verification (M1 to M4 and M6 are complete). A human decision is pending on issues/2026-11-08-login-unless-enrolled-never-promotes-a-same-named-automatic-enrollment.org (a declarative enrollment named like a signed-in hub stays automatic under --unless-enrolled).
+  :last_updated: 2026-11-08
+  :current_milestone: M5
   :executive_summary: Automatic first-use onboarding trigger for CLI and Desktop App, login-first onboarding wizard step order (Connect & Vault Sync -> Run Modes -> Multiplexer/System Setup -> Agents -> Browser Migration), immediate E2E credential vault pull and materialization after sign-in, and smart-skipping of coding-agent credentials and browser sessions already imported and synced in the user's account.
   :status: active
   :END:
@@ -434,32 +434,32 @@
 
 ** M4: Login-First TUI Onboarding Wizard and Dynamic Post-Sync Step Skipping
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M2, M3
    :complexity: large
    :END:
 
 *** Deliverables
-    - [ ] Reorder `WizardPhase` and `StepPlan::compute` in `crates/ah-cli/src/onboard/wizard.rs` to the login-first sequence: `Connect` (Step 1) -> `RunModes` (Step 2) -> `Multiplexer` (Step 3) -> `Agents` (Step 4) -> `BrowserMigration` (Step 5).
-    - [ ] Update `settle_connect` in `crates/ah-cli/src/onboard/wizard.rs` so that when Step 1 sign-in and vault sync complete, the wizard refreshes `agents`, `browser_profiles`, and `modes`, pre-selects newly synced agents (`already_synced == true`), and recomputes `StepPlan` (dynamically omitting `BrowserMigration` when all local browser services are now `already_synced`).
-    - [ ] Update Step 4 (`render_agent_step` / `handle_agent_key`) in `crates/ah-cli/src/onboard/wizard.rs` to display `✓ synced from vault` for `VaultSynced` agents, skip prompting to import local credentials for `already_synced` agents, and provide in-wizard local import (`i`) and web re-auth (`a`) for unsynced installed agents.
-    - [ ] Update Step 5 (`render_browser_step` / `handle_browser_key`) and the completion summary (`render_complete`) in `crates/ah-cli/src/onboard/wizard.rs` to display already-synced service notes and skip migrating cookies that were already synced from the vault.
+    - [X] Reorder `WizardPhase` and `StepPlan::compute` in `crates/ah-cli/src/onboard/wizard.rs` to the login-first sequence: `Connect` (Step 1) -> `RunModes` (Step 2) -> `Multiplexer` (Step 3) -> `Agents` (Step 4) -> `BrowserMigration` (Step 5).
+    - [X] Update `settle_connect` in `crates/ah-cli/src/onboard/wizard.rs` so that when Step 1 sign-in and vault sync complete, the wizard refreshes `agents`, `browser_profiles`, and `modes`, pre-selects newly synced agents (`already_synced == true`), and recomputes `StepPlan` (dynamically omitting `BrowserMigration` when all local browser services are now `already_synced`).
+    - [X] Update Step 4 (`render_agent_step` / `handle_agent_key`) in `crates/ah-cli/src/onboard/wizard.rs` to display `✓ synced from vault` for `VaultSynced` agents, skip prompting to import local credentials for `already_synced` agents, and provide in-wizard local import (`i`) and web re-auth (`a`) for unsynced installed agents.
+    - [X] Update Step 5 (`render_browser_step` / `handle_browser_key`) and the completion summary (`render_complete`) in `crates/ah-cli/src/onboard/wizard.rs` to display already-synced service notes and skip migrating cookies that were already synced from the vault.
 
 *** Verification
     - test_name: test_step_plan_orders_connect_and_run_modes_before_mux_agents_and_browser
       file: crates/ah-cli/src/onboard/wizard.rs
       description: Verifies that StepPlan::compute places Connect and RunModes as Steps 1 and 2 before Multiplexer, Agents, and BrowserMigration
-      status: pending
+      status: passing
 
     - test_name: test_post_login_vault_sync_refreshes_wizard_state_and_skips_synced_steps
       file: crates/ah-cli/src/onboard/wizard.rs
       description: Verifies that after Connect succeeds with synced vault credentials and browser sessions, Agents pre-selects the synced agents without import prompts and StepPlan drops BrowserMigration when all local services are covered
-      status: pending
+      status: passing
 
     - test_name: e2e_onboard_login_first_syncs_vault_and_skips_imported_credentials
       file: crates/ah-cli/tests/onboard_wizard_e2e.rs
       description: End-to-end test driving ah onboard through Step 1 sign-in, verifying vault credentials and browser profiles are pulled, synced agents are pre-selected in Step 4, and already-synced browser cookies are skipped in Step 5
-      status: pending
+      status: passing
 
 *** Implementation Details
     When the user is already signed in before running `ah onboard`, run a
@@ -468,10 +468,150 @@
     re-running `ah onboard` skips Step 1 (`Connect`) and immediately reflects all
     vault-synced credentials.
 
+    As built (implementation, 2026-11-07; reviewed 2026-11-08, below):
+    - Step order: `WizardPhase` is declared in run order and
+      `StepPlan::compute(has_unsynced_browser_profiles, ask_connect, modes)`
+      builds Connect, RunModes, Multiplexer, Agents, BrowserMigration, each
+      optional step only when it has something to ask. The wizard opens on the
+      plan's first step. `ask_connect` (`StepPlan::asks_connect`: signed out
+      and no recorded skip) is decided once and carried through every
+      recompute, so Connect keeps its number after its own sign-in. Backspace
+      now works on the multiplexer step, and does not re-enter a connect step
+      whose sign-in succeeded.
+    - Post-sign-in refresh: the sign-in task reports `Syncing` while it pulls,
+      then re-runs `detect_agents_in` and `detect_browser_profiles`
+      (`detect_after_sign_in`) and carries the result in
+      `ConnectProgress::Succeeded.refreshed`. `settle_connect` folds it in
+      once: agents are replaced keeping the user's choices and pre-selecting
+      newly synced ones, browser profiles are replaced, remote tasks loses its
+      `not-signed-in` reason, and the plan is recomputed. The modes are
+      re-derived rather than re-probed: the probe needs the borrowed
+      `ConfigResult` the sign-in task cannot hold, and `not-signed-in` is the
+      only reason a sign-in clears (spec amended, below).
+    - Agent step: per-source suffixes (`✓ synced from vault`,
+      `✓ authenticated`, `• local credentials found (press i to import)`,
+      `✗ not authenticated (press a to authenticate)`); vault-synced and
+      registry agents are pre-selected at start too; the cursor rests on
+      installed unauthenticated agents. `i` / `a` record a request that the
+      event loop runs with the terminal released, through
+      `backend::import_agent_credential` / `backend::reauth_agent_provider`
+      (the functions the REST import and re-auth handlers now share), with
+      the account name `default`; the agents are re-detected afterwards.
+      Neither is offered for an `already_synced` agent.
+    - Browser step: only profiles with an unsynced service are listed; each
+      row shows the unsynced services and a note naming the synced ones.
+      Migration already skipped synced services (`migrate_browser_cookies`,
+      M2). The completion screen gained an account section (account, vault
+      counts or the pull's error), `(synced from vault)` agent suffixes and
+      the synced browser services; its layout pins "Press any key".
+    - Pre-wizard pull: `ah onboard` resolves the platform connection before
+      agent detection and, when signed in, runs
+      `backend::sync_account_vault_with_stored_session` (bounded at 30 s) and
+      stores the summary on the connection.
+    - `DetectedAgent`, `DetectedBrowserProfile` and `ServiceCookieStatus`
+      (ah-core) derive `PartialEq, Eq` so the refreshed detection can travel
+      in `ConnectProgress`.
+    - Spec amendments (`specs/User-Onboarding.md`): Step 1 behaviour item 3
+      (re-derived modes, kept connect step, preserved deselections) and new
+      item 4 (the `Syncing` display); Step 4 Smart-Skip items 5 and 7 (cursor
+      on installed agents; `i`/`a` semantics, account `default`, terminal
+      released while they run); Completion Screen example and a paragraph on
+      the account and browser sections; Re-Running Behavior (best-effort pull
+      bounded at 30 s, errors shown on the completion screen).
+    - Existing tests changed for the reorder: in `wizard.rs`,
+      `test_onboard_step_count_adapts_to_skipped_steps`,
+      `the_title_reports_the_step_out_of_the_steps_that_run`,
+      `advancing_past_the_last_step_completes_rather_than_wrapping`,
+      `both_checkboxes_are_on_by_default_and_space_toggles_them`,
+      `test_onboard_reports_denied_enrollment_without_failing`,
+      `a_signed_out_machine_is_asked_to_connect_and_a_signed_in_one_is_not`,
+      `a_recorded_skip_stops_the_next_run_asking_again` (new step numbers and
+      successors), and `test_wizard_agent_navigation_skips_unauthenticated`,
+      renamed `test_wizard_agent_navigation_reaches_unauthenticated_but_skips_uninstalled`
+      (the cursor must reach an agent `a` can authenticate). In
+      `onboard_wizard_e2e.rs` the four flows now drive connect and run-modes
+      before the multiplexer and agent steps (`skip_sign_in`,
+      `complete_required_steps`).
+    - Verification run (2026-11-07/08), each inside `./scripts/nix-env.sh -c`
+      with `LD_PRELOAD`, `AH_STATIC_SYSCALL_INTERCEPTION_METHOD` and `TMUX`
+      unset, on the final tree:
+      - The three named tests: `just test-rust-package-focused ah-cli -E
+        'test(...) | test(...) | test(...)'`: 3 run, 3 passed.
+      - `just test-rust-package-focused ah-cli onboard`: 69 passed (the six
+        `onboard_wizard_e2e` tests among them;
+        `-E 'binary(onboard_wizard_e2e)'` alone: 6 passed).
+      - `just test-rust-package ah-core`: 886 passed, 3 skipped.
+      - `just test-rust-package-focused ah-rest-server -E
+        'binary(onboard_api_test)'`: 13 passed (the import and re-auth
+        handlers now call the shared backend functions).
+      - `just lint-rust` exits 0; `prek run --files` on every changed file
+        passes (clippy of the touched packages, rustfmt, markdown and
+        milestone lint).
+
+    Review (2026-11-08, after rebasing onto `origin/agents` 6e271354f41;
+    the later rebase onto ba1c38882ea brought only documentation):
+    - The three verification tests were read and run. The step-plan test
+      drives the real key handlers through all five steps and back; the
+      refresh test writes what a pull materializes with the registry's,
+      ledger's and cookie store's own writers and folds the sign-in task's
+      own `detect_after_sign_in` through `settle_connect`; the e2e test
+      drives the real binary through a pty against the shared mock vault
+      relay, with the other device's objects sealed and pushed by the
+      `ah credentials` library code, and asserts the registry, the managed
+      profile's cookies and what the other device pulls back. Stand-ins are
+      justified where they are used, and the e2e file header now points at
+      them.
+    - Every changed existing test was compared with its pre-M4 version. Each
+      change is the reorder's (new step numbers, run-modes now advancing to
+      the multiplexer instead of completing, connect now first) or, for the
+      renamed navigation test, the spec's new rule that the cursor reaches
+      an installed unauthenticated agent; no assertion was dropped, and the
+      renamed test and the step-count test gained assertions (Space refused
+      on an unselectable agent, a not-installed agent skipped both ways, the
+      multiplexer and agent numbers). The e2e helper checks the multiplexer
+      and agent steps by title rather than by `Step 1/` / `Step 2/`, since
+      their number now depends on the flow; the new e2e asserts `Step 3/5`
+      and `Step 4/5`.
+    - Fixed in review: the `Syncing` line read `...` where § Step 1 item 4
+      has `…`; the state had no test, and
+      `the_connect_step_reports_the_sync_that_follows_an_approved_sign_in`
+      now asserts its two lines, that no choice is offered and that keys
+      start or skip nothing while it shows.
+    - Accepted as specified: the spec offers auto-import on toggle only as
+      an alternative to `i` ("import them (`i`) or auto-import on toggle",
+      § Step 4 item 4), and the deliverable names `i`, so its absence is not
+      a gap. The completion example's "— 4 machines in your fleet" moved out
+      of the account section because the fleet line above it already
+      reports the fleet size (`fleet_summary`).
+    - Known gap, filed: `a` cannot succeed in the wizard. It is refused for
+      every agent with a registry account (`already_synced`), and for every
+      other agent `ah credentials reauth` fails because the account does not
+      exist; reconciling the spec's `reauth <account> --method web` with
+      `reauth`'s existing-account contract needs a decision
+      (`issues/2026-11-08-onboarding-authenticate-cannot-sign-in-an-agent-that-has-no-account-yet.org`).
+    - The push after the browser migration re-uploaded the unchanged pulled
+      Claude login at version 2 (measured: `acct_work_claude` 1 -> 2). It is
+      the sync engine's push re-PUTting every ledger object and resolving
+      the resulting conflict on the local mtime, not onboarding code; the
+      evidence was added to the existing
+      `issues/2026-10-18-a-removed-account-keeps-its-vault-object-and-the-next-push-re-uploads-it.org`.
+      Also filed: the completion screen lacks § Completion Screen's "This
+      Computer" section and the fleet next step
+      (`issues/2026-11-08-the-onboarding-completion-screen-omits-this-computer-and-the-fleet-next-step.org`).
+    - Runs on the rebased tree, each inside `./scripts/nix-env.sh -c` with
+      `LD_PRELOAD`, `AH_STATIC_SYSCALL_INTERCEPTION_METHOD` and `TMUX` unset:
+      the three named tests, 3 passed; `just test-rust-package-focused
+      ah-cli onboard`, 70 passed; `-E 'binary(onboard_wizard_e2e)'`, 6
+      passed; `just test-rust-package-focused ah-rest-server -E
+      'binary(onboard_api_test)'`, 13 passed; `just test-rust-package
+      ah-core`, 887 passed, 3 skipped; `just lint-rust`, exit 0.
+
 *** Key Source Files
     - crates/ah-cli/src/onboard/wizard.rs - Login-first TUI wizard state machine, step plan, and rendering
     - crates/ah-cli/src/onboard/mod.rs - Pre-wizard vault pull when already signed in and completion persistence
     - crates/ah-cli/tests/onboard_wizard_e2e.rs - TUI onboarding E2E tests
+    - crates/ah-cli/src/onboard/backend.rs - Shared import / re-auth helpers and the stored-session vault pull
+    - crates/ah-core/src/onboard/types.rs - Detection types compare equal (`PartialEq, Eq`)
 
 ** M5: Desktop / WebUI Login-First Onboarding Wizard and E2E Verification
    :PROPERTIES:
@@ -510,7 +650,7 @@
 
 ** M6: `ah enroll` folded into `ah login`
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M0
    :complexity: large
    :END:
@@ -521,35 +661,178 @@
    unattended.
 
 *** Deliverables
-    - [ ] ah login takes the unattended forms: --bootstrap-token[-file], the identity-provider options, --fleet-url, --unless-enrolled; a bootstrap token against a hub with an automatic enrollment promotes it, as ah enroll install does. In the unattended form --api-key-file mints the bootstrap token, as ah enroll install --api-key-file does; alone it stays the OSS sign-in.
-    - [ ] ah login list, status, pause, resume, set-default, reload and share --team manage enrollments; ah logout --enrollment <NAME> removes an operator enrollment and wipes its identity; ah login service controls the enrollment service unit, gated by the ah-enroll-admin group.
-    - [ ] ah login status reports each enrollment's dialed address, connection attempt and identity expiry, and answers automatic enrollments from the daemon that owns them.
-    - [ ] The NixOS ah-enrollment-daemon module and its fleet test use ah login (both bootstrapTokenFile and apiKeyFile enrollments).
-    - [ ] Remove ah enroll; update CLI/login.md, CLI/server.md, Executor-Enrollment.md and every spec, doc and test that names it (about 111 occurrences in 16 specs).
+    - [x] ah login takes the unattended forms: --bootstrap-token[-file], the identity-provider options, --fleet-url, --unless-enrolled; a bootstrap token against a hub with an automatic enrollment promotes it, as ah enroll install does. In the unattended form --api-key-file mints the bootstrap token, as ah enroll install --api-key-file does; alone it stays the OSS sign-in.
+    - [x] ah login list, status, pause, resume, set-default, reload and share --team manage enrollments; ah logout --enrollment <NAME> removes an operator enrollment and wipes its identity; ah login service controls the enrollment service unit, gated by the ah-enroll-admin group.
+    - [x] ah login status reports each enrollment's dialed address, connection attempt and identity expiry, and answers automatic enrollments from the daemon that owns them.
+    - [x] The NixOS ah-enrollment-daemon module and its fleet test use ah login (both bootstrapTokenFile and apiKeyFile enrollments).
+    - [x] Remove ah enroll; update CLI/login.md, CLI/server.md, Executor-Enrollment.md and every spec, doc and test that names it (about 111 occurrences in 16 specs).
 
 *** Spec Changes
     - spec: specs/CLI/login.md
-      sections: Planned Changes
-      summary: Every ah enroll capability moves to ah login, with a mapping from each old form to its new one.
-      commits: ef995810a6 376f45c89a
+      sections: Planned Changes; ah login; Unattended enrollment and enrollment management; ah logout
+      summary: Every ah enroll capability moves to ah login, with a mapping from each old form to its new one. Phase A specified the unattended form, the enrollment subcommands, ah login status and ah logout --enrollment; the merge with the API-key enrollment work added --api-key-file to the unattended form. Phase B2 marks the move implemented (ah enroll removed), keeps the mapping as a migration table, keeps the --server to --hub rename planned, lists every flag and subcommand in the ah login and ah logout synopses, and takes over the option semantics CLI/server.md § ah enroll used to hold.
+      commits: ef995810a6 376f45c89a 91ad0b39fb 8217ebae18 5a8c3c818f
       approval: approved 2026-11-04 by operator (decision given in session; the new names are a proposal)
+    - spec: specs/CLI/server.md
+      sections: ah enroll; ah server remote-tasks; ah server enrollment-agent; ah executors mint-token; ah executor enroll
+      summary: ah enroll is noted as available through ah login (phase A), then replaced by a pointer to CLI/login.md (phase B2); the other sections name the ah login forms.
+      commits: 91ad0b39fb 5a8c3c818f
+      approval: approved 2026-11-04 by operator (the ah enroll to ah login decision; this applies it)
+    - spec: specs/Executor-Enrollment.md
+      sections: 2.3 Data-driven enrollment management; 2.3.1; 2.3.2; 2.4.4; 3.7; SPIRE example
+      summary: Promotion through ah login, the unused-token rule and the daemon hand-over (phase A, 2.4.4); every operator command is the ah login or ah logout --enrollment form, and § 2.3 is titled for ah login (phase B2).
+      commits: 91ad0b39fb 5a8c3c818f
+      approval: approved 2026-11-04 by operator (the ah enroll to ah login decision; this applies it)
+    - spec: specs/Fleet-Observability.md
+      sections: 4.2
+      summary: ah login status answers automatic enrollments through GetFleetEnrollments and reports the connection field (phase A); the note on ah enroll says it was folded into ah login (phase B2).
+      commits: 91ad0b39fb 5a8c3c818f
+      approval: approved 2026-11-04 by operator (Fleet-Observability decisions)
+    - spec: specs/Auto-Daemonization.md
+      summary: Names ah login status, ah login list and ah login service enable where ah enroll was named (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Self-Hosted-Fleet.md
+      sections: 3.2; 3.3
+      summary: The operator and declarative enrollment paths run the unattended ah login (phase B2). § 2's dated gap list keeps ah enroll.
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Credentials-Integration-Guide.md
+      summary: Every ah enroll install example is the unattended ah login with the same identity options, and ah enroll daemon enable is ah login service enable (phase B2). The examples drop the options neither command ever had (--api-key, --identity-vault-auth-method, --expected-server-id, --trust-bundle, --expected-server-san), the Vault example passes --identity-vault-token, and § 4.3 marks the k8s-projected-token provider planned.
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/REST-Service/API.md
+      summary: Names ah login service set, the unattended ah login, ah login share and ah server bootstrap-from-carrier where ah enroll was named (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Configuration.md
+      summary: ah login service enable, and --state-dir on ah login and ah logout (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Cloud-VM-Base-Images.md
+      summary: The access group and post-boot enrollment name the ah login forms (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Cloud-VM-Bootstrap-Wire.md
+      summary: More enrollments are added with the unattended ah login (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/User-Onboarding.md
+      summary: ah login status, and the sign-in test asserts no unattended ah login (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Platform-Login-and-Credential-Sync.md
+      summary: Names the unattended ah login where ah enroll was named (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Docs-Site-PRD.md
+      summary: The docs site documents ah login (signed in and unattended) instead of ah enroll (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Packaging.md
+      summary: The enrollment-daemon unit is activated by ah login service enable (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
+    - spec: specs/Repository-Layout.md
+      summary: ah-cli has no enroll subcommand; the enroll module backs ah login (phase B2).
+      commits: 5a8c3c818f
+      approval: editorial
 
 *** Verification
     - test_name: test_login_m6_an_unattended_bootstrap_token_enrolls_the_host
+      file: crates/ah-cli/tests/login_enroll_m6.rs
       description: ah login --bootstrap-token-file enrolls a host with no interactive sign-in, and a second run with --unless-enrolled changes nothing.
-      status: pending
+      status: passing
     - test_name: test_login_m6_an_api_key_file_enrolls_the_host
+      file: crates/ah-cli/tests/login_enroll_m6.rs
       description: ah login --api-key-file in the unattended form mints a bootstrap token against a real hub, records the minted fleet URL, connects, and a second run with --unless-enrolled keeps the identity; test_login_m6_api_key_* (enroll_install_api_key) pin that an enrolled host makes no mint request and a refused mint writes nothing.
-      status: pending
+      status: passing
     - test_name: test_login_m6_an_enrollment_outlives_the_sign_in
+      file: crates/ah-cli/tests/login_enroll_m6.rs
       description: An operator enrollment (ah login --bootstrap-token-file, including one promoted from an automatic row) stays connected after ah logout of the user's session, and ah logout --enrollment removes it.
-      status: pending
+      status: passing
     - test_name: test_login_m6_ah_enroll_is_unknown
+      file: crates/ah-cli/tests/login_enroll_m6.rs
       description: ah enroll is an unknown command, and ah --help names ah login for enrollment.
-      status: pending
+      status: passing
     - test_name: just test-nixos-fleet-hub
       description: The NixOS fleet hub test enrolls its executors through ah login.
-      status: pending
+      status: passing
+
+*** Implementation Details
+    Phase A (91ad0b39fb) put the whole `ah enroll` surface on `ah login`,
+    running the same code. `LoginArgs` gained an optional subcommand
+    (`login::enrollment::LoginCommands`: `list`, `status`, `pause`, `resume`,
+    `set-default`, `reload`, `share`, `service`), the flattened
+    `OperatorEnrollmentArgs` (`--bootstrap-token[-file]`, `--fleet-url`,
+    `--unless-enrolled`, the `--identity-*` options), `--enrollment`,
+    `--default` and the location flags `--state-dir`/`--control-socket`.
+    Three forms are told apart after parsing, not by clap: a subcommand takes
+    no sign-in or unattended flag (`validate_subcommand`); any operator
+    option, `--enrollment` or `--default` selects the unattended form
+    (`is_unattended`), which refuses the sign-in flags
+    (`validate_unattended`) and then calls
+    `enroll::install_operator_enrollment`; everything else is the sign-in.
+    `--api-key-file` is the OSS sign-in alone and mints the bootstrap token in
+    the unattended form. `AH_EXECUTOR_BOOTSTRAP_TOKEN` is read only by the
+    unattended form, so an ambient token never turns a sign-in into an
+    operator enrollment. `ah logout --enrollment <NAME>` calls
+    `enroll::remove_enrollment`, which refuses an automatic row (signing out
+    removes those).
+
+    `ah login status` answers each row from the daemon that owns it: operator
+    rows from the enrollment-agent's control socket, automatic rows from the
+    per-user daemon over a new control-socket request,
+    `GetFleetEnrollments` (`ah-core::control_plane_wire`, served in
+    `ah-server::rpc`). Rows no daemon reports are printed from the registry
+    and the certificate on disk with `no_live_status`. Promotion of an
+    automatic row keeps its SVID; a bootstrap token given with it is left
+    unused (staging it would make the `Hello` name an executor the SVID was
+    not issued to), and the per-user daemon is told to drop the row's
+    connection loop so the enrollment-agent takes it over.
+
+    Phase B1 (ea9454bf45) removed `ah enroll` from the command tree. The
+    `crate::enroll` module stays as the registry layer behind `ah login` and
+    `ah logout --enrollment`. Every hint and message names its `ah login`
+    form, the NixOS `ah-enrollment-daemon` module runs
+    `ah login --server … --enrollment … --unless-enrolled` (with
+    `--bootstrap-token-file` or `--api-key-file`) before each start, and the
+    fleet-connect guards flag the unattended `ah login` and the enrollment
+    subcommands as well as the retired `ah enroll`.
+
+    Phase B2 brought the specs and docs in line: every spec that named
+    `ah enroll` names the `ah login` form, CLI/server.md § ah enroll is a
+    pointer to CLI/login.md (which now holds the option semantics), and
+    CLI/login.md § Planned Changes records the move as implemented with the
+    old-to-new table kept for migration. The `--server` to `--hub` rename
+    (FOBS-AREQ16) was not part of M6 and stays planned. The docs site, the
+    `llms*.txt` copies and docs/Component-Architecture.md name the
+    `ah login` forms, and the platform repo's BYO executor setup command
+    (`platform/src/viewmodel/byo-executors-vm.ts`) runs the unattended
+    `ah login --server … --fleet-url … --enrollment … --default` instead of
+    `ah enroll install`. Open issues that named `ah enroll` carry a note
+    with the `ah login` form.
+
+    Left open, for a human decision:
+    issues/2026-11-08-login-unless-enrolled-never-promotes-a-same-named-automatic-enrollment.org.
+    `--unless-enrolled` returns before the promotion, so a declarative
+    enrollment that shares its name with a signed-in hub's automatic one
+    stays automatic, and `ah logout` then removes it.
+
+*** Key Source Files
+    - crates/ah-cli/src/login/enrollment.rs - The unattended form, the enrollment subcommands and their validation
+    - crates/ah-cli/src/login/mod.rs - LoginArgs: the three forms of ah login and their dispatch
+    - crates/ah-cli/src/logout.rs - ah logout --enrollment
+    - crates/ah-cli/src/enroll/mod.rs - Registry operations behind ah login: install_operator_enrollment (promotion, --unless-enrolled, --api-key-file mint), remove_enrollment, status rendering
+    - crates/ah-cli/src/enroll/control_protocol.rs - Enrollment-agent status fields (connection, dialed address, attempt, identity expiry)
+    - crates/ah-core/src/control_plane_wire.rs - GetFleetEnrollments request and reply
+    - crates/ah-server/src/rpc/server.rs - The per-user daemon answers GetFleetEnrollments
+    - crates/ah-cli/src/fleet/mod.rs - Hand-over of a promoted automatic row from the per-user daemon
+    - nix/nixos-modules/ah-enrollment-daemon.nix - Declarative enrollments run the unattended ah login
+    - crates/ah-cli/tests/login_enroll_m6.rs - End-to-end tests of the unattended form, logout --enrollment and the removal of ah enroll
+    - crates/ah-cli/tests/enroll_install_api_key.rs - The --api-key-file mint in the unattended form
+    - specs/CLI/login.md - The ah login and ah logout contract
+    - platform/src/viewmodel/byo-executors-vm.ts - The hosted BYO executor setup command (platform repo)
 
 *** Modules to Study & Entry Points
     - crates/ah-cli/src/enroll/mod.rs - EnrollCommands and DaemonCommands, the capabilities to move

@@ -93,6 +93,34 @@ const FIXTURE_EMAIL: &str = "alice@mail.example.test";
 const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Browser flags the token mint's own Chromium needs in the build sandbox.
 const MINT_BROWSER_ARGS: &str = "--no-sandbox --disable-gpu --disable-dev-shm-usage --no-zygote";
+
+/// The switches that keep every Chromium of this test off the OS keystore.
+///
+/// On macOS Chromium reads its Safe Storage key from the login Keychain
+/// (`--password-store` selects a Linux backend only). A test must not touch
+/// the developer's Keychain, and a locked one (an SSH or CI session) leaves a
+/// headless browser answering no CDP command. The mock keychain is a fixed
+/// key, so the sign-in browser below and the CLI's enrollment and mint
+/// browsers still read each other's cookies, which is the property under
+/// test. Elsewhere `--password-store=basic`, which the product passes, is the
+/// same choice.
+/// https://source.chromium.org/chromium/chromium/src/+/main:components/os_crypt/sync/keychain_password_mac.mm
+fn keychain_free_args() -> Vec<String> {
+    if cfg!(target_os = "macos") {
+        vec!["--use-mock-keychain".to_string()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// `AH_MINT_BROWSER_ARGS` for the CLI: what its browsers need in the build
+/// sandbox, and [`keychain_free_args`].
+fn cli_browser_args() -> String {
+    std::iter::once(MINT_BROWSER_ARGS.to_string())
+        .chain(keychain_free_args())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 /// The invented organization the mock consent page names for the account.
 const FIXTURE_ORG: &str = "org-fixture-0001";
 
@@ -152,9 +180,11 @@ impl ClientHome {
             .env_remove("AH_REST_BASE_URL")
             .env_remove("AH_MINT_CONSENT_URL")
             .env_remove("AH_MINT_PROBE_BASE_URL")
-            // The token mint starts its own browser; the build sandbox cannot
-            // run Chromium's own sandbox (the CDP mint suites set the same).
-            .env("AH_MINT_BROWSER_ARGS", MINT_BROWSER_ARGS)
+            // The token mint and the enrollment start their own browsers;
+            // the build sandbox cannot run Chromium's own sandbox (the CDP
+            // mint suites set the same), and on macOS they must stay off the
+            // developer's Keychain ([`keychain_free_args`]).
+            .env("AH_MINT_BROWSER_ARGS", cli_browser_args())
             .stdin(Stdio::null());
         cmd
     }
@@ -302,11 +332,12 @@ fn chromium() -> PathBuf {
 /// in `profile`'s Chromium data, then close the browser (the login session
 /// is reaped on completion), leaving the session cookie in the profile.
 async fn sign_in_in_profile(profile: &Path, origin: &str) {
-    let launch = ChromiumLaunch::new(
+    let mut launch = ChromiumLaunch::new(
         chromium(),
         profile.join("browsers").join("chromium"),
         BrowserWindow::Headless,
     );
+    launch.extra_args.extend(keychain_free_args());
     let url = format!("{origin}/account/signin?next=/account/security/passkey");
     tokio::task::spawn_blocking(move || {
         let browser = CdpBrowser::launch(&launch)?;

@@ -16,7 +16,7 @@ use ah_agent_activity::{
 const T0: u64 = 1_793_836_800_000;
 
 fn claude_tracker() -> ActivityTracker {
-    ActivityTracker::new(ClaudeTaskLedger::observability(Observability::all()))
+    ActivityTracker::new(ClaudeTaskLedger::observability())
 }
 
 fn stop(tracker: &mut ActivityTracker, at_ms: u64) {

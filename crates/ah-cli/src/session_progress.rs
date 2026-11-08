@@ -355,20 +355,51 @@ impl ProgressChannel {
         // run may never have started one. `open_at_url` migrates idempotently,
         // and the alternative (refusing) would mean the channel only ever works
         // on a machine that happens to have run a server.
-        let store =
-            match NotificationStore::open_at_url(&format!("sqlite:{}", database.display())).await {
-                Ok(store) => store,
-                Err(error) => {
-                    warn!(
-                        component = "ah-cli",
-                        operation = "session_progress",
-                        database = %database.display(),
-                        "could not open the notification store; publishing no notifications: \
-                         {error:#}"
-                    );
-                    return None;
-                }
-            };
+        //
+        // The channel is optional for the run, so the open is bounded: a store
+        // that must wait on the daemon's write lock gives up after
+        // `LAUNCH_DATABASE_LOCK_WAIT` and the run starts without it, with the
+        // cause named (`specs/Agent-Notification-Channel.md` § "Opening the
+        // queue does not take the daemon's write lock").
+        let url = format!("sqlite:{}", database.display());
+        let store = match tokio::time::timeout(
+            crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT,
+            NotificationStore::open_at_url(&url),
+        )
+        .await
+        {
+            Ok(Ok(store)) => store,
+            Ok(Err(error)) => {
+                warn!(
+                    component = "ah-cli",
+                    operation = "session_progress",
+                    database = %database.display(),
+                    "could not open the notification store; publishing no notifications: \
+                     {error:#}"
+                );
+                return None;
+            }
+            Err(_elapsed) => {
+                let message = format!(
+                    "the notification channel is unavailable for this run: opening the daemon \
+                     database at {} did not finish within {:?}, because another writer holds \
+                     its lock or it is still being migrated; the run publishes no notifications",
+                    database.display(),
+                    crate::run_sessions::LAUNCH_DATABASE_LOCK_WAIT
+                );
+                warn!(
+                    component = "ah-cli",
+                    operation = "session_progress",
+                    database = %database.display(),
+                    "{message}"
+                );
+                let _ = std::io::Write::write_fmt(
+                    &mut std::io::stderr(),
+                    format_args!("ah: {message}\n"),
+                );
+                return None;
+            }
+        };
         let mut allowlist = AdmissionAllowlist::new();
         register_m3_producers(&mut allowlist);
         // M6's kind has its own registrar because it has its own detector
@@ -805,12 +836,15 @@ fn notify_session_env(session_id: &str) -> Vec<(String, String)> {
 /// The supervisor-channel variables to export into a child whose own
 /// [`ENV_SESSION_ID`] or daemon database this process is about to replace.
 ///
-/// One production site calls this and nothing else should: the direct
-/// launcher's recorded re-exec
+/// Two production sites call this, each where a launch breaks the ordinary
+/// channel, and nothing else should: the direct launcher's recorded re-exec
 /// (`agent_launchers::recording_infrastructure_env_vars_for_session`, which
-/// overwrites `AH_SESSION_ID` with a recording id of its own). That break alone
-/// is enough to lose the supervisor, so it exports the pair. (`ah review`'s
-/// reviewers are daemon sessions, launched through the same launcher.)
+/// overwrites `AH_SESSION_ID` with a recording id of its own), and the
+/// detached run's spawn (`detach::launch_detached_run`, whose child starts
+/// from the daemon's sanitized environment, without `AH_SESSION_ID`). Either
+/// break alone is enough to lose the supervisor, so each exports the pair.
+/// (`ah review`'s reviewers are daemon sessions, launched through the same
+/// launcher.)
 ///
 /// ## An existing channel is forwarded, not re-derived — and why that way round
 ///

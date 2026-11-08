@@ -334,6 +334,9 @@ fn stderr_for_log_file(args: &[OsString]) -> Result<std::process::Stdio> {
     let Some(log_file) = daemon_log_file_from_args(args) else {
         return Ok(std::process::Stdio::null());
     };
+    // Before the file is created: a test's daemon never shares the user's
+    // own daemon log (`crate::primary_state_guard`).
+    crate::primary_state_guard::check_log_file_under_test(&log_file).map_err(anyhow::Error::msg)?;
     if let Some(parent) = log_file.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating daemon log parent {}", parent.display()))?;

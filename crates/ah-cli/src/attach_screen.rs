@@ -48,6 +48,13 @@ impl AttachScreen {
     pub fn snapshot(&self) -> Vec<u8> {
         self.parser.screen().state_formatted()
     }
+
+    /// The screen's text, one string per row, without attributes: what the
+    /// "upgrading" placeholder dims beneath its line.
+    pub fn rows_text(&self) -> Vec<String> {
+        let (_, cols) = self.parser.screen().size();
+        self.parser.screen().rows(0, cols).collect()
+    }
 }
 
 #[cfg(test)]
@@ -90,6 +97,14 @@ mod tests {
         let mut replica = AttachScreen::new(5, 20);
         replica.feed(&screen.snapshot());
         assert!(replica.parser.screen().hide_cursor());
+    }
+
+    /// The rows' text is the screen's, row by row, without attributes.
+    #[test]
+    fn rows_text_is_the_plain_screen() {
+        let mut screen = AttachScreen::new(3, 20);
+        screen.feed(b"\x1b[1mbold\x1b[0m\r\nplain");
+        assert_eq!(screen.rows_text(), vec!["bold", "plain", ""]);
     }
 
     /// Resizing keeps the contents that still fit.

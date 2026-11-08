@@ -406,7 +406,17 @@ struct State {
     /// organization refusal, with the status it comes as
     /// ([`RotatingProviderSim::refuse_family_organization`]).
     organization_refused: HashMap<usize, u16>,
+    /// The content coding model requests' error answers are compressed with
+    /// when the request offers it ([`RotatingProviderSim::compress_errors`]).
+    error_coding: Option<(&'static str, BodyEncoder)>,
+    /// Error answers sent compressed with [`Self::error_coding`].
+    compressed_errors: usize,
 }
+
+/// An encoder of one HTTP content coding, for
+/// [`RotatingProviderSim::compress_errors`]: the test hands it in, so this
+/// simulator names no compression crate.
+pub type BodyEncoder = fn(&[u8]) -> Vec<u8>;
 
 /// What Anthropic answers to a subscription login of an organization whose
 /// admin turned off Claude Code's subscription access (Claude Code shows it
@@ -890,6 +900,20 @@ impl RotatingProviderSim {
         State::lock(&self.state).organization_refused.insert(family, status);
     }
 
+    /// Compress every error answer (`4xx`, `5xx`) to a model request with
+    /// `coding` (`br`, `zstd`, `gzip`, `deflate`), through `encode`, when the
+    /// request's `Accept-Encoding` offers it, with its `content-encoding`, as
+    /// Anthropic compresses even a small error with `br` (decision Q116).
+    pub fn compress_errors(&self, coding: &'static str, encode: BodyEncoder) {
+        State::lock(&self.state).error_coding = Some((coding, encode));
+    }
+
+    /// How many error answers were sent compressed
+    /// ([`RotatingProviderSim::compress_errors`]).
+    pub fn compressed_errors(&self) -> usize {
+        State::lock(&self.state).compressed_errors
+    }
+
     /// Serve `family`'s model requests again.
     pub fn unlimit_family(&self, family: usize) {
         State::lock(&self.state).limited_families.remove(&family);
@@ -1278,11 +1302,29 @@ impl RotatingProviderSim {
                     let _ = stream.shutdown().await;
                     return;
                 }
-                let response = format!(
-                    "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                let coding = (status >= 400)
+                    .then(|| State::lock(state).error_coding)
+                    .flatten()
+                    .filter(|(coding, _)| {
+                        offers_coding(&observed.header_values("accept-encoding"), coding)
+                    });
+                let (encoding, body) = match coding {
+                    Some((coding, encode)) => {
+                        State::lock(state).compressed_errors += 1;
+                        (
+                            format!("content-encoding: {coding}\r\n"),
+                            encode(body.as_bytes()),
+                        )
+                    }
+                    None => (String::new(), body.into_bytes()),
+                };
+                let mut response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\n{encoding}content-length: {}\r\nconnection: close\r\n\r\n",
                     body.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
+                )
+                .into_bytes();
+                response.extend_from_slice(&body);
+                let _ = stream.write_all(&response).await;
                 let _ = stream.shutdown().await;
                 return;
             }

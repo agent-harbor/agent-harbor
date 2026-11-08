@@ -51,9 +51,8 @@ pub struct LogoutArgs {
     pub json: bool,
 
     /// Remove the operator enrollment NAME and wipe its identity, leaving
-    /// every sign-in as it is (Login-First-Onboarding M6; it replaces
-    /// `ah enroll uninstall`). Plain `ah logout` removes only the automatic
-    /// enrollment of the hub it signs out of.
+    /// every sign-in as it is (Login-First-Onboarding M6). Plain `ah logout`
+    /// removes only the automatic enrollment of the hub it signs out of.
     #[arg(
         long = "enrollment",
         value_name = "NAME",
@@ -294,9 +293,8 @@ fn print_line(line: &str) {
 }
 
 /// `ah logout --enrollment <NAME>`: remove that operator enrollment and wipe
-/// its identity (CLI/login.md § Planned Changes), through the same removal
-/// `ah enroll uninstall` runs. No session is touched; an automatic enrollment
-/// is refused, because signing out is what removes it.
+/// its identity (CLI/login.md § ah logout). No session is touched; an
+/// automatic enrollment is refused, because signing out is what removes it.
 async fn remove_operator_enrollment(
     name: &str,
     location: &crate::login::enrollment::EnrollmentLocationArgs,
@@ -304,8 +302,7 @@ async fn remove_operator_enrollment(
     config: &ConfigResult,
 ) -> Result<()> {
     let paths = location.resolve(config)?;
-    crate::enroll::remove_enrollment(&paths, name, crate::enroll::RemovalScope::OperatorOnly)
-        .await?;
+    crate::enroll::remove_enrollment(&paths, name).await?;
     if json {
         crate::rest_cli::print_json(&serde_json::json!({
             "status": "enrollment_removed",

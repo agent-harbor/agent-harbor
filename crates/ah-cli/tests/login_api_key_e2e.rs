@@ -322,7 +322,7 @@ async fn test_login_self_enrolls_executor_on_single_user_server() -> Result<()> 
     let _daemon_stop = DaemonStop(&user);
     add_catalog_entry(&user, SERVER_NAME, &platform.rest_base, &api_key, &mut log)?;
 
-    // --- Log in: the whole act. No `ah enroll` is typed -------------------
+    // --- Log in: the whole act. No enrollment by hand -----------------
     let login = user.run_ah(&["login", "--server", SERVER_NAME, "--json"], &mut log)?;
     assert!(
         login.status.success(),

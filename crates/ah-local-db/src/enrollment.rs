@@ -57,7 +57,7 @@ pub struct IssuedSvidRow {
     /// executor. `None` ⇒ the executor is not owner-scoped — every operator and
     /// cloud-VM enrollment, and every row that predates this column.
     /// `Some(user)` ⇒ placement considers the executor only for sessions whose
-    /// requesting principal is `user`, until `ah enroll share --team <id>`
+    /// requesting principal is `user`, until `ah login share --team <id>`
     /// widens it. The value is carried on the server-minted bootstrap token and
     /// written at redemption, so an executor cannot nominate its own owner.
     pub owner_user_id: Option<String>,

@@ -362,6 +362,13 @@ OPTIONS
                          the terminal it ran in shows the run from now on.
                          Conflicts with --running, --split and --title. Attaching
                          does not restart the session's own process.
+  --check-viewer <STATE_FILE>, --resume-viewer <STATE_FILE>
+                         Internal, hidden: the two halves of an in-place viewer
+                         upgrade, run by the old viewer in the new build
+                         (Live-Upgrades.md § Viewer Upgrades). --check-viewer
+                         follows the session the state names, prints `ready`
+                         and exits; --resume-viewer becomes the viewer the state
+                         describes, its duties included, and removes the file.
   --token <TOKEN>        Capability token, when the id names a session shared
                          from outside your fleet. Alias: `--st`. Not accepted
                          with --split or --running (see PLACEMENT).
@@ -1665,9 +1672,12 @@ Transport selection:
 
 - **Direct UDS (default).** The session socket is either given explicitly with
   `--session-socket <PATH>` or discovered under
-  `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/` (the per-execution socket is
-  `<execution-id>.sock`; `--id` disambiguates when several executions are
-  present, otherwise the most-recently-modified socket is used).
+  `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/` (without a runtime directory, as on
+  macOS, the per-user `/tmp/ah-sess-<uid>/<short-session-id>/`, created `0700`, and
+  refused when another account owns it; for a session an earlier build serves, the
+  shared `/tmp/ah-sess/<short-session-id>/` it used is searched next while it belongs
+  to the same user; the per-execution socket is `<execution-id>.sock`; `--id`
+  disambiguates when several executions are present, otherwise the most-recently-modified socket is used).
 - **Daemon tunnel (`--remote-via-daemon`).** Opens a tunnel through the local
   `ah server`'s control socket (requires `--id`; the daemon socket defaults to
   `$AH_DAEMON_SOCKET` or `--daemon-socket`). The daemon resolves the

@@ -1,0 +1,64 @@
+#+TITLE: The TUI onboarding completion screen omits the "This Computer" section and the fleet next step
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor @ 905e5ab98c2 plus the Login-First Onboarding M4 change (code reading), found while reviewing M4
+  :area: crates/ah-cli/src/onboard/wizard.rs (=render_complete=)
+  :END:
+
+* Observed
+
+  =render_complete= shows, in order: "You are all set!", the fleet line
+  (=PlatformConnectionStatus::fleet_summary=), the Agent Harbor Account
+  section (added by M4), Multiplexer, Agents, Browser Credentials, and
+  "Next steps: Run `ah tui`". It has no "This Computer" section reporting
+  what the run-modes step decided, and no "Open https://agent-harbor.com to
+  see your fleet" next step for a signed-in machine. Neither existed before
+  M4; M4 rebuilt the screen's layout and added the account section but not
+  these two.
+
+* Expected
+
+  [[file:../specs/User-Onboarding.md][User-Onboarding.md]] § Completion
+  Screen shows both:
+
+  #+begin_example
+       This Computer
+          Starts automatically · accepts remote tasks
+  ...
+    Next steps:
+       Run `ah tui`
+       Open https://agent-harbor.com to see your fleet
+  #+end_example
+
+  The spec gives only the both-on wording. It does not say what the section
+  says when one or both modes are off or were not asked (the run-modes step
+  is omitted when neither mode is available), whether the fleet next step
+  names the configured server rather than agent-harbor.com for a
+  self-hosted user, or whether it is shown to a machine that skipped
+  sign-in. Proposed: the section lists the modes that are on
+  ("Starts automatically", "accepts remote tasks") or "Starts when you use
+  it · local tasks only" when both are off, and is omitted when the
+  run-modes step did not run; the next step names
+  =PlatformConnectionStatus::server= and appears only on a signed-in
+  machine. The wording needs the spec's approval, since the second mode's
+  strings are a consent surface (§ Step 2, "Wording requirements").
+
+* Suggested direction
+
+  Amend § Completion Screen with the off and not-asked wordings, then add
+  both to =render_complete= from =state.modes_checked=, the plan
+  (=number_of(WizardPhase::RunModes)=) and =state.connection=, with a render
+  test per combination like the existing completion-screen assertions in
+  =test_post_login_vault_sync_refreshes_wizard_state_and_skips_synced_steps=.
+
+* Related
+
+  - Milestone M5 (Desktop / WebUI wizard) of
+    [[file:../milestones/2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org][2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org]]
+    builds the GUI completion screen (§ GUI Step 9) and should share the
+    wording.
+  - Archive search: =git log -i -S'This Computer' -- issues/= finds only
+    resident-mode issues unrelated to the completion screen.

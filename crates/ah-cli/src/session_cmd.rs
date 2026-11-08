@@ -134,6 +134,11 @@ pub enum SessionCommands {
     /// that session is running. Resolves local → fleet → share link, so
     /// locality is not something the user has to know or state.
     Attach(SessionAttachArgs),
+    /// Internal: what a viewer's tmux pane runs when its process dies — start
+    /// a crashed viewer again in the pane, or let the pane end
+    /// (`specs/Live-Upgrades.md` § Restart in place).
+    #[command(name = "viewer-exited", hide = true)]
+    ViewerExited(SessionViewerExitedArgs),
     /// List session filesystem snapshots.
     Snapshots(SessionSnapshotsArgs),
     /// Create a manual session filesystem snapshot.
@@ -606,6 +611,18 @@ pub struct SessionJoinArgs {
     pub as_user: Option<String>,
 }
 
+/// `ah session viewer-exited` — the tmux `pane-died` hook a viewer arms its
+/// pane with (`crate::viewer_respawn`).
+#[derive(Args, Debug, Clone)]
+pub struct SessionViewerExitedArgs {
+    /// The respawn spec the viewer wrote.
+    #[arg(long = "spec", value_name = "SPEC_FILE")]
+    pub spec: PathBuf,
+    /// The tmux pane whose process died.
+    #[arg(long = "pane", value_name = "PANE")]
+    pub pane: String,
+}
+
 /// `ah session attach <SESSION_ID>` — see `specs/CLI/session.md`.
 ///
 /// The flag set is deliberately small. Everything about WHERE the session is
@@ -619,10 +636,42 @@ pub struct SessionAttachArgs {
     pub rest: RestTargetArgs,
     /// The session to attach to (omitted with `--running` or `--launched`).
     #[arg(
-        required_unless_present_any = ["running", "launched"],
-        conflicts_with_all = ["running", "launched"]
+        required_unless_present_any = ["running", "launched", "resume_viewer", "check_viewer", "respawned_viewer"],
+        conflicts_with_all = ["running", "launched", "resume_viewer", "check_viewer", "respawned_viewer"]
     )]
     pub session_id: Option<String>,
+    /// Internal: start again as the viewer whose respawn spec the file holds,
+    /// with the launcher and environment it records — what a multiplexer runs
+    /// in the pane of a crashed viewer (`specs/Live-Upgrades.md` § Restart in
+    /// place).
+    #[arg(
+        long = "respawned-viewer",
+        value_name = "SPEC_FILE",
+        hide = true,
+        conflicts_with_all = ["running", "launched", "split", "title", "check_viewer", "resume_viewer"]
+    )]
+    pub respawned_viewer: Option<PathBuf>,
+    /// Internal: resume as the viewer whose restart state the file holds — the
+    /// second half of an in-place viewer upgrade, run by `execve` from the old
+    /// viewer (`specs/Live-Upgrades.md` § Restart in place). The file is removed
+    /// once read.
+    #[arg(
+        long = "resume-viewer",
+        value_name = "STATE_FILE",
+        hide = true,
+        conflicts_with_all = ["running", "launched", "split", "title", "check_viewer"]
+    )]
+    pub resume_viewer: Option<PathBuf>,
+    /// Internal: the pre-flight of an in-place viewer upgrade — read the restart
+    /// state, follow the session it names, print `ready` and exit
+    /// (`specs/Live-Upgrades.md` § Failure).
+    #[arg(
+        long = "check-viewer",
+        value_name = "STATE_FILE",
+        hide = true,
+        conflicts_with_all = ["running", "launched", "split", "title"]
+    )]
+    pub check_viewer: Option<PathBuf>,
     /// The viewer of a launch whose run was started detached: `ah <agent>` in a
     /// terminal execs this (`specs/Live-Upgrades.md` § What the foreground
     /// viewer still owes the person who launched it).
@@ -1579,6 +1628,9 @@ pub async fn handle_session_command(
         }
         SessionCommands::View(args) => handle_session_view(config, args).await,
         SessionCommands::Join(args) => handle_session_join(config, args).await,
+        SessionCommands::ViewerExited(args) => {
+            crate::viewer_respawn::on_tmux_pane_died(&args.spec, &args.pane)
+        }
         SessionCommands::Attach(args) => {
             let session_id = args.session_id.clone();
             let result = handle_session_attach(config, args).await;
@@ -1942,6 +1994,7 @@ fn session_id_slots(
         SessionCommands::New(_)
         | SessionCommands::List(_)
         | SessionCommands::Join(_)
+        | SessionCommands::ViewerExited(_)
         | SessionCommands::Export(_)
         | SessionCommands::Migrate(_)
         | SessionCommands::Import(_)
@@ -2172,9 +2225,53 @@ async fn handle_session_share(config: &Config, json: bool, args: SessionShareArg
 /// to be told which of the two endings happened, and
 /// `specs/Logging-Guidelines.md` reserves stdout for exactly this.
 #[allow(clippy::disallowed_methods)]
-async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Result<()> {
+async fn handle_session_attach(config: &Config, mut args: SessionAttachArgs) -> Result<()> {
     use crate::session_attach_resolve::{AttachRoute, ResolutionInputs, resolve_attach};
     use crate::session_attach_terminal::run_attached_terminal;
+
+    // LU-M4: the two halves of an in-place viewer upgrade, run in the new build
+    // by the old viewer (`specs/Live-Upgrades.md` § Viewer Upgrades). The check
+    // only proves this build can follow the session; the resume becomes the
+    // viewer the state describes, duties included, and attaches as it did.
+    if let Some(state_file) = &args.check_viewer {
+        return crate::viewer_upgrade::answer_check(state_file).await;
+    }
+    // The crash path: become the viewer the respawn spec records.
+    if let Some(spec_file) = &args.respawned_viewer {
+        #[cfg(unix)]
+        return Err(crate::viewer_respawn::exec_respawned(spec_file));
+        #[cfg(not(unix))]
+        anyhow::bail!(
+            "{}: a viewer is respawned only on Unix",
+            spec_file.display()
+        );
+    }
+    // A resumed viewer follows the socket its state names, the one its check
+    // proved it can follow, rather than resolving the route again.
+    let mut resumed_socket: Option<PathBuf> = None;
+    if let Some(state_file) = args.resume_viewer.take() {
+        let state = crate::viewer_upgrade::RestartState::read(&state_file)?;
+        if let Err(error) = std::fs::remove_file(&state_file) {
+            tracing::warn!(
+                component = "ah-cli",
+                operation = "viewer_upgrade",
+                path = %state_file.display(),
+                error = %error,
+                "could not remove the viewer's restart state"
+            );
+        }
+        if let Some(mode) = state.terminal {
+            crate::viewer_upgrade::restore_terminal_on_exit(mode);
+        }
+        if state.launched {
+            args.launched = Some(state.session_id);
+        } else {
+            args.session_id = Some(state.session_id);
+        }
+        args.read_only = state.read_only;
+        args.backlog = state.backlog;
+        resumed_socket = Some(state.socket);
+    }
 
     // Self-Hosted-Fleet M6: `--running` and `--split` place the attachment in
     // the user's multiplexer instead of running it in this terminal. The
@@ -2199,7 +2296,15 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
     // or one discoverable under this machine's session-socket directory. A
     // detached run has none (its viewers attach through the daemon), so a miss
     // falls through to the daemon route, as for any other attach.
-    let local_socket = discover_session_socket(&session_id, None).ok();
+    let local_socket = if let Some(socket) = resumed_socket.filter(|socket| {
+        cfg!(unix) && ah_recorder::passthrough_recorder::session_socket_is_served(socket)
+    }) {
+        Some(socket)
+    } else if launched {
+        launched_runner_socket(&session_id).await
+    } else {
+        discover_session_socket(&session_id, None).ok()
+    };
 
     // The fleet is asked ONLY when local missed. `resolve_attach` guarantees
     // it would not consult the callback on a local hit; not making the call at
@@ -2299,12 +2404,15 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         let exit = run_attached_terminal(
             stream,
             args.read_only,
-            prediction_mode,
-            prediction_threshold,
-            // The terminal crosses the network behind the daemon.
-            crate::show_execution::PredictionTransport::RemoteViaDaemon,
+            crate::session_attach_terminal::Prediction {
+                mode: prediction_mode,
+                threshold: prediction_threshold,
+                // The terminal crosses the network behind the daemon.
+                transport: crate::show_execution::PredictionTransport::RemoteViaDaemon,
+            },
             Some(stop_on_close(&session_id)),
             snapshots,
+            None,
         )
         .await?;
         report_attach_exit(&session_id, exit);
@@ -2332,16 +2440,36 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             let socket = local_socket.context("local route without a resolved socket")?;
             let stream = crate::session_attach_terminal::connect_local(&socket).await?;
             let snapshots = spawn_attach_fs_snapshot_mode(&args.rest, None, &session_id);
-            run_attached_terminal(
+            // A viewer of the runner's own socket upgrades in place (LU-M4);
+            // the other routes reach the session through a daemon or a server,
+            // which a new build would have to resolve again.
+            let upgrade = crate::viewer_upgrade::ViewerUpgrade::for_local_attach(
+                &session_id,
+                &socket,
+                launched,
+                args.read_only,
+                args.backlog.clone(),
+            );
+            // A crashed viewer is started again in its pane (LU-M4); one that
+            // ends cleanly disarms first, so its pane ends as it would have.
+            let respawn = arm_viewer_respawn(&session_id, &socket, launched, &args);
+            let exit = run_attached_terminal(
                 stream,
                 args.read_only,
-                prediction_mode,
-                prediction_threshold,
-                crate::show_execution::PredictionTransport::Local,
+                crate::session_attach_terminal::Prediction {
+                    mode: prediction_mode,
+                    threshold: prediction_threshold,
+                    transport: crate::show_execution::PredictionTransport::Local,
+                },
                 Some(stop_on_close(&session_id)),
                 snapshots,
+                upgrade,
             )
-            .await?
+            .await?;
+            if let Some(spec_file) = &respawn {
+                crate::viewer_respawn::disarm(spec_file);
+            }
+            exit
         }
         AttachRoute::Fleet { session_id, server } => {
             let close_target = session_id.clone();
@@ -2372,18 +2500,21 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
             run_attached_terminal(
                 stream,
                 args.read_only,
-                prediction_mode,
-                prediction_threshold,
-                // A fleet attach crosses a network, which is exactly the case
-                // predictive echo exists for. This machine's own daemon does
-                // not.
-                if via_local_daemon {
-                    crate::show_execution::PredictionTransport::Local
-                } else {
-                    crate::show_execution::PredictionTransport::RemoteViaDaemon
+                crate::session_attach_terminal::Prediction {
+                    mode: prediction_mode,
+                    threshold: prediction_threshold,
+                    // A fleet attach crosses a network, which is exactly the case
+                    // predictive echo exists for. This machine's own daemon does
+                    // not.
+                    transport: if via_local_daemon {
+                        crate::show_execution::PredictionTransport::Local
+                    } else {
+                        crate::show_execution::PredictionTransport::RemoteViaDaemon
+                    },
                 },
                 Some(stop_on_close(&close_target)),
                 snapshots,
+                None,
             )
             .await?
         }
@@ -2423,6 +2554,79 @@ async fn handle_session_attach(config: &Config, args: SessionAttachArgs) -> Resu
         exit_as_the_agent_did(status);
     }
     Ok(())
+}
+
+/// Arm this viewer's pane for a crash respawn when the viewer is the pane's
+/// own process (`crate::viewer_respawn`); returns the spec file to remove on a
+/// clean exit. The respawned viewer is started as this one was: the same
+/// session, duties and mode.
+fn arm_viewer_respawn(
+    session_id: &str,
+    socket: &std::path::Path,
+    launched: bool,
+    args: &SessionAttachArgs,
+) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        let spec_file = crate::viewer_respawn::spec_path(socket.parent()?)?;
+        let mut argv: Vec<String> = vec!["session".into(), "attach".into()];
+        if launched {
+            argv.extend(["--launched".to_string(), session_id.to_string()]);
+        } else {
+            argv.push(session_id.to_string());
+        }
+        if args.read_only {
+            argv.push("--read-only".into());
+        }
+        if let Some(backlog) = &args.backlog {
+            argv.extend(["--backlog".to_string(), backlog.clone()]);
+        }
+        match crate::viewer_respawn::RespawnSpec::for_this_viewer(session_id, socket, argv) {
+            Ok(spec) => {
+                crate::viewer_respawn::arm(&spec_file, &spec);
+                Some(spec_file)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    component = "ah-cli",
+                    operation = "viewer_respawn",
+                    error = %format!("{error:#}"),
+                    "the viewer's pane is not armed for a crash respawn"
+                );
+                None
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (session_id, socket, launched, args);
+        None
+    }
+}
+
+/// How long the viewer of a launch waits for its runner's session socket.
+const LAUNCHED_SOCKET_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The runner's session socket, for the viewer of a launch (`--launched`).
+///
+/// The launch execs its viewer once the runner has survived its grace period,
+/// which can be before the runner serves `runner.sock`. A viewer that resolved
+/// its route at that moment fell through to the daemon's terminal WebSocket
+/// for its whole life, and a viewer on that route can neither repaint from the
+/// runner's screen nor upgrade in place (`specs/Live-Upgrades.md` § Viewer
+/// Upgrades). The runner of a launch always serves the socket on Unix, so the
+/// viewer waits for it, up to [`LAUNCHED_SOCKET_WAIT`], before it falls back.
+async fn launched_runner_socket(session_id: &str) -> Option<PathBuf> {
+    let deadline = std::time::Instant::now() + LAUNCHED_SOCKET_WAIT;
+    loop {
+        if let Ok(socket) = discover_session_socket(session_id, None) {
+            return Some(socket);
+        }
+        if cfg!(not(unix)) || std::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
 }
 
 /// What the viewer's close command does: stop the session through the same
@@ -3830,15 +4034,132 @@ impl tokio::io::AsyncWrite for ChunkChannelWriter {
 }
 
 /// The directory a session's follower sockets live in on this machine:
-/// `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/` (`/tmp` without a runtime
-/// directory). Short, to keep socket paths inside the platforms' `sun_path`
-/// limits.
+/// `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/`, or, without a runtime
+/// directory (macOS, a Linux session without one), the per-user
+/// `/tmp/ah-sess-<uid>/<short-session-id>/`. Short, to keep socket paths
+/// inside the platforms' `sun_path` limits (104 bytes on macOS, which a
+/// `$TMPDIR` under `/var/folders/` plus an execution id would exceed).
+///
+/// The fallback is per user because `/tmp` is shared: one `/tmp/ah-sess`
+/// belongs to whichever account created it first, and every other account's
+/// sessions then could not create their sockets there (or would create them
+/// in a directory another account controls). [`ensure_local_session_socket_dir`]
+/// creates it.
 pub fn local_session_socket_dir(session_id: &str) -> PathBuf {
     let short = crate::session_id_resolve::short_session_id(session_id);
-    let runtime_base = std::env::var("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"));
-    runtime_base.join("ah-sess").join(short)
+    local_session_sockets_root().join(short)
+}
+
+/// The parent of every [`local_session_socket_dir`] of this user.
+fn local_session_sockets_root() -> PathBuf {
+    session_sockets_root_in(std::env::var_os("XDG_RUNTIME_DIR"))
+}
+
+/// [`local_session_sockets_root`] for the runtime directory `runtime_dir`
+/// (`$XDG_RUNTIME_DIR`, which an empty value leaves unset).
+fn session_sockets_root_in(runtime_dir: Option<std::ffi::OsString>) -> PathBuf {
+    match runtime_dir.filter(|dir| !dir.is_empty()) {
+        Some(runtime_dir) => PathBuf::from(runtime_dir).join("ah-sess"),
+        None => shared_tmp_session_sockets_root(),
+    }
+}
+
+#[cfg(unix)]
+fn shared_tmp_session_sockets_root() -> PathBuf {
+    PathBuf::from(format!("/tmp/ah-sess-{}", nix::unistd::geteuid().as_raw()))
+}
+
+#[cfg(not(unix))]
+fn shared_tmp_session_sockets_root() -> PathBuf {
+    std::env::temp_dir().join("ah-sess")
+}
+
+/// The directories a viewer looks for `session_id`'s sockets in, in order:
+/// its [`local_session_socket_dir`], then, without a runtime directory, the
+/// shared `/tmp/ah-sess/<short-session-id>/` that builds before the per-user
+/// root used — so a viewer or daemon of this build still finds the sockets
+/// of a session a previous build's runner or access point serves
+/// (`specs/Live-Upgrades.md` § "Compatibility spans one fleet pin"). That
+/// directory is searched only while it belongs to this user: one another
+/// account created is exactly the directory the per-user root exists to
+/// avoid.
+pub fn local_session_socket_dirs_to_search(session_id: &str) -> Vec<PathBuf> {
+    let mut dirs = vec![local_session_socket_dir(session_id)];
+    if let Some(legacy) = legacy_shared_tmp_session_socket_dir(session_id) {
+        dirs.push(legacy);
+    }
+    dirs
+}
+
+#[cfg(unix)]
+fn legacy_shared_tmp_session_socket_dir(session_id: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt as _;
+    if std::env::var_os("XDG_RUNTIME_DIR").is_some_and(|dir| !dir.is_empty()) {
+        // With a runtime directory the location never changed.
+        return None;
+    }
+    let root = std::path::Path::new("/tmp/ah-sess");
+    let metadata = std::fs::symlink_metadata(root).ok()?;
+    (metadata.is_dir() && metadata.uid() == nix::unistd::geteuid().as_raw())
+        .then(|| root.join(crate::session_id_resolve::short_session_id(session_id)))
+}
+
+#[cfg(not(unix))]
+fn legacy_shared_tmp_session_socket_dir(_session_id: &str) -> Option<PathBuf> {
+    None
+}
+
+/// Create `session_id`'s [`local_session_socket_dir`] and return it.
+///
+/// On Unix the per-user root and the session's directory are created `0700`,
+/// and a root that already exists must belong to this user and be closed to
+/// everyone else: under the shared `/tmp` another account could have created
+/// it first, and a socket created in a directory another account controls can
+/// be replaced or listened on by that account.
+pub fn ensure_local_session_socket_dir(session_id: &str) -> std::io::Result<PathBuf> {
+    let root = local_session_sockets_root();
+    create_private_dir(&root)?;
+    let dir = local_session_socket_dir(session_id);
+    create_private_dir(&dir)?;
+    Ok(dir)
+}
+
+#[cfg(unix)]
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+    match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // A missing `$XDG_RUNTIME_DIR` parent: create the chain, then
+            // tighten the leaf below.
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        }
+        Err(error) => return Err(error),
+    }
+    // `symlink_metadata`: a symlink planted in `/tmp` is not this user's
+    // directory, wherever it points.
+    let metadata = std::fs::symlink_metadata(dir)?;
+    let own_uid = nix::unistd::geteuid().as_raw();
+    if !metadata.is_dir() || metadata.uid() != own_uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is not a directory owned by this user (uid {own_uid}); refusing to create \
+                 session sockets in it",
+                dir.display()
+            ),
+        ));
+    }
+    if metadata.mode() & 0o077 != 0 {
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)
 }
 
 /// The follower socket the runner of an interactive launch (`ah claude`, …)
@@ -3854,28 +4175,36 @@ pub fn launch_runner_session_socket(session_id: &str) -> PathBuf {
 /// is `None`, pick the single socket, or the most-recently-modified one if
 /// several executions are present.
 pub fn discover_session_socket(session_id: &str, execution_id: Option<&str>) -> Result<PathBuf> {
-    let dir = local_session_socket_dir(session_id);
+    let dirs = local_session_socket_dirs_to_search(session_id);
+    let dir = &dirs[0];
 
     if let Some(exec) = execution_id {
-        let candidate = dir.join(format!("{exec}.sock"));
-        if candidate.exists() {
+        if let Some(candidate) = dirs
+            .iter()
+            .map(|dir| dir.join(format!("{exec}.sock")))
+            .find(|candidate| candidate.exists())
+        {
             return Ok(candidate);
         }
         bail!(
             "no session socket for execution {exec} under {} (expected {})",
             dir.display(),
-            candidate.display()
+            dir.join(format!("{exec}.sock")).display()
         );
     }
 
-    let entries = std::fs::read_dir(&dir).with_context(|| {
-        format!(
-            "reading session-socket directory {} (is the session running on this host?)",
-            dir.display()
-        )
-    })?;
+    let mut listings = dirs.iter().filter_map(|dir| std::fs::read_dir(dir).ok()).peekable();
+    if listings.peek().is_none() {
+        // Report the current location's error, not the legacy one's.
+        std::fs::read_dir(dir).with_context(|| {
+            format!(
+                "reading session-socket directory {} (is the session running on this host?)",
+                dir.display()
+            )
+        })?;
+    }
     let mut socks: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
+    for entry in listings.flatten().flatten() {
         let path = entry.path();
         // A socket file no live recorder serves (its runner was killed before
         // it could remove it) is passed over, so the caller falls back to the
@@ -6116,6 +6445,74 @@ fn format_session_timeline(response: &SessionTimelineResponse) -> String {
         ));
     }
     out
+}
+
+/// [`local_session_socket_dir`] and [`ensure_local_session_socket_dir`].
+#[cfg(test)]
+mod local_session_socket_dir_tests {
+    use super::*;
+
+    #[test]
+    fn the_runtime_directory_holds_the_sockets_and_without_one_tmp_holds_a_per_user_root() {
+        assert_eq!(
+            session_sockets_root_in(Some("/run/user/1000".into())),
+            PathBuf::from("/run/user/1000/ah-sess")
+        );
+        let fallback = session_sockets_root_in(None);
+        assert_eq!(session_sockets_root_in(Some("".into())), fallback);
+        #[cfg(unix)]
+        assert_eq!(
+            fallback,
+            PathBuf::from(format!("/tmp/ah-sess-{}", nix::unistd::geteuid().as_raw())),
+            "/tmp is shared: one account's directory there is never another's"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_directory_is_created_owner_only_and_an_open_one_is_closed() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let created = tmp.path().join("ah-sess-new");
+        create_private_dir(&created).unwrap();
+        assert_eq!(
+            std::fs::metadata(&created).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let open = tmp.path().join("ah-sess-open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755)).unwrap();
+        create_private_dir(&open).unwrap();
+        assert_eq!(
+            std::fs::metadata(&open).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+
+        let nested = tmp.path().join("missing-runtime-dir").join("ah-sess");
+        create_private_dir(&nested).unwrap();
+        assert!(nested.is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_or_a_file_in_place_of_the_directory_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        let planted = tmp.path().join("ah-sess-planted");
+        std::os::unix::fs::symlink(&elsewhere, &planted).unwrap();
+        let error = create_private_dir(&planted).unwrap_err();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::PermissionDenied,
+            "{error}"
+        );
+
+        let file = tmp.path().join("ah-sess-file");
+        std::fs::write(&file, b"").unwrap();
+        assert!(create_private_dir(&file).is_err());
+    }
 }
 
 /// issues/2026-11-02-ah-session-watch-does-not-accept-server.org: short ids are

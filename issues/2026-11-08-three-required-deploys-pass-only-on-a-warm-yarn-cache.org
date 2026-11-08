@@ -1,0 +1,115 @@
+#+TITLE: Three required deploy checks pass only while the yarn cache is warm
+
+* Issue
+  :PROPERTIES:
+  :status: CONFIRMED deterministic -- 3 attempts, same sha: attempt 1 warm and green, attempts 2 and 3 cold and identically red
+  :recorded: 2026-11-08
+  :observed_in: =Deploy sites= run 42459344766 attempt 2, on promotion sha 897c19db38
+  :area: .github/workflows/reusable-deploy-site.yml (Install JS deps), electron + keytar postinstall on NixOS runners
+  :END:
+
+* Observed
+
+  Attempt 1 of the =Deploy sites= run on this sha: =Deploy Docs site= *success*,
+  =Deploy Website= *success*, =Deploy WebUI Storybook= *success*,
+  =Deploy WebUI= *cancelled*.
+
+  Attempt 2, same sha, same workflow: *all three* of the previously green jobs
+  failed, each in =Install JS deps= after ~2.2-2.4 minutes, each identically:
+
+  #+begin_example
+  YN0013: │ 2762 packages were added to the project (+ 1.47 GiB).
+  YN0007: │ electron@npm:33.4.11 must be built because it never has been before
+  YN0007: │ keytar@npm:7.9.0 must be built because it never has been before
+  YN0009: │ electron@npm:33.4.11 couldn't be built successfully
+  YN0009: │ keytar@npm:7.9.0 couldn't be built successfully
+  YN0000: · Failed with errors in 2m 26s
+  #+end_example
+
+  =2762 packages were added= and "never has been built before" are the tell:
+  attempt 2 installed *cold*. Attempt 1 installed against a warm cache, so those
+  two postinstalls were skipped and never had the chance to fail.
+
+* Why they cannot build here
+
+  The repository already knows. =nix/devshell.nix= carries, twice:
+
+  #+begin_quote
+  Runtime libraries needed by npm-installed Electron binary on NixOS. Electron
+  bundles Chromium which expects these in standard FHS paths.
+  #+end_quote
+
+  #+begin_quote
+  On NixOS, the npm-installed Electron binary in node_modules cannot run because
+  it expects FHS dynamic library paths. We use the nix-managed [Electron]
+  instead.
+  #+end_quote
+
+  And =.github/workflows/release.yml:92= sets
+
+  #+begin_example
+  ELECTRON_SKIP_BINARY_DOWNLOAD: '1'
+  #+end_example
+
+  The deploy path sets no such thing. So the release workflow declines to fetch
+  and build an Electron that cannot run on these hosts, and the deploy workflow
+  attempts it on every cold install.
+
+* So the dependency on cache warmth is the defect
+
+  These three checks are required on =dev=. They pass while some earlier run has
+  left the yarn cache populated and fail whenever it has not -- which makes
+  their green a property of history rather than of the tree. It is the same
+  shape as the Windows cargo-cache deadlock in
+  [[file:2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org]]:
+  a job that only works warm, with nothing guaranteeing warmth.
+
+* Two remedies, and the one that is not enough
+
+  1. *Set =ELECTRON_SKIP_BINARY_DOWNLOAD=1= for the deploy install*, mirroring
+     =release.yml=. Necessary and precedented, but *not sufficient on its own*:
+     =keytar@7.9.0= also fails, and it is a =node-gyp= native build that this
+     variable does not touch.
+  2. *Install only what the site needs.* Each of these jobs builds one static
+     site (=just webui-build=, =yarn workspace @agent-harbor/docs...= build), and
+     neither needs Electron or a keyring. A focused install
+     (=yarn workspaces focus=) would never visit =electron-app='s dependencies,
+     which removes both failures and most of the 1.47 GiB.
+
+  (2) is the one that matches the diagnosis; (1) is a one-line step toward it
+  and should not be mistaken for a fix.
+
+* What I got wrong here, since it cost green checks
+
+  Attempt 1 left exactly one required check unusable -- =Deploy WebUI=,
+  *cancelled*, most likely by a deploy concurrency group taken by one of my own
+  pushes to =agents= while this run was in flight. I re-ran it with
+  =gh run rerun <run-id>=, which re-runs *every* job in the run, including the
+  two that had already passed. Branch protection reads the latest check run per
+  name, so attempt 2's three failures superseded attempt 1's two successes and
+  the sha went from one unusable check to three failing ones.
+
+  The right instrument was a single-job re-run, and the right prior restraint
+  was not pushing to =agents= while a promotion run was being evaluated. Both
+  are cheap; I did neither.
+
+* Confirmed deterministic, 2026-11-08: three attempts on one sha
+
+  | attempt | install | Docs    | Website | WebUI     | Storybook |
+  |---------+---------+---------+---------+-----------+-----------|
+  |       1 | warm    | success | success | cancelled | success   |
+  |       2 | cold    | failure | failure | failure   | failure   |
+  |       3 | cold    | failure | failure | failure   | failure   |
+
+  Same commit, same workflow, three attempts. Every cold install failed, every
+  job the same way, on the same unqualified
+  =YN0009: electron@npm:33.4.11 couldn't be built successfully=.
+
+  Two things follow. *Re-running cannot recover these checks*: the packages are
+  downloaded and cached, but a build that failed is not cached as built, so each
+  attempt tries again and fails again. And *the warm pass is not evidence the
+  tree is sound* -- it is evidence that some earlier run on that machine left
+  the right directory behind.
+
+  So the fix is not optional and it is not a retry. It is declining a download
+  the host cannot use, which =release.yml= has done at line 92 all along.

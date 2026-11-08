@@ -1,0 +1,132 @@
+#+TITLE: A daemon started while any runner lives never stops the sessions its predecessor left, so the hub keeps them running
+
+* Issue
+  :PROPERTIES:
+  :status: fixed
+  :recorded: 2026-11-05
+  :observed_in: fleet build 0.6.16 (pin d1cc792b), read-only on one Linux fleet host after its user systemd was OOM-killed
+  :area: crates/ah-cli/src/daemon/serve.rs (=should_reconcile_stale_recordings_on_startup=), crates/ah-cli/src/daemon/runtime.rs (both startup passes), crates/ah-server/src/session_adoption.rs (=stop_persisted_running_sessions=), crates/ah-server/src/recorder.rs (=spawn_startup_stale_recording_reconciliation_then=), specs/Auto-Daemonization.md § Adoption
+  :END:
+
+* Observed
+
+  The host's user systemd was OOM-killed at 01:32Z. It took tmux, every
+  agent and their recorders, but not the daemon. At 01:39Z every session was
+  relaunched with =ai --ah-lite=, under new ids.
+
+  Three sessions from before the crash (6da2465c, ea7817a7, aac5c87b) are
+  still =running=, both in the daemon's =sessions= table and on the hub.
+  aac5c87b is still =awaiting_input=, so it sits in the operator's inbox as a
+  question nobody can answer. Their recorders (the pids in each
+  =recorder-process.json=) are gone.
+
+  What happened, from the daemon log, the database and the activation
+  store:
+
+  1. 01:39:05-06Z: the relaunched =ah claude= processes start. Each writes a
+     =runner-<session>-<pid>.json= live reference into the activation store.
+     The first of them finds the old daemon on a different payload version,
+     terminates it and spawns a new one.
+  2. 01:39:06Z: the first new daemon runs the persisted-rows pass. It marks
+     seven stale rows stopped (=daemon_startup_session_marked_stale=,
+     =pass="persisted_rows"=). It spares the three: their =events.ahr= is
+     not terminal and records no exit, so =recording_awaits_its_recorder= says
+     the recordings pass decides them. That daemon then exits before
+     signalling readiness.
+  3. 01:39:11Z: the next daemon starts with the new runners' live references
+     already present. =should_reconcile_stale_recordings_on_startup= returns
+     =false= when /any/ live =Runner= reference has a live pid (or none). So
+     this daemon runs neither the persisted-rows pass nor the recordings
+     pass. No =pass="recordings"= or "left running the sessions whose
+     recorder process lives" line is logged, here or in any older log on the
+     host.
+  4. Each daemon re-registers all three with the hub as =status=running
+     ended=false= (=upstream_session_registered= at 01:39:07Z and
+     01:39:13Z), because their outboxes are unsettled and their rows say
+     =running=.
+
+  Nothing stops these rows later, so the hub shows them running for as long
+  as the host lives.
+
+* Why it is a defect
+
+  The gate exists so that a daemon taking over from another one does not
+  stop sessions whose runner is still alive. But it is all-or-nothing: one
+  live runner of /any/ session switches stale-session reconciliation off for
+  /every/ session.
+
+  After a crash with =ai --ah-lite=, the relaunched runners always start the
+  daemon, so a live runner is present at every such start. The sessions that
+  truly died are the ones never stopped.
+
+  The recordings pass already protects a session whose own recorder still
+  lives (=recorded_recorder_alive= plus =watch_live_recorders=). A
+  per-session rule covers what the global gate was for.
+
+* Expected
+
+  A daemon that is not an =--upgrade-from= successor reconciles every
+  session its predecessor left. It skips only the sessions whose own runner
+  (or recorder) still lives. The three sessions above are stopped after the
+  startup grace, and re-registered on the hub as =stopped=.
+
+* Resolution
+
+  Fixed by "fix(daemon): stop each stale session at startup unless its own
+  runner lives". The global gate is replaced by
+  =startup_stale_session_reconciliation=
+  (=crates/ah-cli/src/daemon/live_runners.rs=). A start that is not an
+  =--upgrade-from= hand-over always runs both passes. A =Runner= live
+  reference whose runner lives spares only the session its =session_id=
+  metadata names: the persisted-rows pass leaves its row =running=, and the
+  recordings pass leaves it running like a session whose recorded recorder
+  lives, and stops it once the runner is gone. A reference whose runner is
+  gone spares nothing, by the rule hand-over validation already applies
+  (=runner_reference_process_gone=: a dead or zombie pid, or a pid whose
+  start time differs from the one the reference records). Every
+  =ah agent record= given a session id has named it in the reference's
+  =session_id= since runner references were introduced, so no older
+  runner still alive during an upgrade loses the protection the global gate
+  gave its session. The sessions left running, for a live runner or a live recorder, also
+  count as live for the task manager's worktree reconciliation.
+
+  Tests: =live_runners::tests= (ah-cli),
+  =a_live_runner_spares_only_its_own_session= (ah-server
+  =daemon_restart_adoption=) and
+  =startup_reconciliation_reports_a_session_whose_runner_lives_as_live=
+  (ah-server =recorder=). The hub learning =stopped= from a
+  recordings-pass stop is covered by
+  =a_session_stopped_at_startup_is_not_finalized_before_its_recorder_can_return=
+  (=direct_upstream_m20=).
+
+  This covers only a host whose daemon comes back. A host that never comes
+  back still leaves its sessions =running= on the hub until the hub records
+  =origin.lastHeardAt= (FOBS-AREQ10). With it, the inbox can filter on
+  status or on last-heard (§ Not decided here: the hub side).
+
+* Not decided here: the hub side
+
+  This fix covers a host whose daemon comes back. A host or daemon that
+  never returns leaves its sessions =running= on the hub forever. The hub
+  records only what the origin sends (specs/REST-Service/API.md, "The
+  session's status is its origin's"). It has no =lost= status, no
+  last-heard time per origin, and no rule for a new daemon instance from the
+  same host.
+
+  FOBS-AREQ10 / FOBS-M6 in specs/Fleet-Observability.md plan
+  =origin.lastHeardAt= and =channelConnected= for display only. Whether the
+  hub should derive a status, such as =lost=, from silence, from a closed
+  reverse stream, or from a new daemon instance registering for the same
+  device needs a product decision. Recorded, not made.
+
+* Evidence
+
+  - The daemon log after 01:39Z: seven =pass="persisted_rows"= stops,
+    none for the three; =upstream_session_registered status=running= for
+    each of them twice; no =pass="recordings"= line.
+  - A read-only copy of the daemon's database: the three rows are
+    =running= with no =ended_at=. Each =upstream/<server>.json= is
+    unsettled (=finalized: false=).
+  - =activation-store/live-references/=: twelve =runner-*.json= files.
+    Their pids belong to the =ah claude= processes started 01:39:05-06Z,
+    five seconds before the serving daemon.

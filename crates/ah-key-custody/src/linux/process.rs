@@ -129,6 +129,9 @@ pub fn snapshot(pidfd: &OwnedFd) -> Result<ProcessSnapshot, Refusal> {
     })
 }
 
+// `nlink_t` is `u64` on x86_64 Linux but `u32` on aarch64 Linux, so the
+// widening of `st_nlink` below is needed on one and a no-op on the other.
+#[allow(clippy::useless_conversion)]
 fn executable(pid: i32, dir: BorrowedFd<'_>) -> Result<ExecutableInfo, Refusal> {
     // O_PATH on the magic link opens the file the process runs, whatever
     // names it has now; fstat of it identifies that file, not a path.
@@ -142,7 +145,7 @@ fn executable(pid: i32, dir: BorrowedFd<'_>) -> Result<ExecutableInfo, Refusal> 
         ino: stat.st_ino,
         owner_uid: stat.st_uid,
         mode: stat.st_mode,
-        nlink: stat.st_nlink,
+        nlink: u64::from(stat.st_nlink),
     })
 }
 

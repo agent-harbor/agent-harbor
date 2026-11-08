@@ -37,7 +37,7 @@ pub enum CredentialSource {
 }
 
 /// An agent tool detected on the local system.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedAgent {
     /// Canonical identifier stored in configuration (e.g. "claude-code", "codex").
     pub id: String,
@@ -57,7 +57,7 @@ pub struct DetectedAgent {
 }
 
 /// A browser profile discovered on the local system with cookie status for AI services.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DetectedBrowserProfile {
     /// Browser name (e.g. "Google Chrome", "Firefox").
     pub browser_name: String,
@@ -79,7 +79,7 @@ impl DetectedBrowserProfile {
 }
 
 /// Cookie presence status for one AI service within a browser profile.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceCookieStatus {
     /// Service name (e.g. "ChatGPT", "Claude", "Gemini", "Grok").
     pub service: String,

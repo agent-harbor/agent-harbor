@@ -738,9 +738,16 @@ skipped in Steps 4 and 5.
      - Synced browser profiles and AI service session cookies
        (`vault_bridge::materialize_browser_profiles_from_vault`) into
        `~/.local/share/agent-browser-profiles/`.
-  3. Onboarding **re-runs** `detect_agents()`, `detect_browser_profiles()`, and `detect_modes()`
-     against the freshly materialized state and recomputes `StepPlan` so Steps 4 and 5 reflect the
-     synced vault!
+  3. Onboarding **re-runs** `detect_agents()` and `detect_browser_profiles()` against the freshly
+     materialized state, re-derives the resident modes (the run-modes step was probed while the
+     machine was signed out, and `not-signed-in` is the one unavailability reason a sign-in clears,
+     so that reason is cleared; platform support, management and policy do not change with a
+     sign-in), and recomputes `StepPlan` so Steps 2, 4 and 5 reflect the synced vault. Newly synced
+     agents are pre-selected; an agent the user had already deselected stays deselected. The
+     connect step keeps its place as Step 1 in the recomputed plan, and is not revisited by
+     Backspace once its sign-in has succeeded.
+  4. While the pull and the re-detection run, the step shows "✓ Signed in" and "Syncing your
+     account's credentials and browser sessions…" rather than the device-grant prompt.
 - On success the wizard shows what the user just gained, including synced credentials:
 
   ```text
@@ -860,7 +867,7 @@ its phrasing is normative rather than a copywriting detail:
   ([Executor-Enrollment.md §2.4.5](Executor-Enrollment.md#245-authorization-self-enrolling-your-own-machine-is-not-an-admin-action)),
   and stating it is what makes the checked-by-default choice defensible.
 - **Do not name the mechanism.** No "executor", "enrollment", "SVID", or
-  "QUIC". Those are real and specified, and they belong in `ah enroll status`
+  "QUIC". Those are real and specified, and they belong in `ah login status`
   and the fleet view — not in a consent checkbox.
 
 **Failure handling:** a failed registration or a failed reconciliation is
@@ -880,7 +887,7 @@ Both keys record the user's choice. `autostart` is the run-at-startup setting
 the startup service reads at login; `ah server autostart status` reports it
 together with the registration the platform supervisor holds. For
 `accept-remote-tasks` the live enrollment state is reported by
-`ah server remote-tasks status` and `ah enroll status`.
+`ah server remote-tasks status` and `ah login status`.
 
 #### Step 3: Terminal Multiplexer Selection (Mandatory)
 
@@ -1012,8 +1019,19 @@ multiplexer = "zellij"
    - If no local system credentials exist (`CredentialSource::None`), the user can authenticate via
      the provider web flow (`a`) or skip that agent.
 5. Multi-select with Space bar (checkboxes); at least one authenticated agent must be selected to
-   proceed.
+   proceed. The cursor rests on every installed agent, including one that is not authenticated yet
+   (so `a` can reach it), and skips agents that are not installed; Space toggles only selectable
+   agents.
 6. Backspace returns to Step 3.
+7. `i` and `a` act on the agent under the cursor, with the account name `default`. Pressing either
+   on an agent with `already_synced == true` starts nothing and says the agent is already synced
+   (or already held); `i` on an agent without local system credentials says so and points at `a`.
+   While an import or provider authentication runs, the wizard **releases the terminal** (leaves
+   the alternate screen and raw mode) and takes it back afterwards: both run the `ah credentials`
+   code, which may print its report, ask for the vault passphrase when the vault cannot be unlocked
+   without one, or explain the browser window it opened, and none of that can happen inside the
+   raw-mode alternate screen. On return the agents are re-detected, an agent that is now selectable
+   is selected, and the step shows the outcome (or the error) under the list.
 
 **Authentication Workflow (for Unsynced Agents Only):**
 
@@ -1163,8 +1181,9 @@ After selections are confirmed, the wizard shows a completion screen:
 │                                                      │
 │                                                      │
 │     Agent Harbor Account                             │
-│        alice@example.com — 4 machines in your fleet  │
-│        2 agent credentials & 1 browser profile synced│
+│        alice@example.com                             │
+│        2 agent credentials & 1 browser profile       │
+│        synced from your vault                        │
 │                                                      │
 │     This Computer                                    │
 │        Starts automatically · accepts remote tasks   │
@@ -1177,7 +1196,8 @@ After selections are confirmed, the wizard shows a completion screen:
 │        Codex (synced from vault)                     │
 │                                                      │
 │     Browser Credentials                              │
-│        Already synced from vault (0 local migrated)  │
+│        Already synced from vault: ChatGPT, Claude    │
+│        No local cookies migrated                     │
 │                                                      │
 │  Next steps:                                         │
 │     Run `ah tui`                                     │
@@ -1187,6 +1207,12 @@ After selections are confirmed, the wizard shows a completion screen:
 │  Press any key to exit...                            │
 └──────────────────────────────────────────────────────┘
 ```
+
+The account section appears only on a signed-in machine. When the vault pull after sign-in (or
+before the wizard, on a re-run) did not complete, it adds `Vault not fully synced: <reason>`
+instead of claiming a sync. The browser section lists the AI services local browsers hold that
+the vault already synced, then what was migrated (`N cookies migrated, M skipped`, and any
+warnings), or `No local cookies migrated`.
 
 **Post-Wizard Output:**
 
@@ -1239,8 +1265,12 @@ yet show the enforced value in its place.
 Running `ah onboard` after initial configuration exists:
 
 - Reads existing config and pre-selects previous choices
-- If already signed in, runs a non-blocking vault pull before entering the wizard so any credentials
-  added on other machines are reflected immediately, and skips Step 1 (Connect)
+- If already signed in, runs a best-effort vault pull with the stored platform session before
+  detection and before entering the wizard, so any credentials added on other machines are
+  reflected immediately, and skips Step 1 (Connect). The pull never fails onboarding: a locked
+  vault, an unreachable relay, or a pull that does not finish within 30 seconds is recorded in the
+  connection's `vault_sync.error`, shown on the completion screen, and the wizard falls back to
+  local detection
 - Multiplexer: Pre-selected with ◉ indicator
 - Agents: Previously selected and vault-synced agents have ☑ checkboxes
 - User can change selections freely
@@ -2446,7 +2476,7 @@ In Step 6 (Agent Setup):
 - `e2e_onboard_sign_in_enrolls_machine` — drives the wizard against a **real**
   `ah server` and a real daemon (only the LLM is mocked), completes the device
   flow, and asserts the machine appears in `GET /api/v1/executors` without any
-  `ah enroll` invocation anywhere in the test
+  operator enrollment (no unattended `ah login`) anywhere in the test
 - `e2e_onboard_default_modes_take_effect` — asserts that after a default-path
   run the login registration exists and points at the current binary, that the
   machine accepts remote tasks (it appears in `GET /api/v1/executors`), and

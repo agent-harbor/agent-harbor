@@ -1,7 +1,7 @@
 ---
 title: Native OpenTelemetry (OTel) Span & Metric Export Bridge
 status: Draft
-last_updated: 2026-11-07
+last_updated: 2026-11-08
 ---
 
 <!-- cspell:ignore forwardable rehydrator Langfuse llmobs Datadog Honeycomb OTLP otlp traceparent tracestate Mimir Arize datadoghq langfuse exemplars microdollar microdollars -->
@@ -9,7 +9,8 @@ last_updated: 2026-11-07
 # Native OpenTelemetry (OTel) Span & Metric Export Bridge
 
 > **Status:** ◐ In progress — M1 (exporter core, W3C trace context
-> propagation, telemetry secret shield) implemented; M2–M5 planned. Milestones M0–M5 in
+> propagation, telemetry secret shield) and M2 (LLM generation, wait and
+> Active Proxy transaction spans) implemented; M3–M5 planned. Milestones M0–M5 in
 > [2026-10-22-OpenTelemetry-Observability-Export.milestones.org](../milestones/2026-10-22-OpenTelemetry-Observability-Export.milestones.org).
 
 ## Overview
@@ -212,12 +213,76 @@ Span name: `"{gen_ai.operation.name} {gen_ai.request.model}"` (e.g.,
 | `ah.cost.usd`                              | `double`   | Total request cost in USD from `ah_llm_cost::PriceTable::cost` (omitted when unpriced)               |
 | `ah.cost.microdollars`                     | `int64`    | Exact microdollar cost (`1 USD = 1_000_000`)                                                         |
 | `ah.cost.cache_outcome`                    | `string`   | `"hit"`, `"partial"`, `"miss"`, or `"uncached"` from `ah_llm_cost::CacheClassifier`                  |
-| `ah.cost.miss_reason`                      | `string`   | `"cold_start"`, `"prefix_changed"`, `"expired"`, `"lookback_overflow"`, `"unexplained"`              |
+| `ah.cost.miss_reason`                      | `string`   | `"cold_start"`, `"prefix_changed"`, `"expired"`, `"lookback_overflow"`, `"unexplained"`, `"unknown"` |
 | `ah.proxy.wait_ms`                         | `int64`    | `LlmApiCallData::proxy_wait_ms` (credential rotation + rate-limit absorb wait)                       |
 | `ah.proxy.model_wait_ms`                   | `int64`    | `LlmApiCallData::model_wait_ms` (pure upstream provider latency)                                     |
 | `ah.proxy.credential_account`              | `string`   | Account alias (or hashed ID when `hash_account_names = true`)                                        |
 | `ah.active_proxy.status`                   | `string`   | `"passthrough"`, `"validated"`, `"corrected"`, `"rolled_back"` from `ah-active-proxy`                |
 | `ah.active_proxy.rule_id`                  | `string`   | Correction rule ID when `ah-active-proxy` applied a deterministic repair                             |
+
+Which exchanges emit the span: every inference request on the explicit base-URL path
+(`proxy.rs`), and on the transparent MITM (`mitm.rs`) every inference request over
+HTTP/1.1 or HTTP/2 and every turn of an OpenAI Responses WebSocket (Codex's
+transport). A WebSocket turn is one `response.create` and the server events up to
+its `response.completed`; its span starts at the `response.create`, parented like
+the HTTP paths under the upgrade request's `ah-traceparent`, else the session, and
+ends at `response.completed`. A turn the socket abandons (closed, or followed by
+another `response.create`) is exported as a failed span without usage.
+
+How the attributes are computed (`crates/llm-api-proxy/src/metrics/mod.rs`,
+`export_llm_span`, called by every capture path when the exchange completes):
+
+- `gen_ai.system` comes from the provider host the agent addressed on the MITM path
+  (`*.anthropic.com` → `anthropic`, `*.openai.com` / `*.chatgpt.com` → `openai`,
+  `*.googleapis.com` → `gemini`, `*.x.ai` → `xai`, `*.githubcopilot.com` →
+  `github_copilot`, `*.cursor.sh` / `*.cursor.com` → `cursor`, `openrouter.ai` →
+  `openrouter`), else from the provider that bills the request's dialect.
+- `gen_ai.response.finish_reasons` collects every finish reason the response
+  reports: Anthropic `stop_reason`, Chat `choices[].finish_reason`, Gemini
+  `candidates[].finishReason`, and for an OpenAI Responses object its
+  `incomplete_details.reason`, else its terminal `status`.
+- Token and cost attributes are set only when the response reported usage.
+  The cost is priced on the served model (`gen_ai.response.model`, else the
+  requested one) on the current date. `ah.cost.microdollars` is
+  `round(ah.cost.usd × 1,000,000)`, the spend ledger's rule
+  ([Spend-Circuit-Breakers.md](Spend-Circuit-Breakers.md)). An unpriced model omits
+  both cost attributes; it never reports `0.0`.
+- `ah.cost.cache_outcome` and `ah.cost.miss_reason` come from one
+  `CacheClassifier` per prompt-cache stream (one agent session: the MITM process, or
+  one base-URL session key), fed each exchange in completion order.
+  `ah.cost.miss_reason` is set only on a `miss`; `unknown` means the request body
+  could not be observed (for example a compressed body).
+- `ah.proxy.wait_ms` is the sum of the request's absorbed waits and
+  `ah.proxy.model_wait_ms` the rest of its latency.
+- With `hash_account_names = true`, `ah.proxy.credential_account` is `sha256:`
+  followed by the first 16 hex digits of the SHA-256 of the account alias.
+
+##### Child spans of an LLM generation span
+
+- **`ah.proxy.credential_wait` / `ah.proxy.rate_limit_wait`** (`SpanKind::Internal`):
+  one per wait the proxy absorbed inside the request, covering the wait's wall-clock
+  interval, with `ah.wait_phase` (`proxy_credential` / `proxy_rate_limit`) and
+  `ah.proxy.wait_ms`. A credential wait is a credential switch or refresh; a
+  rate-limit wait is a held 429/529/overload or an account limit waited out.
+- **`ah.active_proxy.transaction`** (`SpanKind::Internal`): one per item transaction
+  the Active Proxy runs, from the start of the decision pipeline to the settle (its
+  duration is the correction latency). `crates/ah-active-proxy` (feature `otel`,
+  `telemetry::settle_item_traced`) starts it as a child of the exchange's LLM span
+  and returns it to the proxy, whose emitter scrubs and queues it. A session whose
+  Active Proxy mode is `off` runs no transaction and emits no such span. Attributes:
+  - `ah.active_proxy.status`: `corrected` (a committed correction was delivered),
+    `validated` (every stage accepted the item unchanged), `passthrough` (`observe`
+    mode delivered the original although a stage proposed a correction or a block),
+    `rolled_back` (an ambiguous or unrepairable item, or an engine failure: every
+    candidate was discarded and the original delivered), `blocked` (nothing of the
+    item was delivered) or `discarded` (the agent disconnected);
+  - `ah.active_proxy.decision`: the engine decision (`unchanged`, `would_correct`,
+    `corrected`, `ambiguous`, `invalid_unrepairable`, `blocked`, `engine_error`);
+  - `ah.active_proxy.rule_id` and `ah.active_proxy.rule_revision`: the rule of the
+    last proposal a stage applied, when one did;
+  - `ah.active_proxy.pipeline_revision`.
+
+  The span carries no item content, digest or identifier.
 
 #### 2. Session, Campaign, Command, and Snapshot Spans (`ah-recorder` & `ah-server`)
 
@@ -359,6 +424,22 @@ max_export_batch_size = 512
 scheduled_delay_ms = 2000
 export_timeout_ms = 5000
 ```
+
+### Delivery to the Proxy Processes
+
+A process that resolves the layered configuration hands the `[telemetry.otel]` table
+to the `llm-api-proxy` processes it launches in the `AH_TELEMETRY_OTEL` environment
+variable, as JSON. The variable holds no secret: credentials remain environment
+references, which the proxy resolves from its own environment. Each proxy entry point
+(`proxy`, `raw-tls-mitm` and `raw-tls-mitm-launch`) validates the table and, when
+it is enabled, starts its own exporter. The transparent-capture wrapper uses its
+session's secret shield as the telemetry scanner and flushes the exporter, bounded,
+when the agent exits. A table that fails validation or names an unset variable is
+logged and the proxy runs without export, because telemetry must never stop an
+agent's traffic. Loading the table from layered configuration in `ah-cli`,
+`ah-server` and the recorder, installing their exporters and exporting
+`AH_TELEMETRY_OTEL` to the processes they launch lands with the exporter lifecycle
+in M4.
 
 ### Configuration Validation (fail-closed)
 

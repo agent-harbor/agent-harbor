@@ -2769,6 +2769,28 @@ where
     future.await
 }
 
+/// The model the session's metadata names for a direct launch: the one the
+/// agent CLI is given.
+///
+/// A model chosen after `--` is the one the agent runs: Agent Harbor then adds
+/// no `--model` of its own, not even the operator's `ah --model`
+/// (`specs/CLI/direct-launchers.md` § "Arguments after `--`"). Otherwise it is
+/// `ah`'s own `--model`, and with neither the recorder records its `default`
+/// stand-in, which the agent's own report may replace later.
+fn recorded_launch_model(
+    agent: AgentSoftware,
+    ah_model: Option<&str>,
+    passthrough: &[String],
+) -> Option<String> {
+    // A bare `--model` after `--` still suppresses `ah`'s own, so it names
+    // no model rather than falling back to one the agent was never given.
+    if ah_agents::passthrough_args::selects_model(agent, passthrough) {
+        ah_agents::passthrough_args::selected_model(agent, passthrough)
+    } else {
+        ah_model.map(str::to_string)
+    }
+}
+
 /// Generate a direct-launcher Args struct for a specific agent.
 /// One agent launch, independent of which subcommand spelled it.
 ///
@@ -3269,7 +3291,8 @@ impl AgentLaunch {
             recording_backend_for(headless, hooks_available, initial_input.as_deref());
         let notification_socket =
             monitoring_enabled.then(|| recording_notification_socket(&session_id));
-        let agent_model = self.common.model.clone();
+        let agent_model =
+            recorded_launch_model(agent, self.common.model.as_deref(), &self.extra_args);
         let task_prompt = recording_task_prompt(prompt);
         let workspace_provider = recording_workspace_provider();
         let remote_starting_point = recording_remote_starting_point();
@@ -3488,11 +3511,28 @@ impl AgentLaunch {
             // agent is not told about it. Unix only: a Windows named pipe
             // leaves no file for `ah session attach` to discover, and there
             // an unattested peer may steer it (LU-W1 owns that platform).
-            session_socket: cfg!(unix).then(|| {
-                crate::session_cmd::launch_runner_session_socket(&session_id)
-                    .display()
-                    .to_string()
-            }),
+            // Its directory is created private to this user first, and one
+            // that cannot be (another account owns it) means no socket: the
+            // viewers then attach through the daemon.
+            session_socket: cfg!(unix)
+                .then(|| {
+                    crate::session_cmd::ensure_local_session_socket_dir(&session_id)
+                        .map_err(|error| {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                error = %error,
+                                "cannot create the session's socket directory; the runner \
+                                 serves no follower socket"
+                            );
+                        })
+                        .ok()
+                })
+                .flatten()
+                .map(|_| {
+                    crate::session_cmd::launch_runner_session_socket(&session_id)
+                        .display()
+                        .to_string()
+                }),
             private_session_socket: true,
             parent_recorder_socket: None,
             runner_manifest: None,
@@ -3883,6 +3923,52 @@ mod tests {
     fn wrapper_options(line: &[String]) -> Vec<&str> {
         let separator = line.iter().position(|arg| arg == "--").expect("a `--`");
         line[..separator].iter().map(String::as_str).collect()
+    }
+
+    /// A direct launch's recorded model is the one its agent runs: a model
+    /// chosen after `--` (which suppresses `ah`'s own `--model`), else `ah`'s
+    /// `--model`, else none.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_model_chosen_after_the_separator_is_the_launch_model() {
+        let passthrough =
+            |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            recorded_launch_model(
+                AgentSoftware::Claude,
+                None,
+                &passthrough(&["--model", "fable"])
+            ),
+            Some("fable".to_string())
+        );
+        assert_eq!(
+            recorded_launch_model(
+                AgentSoftware::Claude,
+                Some("opus"),
+                &passthrough(&["--model=sonnet"])
+            ),
+            Some("sonnet".to_string())
+        );
+        assert_eq!(
+            recorded_launch_model(
+                AgentSoftware::Claude,
+                Some("opus"),
+                &passthrough(&["--verbose"])
+            ),
+            Some("opus".to_string())
+        );
+        assert_eq!(
+            recorded_launch_model(AgentSoftware::Claude, None, &passthrough(&["--verbose"])),
+            None
+        );
+        assert_eq!(
+            recorded_launch_model(
+                AgentSoftware::Claude,
+                Some("opus"),
+                &passthrough(&["--model", "--verbose"])
+            ),
+            None
+        );
     }
 
     /// Account Limits Dashboard AL2b: a launch on a stored account hands the

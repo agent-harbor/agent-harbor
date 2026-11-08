@@ -98,7 +98,7 @@ demand, with the same lifecycle that `ah acp` already proves out**.
   Discovery_) extends naturally.
 - **Zero-ceremony fleet membership**: whenever the daemon is running and the
   user holds a platform session, the daemon enrolls this host with that server
-  automatically — no `ah enroll install`, no pasted bootstrap token. See
+  automatically — no unattended `ah login`, no pasted bootstrap token. See
   _Automatic fleet enrollment_ below and
   [Executor-Enrollment.md §2.4](Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine).
 - **Modes, not installs**: the service artifacts are laid down once by the
@@ -695,6 +695,30 @@ from a terminal; sessions the daemon launched itself through its REST
 executor are bound to its lifetime and end with any daemon exit, graceful,
 watchdog-cut or forced.
 
+### Descriptor limit at startup
+
+The daemon holds a descriptor for each SQLite connection (two while the WAL is
+open) and for each socket, so a low open-file limit ends it. A macOS login
+starts it with a soft `RLIMIT_NOFILE` of 256, and on 2026-11-08 a daemon at
+that limit stopped accepting IPC connections with `Too many open files` and
+could not write its own log.
+
+- At startup, before it opens any descriptor, the daemon raises the soft limit
+  to the hard limit, capped at `OPEN_MAX` (10240) on macOS and at 2^20 elsewhere
+  so an unlimited hard limit does not become an unlimited soft limit inherited by
+  its children, and logs the limit before and after. A failed raise is logged and the daemon runs at the limit
+  it was given.
+- The ten opens of the daemon's own database inside `run_unified_server_inner`
+  use a bounded pool (four connections), not the library default of ten. The
+  daemon's other opens of the same file, in the account-limits workers, keep
+  the default and are a known gap. Sharing one pool across all the opens is the
+  further step.
+
+Implemented in `crates/ah-cli/src/daemon/nofile.rs` and the daemon's database
+opens in `crates/ah-cli/src/daemon/runtime.rs`. Issue
+`2026-11-07-a-launch-waits-on-daemon-sqlite-for-the-notification-store` records
+the evidence.
+
 ### Test-run binding
 
 A daemon started on demand is detached and, by default, effectively never
@@ -711,15 +735,25 @@ So the daemon binds itself to its test run
 - **Owner.** `scripts/run-test-suite.sh` exports its own identity:
   `AH_TEST_SUITE_RUN_ID`, `AH_TEST_SUITE_OWNER_PID` and
   `AH_TEST_SUITE_OWNER_START_TIME` (on Linux the kernel start time in clock
-  ticks, field 22 of `/proc/<pid>/stat`; elsewhere the start time `ps` reports). Every test
+  ticks, field 22 of `/proc/<pid>/stat`; without `/proc`, as on macOS, the
+  start second as `LC_ALL=C TZ=UTC0 ps -o lstart=` prints it followed by a
+  space and `UTC`, e.g. `Tue Nov  3 09:14:05 2026 UTC`). Every test
   process inherits it, and the spawner passes it on to the daemon (its
   environment sanitization strips only recorder-scoped variables). A daemon
   whose environment holds a well-formed owner pid and start time polls that
   process once a second and shuts down once it is gone, is a zombie, or its
   pid names a process with another start time. Nothing in the suite has to run
-  for this, so it holds when the suite is `SIGKILL`ed. Without `/proc` only the
-  pid's existence is checked: a reused pid keeps a daemon alive longer, never
-  ends one wrongly.
+  for this, so it holds when the suite is `SIGKILL`ed. Without `/proc` the
+  daemon parses the recorded value into seconds since the epoch and compares
+  it with the owner's kernel start second (`proc_pidinfo`'s
+  `pbi_start_tvsec`, the value `ps` formats). The C locale and UTC make the
+  spelling independent of the locale and time zone of whichever process reads
+  it, and the trailing `UTC` marker tells it from the local-time `lstart` that suites
+  recorded before 2026-11-05. Both sides are whole seconds, so only a pid
+  reused within the second the suite started goes unnoticed. A value without
+  the marker, or a start the daemon cannot read, falls back to the pid's
+  existence alone: a reused pid then keeps a daemon alive longer, never ends
+  one wrongly.
 - **Home.** Under the test harness only (`NEXTEST` or `AH_TEST_HARNESS` in
   the environment, `ah_domain_types::test_harness::under_test_harness`), the
   daemon also polls its `AH_HOME` and the directory holding its PID file, and
@@ -737,16 +771,44 @@ in its startup, before it awaits its shutdown arm) ends with `_exit`. Without
 the owner variables and outside the test harness nothing is watched: a
 production daemon's lifetime is unchanged.
 
-Two rules keep the binding effective. A test that scrubs its child's
+**Never the primary's state or log.** A daemon under the test harness
+(`NEXTEST`, `AH_TEST_HARNESS`, or a non-empty `AH_TEST_SUITE_RUN_ID`)
+refuses to start, with an error that names the path and this rule, when one
+of its state directories (the state base `ah_state_base_dir`, the directory
+of `Database::default_daemon_path`, the PID file's directory) is the user's
+own state directory or lies inside it other than in a dev-mode worktree
+namespace (`{dirname}-{8 hex}`), or when its log file lies directly in the
+user's own log directory, where the user's daemon writes `daemon.log`
+(`ah_server::primary_state_guard`). The user's locations are the product's
+own resolvers asked with the process's `HOME` (`APPDATA`/`LOCALAPPDATA` on
+Windows) and without the `XDG_*` variables, which `run-test-suite.sh` points
+at its run's own directories: Linux `~/.local/state/agent-harbor` and
+`~/.local/share/agent-harbor` (also the log directory), macOS
+`~/Library/Application Support/agent-harbor` and `~/Library/Logs`. The check
+runs in `ah server start` / `ah daemon serve` before the log or the database
+is opened, and in the spawner before it opens a `--log-file` as the
+daemon's stderr. Outside the test harness an explicit `--log-file` or
+`AH_HOME` is honoured as before.
+
+Three rules keep the binding effective. A test that scrubs its child's
 environment of `AH_*` variables keeps `AH_TEST_SUITE_*`. And a daemon of the
 run that is still running when the suite command ends outlived its test while
 its home stayed: `scripts/check-test-daemons.sh`, run by `run-test-suite.sh`
 before its process cleanup, finds such daemons by this run's
-`AH_TEST_SUITE_RUN_ID` in `/proc/<pid>/environ` (never by path), waits a
+`AH_TEST_SUITE_RUN_ID` (never by path) in `/proc/<pid>/environ`, or, without
+`/proc` (macOS), as a whole `AH_TEST_SUITE_RUN_ID=<id>` token of the
+environment `ps -E -ww -o command=` prints (`AH_TEST_DAEMON_GUARD_FORCE_PS=1`
+selects that path where `/proc` exists, for its tests). It waits a
 grace period (`AH_TEST_DAEMON_GRACE_SECONDS`, default 35: long enough for a daemon
 released just before the suite ended to finish its shutdown or `_exit`), prints each
 survivor (pid, start, test, `AH_HOME`, command line), stops it, and fails the
-run even when every test passed. Separately, a daemon under the test harness
+run even when every test passed. A daemon of the run found on the user's own
+state or log (its `AH_HOME`; without `AH_HOME` outside dev mode, the default
+its own `HOME`, `XDG_STATE_HOME`, `XDG_DATA_HOME` and `AH_DAEMON_DB_PATH`
+resolve; or a log file in the user's log directory) fails the run too, even if it has ended by the end
+of the grace period: the check that the daemon's own refusal held. Before
+2026-11-05 the guard read `/proc` only and passed silently on macOS.
+Separately, a daemon under the test harness
 runs no host-wide ZFS pass unless its test asks for one
 ([FS-Snapshots-Overview.md § Tests never reach a real dataset](FS-Snapshots/FS-Snapshots-Overview.md#tests-never-reach-a-real-dataset)).
 
@@ -933,6 +995,31 @@ reconnect, so it decides in this order:
    by its own terminal status, by its agent's exit, or by the
    disconnect marker after its live recorder left. A recording written
    before the mark existed reads as ended by its `stopped`.
+
+A session whose own runner lives is spared by steps 1 and 2. The
+activation store's `Runner` live reference
+(`live-references/runner-<session-id>-<pid>.json`) names the runner's
+pid and, in its `session_id` metadata, its session. Step 1 leaves the
+row of such a session `running`. Step 2 leaves the session running past
+the grace, as it does one whose recorded recorder process lives
+(`recorder-process.json`), and stops it once that process is gone
+without a recorder having reconnected. A reference whose runner is gone
+spares nothing: its pid is dead or a zombie, or the pid belongs to a process
+whose start time differs from the one the reference records
+(Live-Upgrades.md § Defects, "Stale runner references"). A live runner
+spares only its own session; a runner reference that names no session
+spares none. The
+sessions step 2 leaves running count as live for the task manager's
+removal of the worktrees a previous daemon owed
+(Git-Based-Snapshots.md § Cleanup). A hot-upgrade successor
+(`--upgrade-from`) runs neither step: the hand-over adopts its
+predecessor's sessions.
+
+_Amended 2026-11-05 (issue
+`2026-11-05-a-daemon-started-while-any-runner-lives-never-stops-the-sessions-its-predecessor-left-so-the-hub-keeps-them-running`):
+a start skipped steps 1 and 2 for every session while any runner lived.
+After a crash the relaunched runners start the daemon, so the sessions
+that died stayed `running`, in the daemon and on the hub._
 
 The disconnect marker is owed when the session's _last_ recorder
 connection closes, whichever of the two registered last. A daemon whose
@@ -1335,7 +1422,16 @@ AD-AREQ5):
    only when known, never a launch-time stand-in such as `latest` or
    `default` — with its status and times; the daemon registers it again
    whenever any of these changes (a model the agent selected after launch,
-   say), not only its status.
+   say), not only its status. The model has two sources. The launch's is
+   the one the agent CLI is given: a model chosen in the arguments after
+   `--` (which suppresses `ah`'s own `--model`,
+   [CLI/direct-launchers.md](CLI/direct-launchers.md) § "Arguments after
+   `--`"), else `ah`'s `--model`. The agent's report is the session's
+   `model_selected` event: an ACP agent's acknowledged selection, or, for a
+   native Claude Code session that names no model at launch, the
+   `message.model` of its transcript's first main-thread assistant record,
+   and again whenever that model changes; a sub-agent's model and Claude
+   Code's `<synthetic>` stand-in are never reported.
 1. As `TaskManagerMessage::SessionEvent` / `PtyData` / `PtyResize`
    records arrive on `task_manager_sock`, the daemon writes them
    locally (to its own `recordings_dir/{session_id}/events.ahr`)
@@ -1434,7 +1530,7 @@ What belongs here is the daemon-side lifecycle:
    reconcile reads the shared login store, which any compatible daemon serves.
 3. **Failures never escalate.** A reconciliation error (offline, expired
    session, `executor.self_enroll` denied by tenant policy) is recorded on the
-   row, logged, and surfaced by `ah enroll status` and in the GUI's connection
+   row, logged, and surfaced by `ah login status` and in the GUI's connection
    indicator. It does **not** fail the command that spawned the daemon and does
    **not** stop the daemon from serving local work. A machine with no network
    is a fully functional Agent Harbor install.
@@ -1466,7 +1562,7 @@ enrollment depend on an operator having installed a service (which defeats the
 feature on a personal machine), or let `ah logout` tear down a row an operator
 asserted. A second transport is the cheaper of those costs, and it is only paid
 on hosts that already run a system enrollment service. Both processes resolve
-the same state directory, so `ah enroll list` and `ah enroll status` still show
+the same state directory, so `ah login list` and `ah login status` still show
 one row per enrollment across both owners.
 
 ## Resident modes — what the user actually chooses
@@ -1485,7 +1581,7 @@ Three scopes, with different owners:
 
 | Scope                                                                                                   | Installed by                                                                                                                                                                                      | Activated by                                                         | Needs privilege?                 |
 | ------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- | -------------------------------- |
-| **System services** (`ah-fs-snapshots-daemon`; on VM images `ah-bootstrap`, the enrollment-daemon unit) | Installer / OS package, shipped **inactive** where activation is a policy choice ([Packaging.md](Packaging.md), [Executor-Enrollment.md §2.3.2](Executor-Enrollment.md#232-nixos-specific-notes)) | `systemctl enable`, `launchctl bootstrap`, `ah enroll daemon enable` | Yes — paid once, at install time |
+| **System services** (`ah-fs-snapshots-daemon`; on VM images `ah-bootstrap`, the enrollment-daemon unit) | Installer / OS package, shipped **inactive** where activation is a policy choice ([Packaging.md](Packaging.md), [Executor-Enrollment.md §2.3.2](Executor-Enrollment.md#232-nixos-specific-notes)) | `systemctl enable`, `launchctl bootstrap`, `ah login service enable` | Yes — paid once, at install time |
 | **Per-user startup service** (LaunchAgent / `systemd --user` unit / `HKCU\…\Run` entry)                 | The installer (Nix modules, packages), or AH itself where no installer did, because writing into the user's own login items needs no privilege                                                    | `daemon.autostart` (`ah server autostart enable`)                    | **No**                           |
 | **Data-only modes** (fleet enrollment rows, hotkey bindings, always-on voice)                           | Nothing — these are rows in `enrollments.toml` and config keys                                                                                                                                    | `ah server remote-tasks`, Tier-1 settings                            | **No**                           |
 
@@ -1548,7 +1644,7 @@ worth stating as a requirement rather than leaving to whoever writes the string:
   so "only you, until you share it" is not reassurance — it is the actual
   authorization rule, and saying it here is what makes the default defensible.
 - **Do not name the mechanism.** No "executor", no "enrollment", no "QUIC".
-  Those are real and specified, and they belong in `ah enroll status` and the
+  Those are real and specified, and they belong in `ah login status` and the
   fleet view, not in a consent checkbox.
 
 When the user is not signed in, the second checkbox is shown **disabled** with
@@ -2067,7 +2163,8 @@ inherits. The new spec inherits and extends those tests:
 - **Automatic fleet enrollment**: against a real `ah server` (no mocks below
   the LLM), start the daemon with no platform session and assert the server's
   executor list is empty; run `ah login` against that server and assert the
-  executor appears, `source=auto`, without any `ah enroll` invocation; stop the
+  executor appears, `source=auto`, without any operator enrollment (no
+  unattended `ah login`, no `ah login` enrollment subcommand); stop the
   daemon and assert the executor transitions to offline; restart and assert the
   **same** executor id returns rather than a second row.
 - **Reconciliation on logout**: with a live auto-enrollment, run `ah logout`
@@ -2076,7 +2173,7 @@ inherits. The new spec inherits and extends those tests:
   is left untouched.
 - **Offline tolerance**: with a platform session pointing at an unreachable
   server, assert `ah task` still runs a local session to completion and that
-  the enrollment failure is visible in `ah enroll status` and nowhere else.
+  the enrollment failure is visible in `ah login status` and nowhere else.
 - **Resident modes**: `ah server autostart enable` then `status` reports
   `run_at_startup: true`, `enabled`, and names a per-user registration; the
   registration's program path is rewritten after the binary moves; `disable`
@@ -2176,4 +2273,5 @@ inherits. The new spec inherits and extends those tests:
 - [`crates/ah-server/tests/readiness_handshake.rs`](../crates/ah-server/tests/readiness_handshake.rs): Daemon socket readiness and startup handshake verification
 - [`crates/ah-cli/tests/daemon_installed_version_activation.rs`](../crates/ah-cli/tests/daemon_installed_version_activation.rs): Package manager version activation and hot handoff
 - [`crates/ah-cli/tests/daemon_test_run_binding.rs`](../crates/ah-cli/tests/daemon_test_run_binding.rs): A daemon an `ah` command auto-starts under the test harness ends when its test-run owner is `SIGKILL`ed and when its test home is removed; outside the harness it does neither (§ Test-run binding)
-- [`crates/cargo-test-catalog/tests/check_test_daemons.rs`](../crates/cargo-test-catalog/tests/check_test_daemons.rs): The suite guard names and stops a daemon of its own run that outlived its test, fails, and leaves other runs' daemons alone
+- [`crates/cargo-test-catalog/tests/check_test_daemons.rs`](../crates/cargo-test-catalog/tests/check_test_daemons.rs): The suite guard names and stops a daemon of its own run that outlived its test, fails, and leaves other runs' daemons alone; it names a daemon of the run on the user's own state or log; each case also through the `ps` path used without `/proc`
+- [`crates/ah-cli/tests/daemon_refuses_primary_state_under_test.rs`](../crates/ah-cli/tests/daemon_refuses_primary_state_under_test.rs): Under the test harness `ah server start` refuses the user's own state directory and the user's own `daemon.log` before creating either, and starts on an isolated home (§ Test-run binding)

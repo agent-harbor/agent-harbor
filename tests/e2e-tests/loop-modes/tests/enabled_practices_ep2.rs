@@ -27,7 +27,7 @@
 //!
 //! The executor-placement leg starts a second real server, a self-hosted hub
 //! (`ah server start` with its fleet listener), and a real enrollment daemon
-//! enrolled to it (`ah enroll install`, `ah server enrollment-agent`), whose
+//! enrolled to it (`ah login --bootstrap-token-file`, `ah server enrollment-agent`), whose
 //! agents run with this test's provider pinning; the hub places the session on
 //! that executor and the executor runs the real agent. The `ah acp client` legs
 //! run Zed's real Claude Code ACP adapter (`claude-agent-acp`).
@@ -744,7 +744,7 @@ const HUB_READY_TIMEOUT: Duration = Duration::from_secs(240);
 /// A self-hosted hub — a real `ah server start` process with its fleet
 /// listener, `AH_API_KEY` authenticated, BYO executors enabled — and one real
 /// enrollment daemon (`ah server enrollment-agent`) enrolled through the real
-/// `ah enroll install` with a token the hub's operator route minted, exactly
+/// `ah login --bootstrap-token-file` with a token the hub's operator route minted, exactly
 /// the headless path of `specs/Self-Hosted-Fleet.md` §3.2
 /// (`crates/ah-cli/tests/common/oss_hub_harness.rs` drives the same one).
 ///
@@ -884,7 +884,7 @@ impl ExecutorHub {
             std::thread::sleep(Duration::from_millis(200));
         }
 
-        // An operator bootstrap token, redeemed by `ah enroll install`.
+        // An operator bootstrap token, redeemed by `ah login --bootstrap-token-file`.
         let display_id = "ep2-executor";
         let minted: Value = ureq::post(&format!("{rest_base}/api/v1/executors/bootstrap-token"))
             .set("Authorization", &format!("ApiKey {api_key}"))
@@ -907,18 +907,17 @@ impl ExecutorHub {
         fs::create_dir_all(&executor_sockets).expect("executor sockets");
         fs::create_dir_all(&state_dir).expect("enrollment state");
         let enrolled = Command::new(h.t.ah_binary_path())
-            .arg("enroll")
+            .arg("login")
             .arg("--state-dir")
             .arg(&state_dir)
             .arg("--control-socket")
             .arg(&control_socket)
-            .arg("install")
-            .arg("--remote-server")
+            .arg("--server")
             .arg(&rest_base)
             .arg("--fleet-url")
             .arg(&fleet_url)
             .args([
-                "--name",
+                "--enrollment",
                 "hub",
                 "--identity-provider",
                 "spiffe",
@@ -932,16 +931,16 @@ impl ExecutorHub {
             .env_remove("AH_EXECUTOR_BOOTSTRAP_TOKEN")
             .stdin(std::process::Stdio::null())
             .output()
-            .expect("run ah enroll install");
+            .expect("run ah login --bootstrap-token-file");
         h.log.append(&format!(
-            "ah enroll install: {}\n{}\n{}",
+            "ah login --bootstrap-token-file: {}\n{}\n{}",
             enrolled.status,
             String::from_utf8_lossy(&enrolled.stdout),
             String::from_utf8_lossy(&enrolled.stderr)
         ));
         assert!(
             enrolled.status.success(),
-            "ah enroll install failed; {}",
+            "ah login --bootstrap-token-file failed; {}",
             h.log.hint()
         );
 

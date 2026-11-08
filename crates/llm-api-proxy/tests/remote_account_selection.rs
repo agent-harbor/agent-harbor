@@ -4,7 +4,7 @@
 //! Proxy-side account selection, session affinity, runtime switching and
 //! wait-out, and the repository LLM policy on the remote proxy
 //! (`specs/Remote-LLM-Proxy-Account-Selection.md`, decisions Q33-Q38, Q94,
-//! Q95, Q114; RLP-AREQ1 gap G1, RLP-AREQ6 gap G12).
+//! Q95, Q114, Q116; RLP-AREQ1 gap G1, RLP-AREQ6 gap G12).
 //!
 //! Every test runs the real `llm-api-proxy serve-remote` binary as a separate
 //! process on a `127.0.0.1` port with its own state directory and a real
@@ -16,7 +16,9 @@
 //! - **Simulated provider.** A loopback HTTPS server stands in for
 //!   `api.anthropic.com` (`--route`, trusted through `--upstream-ca-cert`). It
 //!   records every request and answers per the test: `200`, or a `429` usage
-//!   limit with a `Retry-After` for a chosen key. Justification: external
+//!   limit with a `Retry-After` for a chosen key, or a fault compressed with
+//!   a real encoder (`br`, `zstd`, `gzip`, `deflate`) when the request offers
+//!   the coding, as Anthropic compresses its errors. Justification: external
 //!   determinism, and no metered call to a real provider; the `x-api-key` the
 //!   simulator receives is what proves which account served a request.
 //! - **Static device-token verifier** (`--device-tokens`), as in the other
@@ -27,6 +29,8 @@
 //!
 //! Every key, token and account here is a fake test value.
 
+#[path = "support/content_encoding.rs"]
+mod content_encoding;
 #[path = "support/remote_proxy.rs"]
 mod support;
 
@@ -115,11 +119,34 @@ fn session(id: &str) -> serde_json::Value {
 
 /// A base-URL request through `auth`'s capture session; the answer.
 async fn call(proxy: &ProxyProcess, ca_pem: &str, auth: &str) -> HttpResponse {
+    call_offering(proxy, ca_pem, auth, None).await
+}
+
+/// [`call`], with the agent's `Accept-Encoding` (Claude Code sends
+/// `gzip, deflate, br, zstd`), which the proxy forwards upstream.
+async fn call_offering(
+    proxy: &ProxyProcess,
+    ca_pem: &str,
+    auth: &str,
+    accept_encoding: Option<&str>,
+) -> HttpResponse {
+    let accept = accept_encoding
+        .map(|value| format!("accept-encoding: {value}\r\n"))
+        .unwrap_or_default();
     let request = format!(
-        "POST /p/{PROVIDER_HOST}/v1/messages HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\ncontent-type: application/json\r\nProxy-Authorization: {auth}\r\nx-api-key: {PLACEHOLDER}\r\ncontent-length: {}\r\n\r\n{REQUEST_BODY}",
+        "POST /p/{PROVIDER_HOST}/v1/messages HTTP/1.1\r\nHost: {PUBLIC_NAME}\r\ncontent-type: application/json\r\nProxy-Authorization: {auth}\r\nx-api-key: {PLACEHOLDER}\r\n{accept}content-length: {}\r\n\r\n{REQUEST_BODY}",
         REQUEST_BODY.len()
     );
     fetch(proxy.addr(), ca_pem, &request).await
+}
+
+/// The value of the response header `name` in a response `head`.
+fn response_header(head: &str, name: &str) -> Option<String> {
+    head.lines()
+        .skip(1)
+        .filter_map(|line| line.split_once(':'))
+        .find(|(header, _)| header.trim().eq_ignore_ascii_case(name))
+        .map(|(_, value)| value.trim().to_string())
 }
 
 /// The accounts whose keys the provider received, in order, drained now.
@@ -947,7 +974,8 @@ fn roll_responder(script: Arc<Mutex<RollScript>>) -> Responder {
                         "resets_in_seconds": reset_in,
                     }
                 })
-                .to_string(),
+                .to_string()
+                .into_bytes(),
             },
         }
     })
@@ -1914,26 +1942,54 @@ const ORGANIZATION_REFUSAL_MESSAGE: &str =
 /// as `status` (Claude Code recognises it on a `401` and on a `403`), and
 /// serves every other key.
 fn organization_refusal_responder(account: &str, status: u16) -> Responder {
-    let refused = key_of(account);
+    organization_refusal_responder_coded(account, status, None, Arc::default())
+}
+
+/// The body of the organization refusal as `status`, in Anthropic's error
+/// envelope.
+fn organization_refusal_body(status: u16) -> Vec<u8> {
     let error_type = if status == 401 {
         "authentication_error"
     } else {
         "permission_error"
     };
-    let body = serde_json::json!({
+    serde_json::json!({
         "type": "error",
         "error": { "type": error_type, "message": ORGANIZATION_REFUSAL_MESSAGE },
     })
-    .to_string();
+    .to_string()
+    .into_bytes()
+}
+
+/// [`organization_refusal_responder`], answering the refusal compressed with
+/// `coding` (and its `content-encoding`) whenever the request offers it, as
+/// Anthropic compresses its errors with `br` when Claude Code offers it
+/// (decision Q116). `compressed` counts the refusals sent compressed.
+fn organization_refusal_responder_coded(
+    account: &str,
+    status: u16,
+    coding: Option<&'static str>,
+    compressed: Arc<AtomicUsize>,
+) -> Responder {
+    let refused = key_of(account);
+    let body = organization_refusal_body(status);
     Arc::new(move |request: &ObservedRequest| {
-        if request.header_values("x-api-key").concat() == refused {
-            SimResponse {
-                status,
-                headers: vec![("content-type".into(), "application/json".into())],
-                body: body.clone(),
+        if request.header_values("x-api-key").concat() != refused {
+            return SimResponse::ok();
+        }
+        let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+        let body = match coding {
+            Some(coding) if offers_coding(&request.header_values("accept-encoding"), coding) => {
+                compressed.fetch_add(1, Ordering::SeqCst);
+                headers.push(("content-encoding".into(), coding.into()));
+                content_encoding::encode_content(coding, &body)
             }
-        } else {
-            SimResponse::ok()
+            _ => body.clone(),
+        };
+        SimResponse {
+            status,
+            headers,
+            body,
         }
     })
 }
@@ -2063,12 +2119,49 @@ async fn detour_onto_a_refused_account(status: u16) {
 #[tokio::test]
 async fn an_organization_refusal_marks_the_account_unhealthy_at_once_and_moves_the_session() {
     for status in [403_u16, 401] {
-        let name = format!("organization_refusal_{status}");
+        organization_refusal_scenario(status, None).await;
+    }
+}
+
+/// Decision Q116 (spec § Fault bodies are read decoded): the same refusal,
+/// compressed as Anthropic compresses it when the agent offers the coding
+/// (Claude Code offers `gzip, deflate, br, zstd`; Anthropic answers `br`), is
+/// recognised on its decoded content, with every effect of
+/// [`an_organization_refusal_marks_the_account_unhealthy_at_once_and_moves_the_session`],
+/// and the named session that is passed the refusal gets the provider's own
+/// bytes and `content-encoding`, unchanged. A `gzip` body is the exception
+/// the proxy's HTTP client makes itself (it decodes `gzip`, the one coding
+/// it is built with, and drops the header), unchanged by the rule.
+#[tokio::test]
+async fn a_compressed_organization_refusal_is_recognised_and_passed_on_unchanged() {
+    for (status, coding) in [
+        (403_u16, "br"),
+        (401, "br"),
+        (403, "zstd"),
+        (403, "deflate"),
+        (403, "gzip"),
+    ] {
+        organization_refusal_scenario(status, Some(coding)).await;
+    }
+}
+
+/// One run of the organization refusal tests: the refusal comes as `status`,
+/// compressed with `coding` when one is given (the agent then offers every
+/// coding Claude Code offers).
+async fn organization_refusal_scenario(status: u16, coding: Option<&'static str>) {
+    {
+        let label =
+            coding.map_or_else(|| status.to_string(), |coding| format!("{status}-{coding}"));
+        let accept_encoding = coding.map(|_| "gzip, deflate, br, zstd");
+        let name = format!("organization_refusal_{label}");
         let mut log = TestLog::new(&name);
         let work = tempfile::tempdir().expect("tempdir");
-        let mut provider =
-            ProviderSim::start_with(work.path(), organization_refusal_responder("main", status))
-                .await;
+        let compressed = Arc::new(AtomicUsize::new(0));
+        let mut provider = ProviderSim::start_with(
+            work.path(),
+            organization_refusal_responder_coded("main", status, coding, compressed.clone()),
+        )
+        .await;
         let mut setup = setup_with(
             work.path(),
             &provider,
@@ -2080,16 +2173,16 @@ async fn an_organization_refusal_marks_the_account_unhealthy_at_once_and_moves_t
         let proxy = setup.start(&mut log, &name).await;
         let ca_pem = setup.ca_pem();
 
-        let first = open(&proxy, &ca_pem, session(&format!("org-{status}-1"))).await;
+        let first = open(&proxy, &ca_pem, session(&format!("org-{label}-1"))).await;
         log.check(
             first.account() == "main",
-            format!("{status}: bound to the default: {}", first.json),
+            format!("{label}: bound to the default: {}", first.json),
         );
-        let response = call(&proxy, &ca_pem, &first.auth()).await;
+        let response = call_offering(&proxy, &ca_pem, &first.auth(), accept_encoding).await;
         log.check(
             response.status == 200 && !response.body_text().contains(ORGANIZATION_REFUSAL_MESSAGE),
             format!(
-                "{status}: the agent gets the alternate's answer, not the refusal: {} {}",
+                "{label}: the agent gets the alternate's answer, not the refusal: {} {}",
                 response.status,
                 response.body_text()
             ),
@@ -2097,13 +2190,13 @@ async fn an_organization_refusal_marks_the_account_unhealthy_at_once_and_moves_t
         let served = served_accounts(&mut provider);
         log.check(
             served == ["main", "spare"],
-            format!("{status}: one attempt on the refused account, then the alternate: {served:?}"),
+            format!("{label}: one attempt on the refused account, then the alternate: {served:?}"),
         );
         let events = events_of(&setup, &first.id());
         log.line(format!("events: {events}"));
         log.check(
             events.contains("\"account_switched\"") && events.contains("\"account_unhealthy\""),
-            format!("{status}: the session switched because the account is unhealthy"),
+            format!("{label}: the session switched because the account is unhealthy"),
         );
         let unhealthy = wait_for_health(
             &setup,
@@ -2117,18 +2210,18 @@ async fn an_organization_refusal_marks_the_account_unhealthy_at_once_and_moves_t
             unhealthy["cause"] == "organization_refused"
                 && unhealthy["failure_class"] == "oauth_org_not_allowed"
                 && unhealthy["failures"] == 1,
-            format!("{status}: marked at once, with the operator's cause: {unhealthy}"),
+            format!("{label}: marked at once, with the operator's cause: {unhealthy}"),
         );
         log.check(
-            call(&proxy, &ca_pem, &first.auth()).await.status == 200
+            call_offering(&proxy, &ca_pem, &first.auth(), accept_encoding).await.status == 200
                 && served_accounts(&mut provider) == ["spare"],
-            format!("{status}: the session's next request costs the refused account nothing"),
+            format!("{label}: the session's next request costs the refused account nothing"),
         );
-        let fresh = open(&proxy, &ca_pem, session(&format!("org-{status}-2"))).await;
+        let fresh = open(&proxy, &ca_pem, session(&format!("org-{label}-2"))).await;
         log.check(
             fresh.account() == "spare",
             format!(
-                "{status}: a new session is not given the refused default: {}",
+                "{label}: a new session is not given the refused default: {}",
                 fresh.json
             ),
         );
@@ -2139,29 +2232,56 @@ async fn an_organization_refusal_marks_the_account_unhealthy_at_once_and_moves_t
             &proxy,
             &ca_pem,
             serde_json::json!({
-                "ah_session_id": format!("org-{status}-named"), "agent": "claude", "account": "main"
+                "ah_session_id": format!("org-{label}-named"), "agent": "claude", "account": "main"
             }),
         )
         .await;
         log.check(
             named.account() == "main" && named.reason() == "named",
             format!(
-                "{status}: a named session is still served by its account: {}",
+                "{label}: a named session is still served by its account: {}",
                 named.json
             ),
         );
-        let refused = call(&proxy, &ca_pem, &named.auth()).await;
+        let refused = call_offering(&proxy, &ca_pem, &named.auth(), accept_encoding).await;
         log.check(
             refused.status == status && served_accounts(&mut provider) == ["main"],
             format!(
-                "{status}: the named session gets its account's refusal: {}",
+                "{label}: the named session gets its account's refusal: {}",
                 refused.status
             ),
         );
+        if let Some(coding) = coding {
+            log.check(
+                compressed.load(Ordering::SeqCst) == 2,
+                format!("{label}: both refusals were sent compressed"),
+            );
+            let passed_on = response_header(&refused.head, "content-encoding");
+            let plain = organization_refusal_body(status);
+            if coding == "gzip" {
+                log.check(
+                    passed_on.is_none() && refused.body == plain,
+                    format!(
+                        "{label}: the HTTP client's own gzip decoding: {passed_on:?} {}",
+                        refused.body_text()
+                    ),
+                );
+            } else {
+                log.check(
+                    passed_on.as_deref() == Some(coding)
+                        && refused.body == content_encoding::encode_content(coding, &plain),
+                    format!(
+                        "{label}: the named session gets the provider's encoded bytes and \
+                         content-encoding unchanged: {passed_on:?}, {} bytes",
+                        refused.body.len()
+                    ),
+                );
+            }
+        }
         log.check(
             health_record(&setup, "claude:main")
                 .is_some_and(|record| record["cause"] == "organization_refused"),
-            format!("{status}: the mark stands"),
+            format!("{label}: the mark stands"),
         );
         let health_file = std::fs::read_to_string(
             setup.credentials_dir.join(ah_credentials::account_health::ACCOUNT_HEALTH_FILE),
@@ -2169,7 +2289,7 @@ async fn an_organization_refusal_marks_the_account_unhealthy_at_once_and_moves_t
         .expect("read the health file");
         log.check(
             !health_file.contains("sk-ant-api03") && !health_file.contains("OAuth authentication"),
-            format!("{status}: the health file holds no key and no provider message"),
+            format!("{label}: the health file holds no key and no provider message"),
         );
     }
 }

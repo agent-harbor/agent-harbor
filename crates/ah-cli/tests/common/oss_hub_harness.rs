@@ -10,7 +10,7 @@
 //! **process**: REST and fleet QUIC over one SVID CA, `AH_API_KEY`
 //! authenticated, file-backed SQLite, BYO executors enabled. Each executor
 //! is a real `ah server enrollment-agent` **process** enrolled through the
-//! real `ah enroll install --bootstrap-token-file` with a token minted by the
+//! real `ah login --bootstrap-token-file` with a token minted by the
 //! operator route (`POST /api/v1/executors/bootstrap-token`), exactly the
 //! headless path of Self-Hosted-Fleet.md §3.2.
 //!
@@ -449,22 +449,21 @@ impl ExecutorHost {
         Ok(host)
     }
 
-    /// Run `ah enroll install` against `hub` from a token file (the
+    /// Run `ah login --bootstrap-token-file` against `hub` from a token file (the
     /// declarative, headless path; `--unless-enrolled` makes it idempotent).
     pub fn enroll_install(&self, hub: &Hub, token_file: &Path, log: &TestLog) -> Result<String> {
         let output = Command::new(ah_bin())
-            .arg("enroll")
+            .arg("login")
             .arg("--state-dir")
             .arg(&self.state_dir)
             .arg("--control-socket")
             .arg(&self.control_sock)
-            .arg("install")
-            .arg("--remote-server")
+            .arg("--server")
             .arg(hub.rest_base())
             .arg("--fleet-url")
             .arg(hub.fleet_url())
             .args([
-                "--name",
+                "--enrollment",
                 "hub",
                 "--identity-provider",
                 "spiffe",
@@ -478,11 +477,11 @@ impl ExecutorHost {
             .env_remove("AH_EXECUTOR_BOOTSTRAP_TOKEN")
             .stdin(Stdio::null())
             .output()
-            .context("run ah enroll install")?;
+            .context("run ah login --bootstrap-token-file")?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         ensure!(
             output.status.success(),
-            "ah enroll install failed: {}; {}",
+            "ah login --bootstrap-token-file failed: {}; {}",
             String::from_utf8_lossy(&output.stderr),
             log.context()
         );

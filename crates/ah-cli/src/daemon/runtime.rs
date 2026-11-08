@@ -32,6 +32,7 @@
 //     story, and
 //   * daemon hot-upgrade, which hands bound listener fds to a successor across
 //     `exec` — a Unix mechanism with no Windows analogue.
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::net::IpAddr;
@@ -49,9 +50,9 @@ use chrono::Utc;
 use tracing::{debug, info, warn};
 
 use super::handover::{HandoverPhase, SuccessorHandover, duration_secs_from_env};
+use super::live_runners::{LiveRunners, startup_stale_session_reconciliation};
 #[cfg(unix)]
 use super::serve::pin_daemon_runtime_root_if_configured;
-use super::serve::should_reconcile_stale_recordings_on_startup;
 use super::serve::{
     bind_rest_listener, configured_inbox_settings, handle_acp_connection,
     load_daemon_rendezvous_url, resolve_active_threshold, resolve_webui_shim_path,
@@ -391,10 +392,14 @@ fn resolve_local_session_socket(
     session_id: &str,
     execution_id: &str,
 ) -> std::result::Result<PathBuf, String> {
-    let candidate = crate::session_cmd::local_session_socket_dir(session_id)
-        .join(format!("{execution_id}.sock"));
+    let mut candidates = crate::session_cmd::local_session_socket_dirs_to_search(session_id)
+        .into_iter()
+        .map(|dir| dir.join(format!("{execution_id}.sock")));
+    let candidate = candidates.next().expect("the current location is always searched");
     if candidate.exists() {
         Ok(candidate)
+    } else if let Some(legacy) = candidates.find(|legacy| legacy.exists()) {
+        Ok(legacy)
     } else {
         Err(format!(
             "no session-socket registered for session={session_id} execution={execution_id} \
@@ -885,6 +890,24 @@ fn opened_daemon_database() -> std::path::PathBuf {
     std::path::absolute(&database).unwrap_or(database)
 }
 
+/// The connection pool every daemon-side open of the daemon's own database
+/// uses.
+///
+/// The daemon opens its database about ten times, each open with its own
+/// pool, and the library default is ten connections per pool. Each connection
+/// holds a descriptor for the database and one for its WAL, so the default
+/// lets one file reach dozens of descriptors. The daemon's own work is not
+/// that parallel, so four connections per pool bound the total without
+/// starving a request, and the pool's own `connect_timeout` still bounds a
+/// request that waits for a connection. Sharing one pool across the opens is
+/// the further step; this bound applies to the opens as they are.
+fn daemon_database_pool() -> ah_local_db::PoolConfig {
+    ah_local_db::PoolConfig {
+        max_connections: 4,
+        ..Default::default()
+    }
+}
+
 pub async fn run_unified_server(config: UnifiedServerConfig) -> Result<()> {
     Box::pin(run_unified_server_inner(config)).await
 }
@@ -896,6 +919,23 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
     // before slow startup steps finish. On Unix we catch SIGTERM/SIGINT;
     // on Windows we catch the console control events (see `ShutdownSignals`).
     let mut shutdown_signals = ShutdownSignals::install()?;
+    // Before any descriptor is opened: the daemon holds one per SQLite
+    // connection and per socket, and a macOS login starts it with a soft limit
+    // of 256 (`daemon::nofile`). A failed raise is logged, not fatal: the
+    // daemon runs at the limit it was given, as it did before.
+    #[cfg(unix)]
+    match super::nofile::raise_soft_nofile_limit() {
+        Ok(limits) => info!(
+            soft_before = limits.before,
+            soft_after = limits.after,
+            hard = limits.hard,
+            "raised the daemon's open-file soft limit"
+        ),
+        Err(error) => warn!(
+            error = %error,
+            "could not raise the daemon's open-file soft limit; running at the inherited limit"
+        ),
+    }
     // The activation store's runtime-root pin is part of the Unix packaging /
     // hot-upgrade story (live references + Nix GC roots), which has no Windows
     // counterpart. Skipping it there costs nothing: `AH_ACTIVATION_STORE` is
@@ -1098,7 +1138,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                         .into_owned();
                     match ah_local_db::Database::open(
                         &format!("sqlite:{upgrade_db_path}"),
-                        &Default::default(),
+                        &daemon_database_pool(),
                     )
                     .await
                     {
@@ -1205,8 +1245,24 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             resolve_active_threshold(),
         ),
     );
-    let reconcile_stale_sessions_on_startup =
-        should_reconcile_stale_recordings_on_startup(upgrade_from.as_deref());
+    // `None` for a hot-upgrade successor, which adopts its predecessor's
+    // sessions and so runs neither startup pass. Any other start reconciles
+    // every session its predecessor left, sparing only those whose own
+    // runner lives (`live_runners`) or whose recorder returns or still lives.
+    let startup_reconciliation = startup_stale_session_reconciliation(
+        upgrade_from.as_deref(),
+        std::env::var_os("AH_ACTIVATION_STORE").map(PathBuf::from).as_deref(),
+    );
+    if let Some(live_runners) = startup_reconciliation.as_ref() {
+        let mut sessions: Vec<String> = live_runners.sessions().into_iter().collect();
+        if !sessions.is_empty() {
+            sessions.sort();
+            info!(
+                ?sessions,
+                "the startup reconciliation spares the sessions whose runner process lives"
+            );
+        }
+    }
     // Self-Hosted-Fleet M3: the shared key may come from `AH_API_KEY` or the
     // file `AH_API_KEY_FILE`, and named per-client keys from the directory
     // `AH_API_KEYS_DIR`. Resolve them up front so a broken key file fails
@@ -1360,11 +1416,13 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         crate::daemon::account_limits_import::spawn_legacy_import(daemon_db_path.clone());
 
         startup.step("marking stale persisted sessions stopped");
-        if reconcile_stale_sessions_on_startup {
+        if let Some(live_runners) = startup_reconciliation.as_ref() {
             let db_url = format!("sqlite:{database_path}");
-            let db = ah_local_db::Database::open(&db_url, &Default::default()).await.with_context(
-                || format!("opening daemon DB for session reconciliation at {db_url}"),
-            )?;
+            let db = ah_local_db::Database::open(&db_url, &daemon_database_pool())
+                .await
+                .with_context(|| {
+                    format!("opening daemon DB for session reconciliation at {db_url}")
+                })?;
             let ended_at = Utc::now().to_rfc3339();
             let (failed_vm_sessions, stopped_sessions) = {
                 let tenant = ah_local_db::TenantContext::default();
@@ -1403,6 +1461,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     db.pool(),
                     &tenant,
                     aggregated_recordings.as_deref(),
+                    &live_runners.sessions(),
                     &ended_at,
                 )
                 .await?;
@@ -1877,7 +1936,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         > = {
             match ah_local_db::Database::open(
                 &format!("sqlite:{lease_db_path}"),
-                &Default::default(),
+                &daemon_database_pool(),
             )
             .await
             {
@@ -2066,7 +2125,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             let presence = state.executor_presence.clone();
             match ah_local_db::Database::open(
                 &format!("sqlite:{lease_db_path}"),
-                &Default::default(),
+                &daemon_database_pool(),
             )
             .await
             {
@@ -2115,7 +2174,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         {
             match ah_local_db::Database::open(
                 &format!("sqlite:{lease_db_path}"),
-                &Default::default(),
+                &daemon_database_pool(),
             )
             .await
             {
@@ -2170,7 +2229,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         {
             match ah_local_db::Database::open(
                 &format!("sqlite:{lease_db_path}"),
-                &Default::default(),
+                &daemon_database_pool(),
             )
             .await
             {
@@ -2245,7 +2304,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 let presence = state.executor_presence.clone();
                 match ah_local_db::Database::open(
                     &format!("sqlite:{lease_db_path}"),
-                    &Default::default(),
+                    &daemon_database_pool(),
                 )
                 .await
                 {
@@ -2321,7 +2380,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             let presence = state.executor_presence.clone();
             match ah_local_db::Database::open(
                 &format!("sqlite:{lease_db_path}"),
-                &Default::default(),
+                &daemon_database_pool(),
             )
             .await
             {
@@ -2421,7 +2480,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     };
                     let db = match ah_local_db::Database::open(
                         &format!("sqlite:{prewarm_db_path}"),
-                        &Default::default(),
+                        &daemon_database_pool(),
                     )
                     .await
                     {
@@ -2484,7 +2543,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         if let Some(controller) = safety_controller.clone() {
             match ah_local_db::Database::open(
                 &format!("sqlite:{lease_db_path}"),
-                &Default::default(),
+                &daemon_database_pool(),
             )
             .await
             {
@@ -2989,7 +3048,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 recording_index_pool.clone(),
             )
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
-            .with_direct_upstream(direct_upstream);
+            .with_direct_upstream(direct_upstream)
+            .with_live_runner_probe(startup_reconciliation.clone().map(LiveRunners::probe));
         // The sessions this start awaits, shown `reconnecting` over REST until
         // their recorder registers (`specs/Live-Upgrades.md` OD-5).
         let aggregator = match direct_upstream_state.as_ref() {
@@ -3018,7 +3078,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             ));
         }
         shutdown_aggregator = Some(AggregatorShutdownOnDrop(aggregator.clone()));
-        if reconcile_stale_sessions_on_startup {
+        if startup_reconciliation.is_some() {
             // Once the grace period has told live sessions from the ones a
             // previous daemon left behind, remove the Git worktrees the previous
             // daemon's task manager still owed to the latter
@@ -3921,7 +3981,8 @@ fn autostart_self_heal_targets_this_daemon(
 
 /// Mark the persisted `running` sessions a previous daemon left behind
 /// stopped, before REST is served, except those whose recording under
-/// `recordings_dir` still awaits its recorder
+/// `recordings_dir` still awaits its recorder and those in
+/// `live_runner_sessions`, whose runner lives
 /// (`ah_server::session_adoption::stop_persisted_running_sessions`), logging
 /// each one it stops
 /// (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged events").
@@ -3930,12 +3991,14 @@ async fn mark_stale_persisted_running_sessions_stopped(
     pool: &ah_local_db::AnyPool,
     tenant: &ah_local_db::TenantContext,
     recordings_dir: Option<&Path>,
+    live_runner_sessions: &HashSet<String>,
     ended_at: &str,
 ) -> Result<u64> {
     let stopped = ah_server::session_adoption::stop_persisted_running_sessions(
         pool,
         tenant,
         recordings_dir,
+        live_runner_sessions,
         ended_at,
     )
     .await

@@ -15,7 +15,7 @@
  *   QUIC, `AH_API_KEY` authenticated, BYO executors enabled, file-backed
  *   SQLite.
  * - {@link enrollExecutor}: an `ah server enrollment-agent` enrolled through
- *   `ah enroll install --bootstrap-token-file` with a token minted by the
+ *   `ah login --bootstrap-token-file` with a token minted by the
  *   operator route; its stand-in agent records where it ran.
  * - {@link startWorkstation}: an `ah daemon serve` whose `[servers.hub]`
  *   catalog entry reaches the hub with its API key in an `api_key_file`, and
@@ -377,17 +377,16 @@ export async function enrollExecutor(
   await runAh(
     `enroll-${displayId}`,
     [
-      'enroll',
+      'login',
       '--state-dir',
       stateDir,
       '--control-socket',
       controlSock,
-      'install',
-      '--remote-server',
+      '--server',
       hub.restBase,
       '--fleet-url',
       hub.fleetUrl,
-      '--name',
+      '--enrollment',
       'hub',
       '--identity-provider',
       'spiffe',

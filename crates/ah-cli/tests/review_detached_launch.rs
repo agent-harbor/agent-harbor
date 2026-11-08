@@ -465,6 +465,10 @@ async fn the_command_detaches_inside_an_agent_shell_and_its_id_is_a_session_id()
         "and say the run is still going: {running}"
     );
 
+    // Nothing below needs the run to still be going, and its settlement runs
+    // `git` as well.
+    fixture.end_slow_git();
+
     // And the detached run reaches a terminal state rather than going quiet.
     let report = fixture.wait_for_finished_report();
     assert_eq!(
@@ -502,11 +506,13 @@ async fn the_command_detaches_inside_an_agent_shell_and_its_id_is_a_session_id()
 
     // One `session.finished`, in the queue of the session the LAUNCHER was
     // running inside — which the child inherited through its environment.
-    let events = fixture.finished_events().await;
+    let events = fixture.wait_for_finished_events_in(PARENT_SESSION).await;
     assert_eq!(
         events.len(),
         1,
-        "a detached run publishes exactly one session.finished: {events:?}"
+        "a detached run publishes exactly one session.finished: {events:?} (its own queue \
+         has {:?}); the run's log:\n{log}",
+        fixture.finished_events_in(&run_id).await
     );
     assert!(
         events[0].contains(&run_id),
@@ -520,7 +526,15 @@ async fn the_command_detaches_inside_an_agent_shell_and_its_id_is_a_session_id()
     // The run's own session row reaches a terminal state too, not just its
     // report: the id the caller was handed is a session id, so `ah session
     // show` has to stop saying `running` for a run that is over.
-    let (status, ended_at) = fixture.run_session_row().await;
+    let (status, ended_at) = fixture.wait_for_settled_run_session_row().await;
+    // The row is written last (`ReviewRun::settle`), so the count above was
+    // taken as soon as one event appeared: a second one would be in by now.
+    let settled_events = fixture.finished_events_in(PARENT_SESSION).await;
+    assert_eq!(
+        settled_events.len(),
+        1,
+        "a settled detached run has published exactly one session.finished: {settled_events:?}"
+    );
     assert_eq!(
         status, "failed",
         "the detached run's session row has to carry its outcome"
@@ -579,6 +593,8 @@ async fn a_detached_run_outside_any_session_publishes_to_its_own_queue() {
         "a detached launch reports whether the run was STARTED, and it was:\n{combined}"
     );
     let run_id = fixture.run_id();
+    // The launch returned; the run's settlement runs `git` as well.
+    fixture.end_slow_git();
 
     // THE PREMISE, in the shape the defect was measured in: the run registered
     // a session of its own, and nothing enclosing it named a recipient.
@@ -588,11 +604,13 @@ async fn a_detached_run_outside_any_session_publishes_to_its_own_queue() {
         Some("finished"),
         "the detached run has to reach a terminal state: {report}"
     );
-    let (status, _) = fixture.run_session_row().await;
+    let (status, _) = fixture.wait_for_settled_run_session_row().await;
     assert_eq!(
-        status, "failed",
+        status,
+        "failed",
         "the run must have registered a session row of its own, or there is no \
-         fallback recipient for this cell to be about"
+         fallback recipient for this cell to be about; the run's log:\n{}",
+        fixture.detached_log()
     );
 
     // THE CONCLUSION: the event is in the run's OWN queue.
@@ -1166,6 +1184,14 @@ impl E2eFixture {
     /// changed-file list — before it reaches the step this fixture makes fail.
     /// Slowing it is what makes "the launcher returned while the run was still
     /// going" a deterministic fact rather than a race against an idle machine.
+    ///
+    /// The delay lasts until [`Self::end_slow_git`]. A cell calls that once it
+    /// has asserted what needed the run to still be going, because the run's
+    /// settlement runs `git` too: a session's row is made terminal only after
+    /// its final Git state is captured (`RunSessions::set_status` →
+    /// `session_git::record_end`), dozens of `git` calls for the run and each
+    /// reviewer. At 0.6 s each that held a settled run's row at `running` for
+    /// about half a minute after its report and its `session.finished`.
     fn install_slow_git_shim(&self) {
         let real_git = which_git();
         let bin = self.root.path().join("slow-bin");
@@ -1173,9 +1199,23 @@ impl E2eFixture {
         let shim = bin.join("git");
         ah_test_process_tree::write_executable(
             &shim,
-            format!("#!/bin/sh\nsleep 0.6\nexec {} \"$@\"\n", real_git.display()),
+            format!(
+                "#!/bin/sh\n[ -e {} ] || sleep 0.6\nexec {} \"$@\"\n",
+                shell_words::quote(&self.fast_git_marker().to_string_lossy()),
+                real_git.display()
+            ),
         )
         .expect("write the git shim");
+    }
+
+    /// The file whose presence makes the slow `git` shim fast.
+    fn fast_git_marker(&self) -> PathBuf {
+        self.root.path().join("git-is-fast")
+    }
+
+    /// End the slow `git` shim's delay ([`Self::install_slow_git_shim`]).
+    fn end_slow_git(&self) {
+        std::fs::write(self.fast_git_marker(), b"").expect("end the git shim's delay");
     }
 
     /// The `PATH` an `ah` invocation from this fixture gets: the shim directory
@@ -1191,6 +1231,14 @@ impl E2eFixture {
         } else {
             ambient
         }
+    }
+
+    /// The detached child's log, for a failure message: what the run said
+    /// about why it settled the way it did.
+    fn detached_log(&self) -> String {
+        let path = self.run_dir.join(DETACHED_LOG_NAME);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| format!("(cannot read {}: {error})", path.display()))
     }
 
     /// The run id, which is the run directory's name — and, since M8, a session
@@ -1324,6 +1372,25 @@ impl E2eFixture {
             .expect("the run registered a session row")
     }
 
+    /// The run's own `sessions` row once it is no longer `running`, waited
+    /// for rather than read once.
+    ///
+    /// A settlement writes the report, then publishes `session.finished`,
+    /// then writes the row (`ReviewRun::settle`, children before parents), and
+    /// the row only after the session's final Git state has been captured. So
+    /// a finished report, or a published event, is not evidence that the row
+    /// has been written yet.
+    async fn wait_for_settled_run_session_row(&self) -> (String, Option<String>) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let row = self.run_session_row().await;
+            if row.0 != "running" || Instant::now() >= deadline {
+                return row;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// Every child row this run registered: its id and its status.
     ///
     /// Read out of the table for the same reason `run_session_row` is: this
@@ -1339,11 +1406,6 @@ impl E2eFixture {
             .fetch_all(db.pool())
             .await
             .expect("read the run's child rows")
-    }
-
-    /// Every `session.finished` in the launching session's queue.
-    async fn finished_events(&self) -> Vec<String> {
-        self.finished_events_in(PARENT_SESSION).await
     }
 
     /// Every `session.finished` in `session_id`'s queue.

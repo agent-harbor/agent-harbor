@@ -356,6 +356,51 @@ launches and the recording reports the degraded profile. The installed
 shim in `lib/`, next to `ah`, so the default also works outside a development
 tree.
 
+#### The wrapper's own log
+
+The wrapper shares the agent's terminal: with `--inherit-child-stdio` its
+stdin, stdout and stderr are the ones it hands the agent, in a recorded launch
+the recorder's PTY on which the agent's TUI is drawn. So its log never goes to
+them. `raw-tls-mitm-launch --inherit-child-stdio`, local or device relay
+(`--remote-proxy`), logs to the file named by `AH_LOG_FILE` (`ah agent start`
+passes the file it logs to itself) and, when that is unset, to the standard
+`llm-api-proxy.log` beside Agent Harbor's own log, through the same bounded,
+owner-only, credential-redacting writer as `ah`
+(`ah_logging::init_to_file_with_filter`). This covers every in-process
+component of the wrapper (the MITM, the notification socket, the device
+relay, the limit recorder), at the wrapper's own filter
+`info,llm_api_proxy=debug`. The file ignores an inherited `RUST_LOG`: under a
+recorder that is `error`, the quiet default the recorder gives its child for
+the terminal (`ah_recorder::pty::apply_recorded_child_logging_defaults`), not a
+choice for the file. A launch that logs to its stdout or stderr still follows
+`RUST_LOG`.
+
+While the agent runs, nothing of the wrapper's reaches stderr either. It
+reserves its stderr from the agent's start to its exit
+(`ah_logging::reserve_stderr`): ah-logging's own notices (an omitted oversized
+record, a failed write, dropped records) wait for the agent's exit, and a
+panic is recorded in the log file by the panic hook `ah` uses
+(`ah_logging::install_panic_hook`, `record_panic`), with a one-line notice
+naming the log file in place of the standard library's message, also kept
+until the agent exits. A release build aborts on a panic, which on Linux ends
+the agent too: the hook then writes the kept notices and its own at once.
+Before the agent starts and after it exits the wrapper
+may write to stderr: a log file that cannot be opened is said in one line
+before the agent starts (the launch then keeps no log; it never falls back
+to the terminal), the device CA refusal (decision Q108) comes before the agent
+too, and the relay's refused-tunnel summary
+([Remote-mode launch](#remote-mode-launch-device-relay), decision Q104) after it.
+Without `--inherit-child-stdio` the agent's output goes to the launch
+directory, and the wrapper keeps logging to its own stdout (stderr for the
+relay), which is its caller's; the `[llm-api-proxy]` status lines a launch
+prints are suppressed with `--inherit-child-stdio`.
+(`a_launch_sharing_the_agents_terminal_logs_to_a_file` and
+`the_file_log_filter_ignores_an_inherited_rust_log` in `llm-api-proxy`;
+`ah-logging/tests/stderr_reservation.rs`;
+`capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal`
+in `ah-cli/tests/recorder_terminal_input_e2e.rs`, which makes the wrapper
+panic through the test hook `AH_LLM_API_PROXY_TEST_PANIC_TRIGGER`.)
+
 ## Process-Scoped Trust Injection
 
 Agent Harbor should prefer per-process trust configuration over global trust
@@ -613,6 +658,13 @@ the explicit proxy path:
 
 Capturing plaintext files alone is not sufficient. The recorder and AHR fusion
 layer operate on semantic notifications, not only on decoded HTTP artifacts.
+
+Clients connect to the notification socket and go away at will, the recorder
+among them. A write that finds its client gone (`EPIPE`, a reset or aborted
+connection, a socket no longer connected, an end of stream) ends that
+client's delivery and is logged at `debug`, never as an error of the proxy's;
+any other failure of a client's delivery is an error
+(`notification_socket::is_client_disconnect`).
 
 The request-capture layer is responsible for provider-specific parsing:
 

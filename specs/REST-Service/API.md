@@ -278,7 +278,7 @@ for any of them. The dormant systemd unit shipped by M12 and the
 group-based permission model from M11 are the building blocks; M14
 presence transitions ("Lost"/"Reaped") are the trigger for the
 server-side activation. Idle shutdown is opt-out via
-`ah enroll daemon set --idle-shutdown=never`.
+`ah login service set --idle-shutdown never`.
 
 **Multi-server enrollment** is how a workstation joins a wider
 fleet. The same local executor enrolls with additional remote
@@ -287,7 +287,7 @@ servers, and for the user's own machine this happens
 platform session, and the daemon self-enrolls this host with that
 server for as long as it runs (see
 [Executor-Enrollment.md §2.4](../Executor-Enrollment.md#24-automatic-enrollment--the-default-path-for-a-users-own-machine)).
-`ah enroll install --remote-server https://team.example.com`
+The unattended `ah login --server https://team.example.com --bootstrap-token-file <PATH>`
 remains available for hosts nobody is interactively signed in to —
 shared build machines, cloud VMs, air-gapped deployments — and for
 promoting an automatic enrollment to an operator-managed one.
@@ -346,7 +346,7 @@ are scoped to the single VM they were issued for:
    one-time `jti`, narrow expiry (≤ 15 min) — and the daemon
    embeds it in the same `user-data` payload at a well-known path
    (e.g. `/var/lib/ah/enrollment.json`). At first boot,
-   `ah enroll install --bootstrap /var/lib/ah/bootstrap.json` (image-baked, run as part of `ah-bootstrap.service` seeding the enrollment registry; the running `ah-enrollment-daemon.service` then performs the JWT redemption)
+   `ah server bootstrap-from-carrier` (run by `ah-bootstrap.service`, which reads the carrier and seeds the enrollment registry; the running `ah-enrollment-daemon.service` then performs the JWT redemption)
    posts the token to `POST /api/v1/executors/enroll` on the named
    server. The server validates the JWT, MUST reject any replay
    of the same `jti`, and either returns a fresh X.509 SVID +
@@ -2257,7 +2257,7 @@ them identically:
   }
   ```
 
-  This is everything the server may learn of the session besides its events: the agent with its version and model, the name of the machine it runs on, the operator's description, the daemon that sends it, the status and the times. `agent` is optional (1–64 ASCII letters, digits, `-`, `_`, `.`). `agentVersion` and `model` are optional, each 1–128 printable ASCII characters, and are sent only when the machine knows them: a launch-time stand-in (`latest`, `default`, `unknown`) is not a value and is omitted, and the server stores an omitted one as not reported (an empty string in `Session.agent`), never as a guess. `host` is optional: the machine's device name (its host name, or `AH_DEVICE_NAME` when set), 1–253 ASCII letters, digits, `-`, `_`, `.`. `description` is optional: the launch's `--description` ([CLI/session.md](../CLI/session.md#ah-session-new)), one line of at most 200 characters with no control characters; a launch without one sends none, and nothing derives one from the working directory. A machine whose host name or description would not pass these rules omits the field instead of having its registration refused. `status` is a session status; `endedAt` is set once the status is terminal. Every registration carries the whole identity, and a re-registration replaces the stored one.
+  This is everything the server may learn of the session besides its events: the agent with its version and model, the name of the machine it runs on, the operator's description, the daemon that sends it, the status and the times. `agent` is optional (1–64 ASCII letters, digits, `-`, `_`, `.`). `agentVersion` and `model` are optional, each 1–128 printable ASCII characters, and are sent only when the machine knows them. The model is the launch's (a model chosen after `--`, else `ah`'s `--model`) until the session's `model_selected` event reports the agent's own, which replaces it ([Auto-Daemonization.md](../Auto-Daemonization.md) § AHR streaming upstream, step 0). A launch-time stand-in (`latest`, `default`, `unknown`) is not a value and is omitted, and the server stores an omitted one as not reported (an empty string in `Session.agent`), never as a guess. `host` is optional: the machine's device name (its host name, or `AH_DEVICE_NAME` when set), 1–253 ASCII letters, digits, `-`, `_`, `.`. `description` is optional: the launch's `--description` ([CLI/session.md](../CLI/session.md#ah-session-new)), one line of at most 200 characters with no control characters; a launch without one sends none, and nothing derives one from the working directory. A machine whose host name or description would not pass these rules omits the field instead of having its registration refused. `status` is a session status; `endedAt` is set once the status is terminal. Every registration carries the whole identity, and a re-registration replaces the stored one.
 
   `name` is optional: the session's name on its machine ([Session-Handles.md](../Session-Handles.md) SH-AREQ1), the launch's `--name` or the name its daemon generated, a slug of SH-AREQ2 (1–64 characters, `[a-z0-9]` then `[a-z0-9._-]`, at most one inner `@`). A refused name is named by its rule, never echoed; a daemon whose name would be refused omits it. `replace` is optional (default `false`, omitted when false): the launch passed `--replace`. The server claims the name in the host scope the registration names (`host`; this server's own device name when it names none or names one it drops as invalid), and never refuses a registration over a name (SH-AREQ5): with `replace` the handle moves to the registered session (the one that held it keeps it, superseded); without it, a name a live session of that host holds is not taken over and the session is given a generated name (`<adjective>-<noun>-<nn>`). A session without a `name` is given a generated one too. Only the first registration claims a handle: a re-registration never changes it. A child session (`<parent>.<suffix>` whose parent is a session of this server) gets no handle of its own; a dotted id whose head names no session is a session of its own and claims one. A registration claimed in this server's own host scope (one with no `host`) never takes a name over: its `replace` is ignored, so another machine's session cannot move the handle of one of this server's own sessions, and a held name gets it a generated one.
 
@@ -3575,7 +3575,7 @@ Endpoints for querying registered executor hosts and fleet availability.
     not an administrative act on a shared fleet (§2.4.5).
   - **Scope**: the resulting executor is **owner-scoped**. Placement considers
     it only for sessions whose requesting principal is the enrolling user,
-    until it is widened (`ah enroll share --team <id>`).
+    until it is widened (`ah login share --team <id>`).
   - **Identity**: `executor_id` is derived deterministically from
     `(tenant, device_id)`, so a machine that was reaped and comes back is bound
     to the **same** executor row rather than creating a second fleet entry.
@@ -4760,7 +4760,7 @@ Accepted event types (minimum set):
   - Each entry also carries `capabilities`, the **machine-matchable** projection an agent selects a target with (`ah executor list`, [CLI/executor.md](../CLI/executor.md)): `os`, `arch`, `snapshotProviders`, `sandboxProfiles`, `entitled`, and `entitlementReason` when `entitled` is false. `os` and `arch` are **omitted** here when the server holds no durable evidence of the executor's platform — the display-only `os`/`arch` strings beside them carry the literal `"unknown"` for compatibility, and an absent field is the only rendering of "we do not know" a matcher cannot misread as a value. `entitlementReason` is one of `no-fleet-entitlement`, `other-organization`, `owned-by-another-principal`, so an executor that is visible and unusable says which.
   - The response envelope carries `entitlement`, which makes an empty `items` legible: `{"status": "entitled"}` means the fleet really is that size, and `{"status": "not-entitled", "missingEntitlement": "org.view", "role": "<role>"}` means the caller may not enumerate it and the list says nothing about how many executors exist. `total` is `0` for an unentitled caller, because a count is what the refusal withholds. The two have opposite remedies (enroll a machine, versus obtain membership), and collapsing them to an empty array is what this field exists to prevent.
   - Each entry carries `sessionRoot`, the informational session-root label ([Executor-Enrollment.md §3.1.1](../Executor-Enrollment.md#311-identity-domains)): whether the account the executor runs agent sessions as can become root, as the executor reported it in its `Hello` (`access` is `yes`, `no` or `unknown`, plus `account`, `via` and `detail` when known). An executor that reports nothing, including one that predates the label, reads `{"access": "unknown"}`. It is outside `capabilities` because nothing matches or places on it, and it is the executor's own unverified claim.
-  - Entries backed by a live enrollment also carry `source`: `"operator"` for a host enrolled with `ah enroll install` ([Executor-Enrollment.md §2.3](../Executor-Enrollment.md)), `"auto"` for one the signed-in user's per-user daemon enrolled on their behalf ([§2.4.4](../Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned)). The field is absent when the server holds no durable evidence either way.
+  - Entries backed by a live enrollment also carry `source`: `"operator"` for a host enrolled with the unattended `ah login` ([Executor-Enrollment.md §2.3](../Executor-Enrollment.md)), `"auto"` for one the signed-in user's per-user daemon enrolled on their behalf ([§2.4.4](../Executor-Enrollment.md#244-source--auto-rows-are-daemon-owned)). The field is absent when the server holds no durable evidence either way.
   - Long‑lived executors:
     - Executors register with the Remote Service when `ah serve` starts and send heartbeats including overlay status and addresses (MagicDNS/IP).
     - The `GET /executors` response includes `overlay`: `{ provider, address, magicName, state }` and `controller` hints (typically `server`).

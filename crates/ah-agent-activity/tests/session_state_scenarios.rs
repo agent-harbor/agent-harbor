@@ -16,8 +16,8 @@
 use std::path::PathBuf;
 
 use ah_agent_activity::{
-    ActivityTracker, ClaudeTaskLedger, ParkKind, SessionState, Signal, Ui, declaration_for,
-    is_safe_checkpoint, session_state,
+    ActivityTracker, ClaudeTaskLedger, ParkKind, SessionState, Signal, Ui, is_safe_checkpoint,
+    session_state,
 };
 use ah_scenario_format::session_state::{
     ClaudeTranscript, Expectation, ExpectedState, HookEvent, ScreenState, SessionStateScenario,
@@ -60,9 +60,8 @@ struct Detector {
 
 impl Detector {
     fn new() -> Self {
-        let declaration = declaration_for("claude-code").expect("claude-code is declared");
         // The recorder runs the ledger, so the classes it reads are observed.
-        let observability = ClaudeTaskLedger::observability(declaration.observability);
+        let observability = ClaudeTaskLedger::observability();
         let mut tracker = ActivityTracker::new(observability);
         tracker.apply(Signal::Tick { now_ms: START_MS });
         Self {

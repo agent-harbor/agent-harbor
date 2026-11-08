@@ -173,6 +173,8 @@ pub mod tui;
 pub(crate) mod unit_test_log;
 pub mod upgrade_cmd;
 pub mod use_cmd;
+pub mod viewer_respawn;
+pub mod viewer_upgrade;
 pub mod vm;
 pub mod voice;
 pub mod webui;
@@ -453,7 +455,9 @@ pub enum Commands {
     Onboard(onboard::OnboardArgs),
     /// Open Agent Harbor URLs in editor integrations
     Open(open::OpenArgs),
-    /// Authenticate to the Agent Harbor platform (device flow by default)
+    /// Sign in to the Agent Harbor platform (device flow by default), or enroll
+    /// this host in a fleet unattended (`ah login --bootstrap-token-file`);
+    /// `ah login list|status|service` manage the enrollments
     Login(login::LoginArgs),
     /// Revoke the local platform session and lock the vault
     Logout(logout::LogoutArgs),
@@ -540,8 +544,6 @@ pub enum Commands {
     /// Executor management commands
     #[command(alias = "executors")]
     Executor(executor::ExecutorArgs),
-    /// Manage the per-host enrollment-daemon's enrollment registry (M9).
-    Enroll(enroll::EnrollArgs),
     /// Editor integration helpers
     #[command(name = "editor")]
     Editor(editor::EditorArgs),
@@ -1006,7 +1008,6 @@ impl Cli {
             Some(Commands::Server(_)) => {}
             Some(Commands::Servers(_)) => {}
             Some(Commands::Executor(_)) => {}
-            Some(Commands::Enroll(_)) => {}
             Some(Commands::Editor(_)) => {}
             Some(Commands::EditorMux(_)) => {}
             Some(Commands::Gc(_)) => {}

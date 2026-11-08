@@ -79,3 +79,12 @@
   right for an established control connection. It means an unanswered
   Initial packet is not given up on for six hours, and until then the
   pool's back-off and retry loop never runs again.
+
+* Note (2026-11-08): =ah enroll= was removed
+
+  Login-First-Onboarding M6 folded =ah enroll= into =ah login=, and every
+  form of =ah enroll= is now an unknown command. Read the commands above,
+  which record what was observed at the time, as their =ah login= forms
+  (CLI/login.md § Planned Changes maps each one):
+  =ah enroll list= and =ah enroll status= are =ah login list= and
+  =ah login status=.

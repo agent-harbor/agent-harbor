@@ -1331,6 +1331,36 @@ file groups on disk without restarting or compacting:
        Manager Journal entries matching its campaign or repositories plus workspace-wide
        `fleet` entries, preventing a firehose of unrelated campaign updates.
 
+### Opening the queue does not take the daemon's write lock
+
+A producer opens the queue on the same SQLite file the daemon writes to
+constantly, so every open competes for the file's one write lock. Four rules
+keep an open from costing a launch its start:
+
+- **An open of a database already at the current schema takes no write lock.**
+  The schema is inspected read-only and the open proceeds. Only a database that
+  must be migrated is written, and it is written under the migration lock
+  (`ah_notification_migration_lock`). Opening a current store while another
+  connection holds the write lock succeeds at once.
+- **An open never re-issues `journal_mode = WAL` on a database already in WAL.**
+  Assigning it can ask SQLite for an exclusive transition lock that the busy
+  handler cannot wait on (see `ah-local-db`'s `ensure_sqlite_file_uses_wal`).
+  The mode is checked first and assigned only when it differs.
+- **A launch's optional opens are bounded.** The notification store and the
+  workspace feed are not needed to start the agent. Each is given at most
+  `LAUNCH_DATABASE_LOCK_WAIT` (5 s) for the database's write lock. When that
+  bound passes, the launch goes on without the channel and says why, once, on
+  the terminal and in the log, naming the cause: the daemon database is locked
+  by another writer.
+- **Every direct writer to the daemon database is the daemon.** The target is
+  that a viewer, a launcher or a producer reaches the daemon's own writer over
+  its API or IPC and does not hold a write transaction on `daemon.sqlite`
+  itself. Until that is met, each remaining direct writer is listed in the
+  issue that records this gap, and a producer that cannot write through the
+  daemon still opens the database by the rules above. A pinned viewer older
+  than this rule still writes directly during a rollout, so the daemon must
+  tolerate it; it cannot assume a single writer.
+
 ### Whose queue a producer publishes to
 
 The queue is session-scoped, so a producer has to name a recipient session, and

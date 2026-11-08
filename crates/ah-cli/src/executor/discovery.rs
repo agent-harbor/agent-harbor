@@ -174,7 +174,7 @@ pub fn fleet_entitlement_message(entitlement: &FleetEntitlement) -> Option<Strin
 #[must_use]
 pub fn empty_fleet_message() -> String {
     "no executors: this fleet has none enrolled. You are entitled to see them, so this is the \
-     whole fleet and not a filtered view. Enroll a machine with `ah enroll install` on it, or \
+     whole fleet and not a filtered view. Enroll a machine with `ah login --bootstrap-token-file` on it, or \
      `ah executor provision --host <user@host> --enroll`."
         .to_string()
 }
@@ -568,7 +568,8 @@ mod tests {
         let forbidden_error = find_executor(&forbidden, "exec-1").unwrap_err().to_string();
 
         assert!(
-            empty_error.contains("has none enrolled") && empty_error.contains("ah enroll install"),
+            empty_error.contains("has none enrolled")
+                && empty_error.contains("ah login --bootstrap-token-file"),
             "an empty fleet must send the reader to enrollment: {empty_error}"
         );
         assert!(
@@ -578,7 +579,7 @@ mod tests {
             "a refusal must name the role and disclaim the count: {forbidden_error}"
         );
         assert!(
-            !forbidden_error.contains("ah enroll install"),
+            !forbidden_error.contains("ah login --bootstrap-token-file"),
             "a refusal must NOT send the reader to enrollment: {forbidden_error}"
         );
         assert!(

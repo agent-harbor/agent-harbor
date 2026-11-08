@@ -49,9 +49,10 @@ part of the export is "blocked", with its numbers kept as diagnostics.
 With --host-mode m1-mini (the operator's decision of 2026-11-04, by Zahary
 Karadjov) the conductor host is m1-mini under its everyday load: its load
 and memory pressure are recorded for every round and request, no load limit
-applies (guard.EverydayThreshold; gpu-server-002's conditions are unchanged),
-and each round's requests alternate the conditions: utterance by utterance
-(in a seeded shuffled order), all three conditions back to back, the first
+applies (guard.EverydayThreshold; since Q2, decided 2026-11-07 by Zahary
+Karadjov, gpu-server-002's load is recorded per round with no limit either,
+its GPUs idle before each round), and each round's requests alternate the
+conditions: utterance by utterance (in a seeded shuffled order), all three conditions back to back, the first
 one rotating, so every comparison against `none` sees the same load. Each
 request records its place in the round (`seq`). The figures are everyday-use
 figures (guard.EVERYDAY_LABEL).
@@ -575,7 +576,10 @@ def markdown(export: dict, stem: str) -> str:
              ("WER comes from the server's transcripts (greedy decoding at temperature 0 on gpu-server-002's GPU), "
               "which the conductor host's CPU load cannot change. m1-mini everyday mode: its load and memory pressure "
               "are recorded for every round (and its 1-min load for every request), no load limit applies, and "
-              "gpu-server-002 must meet guard.IdleThreshold's talker-host part; each round alternates the "
+              + ("gpu-server-002 must meet guard.IdleThreshold's talker-host part"
+                 if export["threshold"].get("server_load_fraction") is not None else
+                 "gpu-server-002's 1-min load is recorded for every round beside m1-mini's, with no limit "
+                 "(decided 2026-11-07 by Zahary Karadjov), its GPUs idle before the round") + "; each round alternates the "
               "conditions utterance by utterance (the first one rotating), so they see the same load. At least "
               f"{MIN_LATENCY_ROUNDS} such rounds give the latency." if everyday else
               "WER comes from the server's transcripts (greedy decoding at temperature 0 on gpu-server-002's GPU), "

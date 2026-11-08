@@ -9,7 +9,7 @@
  * enrolled executor of the hub, and the page reports it with its origin.
  *
  * Everything is real (`fleet-harness.ts`): an `ah server start` hub, two
- * `ah server enrollment-agent` executors enrolled through `ah enroll install`,
+ * `ah server enrollment-agent` executors enrolled through `ah login --bootstrap-token-file`,
  * and the workstation's `ah daemon serve` whose catalog names the hub, which
  * serves the CSR WebUI this test drives. The browser talks to the workstation
  * daemon only; the daemon creates the task on the hub over its connection.
