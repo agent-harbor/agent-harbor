@@ -94,6 +94,7 @@
    :PROPERTIES:
    :status: completed
    :completed: 2026-11-08
+   :commit: fe2a0387535
    :implementer: the zfs-snapshot-leak session on nixos-ci-bare-002
    :reviewer: a separate adversarial reviewer session
    :parallel: no
