@@ -1672,9 +1672,12 @@ Transport selection:
 
 - **Direct UDS (default).** The session socket is either given explicitly with
   `--session-socket <PATH>` or discovered under
-  `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/` (the per-execution socket is
-  `<execution-id>.sock`; `--id` disambiguates when several executions are
-  present, otherwise the most-recently-modified socket is used).
+  `$XDG_RUNTIME_DIR/ah-sess/<short-session-id>/` (without a runtime directory, as on
+  macOS, the per-user `/tmp/ah-sess-<uid>/<short-session-id>/`, created `0700`, and
+  refused when another account owns it; for a session an earlier build serves, the
+  shared `/tmp/ah-sess/<short-session-id>/` it used is searched next while it belongs
+  to the same user; the per-execution socket is `<execution-id>.sock`; `--id`
+  disambiguates when several executions are present, otherwise the most-recently-modified socket is used).
 - **Daemon tunnel (`--remote-via-daemon`).** Opens a tunnel through the local
   `ah server`'s control socket (requires `--id`; the daemon socket defaults to
   `$AH_DAEMON_SOCKET` or `--daemon-socket`). The daemon resolves the

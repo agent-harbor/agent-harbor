@@ -7,6 +7,11 @@
 The manifest binds every copied runtime file to the Nix-built closure. ELF
 inspection separately proves that dependencies resolve within that closure and
 that no loader/RPATH entry still depends on the build host's Nix store.
+
+For an Electron package, verify also checks the AppImage dispatcher that
+afterPack.cjs installs in place of the Electron executable, and the fused
+Electron executable beside it (specs/Agent-Harbor-GUI.md § "Background Process
+Login Start From an AppImage", Option 1).
 """
 
 from __future__ import annotations
@@ -14,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import mmap
 import os
 from pathlib import Path, PurePosixPath
 import shutil
@@ -68,7 +74,7 @@ def verify(package: Path, architecture: str, launcher_directory: str = "bin") ->
             header = stream.read(20)
         if header[:4] != b"\x7fELF":
             continue
-        if int.from_bytes(header[18:20], "little") != {"x64": 62, "arm64": 183}[architecture]:
+        if int.from_bytes(header[18:20], "little") != ELF_MACHINES[architecture]:
             raise ValueError(f"wrong ELF architecture: {name}")
         for attribute in ("rpath", "interpreter"):
             if "/nix/store" in inspect_elf(path, attribute, optional=attribute == "interpreter"):
@@ -79,6 +85,42 @@ def verify(package: Path, architecture: str, launcher_directory: str = "bin") ->
     for executable in (runtime / "ah-background", runtime / "ld.so"):
         if not os.access(executable, os.X_OK):
             raise ValueError(f"runtime is not executable: {executable}")
+
+
+ELF_MACHINES = {"x64": 62, "arm64": 183}
+# @electron/fuses: the sentinel precedes the wire version, the wire length and
+# one byte per fuse ('0' disabled, '1' enabled, 'r' removed).
+# <https://github.com/electron/fuses/blob/main/src/constants.ts>
+FUSE_SENTINEL = b"dL7pKGdnNz796PbbjQWNKmHXBZaB9tsX"
+FUSE_WIRE_VERSION = 1
+
+
+def verify_electron_app(app_directory: Path, executable: str, dispatcher: Path,
+                        fuses: dict[str, bool], architecture: str) -> None:
+    """Require `executable` to be the dispatcher and `<executable>.bin` the fused Electron."""
+    installed = app_directory / executable
+    electron = app_directory / f"{executable}.bin"
+    if installed.is_symlink() or not installed.is_file() or installed.read_bytes() != dispatcher.read_bytes():
+        raise ValueError(f"{installed} is not the AppImage dispatcher {dispatcher}")
+    if not os.access(installed, os.X_OK):
+        raise ValueError(f"the AppImage dispatcher is not executable: {installed}")
+    if electron.is_symlink() or not electron.is_file() or not os.access(electron, os.X_OK):
+        raise ValueError(f"missing executable Electron beside the dispatcher: {electron}")
+    with electron.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as image:
+        header = image[:20]
+        if header[:4] != b"\x7fELF" or int.from_bytes(header[18:20], "little") != ELF_MACHINES[architecture]:
+            raise ValueError(f"{electron} is not an {architecture} ELF executable")
+        position = image.find(FUSE_SENTINEL)
+        if position < 0 or image.find(FUSE_SENTINEL, position + 1) >= 0:
+            raise ValueError(f"{electron} does not have exactly one Electron fuse wire")
+        position += len(FUSE_SENTINEL)
+        if image[position] != FUSE_WIRE_VERSION:
+            raise ValueError(f"{electron} has fuse wire version {image[position]}, not {FUSE_WIRE_VERSION}")
+        wire = image[position + 2:position + 2 + image[position + 1]]
+    for index, enabled in fuses.items():
+        expected = ord("1") if enabled else ord("0")
+        if int(index) >= len(wire) or wire[int(index)] != expected:
+            raise ValueError(f"{electron} fuse {index} is not {'enabled' if enabled else 'disabled'}")
 
 
 def stage(package: Path, destination: Path, architecture: str) -> None:
@@ -105,7 +147,18 @@ def main() -> int:
     parser.add_argument("--arch", choices=("x64", "arm64"), required=True)
     parser.add_argument("--destination", type=Path)
     parser.add_argument("--launcher-directory", choices=("bin", "cli"), default="bin")
+    electron = parser.add_argument_group("Electron package (verify only; all four together)")
+    electron.add_argument("--app-directory", type=Path, help="the unpacked app, e.g. linux-unpacked")
+    electron.add_argument("--executable", help="the Linux executable name AppRun starts")
+    electron.add_argument("--dispatcher", type=Path, help="the dispatcher source afterPack.cjs installs")
+    electron.add_argument("--electron-fuses", type=json.loads,
+                          help='hardened fuses by wire index, e.g. {"0": false, "1": true}')
     args = parser.parse_args()
+    electron_arguments = (args.app_directory, args.executable, args.dispatcher, args.electron_fuses)
+    if any(value is not None for value in electron_arguments) and None in electron_arguments:
+        parser.error("--app-directory, --executable, --dispatcher and --electron-fuses go together")
+    if args.app_directory is not None and args.operation != "verify":
+        parser.error("the Electron package options apply to verify only")
     try:
         if args.operation == "stage":
             if args.destination is None:
@@ -113,6 +166,11 @@ def main() -> int:
             stage(args.package, args.destination, args.arch)
         else:
             verify(args.package, args.arch, args.launcher_directory)
+            if args.app_directory is not None:
+                if not isinstance(args.electron_fuses, dict) or not args.electron_fuses:
+                    parser.error("--electron-fuses must be a nonempty JSON object")
+                verify_electron_app(args.app_directory, args.executable, args.dispatcher,
+                                    args.electron_fuses, args.arch)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:
         print(f"Background Process packaging failed: {error}", file=sys.stderr)
         return 1

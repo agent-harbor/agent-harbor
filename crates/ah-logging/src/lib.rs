@@ -26,12 +26,158 @@ pub use clap;
 // Re-export Level for convenience
 pub use tracing::Level;
 
+/// ah-logging's own notice on stderr (an omitted oversized record, a failed
+/// write, dropped records, a panic while stderr is reserved): written at once,
+/// or kept until the last [`StderrReservation`] ends.
 fn report_stderr(arguments: std::fmt::Arguments<'_>) {
+    // Formatted before the lock is taken: a panic while it is held would
+    // leave the panic hook waiting on it.
+    let notice = arguments.to_string();
+    {
+        let mut state = stderr_state();
+        if state.reservations > 0 {
+            if state.deferred.len() < MAX_DEFERRED_NOTICES {
+                state.deferred.push(notice);
+            } else {
+                state.omitted += 1;
+            }
+            return;
+        }
+    }
+    write_stderr_line(&notice);
+}
+
+fn write_stderr_line(text: &str) {
     use std::io::Write as _;
 
     let mut stderr = io::stderr().lock();
-    let _ = stderr.write_fmt(arguments);
+    let _ = stderr.write_all(text.as_bytes());
     let _ = stderr.write_all(b"\n");
+}
+
+/// Notices kept while stderr is reserved; any beyond these are counted.
+const MAX_DEFERRED_NOTICES: usize = 64;
+
+struct StderrState {
+    reservations: usize,
+    deferred: Vec<String>,
+    omitted: usize,
+}
+
+static STDERR_STATE: std::sync::Mutex<StderrState> = std::sync::Mutex::new(StderrState {
+    reservations: 0,
+    deferred: Vec::new(),
+    omitted: 0,
+});
+
+fn stderr_state() -> std::sync::MutexGuard<'static, StderrState> {
+    STDERR_STATE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Reserve this process's stderr for a terminal another program draws on,
+/// until the returned value is dropped.
+///
+/// A process that hands its own stdio to a child with a TUI (the capture
+/// wrapper `llm-api-proxy raw-tls-mitm-launch --inherit-child-stdio` and the
+/// agent it starts) must not write over that TUI. While a reservation is held,
+/// ah-logging writes nothing to stderr: its own notices (an omitted oversized
+/// record, a failed write, dropped records) are kept, and the panic hook of
+/// [`install_panic_hook`] keeps a short notice in place of the standard
+/// library's message. When the last reservation ends, the kept notices are
+/// written, in order (specs/Logging-Guidelines.md § "A terminal another
+/// program draws on"). Records go to the log file as always.
+pub fn reserve_stderr() -> StderrReservation {
+    stderr_state().reservations += 1;
+    StderrReservation { _private: () }
+}
+
+/// Whether some [`StderrReservation`] is held.
+pub fn stderr_is_reserved() -> bool {
+    stderr_state().reservations > 0
+}
+
+/// A reservation of stderr ([`reserve_stderr`]); dropping it ends it.
+#[must_use = "dropping the reservation ends it at once"]
+#[derive(Debug)]
+pub struct StderrReservation {
+    _private: (),
+}
+
+impl Drop for StderrReservation {
+    fn drop(&mut self) {
+        let (deferred, omitted) = {
+            let mut state = stderr_state();
+            state.reservations = state.reservations.saturating_sub(1);
+            if state.reservations > 0 {
+                return;
+            }
+            take_deferred_notices(&mut state)
+        };
+        write_deferred_notices(deferred, omitted);
+    }
+}
+
+fn take_deferred_notices(state: &mut StderrState) -> (Vec<String>, usize) {
+    (
+        std::mem::take(&mut state.deferred),
+        std::mem::take(&mut state.omitted),
+    )
+}
+
+fn write_deferred_notices(deferred: Vec<String>, omitted: usize) {
+    for notice in deferred {
+        write_stderr_line(&notice);
+    }
+    if omitted != 0 {
+        write_stderr_line(&format!(
+            "ah-logging: {omitted} more notices were dropped while stderr was reserved"
+        ));
+    }
+}
+
+/// Install the panic hook of a process that logs to a file: the panic is
+/// recorded in the log file ([`record_panic`]), and the standard library's
+/// message follows on stderr. While stderr is reserved ([`reserve_stderr`]),
+/// a short notice naming the thread, the location and the log file takes the
+/// message's place and waits for the reservation to end; when panics abort
+/// the process (`panic = "abort"`, as in release builds), the reservation will
+/// never end, so the kept notices and this one are written at once.
+pub fn install_panic_hook() {
+    install_panic_hook_ending_the_process(cfg!(panic = "abort"));
+}
+
+/// [`install_panic_hook`], for a process that a panic ends (`process_ends`)
+/// or one in which it unwinds.
+fn install_panic_hook_ending_the_process(process_ends: bool) {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        record_panic(info);
+        if !stderr_is_reserved() {
+            default_hook(info);
+            return;
+        }
+        let thread = std::thread::current();
+        let location = info
+            .location()
+            .map(|location| format!("{}:{}", location.file(), location.line()))
+            .unwrap_or_else(|| "unknown".to_string());
+        let log = CURRENT_LOG_FILE_PATH
+            .get()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "no log file".to_string());
+        report_stderr(format_args!(
+            "thread '{}' panicked at {location} while stderr was reserved; the panic is \
+             recorded in {log}",
+            thread.name().unwrap_or("unnamed")
+        ));
+        if process_ends {
+            // The abort that follows the hook ends the reservation's holder
+            // and, with it, the agent (`PR_SET_PDEATHSIG` on Linux): this is
+            // the last chance to say where the panic is.
+            let (deferred, omitted) = take_deferred_notices(&mut stderr_state());
+            write_deferred_notices(deferred, omitted);
+        }
+    }));
 }
 
 /// Output format for log messages
@@ -1059,6 +1205,65 @@ fn panic_record(
 
 #[cfg(test)]
 mod tests {
+    /// Set in the child of
+    /// `a_panic_that_ends_the_process_is_reported_although_stderr_is_reserved`:
+    /// the log file it writes.
+    const ABORTING_CHILD_LOG: &str = "AH_TEST_ABORTING_PANIC_LOG";
+
+    /// When a panic ends the process (`panic = "abort"`, the release profile),
+    /// the reservation never ends: the notices kept so far and the panic's are
+    /// written by the hook, in order, before the process goes. The test binary
+    /// unwinds, so the child installs the hook of a process that a panic ends
+    /// and then exits without ending its reservation, as the abort would.
+    #[test]
+    fn a_panic_that_ends_the_process_is_reported_although_stderr_is_reserved() {
+        if let Some(log) = std::env::var_os(ABORTING_CHILD_LOG) {
+            let log = std::path::PathBuf::from(log);
+            let _guard = super::init_to_file_with_config(
+                "aborting-panic-test",
+                super::Level::INFO,
+                super::LogFormat::Plaintext,
+                &log,
+                super::FileLoggingConfig::default(),
+            )
+            .expect("file logging");
+            super::install_panic_hook_ending_the_process(true);
+            let _reservation = super::reserve_stderr();
+            super::report_stderr(format_args!("ah-logging: a notice kept before the panic"));
+            let _ = std::thread::Builder::new()
+                .name("while-the-agent-runs".to_string())
+                .spawn(|| panic!("injected panic that ends the process"))
+                .expect("spawn")
+                .join();
+            std::process::exit(134);
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let log = dir.path().join("aborting.log");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "tests::a_panic_that_ends_the_process_is_reported_although_stderr_is_reserved",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(ABORTING_CHILD_LOG, &log)
+            .env_remove("RUST_LOG")
+            .output()
+            .expect("the child runs");
+        assert_eq!(output.status.code(), Some(134), "{output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let kept = stderr.find("a notice kept before the panic");
+        let panicked = stderr.find("'while-the-agent-runs' panicked");
+        assert!(
+            kept.is_some() && panicked.is_some() && kept < panicked,
+            "the kept notice, then the panic's, are on stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(&log.display().to_string()),
+            "the notice names the log file:\n{stderr}"
+        );
+    }
+
     /// A panic record is one line (plaintext) or one JSON object, names the
     /// message, location, thread and process, and carries no secret, even one
     /// right after a newline the record escapes.

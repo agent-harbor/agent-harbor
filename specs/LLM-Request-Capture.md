@@ -368,21 +368,38 @@ passes the file it logs to itself) and, when that is unset, to the standard
 owner-only, credential-redacting writer as `ah`
 (`ah_logging::init_to_file_with_filter`). This covers every in-process
 component of the wrapper (the MITM, the notification socket, the device
-relay, the limit recorder), at the wrapper's usual filter: `RUST_LOG` when
-set, else `info,llm_api_proxy=debug`. Under a recorder that is `error`, the
-default the recorder gives its child
-(`ah_recorder::pty::apply_recorded_child_logging_defaults`). A file that cannot be opened
-leaves the launch without a log, said in one line on stderr before the agent
-starts; it never falls back to the terminal. Without `--inherit-child-stdio`
-the agent's output goes to the launch directory, and the wrapper keeps
-logging to its own stdout (stderr for the relay), which is its caller's. The
-`[llm-api-proxy]` status lines a launch prints are already suppressed with
-`--inherit-child-stdio`, and the relay's refused-tunnel summary after the
-agent exits ([Remote-mode launch](#remote-mode-launch-device-relay)) is the one
-deliberate exception. (`a_launch_sharing_the_agents_terminal_logs_to_a_file`
-in `llm-api-proxy`;
-`capture_wrapper_logs_reach_the_log_file_not_the_agents_terminal` in
-`ah-cli/tests/recorder_terminal_input_e2e.rs`.)
+relay, the limit recorder), at the wrapper's own filter
+`info,llm_api_proxy=debug`. The file ignores an inherited `RUST_LOG`: under a
+recorder that is `error`, the quiet default the recorder gives its child for
+the terminal (`ah_recorder::pty::apply_recorded_child_logging_defaults`), not a
+choice for the file. A launch that logs to its stdout or stderr still follows
+`RUST_LOG`.
+
+While the agent runs, nothing of the wrapper's reaches stderr either. It
+reserves its stderr from the agent's start to its exit
+(`ah_logging::reserve_stderr`): ah-logging's own notices (an omitted oversized
+record, a failed write, dropped records) wait for the agent's exit, and a
+panic is recorded in the log file by the panic hook `ah` uses
+(`ah_logging::install_panic_hook`, `record_panic`), with a one-line notice
+naming the log file in place of the standard library's message, also kept
+until the agent exits. A release build aborts on a panic, which on Linux ends
+the agent too: the hook then writes the kept notices and its own at once.
+Before the agent starts and after it exits the wrapper
+may write to stderr: a log file that cannot be opened is said in one line
+before the agent starts (the launch then keeps no log; it never falls back
+to the terminal), the device CA refusal (decision Q108) comes before the agent
+too, and the relay's refused-tunnel summary
+([Remote-mode launch](#remote-mode-launch-device-relay), decision Q104) after it.
+Without `--inherit-child-stdio` the agent's output goes to the launch
+directory, and the wrapper keeps logging to its own stdout (stderr for the
+relay), which is its caller's; the `[llm-api-proxy]` status lines a launch
+prints are suppressed with `--inherit-child-stdio`.
+(`a_launch_sharing_the_agents_terminal_logs_to_a_file` and
+`the_file_log_filter_ignores_an_inherited_rust_log` in `llm-api-proxy`;
+`ah-logging/tests/stderr_reservation.rs`;
+`capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal`
+in `ah-cli/tests/recorder_terminal_input_e2e.rs`, which makes the wrapper
+panic through the test hook `AH_LLM_API_PROXY_TEST_PANIC_TRIGGER`.)
 
 ## Process-Scoped Trust Injection
 

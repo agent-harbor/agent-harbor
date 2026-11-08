@@ -9731,6 +9731,19 @@ impl TakeoverTransport {
             Vec::new()
         }
     }
+
+    /// The relay binary the agent's commands run as (each relay's `argv[0]`),
+    /// for the activity record's process-tree feed (LU-M5).
+    fn relay_program(&self) -> Option<String> {
+        #[cfg(unix)]
+        {
+            self.transport.relay_path().to_str().map(str::to_owned)
+        }
+        #[cfg(not(unix))]
+        {
+            None
+        }
+    }
 }
 
 /// Install the takeover transport in `setup` when its session's hung commands
@@ -10387,9 +10400,12 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     let state_feed =
         SessionStateFeed::for_launch(args.agent_software.as_deref(), session_watcher_active)
             .map(|feed| std::sync::Arc::new(std::sync::Mutex::new(feed)));
-    let hook_observability = SessionStateFeed::observability(
+    // The passthrough recorder runs no command-tree supervisor, so no process
+    // tree feeds the record here (LU-M5).
+    let (hook_observability, _) = crate::activity_tree::activity_observability(
+        args.agent_software.as_deref(),
+        &crate::activity_tree::TreeFeed::None,
         state_feed.is_some(),
-        activity_observability(args.agent_software.as_deref()),
     );
     // The session's activity record, shared by the hook task and the codex settle task (LU-M5).
     let activity = std::sync::Arc::new(std::sync::Mutex::new(
@@ -13042,10 +13058,42 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // NI-M3: Claude Code's state, from its hooks and its transcript ledger.
     let mut state_feed =
         SessionStateFeed::for_launch(args.agent_software.as_deref(), session_watcher_active);
-    let mut activity = ah_agent_activity::ActivityTracker::new(SessionStateFeed::observability(
+    // LU-M5: the supervisor's process tree feeds the record's tool executions
+    // (the agent's command relays, where the shim runs them under the takeover
+    // relay) and its background work, once a second.
+    // The relays run where the shim is injected with the takeover transport
+    // (the condition under which its variables join the agent's environment).
+    let relay_program = takeover_transport
+        .as_ref()
+        .filter(|_| monitor_wants_shim && inject_command_trace_shim)
+        .and_then(TakeoverTransport::relay_program);
+    let tree_feed = crate::activity_tree::TreeFeed::for_recording(agent_pid, relay_program);
+    let (observability, tree_classes) = crate::activity_tree::activity_observability(
+        args.agent_software.as_deref(),
+        &tree_feed,
         state_feed.is_some(),
-        activity_observability(args.agent_software.as_deref()),
-    ));
+    );
+    let (tree_tx, mut tree_rx) = mpsc::unbounded_channel::<Vec<ah_agent_activity::Signal>>();
+    #[cfg(target_os = "linux")]
+    let _tree_observer = crate::activity_tree::AbortOnDrop(match (&tree_feed, agent_pid) {
+        (crate::activity_tree::TreeFeed::Listed { relay }, Some(supervisor))
+            if tree_classes != crate::activity_tree::TreeClasses::default() =>
+        {
+            Some(crate::activity_tree::spawn_observer(
+                supervisor,
+                relay.clone(),
+                tree_classes,
+                tree_tx,
+            ))
+        }
+        _ => None,
+    });
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = tree_classes;
+        drop(tree_tx);
+    }
+    let mut activity = ah_agent_activity::ActivityTracker::new(observability);
     // M11: the watched agent's own wording for a command it left running in
     // the background, read in its results only (none without a watcher).
     let mut background_launches = recorder_watcher_agent_type
@@ -14430,6 +14478,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         }
                     }
                     None => {}
+                }
+            }
+            Some(signals) = tree_rx.recv() => {
+                match state_feed.as_mut() {
+                    Some(feed) => {
+                        let emitted = feed.step(&mut activity, |_, _| signals);
+                        emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
+                    }
+                    None => signals.into_iter().for_each(|signal| activity.apply(signal)),
                 }
             }
             _ = fusion_flush_tick.tick(), if session_watcher_active => {
@@ -20300,17 +20357,6 @@ mod native_session_lease_tests {
     }
 }
 
-/// The observability of the agent a recording names, from its live-upgrade
-/// declaration. An agent the spec does not name observes nothing, so its
-/// checkpoint is never reached on a guess (LU-M5).
-fn activity_observability(agent_software: Option<&str>) -> ah_agent_activity::Observability {
-    agent_software
-        .and_then(ah_agent_activity::declaration_for_software)
-        .map_or_else(ah_agent_activity::Observability::none, |declaration| {
-            declaration.observability
-        })
-}
-
 /// The session's activity state, decided in the recorder
 /// (`specs/Session-Activity-States.md` § Where the state is computed and how
 /// it travels, NI-M3): Claude Code's transcript task ledger feeds the
@@ -20346,19 +20392,6 @@ impl SessionStateFeed {
             ),
             last_tick_ms: 0,
         })
-    }
-
-    /// The tracker's classes when the ledger feeds it: it observes what the
-    /// declaration's hooks alone cannot.
-    fn observability(
-        fed: bool,
-        base: ah_agent_activity::Observability,
-    ) -> ah_agent_activity::Observability {
-        if fed {
-            ah_agent_activity::ClaudeTaskLedger::observability(base)
-        } else {
-            base
-        }
     }
 
     /// The signals of one watcher event. A record that holds several content

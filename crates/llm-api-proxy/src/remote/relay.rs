@@ -2251,7 +2251,12 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
         }
         _ => None,
     };
+    // The agent draws on the terminal this process shares with it: while it
+    // runs, nothing of this process's goes to stderr (its log is a file; the
+    // refused-tunnel summary below waits for the agent's exit as before).
+    let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
     let status = child.status().await;
+    drop(stderr_reservation);
     // The agent is gone: its shim goes with it, which closes its link, and
     // the proxy detaches the session's channel.
     if let Some(shim_task) = shim_task {

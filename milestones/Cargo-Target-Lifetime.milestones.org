@@ -2,11 +2,11 @@
 
 * Document
   :PROPERTIES:
-  :status: in_progress
+  :status: completed
   :current_milestone: CTL-M2
-  :last_updated: 2026-11-05
-  :executive_summary: Bound the Cargo build output that the dev shell shares across checkouts and sessions, so a host's /home cannot fill with it. CTL-M1 bounds the whole shared root by evicting least-recently-built per-workspace directories (landed). CTL-M2 bounds a single directory that several sessions build into at different revisions, by pruning least-recently-used artifacts inside it. Neither sweep ever removes anything a live build, test or session holds.
-  :next_steps: CTL-M2: write the failing scenario tests first (two revisions sharing one target; a held artifact; a held target of another session), then the in-target pruning, run from run-test-suite.sh before and after a suite.
+  :last_updated: 2026-11-08
+  :executive_summary: Bound the Cargo build output that the dev shell shares across checkouts and sessions, so a host's /home cannot fill with it. CTL-M1 bounds the whole shared root by evicting least-recently-built per-workspace directories (landed). CTL-M2 bounds a single directory that several sessions build into at different revisions, by pruning least-recently-used Cargo units inside it (landed). Neither sweep ever removes anything a live build, test or session holds.
+  :next_steps: None in this repo. A host-level timer running both sweeps (infra) would cover hosts where nobody enters a dev shell or runs a suite for hours.
   :END:
 
 * Introduction
@@ -29,11 +29,12 @@
 ** Dependency Graph
 
    #+begin_example
-   CTL-M1 (whole-root LRU; landed) ── CTL-M2 (pruning inside one directory)
+   CTL-M1 (whole-root LRU; landed) ── CTL-M2 (pruning inside one directory; landed)
    #+end_example
 
-   - CTL-M2 reuses CTL-M1's held-detection and lock library
-     (=scripts/lib/cargo-target-root.sh=), so it follows CTL-M1.
+   - CTL-M2 reuses CTL-M1's held detection, which it moved into
+     =scripts/lib/cargo-target-holders.sh= so that both sweeps source one
+     copy, and =scripts/lib/cargo-target-root.sh=, so it follows CTL-M1.
 
 * Milestones
 
@@ -91,7 +92,9 @@
 
 ** CTL-M2: One directory shared across revisions is bounded by pruning inside it
    :PROPERTIES:
-   :status: planned
+   :status: completed
+   :completed: 2026-11-08
+   :commit: fe2a0387535
    :implementer: the zfs-snapshot-leak session on nixos-ci-bare-002
    :reviewer: a separate adversarial reviewer session
    :parallel: no
@@ -131,33 +134,71 @@
       never blocks a suite (it runs with a time bound and is skipped when the
       lock is busy).
 
+   Implementation notes, where it refines the design above:
+
+    - *Last use* is the newest mtime of the unit's files, the last suite-end
+      that recorded it, and the last use of any unit that depends on it. The
+      edges come from Cargo's dependency fingerprints
+      (=.fingerprint/*/*.json= "deps" against each unit's fingerprint hash
+      file). Without them the dependency crates every revision shares, built
+      once and only ever found fresh, would be the least recently used units
+      and pruned first.
+    - *Records* are per checkout (=<target>/.unit-prune/used/<checkout-id>=):
+      the units the suite's build wrote since its stamp, plus the previous
+      record's entries that still exist. A suite that rebuilt nothing renews
+      them, so a revision that is only re-tested keeps its units. An entry a
+      new unit of the same name and kinds supersedes (another feature set) is
+      kept with the time of its last use, not renewed: it ages, but a suite
+      that switches back to it finds it fresh. Units of a running suite are
+      those written since its stamp, those its checkout's record names, and
+      their dependencies.
+    - *incremental/* dirs are separate LRU entries, not part of a unit: rustc
+      names them by its stable crate id, which is not Cargo's unit hash.
+    - *CARGO_TARGET_DIR* naming the target dir itself does not hold it: every
+      dev shell and agent session carries it, so it would stop all pruning of
+      the directory this exists for. A live CARGO_TARGET_DIR naming a path
+      inside the target (a nested target dir) defers that profile.
+    - *Concurrency:* the profile's =.cargo-lock= is taken (non-blocking) for
+      the whole prune of that profile, and the holder scan runs after it.
+    - Pruning is skipped with =AH_CARGO_TARGET_LRU=0=, on GitHub Actions, and
+      in a nested =run-test-suite.sh=; the stamps and records are written
+      regardless.
+
 *** Deliverables
-    - [ ] =scripts/prune-cargo-target-units.sh= (or an extension of the
-      LRU sweep) implementing the design, with =--dry-run=.
-    - [ ] =run-test-suite.sh= writes the use-stamp and runs the pruning
-      before and after a suite.
-    - [ ] Cargo-Target-Disk-Policy.md: the per-profile cap with the
-      measurements behind it.
-    - [ ] Issue 2026-10-20 records the decision and is resolved.
+    - [X] =scripts/prune-cargo-target-units.sh= (or an extension of the
+      LRU sweep) implementing the design, with =--dry-run=. The held
+      detector moved from the LRU sweep into
+      =scripts/lib/cargo-target-holders.sh=, which both source.
+    - [X] =run-test-suite.sh= writes the use-stamp and runs the pruning
+      before and after a suite (time bound 120 s, every 10 min at most per
+      directory, skipped when its lock is busy, never failing the suite). The
+      dev shell also launches it detached, at most hourly.
+    - [X] Cargo-Target-Disk-Policy.md: the per-profile cap with the
+      measurements behind it (§ 7; default 120 GiB per profile).
+    - [X] Issue 2026-10-20 records the decision and is resolved.
 
 *** Verification
     - test_name: a_target_shared_by_two_revisions_stays_within_its_cap
       file: tests/prune-cargo-target-units-test
       description: Two revisions of a small fixture workspace build and test alternately in one target directory for several rounds; with pruning, the directory stays within its cap; without it, it grows each round.
-      status: pending (CTL-M2 not started)
+      status: passing (failed before the script existed, 2026-11-08)
     - test_name: the_current_revisions_artifacts_survive_pruning
       file: tests/prune-cargo-target-units-test
       description: After pruning, the revision whose suite just ran rebuilds nothing (cargo reports every unit fresh).
-      status: pending (CTL-M2 not started)
+      status: passing (failed before the script existed, 2026-11-08)
+    - test_name: the_current_revisions_artifacts_survive_a_feature_switch
+      file: tests/prune-cargo-target-units-test
+      description: A checkout's suite builds a second feature set of a crate, which supersedes the first in its record; its next suite goes back to the first set, finds it fresh, and a zero-cap prune while that suite runs leaves it nothing to rebuild.
+      status: passing (added in review, 2026-11-08; failed while superseded record entries were dropped)
     - test_name: pruning_never_removes_an_artifact_a_live_process_holds
       file: tests/prune-cargo-target-units-test
       description: A test binary that a live process executes, and a file a process holds open, survive pruning together with their units, even when they are least recently used.
-      status: pending (CTL-M2 not started)
+      status: passing (failed before the script existed, 2026-11-08)
     - test_name: pruning_never_removes_a_target_another_live_session_uses
       file: tests/prune-cargo-target-units-test
       description: Units of a second session whose suite is running in the same directory, and a directory named by a live process's CARGO_TARGET_DIR, are kept.
-      status: pending (CTL-M2 not started)
+      status: passing (failed before the script existed, 2026-11-08)
     - test_name: pruning_stays_inside_the_target_root
       file: tests/prune-cargo-target-units-test
       description: A symlink inside the target that points outside the root, and a path with .. components, are never followed or removed.
-      status: pending (CTL-M2 not started)
+      status: passing (failed before the script existed, 2026-11-08)

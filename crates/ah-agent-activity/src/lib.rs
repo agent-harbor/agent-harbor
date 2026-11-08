@@ -20,9 +20,13 @@
 //!   NI-AREQ1), read from the same record as the checkpoint.
 //! - [`ClaudeTaskLedger`]: Claude Code's sub-agents and background work, read
 //!   from its transcripts (rules T1 to T9).
+//! - [`ProcessTreeObserver`]: tool executions and background work from the
+//!   session's process tree (the command relays and the supervisor's adopted
+//!   children), for every agent.
 //!
-//! This crate holds only the rules. The runner feeds it the signals and writes
-//! the events it produces.
+//! This crate holds the rules, and one reader the runner uses: the Linux listing
+//! of the session's process tree (`list_descendants`). The runner feeds it the
+//! signals and writes the events it produces.
 //!
 //! Spec: `specs/Live-Upgrades.md` § Session Activity, Checkpoints and Restart
 //! Capture; decisions OD-4, OD-15, OD-19.
@@ -34,6 +38,7 @@ mod declaration;
 mod discrepancy;
 mod draft;
 mod probe;
+mod process_tree;
 mod record;
 mod snapshot;
 mod state;
@@ -55,6 +60,9 @@ pub use declaration::{
 pub use discrepancy::{ActivityDiscrepancy, reconcile_running};
 pub use draft::{DraftStore, bracketed_paste, read_screen_draft};
 pub use probe::{ProbeCache, ProbeCheck, ProbeObservation, ProbeOutcome, ProbeRunner, evaluate};
+#[cfg(target_os = "linux")]
+pub use process_tree::list_descendants;
+pub use process_tree::{ProcessTreeObserver, RELAY_BINARY, TreeProcess, is_relay_argv};
 pub use record::{ActivityItem, ActivityRecord, Draft, Observed, Turn, Ui};
 pub use snapshot::{
     CAPTURE_EVENT, DISCREPANCY_EVENT, SNAPSHOT_EVENT, record_from_snapshot, recovery_capture,
