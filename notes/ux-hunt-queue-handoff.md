@@ -66,7 +66,7 @@ The things that kept biting:
   The ANSI codes in file logs stay as they are, by decision.
 - `issues/2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent.org`.
 - `issues/2026-11-08-the-linux-device-relay-does-not-pass-stop-signals-on-to-the-agent.org`.
-- `issues/2026-10-21-on-macos-a-stop-signal-to-a-captured-launch-does-not-reach-the-agent.org`.
+- `issues/2026-10-21-on-macos-a-stop-signal-to-ah-agent-start-does-not-reach-the-agent.org`.
   Now narrowed to `ah agent start`.
 
 ## Questions still waiting on the manager
