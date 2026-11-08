@@ -379,7 +379,7 @@
 ** LU-M5: The activity record, safe checkpoints and the restart capture
    :PROPERTIES:
    :status: in_progress
-   :implementer: worker session nixos-ci-bare-001:lu-m5
+   :implementer: worker session lu-cursor-m4 (fleet, launched by agent-upgrades), from 2026-11-08; before it nixos-ci-bare-001:lu-m5
    :reviewer: a separate adversarial reviewer session
    :parallel: yes
    :depends_on:
@@ -434,9 +434,22 @@
       the patch id now travels as the appended =SessionGitCommitPatchId=, and
       9825f3f6's frames still decode
       (=crates/ah-core/tests/commit_patch_id_mixed_build.rs=).
-    - [ ] =tool_executions= for every agent from the agent's direct command
+    - [-] =tool_executions= for every agent from the agent's direct command
       relays (background keepers and watchers are recorded but do not block,
       LU-AREQ8).
+      - [X] The native recorder lists the command-tree supervisor's tree once
+        a second (Linux): the outermost relays under its main child are tool
+        executions, its other children background
+        (=crates/ah-agent-activity/src/process_tree.rs=,
+        =crates/ah-tui/src/activity_tree.rs=). =tool_executions= is observed
+        only where relays run or Claude Code's ledger reads the transcript;
+        before, codex, grok and opencode declared it observed with nothing
+        feeding it (=declared_tool_executions_need_relays=, red first).
+      - [ ] The passthrough recorder (no supervisor) and macOS (no reader).
+      - [ ] Grok (no verified takeover harness), and agy (its commands are not
+        relayed): their tool executions stay unobservable.
+      - [ ] A command the relay runs in place (issue
+        =2026-11-08-a-command-the-relay-runs-in-place-is-invisible-to-the-activity-record=).
     - [ ] The activity record from the generic signals (command relay and
       keepers, process tree, listening sockets, PTY screen, hook events,
       =ah agent list-background=), and the checkpoint the daemon can query.
@@ -450,8 +463,21 @@
       prompt, a collapsed paste counted unreadable, kept in a 0600
       per-session file outside the capture, restored by bracketed paste
       without submitting (c39f0ea53).
-    - [ ] The =resume_behavior= and =rearm= measurements per agent and
+    - [-] The =resume_behavior= and =rearm= measurements per agent and
       version, after a checkpoint stop and after a mid-turn stop (OD-17).
+      =specs/evidence/live-upgrades-lu-m5/resume-behavior.md=.
+      - [X] claude-code 2.1.312, codex 0.165.0, grok 1.0.70, opencode 1.19.4
+        (2026-11-03).
+      - [X] agy 1.3.5 (2026-11-08): no turn by itself after either stop; a
+        killed command does not survive. Unblocked by the mock answering
+        agy's title request as housekeeping
+        (=agy_1_3_5_session_title_preserves_the_scripted_tool_call=) and a
+        =run_command= with 1.3.5's required arguments; the SQLite
+        =bad address= failure did not reproduce.
+      - [ ] amp: a turn runs against the mock with a scenario role, but its
+        resume reads the thread back from the server, and the mock keeps no
+        threads (issue
+        =2026-11-08-the-scenario-mock-keeps-no-amp-threads-so-amp-resume-cannot-be-measured=).
     - [ ] The Live-upgrade declarations verified per agent and version, with
       the version probe in =RecoveryCapability=: the scenario files shipped
       with the payload and the probe that runs a new executable through them,

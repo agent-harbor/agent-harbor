@@ -775,6 +775,60 @@ from the code or the specs but not yet observed.
 | The PTY screen                                                | `ui`, `queued_input`    | the recorder's terminal model: the agent's idle-prompt pattern, menus and dialogs, the input line's contents                                                          | **verified** (lab): the trust dialog, the bypass-permissions dialog and the rate-limit menu were on screen and distinguishable; the native question pipe parked the rate-limit menu as `native-question:1`                                                                                                                                                                                                 |
 | AH's own background registry                                  | `background`            | `ah agent list-background` (anti-halting)                                                                                                                             | **verified**: it listed a command AH moved to the background in this session                                                                                                                                                                                                                                                                                                                               |
 
+> **Amended in LU-M5 (2026-11-08): how the runner reads the process tree.**
+>
+> - The runner lists the command-tree supervisor's descendants once a second
+>   (Linux: `/proc`, walked down from the supervisor). It does not know the
+>   agent's own pid: the agent runs below the inner launcher and, for some
+>   agents, a proxy (§ Process Model Today). So a **tool execution** is an
+>   outermost relay (one whose parent is not a relay) anywhere under the
+>   supervisor's **main child**: the process the supervisor started, the
+>   oldest of its children when first seen, and pinned by identity then; once
+>   it has exited there is no main child. A relay is recognised by its argv,
+>   the session's own relay path followed by `--exec <program> --`, not by its
+>   executable link, which a replaced binary turns into `… (deleted)`. That
+>   includes a relay a helper the agent started runs (an MCP server's shell),
+>   which the agent waits on as it waits on its own, as the live monitor
+>   already treats it (`ah_command_trace_proto::command_relay`).
+> - Every **other child of the supervisor** is `background`: a relay keeper
+>   left behind by a taken-over or auto-backgrounded command, and a `setsid`
+>   job the supervisor adopted. The tree feeds `background` only where the
+>   declaration observes it, since it does not see background work that stays
+>   the agent's own child (today no declaration other than Claude Code's
+>   does). For Claude Code the transcript task ledger owns both
+>   `tool_executions` and `background`: what it reads decides the session
+>   state (Session-Activity-States.md), and a relay it does not know of, such
+>   as a shell an MCP server keeps running, must not hold that state, so the
+>   tree feeds neither there.
+> - Relays run only where the session has the `auto_background` takeover
+>   transport and the shim sees the agent's spawns. Elsewhere a running tool
+>   shows no relay, so `tool_executions` is observed only where both the
+>   declaration names it and the relays run; otherwise it is **unobservable**
+>   and blocks the checkpoint (§ Safe checkpoint), never read as empty. Claude
+>   Code's transcript task ledger (Session-Activity-States.md) observes it
+>   without relays. Before this, Codex, Grok and OpenCode sessions declared
+>   `tool_executions` observable while nothing fed it, so a running tool read
+>   as none.
+> - A relay that cannot take its command over runs it in its own place
+>   (`execve` in the same process: no answer from the recorder within 2 s, a
+>   command sharing the controlling terminal, a duplicated standard stream).
+>   The process then shows the command's argv, not the relay's, and the tree
+>   does not see it as a tool execution. Until the relay marks such a command,
+>   only the turn keeps the checkpoint closed while it runs (issue
+>   `2026-11-08-a-command-the-relay-runs-in-place-is-invisible-to-the-activity-record`).
+> - Relays exist only for shell-string commands (`interposes_on`). A tool
+>   that execs a program directly or runs in the agent's own process shows no
+>   relay, and only the turn, still `running` while it runs, keeps the
+>   checkpoint closed for it.
+> - Grok has no verified takeover harness, so its commands are never relayed
+>   and its sessions reach no `eager` checkpoint until one is verified. Codex
+>   and OpenCode reach one only with the takeover transport
+>   (`interactive_background` enabled, not `mode = "monitor"`).
+> - Only the native recorder runs the agent under the supervisor; the
+>   passthrough recorder has no tree to read, and observes neither class
+>   through it. macOS has no reader yet (`tool_executions` unobservable there
+>   unless the ledger observes it).
+
 ### The agent's own report, and discrepancies
 
 Where an agent's declaration names a report (its task list, its hook events,

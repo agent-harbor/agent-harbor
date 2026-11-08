@@ -60,7 +60,7 @@ impl LiveUpgradeDeclaration {
 }
 
 /// The declarations of the agents the spec names, with the resume behaviour the
-/// lab measured on 2026-11-03 (`/home/zahary/.cache/lu-m5-lab/results-*.md`).
+/// lab measured (`specs/evidence/live-upgrades-lu-m5/resume-behavior.md`).
 pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
     LiveUpgradeDeclaration {
         agent: "claude-code",
@@ -178,9 +178,19 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
             schedules: false,
             queued_input: false,
         },
-        resume_behavior: Measured::Unmeasured,
-        tested_versions: &[],
-        quirks: "measurement blocked: sqlite stores fail under the ZFS lab home, and the scripted shell call is not executed",
+        // Measured on 1.3.5 on 2026-11-08 (specs/evidence/live-upgrades-lu-m5):
+        // the resume shows the conversation and waits; a mid-turn stop leaves
+        // "Interrupted" and the killed command does not survive, and is not
+        // started again. Tool calls are direct, non-relayed children of agy (no
+        // takeover harness, and a Go binary the shim does not see), so tool
+        // executions stay unobservable.
+        resume_behavior: Measured::Measured(ResumeBehavior {
+            turn_after_checkpoint: false,
+            turn_after_midturn: false,
+            rearms_background: false,
+        }),
+        tested_versions: &["1.3.5"],
+        quirks: "the conversation store is <id>.db (1.3.5; earlier builds wrote a .pb trajectory). The title request precedes every first turn. run_command requires WaitMsBeforeAsync, toolSummary and toolAction (1.3.5). The SQLite 'disk I/O error: bad address' seen on 2026-11-03 under one lab host's shim did not reproduce on 2026-11-08 (nixos-ci-bare-002, tmpfs, shim 0.6.16).",
     },
     LiveUpgradeDeclaration {
         agent: "amp",
