@@ -29,9 +29,25 @@ pub enum ProbeCheck {
     WatcherClass,
     QuitExits,
     ResumeRestoresHistory,
+    /// The host cannot run the scenario at all (no driver): not a verdict on
+    /// the executable.
+    ScenarioRun,
 }
 
 impl ProbeCheck {
+    /// Every check, in the spec's order.
+    pub const ALL: [ProbeCheck; 9] = [
+        ProbeCheck::VersionAnswers,
+        ProbeCheck::TurnEndReport,
+        ProbeCheck::ToolRelayChild,
+        ProbeCheck::SubAgentReport,
+        ProbeCheck::BackgroundCommand,
+        ProbeCheck::WatcherClass,
+        ProbeCheck::QuitExits,
+        ProbeCheck::ResumeRestoresHistory,
+        ProbeCheck::ScenarioRun,
+    ];
+
     /// The name the spec and the failure message use.
     pub fn name(self) -> &'static str {
         match self {
@@ -43,6 +59,7 @@ impl ProbeCheck {
             ProbeCheck::WatcherClass => "watcher_class",
             ProbeCheck::QuitExits => "quit_exits",
             ProbeCheck::ResumeRestoresHistory => "resume_restores_history",
+            ProbeCheck::ScenarioRun => "scenario_run",
         }
     }
 }
@@ -70,11 +87,30 @@ pub enum ProbeOutcome {
     Probed,
     /// A declared signal failed. The session stays on its version.
     Failed { check: ProbeCheck },
+    /// The host could not exercise `check` (it has no scenario driver). Not a
+    /// pass, and not a failure of the executable either: the session stays on
+    /// its version, `ah upgrade status` says the probe was unavailable, and the
+    /// answer is never cached, so a host that gains a driver probes again.
+    Unavailable { check: ProbeCheck },
+}
+
+/// Why a runner could not exercise a check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeUnavailable {
+    pub check: ProbeCheck,
+    pub reason: String,
 }
 
 /// Runs an executable through the scenario and reports what it showed.
 pub trait ProbeRunner {
-    fn observe(&self, executable: &Path, declaration: &LiveUpgradeDeclaration) -> ProbeObservation;
+    /// Runs `executable` (which reports `version`) through the scenario. An
+    /// `Err` is a host that cannot exercise a check, never a failing build.
+    fn observe(
+        &self,
+        executable: &Path,
+        declaration: &LiveUpgradeDeclaration,
+        version: &str,
+    ) -> Result<ProbeObservation, ProbeUnavailable>;
 }
 
 /// Decides the outcome from a declaration and an observation. The checks run in
@@ -120,16 +156,28 @@ fn failed(check: ProbeCheck) -> ProbeOutcome {
     ProbeOutcome::Failed { check }
 }
 
-/// Probe results keyed by executable identity (a content hash or the store path),
-/// so an executable is probed once per host.
+/// Probe results keyed by executable identity (see
+/// [`crate::ExecutableIdentity`]), so an executable is probed once per host:
+/// in memory, and in the host's [`ProbeStore`] when it has one, so a restart
+/// does not probe again.
 #[derive(Debug, Default)]
 pub struct ProbeCache {
     outcomes: HashMap<String, ProbeOutcome>,
+    store: Option<crate::probe_exec::ProbeStore>,
 }
 
 impl ProbeCache {
+    /// A cache that also reads and writes `store`.
+    pub fn with_store(store: crate::probe_exec::ProbeStore) -> Self {
+        Self {
+            outcomes: HashMap::new(),
+            store: Some(store),
+        }
+    }
+
     /// The outcome for `identity`: cached when probed before, otherwise probed
-    /// with `runner` and cached.
+    /// with `runner` and cached. A probe the host could not run
+    /// ([`ProbeOutcome::Unavailable`]) is returned and not cached.
     pub fn outcome(
         &mut self,
         identity: &str,
@@ -141,8 +189,21 @@ impl ProbeCache {
         if let Some(outcome) = self.outcomes.get(identity) {
             return outcome.clone();
         }
-        let observation = runner.observe(executable, declaration);
-        let outcome = evaluate(declaration, version, &observation);
+        if let Some(outcome) = self.store.as_ref().and_then(|store| store.get(identity)) {
+            self.outcomes.insert(identity.to_string(), outcome.clone());
+            return outcome;
+        }
+        let outcome = match runner.observe(executable, declaration, version) {
+            Ok(observation) => evaluate(declaration, version, &observation),
+            Err(unavailable) => {
+                return ProbeOutcome::Unavailable {
+                    check: unavailable.check,
+                };
+            }
+        };
+        if let Some(store) = self.store.as_mut() {
+            store.put(identity, &outcome);
+        }
         self.outcomes.insert(identity.to_string(), outcome.clone());
         outcome
     }

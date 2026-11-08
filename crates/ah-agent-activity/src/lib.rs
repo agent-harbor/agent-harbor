@@ -41,6 +41,7 @@ mod declaration;
 mod discrepancy;
 mod draft;
 mod probe;
+mod probe_exec;
 mod process_tree;
 mod record;
 mod screen;
@@ -66,7 +67,13 @@ pub use declaration::{
 };
 pub use discrepancy::{ActivityDiscrepancy, reconcile_running};
 pub use draft::{DraftStore, bracketed_paste, read_screen_draft};
-pub use probe::{ProbeCache, ProbeCheck, ProbeObservation, ProbeOutcome, ProbeRunner, evaluate};
+pub use probe::{
+    ProbeCache, ProbeCheck, ProbeObservation, ProbeOutcome, ProbeRunner, ProbeUnavailable, evaluate,
+};
+pub use probe_exec::{
+    ExecutableIdentity, ExecutableProbeRunner, ProbeStore, ScenarioDriver, ScenarioObservation,
+    VersionError, run_version,
+};
 #[cfg(target_os = "linux")]
 pub use process_tree::list_descendants;
 pub use process_tree::{ProcessTreeObserver, RELAY_BINARY, TreeProcess, is_relay_argv};

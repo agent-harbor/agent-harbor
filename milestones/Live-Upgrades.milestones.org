@@ -510,11 +510,21 @@
         resume reads the thread back from the server, and the mock keeps no
         threads (issue
         =2026-11-08-the-scenario-mock-keeps-no-amp-threads-so-amp-resume-cannot-be-measured=).
-    - [ ] The Live-upgrade declarations verified per agent and version, with
+    - [-] The Live-upgrade declarations verified per agent and version, with
       the version probe in =RecoveryCapability=: the scenario files shipped
       with the payload and the probe that runs a new executable through them,
       results cached per executable identity, =probed= recorded (OD-20). The
       probe's resume and draft checks land with LU-M6.
+      - [X] The real-executable layer (=probe_exec.rs=): executable identity,
+        the =--version= check run for real (scratch home, scrubbed
+        environment, timeout, process group), the per-host 0600 result file,
+        and =ProbeOutcome::Unavailable= for a host without a scenario driver
+        (=crates/ah-agent-activity/tests/probe_exec.rs=).
+      - [ ] The scenario driver: the scenario files shipped with the payload,
+        and a =ScenarioDriver= that runs the executable through them against
+        the mock in a terminal (hooks, process tree, quit, resume). Lab-scale:
+        it needs a measured idle prompt per agent (the item above), and until
+        then every untested version reports =probe unavailable=.
 
 *** Verification
     - =checkpoint_waits_for_running_tool=, =checkpoint_waits_for_open_menu=,

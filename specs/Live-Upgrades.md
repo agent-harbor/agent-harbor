@@ -1072,14 +1072,24 @@ first ([OD-20](#od-20-upgrading-to-an-agent-version-no-declaration-covers)).
   draft restore for that version in place of the declaration's values.
 - **Fail.** The session stays on its version and shows `pending agent …
 (probe failed: <check>)`, and the failed check is recorded.
+  - **Unavailable (amended in LU-M5, 2026-11-08).** A host that cannot run the
+    scenario (it has no scenario driver) shows `pending agent …
+(probe unavailable)`. That is neither a pass nor a failure of the new
+    version: the session stays on its version, and the answer is not cached,
+    so a host that gains a driver probes again. The `--version` check always
+    runs for real, in a scratch home with the environment dropped and a
+    timeout; a build that fails it fails the probe whether or not a driver
+    exists.
 - **Recoveries**, which must start some executable, use the current one only
   if it passed the probe, else the recorded one. If the current one failed
   and the recorded one was removed (§ When an old version may be
   collected), the recovery stops at
   `recovery_blocked(no_admissible_executable)` and shows why;
   `ah upgrade <agent> --now --no-probe` moves it to the current one.
-- **Cost.** A result is cached per executable identity, so one probe serves
-  every session on the host.
+- **Cost.** A result is cached per executable identity (the canonical
+  file's size, modification time, device and inode), so one probe serves every
+  session on the host, and the cache is a 0600 file in the host's state so it
+  survives a restart. A file that cannot be read is an empty cache.
 - **Overrides.** `ah upgrade <agent> --now` does not skip the probe; `--no-probe`
   does, for an operator who accepts the risk.
 
