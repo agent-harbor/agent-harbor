@@ -53,7 +53,14 @@ Karadjov: these benches run on m1-mini under its everyday load) the
 threshold must be guard.EverydayThreshold's instead: every run still records
 the conductor host's load and memory pressure before and after (on m1-mini)
 and its feed lag, but no limit applies to them; only a run that failed
-outright, or failed a talker-side condition, may not count. The export must
+outright, or failed a talker-side condition, may not count. Since Q2
+(decided 2026-11-07 by Zahary Karadjov) gpu-server-002's load is recorded
+per run without a limit as well, and the markdown has a "Load per run"
+table with both hosts' load for every accepted run; an export taken under
+the superseded 2026-11-04 rule (guard.SUPERSEDED_THRESHOLDS, the talker
+host's limit kept) is accepted as recorded, its accepted runs re-checked
+against the current rule, and a NOTE line counts the attempts that rule set
+aside only for the talker host's load (the plan's item (f), Q6: open). The export must
 say it is m1-mini's, the markdown must carry guard.EVERYDAY_LABEL (everyday-use
 figures, not comparable in absolute terms with the m4 VMP-M2 baseline), and
 a --baseline must itself be an m1-mini export. Without the option (m4, the
@@ -133,8 +140,11 @@ def check_runs(doc: dict, repeat: int, excluded: set[str] | None = None, host_mo
     problems = []
     if doc.get("schema") != bench.RESULTS_SCHEMA:
         problems.append(f"schema {doc.get('schema')!r}, expected {bench.RESULTS_SCHEMA!r}")
+    # The runs are re-checked against the mode's current threshold. An m1-mini
+    # export may record the superseded 2026-11-04 rule instead (guard.SUPERSEDED_THRESHOLDS:
+    # gpu-server-002's limit kept), which is stricter, so its accepted runs are accepted now too.
     threshold = guard.threshold_for(host_mode)
-    if doc.get("threshold") != threshold.as_dict():
+    if not guard.recorded_threshold(doc.get("threshold"), host_mode)[0]:
         problems.append(f"threshold {doc.get('threshold')} is not guard.{type(threshold).__name__}() "
                         f"{threshold.as_dict()} (--host-mode {host_mode})")
     if doc.get("host_mode", "m4") != host_mode:
@@ -243,6 +253,19 @@ def check_markdown(doc: dict, md: Path, readme: Path, excluded: set[str] | None 
             problems.append(f"{md.name}: no {needle!r}")
     # Table cells are matched with any padding: prettier aligns the columns.
     first_cells = {ln.split("|")[1].strip() for ln in text.splitlines() if ln.startswith("|") and ln.count("|") > 2}
+    if host_mode == "m1-mini" and doc.get("threshold") == guard.EverydayThreshold().as_dict():
+        # Q2 (decided 2026-11-07 by Zahary Karadjov): gpu-server-002's 1-minute load is recorded
+        # per run beside m1-mini's (bench.export's "Load per run"). An export taken under the
+        # superseded rule was written before that table existed; its JSON has the same values.
+        if bench.PER_RUN_LOAD_HEADING not in text:
+            problems.append(f"{md.name}: no {bench.PER_RUN_LOAD_HEADING!r} (gpu-server-002's load per run "
+                            "beside m1-mini's)")
+        else:
+            section = text.split(bench.PER_RUN_LOAD_HEADING, 1)[1].split("\n## ", 1)[0]
+            cells = {ln.split("|")[1].strip() for ln in section.splitlines() if ln.startswith("|") and ln.count("|") > 2}
+            for r in doc.get("runs") or []:
+                if r.get("name") not in cells:
+                    problems.append(f"{md.name}: no per-run load row for {r.get('name')}")
     for key in (doc.get("breakdown") or {}):
         if key not in first_cells:
             problems.append(f"{md.name}: no breakdown row for {key}")
@@ -282,6 +305,22 @@ def exclusions(doc: dict, allow: bool) -> tuple[set[str], list[str]]:
     if not (rec.get("why") or "").strip():
         problems.append("the export leaves cases out without recording why")
     return cases, problems
+
+
+def rule_notes(doc: dict, host_mode: str) -> list[str]:
+    """What the export's rule means under the current one (printed, not
+    problems): the superseded rule it was taken under, and how many of its
+    rejected attempts were set aside only for the talker host's load, which
+    the current m1-mini rule would have counted (the plan's item (f), Q6,
+    which is the operator's to decide)."""
+    ok, note = guard.recorded_threshold(doc.get("threshold"), host_mode)
+    if not ok or note is None:
+        return []
+    rejected = doc.get("rejected") or []
+    load_only = [r for r in rejected if guard.only_talker_host_load((r.get("bench") or r).get("rejected"))]
+    return [note, f"{len(load_only)} of its {len(rejected)} rejected attempts were set aside only for the talker "
+                  "host's load, which the current rule records without a limit; they were run again, and whether "
+                  "they should have counted is open (the plan's item (f), Q6)"]
 
 
 def check(path: Path, repeat: int, readme: Path, comparison: bool = False, host_mode: str = "m4") -> list[str]:
@@ -377,6 +416,10 @@ def main(argv=None) -> int:
             problems.append(f"{args.talker_readme.name}: does not link {args.results.with_suffix('.md').name}")
     if rows:
         print_comparison(rows)
+    for path in [args.results] + ([args.baseline] if args.baseline is not None else []):
+        doc, _ = load(path)
+        for note in rule_notes(doc or {}, args.host_mode):
+            print(f"NOTE {path.name}: {note}")
     for p in problems:
         print(f"FAIL {p}")
     if problems:
