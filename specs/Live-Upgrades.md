@@ -480,6 +480,39 @@ when it is not in the middle of an interaction of its own (a dialog, a
 selection, a pending chord); otherwise it waits for that to end. It needs no
 agent checkpoint: the runner keeps the agent running throughout.
 
+_Amended in LU-M4:_
+
+- A viewer knows its own build by `AH_RUNTIME_ROOT`, which every installed
+  launcher exports (`nix/lib/agent-harbor-wrapper.nix`), and compares it with
+  the current build's runtime root about once a second. A viewer without it
+  was started from a build tree (`target/debug/ah`), not an installed build,
+  and never upgrades: a developer's viewer must not jump to the installed
+  build because the host's environment names an activation store. A known
+  limitation: the wrapper keeps an inherited `AH_RUNTIME_ROOT`, so a build-tree
+  viewer started inside a session of an installed build takes that build's root
+  for its own.
+- The stable launcher, where no activation store names the current build, is
+  the first `ah` on `PATH` whose directory is reached through a link (as
+  `~/.nix-profile/bin` is), resolved to the runtime root it lies in; a fixed
+  directory, such as the store path a launcher prepends for itself, pins one
+  build and is passed over. A current pointer that exists but cannot be read
+  upgrades nothing.
+- Only a viewer that follows the runner's own session socket (the local
+  route, which every `ah <agent>` launch and every attach on the runner's
+  host takes) upgrades in place. A viewer that reaches its session through a
+  daemon or a server would have to resolve the route again in the new build,
+  and does not upgrade yet.
+- A build whose upgrade failed (§ Failure) is not tried again by that viewer;
+  the next current build is.
+- Not yet: `ViewerUpgradeRequested` (viewers have no daemon control
+  connection, and its sender is `ah upgrade apply`, LU-M7) and the wait while
+  the session reports `RunnerReplacing` (the message arrives with LU-M6).
+  Until then a check that overlaps an agent upgrade can fail, and that viewer
+  keeps its build until the next current build.
+- `--check-viewer` answers `ready` only for a live session: its screen, or
+  the backlog floor that precedes it. A session that answers with its exit
+  status has ended, and the check fails.
+
 ### Restart in place
 
 The viewer never asks the multiplexer to move it. It restarts **in its own
@@ -495,6 +528,13 @@ process slot**:
    own: `viewer-restart-<pid>.json` in the session's run directory (one per
    viewer, since a session may have several), written 0600 and removed by
    the viewer that resumes from it.
+   _Amended in LU-M4:_ the attach viewer keeps no scroll position and no
+   follower cursor of its own (it repaints from the runner's screen
+   snapshot, which replaces both), so the state is the session id, the
+   session socket it follows, its mode (read-only or not), its `--backlog`,
+   and the `--launched` duty with the exit-status duty. The file carries a
+   layout version; a build that does not read that version fails the check
+   below, so it is never `execve`d.
    The PID, the controlling terminal and the pane are unchanged, so tmux,
    zellij, screen, WezTerm, kitty and the native multiplexer see nothing, and
    the layout cannot rearrange.
@@ -519,6 +559,35 @@ backend, and the respawn is the crash path, because `execve` keeps the
 process, the terminal and the pane, and is the faster and smoother of the
 two. The pane is found by the marker the launch sets (§ What the foreground
 viewer still owes).
+
+_Amended in LU-M4:_ how a crashed viewer is found and reopened.
+
+- Only a viewer that is its pane's own process is reopened in place (on
+  tmux, `#{pane_pid}` is the viewer's pid, as for the viewer of an
+  `ah <agent>` started by `ai --ah-lite` or a placement): respawning the
+  pane of a viewer started from an interactive shell would end the shell.
+  Such a viewer reopens with `ah session attach --running`, as on a backend
+  without a respawn.
+- The pane is armed by the viewer itself rather than found by the marker:
+  when it starts, it writes a respawn spec (its launcher, arguments and
+  environment without the session's variables, and the session socket) to a
+  private file in the session's run directory. On tmux it also keeps the
+  pane when its process dies (`remain-on-exit on`, set on the pane only when
+  the pane would otherwise close, recorded in `@ah_viewer_remain`) and sets a
+  pane `pane-died` hook running `ah session viewer-exited`, which calls
+  `respawn_pane`. The native multiplexer has no hook a process can set: the
+  pane's owner names the spec's path to the viewer in
+  `AH_VIEWER_RESPAWN_SPEC` and gives the pane an exit policy that makes the
+  same decision. No production path places a viewer in a native pane yet, so
+  that wiring arrives with the first one.
+- A viewer that ends cleanly (detached, or its session ended) disarms the
+  pane first, so the pane ends as it would have unarmed. Any other end,
+  an error exit included, is a crash. A crashed viewer is reopened when its
+  session's socket is still served, at most 3 times within 60 s; after that
+  the dead pane stays with what the viewer printed.
+- Until zellij, screen, WezTerm and kitty record their primitive, a crashed
+  viewer on them is not reopened automatically; `ah session attach
+--running` reopens it in a new window.
 
 ### Several viewers
 
@@ -563,6 +632,22 @@ session for the same reasons, whichever build it is. The one list is
 to an auto-spawned daemon, to every activation hand-over (so the rollback to
 the previous daemon starts outside the session too) and to the activation's
 `--version` probe of the build it hands over to.
+
+_Amended in LU-M4:_ a viewer moving to the current build cannot tell an
+older build from a newer one (an activation that rolls back moves the
+current pointer back), so it runs the new build, and its `--check-viewer`,
+without these variables whatever the direction, as its launcher would start
+it (the build's own `AH_RUNTIME_ROOT` and `AH_BIN`). A viewer needs none of
+them: it reaches its session through the socket its restart state names.
+Withholding the variables is not enough inside a session: the command-trace
+shim preloaded into the viewer hooks libc's `execve` and `posix_spawn` and
+puts itself back into every child's environment (stackable-hooks
+auto-propagation). So on Linux the viewer starts the new build, its check
+and a crashed viewer's respawn with the `execve` system call itself, which
+the shim cannot hook. The daemon spawn and the activation hand-overs above
+still go through libc, so the same propagation reaches them from inside a
+session (issue
+`2026-11-08-the-command-trace-shim-follows-a-process-started-without-the-session-environment`).
 
 ### Legacy panes
 

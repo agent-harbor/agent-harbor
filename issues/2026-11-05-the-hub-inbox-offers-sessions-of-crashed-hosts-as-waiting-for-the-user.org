@@ -70,6 +70,21 @@
   will ever update them. Either the hub expires direct-session records with
   no daemon after a limit, or an operator clears them.
 
+* 2026-11-08: the ghost-session fix gives the inbox no stop cause
+
+  30a3c15b1 (fix(daemon): stop each stale session at startup unless its
+  own runner lives) stops the sessions a crashed predecessor left by
+  writing a plain =stopped= status (=crates/ah-server/src/recorder.rs=,
+  the startup reconciliation): the same status an agent's turn end
+  writes. It moves a session left =running= to =stopped=, but the hub
+  still cannot tell a lost session from one waiting for its user. A
+  session that had parked before its host crashed stays a candidate, and
+  filtering out =stopped= would drop every legitimate turn-end wait
+  (inbox-on-stop). The inbox side still needs the end cause described
+  above: =endedBy: lost=, set by that startup stop, and by the hub for a
+  daemon unreachable past a limit (FOBS-AREQ10). The status line above is
+  unchanged.
+
 * Also observed
 
   The "question" items do not carry a question: their text is the agent's
