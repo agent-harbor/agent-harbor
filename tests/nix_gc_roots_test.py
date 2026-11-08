@@ -172,6 +172,23 @@ def is_valid(path):
     return subprocess.run([NIX_STORE, "--check-validity", path], capture_output=True, check=False).returncode == 0
 
 
+def sandbox_parent():
+    """Where a sandbox may live: a path the Nix *daemon* can resolve.
+
+    A sandbox holds the out-links whose indirect roots the daemon reads, so it
+    cannot live in TMPDIR. Under `nix develop` TMPDIR is /tmp/nix-shell.XXXXXX,
+    and every self-hosted runner here is a systemd service with PrivateTmp=yes
+    whose /tmp the daemon cannot see. A root it cannot resolve is ignored without
+    a word, so a rooted path stays collectable and the two cases that exercise
+    the real mechanism fail with "the caller's root did not hold" -- which is
+    what they did, from /tmp/nix-shell.dXqXIA, in `lint` job 128815734438.
+    `target/` is a real path on the host and is gitignored.
+    """
+    parent = ROOT / "target"
+    parent.mkdir(parents=True, exist_ok=True)
+    return parent
+
+
 def unrooted_path_is_deleted_rooted_path_is_kept(sandbox):
     """The mechanism itself, on the real helper and the real `nix build`."""
     sandbox.fixture("mechanism", "bin/tool")
@@ -238,15 +255,30 @@ def roots_live_where_the_daemon_can_resolve_them(sandbox):
     path; run outside it, the same delete was refused. So the roots belong under the
     tree, never in TMPDIR.
     """
+    sandbox.fixture("mechanism", "bin/tool")
     record = sandbox.base / "roots-dir"
+    reported = sandbox.base / "daemon-roots"
     script = f"""
 set -euo pipefail
 source {sandbox.tree}/scripts/lib/nix-gc-roots.sh
 ah_nix_gc_roots_begin
 [[ -d "$AH_NIX_GC_ROOTS_DIR" ]]
 printf '%s' "$AH_NIX_GC_ROOTS_DIR" >"$AH_TEST_ROOTS_RECORD"
+added="$("$AH_TEST_NIX_STORE" --add {sandbox.fixtures}/mechanism)"
+built="$(ah_nix_build_rooted fixture "$added")"
+echo "$built" >>"$AH_TEST_RECORD"
+# The daemon resolves indirect roots, so ask it: an out-link it cannot see
+# yields nothing here, which is the whole failure this case exists to catch.
+"$AH_TEST_NIX_STORE" --query --roots "$built" >"$AH_TEST_DAEMON_ROOTS"
 """
-    sandbox.run(["bash", "-c", script], AH_TEST_ROOTS_RECORD=str(record))
+    sandbox.run(["bash", "-c", script], AH_TEST_ROOTS_RECORD=str(record),
+                AH_TEST_DAEMON_ROOTS=str(reported))
+    daemon_roots = reported.read_text().strip()
+    assert daemon_roots, (
+        "the daemon reported no root for the path the helper had just rooted, so the "
+        "out-link is at a path it cannot resolve (a private /tmp): see the note in "
+        "scripts/lib/nix-gc-roots.sh"
+    )
     roots = Path(record.read_text())
     assert roots.parent == sandbox.tree / "target", f"roots went to {roots}, not <tree>/target"
     assert sandbox.tmp not in roots.parents, f"roots went to TMPDIR ({sandbox.tmp}): {roots}"
@@ -377,7 +409,8 @@ def main():
                  roots_live_where_the_daemon_can_resolve_them, electron_stager_survives_collection,
                  macos_recipes_survive_collection, macos_recipes_fail_when_the_build_fails,
                  release_sources_have_no_unrooted_build):
-        with tempfile.TemporaryDirectory(prefix="ah-nix-gc-roots-test-") as temporary:
+        with tempfile.TemporaryDirectory(prefix="ah-nix-gc-roots-test-",
+                                         dir=sandbox_parent()) as temporary:
             sandbox = Sandbox(temporary)
             try:
                 case(sandbox)
