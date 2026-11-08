@@ -7831,6 +7831,51 @@ fn emit_state_feed_events(
     }
 }
 
+/// Records and sends what the native-TUI question pipe emitted, in order, and
+/// applies each event's activity signals ([`signals_for_pipe_event`]: a
+/// question keeps the turn open, a resume closes the question and reopens the
+/// turn) to the session's record and state feed (the native recorder; NI-M3).
+///
+/// Both of the pipe's settle paths, the debounced one and the safety tick, go
+/// through here, so a question parks the session's published state whichever
+/// path recognized it. The events are recorded as well as sent: a live
+/// session's detail view replays the recorder's own recording, and a park only
+/// the daemon's copy held read as no park there.
+fn emit_question_pipe_events(
+    session: &RecordingSession,
+    agent_event_idx: &mut u32,
+    sink: &mut impl SessionEventSink,
+    state_feed: Option<&mut SessionStateFeed>,
+    activity: &mut ah_agent_activity::ActivityTracker,
+    emitted: Vec<SessionEvent>,
+) {
+    let mut state_feed = state_feed;
+    for event in emitted {
+        debug!(?event, "native-TUI question pipe emitting lifecycle event");
+        let signals = signals_for_pipe_event(&event, activity);
+        if let Err(error) =
+            write_session_event_record(session, &event, *agent_event_idx, EVENT_TAG_AGENT_MESSAGE)
+        {
+            warn!(%error, "Failed to record a native-TUI question event");
+        }
+        *agent_event_idx = agent_event_idx.saturating_add(1);
+        sink.deliver(event);
+        if !signals.is_empty() {
+            match state_feed.as_deref_mut() {
+                Some(feed) => {
+                    let published = feed.step(activity, |_, _| signals);
+                    emit_state_feed_events(session, agent_event_idx, sink, published);
+                }
+                None => {
+                    for signal in signals {
+                        activity.apply(signal);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Build the byte payload to forward pasted text to an agent's PTY.
 ///
 /// If the agent has enabled bracketed paste mode (`ESC[?2004h`), the text is
@@ -10516,7 +10561,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 },
                 command = hook_rx.recv() => match command {
                     Some(ah_recorder::ipc::IpcCommand::Activity { awaiting_input, response_tx }) => {
-                        let now = chrono::Utc::now().timestamp_millis() as u64;
+                        let now = session_state_clock_ms();
                         let events = if awaiting_input && hook_state_feed.is_some() {
                             // The state feed parks once the turn end has held
                             // for the quiet period, and not while
@@ -10909,7 +10954,19 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // the inner agent's tool calls back to the daemon — those happen
     // inside the `--no-record` child — but at minimum the terminal
     // status should be truthful.
+    //
+    // NI-M3: the agent's exit ends every task of its process (rule T6,
+    // specs/Session-Activity-States.md), so the last state published is
+    // `ended` with nothing running, before the terminal status. The
+    // recording's feed closed with the recorder, so like the status it goes
+    // to the daemon only.
+    let exit_state = apply_to_state_feed(state_feed.as_deref(), &activity, |_, _| {
+        vec![ah_agent_activity::Signal::AgentExited]
+    });
     if let Some(forwarder) = &event_forwarder {
+        for event in exit_state {
+            forwarder.send(event, "exit activity state").await;
+        }
         let event = SessionEvent::status(
             terminal_status_for_exit_success(result.exit_status.success()),
             chrono::Utc::now().timestamp_millis() as u64,
@@ -14641,22 +14698,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             } => {
                 question_settle_pending = false;
                 if let Some(pipe) = question_pipe.as_mut() {
-                    for event in pipe.on_settled() {
-                        debug!(?event, "native-TUI question pipe emitting lifecycle event");
-                        let signal = signal_for_pipe_event(&event);
-                        if let Err(e) = send_sse_event(&mut daemon_client, event).await {
-                            warn!("Failed to send native-TUI question event: {}", e);
-                        }
-                        if let Some(signal) = signal {
-                            match state_feed.as_mut() {
-                                Some(feed) => {
-                                    let emitted = feed.step(&mut activity, |_, _| vec![signal]);
-                                    emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
-                                }
-                                None => activity.apply(signal),
-                            }
-                        }
-                    }
+                    let emitted = pipe.on_settled();
+                    emit_question_pipe_events(&session, &mut agent_event_idx, &mut daemon_client, state_feed.as_mut(), &mut activity, emitted);
                 }
             }
             // Native-TUI question pipe SAFETY TICK (see `question_safety_tick`
@@ -14665,12 +14708,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             // burst after the rolling buffer capped) is still recognized + answered.
             _ = question_safety_tick.tick(), if question_pipe.is_some() => {
                 if let Some(pipe) = question_pipe.as_mut() {
-                    for event in pipe.on_settled() {
-                        debug!(?event, "native-TUI question pipe (safety tick) emitting lifecycle event");
-                        if let Err(e) = send_sse_event(&mut daemon_client, event).await {
-                            warn!("Failed to send native-TUI question event: {}", e);
-                        }
-                    }
+                    let emitted = pipe.on_settled();
+                    emit_question_pipe_events(&session, &mut agent_event_idx, &mut daemon_client, state_feed.as_mut(), &mut activity, emitted);
                 }
             }
             // Authoritative question content from the proxy's upfront tool-call
@@ -14717,6 +14756,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         if let Some(sock) = session_socket_broadcast.as_ref() {
                             let msg = TaskManagerMessage::PtyExit(exit_code);
                             sock.broadcast(&msg);
+                        }
+
+                        // NI-M3: the agent's exit ends every task of its
+                        // process (rule T6, specs/Session-Activity-States.md),
+                        // so the last state published is `ended` with nothing
+                        // running, before the terminal status.
+                        if let Some(feed) = state_feed.as_mut() {
+                            let emitted = feed.step(&mut activity, |_, _| vec![ah_agent_activity::Signal::AgentExited]);
+                            emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
                         }
 
                         // Send exit status event if SSE streaming is enabled
@@ -15322,7 +15370,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                         )));
                     }
                     Some(ah_recorder::ipc::IpcCommand::Activity { awaiting_input, response_tx }) => {
-                        let now = chrono::Utc::now().timestamp_millis() as u64;
+                        let now = session_state_clock_ms();
                         let events = if awaiting_input && state_feed.is_some() {
                             // The state feed parks once the turn end has held
                             // for the quiet period, and not while
@@ -20477,6 +20525,28 @@ struct SessionStateFeed {
     last_tick_ms: u64,
 }
 
+/// Names a file holding how many milliseconds the session-state clock runs
+/// ahead of the wall clock. Test-only, like `_AH_TEST_HOME`: the session-state
+/// scenarios advance time by minutes or hours between steps (`advance:`,
+/// specs/Scenario-Format.md § Session-state scenarios), and the end-to-end
+/// play under the real recorder moves this offset instead of waiting
+/// (crates/ah-cli/tests/session_state_scenarios_e2e.rs). Unset, the clock is
+/// the wall clock.
+const TEST_STATE_CLOCK_OFFSET_ENV: &str = "_AH_TEST_STATE_CLOCK_OFFSET_FILE";
+
+/// The clock of the session's activity state, in epoch milliseconds: the
+/// turn-end park's time, the ticks that expire deadlines and the time of
+/// what the state feed emits. The wall clock, plus the test offset of
+/// [`TEST_STATE_CLOCK_OFFSET_ENV`] when one is set.
+fn session_state_clock_ms() -> u64 {
+    let wall = chrono::Utc::now().timestamp_millis().max(0) as u64;
+    let offset = std::env::var_os(TEST_STATE_CLOCK_OFFSET_ENV)
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| text.trim().parse::<u64>().ok())
+        .unwrap_or(0);
+    wall.saturating_add(offset)
+}
+
 /// How often the clock reaches the tracker, to expire deadlines (T3, T7, T8,
 /// T9) and to end a turn end's quiet period.
 const SESSION_STATE_TICK_MS: u64 = 1_000;
@@ -20581,7 +20651,7 @@ impl SessionStateFeed {
         tracker: &mut ah_agent_activity::ActivityTracker,
         signals: impl FnOnce(&mut Self, u64) -> Vec<ah_agent_activity::Signal>,
     ) -> Vec<SessionEvent> {
-        let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+        let now_ms = session_state_clock_ms();
         for signal in signals(self, now_ms) {
             tracker.apply(signal);
         }
@@ -20643,20 +20713,51 @@ async fn apply_activity_and_forward(
     }
 }
 
-/// The activity signal a native question pipe event means for the session's
-/// record (LU-M5): a question the agent is blocked on keeps its turn open, and a
-/// resume means the turn runs again.
-fn signal_for_pipe_event(event: &SessionEvent) -> Option<ah_agent_activity::Signal> {
+/// The activity signals a native question pipe event means for the session's
+/// record (LU-M5): a question the agent is blocked on keeps its turn open and
+/// shows on the screen, and a resume closes the question.
+///
+/// The pipe resumes once the question has left the screen (NI-M3), so the
+/// resume puts the record's screen back to what it showed before the question
+/// ([`ah_agent_activity::ActivityTracker::ui_before_question`]). In the
+/// native recorder that is `Ui::Unknown`, since nothing else reads the screen
+/// into the record, and a checkpoint keeps erring toward waiting (OD-19).
+/// Without it the record kept `Ui::Question` and the published state stayed
+/// `waiting_on_operator` after the operator answered.
+///
+/// The resume reopens the turn only if no turn end arrived since the
+/// question: the operator's answer can let the agent finish its turn (the
+/// `Stop` hook) before the pipe's settle or safety tick notices that the
+/// question left the screen, and restarting that ended turn would leave the
+/// session `working` until its next turn.
+fn signals_for_pipe_event(
+    event: &SessionEvent,
+    activity: &ah_agent_activity::ActivityTracker,
+) -> Vec<ah_agent_activity::Signal> {
     match event {
         SessionEvent::SessionAwaitingInputKind(kind)
             if kind.kind == ah_rest_api_contract::AwaitingInputKind::QuestionPending =>
         {
-            Some(ah_agent_activity::Signal::Parked(
+            vec![ah_agent_activity::Signal::Parked(
                 ah_agent_activity::ParkKind::QuestionPending,
-            ))
+            )]
         }
-        SessionEvent::SessionResumed(_) => Some(ah_agent_activity::Signal::TurnStarted),
-        _ => None,
+        SessionEvent::SessionResumed(_) => {
+            let mut signals = Vec::new();
+            if activity.record().ui == ah_agent_activity::Ui::Question {
+                signals.push(ah_agent_activity::Signal::Screen(
+                    activity
+                        .ui_before_question()
+                        .cloned()
+                        .unwrap_or(ah_agent_activity::Ui::Unknown),
+                ));
+            }
+            if activity.record().turn != ah_agent_activity::Turn::Ended {
+                signals.push(ah_agent_activity::Signal::TurnStarted);
+            }
+            signals
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -20681,14 +20782,96 @@ mod activity_wiring_tests {
             ah_rest_api_contract::AwaitingInputKind::QuestionPending,
             1_000,
         );
-        let signal = signal_for_pipe_event(&park[1]).expect("a question park is a signal");
-        activity.apply(signal);
+        for signal in signals_for_pipe_event(&park[1], &activity) {
+            activity.apply(signal);
+        }
         assert!(!ah_agent_activity::is_safe_checkpoint(activity.record()));
 
         let resumed =
             SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, 2_000);
-        activity.apply(signal_for_pipe_event(&resumed).expect("a resume is a signal"));
+        let signals = signals_for_pipe_event(&resumed, &activity);
+        assert!(!signals.is_empty(), "a resume is a signal");
+        for signal in signals {
+            activity.apply(signal);
+        }
         assert_eq!(activity.record().turn, ah_agent_activity::Turn::Running);
+        assert_eq!(
+            activity.record().ui,
+            ah_agent_activity::Ui::IdlePrompt,
+            "the screen the question was drawn over"
+        );
+    }
+
+    /// NI-M3: the pipe resumes a question once it has left the screen, so the
+    /// resume closes the question in the record as well as reopening the turn.
+    /// Otherwise the published state stays `waiting_on_operator`
+    /// (`native-question`) after the operator answered, and the session's
+    /// view keeps that state although the park was released. The screen goes
+    /// back to what the record held before the question: here nothing was
+    /// observed (`Ui::Unknown`, as the native recorder holds it), so a
+    /// checkpoint still errs toward waiting (OD-19), as for a session that
+    /// never asked.
+    #[test]
+    fn a_question_resume_leaves_waiting_on_operator() {
+        let mut activity =
+            ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::all());
+        activity.apply(ah_agent_activity::Signal::TurnStarted);
+        let park = SessionEvent::awaiting_input_pair(
+            "native-question:1",
+            ah_rest_api_contract::AwaitingInputKind::QuestionPending,
+            1_000,
+        );
+        for signal in signals_for_pipe_event(&park[1], &activity) {
+            activity.apply(signal);
+        }
+        assert_eq!(
+            ah_agent_activity::session_state(&activity),
+            ah_agent_activity::SessionState::WaitingOnOperator
+        );
+        let resumed =
+            SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, 2_000);
+        for signal in signals_for_pipe_event(&resumed, &activity) {
+            activity.apply(signal);
+        }
+        assert_eq!(activity.record().ui, ah_agent_activity::Ui::Unknown);
+        assert_eq!(
+            ah_agent_activity::session_state(&activity),
+            ah_agent_activity::SessionState::Working
+        );
+    }
+
+    /// NI-M3: the operator answers and the turn ends (the `Stop` hook) before
+    /// the pipe notices that the question left the screen. The pipe's resume
+    /// then closes the question but does not restart the turn the `Stop`
+    /// ended, or the session would read `working` until its next turn.
+    #[test]
+    fn a_question_resume_after_the_turn_ended_does_not_restart_it() {
+        let mut activity =
+            ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::all());
+        activity.apply(ah_agent_activity::Signal::TurnStarted);
+        let park = SessionEvent::awaiting_input_pair(
+            "native-question:1",
+            ah_rest_api_contract::AwaitingInputKind::QuestionPending,
+            1_000,
+        );
+        for signal in signals_for_pipe_event(&park[1], &activity) {
+            activity.apply(signal);
+        }
+        activity.apply(ah_agent_activity::Signal::ParkedAt {
+            kind: ah_agent_activity::ParkKind::TurnEnded,
+            at_ms: 3_000,
+        });
+        let resumed =
+            SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, 4_000);
+        for signal in signals_for_pipe_event(&resumed, &activity) {
+            activity.apply(signal);
+        }
+        assert_eq!(activity.record().turn, ah_agent_activity::Turn::Ended);
+        assert_ne!(activity.record().ui, ah_agent_activity::Ui::Question);
+        assert_eq!(
+            ah_agent_activity::session_state(&activity),
+            ah_agent_activity::SessionState::WaitingOnOperator
+        );
     }
 
     /// Events the pipe emits that do not change the turn (the legacy park, the
@@ -20696,7 +20879,9 @@ mod activity_wiring_tests {
     #[test]
     fn other_pipe_events_send_no_signal() {
         let legacy = SessionEvent::session_awaiting_input("native-question:1", 1_000);
-        assert!(signal_for_pipe_event(&legacy).is_none());
+        let activity =
+            ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::all());
+        assert!(signals_for_pipe_event(&legacy, &activity).is_empty());
     }
 
     /// LU-M5: the runner publishes the checkpoint as a
