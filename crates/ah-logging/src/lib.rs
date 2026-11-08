@@ -573,6 +573,21 @@ pub fn init_to_file_with_config(
     log_path: &std::path::Path,
     config: FileLoggingConfig,
 ) -> anyhow::Result<LoggingGuard> {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(default_env_filter_directive(default_level, component)));
+    init_to_file_with_filter(filter, format, log_path, config)
+}
+
+/// [`init_to_file_with_config`] for a process that builds its own filter
+/// (`llm-api-proxy`, whose default directives and credential-bearing target
+/// caps are its own): the same bounded, private, redacted file writer, and the
+/// same guard to keep alive.
+pub fn init_to_file_with_filter(
+    filter: EnvFilter,
+    format: LogFormat,
+    log_path: &std::path::Path,
+    config: FileLoggingConfig,
+) -> anyhow::Result<LoggingGuard> {
     let writer = file_logging::SecureFileWriter::new(log_path, config, format)?;
     let (nonblocking, worker) = tracing_appender::non_blocking::NonBlockingBuilder::default()
         .buffered_lines_limit(8_192)
@@ -581,7 +596,7 @@ pub fn init_to_file_with_config(
         .finish(writer);
     let dropped_lines = nonblocking.error_counter();
 
-    init_with_writer(component, default_level, format, nonblocking)?;
+    init_with_filter_and_writer(filter, format, nonblocking)?;
 
     // Store the path only after all fallible initialization has succeeded.
     let canonical_path = if log_path.is_absolute() {
@@ -641,6 +656,17 @@ where
 {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new(default_env_filter_directive(default_level, component)));
+    init_with_filter_and_writer(filter, format, writer)
+}
+
+fn init_with_filter_and_writer<W>(
+    filter: EnvFilter,
+    format: LogFormat,
+    writer: W,
+) -> anyhow::Result<()>
+where
+    W: for<'writer> tracing_subscriber::fmt::MakeWriter<'writer> + Send + Sync + 'static,
+{
     // Every record is scrubbed of credentials on its way to the writer
     // (specs/Fleet-Observability.md FOBS-AREQ4), so error text another
     // process sent cannot leak a token whichever call site logs it.

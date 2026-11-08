@@ -56,6 +56,11 @@
 //!   `--no-viewer` the recorder mirrors the agent's output to the pane, and
 //!   a stand-in's leave from the alternate screen redraws the main screen
 //!   there (HL19), so its sign-in interstitial is not left on the pane.
+//! * `capture_wrapper_logs_reach_the_log_file_not_the_agents_terminal`: the
+//!   capture wrapper, which shares the agent's terminal, logs to a file, and
+//!   notification clients that disconnect leave nothing on the pane and no
+//!   `ERROR` in the log (`specs/LLM-Request-Capture.md` § "The wrapper's own
+//!   log").
 //! * `recorder_mirrors_the_agents_cursor`: the pane's cursor is the agent's
 //!   (position, visibility, shape), the command palette owns it while open,
 //!   and text after a wide character stays in the agent's columns
@@ -920,6 +925,249 @@ fn headless_mirror_leaves_no_alternate_screen_banner_in_the_pane() {
     );
     // End the stand-in, so the recorder ends on its own.
     std::fs::write(&done, "").expect("signal the stand-in");
+    tmux.wait_for(&mut log, "the launch ends", |screen| {
+        screen.contains("AH-EXITED")
+    });
+}
+
+/// A stand-in agent that reports its parent (the capture wrapper, which starts
+/// it) and where the wrapper's notification socket is
+/// (`$AH_NOTIFICATION_SOCKET`, which the recorder hands to the agent and the
+/// wrapper binds), then waits until `$LOG_LEAK_DONE` appears. It answers the
+/// launcher's `--version` probe at once.
+const SOCKET_REPORTING_AGENT: &str = r#"#!/usr/bin/env bash
+if [ "${1:-}" = "--version" ]; then echo "2.0.0 (Claude Code)"; exit 0; fi
+printf '%s' "$PPID" > "$LOG_LEAK_SOCKET.parent"
+printf '%s' "${AH_NOTIFICATION_SOCKET:-}" > "$LOG_LEAK_SOCKET.tmp"
+mv "$LOG_LEAK_SOCKET.tmp" "$LOG_LEAK_SOCKET"
+echo "LOG-LEAK AGENT READY"
+while [ ! -e "$LOG_LEAK_DONE" ]; do sleep 0.1; done
+echo "LOG-LEAK AGENT DONE"
+"#;
+
+/// Every `*.log` file under `dir`, with its contents.
+fn log_files_under(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "log") {
+                found.push((
+                    path.clone(),
+                    String::from_utf8_lossy(&std::fs::read(&path).unwrap_or_default()).into_owned(),
+                ));
+            }
+        }
+    }
+    found
+}
+
+/// The capture wrapper (`llm-api-proxy raw-tls-mitm-launch
+/// --inherit-child-stdio`) runs in the agent's terminal, between `ah agent
+/// start` and the agent, so its own log must go to the log file and never to
+/// that terminal, where the agent's TUI is drawn (`specs/LLM-Request-Capture.md`
+/// § "The wrapper's own log"). A fleet `ai --ah-lite` Claude Code session
+/// showed `ERROR llm_api_proxy::notification_socket: Error handling
+/// notification client: Broken pipe (os error 32)` twice on top of Claude
+/// Code's prompt: a notification client had disconnected, the wrapper logged
+/// it as an error, and its log went to its stdout, the agent's PTY.
+///
+/// Only `ERROR` records showed because the recorder runs its child with
+/// `RUST_LOG=error` (`ah_recorder::pty::apply_recorded_child_logging_defaults`),
+/// which the wrapper inherits.
+///
+/// The launch is the `--ah-lite` composition in a private tmux pane. Notification
+/// clients connect to the wrapper's socket and close at once, so the wrapper's
+/// greeting goes to a closed peer (`EPIPE`). The wrapper, whose stdout is the
+/// agent's terminal, logs to a file under the test's own data directory;
+/// nothing of its log is on the pane, and no log file has the disconnect as an
+/// `ERROR` (at the recorder's `RUST_LOG=error` the `DEBUG` record is filtered
+/// out; with no `RUST_LOG` it must be in the file).
+///
+/// Stand-in, and why: the agent only has to report the socket's path and stay
+/// running; the wrapper, the recorder and `ah agent start` are the real ones.
+#[test]
+fn capture_wrapper_logs_reach_the_log_file_not_the_agents_terminal() {
+    let name = "capture_wrapper_logs_reach_the_log_file_not_the_agents_terminal";
+    if !tmux_available() {
+        eprintln!("SKIP {name}: tmux is not installed");
+        return;
+    }
+    if ah_test_paths::find_executable("llm-api-proxy").is_none() || command_trace_shim().is_none() {
+        eprintln!("SKIP {name}: llm-api-proxy or the command-trace shim is not built");
+        return;
+    }
+    let mut log = TestLog::new(name);
+    let world = World::new();
+    let agent = world.root.path().join("socket-agent");
+    std::fs::write(&agent, SOCKET_REPORTING_AGENT).expect("write stand-in");
+    std::fs::set_permissions(&agent, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod stand-in");
+    let socket_report = world.root.path().join("socket-path");
+    let done = world.root.path().join("log-leak-done");
+    // The logs land under the test's own data directory, never the caller's.
+    let data_home = world.root.path().join("xdg-data");
+    let script = world.launch_script(
+        "claude",
+        HOST_HOME,
+        &[],
+        &[
+            ("AH_CLAUDE_BINARY", agent.display().to_string()),
+            ("LOG_LEAK_SOCKET", socket_report.display().to_string()),
+            ("LOG_LEAK_DONE", done.display().to_string()),
+            ("XDG_DATA_HOME", data_home.display().to_string()),
+            (
+                "XDG_STATE_HOME",
+                world.root.path().join("xdg-state").display().to_string(),
+            ),
+        ],
+    );
+    let tmux = TmuxServer::start(world.root.path(), "logleak", &script);
+    tmux.wait_for(&mut log, "the stand-in is ready", |screen| {
+        screen.contains("LOG-LEAK AGENT READY") || screen.contains("AH-EXITED")
+    });
+    let stderr =
+        || std::fs::read_to_string(world.root.path().join("ah.stderr")).unwrap_or_default();
+    assert!(
+        !tmux.screen().contains("AH-EXITED"),
+        "ah ended before the session; stderr: {}",
+        stderr()
+    );
+    let socket = std::fs::read_to_string(&socket_report).expect("the stand-in reports the socket");
+    assert!(
+        !socket.is_empty(),
+        "the recorder hands the agent a notification socket; stderr: {}",
+        stderr()
+    );
+    // The wrapper binds the socket before it starts the agent.
+    let mut disconnects = 0;
+    for _ in 0..3 {
+        match std::os::unix::net::UnixStream::connect(&socket) {
+            Ok(client) => {
+                drop(client);
+                disconnects += 1;
+            }
+            Err(error) => log.line(format!("connect {socket}: {error}")),
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        disconnects > 0,
+        "the capture wrapper binds the notification socket {socket}; log: {}",
+        log.path.display()
+    );
+
+    // The wrapper is the stand-in's parent, and shares its terminal.
+    let wrapper = std::fs::read_to_string(world.root.path().join("socket-path.parent"))
+        .expect("the stand-in reports its parent")
+        .trim()
+        .to_string();
+    let proc_dir = PathBuf::from("/proc").join(&wrapper);
+    let cmdline = std::fs::read(proc_dir.join("cmdline")).unwrap_or_default();
+    let cmdline = String::from_utf8_lossy(&cmdline).replace('\0', " ");
+    let environ = std::fs::read(proc_dir.join("environ")).unwrap_or_default();
+    let rust_log = String::from_utf8_lossy(&environ)
+        .split('\0')
+        .find_map(|entry| entry.strip_prefix("RUST_LOG=").map(str::to_string));
+    let descriptors: Vec<PathBuf> = std::fs::read_dir(proc_dir.join("fd"))
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|entry| std::fs::read_link(entry.path()).ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    let stdout_target = std::fs::read_link(proc_dir.join("fd/1")).unwrap_or_default();
+    log.line(format!(
+        "== wrapper {wrapper}: {cmdline}\nRUST_LOG={rust_log:?}\nstdout -> {}\nfds: {descriptors:?}",
+        stdout_target.display()
+    ));
+
+    // Give the wrapper time to log the disconnects (its file writer is
+    // asynchronous) and the pane time to show anything it printed.
+    std::thread::sleep(Duration::from_secs(3));
+    let screen = tmux.screen();
+    log.line(format!("== the pane\n{screen}"));
+    let log_files = log_files_under(world.root.path());
+    let disconnect_lines: Vec<String> = log_files
+        .iter()
+        .flat_map(|(path, text)| {
+            text.lines()
+                .filter(|line| {
+                    line.contains("notification_socket")
+                        && (line.contains("Broken pipe") || line.contains("disconnected"))
+                })
+                .map(|line| format!("{}: {line}", path.display()))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    for (path, text) in &log_files {
+        log.line(format!("== {} ({} bytes)", path.display(), text.len()));
+    }
+    log.line(format!(
+        "== disconnect records\n{}",
+        disconnect_lines.join("\n")
+    ));
+    std::fs::write(&done, "").expect("signal the stand-in");
+
+    assert!(
+        cmdline.contains("raw-tls-mitm-launch") && cmdline.contains("--inherit-child-stdio"),
+        "the stand-in runs under the capture wrapper, on its stdio; log: {}",
+        log.path.display()
+    );
+    assert!(
+        stdout_target.starts_with("/dev/pts"),
+        "the wrapper's stdout is the agent's terminal; log: {}",
+        log.path.display()
+    );
+    for leaked in [
+        "llm_api_proxy",
+        "Broken pipe",
+        "notification client",
+        " ERROR ",
+        " INFO ",
+        " DEBUG ",
+    ] {
+        assert!(
+            !screen.contains(leaked),
+            "the wrapper's log ({leaked:?}) is on the agent's terminal; screen:\n{screen}\nlog: {}",
+            log.path.display()
+        );
+    }
+    // Its log is a file of the test's own data directory: the writer holds
+    // that file's rotation lock.
+    assert!(
+        descriptors.iter().any(|target| target.starts_with(world.root.path())
+            && target.to_string_lossy().ends_with(".log.lock")),
+        "the wrapper logs to a file under the test's data directory; log: {}",
+        log.path.display()
+    );
+    for line in &disconnect_lines {
+        assert!(
+            !line.contains("ERROR"),
+            "a notification client's disconnect is not an error: {line}"
+        );
+    }
+    // The recorder pins its child's `RUST_LOG` to `error` unless the launch
+    // names one (`ah_recorder::pty::apply_recorded_child_logging_defaults`), and
+    // the wrapper inherits it, so the DEBUG record of the disconnect is in the
+    // file only when the wrapper's filter lets it through.
+    if rust_log.is_none() {
+        assert!(
+            disconnect_lines.iter().any(|line| line.contains("DEBUG")),
+            "the log file records the notification client's disconnect at DEBUG; log: {}",
+            log.path.display()
+        );
+    }
     tmux.wait_for(&mut log, "the launch ends", |screen| {
         screen.contains("AH-EXITED")
     });
