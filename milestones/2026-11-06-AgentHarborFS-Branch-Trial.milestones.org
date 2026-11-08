@@ -3,9 +3,9 @@
 * Document
   :PROPERTIES:
   :next_steps: M1: actionable daemon-not-running error landed, dev-mode-correct, and VERIFIED on m4 (pin 17, 2026-11-08). Remaining is an operator decision: there is no nix-darwin daemon impl and m4 is not infra-managed, so install the launchd service on m4 by manual `sudo ah-fs-snapshots-daemon install` or by implementing the nix-darwin daemon + bringing m4 under infra; FSKit needs the system extension approved on m4 (0 registered).
-  :last_updated: 2026-11-06
-  :current_milestone: M1
-  :executive_summary: Trial to harden the AgentHarborFS core so AgentHarborFS branches can become a cross-platform default (ZFS/Btrfs are the proven Linux default). Three manager sessions dogfood the shared core on Linux (FUSE), macOS (FSKit/interpose) and Windows (WinFSP). M0 (plan + issues filed) is complete. M1 (macOS daemon lifecycle — the blocking defect) is partially completed: the actionable error landed and is dev-mode-correct; the launchd apply, FSKit selection and full macOS scenario remain for an m4 session. M2 (Linux mount-precondition parity) is planned (scope with operator). M3 (Windows WinFSP) is in progress: driven from the m4 bastion on eli-pc (eli-gpu-laptop is down), its blocker found and filed — the WinFSP host binary is undiscoverable for an installed ah.
+  :last_updated: 2026-11-08
+  :current_milestone: M4
+  :executive_summary: Trial to harden the AgentHarborFS core so AgentHarborFS branches can become a cross-platform default (ZFS/Btrfs are the proven Linux default). Three manager sessions dogfood the shared core on Linux (FUSE), macOS (FSKit/interpose) and Windows (WinFSP). M0 (plan + issues filed) is complete. M1 (macOS daemon lifecycle — the blocking defect) is partially completed: the actionable error landed and is dev-mode-correct; the launchd apply, FSKit selection and full macOS scenario remain for an m4 session. M2 (Linux mount-precondition parity) is planned (scope with operator). M3 (Windows WinFSP) is in progress: driven from the m4 bastion on eli-pc (eli-gpu-laptop is down), its blocker found and filed — the WinFSP host binary is undiscoverable for an installed ah. That blocker is now the active interim milestone M4 (scenario-first, implementer + adversarial reviewer): make the host binary discoverable beside the installed ah.exe, bundle it, and have ah health reflect its availability.
   :status: active
   :END:
 
@@ -230,6 +230,48 @@
       the health "available" is a false positive. Filed; cross-referenced to the
       macOS daemon + Linux mount siblings.
     - [ ] A WinFSP branch-create SUCCEEDS (provider =agentharborfs=, path
-      preserved) once the host-binary discovery/packaging is fixed.
-    - [ ] Blocked until reachability is established; the connectivity issue is
-      filed and linked.
+      preserved) once the host-binary discovery/packaging is fixed (M4).
+
+** M4: Windows — make the WinFsp host binary discoverable for an installed ah (BLOCKING, interim)
+   :PROPERTIES:
+   :status: in_progress
+   :depends_on: M3
+   :complexity: medium
+   :END:
+   The M3 blocker as an interim milestone (per main-manager.md D1): an installed
+   =ah= cannot create an AgentHarborFS/WinFsp branch because the host helper is
+   undiscoverable. Scenario-first, implementer + adversarial reviewer, land on
+   =agents=, verify on =eli-pc= via the =m4= bastion (build on =eli-pc=, a Windows
+   host — NOT on =m4=, whose disk is tight).
+
+   Root cause (grounded 2026-11-08): =detect_workspace_root()=
+   (=crates/ah-fs-snapshots/src/winfsp_host.rs:925-938=) walks up from
+   =current_exe()= for a =Cargo.lock=, and for an installed =ah= (no source tree)
+   **falls back to =current_dir()=** — the branched repo — so
+   =locate_host_binary()= (=:862-923=) searches =<branched-repo>/target/<profile>=
+   and never beside the installed =ah.exe=. The module is
+   =#[cfg(target_os = "windows")]= (=lib.rs:61=), so its tests are Windows-only.
+
+*** Deliverables
+    - [ ] **Scenario first.** A Windows-only unit test for =locate_host_binary=:
+      given =agentharborfs-winfsp-host.exe= beside a stubbed =current_exe= dir and
+      NO =target/= under the cwd, the locator finds it; it must FAIL before the fix
+      and PASS after.
+    - [ ] Extend =locate_host_binary= to also search =parentDir(current_exe())=
+      (the install/bin dir) and =<that>/<profile>=, keeping the existing
+      =CARGO_TARGET_DIR= / =<workspace>/target= search first for dev/source use.
+    - [ ] Ensure the Windows CLI packaging ships =agentharborfs-winfsp-host.exe=
+      beside =ah.exe= (=scripts/stage-windows-cli-binaries.py=;
+      =just build-cli-windows-x64= already builds it) and the home-switch install
+      lands it there — verify on =eli-pc= (install bin currently holds only
+      =ah.exe=).
+    - [ ] =ah health='s AgentHarborFs probe reflects host-binary availability on
+      Windows (=crates/ah-fs-snapshots/src/agentharborfs.rs:1222=), instead of the
+      unconditional =score 80= "available".
+
+*** Verification
+    - [ ] The new unit test passes on Windows (eli-pc), fails before the fix.
+    - [ ] On =eli-pc= via =m4=: =ah branch create --fs-snapshots agentharborfs= in a
+      fresh repo succeeds (provider =agentharborfs=, path preserved) with an
+      installed =ah= that carries the fix + the bundled host binary.
+    - [ ] Adversarial review completed; required fixes applied before landing.
