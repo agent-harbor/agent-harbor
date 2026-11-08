@@ -185,6 +185,51 @@ _inherited_socket_dir="${AH_SOCKET_DIR:-}"
 _inherited_chroot_staging="${AH_SANDBOX_CHROOT_STAGING:-}"
 _inherited_log_file="${AH_LOG_FILE:-}"
 
+# ── Ambient Agent Harbor identity the suite must not inherit ─────────────
+# Two classes of `AH_*` variable reach a developer's shell without naming the
+# build under test, and every `ah` a test starts would act on them. This is a
+# denylist, not an allowlist: the suite's own knobs (`AH_TEST_*`,
+# `AH_REQUIRE_*`, `AH_*_FIXTURE_BIN`, the workspace `AH_*_SIBLING` paths and
+# what this script exports below) must still reach the tests. Tests that need
+# any variable named here set it on the child they start.
+#
+# 1. An installed Agent Harbor (the home-manager and nix-darwin modules,
+#    `nix/home-manager-module.nix` `home.sessionVariables`, and the wrapper in
+#    `nix/lib/agent-harbor-wrapper.nix`) exports its own identity for every
+#    login shell: `AH_BIN` is what `ah` reports as its own executable
+#    (`ah_cli::daemon::identity_executable`), so a test's `ah` computed its
+#    daemon payload identity for the INSTALLED binary, found the test's
+#    daemon "of another build" and terminated it (on m3 that killed the test
+#    process hosting the daemon in desktop_daemon_boundary). The activation
+#    store, runtime root and GC-root variables likewise point at the
+#    installed deployment, not at this checkout's `target/`.
+_installed_ah_vars=(
+  AH_BIN AH_ACTIVATION_STORE AH_RUNTIME_ROOT AH_RUNTIME_ROOT_CHANNEL
+  AH_RUNTIME_GC_ROOT AH_NIX_GC_ROOTS_DIR AH_NIX_STORE_BIN
+)
+# 2. A suite started by an agent that Agent Harbor launched (`ah claude` and
+#    the like, the normal way agents develop this repository) inherits that
+#    agent's session (`ah agent start` builds it; its inherited-variable list
+#    is `crates/ah-cli/src/agent/start.rs`): the session id and tenant, its
+#    recorder's, command-trace, notification, fork and takeover sockets, its
+#    report file and artifacts directory, its monitoring and interception
+#    mode, its daemon-spawn hand-off, and the agent binary it pinned
+#    (`AH_CLAUDE_BINARY` naming the real `claude`). A test's `ah` then
+#    reports into the developer's live session, or runs the real agent where
+#    the test expected none to be configured.
+_session_ah_vars=(
+  AH_SESSION_ID AH_TENANT_ID AH_AGENT_LAUNCHED_BY AH_RECORDER_IPC_SOCKET
+  AH_CMDTRACE_SOCKET AH_CMDTRACE_LOG AH_NOTIFICATION_SOCKET
+  AH_NOTIFICATION_SINK_SOCKET AH_ANTI_HALT_TAKEOVER AH_SESSION_FORK_SOCKET
+  AH_SESSION_REPORT_FILE AH_SESSION_ARTIFACTS_DIR
+  AH_DAEMON_SPAWN_PID_FILE AH_DAEMON_SPAWN_OWNER_PID AH_DAEMON_SPAWN_SOCKET
+  AH_REQUEST_CAPTURE_ACTIVE AH_MONITORING AH_MONITORING_CAPABILITIES
+  AH_COMMAND_RELAY AH_CONTINUOUS_SNAPSHOTS AH_STATIC_INTERCEPT
+  AH_STATIC_SYSCALL_INTERCEPTION_METHOD AH_CLAUDE_BINARY
+)
+unset "${_installed_ah_vars[@]}" "${_session_ah_vars[@]}"
+unset _installed_ah_vars _session_ah_vars
+
 # ── Worktree-specific tmux test socket ────────────────────────────────────
 # Derive a unique TMUX_TEST_SOCKET per git worktree to prevent cross-fire
 # between parallel test runs.  The Rust code in ah-mux/src/tmux.rs already
