@@ -173,8 +173,14 @@
 //! `remote_session_child_shares_agent_harbor_fs_view` and the M9
 //! `ah_ssh_inplace_agent_edits_real_remote_fs` loopback test.
 //!
-//! A cell is skipped ONLY when the agent binary is genuinely absent on this host
-//! (real `which`-based detection) — never a blanket ignore.
+//! A real-agent cell runs only when its agent, in its launch shape, has been
+//! shown hermetic on this OS (no developer agent state read, no real provider
+//! reached; `real_agent_launch_is_hermetic`), and then with a throwaway home on
+//! both the local and the remote side (`hermetic_agent_home_env`). Every other
+//! real-agent cell is a tracked `ci_skip_tracker` skip citing
+//! `REAL_AGENT_HERMETICITY_ISSUE`. Otherwise a cell is skipped only when the
+//! agent binary is genuinely absent on this host (real `which`-based
+//! detection) — never a blanket ignore.
 //!
 //! @tag ah-cli ssh-remote-sessions m8 m12 test-a loopback layer3
 //! @spec specs/SSH-Remote-Sessions.md
@@ -2170,6 +2176,200 @@ fn isolated_acp_session_home(fallback: &Path) -> PathBuf {
         .unwrap_or_else(|| fallback.to_path_buf())
 }
 
+// ════════════════════════════════════════════════════════════════════════════
+// Real-agent safety: fail-closed hermeticity gate and an isolated home
+// ════════════════════════════════════════════════════════════════════════════
+//
+// A real third-party agent run by these cells must never read the developer's
+// own agent state (`~/.claude`, `~/.gemini`, `~/.codex`, …) and must never reach
+// a real provider API. Before the command-trace shim honoured the skip guard a
+// launch carries in its own environment, `ah agent start` on macOS routed the
+// whole agent launch to the remote command-exec service, where it ran in the
+// developer's SSH login environment (real `HOME`, real logins, no MITM
+// redirect). After that fix, claude and qwen still dial `:443` hosts the
+// capture redirect does not cover. See the issue named below.
+//
+// Two guards follow from that, and both apply to every real-agent cell:
+//
+//   * A cell runs its agent only when that agent, in that launch shape, has been
+//     shown hermetic on this OS: no non-loopback connection and no read of the
+//     developer's agent directories, observed under an external sandbox that
+//     denied both. Every other real-agent cell is a tracked skip
+//     (`ci_skip_tracker`) citing the issue — not a silent pass, and not a run
+//     that might reach a provider. `run_real_agent_recorded` and
+//     `run_native_real_agent_recorded` refuse a launch outside the list too, so
+//     a new cell that forgets the gate fails instead of running.
+//   * Every process of a real-agent cell, local and remote, gets a throwaway
+//     home (`hermetic_agent_home_env`): the local `ah agent record` chain
+//     through its environment, the remote side through the loopback sshd's
+//     `SetEnv`. A launch that is routed somewhere it should not be then still
+//     finds no developer configuration or login to use.
+
+/// The issue that records why real-agent cells are gated on hermeticity, and
+/// the per-agent evidence.
+const REAL_AGENT_HERMETICITY_ISSUE: &str = "issues/2026-11-03-remote-agent-matrix-real-agent-cells-fail-on-macos-each-for-a-missing-agent-credential-or-provider-setting.org";
+
+/// How a real-agent cell launches its agent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RealAgentLaunch {
+    /// `ah agent start --agent acp --acp-agent-cmd …` (`run_real_agent_recorded`).
+    Acp,
+    /// `ah agent start --agent <native>` (`run_native_real_agent_recorded`).
+    NativeTui,
+}
+
+/// Whether `agent` launched as `launch` has been shown hermetic on this OS.
+///
+/// Only macOS has evidence (2026-11-08, m3, the issue's "State after the fix"
+/// table): the grok ACP cell and the cursor ACP consent cell made no
+/// non-loopback connection and read no developer agent directory under a
+/// Seatbelt profile that denied both. Nothing has been shown on Linux, where
+/// the capture redirect works differently (`LD_PRELOAD` connect redirect, and
+/// proxy variables for the static grok), so every cell skips there until it is.
+/// Extend this list only with the same kind of evidence, recorded in the issue.
+fn real_agent_launch_is_hermetic(agent: AgentType, launch: RealAgentLaunch) -> bool {
+    cfg!(target_os = "macos")
+        && matches!(
+            (agent, launch),
+            (AgentType::Grok, RealAgentLaunch::Acp) | (AgentType::CursorCli, RealAgentLaunch::Acp)
+        )
+}
+
+/// Gate a real-agent cell: `true` (after recording a tracked skip for the
+/// current test) when `agent` launched as `launch` has not been shown hermetic,
+/// in which case the cell returns without starting anything.
+fn skip_unless_hermetic_real_agent(agent: AgentType, launch: RealAgentLaunch) -> bool {
+    if real_agent_launch_is_hermetic(agent, launch) {
+        return false;
+    }
+    ci_skip_tracker::record_skipped_test(
+        &ci_skip_tracker::current_test_name(),
+        &format!(
+            "real agent {agent:?} ({launch:?} launch) has not been shown hermetic on {}: it may \
+             read the developer's agent configuration or reach a real provider API, so it is \
+             not run; see {REAL_AGENT_HERMETICITY_ISSUE}",
+            std::env::consts::OS
+        ),
+    );
+    true
+}
+
+/// Fail-closed backstop for the launchers: panic instead of starting an agent
+/// that the gate above would have skipped.
+fn assert_real_agent_launch_is_hermetic(agent: AgentType, launch: RealAgentLaunch) {
+    assert!(
+        real_agent_launch_is_hermetic(agent, launch),
+        "refusing to launch real agent {agent:?} ({launch:?}): it has not been shown hermetic on \
+         {}; gate the cell with skip_unless_hermetic_real_agent (see {REAL_AGENT_HERMETICITY_ISSUE})",
+        std::env::consts::OS
+    );
+}
+
+/// Per-agent home overrides that the developer's environment may export
+/// (Agent Harbor's launchers know each of them). A real-agent cell removes them
+/// from its local chain, so each agent falls back to its `$HOME`-relative
+/// default under the throwaway home instead of following an inherited value to
+/// the developer's own directory. They are removed, not pointed at the
+/// throwaway home: a cell that prepares an agent's configuration under the
+/// agent's `HOME` (cursor's `~/.cursor/cli-config.json`) must have it found
+/// there.
+const DEVELOPER_AGENT_HOME_OVERRIDES: &[&str] = &[
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "GEMINI_CLI_HOME",
+    "QWEN_HOME",
+    "GROK_HOME",
+    "COPILOT_HOME",
+    "GOOSE_PATH_ROOT",
+    "CURSOR_CONFIG_DIR",
+    "CURSOR_DATA_DIR",
+];
+
+/// A throwaway home under `root` for every process of a real-agent cell, as
+/// environment assignments: `HOME` and the XDG base directories
+/// (<https://specifications.freedesktop.org/basedir-spec/latest/>). The
+/// directories are created empty. A launch that sets its own value for one of
+/// these (the ACP agent's isolated `HOME`) still wins for that agent; these are
+/// what everything else inherits instead of the developer's. See also
+/// [`DEVELOPER_AGENT_HOME_OVERRIDES`].
+fn hermetic_agent_home_env(root: &Path) -> anyhow::Result<Vec<(String, String)>> {
+    let entries: [(&str, PathBuf); 5] = [
+        ("HOME", root.to_path_buf()),
+        ("XDG_CONFIG_HOME", root.join(".config")),
+        ("XDG_DATA_HOME", root.join(".local/share")),
+        ("XDG_STATE_HOME", root.join(".local/state")),
+        ("XDG_CACHE_HOME", root.join(".cache")),
+    ];
+    entries
+        .into_iter()
+        .map(|(key, dir)| {
+            std::fs::create_dir_all(&dir)
+                .with_context(|| format!("create isolated {key} {}", dir.display()))?;
+            let value =
+                dir.to_str().with_context(|| format!("non-UTF-8 {key} {}", dir.display()))?;
+            // The values travel through `ah agent record --env` and sshd_config,
+            // neither of which takes whitespace.
+            anyhow::ensure!(
+                !value.contains(char::is_whitespace),
+                "isolated {key} must not contain whitespace: {value:?}"
+            );
+            Ok((key.to_string(), value.to_string()))
+        })
+        .collect()
+}
+
+/// Give `cmd` (the local `ah agent record` of a real-agent cell) the throwaway
+/// home: set `isolated_home_env` and drop [`DEVELOPER_AGENT_HOME_OVERRIDES`].
+fn apply_isolated_home(cmd: &mut Command, isolated_home_env: &[(String, String)]) {
+    for key in DEVELOPER_AGENT_HOME_OVERRIDES {
+        cmd.env_remove(key);
+    }
+    cmd.envs(isolated_home_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+}
+
+#[test]
+fn hermetic_agent_home_env_points_every_home_under_the_root() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let root = tmp.path().join("isolated-home");
+    let env = hermetic_agent_home_env(&root).expect("isolated home env");
+    for key in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ] {
+        assert!(
+            env.iter().any(|(k, _)| k == key),
+            "{key} is isolated: {env:?}"
+        );
+    }
+    for (key, value) in &env {
+        let dir = Path::new(value);
+        assert!(
+            dir.starts_with(&root),
+            "{key}={value} is under the isolated root"
+        );
+        assert!(dir.is_dir(), "{key}={value} exists");
+    }
+}
+
+#[test]
+fn only_launches_shown_hermetic_run_real_agents() {
+    for agent in AgentType::real_agents() {
+        for launch in [RealAgentLaunch::Acp, RealAgentLaunch::NativeTui] {
+            let expected = cfg!(target_os = "macos")
+                && launch == RealAgentLaunch::Acp
+                && matches!(agent, AgentType::Grok | AgentType::CursorCli);
+            assert_eq!(
+                real_agent_launch_is_hermetic(agent, launch),
+                expected,
+                "{agent:?} {launch:?}"
+            );
+        }
+    }
+}
+
 /// Drive a REAL agent through the **full production `ah ssh` launch path**:
 ///
 /// ```text
@@ -2218,7 +2418,9 @@ fn run_real_agent_recorded(
     disable_shim: bool,
     prompt_override: Option<&str>,
     force_goose_gate: bool,
+    isolated_home_env: &[(String, String)],
 ) -> anyhow::Result<(String, String, bool, bool, bool, bool)> {
+    assert_real_agent_launch_is_hermetic(agent, RealAgentLaunch::Acp);
     let ah = ah_bin();
     // Per-session request-capture out-dir where `raw-tls-mitm-launch` writes its
     // CA material; the agent's CA-injection env points at `<out_dir>/ca.pem`.
@@ -2361,6 +2563,9 @@ fn run_real_agent_recorded(
     child_env.push(("AH_TASK_MANAGER_SOCKET".into(), task_manager_socket.clone()));
 
     let mut cmd = Command::new(&ah);
+    // Every process of the chain inherits the cell's throwaway home, not the
+    // developer's (see `hermetic_agent_home_env`).
+    apply_isolated_home(&mut cmd, isolated_home_env);
     cmd.current_dir(workdir)
         .arg("agent")
         .arg("record")
@@ -3097,9 +3302,14 @@ async fn run_real_agent_cell_inner(
         std::process::id()
     );
     let ahr = tmp.path().join("cell.ahr");
+    // The throwaway home every process of the cell gets, local and remote.
+    let isolated_home_env = hermetic_agent_home_env(&tmp.path().join("isolated-home"))?;
 
-    // A real remote workdir the in-place session roots at.
-    let sshd = LocalSshd::start().expect("local sshd fixture");
+    // A real remote workdir the in-place session roots at. Its sessions get
+    // the throwaway home too, so a launch routed to the remote side cannot use
+    // the developer's login environment either.
+    let sshd = LocalSshd::start_with_session_env(&isolated_home_env)
+        .map_err(|e| anyhow::anyhow!("local sshd fixture: {e}"))?;
     let probe = SshRemoteExecutor::new(sshd.remote_host(), sshd.ssh_config())
         .await
         .expect("probe executor");
@@ -3247,6 +3457,7 @@ async fn run_real_agent_cell_inner(
     let sid_c = session_id.clone();
     let env_c = interpose_env.clone();
     let prompt_c = prompt_override.clone();
+    let home_env_c = isolated_home_env.clone();
     let recording_result = tokio::task::spawn_blocking(move || {
         run_real_agent_recorded(
             agent,
@@ -3260,6 +3471,7 @@ async fn run_real_agent_cell_inner(
             !expect_routing,
             prompt_c.as_deref(),
             force_goose_gate,
+            &home_env_c,
         )
     })
     .await
@@ -3381,6 +3593,9 @@ async fn run_real_agent_cell_inner(
 /// `remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs`.
 async fn assert_real_agent_lands_marker_on_remote(agent: AgentType) {
     use_short_socket_tmpdir();
+    if skip_unless_hermetic_real_agent(agent, RealAgentLaunch::Acp) {
+        return;
+    }
 
     // Genuine environment gating: both the agent and the proxy must be present.
     // A missing binary is a real environment skip; the skip condition is
@@ -3782,6 +3997,9 @@ async fn e2e_grok_question_round_trip() {
     // Genuine environment gating: both the grok binary and the proxy must be
     // present (a missing binary is a real environment skip, mirroring the other
     // real-agent cells; logging guidelines disallow eprintln!/println! in tests).
+    if skip_unless_hermetic_real_agent(AgentType::Grok, RealAgentLaunch::Acp) {
+        return;
+    }
     let Some(bin) = AgentType::Grok.resolve_binary() else {
         return;
     };
@@ -3898,6 +4116,9 @@ async fn e2e_qwen_question_round_trip() {
     // Genuine environment gating: both the qwen binary and the proxy must be
     // present (a missing binary is a real environment skip, mirroring the other
     // real-agent cells).
+    if skip_unless_hermetic_real_agent(AgentType::Qwen, RealAgentLaunch::Acp) {
+        return;
+    }
     let Some(bin) = AgentType::Qwen.resolve_binary() else {
         return;
     };
@@ -4028,6 +4249,9 @@ async fn e2e_cursor_consent_round_trip() {
     let _env = env_snapshot::EnvSnapshot::take();
     use_short_socket_tmpdir();
 
+    if skip_unless_hermetic_real_agent(AgentType::CursorCli, RealAgentLaunch::Acp) {
+        return;
+    }
     let bin = AgentType::CursorCli
         .resolve_binary()
         .expect("cursor-agent must be installed and executable for the Cursor consent E2E");
@@ -4108,6 +4332,9 @@ async fn e2e_goose_consent_round_trip() {
     let _env = env_snapshot::EnvSnapshot::take();
     use_short_socket_tmpdir();
 
+    if skip_unless_hermetic_real_agent(AgentType::Goose, RealAgentLaunch::Acp) {
+        return;
+    }
     let Some(bin) = AgentType::Goose.resolve_binary() else {
         return;
     };
@@ -4230,6 +4457,9 @@ async fn e2e_goose_consent_round_trip() {
 async fn e2e_claude_question_round_trip() {
     use_short_socket_tmpdir();
 
+    if skip_unless_hermetic_real_agent(AgentType::ClaudeCode, RealAgentLaunch::Acp) {
+        return;
+    }
     let Some(bin) = AgentType::ClaudeCode.resolve_binary() else {
         return;
     };
@@ -4308,6 +4538,9 @@ async fn e2e_claude_question_round_trip() {
 async fn e2e_gemini_question_round_trip() {
     use_short_socket_tmpdir();
 
+    if skip_unless_hermetic_real_agent(AgentType::Gemini, RealAgentLaunch::Acp) {
+        return;
+    }
     let Some(bin) = AgentType::Gemini.resolve_binary() else {
         return;
     };
@@ -4359,12 +4592,23 @@ async fn remote_agent_matrix_proxy_scenario_deterministic() {
         "llm-api-proxy required for M12 (set LLM_API_PROXY_BIN or `just build-rust`)"
     );
 
-    // Pick the first detected real agent as the determinism subject. If none is
-    // installed, that is a genuine skip reason (reported, not faked).
+    // Pick the first detected real agent that has been shown hermetic as the
+    // determinism subject. If none is installed, that is a genuine skip reason
+    // (reported, not faked); an installed agent that has not been shown
+    // hermetic is not run (see `real_agent_launch_is_hermetic`).
     let Some((agent, bin)) = AgentType::real_agents()
         .into_iter()
+        .filter(|a| real_agent_launch_is_hermetic(*a, RealAgentLaunch::Acp))
         .find_map(|a| a.resolve_binary().map(|b| (a, b)))
     else {
+        ci_skip_tracker::record_skipped_test(
+            &ci_skip_tracker::current_test_name(),
+            &format!(
+                "no installed real agent has been shown hermetic on {}; see \
+                 {REAL_AGENT_HERMETICITY_ISSUE}",
+                std::env::consts::OS
+            ),
+        );
         // No real agent installed: the deterministic-replay claim cannot be
         // exercised here. This is a genuine environment skip, not a silent pass.
         // The always-on codex cell
@@ -4729,6 +4973,9 @@ async fn remote_agent_matrix_codex_native_exec_lands_on_real_remote_fs() {
     // `remote_agent_matrix_proxy_scenario_deterministic`); the skip condition is
     // documented in this cell's doc comment, not logged (logging guidelines
     // disallow `eprintln!`/`println!` in tests).
+    if skip_unless_hermetic_real_agent(AgentType::Codex, RealAgentLaunch::Acp) {
+        return;
+    }
     let Some(bin) = AgentType::Codex.resolve_binary() else {
         return;
     };
@@ -4795,6 +5042,9 @@ async fn remote_agent_matrix_codex_native_exec_routing_is_decisive() {
     let _env = env_snapshot::EnvSnapshot::take();
     use_short_socket_tmpdir();
 
+    if skip_unless_hermetic_real_agent(AgentType::Codex, RealAgentLaunch::Acp) {
+        return;
+    }
     let Some(bin) = AgentType::Codex.resolve_binary() else {
         return;
     };
@@ -5439,7 +5689,9 @@ fn run_native_real_agent_recorded(
     provider_env: &[(String, String)],
     disable_shim: bool,
     static_intercept: Option<&str>,
+    isolated_home_env: &[(String, String)],
 ) -> anyhow::Result<usize> {
+    assert_real_agent_launch_is_hermetic(agent, RealAgentLaunch::NativeTui);
     let ah = ah_bin();
     let Some(native_token) = agent.native_cli_token() else {
         anyhow::bail!("{agent:?} has no native launch token");
@@ -5513,6 +5765,9 @@ fn run_native_real_agent_recorded(
     child_env.extend(interpose_env.iter().cloned());
 
     let mut cmd = Command::new(&ah);
+    // Every process of the chain inherits the cell's throwaway home, not the
+    // developer's (see `hermetic_agent_home_env`).
+    apply_isolated_home(&mut cmd, isolated_home_env);
     cmd.current_dir(workdir)
         .arg("agent")
         .arg("record")
@@ -5629,9 +5884,13 @@ async fn run_native_real_agent_cell_inner_mode(
         std::process::id()
     );
     let ahr = tmp.path().join("native-real.ahr");
+    // The throwaway home every process of the cell gets, local and remote.
+    let isolated_home_env = hermetic_agent_home_env(&tmp.path().join("isolated-home"))?;
 
-    // A real remote workdir the in-place session roots at.
-    let sshd = LocalSshd::start().expect("local sshd fixture");
+    // A real remote workdir the in-place session roots at; its sessions get the
+    // throwaway home too.
+    let sshd = LocalSshd::start_with_session_env(&isolated_home_env)
+        .map_err(|e| anyhow::anyhow!("local sshd fixture: {e}"))?;
     let probe = SshRemoteExecutor::new(sshd.remote_host(), sshd.ssh_config())
         .await
         .expect("probe executor");
@@ -5707,6 +5966,7 @@ async fn run_native_real_agent_cell_inner_mode(
     let prov_c = provider_env.clone();
     let out_dir_c = out_dir.clone();
     let workdir_local_c = workdir_local.clone();
+    let home_env_c = isolated_home_env.clone();
     let recorded_bytes = tokio::task::spawn_blocking(move || {
         run_native_real_agent_recorded(
             agent,
@@ -5719,6 +5979,7 @@ async fn run_native_real_agent_cell_inner_mode(
             &prov_c,
             !expect_routing,
             static_intercept,
+            &home_env_c,
         )
     })
     .await
@@ -5776,6 +6037,9 @@ async fn assert_native_real_agent_lands_marker_on_remote_mode(
     static_intercept: Option<&'static str>,
 ) {
     use_short_socket_tmpdir();
+    if skip_unless_hermetic_real_agent(agent, RealAgentLaunch::NativeTui) {
+        return;
+    }
 
     if agent.resolve_binary().is_none() {
         return;
@@ -5892,6 +6156,9 @@ async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs() {
 #[serial_test::serial(env)]
 async fn remote_agent_matrix_grok_native_tui_lands_on_real_remote_fs_hybrid() {
     let _env = env_snapshot::EnvSnapshot::take();
+    if skip_unless_hermetic_real_agent(AgentType::Grok, RealAgentLaunch::NativeTui) {
+        return;
+    }
     // Host gate: the hybrid injects via ptrace, so the test environment must
     // provide a kernel policy that allows it.
     let scope = std::fs::read_to_string("/proc/sys/kernel/yama/ptrace_scope")
