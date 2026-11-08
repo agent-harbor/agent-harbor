@@ -5,9 +5,12 @@
 //! `ah onboard` — Interactive first-time setup wizard.
 //!
 //! Launches a terminal-based wizard (built with ratatui) that guides the user
-//! through mandatory configuration steps:
-//!   1. Choose a terminal multiplexer (tmux, zellij, or screen).
-//!   2. Select one or more coding agents (claude-code, codex, copilot, gemini, opencode).
+//! through the login-first sequence of `specs/User-Onboarding.md`:
+//!   1. Connect to Agent Harbor and pull the account's vault (optional).
+//!   2. Choose how Agent Harbor runs on this computer (optional).
+//!   3. Choose a terminal multiplexer (tmux, zellij, or screen).
+//!   4. Select one or more coding agents, importing or authenticating in place.
+//!   5. Migrate browser sessions the vault does not already hold (optional).
 //!
 //! Selections are persisted to the user-scoped config file so subsequent `ah`
 //! invocations use them automatically. Re-running `ah onboard` re-opens the
@@ -365,7 +368,8 @@ const SIGN_IN_SKIPPED_KEY: &str = "sign-in-skipped";
 impl OnboardArgs {
     /// Run the onboarding wizard.
     ///
-    /// Orchestrates: header → detection → wizard → persistence.
+    /// Orchestrates: header → vault pull (when signed in) → detection → wizard
+    /// → persistence.
     pub async fn run(self, config: &crate::config::ConfigResult) -> anyhow::Result<()> {
         // ---- Print header (before entering the TUI) ----
         print_header();
@@ -374,10 +378,6 @@ impl OnboardArgs {
         info!("Running tool detection for onboarding");
 
         let multiplexers = detection::detect_multiplexers();
-        // Detection reads the registry and vault this configuration names, the
-        // ones the wizard's sign-in sync and imports write.
-        let credentials = crate::credentials::commands::credentials_config_for(config)?;
-        let agents = detection::detect_agents_in(&credentials).await;
 
         // Check preconditions: at least one multiplexer must be installed.
         let has_available_mux = multiplexers.iter().any(|m| m.available);
@@ -392,6 +392,48 @@ impl OnboardArgs {
                  • screen: available via your system package manager (e.g. apt install screen)"
             );
         }
+
+        // Detection reads the registry and vault this configuration names, the
+        // ones the wizard's sign-in sync and imports write.
+        let credentials = crate::credentials::commands::credentials_config_for(config)?;
+
+        // ---- Resolve the two fleet questions before taking over the terminal ----
+        //
+        // Both probes touch the filesystem and may talk to a running daemon, so
+        // they run here rather than inside the render loop. A probe that fails
+        // is not fatal: the wizard degrades to not asking, which is the same
+        // outcome as a machine where neither mode is available.
+        let backend = backend::CliOnboardingBackend::new(config);
+        let mut connection = match backend.detect_platform_connection().await {
+            Ok(status) => status,
+            Err(error) => {
+                debug!(%error, "could not resolve the platform connection; treating as signed out");
+                ah_core::onboard::connection::PlatformConnectionStatus::signed_out(
+                    "agent-harbor.com",
+                    "this computer",
+                )
+            }
+        };
+
+        // ---- Pull the vault first when this machine is already signed in ----
+        //
+        // A signed-in machine skips the connect step, so this is where its
+        // sign-in sync happens (User-Onboarding.md § Re-Running Behavior):
+        // credentials and browser sessions added on the user's other machines
+        // are materialized before detection, and the steps that follow skip
+        // them. Best-effort: a failed or slow pull is reported in the summary
+        // and the wizard falls back to local detection.
+        if connection.signed_in {
+            println!("  Syncing your vault…");
+            connection.vault_sync =
+                backend::sync_account_vault_with_stored_session(&credentials, &connection.server)
+                    .await;
+            if let Some(error) = connection.vault_sync.as_ref().and_then(|s| s.error.as_deref()) {
+                debug!(%error, "the pre-wizard vault pull did not complete");
+            }
+        }
+
+        let agents = detection::detect_agents_in(&credentials).await;
 
         // Check preconditions: at least one agent must be installed.
         let has_available_agent = agents.iter().any(|a| a.available);
@@ -409,31 +451,14 @@ impl OnboardArgs {
         }
 
         // No authentication precondition here. Zero authenticated agents is a
-        // normal starting point: the wizard's sign-in and vault-sync steps are
-        // what make an agent authenticated, and they run after this point.
+        // normal starting point: the wizard's sign-in and vault-sync step comes
+        // first, and the agent step can import or authenticate in place.
         // Agents that are installed but not authenticated are shown in the
         // wizard but cannot be selected until they are.
 
         // ---- Read existing config for re-run defaults ----
         let (default_mux, default_agents) = config_writer::read_existing_selections();
 
-        // ---- Resolve the two fleet questions before taking over the terminal ----
-        //
-        // Both probes touch the filesystem and may talk to a running daemon, so
-        // they run here rather than inside the render loop. A probe that fails
-        // is not fatal: the wizard degrades to not asking, which is the same
-        // outcome as a machine where neither mode is available.
-        let backend = backend::CliOnboardingBackend::new(config);
-        let connection = match backend.detect_platform_connection().await {
-            Ok(status) => status,
-            Err(error) => {
-                debug!(%error, "could not resolve the platform connection; treating as signed out");
-                ah_core::onboard::connection::PlatformConnectionStatus::signed_out(
-                    "agent-harbor.com",
-                    "this computer",
-                )
-            }
-        };
         let modes = match backend.detect_modes().await {
             Ok(modes) => modes,
             Err(error) => {
