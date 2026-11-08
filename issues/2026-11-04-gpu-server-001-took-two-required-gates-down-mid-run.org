@@ -686,3 +686,58 @@
    are *not* what holds this required check from reporting. Linux and darwin
    decide it. A month of Windows work would not have moved this gate, and that
    is the first thing to tell anyone about to start some.
+
+* Sixteenth entry, and a correction: the gc-roots stager failure is NOT ambient GC
+
+  =lint= failed on =Verify release builds hold a GC root until their outputs are
+  copied= in both runs 42443142995 and the promotion of 897c19db38. I filed the
+  first as the ambient-collection question of the ninth entry. That is wrong for
+  half of it, and the second run says so by how *fast* it failed.
+
+  | run        | step time | =unrooted_path_is_deleted_rooted_path_is_kept= | =electron_stager_survives_collection= |
+  |------------+-----------+------------------------------------------------+---------------------------------------|
+  | 42443142995| 6.1 min   | FAIL                                           | FAIL                                  |
+  | 897c19db38 | *0.1 min* | *PASS*                                         | FAIL                                  |
+
+  =electron_stager_survives_collection= has now failed twice out of twice, and
+  the second time the whole step took *six seconds*:
+
+  #+begin_example
+  AssertionError: ['bash', 'scripts/stage-electron-linux-portable-cli.sh'] exited 1, expected 0
+  Missing executable /nix/store/wcrdw78s2zha31bnqjgf5pwmi7bg22ak-ah-portable/bin/ah
+  #+end_example
+
+  Nothing is collected in six seconds. A garbage collection racing a copy is a
+  story about a window; this has no window. So the fixture store path the stager
+  is handed does not contain =bin/ah= at the moment it is asked for, which is a
+  contract mismatch, not a race -- and a *deterministic* one, which makes it
+  much cheaper to settle than the ledger's usual fare.
+
+  Its sibling is the opposite: =unrooted_path_is_deleted_rooted_path_is_kept=
+  failed once in two and passed on the slower run, which is the ambient-GC
+  shape the ninth entry describes. The two were failing together and I read them
+  as one thing; they are two.
+
+** Where to look, for whoever is on Linux
+
+   The test seeds three fixtures -- =("ah", "ah-fs-snapshots-daemon",
+   "llm-api-proxy")= as =<binary>-portable= each holding =bin/<binary>= -- and
+   then runs the real stager against them. The failure says the =ah-portable=
+   path exists (it has a hash) but holds no =bin/ah=, so the question is whether
+   the path the stager resolves is the path the fixture wrote: the file's own
+   header mentions a =STUB_NIX= for exactly this seam, and a rename on either
+   side of it would produce precisely this message.
+
+   It reproduces in six seconds on any Linux host, which is the whole reason
+   this entry exists: it is the one item in this ledger that does not need a
+   contended runner or a lucky window to see.
+
+** Why this correction matters more than the entry
+
+   Two of this campaign's failures were first filed as fleet faults and later
+   turned out to be deterministic defects: this one, and the =TS2300= duplicate
+   that looked like three unrelated gate failures. The reverse also happened
+   twice -- =aws-lc-sys= and the =agent::monitor= pair were filed as
+   deterministic and proved intermittent. A first failure gives you the
+   mechanism; only a second tells you which kind of thing you have, and this
+   ledger should be read with that in mind.
