@@ -4031,12 +4031,14 @@ async fn run_raw_tls_mitm_launch(
 /// thread of this process panics once that file appears, so a test can make
 /// the wrapper panic while the agent runs
 /// (`capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal`
-/// in `ah-cli`). Unset, as in every real launch, it does nothing.
+/// in `ah-cli`). Unset, as in every real launch, it does nothing. Compiled
+/// only into a build with debug assertions (development and test builds):
+/// the release build that ships has neither the hook nor its variable.
+#[cfg(debug_assertions)]
 fn spawn_test_panic_trigger() {
-    let Some(trigger) = std::env::var_os("AH_LLM_API_PROXY_TEST_PANIC_TRIGGER") else {
+    let Some(trigger) = test_panic_trigger(|name| std::env::var_os(name)) else {
         return;
     };
-    let trigger = PathBuf::from(trigger);
     let _ = std::thread::Builder::new()
         .name("test-panic-trigger".to_string())
         .spawn(move || {
@@ -4045,6 +4047,17 @@ fn spawn_test_panic_trigger() {
             }
             panic!("injected capture-wrapper panic (AH_LLM_API_PROXY_TEST_PANIC_TRIGGER)");
         });
+}
+
+/// A build without debug assertions has no test hooks.
+#[cfg(not(debug_assertions))]
+fn spawn_test_panic_trigger() {}
+
+/// The file the test hook `AH_LLM_API_PROXY_TEST_PANIC_TRIGGER` names, as
+/// `var` reads the environment.
+#[cfg(debug_assertions)]
+fn test_panic_trigger(var: impl FnOnce(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    var("AH_LLM_API_PROXY_TEST_PANIC_TRIGGER").map(PathBuf::from)
 }
 
 fn expand_child_env_templates(
@@ -12305,6 +12318,21 @@ timeline:
             let unset = log_filter(&terminal, None).to_string();
             assert!(unset.contains("llm_api_proxy=debug"), "{unset}");
         }
+    }
+
+    /// The panic trigger is a test hook of a build with debug assertions,
+    /// which tests are: it follows `AH_LLM_API_PROXY_TEST_PANIC_TRIGGER`. A
+    /// build without them does not compile it in.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn the_panic_trigger_follows_its_variable() {
+        use super::test_panic_trigger;
+        let trigger = test_panic_trigger(|name| {
+            assert_eq!(name, "AH_LLM_API_PROXY_TEST_PANIC_TRIGGER");
+            Some("/tmp/trigger".into())
+        });
+        assert_eq!(trigger, Some(PathBuf::from("/tmp/trigger")));
+        assert_eq!(test_panic_trigger(|_| None), None);
     }
 
     #[test]

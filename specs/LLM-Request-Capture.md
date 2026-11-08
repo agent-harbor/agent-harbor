@@ -401,6 +401,13 @@ prints are suppressed with `--inherit-child-stdio`.
 in `ah-cli/tests/recorder_terminal_input_e2e.rs`, which makes the wrapper
 panic through the test hook `AH_LLM_API_PROXY_TEST_PANIC_TRIGGER`.)
 
+That hook is compiled only into a build with debug assertions (development
+and test builds, `#[cfg(debug_assertions)]` on `spawn_test_panic_trigger` in
+`llm-api-proxy`'s `main.rs`): a release build, the one that ships, contains
+neither the hook nor its variable's name, so the e2e test above needs a
+debug `llm-api-proxy`. The same holds for the AgentHarborFS daemon's
+`AGENTHARBORFS_DAEMON_TEST_PANIC_ON_STAT_PATH` (`stat_test_hook`).
+
 ## Process-Scoped Trust Injection
 
 Agent Harbor should prefer per-process trust configuration over global trust
