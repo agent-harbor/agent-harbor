@@ -34,7 +34,6 @@ import uuid
 
 
 ROOT = Path(__file__).resolve().parents[1]
-HELPER = ROOT / "scripts/lib/nix-gc-roots.sh"
 RELEASE_WORKFLOW = ROOT / ".github/workflows/release.yml"
 NIX_STORE = shutil.which("nix-store")
 NIX = shutil.which("nix")
@@ -87,15 +86,13 @@ echo "$output" >>"$AH_TEST_RECORD"
 # caller's root did not hold, and the only symptom the caller can report is a
 # missing file several steps later ("Missing executable .../bin/ah"), which says
 # nothing about why. So say it here, where the state still exists.
+roots="$("$AH_TEST_NIX_STORE" --query --roots "$output" 2>/dev/null | tr '\n' ' ')" || roots=
 if "$AH_TEST_NIX_STORE" --delete "$output" >/dev/null 2>&1; then
   {
     echo "stub: --delete SUCCEEDED on $output -- the caller's root did not hold"
-    echo "stub: AH_NIX_GC_ROOTS_DIR=${AH_NIX_GC_ROOTS_DIR:-<unset>}"
-    if [[ -n "${AH_NIX_GC_ROOTS_DIR:-}" && -d "${AH_NIX_GC_ROOTS_DIR}" ]]; then
-      ls -l "${AH_NIX_GC_ROOTS_DIR}" 2>&1 | sed 's/^/stub:   /'
-    else
-      echo "stub:   (no roots directory: ah_nix_gc_roots_begin not run, or not inherited)"
-    fi
+    echo "stub: roots this client could see: ${roots:-<none>}"
+    echo "stub: a root the daemon cannot resolve is ignored without a word"
+    echo "stub: (private /tmp -- see the note in scripts/lib/nix-gc-roots.sh)"
   } >&2
 fi
 echo "$output"
@@ -200,7 +197,7 @@ def unrooted_path_is_deleted_rooted_path_is_kept(sandbox):
     # the same gap between `--add` and the build as STUB_NIX.
     script = f"""
 set -euo pipefail
-source {HELPER}
+source {sandbox.tree}/scripts/lib/nix-gc-roots.sh
 ah_nix_gc_roots_begin
 for attempt in 1 2 3 4 5; do
   "$AH_TEST_NIX_STORE" --add {source} >/dev/null
@@ -230,6 +227,33 @@ printf '%s' "$AH_NIX_GC_ROOTS_DIR" >"$AH_TEST_ROOTS_RECORD"
     assert not is_valid(output), "the root outlived the shell that held it"
 
 
+def roots_live_where_the_daemon_can_resolve_them(sandbox):
+    """`--out-link` records an *indirect* root -- a link under
+    /nix/var/nix/gcroots/auto pointing at the out-link -- and the daemon resolves it
+    when it decides what is live. A root it cannot resolve is ignored without a
+    word. A systemd service with `PrivateTmp=yes`, which is every self-hosted runner
+    here, has its own /tmp, so a root in TMPDIR is dangling for the daemon and the
+    output is collectable the moment the build returns. Proven on gpu-server-001:
+    run inside `systemd-run -p PrivateTmp=yes`, `nix-store --delete` took a rooted
+    path; run outside it, the same delete was refused. So the roots belong under the
+    tree, never in TMPDIR.
+    """
+    record = sandbox.base / "roots-dir"
+    script = f"""
+set -euo pipefail
+source {sandbox.tree}/scripts/lib/nix-gc-roots.sh
+ah_nix_gc_roots_begin
+[[ -d "$AH_NIX_GC_ROOTS_DIR" ]]
+printf '%s' "$AH_NIX_GC_ROOTS_DIR" >"$AH_TEST_ROOTS_RECORD"
+"""
+    sandbox.run(["bash", "-c", script], AH_TEST_ROOTS_RECORD=str(record))
+    roots = Path(record.read_text())
+    assert roots.parent == sandbox.tree / "target", f"roots went to {roots}, not <tree>/target"
+    assert sandbox.tmp not in roots.parents, f"roots went to TMPDIR ({sandbox.tmp}): {roots}"
+    assert not list(sandbox.tmp.glob("ah-nix-gc-roots.*")), "a roots directory was left in TMPDIR"
+    assert not roots.exists(), "the trap left the roots directory behind"
+
+
 def electron_stager_survives_collection(sandbox):
     if platform.system() != "Linux":
         # `stage-electron-linux-portable-cli.sh` stages
@@ -250,7 +274,8 @@ def electron_stager_survives_collection(sandbox):
     for binary in binaries:
         assert (destination / binary).is_file(), f"{binary} was not staged"
     assert len(sandbox.built_paths()) == 3, sandbox.built_paths()
-    leftovers = list(sandbox.tmp.glob("ah-nix-gc-roots.*"))
+    leftovers = (list((sandbox.tree / "target").glob("ah-nix-gc-roots.*"))
+                 + list(sandbox.tmp.glob("ah-nix-gc-roots.*")))
     assert not leftovers, f"roots directory left behind: {leftovers}"
 
 
@@ -348,7 +373,8 @@ def main():
         print("nix is required")
         return 1
     failed = 0
-    for case in (unrooted_path_is_deleted_rooted_path_is_kept, electron_stager_survives_collection,
+    for case in (unrooted_path_is_deleted_rooted_path_is_kept,
+                 roots_live_where_the_daemon_can_resolve_them, electron_stager_survives_collection,
                  macos_recipes_survive_collection, macos_recipes_fail_when_the_build_fails,
                  release_sources_have_no_unrooted_build):
         with tempfile.TemporaryDirectory(prefix="ah-nix-gc-roots-test-") as temporary:
