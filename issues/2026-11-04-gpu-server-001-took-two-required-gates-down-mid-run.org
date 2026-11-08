@@ -741,3 +741,56 @@
    deterministic and proved intermittent. A first failure gives you the
    mechanism; only a second tells you which kind of thing you have, and this
    ledger should be read with that in mind.
+
+* A pattern: build-time archive downloads are this campaign's commonest gate failure
+
+  Three different required checks, three different archives, three runs:
+
+  | check                              | archive it could not fetch                            | symptom      |
+  |------------------------------------+-------------------------------------------------------+--------------|
+  | =Rust tests \vert windows-x64= dev env | =gcc-winlibs@16.1.0= from a GitHub release page        | HTTP *504*   |
+  | =Deploy Docs/WebUI/Website=        | =codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz= | HTTP *504*, all mirrors |
+  | =webui=                            | the =runquota= flake input archive                     | 4 retries, all failed |
+
+  The third is run f87f021eed's, where =webui= had been green on the two trees
+  before it:
+
+  #+begin_example
+  unpacking 'github:metacraft-labs/runquota/bf799831...' into the Git cache...
+  warning: unable to download '.../runquota/archive/bf799831....tar.gz'   (x4)
+  error: ... while updating the flake input 'nixos-modules/reprobuild/runquota-src'
+  error: Failed to open archive (Source threw exception: unable to download ...)
+  #+end_example
+
+  None of the three is about this repository's code. All three are
+  *fixed-output derivations and install steps fetching third-party archives at
+  build time, on every run, with nothing persisting between runs*. Each run is
+  therefore a fresh opportunity for somebody else's CDN, release page or git
+  host to fail a required check, and across this campaign that has happened
+  more often than any defect in the tree.
+
+** Why this belongs in a ledger rather than in three issue files
+
+   Counted individually they look like bad luck. Counted together they are the
+   largest single cause of required-check failure recorded here -- larger than
+   the contended-host timeouts, larger than the wall-clock assertions, larger
+   than every genuine defect this campaign fixed. That is the fact worth
+   acting on, and it is invisible unless the three are put side by side.
+
+** What would actually reduce it
+
+   Not retries: every one of these already retried (four attempts each for the
+   gcc archive and the runquota input, and curl's own retry loop for the codex
+   tarball) and still failed. The fetches need to stop happening per run:
+
+   - the =repro= tool store cached, which
+     [[file:2026-10-10-windows-ci-test-shards-never-reach-their-test-step.org]]
+     argues for on its own merits and which removes the gcc archive;
+   - the Nix store and flake-input cache warm from the Attic substituter rather
+     than from upstream git hosts, which removes the runquota fetch;
+   - the devshell's FOD inputs mirrored into Attic, which removes the codex
+     tarball.
+
+   All three are the same remedy in different clothes: fetch once into
+   infrastructure this fleet controls, then never again from the internet on a
+   gate's critical path.
