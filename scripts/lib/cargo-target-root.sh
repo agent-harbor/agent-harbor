@@ -30,6 +30,10 @@
 # `~/.cache/ah`, and a root resolved too narrowly makes the reaper blind to
 # every checkout but one. Hence one definition, sourced.
 #
+# `scripts/prune-cargo-target-units.sh` deletes inside ONE target dir and does
+# not resolve the root; it uses `ah_cargo_target_root_is_sane` on the target
+# dir's parent, so it refuses exactly the trees the sweeps above refuse.
+#
 # `scripts/sweep-cargo-deps.sh` also deletes inside this tree, but it is NOT a
 # consumer of this library and must not become one by reflex: it works on ONE
 # workspace's target dir (`${CARGO_TARGET_DIR:-$repo_root/target}`), a level

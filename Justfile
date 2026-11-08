@@ -4812,10 +4812,15 @@ test-reap-orphan-test-binaries:
 # Then the LRU eviction of whole target dirs: least-recently-used first until
 # the cap and free-space floor hold, never a dir a live process holds (cwd, fd,
 # mmap, exe, argv, CARGO_TARGET_DIR, flock) or the current shell's, and the
-# detached, rate-limited, locked launch the dev shell performs.
+# detached, rate-limited, locked launch the dev shell performs. Then the
+# pruning inside one target dir, on a real two-crate fixture that two
+# revisions build into: within its cap, the current revision rebuilds
+# nothing, and held artifacts, a live session's units and everything outside
+# the root survive.
 test-sweep-cargo-target:
     @bash "{{root-dir}}/tests/sweep-cargo-target-test"
     @bash "{{root-dir}}/tests/sweep-cargo-target-lru-test"
+    @bash "{{root-dir}}/tests/prune-cargo-target-units-test"
 
 # Validate current executable flake outputs and fail-closed installer evaluation.
 test-nix-flake-output-contract:
@@ -9230,6 +9235,19 @@ sweep-cargo-target *args:
 [doc('Evict least-recently-built whole target dirs to keep the cargo-target root under its cap (see --help)')]
 sweep-cargo-target-lru *args:
     "{{root-dir}}/scripts/sweep-cargo-target-lru.sh" {{args}}
+
+# Keep ONE target dir (this shell's $CARGO_TARGET_DIR by default) within a
+# per-profile cap by pruning whole Cargo units, least recently used first.
+# Never prunes a unit used within the hour, a unit of a suite that is still
+# running, or one with a file a live process holds; a running cargo (held
+# `.cargo-lock`) defers the profile. scripts/run-test-suite.sh already runs it
+# before and after every suite, and the dev shell hourly; this recipe runs it
+# in the foreground. Start with `--dry-run`. Default cap 120G per profile. See
+# scripts/prune-cargo-target-units.sh --help and
+# docs/contributors/Cargo-Target-Disk-Policy.md § 7.
+[doc('Prune least-recently-used Cargo units inside one target dir to keep each profile under its cap (see --help)')]
+prune-cargo-target-units *args:
+    "{{root-dir}}/scripts/prune-cargo-target-units.sh" {{args}}
 
 # Evict stale `deps/` artifacts from the shared Cargo target root.
 #
