@@ -441,23 +441,45 @@ async fn a_named_session_keeps_its_account_and_its_refusal() {
     );
 }
 
-/// The times of the relay's failed capture-session requests, in
+/// When the relay sent each of its failed capture-session requests, in
 /// milliseconds from the first.
+///
+/// This is the line's `sent`, not its `time`: the relay counts the wait
+/// before its next request from when it sent the last one, while `time` is
+/// written once the proxy has answered, so on a loaded host a slow answer
+/// would make one gap of `time` look long and the next one short
+/// (LRC-AREQ5 of `specs/LLM-Request-Capture.md`).
 fn failed_request_offsets(relay: &Relay) -> Vec<i64> {
-    let times: Vec<chrono::DateTime<chrono::Utc>> = relay
+    let sent: Vec<chrono::DateTime<chrono::Utc>> = relay
         .reopen_lines()
         .iter()
         .filter(|line| line["outcome"] == "capture_session_reopen_failed")
-        .filter_map(|line| line["time"].as_str()?.parse().ok())
+        .map(|line| {
+            line["sent"]
+                .as_str()
+                .and_then(|sent| sent.parse().ok())
+                .unwrap_or_else(|| panic!("a capture-session request line without `sent`: {line}"))
+        })
         .collect();
-    times.iter().map(|time| (*time - times[0]).num_milliseconds()).collect()
+    sent.iter().map(|at| (*at - sent[0]).num_milliseconds()).collect()
 }
 
-/// Send requests through `relay` every 25 ms for `during`; every answer.
-async fn keep_requesting(relay: &Relay, ca_pem: &str, during: Duration) -> Vec<Answer> {
-    let until = tokio::time::Instant::now() + during;
+/// Send requests through `relay` every 25 ms until it has made `failed`
+/// failed capture-session requests in all, or for at most `within`; every
+/// answer.
+///
+/// Stopping on the count rather than after a fixed time keeps a load-delayed
+/// last request from dropping the count: the spacing, not the count in a
+/// window, is what the caller checks.
+async fn keep_requesting(
+    relay: &Relay,
+    ca_pem: &str,
+    failed: usize,
+    within: Duration,
+) -> Vec<Answer> {
+    let until = tokio::time::Instant::now() + within;
     let mut answers = Vec::new();
-    while tokio::time::Instant::now() < until {
+    while failed_request_offsets(relay).len() < failed && tokio::time::Instant::now() < until {
         answers.push(request(relay.addr, ca_pem).await);
         sleep(Duration::from_millis(25)).await;
     }
@@ -549,7 +571,9 @@ async fn with_no_account_left_the_agent_is_told_and_the_relay_backs_off() {
     open(serde_json::json!({ "ah_session_id": "another-launch", "agent": "claude" })).await;
     setup.remove_account(AgentSoftware::Claude, HOST_CLAUDE_ACCOUNT).await;
 
-    let answers = keep_requesting(&relay, &ca_pem, Duration::from_millis(4300)).await;
+    // Five requests, at 0, 0.4, 1.2, 2.8 and 4.4 s; 15 s is room for a
+    // loaded host, not part of what is checked.
+    let answers = keep_requesting(&relay, &ca_pem, 5, Duration::from_secs(15)).await;
     log.line(format!(
         "{} answers; tunnel log: {:?}",
         answers.len(),
@@ -568,17 +592,23 @@ async fn with_no_account_left_the_agent_is_told_and_the_relay_backs_off() {
     log.check(provider.drain().is_empty(), "nothing reached the provider");
     let offsets = failed_request_offsets(&relay);
     log.line(format!("failed capture-session requests at {offsets:?} ms"));
-    // At 0, 0.4, 1.2, 2.8 and 4.4 s: four or five within the 4.3 s (the
-    // last may fall just past it); a fixed 0.4 s would make eleven.
+    // Each gap is at least its wait (less 5 ms: `sent` is rounded to the
+    // millisecond and read just after the relay's own clock) and at most
+    // 0.6 s more (the next tunnel to reach the relay after the wait). A
+    // fixed first wait makes every gap 0.4 s, a wait that does not stop at
+    // the longest makes the last 3.2 s, and a relay that asks more often
+    // makes a gap shorter than its wait.
     let gaps: Vec<i64> = offsets.windows(2).map(|pair| pair[1] - pair[0]).collect();
     let expected = [400, 800, 1600, 1600];
     log.check(
-        (4..=5).contains(&offsets.len())
+        offsets.len() == 5
             && gaps
                 .iter()
                 .zip(expected)
                 .all(|(gap, want)| *gap >= want - 5 && *gap < want + 600),
-        format!("the requests back off ({expected:?} ms apart): gaps {gaps:?}"),
+        format!(
+            "five requests that back off ({expected:?} ms apart): at {offsets:?}, gaps {gaps:?}"
+        ),
     );
     log.check(
         relay.lines().iter().any(|line| {
@@ -614,8 +644,10 @@ async fn with_no_account_left_the_agent_is_told_and_the_relay_backs_off() {
     let before = failed_request_offsets(&relay).len();
     open(serde_json::json!({ "ah_session_id": "a-third-launch", "agent": "claude" })).await;
     setup.remove_account(AgentSoftware::Claude, HOST_CLAUDE_ACCOUNT).await;
-    // The first request may wait for the success's own first wait.
-    keep_requesting(&relay, &ca_pem, Duration::from_millis(1300)).await;
+    // The first request may wait for the success's own first wait. Two
+    // requests come within 0.8 s with the reset and within 2 s without it
+    // (the longest wait); 15 s is room for a loaded host.
+    keep_requesting(&relay, &ca_pem, before + 2, Duration::from_secs(15)).await;
     let offsets = failed_request_offsets(&relay);
     let after: Vec<i64> = offsets[before..].to_vec();
     log.line(format!(
@@ -623,7 +655,7 @@ async fn with_no_account_left_the_agent_is_told_and_the_relay_backs_off() {
         relay.lines()
     ));
     log.check(
-        after.len() >= 2 && after[1] - after[0] >= 395 && after[1] - after[0] < 1000,
+        after.len() == 2 && after[1] - after[0] >= 395 && after[1] - after[0] < 1000,
         format!("the first failure after a served tunnel waits the first wait again: {after:?}"),
     );
 }

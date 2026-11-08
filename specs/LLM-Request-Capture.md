@@ -1778,13 +1778,18 @@ it answers the agent. The agent sees an opened tunnel, not
   `CONNECT`; before LRC-AREQ5 that relay stopped working instead.
 - **Recorded.** Each request is one line of `relay-tunnels.jsonl`, written
   even past the file's 4 MiB soft limit as a refusal is:
-  `{"time", "method": "POST", "target": <the proxy's host:port>, "route":
-"remote_proxy", "outcome": "capture_session_reopened" |
-"capture_session_reopen_failed", "status": <the proxy's answer to the
-request, 0 when there was none>, "code": <the refusal that triggered it>,
+  `{"time", "method": "POST", "target": <the proxy's host:port>, "sent":
+<when the relay sent the request>, "route": "remote_proxy", "outcome":
+"capture_session_reopened" | "capture_session_reopen_failed", "status":
+<the proxy's answer to the request, 0 when there was none>, "code": <the
+refusal that triggered it>,
 "previous_capture_session_id", "capture_session_id", "account",
 "selection_reason", "detail"}`, and a `tracing` event (`info` when it
-  succeeded, `warn` when it did not). A capture session id is not a
+  succeeded, `warn` when it did not). `time` is when the answer came back
+  (or the request gave up) and `sent` when the request went out, both UTC
+  RFC 3339 with milliseconds; the wait before the next request counts from
+  `sent`, so the spacing of `sent` is the relay's back-off however long the
+  proxy took to answer. A capture session id is not a
   credential: the proxy binds each id to the device and the token, so the
   log may name them, which correlates it with the proxy's own
   `closed capture session` lines and with its refusal lines, which name the
