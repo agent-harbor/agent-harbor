@@ -1,4 +1,4 @@
-#+TITLE: On macOS a stop signal to a captured launch does not reach the agent
+#+TITLE: On macOS a stop signal to =ah agent start= does not reach the agent
 
 * Issue
   :PROPERTIES:

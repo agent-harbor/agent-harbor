@@ -2283,8 +2283,8 @@ fn log_filter(
                     // end a token's match early.
                     let shown = ah_rest_api_contract::redaction::redact_secret_tokens(directives);
                     note = Some(format!(
-                        "{PROXY_LOG_ENV}={shown:?} is not a log filter ({error}); this \
-                         log keeps the default filter {DEFAULT_LOG_FILTER}"
+                        "{PROXY_LOG_ENV}={shown:?} is not a log filter ({error}); the \
+                         default filter {DEFAULT_LOG_FILTER} applies"
                     ));
                     None
                 }
@@ -2335,25 +2335,21 @@ fn init_tracing(destination: LogDestination) -> Option<ah_logging::LoggingGuard>
                 Ok(guard) => {
                     ah_logging::install_panic_hook();
                     if let Some(note) = note {
-                        // The agent has not started: the terminal is still
-                        // the operator's, who set the variable. The line is
-                        // scrubbed as the record is by the log's writer, so a
-                        // credential pasted into the variable is not echoed.
-                        use std::io::Write as _;
-                        let said = ah_rest_api_contract::redaction::redact_secret_tokens(&note);
-                        let _ = writeln!(std::io::stderr().lock(), "llm-api-proxy: {said}");
+                        say_before_the_agent_starts(&note);
                         tracing::warn!("{note}");
                     }
                     Some(guard)
                 }
                 Err(error) => {
-                    use std::io::Write as _;
-                    let _ = writeln!(
-                        std::io::stderr().lock(),
-                        "llm-api-proxy: cannot open the log file {}: {error:#}; this launch \
-                         keeps no log",
+                    say_before_the_agent_starts(&format!(
+                        "cannot open the log file {}: {error:#}; this launch keeps no log",
                         path.display()
-                    );
+                    ));
+                    // Without a log, this line is the only way the operator
+                    // who set the variable learns that it was not used.
+                    if let Some(note) = note {
+                        say_before_the_agent_starts(&note);
+                    }
                     None
                 }
             }
@@ -2375,6 +2371,17 @@ fn init_tracing(destination: LogDestination) -> Option<ah_logging::LoggingGuard>
             None
         }
     }
+}
+
+/// Say `line` on stderr, as one line of the wrapper's own, while it sets up
+/// its log. The agent has not started: the terminal is still the operator's.
+/// The line is scrubbed as a record is by the log's writer
+/// (`redact_secret_tokens`), so a credential in it, such as one pasted into
+/// `AH_LLM_API_PROXY_LOG`, is not echoed.
+fn say_before_the_agent_starts(line: &str) {
+    use std::io::Write as _;
+    let said = ah_rest_api_contract::redaction::redact_secret_tokens(line);
+    let _ = writeln!(std::io::stderr().lock(), "llm-api-proxy: {said}");
 }
 
 /// Handle exposed by [`NotificationSocketServer`] for graceful shutdown
@@ -12441,12 +12448,11 @@ timeline:
     const INIT_TRACING_CHILD_LOG: &str = "AH_TEST_INVALID_PROXY_LOG_FILE";
 
     /// In the child of [`run_init_tracing_child`]: set up the file log and
-    /// exit. Elsewhere: return.
+    /// exit. Elsewhere: return. Whether the log file opened is for the
+    /// parent to check, from the file.
     fn init_tracing_if_a_child() {
         if let Some(log) = std::env::var_os(INIT_TRACING_CHILD_LOG) {
-            let guard = super::init_tracing(LogDestination::File(PathBuf::from(log)));
-            assert!(guard.is_some(), "the log file opens");
-            drop(guard);
+            drop(super::init_tracing(LogDestination::File(PathBuf::from(log))));
             std::process::exit(0);
         }
     }
@@ -12456,16 +12462,24 @@ timeline:
     /// the log file's text and the path of the report written for the run.
     fn run_init_tracing_child(test: &str, value: &str) -> (String, String, PathBuf) {
         let dir = tempfile::tempdir().expect("temp dir");
-        let log = dir.path().join("wrapper.log");
+        run_init_tracing_child_logging_to(test, value, &dir.path().join("wrapper.log"))
+    }
+
+    /// [`run_init_tracing_child`] with the log file at `log`.
+    fn run_init_tracing_child_logging_to(
+        test: &str,
+        value: &str,
+        log: &FsPath,
+    ) -> (String, String, PathBuf) {
         let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args(["--exact", test, "--test-threads=1", "--nocapture"])
-            .env(INIT_TRACING_CHILD_LOG, &log)
+            .env(INIT_TRACING_CHILD_LOG, log)
             .env(super::PROXY_LOG_ENV, value)
             .env_remove("RUST_LOG")
             .output()
             .expect("the child runs");
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+        let log_text = std::fs::read_to_string(log).unwrap_or_default();
         let report = write_unit_test_log(
             "invalid-proxy-log",
             &format!(
@@ -12571,6 +12585,45 @@ timeline:
         assert!(
             log_text.lines().any(|line| line.contains("WARN") && line.ends_with(said)),
             "the WARN record says what the stderr line says; see {}",
+            report.display()
+        );
+    }
+
+    /// A log file that cannot be opened does not hide an
+    /// `AH_LLM_API_PROXY_LOG` that does not parse: both are said, one line
+    /// each and the log file's first, before the agent starts. The operator
+    /// who set the variable learns that it was not used, as with a log file.
+    #[test]
+    fn an_invalid_ah_llm_api_proxy_log_is_said_when_the_log_file_cannot_be_opened() {
+        const INVALID: &str = "llm_api_proxy=verbose";
+        init_tracing_if_a_child();
+        let dir = tempfile::tempdir().expect("temp dir");
+        // A regular file where the log's directory should be: the log file
+        // cannot be created beneath it.
+        let not_a_dir = dir.path().join("not-a-dir");
+        std::fs::write(&not_a_dir, b"").expect("a plain file");
+        let (stderr, _, report) = run_init_tracing_child_logging_to(
+            "tests::an_invalid_ah_llm_api_proxy_log_is_said_when_the_log_file_cannot_be_opened",
+            INVALID,
+            &not_a_dir.join("wrapper.log"),
+        );
+        let lines: Vec<&str> = stderr.lines().filter(|line| !line.trim().is_empty()).collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "one line for the log file, one for the filter; see {}",
+            report.display()
+        );
+        assert!(
+            lines[0].starts_with("llm-api-proxy: ") && lines[0].contains("cannot open the log file"),
+            "the log file's line is said first; see {}",
+            report.display()
+        );
+        assert!(
+            lines[1].starts_with("llm-api-proxy: ")
+                && lines[1].contains(super::PROXY_LOG_ENV)
+                && lines[1].contains(INVALID),
+            "the filter's line is said after it; see {}",
             report.display()
         );
     }

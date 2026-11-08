@@ -47,7 +47,7 @@ pub fn run_agent_as_stand_in(
     let status = forward_signals::run_as_stand_in(agent)?;
     let exit_code = forward_signals::stand_in_exit_code(status);
     let stopped = exits_because_of_a_stop(
-        forward_signals::termination_signal_received_while_forwarding(),
+        &forward_signals::termination_signals_received_while_forwarding(),
         exit_code,
     );
     end_reservation(reservation, stopped);
@@ -59,21 +59,25 @@ pub fn run_agent_as_stand_in(
 const STOPS: [libc::c_int; 3] = [libc::SIGHUP, libc::SIGINT, libc::SIGTERM];
 
 /// Whether a wrapper that passed stops on to the agent and outlived them
-/// exits because of one: it received a stop while the agent ran
-/// (`received`), and it exits with `exit_code` `128 + N` for a stop `N`,
-/// because the agent ended on a stop too (killed by one, or exiting with the
-/// code a shell reports for that). An agent killed by `SIGKILL` after a
-/// received `SIGTERM` counts too: the stop was escalated, as a supervisor
-/// does with an agent the `SIGTERM` did not end. An agent that survived the
-/// stop and later exited on its own leaves another code, and the wrapper,
-/// which outlived the stop, then exits as without one.
+/// exits because of one: it received a stop while the agent ran (`received`
+/// holds every stop it received), and it exits with `exit_code` `128 + N`
+/// for a stop `N`, because the agent ended on a stop too (killed by one, or
+/// exiting with the code a shell reports for that). An agent killed by
+/// `SIGKILL` after a received `SIGTERM` counts too, whichever stop came
+/// first: the `SIGTERM` was escalated, as a supervisor does with an agent it
+/// did not end, and a Ctrl-C the agent survived before it changes nothing.
+/// An agent that survived the stops and later exited on its own leaves
+/// another code, and the wrapper, which outlived them, then exits as without
+/// one.
 #[cfg(unix)]
-pub fn exits_because_of_a_stop(received: Option<libc::c_int>, exit_code: i32) -> bool {
-    match received {
-        None => false,
-        Some(libc::SIGTERM) if exit_code == 128 + libc::SIGKILL => true,
-        Some(_) => STOPS.iter().any(|stop| exit_code == 128 + stop),
+pub fn exits_because_of_a_stop(received: &[libc::c_int], exit_code: i32) -> bool {
+    if received.is_empty() {
+        return false;
     }
+    if exit_code == 128 + libc::SIGKILL {
+        return received.contains(&libc::SIGTERM);
+    }
+    STOPS.iter().any(|stop| exit_code == 128 + stop)
 }
 
 #[cfg(unix)]
@@ -354,12 +358,22 @@ mod tests {
             // The local launch on Linux: the stand-in agent is a shell that
             // stops its parent, this wrapper, which passes the stop on.
             #[cfg(target_os = "linux")]
-            "agent-survives-sigint" | "agent-ends-on-sigterm" | "agent-killed-after-sigterm" => {
+            "agent-survives-sigint"
+            | "agent-ends-on-sigterm"
+            | "agent-killed-after-sigterm"
+            | "agent-killed-after-sigint-then-sigterm" => {
                 let script = match scenario {
                     // Ignores the SIGINT it is passed and exits normally.
                     "agent-survives-sigint" => "trap '' INT; kill -INT $PPID; sleep 0.5; exit 0",
                     // Ends on the SIGTERM it is passed.
                     "agent-ends-on-sigterm" => "kill -TERM $PPID; exec sleep 30",
+                    // Survives the Ctrl-C it is passed, as an interactive
+                    // agent does, then ignores the SIGTERM of a session stop
+                    // and is killed by SIGKILL, as a supervisor escalates.
+                    "agent-killed-after-sigint-then-sigterm" => {
+                        "trap '' INT TERM; kill -INT $PPID; sleep 0.3; kill -TERM $PPID; \
+                         sleep 0.5; kill -KILL $$"
+                    }
                     // Ignores the SIGTERM it is passed, then is killed by
                     // SIGKILL, as a supervisor escalates.
                     _ => "trap '' TERM; kill -TERM $PPID; sleep 0.5; kill -KILL $$",
@@ -508,11 +522,15 @@ mod tests {
     fn only_an_exit_on_a_stop_after_one_was_received_is_a_stop() {
         use super::exits_because_of_a_stop as stop;
         for signal in [libc::SIGHUP, libc::SIGINT, libc::SIGTERM] {
-            assert!(stop(Some(libc::SIGINT), 128 + signal), "{signal}");
-            assert!(!stop(None, 128 + signal), "no stop received: {signal}");
+            assert!(stop(&[libc::SIGINT], 128 + signal), "{signal}");
+            assert!(!stop(&[], 128 + signal), "no stop received: {signal}");
         }
         for code in [0, 1, 2, 128, 128 + libc::SIGQUIT] {
-            assert!(!stop(Some(libc::SIGTERM), code), "exit code {code}");
+            assert!(!stop(&[libc::SIGTERM], code), "exit code {code}");
+            assert!(
+                !stop(&[libc::SIGINT, libc::SIGTERM], code),
+                "two stops, exit code {code}"
+            );
         }
     }
 
@@ -539,19 +557,56 @@ mod tests {
         assert_notice_in_log_not_on_stderr(&output, &log);
     }
 
+    /// The `SIGTERM` that makes an agent's 137 a stop need not be the first
+    /// stop the wrapper received: an operator's Ctrl-C the agent survived,
+    /// then a session stop's `SIGTERM` it ignored and a supervisor's
+    /// `SIGKILL`, is the same TERM-then-KILL escalation, and the kept notices
+    /// go to the log file, not to the terminal being shut down.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_agent_killed_after_a_sigint_then_a_sigterm_writes_the_kept_notices_to_the_log_file() {
+        child_if_asked();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let log = dir.path().join("wrapper.log");
+        let output = run_child(
+            "terminal_reservation::tests::an_agent_killed_after_a_sigint_then_a_sigterm_writes_the_kept_notices_to_the_log_file",
+            "agent-killed-after-sigint-then-sigterm",
+            &log,
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(128 + libc::SIGKILL),
+            "the wrapper reports the agent's end on SIGKILL: {output:?}"
+        );
+        assert_notice_in_log_not_on_stderr(&output, &log);
+    }
+
     /// An agent killed by `SIGKILL` (exit `128 + 9`, 137) after the wrapper
     /// received a `SIGTERM` and passed it on was escalated from that stop
     /// (a supervisor's TERM-then-KILL), so the wrapper exits because of the
-    /// stop. Only a `SIGTERM` makes it one: after a `SIGINT` or `SIGHUP`,
-    /// or with no stop received, 137 is an exit as any other.
+    /// stop. Only a `SIGTERM` makes it one, whether or not another stop
+    /// came first: after only a `SIGINT` or `SIGHUP`, or with no stop
+    /// received, 137 is an exit as any other.
     #[test]
     fn a_sigkill_after_a_received_sigterm_is_a_stop() {
         use super::exits_because_of_a_stop as stop;
         let killed = 128 + libc::SIGKILL;
-        assert!(stop(Some(libc::SIGTERM), killed), "SIGTERM, then 137");
-        assert!(!stop(Some(libc::SIGINT), killed), "SIGINT, then 137");
-        assert!(!stop(Some(libc::SIGHUP), killed), "SIGHUP, then 137");
-        assert!(!stop(None, killed), "no stop received, 137");
+        assert!(stop(&[libc::SIGTERM], killed), "SIGTERM, then 137");
+        assert!(
+            stop(&[libc::SIGINT, libc::SIGTERM], killed),
+            "SIGINT and SIGTERM, then 137"
+        );
+        assert!(
+            stop(&[libc::SIGHUP, libc::SIGTERM], killed),
+            "SIGHUP and SIGTERM, then 137"
+        );
+        assert!(!stop(&[libc::SIGINT], killed), "SIGINT, then 137");
+        assert!(!stop(&[libc::SIGHUP], killed), "SIGHUP, then 137");
+        assert!(
+            !stop(&[libc::SIGHUP, libc::SIGINT], killed),
+            "SIGHUP and SIGINT, then 137"
+        );
+        assert!(!stop(&[], killed), "no stop received, 137");
     }
 
     /// A signal ignored when the handlers are installed (`nohup`) stays

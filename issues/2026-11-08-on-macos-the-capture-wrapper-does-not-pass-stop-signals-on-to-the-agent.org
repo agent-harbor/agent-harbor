@@ -11,7 +11,7 @@
 * Observed
 
   This issue is the capture wrapper on macOS. =ah agent start= on macOS is
-  issues/2026-10-21-on-macos-a-stop-signal-to-a-captured-launch-does-not-reach-the-agent.org,
+  issues/2026-10-21-on-macos-a-stop-signal-to-ah-agent-start-does-not-reach-the-agent.org,
   and the device relay on Linux is
   issues/2026-11-08-the-linux-device-relay-does-not-pass-stop-signals-on-to-the-agent.org.
 
@@ -100,7 +100,7 @@
 
 * Related
 
-  - issues/2026-10-21-on-macos-a-stop-signal-to-a-captured-launch-does-not-reach-the-agent.org
+  - issues/2026-10-21-on-macos-a-stop-signal-to-ah-agent-start-does-not-reach-the-agent.org
     (the same gap one level up: =ah agent start= waiting for the wrapper).
     A port of =forward_signals= to macOS serves both issues.
   - issues/2026-11-08-the-linux-device-relay-does-not-pass-stop-signals-on-to-the-agent.org

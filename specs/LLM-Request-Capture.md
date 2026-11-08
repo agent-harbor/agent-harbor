@@ -411,14 +411,15 @@ to stderr after the agent's exit, as without a signal.
 On Linux the local launch passes the stop on to the agent and outlives it
 (see above), then exits with the agent's code: it exits because of the stop
 when it received one while the agent ran
-(`forward_signals::termination_signal_received_while_forwarding`) and the
+(`forward_signals::termination_signals_received_while_forwarding`) and the
 agent ended on a stop too, so that the wrapper exits with `128 + N` for
 `SIGHUP`, `SIGINT` or `SIGTERM` (the agent killed by one, or exiting with the
 code a shell reports for that). An agent killed by `SIGKILL` (exit 137) after
-the wrapper received a `SIGTERM` and passed it on counts too: the `SIGTERM`
+the wrapper received a `SIGTERM` and passed it on counts too, whether or not
+another stop came before it (a Ctrl-C the agent survived): the `SIGTERM`
 was escalated, as a supervisor does with an agent that does not end on it.
-After a `SIGINT` or `SIGHUP`, or with no stop received, 137 is an exit like
-any other. Only then does the reservation end into the
+After only a `SIGINT` or `SIGHUP`, or with no stop received, 137 is an exit
+like any other. Only then does the reservation end into the
 log file. The device relay (on Linux, issue
 `2026-11-08-the-linux-device-relay-does-not-pass-stop-signals-on-to-the-agent`)
 and every launch on other Unix platforms (issue
@@ -437,7 +438,8 @@ the agent's exit.
 Before the agent starts and after it exits the wrapper
 may write to stderr: a log file that cannot be opened is said in one line
 before the agent starts (the launch then keeps no log; it never falls back
-to the terminal), and so is an `AH_LLM_API_PROXY_LOG` that does not parse;
+to the terminal), and so is an `AH_LLM_API_PROXY_LOG` that does not parse,
+in a line of its own after that one when both hold;
 the device CA refusal (decision Q108) comes before the agent too, and the
 relay's refused-tunnel summary
 ([Remote-mode launch](#remote-mode-launch-device-relay), decision Q104) after it.
