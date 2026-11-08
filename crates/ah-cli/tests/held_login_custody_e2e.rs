@@ -1526,6 +1526,23 @@ async fn import_claude_takes_custody_of_the_login_and_retires_its_entry() {
         &env,
     );
     log.check(!ok, "without a terminal the import fails");
+    if cfg!(target_os = "macos") {
+        // On macOS custody of a Claude Code claude.ai login is refused by
+        // design (Q40): Claude Code keeps it in the login Keychain, which
+        // Agent Harbor never modifies, so the file this test retires is not
+        // the live copy there. The flow below is the Linux proxy host's.
+        log.check(
+            stderr.contains("cannot be taken into custody on macOS"),
+            "macOS refuses custody of a Claude Code login, naming why",
+        );
+        log.check(
+            std::fs::read(&native).expect("read") == original
+                && proxy.entry("work-claude", AgentSoftware::Claude).await.is_none()
+                && sim.grants().is_empty(),
+            "nothing was stored, retired or refreshed",
+        );
+        return;
+    }
     log.check(
         stderr.contains("entries claudeAiOauth") && stderr.contains(&native.display().to_string()),
         "naming the file and its claude.ai entry",

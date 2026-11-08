@@ -46,7 +46,9 @@
   exception, which the M21 spec currently rules out. The test should not be
   weakened to accept an empty push.
 
-* To reproduce
+* Evidence
+
+** To reproduce
 
   #+begin_src sh
   # inside the dev shell
@@ -55,3 +57,28 @@
 
   Found while re-checking the Credential-Automation M17 landing's full ah-cli
   run against the cb08e299f1 baseline, name by name.
+
+** Also observed
+
+  - agent-harbor @ 6e0365aaaf, in a clean worktree and with the History
+    Backfill Robustness HBR7 working copy on top (filed separately as a
+    duplicate the same day and folded in here).
+  - agent-harbor @ 405632a1a1 (agents), macOS aarch64, 2026-11-08: the
+    same refusal at the first push, after the test's chat-history store was
+    given a keychain of its own.
+
+* Related
+
+  - =milestones/2026-10-18-History-Backfill-Robustness.milestones.org= (HBR2,
+    whose end-to-end test this is).
+
+* Suggested fix
+
+  Re-base the test's two profiles on a provider whose session cookies are
+  not device-bound by policy (for example ChatGPT or Claude cookies, with a
+  backfill of that provider), keeping the three cases (the vault holds a
+  newer push; the source browser holds a newer session; neither) and the
+  refresh run; or, if the staleness assessment of a Gemini profile is meant
+  to report the vault as never holding a copy, assert that instead and cover
+  the vault case with another provider. Either way the test must keep
+  failing when the staleness assessment ignores a newer vault copy.

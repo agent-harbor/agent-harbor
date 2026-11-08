@@ -52,4 +52,6 @@
 * Related
 
   - =issues/2026-10-10-an-explicit-dirty-starting-point-is-refused-under-default-flags.org=:
-    the other =ah-cli= failure from the same commit.
+    the other =ah-cli= failure from the same commit (closed 2026-11-08: the
+    metadata commit no longer touches the index, 5025450ee, and its test now
+    asserts that).

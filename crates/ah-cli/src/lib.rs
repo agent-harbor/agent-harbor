@@ -173,6 +173,8 @@ pub mod tui;
 pub(crate) mod unit_test_log;
 pub mod upgrade_cmd;
 pub mod use_cmd;
+pub mod viewer_respawn;
+pub mod viewer_upgrade;
 pub mod vm;
 pub mod voice;
 pub mod webui;

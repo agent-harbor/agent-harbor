@@ -213,30 +213,54 @@
 
 ** LU-M4: Viewers upgrade in place behind an "upgrading" placeholder
    :PROPERTIES:
-   :status: planned
-   :implementer: a new worker session (parallel with M5/M6 once M3 lands)
+   :status: in_progress
+   :implementer: worker session lu-cursor-m4 (fleet, launched by agent-upgrades)
    :reviewer: a separate adversarial reviewer session
    :parallel: yes, after LU-M3
    :depends_on: LU-M3
    :END:
 
-   Spec: Live-Upgrades.md § Viewer Upgrades; OD-3 (decided).
+   Spec: Live-Upgrades.md § Viewer Upgrades; OD-3 (decided). Amended in
+   LU-M4 (§ Trigger, § Restart in place step 2, § Running an older build;
+   each marked "Amended in LU-M4").
 
 *** Deliverables
-    - [ ] Trigger (activation pointer, =ViewerUpgradeRequested=), the
+    - [-] Trigger (activation pointer, =ViewerUpgradeRequested=), the
       placeholder, the restart state file, =execve= of the new build, and
       the fallback to the previous build.
-    - [ ] The =--check-viewer= pre-flight before the =execve=, and the wait
+      - [X] The activation-pointer trigger (=current.json=, else the stable
+        launcher on =PATH=), compared by =AH_RUNTIME_ROOT= about once a
+        second; the placeholder over the dimmed screen; the 0600
+        =viewer-restart-<pid>.json= state file; =execve= as
+        =--resume-viewer=; the fallback with the failure on the status row,
+        not retried for the same build (=crates/ah-cli/src/viewer_upgrade.rs=,
+        =session_attach_terminal.rs= =watch_for_upgrades=).
+      - [X] The viewer of a launch waits (up to 10 s) for its runner's
+        =runner.sock= before it resolves its route: it used to fall through
+        to the daemon's WebSocket for its whole life when it started before
+        the runner served the socket, and then could neither repaint from
+        the runner nor upgrade.
+      - [ ] =ViewerUpgradeRequested=: viewers have no daemon control
+        connection, and its sender is =ah upgrade apply= step (2) (LU-M7).
+        The pointer trigger already moves every viewer after an activation.
+    - [-] The =--check-viewer= pre-flight before the =execve=, and the wait
       while the session reports =RunnerReplacing=.
-    - [ ] Running an older build outside the newer session (§ Running an
+      - [X] =--check-viewer= (follows the session as a plain follower,
+        answers =ready=, 10 s budget, killed when it runs out).
+      - [ ] The wait while the session reports =RunnerReplacing=: the
+        message does not exist yet (LU-M6 adds it). Verified there by
+        =viewer_and_agent_upgrade_at_once=.
+    - [-] Running an older build outside the newer session (§ Running an
       older build).
       - [X] The one variable list (=ah_core::session_shim_environment=),
         applied to the auto-spawned daemon, every activation hand-over (the
         daemon rollback included) and the activation's version probe;
         verified by =upgrade_apply_hands_an_older_daemon_over_to_the_installed_version=.
-      - [ ] The viewer fallback and the agent rollback, when they exist
-        (=rollback_launch_has_no_shim_environment=).
-    - [ ] A respawn operation on the =Multiplexer= trait, used for crashed
+      - [X] The viewer's move to another build (a rollback of the pointer
+        included), its check, and a respawn into the build a crashed viewer
+        ran (=rollback_launch_has_no_shim_environment=).
+      - [ ] The agent rollback (LU-M6).
+    - [-] A respawn operation on the =Multiplexer= trait, used for crashed
       viewers only (upgrades stay on =execve=): tmux =respawn-pane -k=,
       kill-then-spawn in the same =AhPane=, and zellij, screen, WezTerm and
       kitty wherever their control interface allows, each backend's spec
@@ -246,15 +270,45 @@
         =ah-mux=, which runs only with =CI= unset, as every tmux runtime
         test there), and the native =AhMultiplexer::respawn_pane= /
         =AhPane::respawn= (=respawn_replaces_the_process_in_place=).
-      - [ ] zellij, screen, WezTerm and kitty; the crash detection that calls
-        it (needs LU-M3's viewer); the named =crashed_viewer_is_respawned_in_place_<backend>= tests.
+      - [X] The crash detection that calls it (=crates/ah-cli/src/viewer_respawn.rs=):
+        a viewer that is its pane's process arms the pane with a 0600
+        respawn spec; tmux keeps the dead pane and runs
+        =ah session viewer-exited= from a pane =pane-died= hook; the native
+        multiplexer asks the pane's =ExitPolicy=. Respawn only when the spec
+        is still there (a clean exit disarms), the session's socket is
+        served, and fewer than 3 respawns in 60 s.
+      - [ ] zellij, screen, WezTerm and kitty: each backend's spec records
+        its primitive or why it has none.
 
 *** Verification
-    - =viewer_upgrade_in_place_tmux=, =viewer_upgrade_in_place_native=,
-      =viewer_upgrade_falls_back_to_previous_build=,
-      =crashed_viewer_is_respawned_in_place_<backend>=,
-      =rollback_launch_has_no_shim_environment=. (=viewer_and_agent_upgrade_at_once=
-      needs LU-M6 and is verified there.)
+    - test_name: viewer_upgrade_in_place_tmux
+      file: crates/ah-cli/tests/live_upgrades_m4.rs
+      description: The launch's viewer in a tmux pane moves to the new build in the same process behind the placeholder; pane, size and layout unchanged; keys reach the agent.
+      status: passing (2026-11-08, nixos-ci-bare-002, with the 15 live_upgrades_m3 tests and the unit tests)
+    - test_name: viewer_upgrade_in_place_native
+      file: crates/ah-cli/tests/live_upgrades_m4.rs
+      description: The same in a pane of the native multiplexer: same process and size, placeholder, then the agent's screen.
+      status: passing (2026-11-08, nixos-ci-bare-002, with the 15 live_upgrades_m3 tests and the unit tests)
+    - test_name: viewer_upgrade_falls_back_to_previous_build
+      file: crates/ah-cli/tests/live_upgrades_m4.rs
+      description: A new build whose check fails is not execed: the viewer stays, reports it on its status row, and does not retry it.
+      status: passing (2026-11-08, nixos-ci-bare-002, with the 15 live_upgrades_m3 tests and the unit tests)
+    - test_name: viewer_upgrade_falls_back_when_the_check_hangs
+      file: crates/ah-cli/tests/live_upgrades_m4.rs
+      description: A check that does not answer within 10 s is a failed check.
+      status: passing (2026-11-08, nixos-ci-bare-002, with the 15 live_upgrades_m3 tests and the unit tests)
+    - test_name: crashed_viewer_is_respawned_in_place_tmux
+      file: crates/ah-cli/tests/live_upgrades_m4.rs
+      description: A killed viewer is started again in the same tmux pane; a viewer that detaches is not.
+      status: passing (2026-11-08, nixos-ci-bare-002, with the 15 live_upgrades_m3 tests and the unit tests)
+    - test_name: crashed_viewer_is_respawned_in_place_native
+      file: crates/ah-cli/tests/live_upgrades_m4.rs
+      description: A killed viewer is started again in the same native pane by its exit policy.
+      status: passing (2026-11-08, nixos-ci-bare-002, with the 15 live_upgrades_m3 tests and the unit tests)
+    - test_name: rollback_launch_has_no_shim_environment
+      file: crates/ah-cli/tests/live_upgrades_m4.rs
+      description: A viewer inside a session moved to an older build runs it, and its check, with none of the session's command-trace variables.
+      status: passing (2026-11-08, nixos-ci-bare-002, with the 15 live_upgrades_m3 tests and the unit tests)
 
 *** Hand-off to the LU-M4 session (written 2026-11-07 by lu-m3)
     - Design: =specs/Live-Upgrades-M4-Design.md= (proposal for review by

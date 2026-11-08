@@ -958,6 +958,31 @@ reconnect, so it decides in this order:
    disconnect marker after its live recorder left. A recording written
    before the mark existed reads as ended by its `stopped`.
 
+A session whose own runner lives is spared by steps 1 and 2. The
+activation store's `Runner` live reference
+(`live-references/runner-<session-id>-<pid>.json`) names the runner's
+pid and, in its `session_id` metadata, its session. Step 1 leaves the
+row of such a session `running`. Step 2 leaves the session running past
+the grace, as it does one whose recorded recorder process lives
+(`recorder-process.json`), and stops it once that process is gone
+without a recorder having reconnected. A reference whose runner is gone
+spares nothing: its pid is dead or a zombie, or the pid belongs to a process
+whose start time differs from the one the reference records
+(Live-Upgrades.md § Defects, "Stale runner references"). A live runner
+spares only its own session; a runner reference that names no session
+spares none. The
+sessions step 2 leaves running count as live for the task manager's
+removal of the worktrees a previous daemon owed
+(Git-Based-Snapshots.md § Cleanup). A hot-upgrade successor
+(`--upgrade-from`) runs neither step: the hand-over adopts its
+predecessor's sessions.
+
+_Amended 2026-11-05 (issue
+`2026-11-05-a-daemon-started-while-any-runner-lives-never-stops-the-sessions-its-predecessor-left-so-the-hub-keeps-them-running`):
+a start skipped steps 1 and 2 for every session while any runner lived.
+After a crash the relaunched runners start the daemon, so the sessions
+that died stayed `running`, in the daemon and on the hub._
+
 The disconnect marker is owed when the session's _last_ recorder
 connection closes, whichever of the two registered last. A daemon whose
 shutdown has begun owes none, unless the session's agent exit is recorded.

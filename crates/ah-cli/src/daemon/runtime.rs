@@ -32,6 +32,7 @@
 //     story, and
 //   * daemon hot-upgrade, which hands bound listener fds to a successor across
 //     `exec` — a Unix mechanism with no Windows analogue.
+use std::collections::HashSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::net::IpAddr;
@@ -49,9 +50,9 @@ use chrono::Utc;
 use tracing::{debug, info, warn};
 
 use super::handover::{HandoverPhase, SuccessorHandover, duration_secs_from_env};
+use super::live_runners::{LiveRunners, startup_stale_session_reconciliation};
 #[cfg(unix)]
 use super::serve::pin_daemon_runtime_root_if_configured;
-use super::serve::should_reconcile_stale_recordings_on_startup;
 use super::serve::{
     bind_rest_listener, configured_inbox_settings, handle_acp_connection,
     load_daemon_rendezvous_url, resolve_active_threshold, resolve_webui_shim_path,
@@ -1240,8 +1241,24 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             resolve_active_threshold(),
         ),
     );
-    let reconcile_stale_sessions_on_startup =
-        should_reconcile_stale_recordings_on_startup(upgrade_from.as_deref());
+    // `None` for a hot-upgrade successor, which adopts its predecessor's
+    // sessions and so runs neither startup pass. Any other start reconciles
+    // every session its predecessor left, sparing only those whose own
+    // runner lives (`live_runners`) or whose recorder returns or still lives.
+    let startup_reconciliation = startup_stale_session_reconciliation(
+        upgrade_from.as_deref(),
+        std::env::var_os("AH_ACTIVATION_STORE").map(PathBuf::from).as_deref(),
+    );
+    if let Some(live_runners) = startup_reconciliation.as_ref() {
+        let mut sessions: Vec<String> = live_runners.sessions().into_iter().collect();
+        if !sessions.is_empty() {
+            sessions.sort();
+            info!(
+                ?sessions,
+                "the startup reconciliation spares the sessions whose runner process lives"
+            );
+        }
+    }
     // Self-Hosted-Fleet M3: the shared key may come from `AH_API_KEY` or the
     // file `AH_API_KEY_FILE`, and named per-client keys from the directory
     // `AH_API_KEYS_DIR`. Resolve them up front so a broken key file fails
@@ -1395,7 +1412,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
         crate::daemon::account_limits_import::spawn_legacy_import(daemon_db_path.clone());
 
         startup.step("marking stale persisted sessions stopped");
-        if reconcile_stale_sessions_on_startup {
+        if let Some(live_runners) = startup_reconciliation.as_ref() {
             let db_url = format!("sqlite:{database_path}");
             let db = ah_local_db::Database::open(&db_url, &daemon_database_pool())
                 .await
@@ -1440,6 +1457,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                     db.pool(),
                     &tenant,
                     aggregated_recordings.as_deref(),
+                    &live_runners.sessions(),
                     &ended_at,
                 )
                 .await?;
@@ -3026,7 +3044,8 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
                 recording_index_pool.clone(),
             )
             .with_prompt_subscriber_controller(prompt_subscriber_controller.clone())
-            .with_direct_upstream(direct_upstream);
+            .with_direct_upstream(direct_upstream)
+            .with_live_runner_probe(startup_reconciliation.clone().map(LiveRunners::probe));
         // The sessions this start awaits, shown `reconnecting` over REST until
         // their recorder registers (`specs/Live-Upgrades.md` OD-5).
         let aggregator = match direct_upstream_state.as_ref() {
@@ -3055,7 +3074,7 @@ async fn run_unified_server_inner(config: UnifiedServerConfig) -> Result<()> {
             ));
         }
         shutdown_aggregator = Some(AggregatorShutdownOnDrop(aggregator.clone()));
-        if reconcile_stale_sessions_on_startup {
+        if startup_reconciliation.is_some() {
             // Once the grace period has told live sessions from the ones a
             // previous daemon left behind, remove the Git worktrees the previous
             // daemon's task manager still owed to the latter
@@ -3958,7 +3977,8 @@ fn autostart_self_heal_targets_this_daemon(
 
 /// Mark the persisted `running` sessions a previous daemon left behind
 /// stopped, before REST is served, except those whose recording under
-/// `recordings_dir` still awaits its recorder
+/// `recordings_dir` still awaits its recorder and those in
+/// `live_runner_sessions`, whose runner lives
 /// (`ah_server::session_adoption::stop_persisted_running_sessions`), logging
 /// each one it stops
 /// (`specs/Auto-Daemonization.md` § AHR streaming upstream, "Logged events").
@@ -3967,12 +3987,14 @@ async fn mark_stale_persisted_running_sessions_stopped(
     pool: &ah_local_db::AnyPool,
     tenant: &ah_local_db::TenantContext,
     recordings_dir: Option<&Path>,
+    live_runner_sessions: &HashSet<String>,
     ended_at: &str,
 ) -> Result<u64> {
     let stopped = ah_server::session_adoption::stop_persisted_running_sessions(
         pool,
         tenant,
         recordings_dir,
+        live_runner_sessions,
         ended_at,
     )
     .await

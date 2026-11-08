@@ -3369,13 +3369,22 @@ fn git(dir: &Path, args: &[&str]) {
 
 /// The cache warmth scenario: one turn answered with a 5-minute prompt-cache
 /// write, so Claude Code reports a warm cache with an `expires_at`.
+// Gated with its only consumer, the `#[cfg(target_os = "linux")]` test
+// `e2e_claude_code_status_line_feeds_cache_warmth` below. Ungated it is dead
+// on every other platform, and `-D warnings` turns that into
+// `error: could not compile launcher-commands-e2e`, which fails the workspace
+// clippy hook and so blocks every commit and push from a macOS worktree,
+// whatever it touched.
+#[cfg(target_os = "linux")]
 const CACHE_WRITE_SCENARIO: &str =
     "tests/e2e-tests/acp-client-runs-scenario/scenarios/cache_warmth/claude_cache_turn.yaml";
 
 /// The prompt that scenario expects.
+#[cfg(target_os = "linux")]
 const CACHE_WRITE_PROMPT: &str = "CACHE-WARMTH-TURN-1";
 
 /// How long the interactive session may take to report its cache.
+#[cfg(target_os = "linux")]
 const CACHE_REPORT_BUDGET: Duration = Duration::from_secs(180);
 
 /// Inbox-Prioritization M3: an interactive `ah claude` (the status line runs
@@ -3515,6 +3524,7 @@ fn e2e_claude_code_status_line_feeds_cache_warmth() {
 /// The cache reports the recordings under `ah_home` hold (a recording still
 /// being written is read up to its last whole frame, or not at all), and the
 /// recordings.
+#[cfg(target_os = "linux")]
 fn warm_cache_reports(
     ah_home: &Path,
 ) -> (
@@ -3539,6 +3549,7 @@ fn warm_cache_reports(
 }
 
 /// Every file under `root`, recursively.
+#[cfg(target_os = "linux")]
 fn walk_files(root: &Path) -> Vec<PathBuf> {
     let mut files = Vec::new();
     let mut pending = vec![root.to_path_buf()];

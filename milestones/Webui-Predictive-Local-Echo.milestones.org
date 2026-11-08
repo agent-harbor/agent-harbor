@@ -2,10 +2,15 @@
 
 * Document
   :PROPERTIES:
-  :initiative_goals: Over a slow link, draw typed printable characters in the WebUI live terminal before the agent echoes them, adopting VS Code's terminal typeahead model (LECHO-AREQ1..7 in [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]).
-  :related_specs: [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Configuration.md][Configuration.md]]
+  :next_steps: Run the M1 predictor tests through =just webui-test-unit=, then wire the predictor into =TerminalPanel= (M2)
   :current_milestone: M1
   :last_updated: 2026-11-06
+  :END:
+
+* Introduction
+  :PROPERTIES:
+  :initiative_goals: Over a slow link, draw typed printable characters in the WebUI live terminal before the agent echoes them, adopting VS Code's terminal typeahead model (LECHO-AREQ1..7 in [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]]).
+  :related_specs: [[file:../specs/WebUI-PRD.md][WebUI-PRD.md]], [[file:../specs/Configuration.md][Configuration.md]]
   :END:
 
   Operator decision, 2026-11-06: "I've been using mosh with the agent's TUIs and it's
@@ -23,12 +28,14 @@
   Highest layer: the real panel driven in a browser with injected latency, and real Claude
   Code and Codex output fixtures (M3).
 
-* M1: Predictor core (pure, unit-tested)
+* Milestones
+
+** M1: Predictor core (pure, unit-tested)
   :PROPERTIES:
-  :status: In progress
+  :status: in_progress
   :END:
 
-  Deliverables:
+*** Deliverables
   - =webui/shared/src/lib/terminal-local-echo.ts= — =LocalEchoPredictor=: =input=,
     =output=, =expire=, =setEnabled=, =reset=, =isShowing=, =medianRttMs=. Derived from
     VS Code's MIT typeahead, with its copyright notice kept in the file header.
@@ -67,19 +74,21 @@
   alt-screen sequence, multi-parameter DECSET, off-switch ungated by accuracy). The
   expiry-floor test first passed under its mutation because it never fired the expiry
   timer; it now does, and fails under the mutation.
-  Not yet run through =just webui-test-unit= (the repo dev environment does not provision
-  on the agent host at the time of writing).
+*** Verification
+  - =webui/shared/src/lib/terminal-local-echo.test.ts= — the predictor with a fake clock
+    and a screen model. Not yet run through =just webui-test-unit= (the repo dev
+    environment does not provision on the agent host at the time of writing).
 
   Key source files:
   - =webui/shared/src/lib/terminal-local-echo.ts=
   - =webui/shared/src/lib/terminal-local-echo.test.ts=
 
-* M2: Panel wiring, configuration and per-viewer toggle
+** M2: Panel wiring, configuration and per-viewer toggle
   :PROPERTIES:
-  :status: Planned
+  :status: planned
   :END:
 
-  Deliverables:
+*** Deliverables
   - =TerminalPanel= creates a predictor only for a live, writable viewer (not read-only,
     not =recordingUrl=). Keystrokes go through =input= before the =input= frame is sent;
     every server =pty= chunk goes through =output= and is written as =prefix + chunk + suffix=.
@@ -88,7 +97,7 @@
   - =terminal-local-echo= read from the served settings (open question 1 in the spec). The
     default is on when the key is absent.
 
-  Verification:
+*** Verification
   - =config-default-on= — with no value supplied, the panel predicts (component test).
   - =viewer-toggle-off= — with the toggle off, the panel writes no prediction and the
     screen equals the server output (component test).
@@ -97,19 +106,19 @@
   Blocked on: the served-settings path (spec open question 1), and coordination with the
   webui-term session on the two hook points.
 
-* M3: Real-agent fixtures and the latency harness
+** M3: Real-agent fixtures and the latency harness
   :PROPERTIES:
-  :status: Planned
+  :status: planned
   :END:
 
-  Deliverables:
+*** Deliverables
   - Fixtures of real Claude Code and Codex output: the raw PTY bytes of an input box being
     typed into, captured under the production recorder or a PTY capture, not hand-written.
     Stored with their capture command and date.
   - An injected-latency harness that replays each fixture through the real panel with a
     fake socket, at 0, 30, 120 and 400 ms echo latency.
 
-  Verification:
+*** Verification
   - =agent-fixture-claude-code= and =agent-fixture-codex= — the grid after each fixture
     equals the server output, and predictions back off on the agent's own redraws
     (LECHO-AREQ6).

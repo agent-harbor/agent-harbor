@@ -1545,6 +1545,32 @@ mod tests {
         assert!(absent_seen > 0, "the fixture lost its absent accounts");
     }
 
+    /// A setup-token probe's reading and the proxy's own both say `proxy` in
+    /// the DATA cell: the probe's `source_detail` tag
+    /// (`setup-token-probe`) is for counting its calls, not a new source
+    /// word, and the readers key on `source`.
+    #[test]
+    fn test_a_probe_tagged_reading_shows_as_proxy_like_the_proxy_reading() {
+        for detail in [
+            ah_account_limits::SETUP_TOKEN_PROBE_SOURCE_DETAIL,
+            "anthropic-ratelimit-unified",
+        ] {
+            let mut five = window("rolling_5h", Some(40.0), "ok", Some(NOW + HOUR_MS));
+            five.source = "proxy_header".into();
+            five.source_detail = Some(detail.into());
+            let account = account("claude:probed", vec![five]);
+            assert_eq!(
+                data_cell(&account, NOW, true),
+                "fresh · 2m · proxy",
+                "{detail}"
+            );
+        }
+        assert_eq!(
+            ah_account_limits::SETUP_TOKEN_PROBE_SOURCE_DETAIL,
+            "setup-token-probe"
+        );
+    }
+
     /// AL48: the cells of an absent account never read its superseded
     /// 5-hour row: RESETS IN's 5-hour side is `-`, DATA reads the newest
     /// shown reading, the pace says `(weekly)`, and the same rows with the
