@@ -185,3 +185,47 @@ fn schedule_items_use_the_spec_field_names() {
     assert_eq!(json["schedules"][0]["at"], "10:40");
     assert_eq!(json["schedules"][0]["prompt"], "check the CI run");
 }
+
+/// LU-M5: a planned restart's capture is the record at the stop, redacted, with
+/// its cause; a class the declaration does not observe is "unobservable".
+#[test]
+fn at_stop_lists_background_redacted_and_names_the_cause() {
+    use ah_agent_activity::{ActivityTracker, Observability, RestartCapture, RestartCause, Signal};
+    let mut tracker = ActivityTracker::new(Observability::all());
+    tracker.apply(Signal::BackgroundStarted {
+        pid: 4242,
+        command: "curl -H 'Authorization: token=hunter2secret' https://x".into(),
+        cwd: Some("/work".into()),
+    });
+    let capture = RestartCapture::at_stop(
+        &tracker,
+        RestartCause::SupervisorRestart,
+        "claude",
+        "2.1.312",
+        3,
+        "2026-11-08T12:00:00Z",
+    );
+    let json = serde_json::to_value(&capture).unwrap();
+    assert_eq!(json["kind"], "session.restart.capture");
+    assert_eq!(json["cause"], "supervisor_restart");
+    assert_eq!(json["runner_generation"], 3);
+    assert_eq!(json["agent"]["version"], "2.1.312");
+    assert_eq!(json["background"][0]["pid"], 4242);
+    let command = json["background"][0]["command"].as_str().unwrap();
+    assert!(!command.contains("hunter2secret"), "{command}");
+    // Claude Code declares no schedule observation: not empty, unknown.
+    assert_eq!(json["schedules"], "unobservable");
+    // An agent the spec does not name observes nothing.
+    let unknown = RestartCapture::at_stop(
+        &tracker,
+        RestartCause::Upgrade,
+        "gemini",
+        "1",
+        1,
+        "2026-11-08T12:00:00Z",
+    );
+    assert_eq!(
+        serde_json::to_value(&unknown).unwrap()["background"],
+        "unobservable"
+    );
+}

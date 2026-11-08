@@ -10,6 +10,7 @@
 //! text and never leaves its own file (OD-4).
 
 use crate::capture::{AgentIdentity, CaptureInput, RestartCapture, RestartCause};
+use crate::checkpoint_publisher::HEARTBEAT_MS;
 use crate::declaration::LiveUpgradeDeclaration;
 use crate::record::ActivityRecord;
 use crate::tracker::{ActivityTracker, Observability};
@@ -75,4 +76,31 @@ pub fn recovery_capture(
             stale_age_ms,
         },
     )
+}
+
+/// Decides when a runner writes its activity snapshot (`session.activity.record`):
+/// when the record changed, and again every [`HEARTBEAT_MS`] while it has not,
+/// so the age a recovery reports for the last snapshot is true.
+#[derive(Clone, Debug, Default)]
+pub struct SnapshotPublisher {
+    /// The last snapshot written and when.
+    last: Option<(String, u64)>,
+}
+
+impl SnapshotPublisher {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The snapshot to write for `tracker` at `now_ms`, if one is due.
+    pub fn observe(&mut self, tracker: &ActivityTracker, now_ms: u64) -> Option<String> {
+        let json = snapshot_json(tracker.record());
+        if let Some((last, at)) = &self.last {
+            if *last == json && now_ms.saturating_sub(*at) < HEARTBEAT_MS {
+                return None;
+            }
+        }
+        self.last = Some((json.clone(), now_ms));
+        Some(json)
+    }
 }

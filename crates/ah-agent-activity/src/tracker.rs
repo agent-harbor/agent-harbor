@@ -295,7 +295,11 @@ impl ActivityTracker {
             Signal::SubAgentFinished { id } => remove_id(&mut self.record.sub_agents, &id),
             Signal::BackgroundStarted { pid, command, cwd } => push(
                 &mut self.record.background,
-                item("relay-keeper", Some(pid.to_string()), Some(command), cwd),
+                // The capture names the process (Live-Upgrades.md § The restart capture).
+                ActivityItem {
+                    pid: Some(pid),
+                    ..item("relay-keeper", Some(pid.to_string()), Some(command), cwd)
+                },
             ),
             Signal::BackgroundEnded { pid } => {
                 remove_id(&mut self.record.background, &pid.to_string())

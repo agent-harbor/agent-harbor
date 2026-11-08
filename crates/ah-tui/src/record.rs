@@ -7767,6 +7767,7 @@ fn apply_hook_boundary(
 fn checkpoint_look(
     activity: &mut ah_agent_activity::ActivityTracker,
     publisher: &mut ah_agent_activity::CheckpointPublisher,
+    snapshots: &mut ah_agent_activity::SnapshotPublisher,
     screen: &str,
     idle_prompt: &str,
     question_on_screen: bool,
@@ -7777,7 +7778,17 @@ fn checkpoint_look(
             ah_agent_activity::classify_screen(screen, idle_prompt, question_on_screen),
         ));
     }
-    checkpoint_events(publisher, activity, now_ms)
+    let mut events = checkpoint_events(publisher, activity, now_ms);
+    // The record is kept for an unplanned restart, whose capture is built from
+    // the last one written (Live-Upgrades.md § The restart capture).
+    events.extend(snapshots.observe(activity, now_ms).map(|snapshot| {
+        SessionEvent::session_activity_observation(
+            ah_agent_activity::SNAPSHOT_EVENT,
+            snapshot,
+            now_ms,
+        )
+    }));
+    events
 }
 
 /// The `session.activity.checkpoint` event for `tracker`, when its checkpoint
@@ -13176,6 +13187,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         .map_or("", |declaration| declaration.idle_prompt);
     // LU-M5: the checkpoint the daemon can query, published on every change.
     let mut checkpoint_publisher = ah_agent_activity::CheckpointPublisher::new();
+    let mut snapshot_publisher = ah_agent_activity::SnapshotPublisher::new();
     let mut checkpoint_tick = tokio::time::interval(std::time::Duration::from_secs(1));
     checkpoint_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // M11: the watched agent's own wording for a command it left running in
@@ -14578,6 +14590,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 let emitted = checkpoint_look(
                     &mut activity,
                     &mut checkpoint_publisher,
+                    &mut snapshot_publisher,
                     &session.visible_text(),
                     idle_prompt,
                     question_pipe.as_ref().is_some_and(|pipe| pipe.question_on_screen()),
@@ -20722,6 +20735,61 @@ mod activity_wiring_tests {
         assert_eq!(activity.record().turn, ah_agent_activity::Turn::Ended);
     }
 
+    /// The tick also keeps the record for an unplanned restart: a snapshot goes
+    /// out with the first look, and again only when the record changed.
+    #[test]
+    fn checkpoint_look_keeps_the_snapshot_for_an_unplanned_restart() {
+        let mut activity =
+            ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::all());
+        let mut publisher = ah_agent_activity::CheckpointPublisher::new();
+        let mut snapshots = ah_agent_activity::SnapshotPublisher::new();
+        let snapshot_events = |events: &[SessionEvent]| {
+            events
+                .iter()
+                .filter(|event| {
+                    matches!(event, SessionEvent::SessionActivityObservation(o)
+                        if o.name == ah_agent_activity::SNAPSHOT_EVENT.as_bytes())
+                })
+                .count()
+        };
+        activity.apply(ah_agent_activity::Signal::TurnStarted);
+        let first = checkpoint_look(
+            &mut activity,
+            &mut publisher,
+            &mut snapshots,
+            "",
+            "",
+            false,
+            1_000,
+        );
+        assert_eq!(snapshot_events(&first), 1);
+        let quiet = checkpoint_look(
+            &mut activity,
+            &mut publisher,
+            &mut snapshots,
+            "",
+            "",
+            false,
+            2_000,
+        );
+        assert_eq!(snapshot_events(&quiet), 0);
+        activity.apply(ah_agent_activity::Signal::BackgroundStarted {
+            pid: 7,
+            command: "just serve".into(),
+            cwd: None,
+        });
+        let changed = checkpoint_look(
+            &mut activity,
+            &mut publisher,
+            &mut snapshots,
+            "",
+            "",
+            false,
+            3_000,
+        );
+        assert_eq!(snapshot_events(&changed), 1);
+    }
+
     /// The checkpoint tick reads a real terminal model's screen: the idle prompt
     /// opens the checkpoint once the turn has ended, a dialog over it does not,
     /// and a running turn never has its record overwritten by the screen.
@@ -20731,7 +20799,9 @@ mod activity_wiring_tests {
         let mut terminal = ah_recorder::TerminalState::new(10, 60);
         let payload = |events: Vec<SessionEvent>| -> Option<serde_json::Value> {
             events.into_iter().find_map(|event| match event {
-                SessionEvent::SessionActivityObservation(o) => {
+                SessionEvent::SessionActivityObservation(o)
+                    if o.name == ah_agent_activity::CHECKPOINT_EVENT.as_bytes() =>
+                {
                     serde_json::from_slice(&o.payload).ok()
                 }
                 _ => None,
@@ -20740,6 +20810,7 @@ mod activity_wiring_tests {
         let mut activity =
             ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::all());
         let mut publisher = ah_agent_activity::CheckpointPublisher::new();
+        let mut snapshots = ah_agent_activity::SnapshotPublisher::new();
 
         // A turn is running: the screen is not read, the turn blocks.
         activity.apply(ah_agent_activity::Signal::TurnStarted);
@@ -20747,6 +20818,7 @@ mod activity_wiring_tests {
         let running = payload(checkpoint_look(
             &mut activity,
             &mut publisher,
+            &mut snapshots,
             &terminal.visible_text(),
             idle_prompt,
             false,
@@ -20765,6 +20837,7 @@ mod activity_wiring_tests {
         let open = payload(checkpoint_look(
             &mut activity,
             &mut publisher,
+            &mut snapshots,
             &terminal.visible_text(),
             idle_prompt,
             false,
@@ -20780,6 +20853,7 @@ mod activity_wiring_tests {
         let dialog = payload(checkpoint_look(
             &mut activity,
             &mut publisher,
+            &mut snapshots,
             &terminal.visible_text(),
             idle_prompt,
             false,
@@ -20793,6 +20867,7 @@ mod activity_wiring_tests {
         let question = payload(checkpoint_look(
             &mut activity,
             &mut publisher,
+            &mut snapshots,
             &terminal.visible_text(),
             idle_prompt,
             true,

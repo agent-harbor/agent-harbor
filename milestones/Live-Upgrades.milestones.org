@@ -476,9 +476,21 @@
     - [ ] Turn state from the LLM stream in local-proxy mode. Publishing it
       from the hub's =serve-remote= needs its own spec change
       (Remote-LLM-Proxy.md) first and is not part of this milestone.
-    - [ ] =session.restart.capture= before every restart, the activity record
+    - [-] =session.restart.capture= before every restart, the activity record
       in the manifest for unplanned ones, redaction through secret shielding,
       =session.activity.discrepancy= events.
+      - [X] Unplanned: the native recorder writes =session.activity.record=
+        on change and as a heartbeat (it wrote none before, so a recovery
+        captured everything as unobservable); the capture names each
+        background process's pid (it did not).
+      - [X] Planned: =RestartCapture::at_stop= builds the capture at the stop,
+        redacted, with the cause
+        (=at_stop_lists_background_redacted_and_names_the_cause=).
+        Nothing calls it yet: the upgrade's =PrepareUpgrade= (LU-M6) writes it
+        before it stops the agent. The daemon's own resume already writes the
+        recovery capture.
+      - [ ] =started= of a captured item, and the agent report (the
+        declarations name none the runner reads yet).
     - [X] The draft capture (OD-4): read from the input line at the idle
       prompt, a collapsed paste counted unreadable, kept in a 0600
       per-session file outside the capture, restored by bracketed paste
