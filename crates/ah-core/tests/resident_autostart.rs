@@ -1641,3 +1641,106 @@ fn test_systemd_unit_bounds_its_restarts_with_a_start_limit() {
     // never triggers; checked when the test compiles.
     const { assert!(STARTUP_SERVICE_START_LIMIT_BURST * 5 < STARTUP_SERVICE_START_LIMIT_INTERVAL_SECS) };
 }
+
+/// `ConditionPathExists=` (specs/Agent-Harbor-GUI.md § "Background Process
+/// Login Start From an AppImage", rule 4): a registration of an AppImage is
+/// skipped at login, not retried, once the image is moved or deleted.
+///
+/// The condition is part of the registration: it is written into `[Unit]`
+/// with `%` escaped, read back, and a unit whose condition differs from the
+/// desired one is stale, so the next `enable` rewrites it. launchd and the
+/// Run key cannot express it, and their renderers refuse a spec that has one
+/// rather than drop it.
+#[test]
+fn test_systemd_unit_carries_the_condition_path() {
+    use ah_core::resident::autostart::{
+        parse_linux_unit_condition_path_exists, render_linux_systemd_unit,
+        render_macos_launchd_plist, render_windows_run_value,
+    };
+    let mut log = TestLog::create("test_systemd_unit_carries_the_condition_path");
+    let fixture = Fixture::new();
+    let image = fixture.root.join("Agent Harbor 100%.AppImage");
+    fs::write(&image, b"image").expect("write image");
+    let spec = AutostartSpec::new(BACKGROUND_APP, &image)
+        .with_args(["--background-process"])
+        .with_condition_path_exists(&image);
+
+    let unit = render_linux_systemd_unit(&spec).expect("render unit");
+    log.record(format!("--- unit ---\n{unit}"));
+    let unit_section = unit
+        .split("[Unit]\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n[").next())
+        .expect("the unit has a [Unit] section");
+    let expected = format!(
+        "ConditionPathExists={}",
+        image.display().to_string().replace('%', "%%")
+    );
+    assert!(
+        unit_section.lines().any(|line| line == expected),
+        "[Unit] must carry {expected}; {}",
+        log.hint()
+    );
+    assert_eq!(
+        parse_linux_unit_condition_path_exists(&unit),
+        Some(image.clone()),
+        "the condition round-trips; {}",
+        log.hint()
+    );
+    assert!(
+        !render_linux_systemd_unit(&fixture.spec())
+            .expect("plain unit")
+            .contains("Condition"),
+        "a spec without a condition writes none; {}",
+        log.hint()
+    );
+    let newline = AutostartSpec::new(BACKGROUND_APP, &image)
+        .with_condition_path_exists(fixture.root.join("a\nb"));
+    assert!(
+        render_linux_systemd_unit(&newline).is_err(),
+        "{}",
+        log.hint()
+    );
+    let relative = AutostartSpec::new(BACKGROUND_APP, &image).with_condition_path_exists("a/b");
+    assert!(
+        render_linux_systemd_unit(&relative).is_err(),
+        "{}",
+        log.hint()
+    );
+    // systemd strips trailing whitespace, joins a line ending in `\` with the
+    // next, and ignores a condition path with `..`; none can be written.
+    for unwritable in [
+        "Agent Harbor.AppImage ",
+        "Agent Harbor.AppImage\\",
+        "../x.AppImage",
+    ] {
+        let spec = AutostartSpec::new(BACKGROUND_APP, &image)
+            .with_condition_path_exists(fixture.root.join(unwritable));
+        assert!(
+            render_linux_systemd_unit(&spec).is_err(),
+            "{unwritable:?} must be refused; {}",
+            log.hint()
+        );
+    }
+    assert!(render_macos_launchd_plist(&spec).is_err(), "{}", log.hint());
+    assert!(render_windows_run_value(&spec).is_err(), "{}", log.hint());
+
+    // Stale when the written condition is not the desired one.
+    let runner = FakeSupervisor::default().with_linger(false);
+    let engine = AutostartEngine::new(
+        AutostartPlatform::Linux,
+        fixture.paths.clone(),
+        BACKGROUND_APP,
+        &runner,
+    );
+    engine.enable(&spec).expect("enable");
+    assert!(!engine.status(&spec).stale, "{}", log.hint());
+    let without = AutostartSpec::new(BACKGROUND_APP, &image).with_args(["--background-process"]);
+    let status = engine.status(&without);
+    log.record(format!("status without the condition: {status:?}"));
+    assert!(
+        status.stale,
+        "a differing condition is stale; {}",
+        log.hint()
+    );
+}

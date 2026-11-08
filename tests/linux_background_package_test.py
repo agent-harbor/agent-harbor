@@ -32,6 +32,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 VERIFY = ROOT / "scripts/linux-background-package.py"
+DISPATCHER = ROOT / "electron-app/build-resources/linux-dispatcher.sh"
 LOG_DIR = Path(os.environ.get("AH_TEST_LOG_DIR", ROOT / ".result/test-logs"))
 ARCH = {"x86_64": "x64", "aarch64": "arm64"}[os.uname().machine]
 
@@ -261,6 +262,8 @@ int main(int argc, char **argv) {
         app = self.work / "app"
         app.mkdir()
         shutil.copyfile(ROOT / "node_modules/electron/dist/electron", app / "agent-harbor")
+        # electron-builder ships it executable; the renamed file keeps the mode.
+        (app / "agent-harbor").chmod(0o755)
         resources = app / "resources"
         shutil.copytree(self.payload, resources)
         (resources / "bin").rename(resources / "cli")
@@ -276,6 +279,105 @@ hook.default({electronPlatformName: 'linux', arch: Number(process.argv[4]),
         result = self.run_command(command)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("libgtk-3.so.0", result.stderr)
+
+    def run_afterpack(self, app: Path, executable: str) -> subprocess.CompletedProcess[str]:
+        script = '''const hook = require(process.argv[1]);
+hook.default({electronPlatformName: 'linux', arch: Number(process.argv[4]),
+  appOutDir: process.argv[2], packager: {projectDir: process.argv[3],
+    executableName: process.argv[5], appInfo: {productFilename: 'Agent Harbor'}}
+}).catch(error => { console.error(error); process.exitCode = 1; });'''
+        return self.run_command(["node", "-e", script, str(ROOT / "electron-app/build-resources/afterPack.cjs"),
+                                 str(app), str(ROOT / "electron-app"), "1" if ARCH == "x64" else "3", executable])
+
+    def electron_layout(self) -> Path:
+        """A linux-unpacked tree: the real pinned Electron and the fixture runtime."""
+        app = self.work / "Agent Harbor"
+        app.mkdir()
+        shutil.copyfile(ROOT / "node_modules/electron/dist/electron", app / "agent-harbor-gui")
+        (app / "agent-harbor-gui").chmod(0o755)
+        resources = app / "resources"
+        shutil.copytree(self.payload, resources)
+        (resources / "bin").rename(resources / "cli")
+        return app
+
+    def hardened_fuse_wire(self) -> str:
+        # The hook's own source of truth, mapped onto the wire indices by the
+        # installed @electron/fuses, exactly as the hook passes it to verify.
+        result = self.run_command(["node", "-e", "console.log(JSON.stringify(require(process.argv[1]).hardenedFuseWire()))",
+                                   str(ROOT / "electron-app/build-resources/flip-fuses.cjs")])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip()
+
+    def verify_app(self, app: Path, executable: str = "agent-harbor-gui") -> subprocess.CompletedProcess[str]:
+        return self.verify("--launcher-directory", "cli", "--app-directory", str(app), "--executable", executable,
+                           "--dispatcher", str(DISPATCHER), "--electron-fuses", self.hardened_fuse_wire())
+
+    def test_afterpack_installs_the_appimage_dispatcher_beside_the_fused_electron(self) -> None:
+        # specs/Agent-Harbor-GUI.md § "Background Process Login Start From an
+        # AppImage", Option 1: AppRun execs agent-harbor-gui, which must be the
+        # dispatcher, with the fused Electron renamed beside it.
+        app = self.electron_layout()
+        original = (ROOT / "node_modules/electron/dist/electron").read_bytes()
+        self.payload = app / "resources"
+        result = self.run_afterpack(app, "agent-harbor-gui")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        dispatcher, electron = app / "agent-harbor-gui", app / "agent-harbor-gui.bin"
+        self.assertEqual(dispatcher.read_bytes(), DISPATCHER.read_bytes())
+        self.assertTrue(os.access(dispatcher, os.X_OK))
+        self.assertTrue(os.access(electron, os.X_OK))
+        fused = electron.read_bytes()
+        self.assertEqual(fused[:4], b"\x7fELF")
+        # Same size, and only the fuse wire differs: the rename came after the flip.
+        self.assertEqual(len(fused), len(original))
+        self.assertNotEqual(fused, original)
+        self.assertEqual(self.verify_app(app).returncode, 0)
+        # A second run (electron-builder never does one, the tests below do)
+        # leaves the same files.
+        self.assertEqual(self.run_afterpack(app, "agent-harbor-gui").returncode, 0)
+        self.assertEqual(dispatcher.read_bytes(), DISPATCHER.read_bytes())
+        self.assertEqual(electron.read_bytes(), fused)
+
+        # The real dispatcher then starts the real bundled launcher from the
+        # same tree, with the image's own ah, and no Electron.
+        environment = {**os.environ, "APPIMAGE": str(self.work / "Agent Harbor-0.6.17.AppImage"),
+                       "APPIMAGELAUNCHER_DISABLE": "1"}
+        result = self.run_command([str(dispatcher), "--background-process", "probe argument"], env=environment)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("GTK and fontconfig runtime passed", result.stdout)
+        self.assertIn("argument: probe argument\n", result.stdout)
+        self.assertNotIn("argument: --background-process", result.stdout)
+
+    def test_verify_rejects_a_tree_without_the_dispatcher_or_with_unflipped_fuses(self) -> None:
+        app = self.electron_layout()
+        self.payload = app / "resources"
+        self.assertEqual(self.run_afterpack(app, "agent-harbor-gui").returncode, 0)
+        dispatcher, electron = app / "agent-harbor-gui", app / "agent-harbor-gui.bin"
+        script, fused = dispatcher.read_bytes(), electron.read_bytes()
+
+        # Today's tree: the Electron ELF under the name AppRun execs.
+        electron.rename(dispatcher)
+        result = self.verify_app(app)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("dispatcher", result.stderr)
+
+        dispatcher.write_bytes(script)
+        dispatcher.chmod(0o755)
+        electron.write_bytes((ROOT / "node_modules/electron/dist/electron").read_bytes())
+        electron.chmod(0o755)
+        result = self.verify_app(app)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("fuse", result.stderr)
+
+        electron.write_bytes(fused)
+        dispatcher.write_text(script.decode().replace("--background-process", "--background"))
+        result = self.verify_app(app)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("dispatcher", result.stderr)
+
+        dispatcher.write_bytes(script)
+        dispatcher.chmod(0o644)
+        result = self.verify_app(app)
+        self.assertNotEqual(result.returncode, 0)
 
     def test_existing_electron_fuse_contract(self) -> None:
         result = self.run_command(["node", str(ROOT / "electron-app/build-resources/fuses.config.check.cjs")])
