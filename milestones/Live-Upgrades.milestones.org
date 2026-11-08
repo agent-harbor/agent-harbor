@@ -460,8 +460,19 @@
       - [X] The PTY screen (=classify_screen=) and the hook boundary feed the
         record for every agent; before, =ui= stayed unknown and no session
         could reach a checkpoint. Only Claude Code's idle prompt is declared.
-      - [ ] The idle prompt of codex, grok, opencode and agy (lab
-        measurement), listening sockets, =ah agent list-background=.
+      - [-] Listening sockets and =ah agent list-background=: decided to add
+        no feed (Live-Upgrades.md § Generic signals, "Amended in LU-M5"): a
+        socket cannot tell the agent's own server from one it started, and
+        the registry's commands are the keepers the tree lists. Revisit when
+        a per-agent measurement makes =background= observable.
+    - [ ] Measure the idle prompts of codex, grok, opencode and agy (lab, on
+      the scenario mock, per version): the screen pattern each declaration's
+      =idle_prompt= holds, and how a menu or dialog over it looks. Their
+      declarations carry an empty pattern today, so =ui= is unobservable and
+      those sessions can never reach a checkpoint (=unobservable:ui=), even
+      with tool executions observed. Results go in
+      =specs/evidence/live-upgrades-lu-m5/idle-prompts.md=; a red test per
+      agent first (=idle_prompt_<agent>= over a recorded screen).
     - [ ] Turn state from the LLM stream in local-proxy mode. Publishing it
       from the hub's =serve-remote= needs its own spec change
       (Remote-LLM-Proxy.md) first and is not part of this milestone.

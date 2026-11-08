@@ -7730,6 +7730,56 @@ async fn send_sse_event(sink: &mut impl SessionEventSink, event: SessionEvent) -
     Ok(())
 }
 
+/// Applies the agent's hook boundary (turn ended, or prompt resumed) to the
+/// session's record and returns what the state feed emits for it (nothing
+/// without a feed). The boundary is the turn signal of every agent: the
+/// checkpoint needs `turn = ended` for those without the ledger too.
+fn apply_hook_boundary(
+    feed: Option<&mut SessionStateFeed>,
+    activity: &mut ah_agent_activity::ActivityTracker,
+    awaiting_input: bool,
+    now_ms: u64,
+) -> Vec<SessionEvent> {
+    let signal = if awaiting_input {
+        ah_agent_activity::Signal::ParkedAt {
+            kind: ah_agent_activity::ParkKind::TurnEnded,
+            at_ms: now_ms,
+        }
+    } else {
+        ah_agent_activity::Signal::TurnStarted
+    };
+    match feed {
+        Some(feed) => feed.step(activity, |_, _| vec![signal]),
+        None => {
+            activity.apply(signal);
+            Vec::new()
+        }
+    }
+}
+
+/// One look at the session's record for the checkpoint (LU-M5), once a second:
+/// the screen is a generic signal of the record's `ui`, then the checkpoint
+/// report goes out if the blockers changed or its heartbeat is due.
+///
+/// While the turn runs the turn already blocks, and reading the screen then
+/// would overwrite a question a park recorded with a weaker reading, so the
+/// screen is read only between turns.
+fn checkpoint_look(
+    activity: &mut ah_agent_activity::ActivityTracker,
+    publisher: &mut ah_agent_activity::CheckpointPublisher,
+    screen: &str,
+    idle_prompt: &str,
+    question_on_screen: bool,
+    now_ms: u64,
+) -> Vec<SessionEvent> {
+    if activity.record().turn != ah_agent_activity::Turn::Running {
+        activity.apply(ah_agent_activity::Signal::Screen(
+            ah_agent_activity::classify_screen(screen, idle_prompt, question_on_screen),
+        ));
+    }
+    checkpoint_events(publisher, activity, now_ms)
+}
+
 /// The `session.activity.checkpoint` event for `tracker`, when its checkpoint
 /// blockers changed since `publisher` last looked (LU-M5). Runs for every agent:
 /// the daemon that decides an upgrade reads only the runner's events.
@@ -14525,18 +14575,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             }
             _ = checkpoint_tick.tick() => {
                 let now_ms = chrono::Utc::now().timestamp_millis() as u64;
-                // The screen is a generic signal of the record (`ui`): read once a second,
-                // inside the 5 s quiet period of a checkpoint.
-                // While the turn runs the turn already blocks; reading the screen then
-                // would overwrite a question a park recorded with a weaker reading.
-                if activity.record().turn != ah_agent_activity::Turn::Running {
-                    activity.apply(ah_agent_activity::Signal::Screen(ah_agent_activity::classify_screen(
-                        &session.visible_text(),
-                        idle_prompt,
-                        question_pipe.as_ref().is_some_and(|pipe| pipe.question_on_screen()),
-                    )));
-                }
-                let emitted = checkpoint_events(&mut checkpoint_publisher, &activity, now_ms);
+                let emitted = checkpoint_look(
+                    &mut activity,
+                    &mut checkpoint_publisher,
+                    &session.visible_text(),
+                    idle_prompt,
+                    question_pipe.as_ref().is_some_and(|pipe| pipe.question_on_screen()),
+                    now_ms,
+                );
                 emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
             }
             _ = fusion_flush_tick.tick(), if session_watcher_active => {
@@ -15281,20 +15327,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             tui_injection.turn_started();
                             vec![SessionEvent::session_resumed(ah_rest_api_contract::SessionDeliverer::Human, now)]
                         };
-                        // The hook's boundary is the turn signal of every agent: the
-                        // checkpoint needs `turn = ended` for those without the ledger too.
-                        let signal = if awaiting_input {
-                            ah_agent_activity::Signal::ParkedAt { kind: ah_agent_activity::ParkKind::TurnEnded, at_ms: now }
-                        } else {
-                            ah_agent_activity::Signal::TurnStarted
-                        };
-                        match state_feed.as_mut() {
-                            Some(feed) => {
-                                let emitted = feed.step(&mut activity, |_, _| vec![signal]);
-                                emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
-                            }
-                            None => activity.apply(signal),
-                        }
+                        let emitted = apply_hook_boundary(state_feed.as_mut(), &mut activity, awaiting_input, now);
+                        emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
                         // The park and its kind are recorded and sent in order; the first
                         // failure answers the hook, so the pair is never half-sent silently.
                         let mut failure = None;
@@ -20674,6 +20708,98 @@ mod activity_wiring_tests {
             ah_agent_activity::ParkKind::TurnEnded,
         ));
         assert_eq!(checkpoint_events(&mut publisher, &activity, 3_000).len(), 1);
+    }
+
+    /// A hook boundary reaches the record of an agent without the state feed
+    /// (codex, grok, ...): its turn ends and starts with the hooks.
+    #[test]
+    fn hook_boundary_moves_the_turn_without_a_state_feed() {
+        let mut activity =
+            ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::all());
+        assert!(apply_hook_boundary(None, &mut activity, false, 1_000).is_empty());
+        assert_eq!(activity.record().turn, ah_agent_activity::Turn::Running);
+        assert!(apply_hook_boundary(None, &mut activity, true, 2_000).is_empty());
+        assert_eq!(activity.record().turn, ah_agent_activity::Turn::Ended);
+    }
+
+    /// The checkpoint tick reads a real terminal model's screen: the idle prompt
+    /// opens the checkpoint once the turn has ended, a dialog over it does not,
+    /// and a running turn never has its record overwritten by the screen.
+    #[test]
+    fn checkpoint_look_reads_the_terminal_screen() {
+        let idle_prompt = "❯ ";
+        let mut terminal = ah_recorder::TerminalState::new(10, 60);
+        let payload = |events: Vec<SessionEvent>| -> Option<serde_json::Value> {
+            events.into_iter().find_map(|event| match event {
+                SessionEvent::SessionActivityObservation(o) => {
+                    serde_json::from_slice(&o.payload).ok()
+                }
+                _ => None,
+            })
+        };
+        let mut activity =
+            ah_agent_activity::ActivityTracker::new(ah_agent_activity::Observability::all());
+        let mut publisher = ah_agent_activity::CheckpointPublisher::new();
+
+        // A turn is running: the screen is not read, the turn blocks.
+        activity.apply(ah_agent_activity::Signal::TurnStarted);
+        terminal.process_data("● Working\r\n❯ \r\n".as_bytes());
+        let running = payload(checkpoint_look(
+            &mut activity,
+            &mut publisher,
+            &terminal.visible_text(),
+            idle_prompt,
+            false,
+            1_000,
+        ))
+        .unwrap();
+        assert_eq!(
+            running["blockers"],
+            serde_json::json!(["turn_running", "unobservable:ui"])
+        );
+
+        // The turn ended and the prompt is showing: the checkpoint opens.
+        activity.apply(ah_agent_activity::Signal::Parked(
+            ah_agent_activity::ParkKind::TurnEnded,
+        ));
+        let open = payload(checkpoint_look(
+            &mut activity,
+            &mut publisher,
+            &terminal.visible_text(),
+            idle_prompt,
+            false,
+            2_000,
+        ))
+        .unwrap();
+        assert_eq!(open["safe"], true);
+        assert_eq!(open["holds_since"], 2_000);
+
+        // A trust dialog replaces the prompt: no longer a checkpoint.
+        terminal
+            .process_data("\x1b[2J\x1b[HTrust this folder?\r\n❯ 1. Yes\r\n  2. No\r\n".as_bytes());
+        let dialog = payload(checkpoint_look(
+            &mut activity,
+            &mut publisher,
+            &terminal.visible_text(),
+            idle_prompt,
+            false,
+            3_000,
+        ))
+        .unwrap();
+        assert_eq!(dialog["safe"], false);
+        assert_eq!(dialog["blockers"], serde_json::json!(["unobservable:ui"]));
+
+        // A question the recognizer sees is a question.
+        let question = payload(checkpoint_look(
+            &mut activity,
+            &mut publisher,
+            &terminal.visible_text(),
+            idle_prompt,
+            true,
+            4_000,
+        ))
+        .unwrap();
+        assert_eq!(question["blockers"], serde_json::json!(["question"]));
     }
 }
 

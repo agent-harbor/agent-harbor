@@ -865,6 +865,14 @@ holds_since }` whenever the blockers of its activity record change (at
 >   prompt by its text. An agent whose idle prompt no test has measured has an
 >   empty pattern, so its `ui` is unobservable and its session reaches no
 >   `eager` checkpoint (OD-19 (c)). Only Claude Code's prompt is declared today.
+> - Listening sockets and the `ah agent list-background` registry add no
+>   signal of their own. `background` is observed only where a declaration
+>   observes it (today only Claude Code's ledger, which owns it). A listening
+>   socket cannot tell a server the agent started from the agent's own (a
+>   proxy, an agent's local server), so reading them would list the agent's
+>   infrastructure as work to re-arm. The registry's commands are the relay
+>   keepers the process tree already lists. Both stay assumptions until a
+>   per-agent measurement makes `background` observable for that agent.
 > - A turn-end or prompt-resumed hook boundary updates the record's `turn` for
 >   every agent, not only for the one whose transcript ledger runs.
 
