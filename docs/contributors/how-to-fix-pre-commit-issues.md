@@ -366,6 +366,51 @@ file is not recorded; a conflict resolved by hand, an incoming `clippy.toml`, an
 hook entry or of anything else in its configuration file, a changed `RUSTFLAGS` and a corrupted cache each lint the whole
 workspace. The cache tests cover the 14-day expiry and the 200-entry cap.
 
+## Hooks that start cargo: docs-only commits and the free-disk floor
+
+Two hooks need Cargo to build something before they can check a file:
+`milestone-lint` and `milestone-status-gate` run `ah lint`, so they build
+`ah-cli` first, and the clippy hooks run `cargo clippy`. A cold build of `ah-cli`
+writes about 10 GiB, and a spec-only commit once took a Mac from 11G to 1.2G
+free, below Nix's `min-free`
+(`issues/2026-11-08-the-milestone-hooks-build-ah-for-a-docs-only-commit-and-no-hook-checks-free-disk-before-cargo.org`).
+Two rules follow.
+
+**A commit that stages only documentation builds no Rust.** The milestone
+hooks run `scripts/hooks/ah_lint_gate.py`. When every staged path is under
+`specs/`, `docs/`, `milestones/` or `issues/`, or is a `*.md` or `*.org` file,
+it starts no cargo. It lints with the `ah` already in `$CARGO_TARGET_DIR`
+(default `target`) only if that binary is newer than every tracked file that is not
+documentation (file times, so a pull or a branch switch makes it stale), so a
+binary older than the linter's rules never gates.
+With no such binary it prints `ah lint deferred` and exits 0: CI lints every
+milestone file (`prek run --all-files`, with a clean index, which is not a
+docs-only commit), and `just lint-milestone-files` lints them now. Any other
+run, including a commit that stages code, builds `ah` first, always, with
+`--locked`, as before.
+
+**A hook about to start a cargo build refuses below a free-disk floor.**
+`scripts/hooks/cargo_disk_guard.py` reads the free space of the filesystem
+that holds the target directory (the nearest existing ancestor, since cargo
+creates the directory lazily) and exits 78 with the path, the free space, the
+floor and the remedy when it is below the floor:
+
+| Platform         | Default floor                                       |
+| ---------------- | --------------------------------------------------- |
+| Linux and others | 15 GiB                                              |
+| macOS            | 42 GiB: Nix's `min-free` (32) plus 10 for the build |
+
+`AH_HOOK_MIN_FREE_DISK_GB=<GiB>` replaces the floor; `0` or `none` turns the
+check off. That moves the line; it does not create space. See
+[Cargo-Target-Disk-Policy.md](./Cargo-Target-Disk-Policy.md) for what to
+reclaim. The clippy entry runs the guard only after it has decided there is
+something to lint, so a push that lints nothing is never refused. If `df` cannot
+be read the guard warns and lets the build run.
+
+`just test-ah-lint-gate` runs the scenario tests (synthetic repositories, stub
+`cargo`, `ah` and `df`; nothing builds and no disk is filled), and
+`just test-milestone-hook-target-contract` pins the build policy itself.
+
 ## cspell (Spell Checking) Issues
 
 ### Problem

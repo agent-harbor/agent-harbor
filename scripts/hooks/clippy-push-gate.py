@@ -136,6 +136,7 @@ CACHE_DIR_NAME = "ah-clippy-push-gate"
 #: in the incoming change) never reuses a pass.
 HOOK_SCRIPTS = (
     "scripts/hooks/clippy-push-gate.py",
+    "scripts/hooks/cargo_disk_guard.py",
     "scripts/check-cargo-subcommand-toolchain.sh",
     "dev-bin/cargo",
 )
