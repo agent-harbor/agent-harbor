@@ -10,9 +10,12 @@
 //! No mocks: a real `ActivityTracker` fed the signals the recorder applies.
 
 use ah_agent_activity::{
-    ActivityTracker, CHECKPOINT_EVENT, CheckpointPublisher, CheckpointReport, Observability,
-    ParkKind, QUIET_PERIOD_MS, Signal, Ui,
+    ActivityTracker, CHECKPOINT_EVENT, CheckpointPublisher, CheckpointReport, HEARTBEAT_MS,
+    Observability, ParkKind, QUIET_PERIOD_MS, STALE_AFTER_MS, Signal, Ui,
 };
+
+/// A lost heartbeat is tolerated: the staleness bound is longer than two beats.
+const _: () = assert!(HEARTBEAT_MS * 2 < STALE_AFTER_MS);
 
 const T0: u64 = 1_793_836_800_000;
 
@@ -28,6 +31,7 @@ fn idle_tracker() -> ActivityTracker {
 fn report(payload: &serde_json::Value) -> CheckpointReport {
     CheckpointReport::from_payload(payload.to_string().as_bytes())
         .expect("the publisher's payload parses")
+        .at(T0)
 }
 
 #[test]
@@ -128,4 +132,39 @@ fn checkpoint_report_refuses_what_it_cannot_read() {
             .map(|report| report.reached(u64::MAX))
             .unwrap_or(false)
     );
+}
+
+#[test]
+fn checkpoint_publisher_repeats_an_unchanged_report_as_a_heartbeat() {
+    let tracker = idle_tracker();
+    let mut publisher = CheckpointPublisher::new();
+    publisher.observe(&tracker, T0).unwrap();
+    assert!(publisher.observe(&tracker, T0 + HEARTBEAT_MS - 1).is_none());
+    let beat = publisher
+        .observe(&tracker, T0 + HEARTBEAT_MS)
+        .expect("a report goes out once the heartbeat is due");
+    assert_eq!(
+        beat["holds_since"], T0,
+        "a heartbeat does not restart the quiet period"
+    );
+    assert!(publisher.observe(&tracker, T0 + HEARTBEAT_MS + 1).is_none());
+}
+
+/// A report whose runner went silent (it died, was replaced by a recorder that
+/// publishes none, or the session was resumed) must not stay "reached".
+#[test]
+fn checkpoint_report_goes_stale_when_the_runner_goes_silent() {
+    let mut tracker = idle_tracker();
+    let mut publisher = CheckpointPublisher::new();
+    let safe = report(&publisher.observe(&tracker, T0).unwrap());
+    assert!(safe.reached(T0 + QUIET_PERIOD_MS));
+    assert!(safe.reached(T0 + STALE_AFTER_MS));
+    assert!(
+        !safe.reached(T0 + STALE_AFTER_MS + 1),
+        "no word from the runner for longer than the staleness bound"
+    );
+    // A report nobody timestamped is not trusted either.
+    let unstamped = CheckpointReport::from_parts(Vec::new(), Some(T0));
+    assert!(!unstamped.reached(T0 + QUIET_PERIOD_MS));
+    tracker.apply(Signal::TurnStarted);
 }

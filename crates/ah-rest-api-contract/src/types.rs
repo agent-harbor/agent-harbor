@@ -3338,6 +3338,11 @@ pub struct SessionActivity {
     /// the runner's clock. The 5 s quiet period counts from here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checkpoint_since: Option<u64>,
+    /// When the runner published that report (epoch milliseconds, the event's
+    /// time). A report older than the staleness bound is unknown: the runner
+    /// may have died or been replaced by one that publishes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_reported_at: Option<u64>,
     /// The session is `running`, and its runner (the process that owns the
     /// agent's terminal) is on an older Agent Harbor build than the one
     /// installed on its host. This is information, not a pending upgrade:

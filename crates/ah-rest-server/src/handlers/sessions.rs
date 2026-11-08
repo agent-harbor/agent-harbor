@@ -1793,6 +1793,7 @@ impl LegacySessionEventSummary {
                 {
                     self.activity.checkpoint_blockers = Some(report.blockers.clone());
                     self.activity.checkpoint_since = report.holds_since;
+                    self.activity.checkpoint_reported_at = Some(observation.timestamp);
                 }
             }
             SessionEvent::Error(error) => {
@@ -1961,6 +1962,7 @@ pub fn session_checkpoint_reached(
     let blockers = activity.checkpoint_blockers.clone()?;
     Some(
         ah_agent_activity::CheckpointReport::from_parts(blockers, activity.checkpoint_since)
+            .at(activity.checkpoint_reported_at?)
             .reached(now_ms),
     )
 }

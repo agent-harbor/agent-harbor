@@ -56,7 +56,9 @@ pub use capture::{
 pub use checkpoint::{
     Blocker, QUIET_PERIOD_MS, QuietPeriod, checkpoint_blockers, is_safe_checkpoint,
 };
-pub use checkpoint_publisher::{CHECKPOINT_EVENT, CheckpointPublisher, CheckpointReport};
+pub use checkpoint_publisher::{
+    CHECKPOINT_EVENT, CheckpointPublisher, CheckpointReport, HEARTBEAT_MS, STALE_AFTER_MS,
+};
 pub use claude_ledger::{ClaudeTaskLedger, parse_rfc3339_ms};
 pub use declaration::declaration_for_software;
 pub use declaration::{

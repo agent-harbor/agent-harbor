@@ -23,20 +23,29 @@ pub fn classify_screen(screen: &str, idle_prompt: &str, question_on_screen: bool
     if question_on_screen {
         return Ui::Question;
     }
-    if !idle_prompt.is_empty() && screen.lines().any(|line| is_input_line(line, idle_prompt)) {
+    if !idle_prompt.is_empty()
+        && screen
+            .lines()
+            .rev()
+            .find(|line| line.starts_with(idle_prompt))
+            .is_some_and(|line| is_input_line(line, idle_prompt))
+    {
         Ui::IdlePrompt
     } else {
         Ui::Unknown
     }
 }
 
-/// Whether `line` is the input line: it starts with the prompt pattern and is
-/// not a numbered menu option that uses the same glyph as its cursor
-/// (`❯ 1. Yes`), which is a dialog.
+/// Whether `line` (the last line that starts with the prompt pattern) is the
+/// input line: it is not a numbered menu option that uses the same glyph as its
+/// cursor (`❯ 1. Yes`, `❯ 2) No`), which is a dialog. Pickers whose rows are not
+/// numbered cannot be told apart by their text; the recorder's question
+/// recognizer is what catches those it knows.
 fn is_input_line(line: &str, idle_prompt: &str) -> bool {
     let Some(rest) = line.strip_prefix(idle_prompt) else {
         return false;
     };
+    let rest = rest.trim_start();
     let digits = rest.chars().take_while(char::is_ascii_digit).count();
-    !(digits > 0 && rest[digits..].starts_with('.'))
+    !(digits > 0 && (rest[digits..].starts_with('.') || rest[digits..].starts_with(')')))
 }

@@ -52,3 +52,23 @@ fn a_numbered_option_under_the_prompt_glyph_is_a_dialog() {
     let screen = "Do you trust the files in this folder?\n❯ 1. Yes\n  2. No";
     assert_eq!(classify_screen(screen, CLAUDE_PROMPT, false), Ui::Unknown);
 }
+
+#[test]
+fn numbered_options_are_dialogs_in_every_common_form() {
+    for option in ["❯ 1. Yes", "❯ 2) No", "❯  3. Maybe"] {
+        let screen = format!("Pick one\n{option}");
+        assert_eq!(
+            classify_screen(&screen, CLAUDE_PROMPT, false),
+            Ui::Unknown,
+            "{option}"
+        );
+    }
+}
+
+#[test]
+fn the_last_prompt_line_is_the_input_line() {
+    // An earlier line that echoes a submitted prompt is not the input line; a
+    // numbered option below it (a dialog drawn over the prompt) decides.
+    let screen = "❯ run the tests\n● Running\n\nTrust this folder?\n❯ 1. Yes";
+    assert_eq!(classify_screen(screen, CLAUDE_PROMPT, false), Ui::Unknown);
+}

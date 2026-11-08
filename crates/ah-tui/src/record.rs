@@ -10416,6 +10416,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         args.agent_software.as_deref(),
         &crate::activity_tree::TreeFeed::None,
         state_feed.is_some(),
+        true,
     );
     // The session's activity record, shared by the hook task and the codex settle task (LU-M5).
     let activity = std::sync::Arc::new(std::sync::Mutex::new(
@@ -13081,6 +13082,8 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         args.agent_software.as_deref(),
         &tree_feed,
         state_feed.is_some(),
+        // The native recorder refuses the sub-agent hooks (`IpcCommand::SubAgent`).
+        false,
     );
     let (tree_tx, mut tree_rx) = mpsc::unbounded_channel::<Vec<ah_agent_activity::Signal>>();
     #[cfg(target_os = "linux")]
@@ -14512,11 +14515,15 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                 let now_ms = chrono::Utc::now().timestamp_millis() as u64;
                 // The screen is a generic signal of the record (`ui`): read once a second,
                 // inside the 5 s quiet period of a checkpoint.
-                activity.apply(ah_agent_activity::Signal::Screen(ah_agent_activity::classify_screen(
-                    &session.visible_text(),
-                    idle_prompt,
-                    question_pipe.as_ref().is_some_and(|pipe| pipe.question_on_screen()),
-                )));
+                // While the turn runs the turn already blocks; reading the screen then
+                // would overwrite a question a park recorded with a weaker reading.
+                if activity.record().turn != ah_agent_activity::Turn::Running {
+                    activity.apply(ah_agent_activity::Signal::Screen(ah_agent_activity::classify_screen(
+                        &session.visible_text(),
+                        idle_prompt,
+                        question_pipe.as_ref().is_some_and(|pipe| pipe.question_on_screen()),
+                    )));
+                }
                 let emitted = checkpoint_events(&mut checkpoint_publisher, &activity, now_ms);
                 emit_state_feed_events(&session, &mut agent_event_idx, &mut daemon_client, emitted);
             }
