@@ -198,6 +198,34 @@ Claude Code subagents and forks, which run on their own 5-minute prefixes.
    conversation's cache to its status line: `prompt_cache.warm`, `ttl`,
    `expires_at` and `recache_tokens_if_cold`. Agent Harbor sets a status-line
    command in the settings it launches Claude Code with, and reads these fields.
+   - **The command.** The launch puts `ah agent status-line` in the process
+     settings (`--settings`), which outrank the user's, the project's and the
+     local ones. It sends the fields to the session's recorder, which records
+     each change as the session's `agent_cache_report` event. It then runs the
+     status line the user configured (the local settings' over the project's
+     over the user's) with the same input, and prints that output unchanged.
+     The user's `padding` and `refreshInterval` carry over. A managed (policy)
+     status line outranks the process settings, so where one is set, Claude
+     Code runs it and nothing is reported. Claude Code also runs no status
+     line of ours under a user-level `disableAllHooks`, a managed
+     `allowManagedHooksOnly`, or in a workspace whose trust dialog was not
+     accepted
+     (<https://code.claude.com/docs/en/statusline#status-line-not-appearing>).
+     An older Claude Code is launched unchanged. A launch with a tool allow-list
+     loads no settings file (`--setting-sources ""`), so it chains no user status
+     line, though it still reports. The user's status line runs as Claude Code
+     would run it: its output is shown only when it exits 0, and one still
+     running after 10 seconds is stopped and shows nothing. Claude Code runs a status line only in its interactive
+     interface, so a `--print` launch (a non-interactive turn, such as the REST
+     executor's) reports nothing, and the next source speaks.
+   - **Freshness.** The report's `expires_at` is the deadline, with `exact`
+     confidence, while no main-conversation request started after it. A later
+     request is one the report does not describe, so the next source speaks
+     until the agent reports again. `warm: false`, or no `expires_at` (the last
+     response reported no cache tokens), is `cold`. A `neutral` surface stays
+     `neutral`.
+   - Any status line hides most of Claude Code's footer hints, so a session
+     launched this way shows fewer of them than a plain `claude`.
 2. **Provider-reported.** An explicit Gemini cache reports its `expireTime`.
 3. **Captured traffic.** When the session's traffic passes through the capture
    ([LLM Request Capture](LLM-Request-Capture.md#implementation-status-ep14)),
@@ -474,6 +502,15 @@ on its `GET /api/v1/inbox`: its own items and every connected server's.
   for two items of one server with "the older first" across servers could
   loop). `position` is renumbered over the merged list, and `nextChangeAt` is
   the earliest of the servers'.
+- **Only items the daemon can open.** The daemon opens a server's session
+  through its index of the fleet's sessions (the lifecycle feed of
+  [Remote-Mode.md §3.2](Remote-Mode.md#32-adaptive-traffic-throttling-smart-subscriptions)), while
+  the server's inbox reads the server's own database. An item whose session
+  the index does not list yet would open as "not found", so it is left out
+  until the index lists it. The response does not count such items yet
+  (`degraded` names a server that could not be read, which this one was);
+  `issues/2026-11-06-the-daemon-inbox-serves-hub-items-whose-session-it-answers-404-for.org`
+  records the open question.
 - **An unreachable server.** Its items are left out and the response lists it
   in `degraded` (`{ "server": "<name>", "reason": "..." }`), so a client can
   say that the inbox is incomplete instead of showing the items as answered.
@@ -513,7 +550,7 @@ ready, so a page is never replaced while being read (the [Stability](#stability)
 rule). Keyboard: `]` for Next and `[` for Prev when no text field has focus. The TUI
 dashboard gets the same two actions.
 
-**Instant Next** (☐ [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
+**Instant Next** (✓ Implemented 2026-11-08: the warm pages and the route change in WebUI-Task-Details-Page M5 and M9, the navigator's answers in Inbox Prioritization M5 and M10; [TDP-AREQ1](WebUI-Task-Details-Page.md#tdp-areq1-next-is-a-visibility-swap),
 stated by the operator on 2026-11-05: "The UI should perform some pre-loading
 and off-screen rendering, so when I click the Next button, this is an immediate
 change (just something in the DOM gets hidden and another thing gets
@@ -522,17 +559,20 @@ task-details page owns the warm pages (its `WarmItemCache`);
 the inbox owns which items they are:
 
 - The navigator answers, without moving, which item **Next** and **Prev** would
-  open now (`peek()`): Next's is the selector's top item excluding the one on
+  open now (`peekNext()`, `peekPrev()`): Next's is the selector's top item excluding the one on
   screen, Prev's the previous visited item. The cache warms exactly those and
   re-warms when the answer changes; the inbox never orders the cache, and the
   cache never orders the inbox.
 - **Next** and **Prev** do not load a page. They move the navigator, and the
   page shows the entry the cache already holds for that session; the address
   bar follows with `history.pushState`, so reload and the browser's Back still
-  open the same item. When the cache holds no entry for it (the order changed
-  in the same instant, or the item is a feedback request screen), the page
-  opens it as any link would.
-- Preloading changes when an item shows, never which item: `peek()` is what
+  open the same item, with the place Prev walks back through. When the cache
+  holds no entry for it (the order changed in the same instant), the page opens
+  it as any link would. A feedback request screen would open the same way; no
+  such screen exists yet, and async feedback requests are not collected into
+  the inbox yet ([How the server serves it](#how-the-server-serves-it)), so
+  every item today is a task page.
+- Preloading changes when an item shows, never which item: `peekNext()` is what
   Next would open under [Order](#order) and [Stability](#stability) (priority,
   boosts, the top of the recomputed order excluding the item on screen, so an
   item already visited is offered again when it is on top). The operator

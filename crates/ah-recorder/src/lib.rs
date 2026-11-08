@@ -63,6 +63,9 @@ pub mod snapshot_payload;
 pub mod snapshots;
 pub mod terminal_size;
 pub mod terminal_state;
+/// W3C trace context propagation for OpenTelemetry export
+/// (`specs/OpenTelemetry-Observability-Export.md`).
+pub mod trace_context;
 pub mod viewer_grid;
 pub mod writer;
 

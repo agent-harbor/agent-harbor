@@ -634,8 +634,10 @@ repos:
             scoped)
               # `--exclude` is valid only with `--workspace`, so the selector
               # drops excluded packages from a `-p` list itself. Empty output
-              # means no staged path is a Rust input.
-              SCOPE="$(python3 scripts/hooks/clippy-scope.py --staged-deletions $EXCLUDES -- "$@")" || exit 1
+              # means no staged path is a Rust input. `--staged` reads every
+              # staged path from git: the top-level `exclude: ^vendor/` hides
+              # vendored ones from prek, and prek passes no deletions.
+              SCOPE="$(python3 scripts/hooks/clippy-scope.py --staged $EXCLUDES -- "$@")" || exit 1
               if [ -z "$SCOPE" ]; then
                 echo "clippy: no workspace package touched; nothing to lint." >&2
                 exit 0
@@ -659,8 +661,14 @@ repos:
         # Rust sources, per-crate manifests, the root Cargo.lock (which the
         # selector narrows by its diff against HEAD), plus the files
         # clippy-scope.py treats as affecting every crate (its GLOBAL_PATHS).
+        # Nothing is excluded here: a crate outside the workspace (vendor/,
+        # third_party/, PoC/) selects the members that compile against it,
+        # and nothing when no member does. The top-level `exclude: ^vendor/`
+        # still hides vendored paths from every hook, so the hook runs on
+        # every commit and the selector reads the staged paths from git; a
+        # commit with no Rust input costs it one `git diff`, no cargo call.
+        always_run: true
         files: (\.rs|(^|/)Cargo\.toml|^Cargo\.lock|^\.cargo/config(\.toml)?|^\.?clippy\.toml|^rust-toolchain(\.toml)?|^scripts/rustc-workspace-wrapper\.sh|^scripts/hooks/clippy-scope\.py)$
-        exclude: (^vendor/|^third_party/)
         # The selector needs every staged path in one invocation.
         require_serial: true
         types: [file]

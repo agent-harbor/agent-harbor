@@ -67,7 +67,14 @@ let
       ++ map (m: "${m}/package.json\n${builtins.readFile (../. + "/${m}/package.json")}") localMembers
     )
   );
-  # Moved for the Electron build fix that added a `build:electron` script and
+  # Moved for the 0.6.17 version bump, which rewrites the `version` field of
+  # every workspace member's package.json. No dependency changed and yarn.lock
+  # is untouched, so the fixed-output hash below did not move. The platform
+  # input moved with the same bump, to a commit that changes only its
+  # Cargo.lock, so platform/package.json is unchanged too.
+  #
+  # Moved before that for the Electron build fix that added a
+  # `build:electron` script and
   # dropped `|| true` from `build:dev` in electron-app/package.json. Another
   # `scripts`-only edit: the dependency SET and yarn.lock are unchanged, so the
   # fixed-output hash below did not move, for the reason given next.
@@ -95,7 +102,7 @@ let
   # commit time, and the `webui-deps-pin` pre-push hook evaluates it for the
   # pushed commit, so the next such change is refused there; both name
   # `just repin-webui-deps`, which moves every pin in one step.
-  expectedDependencyManifestFingerprint = "e692022cea9b947cd57e759238fe3b33f417b6ae154fddda1d196f3d4b7b765e";
+  expectedDependencyManifestFingerprint = "d0c099fbfa78a6292a921324cb06b56b95bb927bc5cb94124579b76dc6625357";
 
   # cp commands that place each workspace member's package.json into a staging
   # dir, used to build the deps-only source for the cache FOD.

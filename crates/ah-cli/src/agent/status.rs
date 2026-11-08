@@ -617,6 +617,13 @@ impl AgentStatusArgs {
                     String::from_utf8_lossy(&e.commit_sha)
                 );
             }
+            SessionEvent::AgentCacheReport(e) => {
+                let timestamp = format_timestamp(e.timestamp);
+                println!(
+                    "[{}] AGENT CACHE REPORT: warm={} expires_at={:?}",
+                    timestamp, e.warm, e.expires_at
+                );
+            }
             SessionEvent::SessionPullRequestAttributed(e) => {
                 let timestamp = format_timestamp(e.timestamp);
                 println!(

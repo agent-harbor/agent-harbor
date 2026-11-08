@@ -562,8 +562,11 @@
       shutdown, and join all platform sweepers while preserving any primary
       serving/startup error.
     - [X] Align the current product Nix release source with the current
-      reviewed platform commit =4391982eb582afa51091d189dd032170cecbc78d=.
-      (2026-10-29: the gitlink moves to =7ba5a8a=, two fixes for failures the
+      reviewed platform commit =6c52767f61a9ca95e393da72922e25b1209a3d21=.
+      (2026-11-08: the gitlink moves to =6c52767=, the platform lock refresh
+      for the 0.6.17 version bump, on top of =4391982=; the lock, the three
+      contract oracles and this record move with it.)
+      (2026-10-29: the gitlink had moved to =7ba5a8a=, two fixes for failures the
       Commercial platform gate surfaced the first time it reached its test
       step -- =b563503=, the migrations hook reading the parent's renamed
       policy text by name, which took the whole =--checksum= gate down with an
@@ -819,7 +822,7 @@
       The product
       =flake.lock= and the committed superproject gitlink record that exact
       revision; the
-      reviewed platform lock NAR =sha256-fN+QGmaoS8CP1S0RzJwTI4pIW0WyFgJtQabwyGajHy0== with lastModified =1794064980=.
+      reviewed platform lock NAR =sha256-9T6jneiz80HiUpQBdZxZuZjOQQ1SRKKEDIbKsKKQ5PQ== with lastModified =1794097722=.
       Actual GitHub-type Nix fetchTree and an independent NAR hash
       agree on this exact landed revision (458-byte
       =D:/ah/repro-support/ex18e-github-pin-land21-4ba59157-20260918.log=).

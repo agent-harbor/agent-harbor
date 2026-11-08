@@ -641,8 +641,27 @@ struct TrackedSession {
 impl TrackedSession {
     /// Whether anything was observed to estimate from.
     fn has_material(&self) -> bool {
-        !self.observations.requests.is_empty() || self.activity_at.is_some()
+        !self.observations.requests.is_empty()
+            || self.activity_at.is_some()
+            || self.observations.agent_report.is_some()
     }
+}
+
+/// The estimate's input from an agent's cache report; `None` when its time
+/// cannot be read.
+fn agent_cache_report(
+    event: &ah_rest_api_contract::SessionAgentCacheReportEvent,
+) -> Option<ah_llm_cost::AgentCacheReport> {
+    Some(ah_llm_cost::AgentCacheReport {
+        reported_at: crate::handlers::sessions::event_timestamp_to_datetime(event.timestamp)?,
+        warm: event.warm,
+        ttl_secs: event.ttl_secs,
+        expires_at: event
+            .expires_at
+            .and_then(|secs| i64::try_from(secs).ok())
+            .and_then(|secs| DateTime::from_timestamp(secs, 0)),
+        recache_tokens_if_cold: event.recache_tokens_if_cold,
+    })
 }
 
 /// The timestamp of an event as a time (seconds or milliseconds on the wire).
@@ -676,8 +695,10 @@ fn is_agent_activity(event: &SessionEvent) -> bool {
 
 /// Whether the tracker acts on `event` at all.
 fn is_relevant(event: &SessionEvent) -> bool {
-    matches!(event, SessionEvent::LlmRequest(_) | SessionEvent::Status(_))
-        || is_agent_activity(event)
+    matches!(
+        event,
+        SessionEvent::LlmRequest(_) | SessionEvent::Status(_) | SessionEvent::AgentCacheReport(_)
+    ) || is_agent_activity(event)
 }
 
 /// Whether `host` is the bare loopback name a capture reports for Agent
@@ -1201,6 +1222,21 @@ impl Inner {
         if is_agent_activity(event) {
             if let Some(at) = event_time(event) {
                 tracked.activity_at = Some(tracked.activity_at.map_or(at, |last| last.max(at)));
+            }
+            return None;
+        }
+        if let SessionEvent::AgentCacheReport(report) = event {
+            if let Some(report) = agent_cache_report(report) {
+                // The latest report stands; one replayed out of order does not
+                // replace a newer one.
+                let newer = tracked
+                    .observations
+                    .agent_report
+                    .as_ref()
+                    .is_none_or(|last| report.reported_at >= last.reported_at);
+                if newer {
+                    tracked.observations.agent_report = Some(report);
+                }
             }
             return None;
         }

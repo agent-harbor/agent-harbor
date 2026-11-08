@@ -1424,3 +1424,117 @@ fn test_warmth_activity_only_fallback() {
     assert_eq!(estimate.anchor, Some(t(-100)));
     assert_eq!(estimate.deadline, Some(t(200)));
 }
+
+/// Claude Code's status-line report of `warm` 1-hour cache expiring at
+/// `expires_at`, made at `reported_at`.
+fn agent_report(
+    reported_at: DateTime<Utc>,
+    warm: bool,
+    expires_at: Option<DateTime<Utc>>,
+) -> AgentCacheReport {
+    AgentCacheReport {
+        reported_at,
+        warm,
+        ttl_secs: Some(3_600),
+        expires_at,
+        recache_tokens_if_cold: Some(160_000),
+    }
+}
+
+/// The agent's own report outranks every other source while it is newer than
+/// the session's last main-conversation request: its `expires_at` is the
+/// deadline (over the captured traffic's and a provider's), exact, with
+/// source `agent` and the tokens it would re-cache. A report older than the
+/// anchor request is superseded by the capture; `warm: false` and a passed
+/// `expires_at` are cold; with no captured request the report alone stands.
+///
+/// @tag inbox-prioritization
+/// @spec specs/Inbox-Prioritization.md#sources-in-order-of-precedence
+#[test]
+fn test_warmth_agent_report_outranks_every_other_source() {
+    let (catalog, prices) = (catalog(), prices());
+    let now = t(600);
+    let captured_only = subscription_session(PREFIX, Some("2.1.290"));
+    let captured = warmth(&captured_only, &catalog, &prices, now);
+    assert_eq!(captured.source, Some(WarmthSource::Capture));
+    assert_eq!(captured.deadline, Some(t(3_600)));
+
+    // A report made after the anchor request: its deadline, not the capture's.
+    let reported = SessionObservations {
+        agent_report: Some(agent_report(t(5), true, Some(t(3_590)))),
+        ..captured_only.clone()
+    };
+    let estimate = warmth(&reported, &catalog, &prices, now);
+    assert_eq!(estimate.source, Some(WarmthSource::Agent));
+    assert_eq!(estimate.deadline, Some(t(3_590)));
+    assert_eq!(estimate.confidence, WarmthConfidence::Exact);
+    assert_eq!(estimate.state, WarmthState::Warm);
+    assert_eq!(estimate.ttl_secs, Some(3_600));
+    assert_eq!(estimate.prefix_tokens, Some(160_000));
+    assert_eq!(
+        estimate.surface, captured.surface,
+        "the surface is still the captured one"
+    );
+
+    // Above a provider's reported expiry too.
+    let with_provider = SessionObservations {
+        provider_expiry: Some(t(1_000)),
+        ..reported.clone()
+    };
+    let estimate = warmth(&with_provider, &catalog, &prices, now);
+    assert_eq!(estimate.source, Some(WarmthSource::Agent));
+    assert_eq!(estimate.deadline, Some(t(3_590)));
+
+    // Expiring inside the reach margin, then cold once `expires_at` passed.
+    assert_eq!(
+        warmth(&reported, &catalog, &prices, t(3_500)).state,
+        WarmthState::Expiring
+    );
+    assert_eq!(
+        warmth(&reported, &catalog, &prices, t(3_590)).state,
+        WarmthState::Cold
+    );
+
+    // The agent says the cache is not warm: cold, whatever the capture says.
+    let not_warm = SessionObservations {
+        agent_report: Some(agent_report(t(5), false, None)),
+        ..captured_only.clone()
+    };
+    let estimate = warmth(&not_warm, &catalog, &prices, now);
+    assert_eq!(estimate.state, WarmthState::Cold);
+    assert_eq!(estimate.source, Some(WarmthSource::Agent));
+    // Warm with no expires_at (the last response reported no cache tokens):
+    // nothing is cached, so cold too.
+    let no_expiry = SessionObservations {
+        agent_report: Some(agent_report(t(5), true, None)),
+        ..captured_only.clone()
+    };
+    let estimate = warmth(&no_expiry, &catalog, &prices, now);
+    assert_eq!(estimate.state, WarmthState::Cold);
+    assert_eq!(estimate.deadline, None);
+
+    // A report older than the anchor request describes the previous one.
+    let stale = SessionObservations {
+        agent_report: Some(agent_report(t(-10), true, Some(t(3_000)))),
+        ..captured_only.clone()
+    };
+    let estimate = warmth(&stale, &catalog, &prices, now);
+    assert_eq!(estimate.source, Some(WarmthSource::Capture));
+    assert_eq!(estimate.deadline, Some(t(3_600)));
+
+    // Nothing captured: the report alone.
+    let report_only = SessionObservations {
+        context: captured_only.context.clone(),
+        agent_report: Some(agent_report(t(5), true, Some(t(3_590)))),
+        ..SessionObservations::default()
+    };
+    let estimate = warmth(&report_only, &catalog, &prices, now);
+    assert_eq!(estimate.source, Some(WarmthSource::Agent));
+    assert_eq!(estimate.state, WarmthState::Warm);
+    assert_eq!(estimate.deadline, Some(t(3_590)));
+    assert_eq!(
+        estimate.anchor,
+        Some(t(-10)),
+        "the anchor is the deadline less the lifetime"
+    );
+}

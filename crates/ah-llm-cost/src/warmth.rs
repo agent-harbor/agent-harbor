@@ -322,6 +322,24 @@ pub struct ActivityAnchor {
     pub model: String,
 }
 
+/// What the agent itself reported about its main conversation's cache:
+/// Claude Code's status-line `prompt_cache` object (2.1.251 and later,
+/// <https://code.claude.com/docs/en/statusline#prompt-cache-fields>).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCacheReport {
+    /// When the agent reported it (when its status line ran).
+    pub reported_at: DateTime<Utc>,
+    /// `prompt_cache.warm`: the cached prefix is still within its lifetime.
+    pub warm: bool,
+    /// `prompt_cache.ttl` (`"5m"`, `"1h"`) in seconds.
+    pub ttl_secs: Option<u64>,
+    /// `prompt_cache.expires_at`: when the prefix goes cold; absent when the
+    /// last response reported no cache tokens.
+    pub expires_at: Option<DateTime<Utc>>,
+    /// `prompt_cache.recache_tokens_if_cold`: what a cold resume re-caches.
+    pub recache_tokens_if_cold: Option<u64>,
+}
+
 /// Everything known about one session that bears on its cache.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SessionObservations {
@@ -335,6 +353,10 @@ pub struct SessionObservations {
     pub changes: Vec<SessionChange>,
     /// An explicit cache's reported expiry (Gemini `expireTime`).
     pub provider_expiry: Option<DateTime<Utc>>,
+    /// The agent's last report of its main conversation's cache (Claude
+    /// Code's status line), which outranks every other source while it is
+    /// newer than the session's last main-conversation request.
+    pub agent_report: Option<AgentCacheReport>,
     /// Capacity surfaces: the last time ANOTHER session used the same model
     /// on the same server, when that is known.
     pub capacity_last_foreign_use: Option<DateTime<Utc>>,
@@ -506,8 +528,76 @@ fn invalidated_at(
     if differs { last_change } else { None }
 }
 
-/// The estimate for one session at `now`.
+/// The estimate for one session at `now`: the agent's own report while it
+/// is current (`specs/Inbox-Prioritization.md` § "Sources, in order of
+/// precedence", item 1), otherwise what the provider, the captured traffic,
+/// the learned lifetimes or the activity say.
 pub fn warmth(
+    observations: &SessionObservations,
+    catalog: &SurfaceCatalog,
+    prices: &PriceTable,
+    now: DateTime<Utc>,
+) -> CacheWarmth {
+    let estimate = observed_warmth(observations, catalog, prices, now);
+    match current_agent_report(observations) {
+        Some(report) => agent_reported(estimate, report, observations.reach_margin, now),
+        None => estimate,
+    }
+}
+
+/// The agent's report, unless the session made a main-conversation request
+/// after it: that request's cache is one the report does not describe, and
+/// the captured traffic speaks for it until the agent reports again.
+fn current_agent_report(observations: &SessionObservations) -> Option<&AgentCacheReport> {
+    let report = observations.agent_report.as_ref()?;
+    let last_request = observations
+        .requests
+        .iter()
+        .filter(|request| request.is_session_tied)
+        .map(|request| request.started_at)
+        .max();
+    last_request
+        .is_none_or(|started| report.reported_at >= started)
+        .then_some(report)
+}
+
+/// `estimate` with the agent's report in place of its timing: the report's
+/// `expires_at` is the deadline, exact. What the report does not say (the
+/// surface, the stake) stays the observed estimate's. A surface whose timing
+/// changes nothing paid stays `neutral`.
+fn agent_reported(
+    estimate: CacheWarmth,
+    report: &AgentCacheReport,
+    margin: ReachMargin,
+    now: DateTime<Utc>,
+) -> CacheWarmth {
+    if estimate.state == WarmthState::Neutral {
+        return estimate;
+    }
+    let ttl_secs = report.ttl_secs.or(estimate.ttl_secs);
+    let state = match (report.warm, report.expires_at) {
+        (true, Some(deadline)) => deadline_state(deadline, ttl_secs.unwrap_or(0), margin, now),
+        // Not warm, or no cache tokens in the last response: nothing cached.
+        _ => WarmthState::Cold,
+    };
+    let anchor = match (report.expires_at, ttl_secs) {
+        (Some(deadline), Some(ttl)) => Some(deadline - seconds(ttl)),
+        _ => estimate.anchor,
+    };
+    CacheWarmth {
+        state,
+        deadline: report.expires_at,
+        confidence: WarmthConfidence::Exact,
+        ttl_secs,
+        anchor,
+        prefix_tokens: report.recache_tokens_if_cold.or(estimate.prefix_tokens),
+        source: Some(WarmthSource::Agent),
+        ..estimate
+    }
+}
+
+/// The estimate from everything but the agent's report.
+fn observed_warmth(
     observations: &SessionObservations,
     catalog: &SurfaceCatalog,
     prices: &PriceTable,

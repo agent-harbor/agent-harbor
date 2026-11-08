@@ -146,10 +146,14 @@ abort, with or without the stopgap.
 
 The pre-commit selection (`scripts/hooks/clippy-scope.py`):
 
-1. Each staged `.rs` file or package `Cargo.toml`, and each path the index
-   deletes (prek passes no deletions, so the selector asks git), maps to the
-   workspace member whose manifest directory contains it, the deepest one
-   when members nest. Membership comes from
+1. Each staged `.rs` file or package `Cargo.toml`, added, changed or
+   deleted, maps to the workspace member whose manifest directory contains
+   it, the deepest one when members nest. The selector reads the staged
+   paths from git (`--staged`) rather than from prek, which passes no
+   deletions and, under the configuration's top-level `exclude: ^vendor/`,
+   no vendored path to any hook; so the hook runs on every commit
+   (`always_run`), and a commit with no Rust input stops after one
+   `git diff`, before `cargo metadata`. Membership comes from
    `cargo metadata --no-deps --locked`.
 2. A member that compiles a file of another package through a literal
    `#[path = "..."]` or `include!("...")` (also
@@ -186,9 +190,31 @@ The pre-commit selection (`scripts/hooks/clippy-scope.py`):
    selector itself. A Rust source that no member owns, and that is not inside
    another Cargo package, also selects the whole workspace, because a member
    may compile it through `#[path]` or `include!`.
-6. Nothing is linted for a source inside a crate that is not a workspace
-   member (`PoC/`, `[workspace].exclude`), since no clippy run of this
-   workspace lints it, nor for a change with no Rust input.
+6. A source inside a crate that is not a workspace member (`vendor/`,
+   `third_party/`, `PoC/`, `[workspace].exclude`) is never linted itself, but
+   it selects every member that compiles against it, then step 3 adds their
+   dependents. Members reach such a crate by path, through a `[patch]` (as
+   `vendor/agent-client-protocol-schema` is patched in), through another
+   non-member, or through a registry or git crate the patch redirects
+   (`agent-client-protocol`), so the selector looks the crate up by its
+   manifest's name and version among the working tree's `Cargo.lock` entries
+   that have no `source` (how Cargo locks a path package), and takes the
+   members whose locked graph reaches it. A change to that manifest itself
+   matches by name alone, so a version bump the lock does not follow yet
+   still selects those members, and their `--locked` run refuses the stale
+   lock. A crate no member compiles is not in
+   the lock and selects nothing. The whole workspace is linted instead when the
+   crate's `Cargo.toml` or the lock cannot be read or parsed. Both clippy
+   hooks run on every commit or push and read the change from git, so the
+   top-level `exclude: ^vendor/` does not hide such a change; at pre-push a
+   change reaching no member is a push that lints nothing.
+7. A selection that reaches half the members clippy lints or more (members minus
+   the `--exclude`d packages, which neither run lints) lints the whole
+   workspace instead. Cargo unifies features over the selected packages only,
+   so a narrow run that large rebuilds dependencies with feature sets the
+   whole-workspace run does not share, and took longer than the whole
+   workspace (769 s against 719 s, warm).
+8. Nothing is linted for a change with no Rust input.
 
 The `platform/` crates that are members of this workspace are selected like
 any other member, but the outer repository stages the submodule as one gitlink,
@@ -210,9 +236,11 @@ because a member's submodule is not checked out, or git cannot be read), the
 hook fails; it never passes having linted nothing.
 
 `verify-clippy-scope` (`scripts/test_clippy_scope.py`) tests the selection and
-runs the real hook through prek in a throwaway repository: a lint in a touched
-crate, or in a crate that depends on it, blocks the commit, and a lint in an
-unrelated crate does not.
+runs the real hooks through prek in a throwaway repository: a lint in a touched
+crate, in a crate that depends on it, or in a crate compiling a changed vendored
+path dependency blocks the commit, a lint in an unrelated crate does not, a
+selection of half the members lints them all, and the pre-push hook runs on a
+vendored change.
 
 ### Pre-push: what the push changes
 
@@ -313,7 +341,9 @@ every passing pre-push lint and decides what the retry lints:
    directory also matches a changed file by name), or through a tracked
    symlink. Those readers count for a changed `.rs` file too
    (`include_bytes!("../../other/src/x.rs")` from a package that does not
-   depend on `other`). An incoming change that no package compiles (`issues/`, most of
+   depend on `other`). The widened set is then promoted like the pre-commit
+   one (step 7): half the members clippy lints or more lints the whole
+   workspace. An incoming change that no package compiles (`issues/`, most of
    `docs/` and `specs/`) lints nothing. The remote tip is the one git reports
    for the ref being pushed to (prek's `PRE_COMMIT_FROM_REF`).
 3. **Anything else: the whole workspace**, as before: a first push, a

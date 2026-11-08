@@ -14,6 +14,13 @@
 //! nothing about the developer's machine leaks in. That matters most for the
 //! "stays local" assertions: a test that accidentally read the real `HOME`
 //! could pass while talking to a real platform session.
+//!
+//! **Stand-ins.** The Fleet-Connect flows run against the real platform and
+//! daemon the shared harness starts. The login-first vault test
+//! (`e2e_onboard_login_first_syncs_vault_and_skips_imported_credentials`)
+//! uses the `ah credentials` suites' mock vault relay, a two-route device
+//! grant and library calls in place of the user's other machine; the section
+//! that holds it says why each is acceptable.
 
 // Unix-only, like the fleet_connect_m2/m3/m4 suites that share this harness:
 // `fleet_connect_harness` stops the daemon with `libc::kill(SIGTERM)`.
@@ -232,12 +239,30 @@ async fn finish(mut runner: tui_testing::TuiTestRunner) -> Result<i32> {
     }
 }
 
-/// Drive the two steps every run begins with: pick a multiplexer, pick an agent.
+/// Skip signing in on the connect step, which every signed-out run opens on
+/// (the login-first order of User-Onboarding.md § Step Numbering). "Skip for
+/// now" is its third choice.
+async fn skip_sign_in(runner: &mut tui_testing::TuiTestRunner) -> Result<()> {
+    expect_step(runner, "Connect this computer", "the connect step").await?;
+    expect_step(runner, "Step 1/", "the connect step numbered first").await?;
+    runner.send(DOWN).await?;
+    runner.send(DOWN).await?;
+    runner.send(ENTER).await?;
+    Ok(())
+}
+
+/// Drive the two required steps, which follow the connect and run-modes
+/// steps: pick a multiplexer, pick an agent.
 async fn complete_required_steps(runner: &mut tui_testing::TuiTestRunner) -> Result<()> {
-    expect_step(runner, "Step 1/", "the multiplexer step").await?;
+    expect_step(
+        runner,
+        "Choose a terminal multiplexer",
+        "the multiplexer step",
+    )
+    .await?;
     runner.send(ENTER).await?;
 
-    expect_step(runner, "Step 2/", "the agent step").await?;
+    expect_step(runner, "Set up your coding agents", "the agent step").await?;
     // Space selects the agent under the cursor; Enter confirms. Confirming with
     // nothing selected is refused by design, so the Space is load-bearing.
     runner.send(SPACE).await?;
@@ -251,14 +276,9 @@ async fn e2e_onboard_skip_sign_in_stays_local() -> Result<()> {
     let machine = ScopedMachine::new()?;
     let mut runner = machine.start_wizard().await?;
 
-    complete_required_steps(&mut runner).await?;
-
-    // The connect step: a signed-out machine is asked, and "Skip for now" is
-    // the third choice.
-    expect_step(&mut runner, "Connect this computer", "the connect step").await?;
-    runner.send(DOWN).await?;
-    runner.send(DOWN).await?;
-    runner.send(ENTER).await?;
+    // The connect step comes first: a signed-out machine is asked, and the
+    // user skips.
+    skip_sign_in(&mut runner).await?;
 
     // The run-modes step follows: autostart is offered, remote-tasks is
     // disabled because this machine never signed in. Decline both, so the run
@@ -277,6 +297,8 @@ async fn e2e_onboard_skip_sign_in_stays_local() -> Result<()> {
     .await?;
     runner.send(SPACE).await?;
     runner.send(ENTER).await?;
+
+    complete_required_steps(&mut runner).await?;
 
     expect_step(&mut runner, "You are all set", "the success panel").await?;
     runner.send(ENTER).await?;
@@ -323,10 +345,25 @@ async fn test_onboard_starts_when_installed_agents_are_not_yet_authenticated() -
     std::fs::remove_file(machine.home.join(".codex").join("auth.json"))?;
     let mut runner = machine.start_wizard().await?;
 
-    // The wizard opens. It does not bail with "No authenticated coding agent".
-    expect_step(&mut runner, "Step 1/", "the multiplexer step").await?;
+    // The wizard opens. It does not bail with "No authenticated coding agent";
+    // it opens on the connect step, and the user skips it and run-modes to
+    // reach the agent step.
+    skip_sign_in(&mut runner).await?;
+    expect_step(
+        &mut runner,
+        "How should Agent Harbor run",
+        "the run-modes step",
+    )
+    .await?;
     runner.send(ENTER).await?;
-    expect_step(&mut runner, "Step 2/", "the agent step").await?;
+    expect_step(
+        &mut runner,
+        "Choose a terminal multiplexer",
+        "the multiplexer step",
+    )
+    .await?;
+    runner.send(ENTER).await?;
+    expect_step(&mut runner, "Set up your coding agents", "the agent step").await?;
     // The installed agent is listed as not authenticated, so it cannot be picked yet.
     expect_step(
         &mut runner,
@@ -352,12 +389,7 @@ async fn e2e_onboard_both_modes_off_still_works() -> Result<()> {
     let machine = ScopedMachine::new()?;
     let mut runner = machine.start_wizard().await?;
 
-    complete_required_steps(&mut runner).await?;
-
-    expect_step(&mut runner, "Connect this computer", "the connect step").await?;
-    runner.send(DOWN).await?;
-    runner.send(DOWN).await?;
-    runner.send(ENTER).await?;
+    skip_sign_in(&mut runner).await?;
 
     // The run-modes step only appears when at least one mode is available. It
     // is skipped on a machine where neither is, which is itself the "both off"
@@ -374,6 +406,8 @@ async fn e2e_onboard_both_modes_off_still_works() -> Result<()> {
     // that IS on is what "both off" means here.
     runner.send(SPACE).await?;
     runner.send(ENTER).await?;
+
+    complete_required_steps(&mut runner).await?;
 
     expect_step(&mut runner, "You are all set", "the success panel").await?;
     runner.send(ENTER).await?;
@@ -501,9 +535,7 @@ async fn e2e_onboard_sign_in_enrolls_machine() -> Result<()> {
     // enrolling anything at all.
     let before = executor_ids(&platform.rest_base).await;
 
-    complete_required_steps(&mut runner).await?;
-
-    // Sign in: the first choice on the connect step.
+    // Sign in: the first choice on the connect step, which the wizard opens on.
     expect_step(&mut runner, "Connect this computer", "the connect step").await?;
     runner.send(ENTER).await?;
 
@@ -522,6 +554,8 @@ async fn e2e_onboard_sign_in_enrolls_machine() -> Result<()> {
     // Accept the defaults: both modes on, which is what makes this machine
     // offer capacity.
     runner.send(ENTER).await?;
+
+    complete_required_steps(&mut runner).await?;
 
     expect_step(&mut runner, "You are all set", "the success panel").await?;
     let success_screen = settled_screen(&mut runner).await;
@@ -605,8 +639,6 @@ async fn e2e_onboard_default_modes_take_effect() -> Result<()> {
         .await
         .context("spawn the wizard for the default path")?;
 
-    complete_required_steps(&mut runner).await?;
-
     // Take every default: sign in, then confirm both checkboxes as offered.
     expect_step(&mut runner, "Connect this computer", "the connect step").await?;
     runner.send(ENTER).await?;
@@ -623,6 +655,8 @@ async fn e2e_onboard_default_modes_take_effect() -> Result<()> {
         "autostart must be checked by default; screen was:\n{modes_screen}"
     );
     runner.send(ENTER).await?;
+
+    complete_required_steps(&mut runner).await?;
 
     expect_step(&mut runner, "You are all set", "the success panel").await?;
     runner.send(ENTER).await?;
@@ -693,4 +727,526 @@ fn registration_path(user: &UserHost) -> PathBuf {
             .join("user")
             .join(ah_core::resident::DAEMON_APP.systemd_unit_name)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Login-First Onboarding M4: sign in first, and skip what the vault provides
+// ---------------------------------------------------------------------------
+//
+// Stand-ins in this section, and why each is acceptable:
+//
+// - The platform's vault relay is the shared `MockVaultRelay` of the
+//   `ah credentials` suites. The real relay lives in the commercial platform
+//   workspace; the stand-in serves the same object endpoints with the same
+//   optimistic concurrency, so what the wizard pulls and pushes is exactly
+//   what the sync client exchanges with the real one.
+// - The device-authorization grant (`/api/v1/auth/device/{code,token}`) is
+//   answered by two routes mounted on the relay's address, approving on the
+//   first poll, as `onboard_api_test.rs` does for the REST surface. Those
+//   endpoints are the hosted control plane's, which is not in this workspace,
+//   and the test is about what follows the approval, not the approval itself.
+// - The user's other machine, which sealed and pushed the account's objects,
+//   is not a second `ah` process but the library calls `ah credentials`
+//   makes, so the relay holds exactly what another machine would have
+//   uploaded.
+// - Agents on `PATH` are shell scripts answering `--version`, and the
+//   supervisor commands are no-ops (`write_supervisor_shims`).
+// - `AH_DAEMON_INPROC` makes sign-in's best-effort daemon poke refuse to
+//   fork a daemon from the test, and the daemon socket and pid paths point
+//   into the scoped machine, so no developer daemon is reached. Fleet
+//   enrollment after sign-in is covered by `e2e_onboard_sign_in_enrolls_machine`.
+
+// `start` is the one constructor this suite does not call.
+#[allow(dead_code)]
+#[path = "common/mock_vault_relay.rs"]
+mod mock_vault_relay;
+use mock_vault_relay::MockVaultRelay;
+
+/// The vault passphrase both machines of the account share.
+const VAULT_PASS: &str = "login-first-onboarding-e2e-passphrase";
+/// The account the device grant signs in.
+const ACCOUNT_EMAIL: &str = "alice@example.com";
+/// The Claude session the other machine synced, and the different one the
+/// local browser holds: which of the two the managed profile ends up with is
+/// what tells a skipped migration from a repeated one.
+const VAULT_CLAUDE_SESSION: &str = "sk-ant-sid01-from-the-vault";
+const LOCAL_CLAUDE_SESSION: &str = "sk-ant-sid01-from-the-local-browser";
+const LOCAL_CHATGPT_SESSION: &str = "local-chatgpt-session-token";
+
+/// An access token shaped like the platform's, whose claims name the
+/// account, so the completion screen can show who signed in.
+fn access_token() -> String {
+    use base64::Engine as _;
+    let claims = serde_json::json!({ "email": ACCOUNT_EMAIL, "sub": "user-1" });
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(claims.to_string());
+    format!("header.{payload}.signature")
+}
+
+/// The device grant, approved on the first poll.
+fn device_grant_routes() -> axum::Router {
+    use axum::{Json, routing::post};
+    use serde_json::json;
+    axum::Router::new()
+        .route(
+            "/api/v1/auth/device/code",
+            post(|| async {
+                Json(json!({
+                    "device_code": "login-first-device-code",
+                    "user_code": "LOGN-1RST",
+                    "verification_uri": "https://example.test/activate",
+                    "expires_in": 600,
+                    "interval": 0
+                }))
+            }),
+        )
+        .route(
+            "/api/v1/auth/device/token",
+            post(|| async {
+                Json(json!({
+                    "access_token": access_token(),
+                    "refresh_token": "login-first-refresh-token",
+                    "token_type": "Bearer",
+                    "expires_in": 3600
+                }))
+            }),
+        )
+}
+
+/// A persistent session cookie for `domain`, valid for a day.
+fn session_cookie(domain: &str, name: &str, value: &str) -> browser_credentials_migration::Cookie {
+    use browser_credentials_migration::{Cookie, CookieExpiry, CookieValue, SameSite};
+    let now = chrono::Utc::now().timestamp();
+    Cookie {
+        domain: domain.to_string(),
+        name: name.to_string(),
+        path: "/".to_string(),
+        value: CookieValue::Plaintext(value.to_string()),
+        expires: CookieExpiry::AtUnixSeconds(now + 86_400),
+        secure: true,
+        http_only: true,
+        same_site: SameSite::Lax,
+        created: now,
+        last_accessed: now,
+    }
+}
+
+/// The value a cookie read back from a store holds.
+fn cookie_value(cookie: &browser_credentials_migration::Cookie) -> String {
+    match &cookie.value {
+        browser_credentials_migration::CookieValue::Plaintext(value) => value.clone(),
+        browser_credentials_migration::CookieValue::ChromiumEncrypted {
+            plaintext_field, ..
+        } => plaintext_field.clone(),
+    }
+}
+
+/// The user's other machine: it seals a Claude login and a managed browser
+/// profile holding a Claude session into its vault and pushes both. Returns
+/// its credentials directory, whose wrapped UMK every device of the vault
+/// shares.
+async fn seal_and_push_from_another_device(root: &Path, relay: &MockVaultRelay) -> Result<PathBuf> {
+    use ah_cli::credentials::vault_bridge::{self, SealOutcome};
+    use ah_credentials::storage::{load_registry, save_registry, write_account_credentials};
+    use ah_credentials::{Account, AgentSoftware, CredentialKind, CredentialsConfig};
+    use ah_vault::Vault;
+    use ah_vault_sync_client::{SyncDirection, VaultSyncClient, VaultSyncTransport};
+    use browser_credentials_migration::{CookieWriter as _, chromium::ChromiumCookieStore};
+
+    let config = CredentialsConfig {
+        storage_path: Some(root.join("other-device/credentials")),
+        ..CredentialsConfig::default()
+    };
+    let credentials_dir = config.storage_dir()?;
+    Vault::open(&credentials_dir).create(VAULT_PASS)?;
+    let mut vault = Vault::open(&credentials_dir);
+    vault.unlock(VAULT_PASS)?;
+
+    let mut account = Account::new("work".to_string(), AgentSoftware::Claude);
+    account.credential_kind = Some(CredentialKind::LongLivedIssuedToken);
+    let credential = serde_json::json!({
+        "CLAUDE_CODE_OAUTH_TOKEN": "sk-ant-oat01-login-first-onboarding",
+        "token_kind": "setup-token",
+        "expires_at": "2027-10-12T00:00:00Z",
+    });
+    write_account_credentials(&config, &account, &credential, None, None).await?;
+    let mut registry = load_registry(&config).await?;
+    registry.accounts.push(account.clone());
+    save_registry(&config, &registry).await?;
+    let sealed = vault_bridge::seal_account(&mut vault, &config, &account, None).await?;
+    anyhow::ensure!(
+        matches!(sealed, SealOutcome::Sealed(_)),
+        "the login must be sealed: {sealed:?}"
+    );
+
+    let profile_dir = root.join("other-device/profiles/default");
+    std::fs::create_dir_all(&profile_dir)?;
+    agent_browser_profiles::ProfileMetadata {
+        schema_version: agent_browser_profiles::CURRENT_SCHEMA_VERSION,
+        profile_name: "default".to_string(),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+        created_by: vec!["onboard-wizard-e2e".to_string()],
+        ..Default::default()
+    }
+    .write_to(profile_dir.join(agent_browser_profiles::METADATA_FILE_NAME))?;
+    let chromium = profile_dir.join("browsers/chromium/Default");
+    std::fs::create_dir_all(&chromium)?;
+    ChromiumCookieStore::new(&chromium).write_cookies(&[session_cookie(
+        ".claude.ai",
+        "sessionKey",
+        VAULT_CLAUDE_SESSION,
+    )])?;
+    vault_bridge::seal_browser_profile(&mut vault, &profile_dir)?;
+
+    let transport = VaultSyncTransport::from_url(&relay.base_url, access_token())?;
+    let pushed = VaultSyncClient::new(transport)
+        .sync_once(&mut vault, SyncDirection::Push)
+        .await?;
+    vault.lock();
+    anyhow::ensure!(
+        pushed.pushed.len() == 2,
+        "both objects must reach the relay: {pushed:?}"
+    );
+    Ok(credentials_dir)
+}
+
+/// The screen line that names `text`, or a failure that shows the screen.
+fn line_with<'a>(screen: &'a str, text: &str) -> Result<&'a str> {
+    screen
+        .lines()
+        .find(|line| line.contains(text))
+        .with_context(|| format!("no line names {text:?}. The screen was:\n{screen}"))
+}
+
+/// Signing in on Step 1 pulls the account's vault before anything else is
+/// asked: the agent the vault provided is pre-selected on Step 4 without an
+/// import prompt, and Step 5 offers only the browser session the vault does
+/// not hold, migrating it without overwriting the synced one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_onboard_login_first_syncs_vault_and_skips_imported_credentials() -> Result<()> {
+    use browser_credentials_migration::{
+        CookieReader as _, CookieWriter as _, chromium::ChromiumCookieStore,
+    };
+
+    let mut log = TestLog::create(
+        SUITE,
+        "e2e_onboard_login_first_syncs_vault_and_skips_imported_credentials",
+    )?;
+    let tmp = tempfile::tempdir().context("create tempdir")?;
+    let root = canonical_root(&tmp)?;
+
+    let relay = MockVaultRelay::start_with_routes(device_grant_routes()).await;
+    let other_device = seal_and_push_from_another_device(&root, &relay).await?;
+    let objects_before = relay.stored_objects();
+
+    // This machine: Claude Code installed but signed out, Codex installed
+    // with a local credential to import, a local Chrome profile holding a
+    // Claude and a ChatGPT session, and the account's vault (the wrapped UMK
+    // is shared, as on any device of the vault) holding nothing yet.
+    let home = root.join("home");
+    let xdg_config = home.join(".config");
+    let ah_home = root.join("ah-home");
+    let bin_dir = root.join("bin");
+    let profiles = root.join("agent-profiles");
+    let state_dir = root.join("state");
+    let runtime_dir = root.join("runtime");
+    for dir in [
+        &home,
+        &ah_home,
+        &bin_dir,
+        &profiles,
+        &state_dir,
+        &runtime_dir,
+    ] {
+        std::fs::create_dir_all(dir)?;
+    }
+    write_shim(&bin_dir.join("claude-code"))?;
+    write_shim(&bin_dir.join("codex"))?;
+    write_supervisor_shims(&bin_dir)?;
+    std::fs::create_dir_all(home.join(".codex"))?;
+    std::fs::write(home.join(".codex").join("auth.json"), "{}")?;
+    let vault_dir = ah_home.join("credentials").join("vault");
+    std::fs::create_dir_all(&vault_dir)?;
+    std::fs::copy(
+        other_device.join("vault/umk.json"),
+        vault_dir.join("umk.json"),
+    )?;
+    let local_chrome = xdg_config.join("google-chrome").join("Default");
+    ChromiumCookieStore::new(&local_chrome).write_cookies(&[
+        session_cookie(".claude.ai", "sessionKey", LOCAL_CLAUDE_SESSION),
+        session_cookie(
+            ".chatgpt.com",
+            "__Secure-next-auth.session-token",
+            LOCAL_CHATGPT_SESSION,
+        ),
+    ])?;
+
+    let path = format!(
+        "{}:{}",
+        bin_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut runner = tui_testing::TestedTerminalProgram::new(ah_binary().to_string_lossy())
+        .arg("onboard")
+        .width(120)
+        .height(40)
+        .env("HOME", home.to_string_lossy())
+        .env("AH_HOME", ah_home.to_string_lossy())
+        // See `ScopedMachine::start_wizard`: without this a run that touches
+        // autostart files a login item in the developer's real home.
+        .env(ah_core::AH_TEST_HOME_ENV, home.to_string_lossy())
+        .env("XDG_CONFIG_HOME", xdg_config.to_string_lossy())
+        .env("XDG_STATE_HOME", state_dir.to_string_lossy())
+        .env("XDG_RUNTIME_DIR", runtime_dir.to_string_lossy())
+        .env(
+            "AH_DAEMON_PID_FILE",
+            root.join("daemon.pid").to_string_lossy(),
+        )
+        .env(
+            "AH_DAEMON_CONTROL_SOCK",
+            runtime_dir.join("daemon.sock").to_string_lossy(),
+        )
+        .env(
+            "AH_DAEMON_DB_PATH",
+            state_dir.join("daemon.sqlite").to_string_lossy(),
+        )
+        .env("AH_DAEMON_INPROC", "1")
+        .env("AGENT_BROWSER_PROFILES_DIR", profiles.to_string_lossy())
+        // The pull runs on the sign-in task, which has no terminal to prompt
+        // on: the passphrase reaches the unlock through the environment.
+        .env("AH_VAULT_PASSPHRASE", VAULT_PASS)
+        .env("AH_REMOTE_SERVER", &relay.base_url)
+        .env_remove("AH_REST_BASE_URL")
+        .env("PATH", path)
+        .spawn()
+        .await
+        .context("spawn the onboarding wizard against the relay")?;
+
+    // Step 1 is the connect step, of five: nothing is synced yet, so every
+    // step has something to ask.
+    expect_step(&mut runner, "Connect this computer", "the connect step").await?;
+    let connect_screen = settled_screen(&mut runner).await;
+    log.record(format!("--- connect step ---\n{connect_screen}"));
+    anyhow::ensure!(
+        connect_screen.contains("Step 1/5"),
+        "the connect step must be step 1 of 5. {}",
+        log.context()
+    );
+    runner.send(ENTER).await?;
+
+    // The grant is approved at once; the vault pull follows on the same task
+    // and the wizard moves on by itself. The browser step is still planned:
+    // the local ChatGPT session is not in the vault.
+    expect_step(
+        &mut runner,
+        "How should Agent Harbor run",
+        "the run-modes step",
+    )
+    .await?;
+    let modes_screen = settled_screen(&mut runner).await;
+    log.record(format!("--- run-modes step ---\n{modes_screen}"));
+    anyhow::ensure!(
+        modes_screen.contains("Step 2/5"),
+        "run-modes must follow the connect step. {}",
+        log.context()
+    );
+    // Decline both modes, so the run starts no daemon and enrolls nothing.
+    runner.send(SPACE).await?;
+    runner.send(DOWN).await?;
+    runner.send(SPACE).await?;
+    let declined = settled_screen(&mut runner).await;
+    anyhow::ensure!(
+        !declined.contains("[x]"),
+        "both modes must be off before confirming. The screen was:\n{declined}"
+    );
+    runner.send(ENTER).await?;
+
+    expect_step(
+        &mut runner,
+        "Choose a terminal multiplexer",
+        "the multiplexer step",
+    )
+    .await?;
+    anyhow::ensure!(
+        settled_screen(&mut runner).await.contains("Step 3/5"),
+        "the multiplexer step must be step 3"
+    );
+    runner.send(ENTER).await?;
+
+    // Step 4: Claude Code came from the vault and is pre-selected; Codex,
+    // which only has a local credential, is not, and is offered its import.
+    expect_step(&mut runner, "synced from vault", "the synced agent").await?;
+    let agents_screen = settled_screen(&mut runner).await;
+    log.record(format!("--- agent step ---\n{agents_screen}"));
+    anyhow::ensure!(
+        agents_screen.contains("Step 4/5"),
+        "the agent step must be step 4. {}",
+        log.context()
+    );
+    let claude = line_with(&agents_screen, "Claude Code")?;
+    anyhow::ensure!(
+        claude.contains('☑') && claude.contains("synced from vault") && !claude.contains("press i"),
+        "Claude Code must be pre-selected as synced, with no import prompt: {claude:?}"
+    );
+    let codex = line_with(&agents_screen, "Codex")?;
+    anyhow::ensure!(
+        codex.contains('☐') && codex.contains("press i to import"),
+        "Codex must be offered its import and not be pre-selected: {codex:?}"
+    );
+    // Enter with no Space: the pre-selection alone is a valid answer. Had
+    // Claude Code not been pre-selected, the step would refuse to advance.
+    runner.send(ENTER).await?;
+
+    // Step 5 offers only ChatGPT, and says Claude is already synced.
+    expect_step(
+        &mut runner,
+        "Import browser credentials",
+        "the browser step",
+    )
+    .await?;
+    let browser_screen = settled_screen(&mut runner).await;
+    log.record(format!("--- browser step ---\n{browser_screen}"));
+    let chrome = line_with(&browser_screen, "Google Chrome / Default")?;
+    anyhow::ensure!(
+        chrome.contains("[ChatGPT]"),
+        "only the unsynced ChatGPT session is offered: {chrome:?}"
+    );
+    anyhow::ensure!(
+        browser_screen.contains("(Claude already synced from vault ✓)"),
+        "the synced Claude session is noted. {}",
+        log.context()
+    );
+    runner.send(SPACE).await?;
+    runner.send(ENTER).await?;
+
+    expect_step(&mut runner, "You are all set", "the success panel").await?;
+    let success_screen = settled_screen(&mut runner).await;
+    log.record(format!("--- success panel ---\n{success_screen}"));
+    for expected in [
+        ACCOUNT_EMAIL,
+        "1 agent credential & 1 browser profile synced from your vault",
+        "Claude Code (synced from vault)",
+        "Already synced from vault: Claude",
+        "cookies migrated",
+    ] {
+        anyhow::ensure!(
+            success_screen.contains(expected),
+            "the success panel must say {expected:?}. {}",
+            log.context()
+        );
+    }
+    runner.send(ENTER).await?;
+    let code = finish(runner).await?;
+    anyhow::ensure!(
+        code == 0,
+        "onboarding must succeed (exit {code}). {}",
+        log.context()
+    );
+
+    // The selection is the synced agent.
+    let config: toml::Value = std::fs::read_to_string(ah_home.join("config.toml"))
+        .context("read the onboarded config")?
+        .parse()?;
+    let agents = config
+        .get("general")
+        .and_then(|g| g.get("agents"))
+        .or_else(|| config.get("agents"))
+        .and_then(toml::Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    anyhow::ensure!(
+        agents == vec![toml::Value::String("claude-code".into())],
+        "the selected agents must be the synced one; config was {config:?}"
+    );
+
+    // The pull materialized the vault's login in this machine's registry.
+    let credentials = ah_credentials::CredentialsConfig {
+        storage_path: Some(ah_home.join("credentials")),
+        ..ah_credentials::CredentialsConfig::default()
+    };
+    let registry = ah_credentials::storage::load_registry(&credentials).await?;
+    anyhow::ensure!(
+        registry
+            .find_account_by_name_and_agent("work", &ah_credentials::AgentSoftware::Claude)
+            .is_some(),
+        "the pulled Claude login must be in accounts.toml"
+    );
+
+    // The managed profile kept the vault's Claude session (the migration
+    // skipped the local one) and gained the local ChatGPT session.
+    let managed = ChromiumCookieStore::new(profiles.join("default/browsers/chromium/Default"));
+    let claude_cookies = managed.read_cookies(&[".claude.ai"])?;
+    anyhow::ensure!(
+        claude_cookies.len() == 1 && cookie_value(&claude_cookies[0]) == VAULT_CLAUDE_SESSION,
+        "the synced Claude session must not be overwritten by the local one: {:?}",
+        claude_cookies.iter().map(cookie_value).collect::<Vec<_>>()
+    );
+    let chatgpt_cookies = managed.read_cookies(&[".chatgpt.com"])?;
+    anyhow::ensure!(
+        chatgpt_cookies.len() == 1 && cookie_value(&chatgpt_cookies[0]) == LOCAL_CHATGPT_SESSION,
+        "the unsynced ChatGPT session must be migrated: {:?}",
+        chatgpt_cookies.iter().map(cookie_value).collect::<Vec<_>>()
+    );
+
+    // And the profile, now holding ChatGPT too, was sealed and pushed: the
+    // relay holds a newer version of the synced profile object (no new
+    // object), and the other machine, pulling it, finds the ChatGPT session
+    // in it.
+    let objects_after = relay.stored_objects();
+    let versions = |objects: &std::collections::BTreeMap<String, (i64, String)>| {
+        objects
+            .iter()
+            .map(|(id, (version, _))| (id.clone(), *version))
+            .collect::<Vec<_>>()
+    };
+    let profile_id = objects_before
+        .keys()
+        .find(|id| id.contains("browser-profile"))
+        .cloned()
+        .with_context(|| {
+            format!(
+                "no browser-profile object in {:?}",
+                versions(&objects_before)
+            )
+        })?;
+    anyhow::ensure!(
+        objects_after.len() == objects_before.len()
+            && objects_after.get(&profile_id).map(|(v, _)| *v)
+                > objects_before.get(&profile_id).map(|(v, _)| *v),
+        "the migrated profile must be pushed as a new version of the synced one: \
+         before {:?}, after {:?}",
+        versions(&objects_before),
+        versions(&objects_after)
+    );
+    let pulled_domains = {
+        use ah_vault::{LocalObject, Vault};
+        use ah_vault_sync_client::{SyncDirection, VaultSyncClient, VaultSyncTransport};
+        let mut vault = Vault::open(&other_device);
+        vault.unlock(VAULT_PASS)?;
+        let transport = VaultSyncTransport::from_url(&relay.base_url, access_token())?;
+        VaultSyncClient::new(transport)
+            .sync_once(&mut vault, SyncDirection::Pull)
+            .await?;
+        let Some(LocalObject::Personal(object)) = vault.read_object(&profile_id)? else {
+            anyhow::bail!("the other machine holds no personal object {profile_id}");
+        };
+        let payload: serde_json::Value =
+            serde_json::from_slice(&vault.open_sealed_object(&object)?)?;
+        vault.lock();
+        payload["cookies"]
+            .as_array()
+            .map(|cookies| {
+                cookies
+                    .iter()
+                    .filter_map(|c| c["domain"].as_str().map(str::to_owned))
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    };
+    anyhow::ensure!(
+        pulled_domains.iter().any(|d| d == ".chatgpt.com")
+            && pulled_domains.iter().any(|d| d == ".claude.ai"),
+        "the other machine must receive the profile with both sessions: {pulled_domains:?}"
+    );
+    Ok(())
 }

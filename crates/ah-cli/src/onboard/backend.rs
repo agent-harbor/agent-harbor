@@ -672,13 +672,13 @@ impl OnboardingBackend for CliOnboardingBackend<'_> {
     async fn import_credentials(&self, agent: &str, account_name: &str) -> Result<()> {
         let config = self.config()?;
         let credentials = credentials_config_for(&config)?;
-        let kind = agent_kind_for_import(agent)?;
-        // The import seals the credential into the vault itself.
-        crate::credentials::commands::import_for_onboarding(&credentials, kind, account_name)
-            .await
-            .with_context(|| format!("import the {agent} credential as '{account_name}'"))?;
-        self.push_after_seal(&config, &credentials).await;
-        Ok(())
+        import_agent_credential(
+            &credentials,
+            agent,
+            account_name,
+            &self.resolved_server(&config),
+        )
+        .await
     }
 
     async fn reauth_provider(
@@ -690,32 +690,15 @@ impl OnboardingBackend for CliOnboardingBackend<'_> {
     ) -> Result<()> {
         let config = self.config()?;
         let credentials = credentials_config_for(&config)?;
-        let software = software_for_onboarding(agent)?;
-        // Select the account by agent as well as name, so the login that is
-        // re-authenticated is the one sealed below even when two agents have
-        // an account of the same name.
-        let selector = format!("{}:{account_name}", software.cli_arg());
-        crate::credentials::commands::reauth_for_onboarding(
+        reauth_agent_provider(
             &credentials,
-            &selector,
+            agent,
+            account_name,
             browser_profile,
             timeout_seconds,
+            &self.resolved_server(&config),
         )
         .await
-        .with_context(|| format!("re-authenticate '{account_name}' through the provider"))?;
-        // The web login writes the registry entry but not the vault object.
-        match vault_bridge::seal_after_store(&credentials, account_name, &software, None, None)
-            .await
-        {
-            SealAfterStore::Sealed(_) | SealAfterStore::KeptLocal => {}
-            other => tracing::warn!(
-                account = account_name,
-                "re-authenticated credential was not sealed: {}",
-                vault_bridge::seal_after_store_note(&other)
-            ),
-        }
-        self.push_after_seal(&config, &credentials).await;
-        Ok(())
     }
 
     async fn migrate_browser_cookies(&self, source: &Path) -> Result<BrowserMigrationResult> {
@@ -735,11 +718,118 @@ impl CliOnboardingBackend<'_> {
     /// Push what a seal just stored, when signed in. A failed push never fails
     /// the action that sealed: the objects stay in the vault for the next push.
     async fn push_after_seal(&self, config: &ConfigResult, credentials: &CredentialsConfig) {
-        let server = self.resolved_server(config);
-        if let Err(error) = push_sealed_changes(credentials, &server).await {
-            tracing::warn!(error = %format!("{error:#}"), "could not push the sealed change");
-        }
+        push_after_seal_to(credentials, &self.resolved_server(config)).await;
     }
+}
+
+/// [`push_sealed_changes`], logging rather than returning a failure: the
+/// import, re-authentication or migration that sealed has already succeeded,
+/// and the sealed objects stay in the vault for the next push.
+async fn push_after_seal_to(credentials: &CredentialsConfig, preferred_server: &str) {
+    if let Err(error) = push_sealed_changes(credentials, preferred_server).await {
+        tracing::warn!(error = %format!("{error:#}"), "could not push the sealed change");
+    }
+}
+
+/// Import an agent's local system credential as `account_name`, seal it into
+/// the vault and push it when this machine is signed in.
+///
+/// The one implementation behind `POST /api/onboard/import-credentials` and
+/// the TUI wizard's `i` action (User-Onboarding.md § Step 4), so the two
+/// surfaces cannot disagree about what an onboarding import does.
+pub(crate) async fn import_agent_credential(
+    credentials: &CredentialsConfig,
+    agent: &str,
+    account_name: &str,
+    preferred_server: &str,
+) -> Result<()> {
+    let kind = agent_kind_for_import(agent)?;
+    // The import seals the credential into the vault itself.
+    crate::credentials::commands::import_for_onboarding(credentials, kind, account_name)
+        .await
+        .with_context(|| format!("import the {agent} credential as '{account_name}'"))?;
+    push_after_seal_to(credentials, preferred_server).await;
+    Ok(())
+}
+
+/// Re-authenticate `account_name` of `agent` through the provider's web
+/// login, seal the new credential and push it when this machine is signed in.
+///
+/// The one implementation behind `POST /api/onboard/reauth-provider` and the
+/// TUI wizard's `a` action (User-Onboarding.md § Step 4).
+pub(crate) async fn reauth_agent_provider(
+    credentials: &CredentialsConfig,
+    agent: &str,
+    account_name: &str,
+    browser_profile: &str,
+    timeout_seconds: u64,
+    preferred_server: &str,
+) -> Result<()> {
+    let software = software_for_onboarding(agent)?;
+    // Select the account by agent as well as name, so the login that is
+    // re-authenticated is the one sealed below even when two agents have an
+    // account of the same name.
+    let selector = format!("{}:{account_name}", software.cli_arg());
+    crate::credentials::commands::reauth_for_onboarding(
+        credentials,
+        &selector,
+        browser_profile,
+        timeout_seconds,
+    )
+    .await
+    .with_context(|| format!("re-authenticate '{account_name}' through the provider"))?;
+    // The web login writes the registry entry but not the vault object.
+    match vault_bridge::seal_after_store(credentials, account_name, &software, None, None).await {
+        SealAfterStore::Sealed(_) | SealAfterStore::KeptLocal => {}
+        other => tracing::warn!(
+            account = account_name,
+            "re-authenticated credential was not sealed: {}",
+            vault_bridge::seal_after_store_note(&other)
+        ),
+    }
+    push_after_seal_to(credentials, preferred_server).await;
+    Ok(())
+}
+
+/// How long `ah onboard` waits for the vault pull it runs before the wizard
+/// opens on a machine that is already signed in. The pull is best-effort: a
+/// relay that does not answer must not keep the wizard from opening.
+const STORED_SESSION_PULL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Pull the account's vault with the platform session this machine already
+/// holds, as `ah onboard` does before the wizard opens on a signed-in machine
+/// (User-Onboarding.md § Re-Running Behavior).
+///
+/// `None` when there is no stored session to pull with. Every failure,
+/// including a pull that takes longer than [`STORED_SESSION_PULL_TIMEOUT`],
+/// is reported in the summary's `error` rather than returned: the wizard
+/// opens either way and falls back to local detection.
+pub(crate) async fn sync_account_vault_with_stored_session(
+    credentials: &CredentialsConfig,
+    preferred_server: &str,
+) -> Option<VaultSyncSummary> {
+    let credentials_dir = match credentials.storage_dir() {
+        Ok(dir) => dir,
+        Err(error) => {
+            return Some(VaultSyncSummary {
+                error: Some(format!("resolve the credentials directory: {error:#}")),
+                ..VaultSyncSummary::default()
+            });
+        }
+    };
+    let (server, token) = platform_session(&credentials_dir, preferred_server)?;
+    let pull = sync_account_vault_after_sign_in(credentials, &server, &token);
+    Some(
+        tokio::time::timeout(STORED_SESSION_PULL_TIMEOUT, pull)
+            .await
+            .unwrap_or_else(|_| VaultSyncSummary {
+                error: Some(format!(
+                    "the vault pull did not finish within {}s; `ah credentials pull` retries it",
+                    STORED_SESSION_PULL_TIMEOUT.as_secs()
+                )),
+                ..VaultSyncSummary::default()
+            }),
+    )
 }
 
 /// The software kind an onboarding agent id names.

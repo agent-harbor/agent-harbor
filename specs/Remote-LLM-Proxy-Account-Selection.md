@@ -559,22 +559,111 @@ and, on its **first** occurrence:
   hint binds a session to it, because unlike a limited account it never
   serves again by itself (a named session that names it is still served).
 
-The mark **needs an operator**: a successful answer does not clear it,
+The mark is not cleared by a successful answer to another endpoint,
 because the account's other endpoints (its profile, its usage) keep
-answering it while inference is refused. It ends only with a verification
+answering it while inference is refused. It ends with a verification
 recorded after it (`ah credentials verify`, a re-authentication or a new
-login), which the operator runs once the organization's admin has
-re-enabled the access or the account has moved to another organization;
-if the refusal recurs the account is marked again at its first answer.
-`ah credentials status` shows it as "refused by its organization". The
-`403` form adds no five-minute back-off: the mark alone holds the account
-back, so a verification makes it selectable at once.
+login), or when the proxy's own re-check finds inference served again
+([§ Tracking a refusal to its resolution](#tracking-a-refusal-to-its-resolution),
+RLP-AREQ7); if the refusal recurs the account is marked again at its first
+answer. `ah credentials status` shows it as "refused by its organization".
+The `403` form adds no five-minute back-off: the mark alone holds the
+account back, so its end makes the account selectable at once.
 
 A build from before this rule cannot read a health file holding the
 `organization_refused` cause: its `ah credentials status` shows no health
 at all, and a proxy downgraded to it starts with no marks. Builds from this
 rule on read a cause they do not know as unhealthy for an unknown
 cause, and keep the rest of the file.
+
+### Tracking a refusal to its resolution
+
+Serves: [RLP-AREQ7](Remote-LLM-Proxy.md#rlp-areq7-an-account-its-organization-refuses-is-tracked-until-its-access-returns).
+
+An organization refusal has an outside cause that the proxy cannot see: an
+admin turned the access off, or the subscription is paused (on 2026-11-07
+one of the two refused accounts had an unpaid invoice; the provider's answer
+is the same for both). It ends when someone outside the fleet acts, at a
+time nobody tells the proxy. The proxy therefore finds the end itself, and
+keeps the episode where the operator can follow it.
+
+**The re-check.** For every account marked with the cause
+`organization_refused`, the proxy sends one re-check off the request path:
+the first `organization-refusal-recheck-interval` after the mark (key in
+`[credentials.switching]`, default **1 hour**, clamped to 10 minutes - 24
+hours), then once per interval while the mark stands, and at most one in
+flight per account. A re-check is one minimal inference request with the
+account's credential, the request shape of the setup-token probe (one
+message, at most one output token, the cheapest model the account's
+provider serves to it; [Account-Limits-Dashboard.md § Staleness-triggered
+refresh and the setup-token probe](Account-Limits-Dashboard.md#staleness-triggered-refresh-and-the-setup-token-probe)).
+It is attributed to no capture session and to no device. Its outcome:
+
+- **`refused`**: a `401` or `403` that is the organization refusal
+  (`is_organization_refusal`). The mark stays; the record counts the check.
+- **`restored`**: a status below 400, or a `429` that is not the refusal
+  (the provider authenticated the account and answered with a limit). The
+  mark ends with the recovery cause `recheck` at once: the account is
+  selectable again (a `429` marks it limited as any limit does), and the
+  proxy logs `account_recovered` (reason `recheck`) with the episode's
+  duration.
+- **`inconclusive`**: anything else (another `401`/`403`, a `5xx`, a
+  timeout, a credential the proxy cannot load or refresh). The mark stays;
+  the next check runs at the next interval. A check never refreshes the
+  stored login beyond what a request on it would.
+
+Rationale for ending the mark on a re-check: unlike the profile and usage
+endpoints, an inference answer is the very thing the refusal withheld, so
+it is first-hand evidence that the access is back. The operator decided
+this on 2026-11-08, accepting the proposal that a successful probe clears
+the mark rather than only flagging it for a manual verification.
+
+Quota: a refused re-check spends none (the provider served nothing). The
+one re-check that comes back `restored` spends one request of at most one
+output token per episode; this is the second exception to
+[AL-AREQ11](Account-Limits-Dashboard.md#al-areq11-collecting-limits-spends-no-model-quota),
+and it applies only to accounts the provider is refusing.
+
+**The record.** The account's `account-health.json` record
+([§ Evidence](#evidence-and-ah-credentials-status)) gains `rechecks`
+(count), `last_recheck_at_ms`, `last_recheck_outcome` (`refused`,
+`restored`, `inconclusive`) and `last_recheck_detail` (the provider's error
+code or the HTTP status, never a body); an ended refusal episode gains
+`recovered.cause` `recheck` or `verified`. The record of an ended refusal
+episode is kept **30 days** after it ended (other ended episodes: a day), so
+the operator can see when and how it was resolved. A build that predates
+these fields keeps reading the file (unknown fields are kept, as for an
+unknown cause).
+
+**The operator's note.** `ah credentials note <account> <text>` (on the
+proxy host; `--clear` removes it) stores a short free-text note on the
+account's registry entry, with its time: the cause the operator learned and
+who resolves it ("unpaid invoice; owner pays by Nov 10"). The registry,
+not the health file, holds it, so the proxy remains the one writer of
+`account-health.json`. `ah credentials status` shows the note under the
+health block, `--json` as `note` and `note_at_ms`; it is never exported as a
+metric label.
+
+**Where the operator sees it.**
+
+- `ah credentials status`: AVAILABLE reads `refused by its organization
+since <time>`; the single-account view adds the re-checks (count, the
+  last one's time and outcome, the next one's time) and the note; an
+  episode resolved within 30 days reads `refusal resolved <time> by
+<recheck|verification> after <duration>`.
+- The proxy's `accounts` status document carries the same fields.
+- Metrics ([Remote-LLM-Proxy.md § Metrics](Remote-LLM-Proxy.md#metrics)):
+  `account_health_cause{agent,account,cause}` (1 for the current unhealthy
+  cause), `account_refused_since_timestamp_seconds{agent,account}`,
+  `account_refusal_last_recheck_timestamp_seconds{agent,account}`,
+  `account_refusal_rechecks_total{agent,account,outcome}` and
+  `account_refusal_resolved_timestamp_seconds{agent,account,cause}` (for
+  the 30 days the ended record is kept).
+- Grafana (infra, `services/monitoring/dashboards/agent-harbor-control-plane.json`):
+  a table of refused accounts (account, since, how long, last re-check and
+  outcome) and of refusals resolved in the last 30 days; an alert rule that
+  fires when an account is refused, so the operator learns of it without
+  looking.
 
 ### Local mode
 
