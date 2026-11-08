@@ -10,6 +10,11 @@
 
 * Observed
 
+  This issue is the capture wrapper on macOS. =ah agent start= on macOS is
+  issues/2026-10-21-on-macos-a-stop-signal-to-a-captured-launch-does-not-reach-the-agent.org,
+  and the device relay on Linux is
+  issues/2026-11-08-the-linux-device-relay-does-not-pass-stop-signals-on-to-the-agent.org.
+
   The capture wrapper =llm-api-proxy raw-tls-mitm-launch= starts the agent
   and waits for it. On Linux the local launch
   (=run_raw_tls_mitm_launch= in =crates/llm-api-proxy/src/main.rs=) runs the
@@ -41,10 +46,12 @@
     "interrupt the turn" (as interactive agents do) survives it without its
     proxy.
 
-  The device relay (=raw-tls-mitm-launch --remote-proxy=,
-  =crates/llm-api-proxy/src/remote/relay.rs=, =run_launch=) waits the same
-  way, =let status = child.status().await;=, and does so on every platform:
-  on Linux too it neither passes stops on nor makes the agent die with it.
+  The device relay (=raw-tls-mitm-launch --remote-proxy=, =relay::run_launch=
+  in =crates/llm-api-proxy/src/remote/relay.rs=) waits the same way on macOS,
+  =let status = child.status().await;=, with the same outcome. It waits so on
+  Linux too; that case, where =forward_signals= already exists and only the
+  relay does not use it, is
+  issues/2026-11-08-the-linux-device-relay-does-not-pass-stop-signals-on-to-the-agent.org.
 
   Since 2026-11-08 the wrapper, while the agent runs with its stdio, writes
   the notices it holds back from the agent's terminal to its log file when
@@ -62,7 +69,7 @@
   agent as it did before capture was on by default." The spec names the
   mechanism for Linux only, but the outcome has no platform restriction.
 
-  On macOS, and for the device relay on every platform, =SIGTERM=, =SIGHUP=
+  On macOS, for the local launch and the device relay, =SIGTERM=, =SIGHUP=
   and =SIGINT= sent to the wrapper should reach the agent once (a Ctrl-C the
   agent received itself not a second time), the wrapper should wait for the
   agent and exit with its code, and the agent should not outlive a wrapper
@@ -75,8 +82,8 @@
   =llm-api-proxy raw-tls-mitm-launch --inherit-child-stdio ... -- sh -c
   'trap "touch $MARKER; exit 0" TERM; while :; do sleep 1; done'=,
   =kill -TERM= the wrapper's PID: the marker is never written and =pgrep=
-  still finds the shell. The same with =--remote-proxy= on Linux reproduces
-  the relay's case.
+  still finds the shell. The same with =--remote-proxy= reproduces the
+  relay's case.
 
 * Suggested direction
 
@@ -85,16 +92,19 @@
   =SI_KERNEL= and =PR_SET_PDEATHSIG=, which macOS would replace with a
   child-side watch of the parent such as =kqueue= =EVFILT_PROC= /
   =NOTE_EXIT=), then run both the local launch and the relay through
-  =run_as_stand_in=. Once the wrapper outlives a stop on every path,
-  =KeptNoticesOnStop= is no longer needed: =terminal_reservation::end_reservation=
-  after the agent's exit already writes the kept notices to the log file
-  when a stop was received, as the Linux local launch does now.
+  =run_as_stand_in= (=terminal_reservation::run_agent_as_stand_in=). Once the
+  wrapper outlives a stop on every path, =KeptNoticesOnStop= is no longer
+  needed: after the agent's exit, =run_agent_as_stand_in= already writes the
+  kept notices to the log file when the wrapper exits because of a stop, as
+  the Linux local launch does now.
 
 * Related
 
   - issues/2026-10-21-on-macos-a-stop-signal-to-a-captured-launch-does-not-reach-the-agent.org
-    (the same gap one level up: =ah agent start= waiting for the wrapper;
-    it lists the wrapper's plain wait too, but not the Ctrl-C case or the
-    relay).
+    (the same gap one level up: =ah agent start= waiting for the wrapper).
+    A port of =forward_signals= to macOS serves both issues.
+  - issues/2026-11-08-the-linux-device-relay-does-not-pass-stop-signals-on-to-the-agent.org
+    (the device relay on Linux, which does not use the forwarding that
+    exists there).
   - issues/2026-10-13-a-group-addressed-kill-to-a-forwarding-launcher-reaches-its-command-twice.org
     (the Linux forwarding's double-delivery limit, which a port inherits).

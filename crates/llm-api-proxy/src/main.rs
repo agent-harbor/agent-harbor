@@ -2245,7 +2245,9 @@ impl LogDestination {
 }
 
 /// The variable that sets the log file's filter: an `EnvFilter` directive
-/// string, as `RUST_LOG` takes, in place of [`DEFAULT_LOG_FILTER`].
+/// string, as `RUST_LOG` takes, in place of [`DEFAULT_LOG_FILTER`]. A
+/// diagnostic knob that works in both directions: it may raise the level
+/// (`trace`) or lower it (`warn`, `off`).
 const PROXY_LOG_ENV: &str = "AH_LLM_API_PROXY_LOG";
 
 /// The wrapper's own filter when `RUST_LOG` (on stdout or stderr) or
@@ -2260,9 +2262,9 @@ const DEFAULT_LOG_FILTER: &str = "info,llm_api_proxy=debug";
 /// quiet default for that terminal (`error`,
 /// `ah_recorder::pty::apply_recorded_child_logging_defaults`), not a choice
 /// for the file. Its filter is `AH_LLM_API_PROXY_LOG` (`proxy_log`) instead,
-/// when set and not empty; one that does not parse leaves
-/// [`DEFAULT_LOG_FILTER`] and is noted. Either way the credential-bearing
-/// targets are capped.
+/// when set and not empty, whether it raises the level or lowers it; one that
+/// does not parse leaves [`DEFAULT_LOG_FILTER`] and is noted. Either way the
+/// credential-bearing targets are capped.
 fn log_filter(
     destination: &LogDestination,
     rust_log: Option<&str>,
@@ -2304,8 +2306,11 @@ fn log_filter(
 ///
 /// A log file that cannot be opened leaves the process without a log rather
 /// than falling back to a terminal the agent draws on; the reason is the one
-/// line written to stderr, before the agent starts. A process that logs to a
-/// file also records its panics there (`ah_logging::install_panic_hook`).
+/// line written to stderr, before the agent starts. An
+/// `AH_LLM_API_PROXY_LOG` that does not parse is said the same way, in one
+/// line on stderr, as well as in a WARN record in the log file. A process
+/// that logs to a file also records its panics there
+/// (`ah_logging::install_panic_hook`).
 fn init_tracing(destination: LogDestination) -> Option<ah_logging::LoggingGuard> {
     let (env_filter, note) = log_filter(
         &destination,
@@ -2324,6 +2329,10 @@ fn init_tracing(destination: LogDestination) -> Option<ah_logging::LoggingGuard>
                 Ok(guard) => {
                     ah_logging::install_panic_hook();
                     if let Some(note) = note {
+                        // The agent has not started: the terminal is still
+                        // the operator's, who set the variable.
+                        use std::io::Write as _;
+                        let _ = writeln!(std::io::stderr().lock(), "llm-api-proxy: {note}");
                         tracing::warn!("{note}");
                     }
                     Some(guard)
@@ -3964,28 +3973,27 @@ async fn run_raw_tls_mitm_launch(
     // The agent draws on the terminal this process shares with it: while it
     // runs, nothing of this process's goes to stderr (its log is a file,
     // `LogDestination`; ah-logging's own notices and a panic's message wait).
-    // A stop received meanwhile sends the notices kept until the agent's exit
-    // to the log file instead (`llm_api_proxy::terminal_reservation`).
+    // When this process exits because of a stop received meanwhile, the
+    // notices kept until then go to the log file instead; a stop it outlives
+    // leaves them for stderr (`llm_api_proxy::terminal_reservation`).
     let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
     spawn_test_panic_trigger();
     #[cfg(target_os = "linux")]
-    let (exit_code, stopped) = {
+    let exit_code = {
         let mut agent = child.into_std();
-        let status = tokio::task::spawn_blocking(move || {
-            ah_proc_contain::forward_signals::run_as_stand_in(&mut agent)
+        tokio::task::spawn_blocking(move || {
+            llm_api_proxy::terminal_reservation::run_agent_as_stand_in(
+                &mut agent,
+                stderr_reservation,
+            )
         })
         .await
-        .map_err(std::io::Error::other)??;
-        (
-            ah_proc_contain::forward_signals::stand_in_exit_code(status),
-            ah_proc_contain::forward_signals::termination_signal_received_while_forwarding()
-                .is_some(),
-        )
+        .map_err(std::io::Error::other)??
     };
     // Elsewhere a stop is not passed on and ends this process at once
     // (issue 2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent).
     #[cfg(not(target_os = "linux"))]
-    let (exit_code, stopped) = {
+    let exit_code = {
         #[cfg(unix)]
         let kept_notices_on_stop =
             llm_api_proxy::terminal_reservation::KeptNoticesOnStop::while_reserved(
@@ -3994,9 +4002,11 @@ async fn run_raw_tls_mitm_launch(
         let exit_code = child.status().await?.code().unwrap_or(128);
         #[cfg(unix)]
         drop(kept_notices_on_stop);
-        (exit_code, false)
+        // The agent exited and this process outlived every stop meanwhile:
+        // the terminal is the operator's again.
+        drop(stderr_reservation);
+        exit_code
     };
-    llm_api_proxy::terminal_reservation::end_reservation(stderr_reservation, stopped);
     // Graceful shutdown sequence:
     //
     // 1. Stop the accept loop so no new connection can enter the tracker.
@@ -12415,6 +12425,74 @@ timeline:
             );
             assert_eq!(note, None);
         }
+    }
+
+    /// An `AH_LLM_API_PROXY_LOG` that does not parse is said in one line on
+    /// stderr when the log file is set up, before the agent starts and so
+    /// before the wrapper reserves the terminal, in the style of a log file
+    /// that cannot be opened; the log file's WARN record says it too. The
+    /// test re-runs itself as a child, which sets up the wrapper's real file
+    /// logging (`init_tracing`) with the variable set.
+    #[test]
+    fn an_invalid_ah_llm_api_proxy_log_is_said_on_stderr_before_the_agent_starts() {
+        const CHILD_LOG: &str = "AH_TEST_INVALID_PROXY_LOG_FILE";
+        const INVALID: &str = "llm_api_proxy=verbose";
+        if let Some(log) = std::env::var_os(CHILD_LOG) {
+            let guard = super::init_tracing(LogDestination::File(PathBuf::from(log)));
+            assert!(guard.is_some(), "the log file opens");
+            drop(guard);
+            std::process::exit(0);
+        }
+        let dir = tempfile::tempdir().expect("temp dir");
+        let log = dir.path().join("wrapper.log");
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "tests::an_invalid_ah_llm_api_proxy_log_is_said_on_stderr_before_the_agent_starts",
+                "--test-threads=1",
+                "--nocapture",
+            ])
+            .env(CHILD_LOG, &log)
+            .env(super::PROXY_LOG_ENV, INVALID)
+            .env_remove("RUST_LOG")
+            .output()
+            .expect("the child runs");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let log_text = std::fs::read_to_string(&log).unwrap_or_default();
+        let report = write_unit_test_log(
+            "invalid-proxy-log",
+            &format!(
+                "status: {}\nstderr:\n{stderr}\nlog:\n{log_text}",
+                output.status
+            ),
+        );
+        assert!(
+            output.status.success(),
+            "the child succeeds; see {}",
+            report.display()
+        );
+        let notices: Vec<&str> =
+            stderr.lines().filter(|line| line.contains(super::PROXY_LOG_ENV)).collect();
+        assert_eq!(
+            notices.len(),
+            1,
+            "one stderr line names the variable; see {}",
+            report.display()
+        );
+        assert!(
+            notices[0].starts_with("llm-api-proxy: ")
+                && notices[0].contains(INVALID)
+                && notices[0].contains(super::DEFAULT_LOG_FILTER),
+            "the line names the wrapper, the value and the filter kept: {}",
+            notices[0]
+        );
+        assert!(
+            log_text
+                .lines()
+                .any(|line| line.contains("WARN") && line.contains(super::PROXY_LOG_ENV)),
+            "the log file has the WARN record too; see {}",
+            report.display()
+        );
     }
 
     /// The panic trigger is a test hook of a build with debug assertions,

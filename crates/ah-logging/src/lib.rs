@@ -147,9 +147,18 @@ impl StderrReservation {
 ///
 /// Each notice becomes one WARN record of target `ah_logging` in the log's
 /// own format, written synchronously like the panic record ([`record_panic`]),
-/// so that the process may end right after. A process without a log file
-/// writes them to stderr, as the end of the reservation would.
+/// so that the process may end right after. The records still queued for the
+/// background log writer are written first ([`flush_log_queue`]), so the
+/// notices follow every record logged before this call, and a notice the
+/// writer produces on the way (an omitted oversized record) is among them. A
+/// process without a log file writes them to stderr, as the end of the
+/// reservation would.
+///
+/// Waits for the log writer, so never call it from a signal handler: a
+/// handler wakes an ordinary thread that calls it, as
+/// `llm_api_proxy::terminal_reservation::KeptNoticesOnStop` does.
 pub fn write_kept_notices_to_log_file() {
+    flush_log_queue();
     let (deferred, omitted) = take_deferred_notices(&mut stderr_state());
     if deferred.is_empty() && omitted == 0 {
         return;
@@ -307,6 +316,11 @@ impl LoggingGuard {
 
 impl Drop for LoggingGuard {
     fn drop(&mut self) {
+        if self.worker.is_some() {
+            // Nothing reads the queue from here on: a flush would only wait
+            // out its deadline.
+            LOG_WRITER_STOPPED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         // Drain the worker before reading the final queue-overflow count.
         drop(self.worker.take());
         if let Some(dropped_lines) = &self.dropped_lines {
@@ -834,13 +848,16 @@ pub fn init_to_file_with_filter(
     log_path: &std::path::Path,
     config: FileLoggingConfig,
 ) -> anyhow::Result<LoggingGuard> {
-    let writer = file_logging::SecureFileWriter::new(log_path, config, format)?;
+    let writer = FlushMarkingWriter {
+        inner: file_logging::SecureFileWriter::new(log_path, config, format)?,
+    };
     let (nonblocking, worker) = tracing_appender::non_blocking::NonBlockingBuilder::default()
         .buffered_lines_limit(8_192)
         .lossy(true)
         .thread_name(LOG_WRITER_THREAD)
         .finish(writer);
     let dropped_lines = nonblocking.error_counter();
+    let queue = nonblocking.clone();
 
     init_with_filter_and_writer(filter, format, nonblocking)?;
 
@@ -854,6 +871,7 @@ pub fn init_to_file_with_filter(
     };
     let _ = CURRENT_LOG_FILE_SETUP.set((format, config));
     let _ = CURRENT_LOG_FILE_PATH.set(canonical_path);
+    let _ = LOG_QUEUE.set(queue);
     Ok(LoggingGuard::file(worker, dropped_lines))
 }
 
@@ -1220,6 +1238,114 @@ const SYNC_RECORD_DEADLINE: std::time::Duration = std::time::Duration::from_secs
 
 /// The thread [`write_record_now`] writes from.
 const SYNC_RECORD_THREAD: &str = "ah-log-sync-record";
+
+/// The queue of the process's file log's background writer
+/// ([`init_to_file_with_filter`]), for [`flush_log_queue`].
+static LOG_QUEUE: OnceLock<tracing_appender::non_blocking::NonBlocking> = OnceLock::new();
+
+/// Whether the background writer was told to stop (its [`LoggingGuard`]
+/// dropped).
+static LOG_WRITER_STOPPED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// The flushes [`flush_log_queue`] asked for and the latest one the
+/// background writer reached, by ticket.
+struct FlushTickets {
+    issued: u64,
+    reached: u64,
+}
+
+static FLUSH_TICKETS: std::sync::Mutex<FlushTickets> = std::sync::Mutex::new(FlushTickets {
+    issued: 0,
+    reached: 0,
+});
+
+/// Notified each time the background writer reaches a flush ticket.
+static FLUSH_REACHED: std::sync::Condvar = std::sync::Condvar::new();
+
+fn flush_tickets() -> std::sync::MutexGuard<'static, FlushTickets> {
+    FLUSH_TICKETS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What a flush puts in the background writer's queue, followed by its
+/// ticket (8 bytes, little-endian). No record is this: every formatted record
+/// ends with a newline.
+const FLUSH_MARKER: &[u8] = b"\0ah-logging: flush the log queue\0";
+
+/// The background writer's writer: a flush marker ([`flush_log_queue`]) is
+/// not written but reported as reached, once every record queued before it
+/// is written; everything else goes to `inner`.
+struct FlushMarkingWriter<W> {
+    inner: W,
+}
+
+impl<W: std::io::Write> std::io::Write for FlushMarkingWriter<W> {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        let Some(ticket) = flush_marker_ticket(buffer) else {
+            return self.inner.write(buffer);
+        };
+        let _ = self.inner.flush();
+        let mut tickets = flush_tickets();
+        tickets.reached = tickets.reached.max(ticket);
+        FLUSH_REACHED.notify_all();
+        Ok(buffer.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// The ticket of the flush marker `buffer` is, if it is one.
+fn flush_marker_ticket(buffer: &[u8]) -> Option<u64> {
+    let ticket = buffer.strip_prefix(FLUSH_MARKER)?;
+    Some(u64::from_le_bytes(ticket.try_into().ok()?))
+}
+
+/// Wait until the background log writer has written every record queued
+/// before this call, at most [`SYNC_RECORD_DEADLINE`]; for a writer of
+/// records outside that queue ([`write_kept_notices_to_log_file`]) whose
+/// records must come after them. Does nothing without a file log, once its
+/// writer was told to stop, or on that writer's own thread.
+///
+/// A marker with a ticket goes through the queue, behind those records;
+/// the writer reports each marker it reaches, and the queue keeps its order,
+/// so reaching this call's ticket, or a later one, means they are written.
+/// The queue drops what does not fit (`lossy`): a marker dropped so is
+/// counted with the dropped records, and the wait then ends at the deadline.
+/// The wait is bounded because the log is shared with other processes, one
+/// of which may hold its lock. It blocks, so never from a signal handler.
+fn flush_log_queue() {
+    if std::thread::current().name() == Some(LOG_WRITER_THREAD) {
+        return;
+    }
+    let Some(queue) = LOG_QUEUE.get() else {
+        return;
+    };
+    if LOG_WRITER_STOPPED.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let ticket = {
+        let mut tickets = flush_tickets();
+        tickets.issued += 1;
+        tickets.issued
+    };
+    let mut marker = FLUSH_MARKER.to_vec();
+    marker.extend_from_slice(&ticket.to_le_bytes());
+    let _ = std::io::Write::write_all(&mut queue.clone(), &marker);
+    let deadline = std::time::Instant::now() + SYNC_RECORD_DEADLINE;
+    let mut tickets = flush_tickets();
+    while tickets.reached < ticket {
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        tickets = FLUSH_REACHED
+            .wait_timeout(tickets, left)
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .0;
+    }
+}
 
 /// One of ah-logging's own notices as a WARN record of target `ah_logging`,
 /// in the log's own format, scrubbed of secrets like every record.

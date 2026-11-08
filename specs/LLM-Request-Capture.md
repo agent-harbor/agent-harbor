@@ -374,11 +374,15 @@ recorder that is `error`, the quiet default the recorder gives its child for
 the terminal (`ah_recorder::pty::apply_recorded_child_logging_defaults`), not a
 choice for the file. The file's filter is set instead by `AH_LLM_API_PROXY_LOG`,
 which the wrapper inherits like any variable of its caller's: an `EnvFilter`
-directive string in `RUST_LOG`'s syntax (`trace`,
-`info,llm_api_proxy=trace`) that replaces the default. An empty value is the
-same as none. A value that does not parse leaves the default in force, and the
-log file's first records include a warning naming the variable, the value and
-the parse error. Whatever the filter, the credential-bearing targets stay
+directive string in `RUST_LOG`'s syntax that replaces the default. It is a
+diagnostic knob and works in both directions: it may raise the level
+(`trace`, `info,llm_api_proxy=trace`) or lower it (`warn`, `error`, `off`).
+An empty value is the same as none. A value that does not parse leaves the
+default in force: the log file's first records include a warning naming the
+variable, the value and the parse error, and the wrapper says the same in one
+line on stderr when it sets up its log, before the agent starts (as for a log
+file that cannot be opened, below). Whatever the filter, the
+credential-bearing targets stay
 capped. A launch that logs to its stdout or stderr still follows `RUST_LOG`
 and ignores `AH_LLM_API_PROXY_LOG`.
 
@@ -391,19 +395,29 @@ panic is recorded in the log file by the panic hook `ah` uses
 naming the log file in place of the standard library's message, also kept
 until the agent exits. A release build aborts on a panic, which on Linux ends
 the agent too: the hook then writes the kept notices and its own at once.
-A stop ends the reservation differently. When the wrapper received `SIGTERM`,
-`SIGINT` or `SIGHUP` while the agent ran, the session's terminal is being shut
-down (a session stop, a closed terminal) or interrupted, so the kept notices go
-to the log file, not to stderr, before the wrapper exits
-(`llm_api_proxy::terminal_reservation`, `ah_logging::StderrReservation::end_into_log_file`).
+A stop ends the reservation differently. When the wrapper exits because of a
+`SIGTERM`, `SIGINT` or `SIGHUP` it received while the agent ran, the session's
+terminal is being shut down (a session stop, a closed terminal) or
+interrupted, so the kept notices go to the log file, not to stderr, before the
+wrapper exits (`llm_api_proxy::terminal_reservation`,
+`ah_logging::StderrReservation::end_into_log_file`). A stop the wrapper
+outlives is not one: when the agent survives it (an interactive agent reads
+Ctrl-C as "interrupt the turn") and later exits normally, the kept notices go
+to stderr after the agent's exit, as without a signal.
 On Linux the local launch passes the stop on to the agent and outlives it
-(see above): when the agent has exited after a stop
-(`forward_signals::termination_signal_received_while_forwarding`), the
-reservation ends into the log file. The device relay, and the local launch
-on other Unix platforms, do not pass stops on (issue
-`2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent`),
-so the signal ends the wrapper at once. There, while the agent runs, the
-wrapper handles the three signals (`KeptNoticesOnStop`): it writes the kept
+(see above), then exits with the agent's code: it exits because of the stop
+when it received one while the agent ran
+(`forward_signals::termination_signal_received_while_forwarding`) and the
+agent ended on a stop too, so that the wrapper exits with `128 + N` for
+`SIGHUP`, `SIGINT` or `SIGTERM` (the agent killed by one, or exiting with the
+code a shell reports for that). Only then does the reservation end into the
+log file. The device relay (on Linux, issue
+`2026-11-08-the-linux-device-relay-does-not-pass-stop-signals-on-to-the-agent`)
+and every launch on other Unix platforms (issue
+`2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent`)
+do not pass stops on, so the signal ends the wrapper at once: there it always
+exits because of the stop. While the agent runs, such a wrapper handles the
+three signals (`KeptNoticesOnStop`): it writes the kept
 notices to the log file (`ah_logging::write_kept_notices_to_log_file`), then
 restores the signal's default action and raises it again, so it ends as it
 did before. The handler only wakes a watcher thread, which does the writing;
@@ -413,8 +427,9 @@ the agent's exit.
 Before the agent starts and after it exits the wrapper
 may write to stderr: a log file that cannot be opened is said in one line
 before the agent starts (the launch then keeps no log; it never falls back
-to the terminal), the device CA refusal (decision Q108) comes before the agent
-too, and the relay's refused-tunnel summary
+to the terminal), and so is an `AH_LLM_API_PROXY_LOG` that does not parse;
+the device CA refusal (decision Q108) comes before the agent too, and the
+relay's refused-tunnel summary
 ([Remote-mode launch](#remote-mode-launch-device-relay), decision Q104) after it.
 Without `--inherit-child-stdio` the agent's output goes to the launch
 directory, and the wrapper keeps logging to its own stdout (stderr for the
@@ -422,7 +437,9 @@ relay), which is its caller's; the `[llm-api-proxy]` status lines a launch
 prints are suppressed with `--inherit-child-stdio`.
 (`a_launch_sharing_the_agents_terminal_logs_to_a_file`,
 `the_file_log_filter_ignores_an_inherited_rust_log` and
-`the_file_log_filter_follows_ah_llm_api_proxy_log` in `llm-api-proxy`, and
+`the_file_log_filter_follows_ah_llm_api_proxy_log` and
+`an_invalid_ah_llm_api_proxy_log_is_said_on_stderr_before_the_agent_starts`
+in `llm-api-proxy`, and
 the tests of `llm_api_proxy::terminal_reservation`;
 `ah-logging/tests/stderr_reservation.rs`;
 `capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal`
@@ -1761,13 +1778,18 @@ it answers the agent. The agent sees an opened tunnel, not
   `CONNECT`; before LRC-AREQ5 that relay stopped working instead.
 - **Recorded.** Each request is one line of `relay-tunnels.jsonl`, written
   even past the file's 4 MiB soft limit as a refusal is:
-  `{"time", "method": "POST", "target": <the proxy's host:port>, "route":
-"remote_proxy", "outcome": "capture_session_reopened" |
-"capture_session_reopen_failed", "status": <the proxy's answer to the
-request, 0 when there was none>, "code": <the refusal that triggered it>,
+  `{"time", "method": "POST", "target": <the proxy's host:port>, "sent":
+<when the relay sent the request>, "route": "remote_proxy", "outcome":
+"capture_session_reopened" | "capture_session_reopen_failed", "status":
+<the proxy's answer to the request, 0 when there was none>, "code": <the
+refusal that triggered it>,
 "previous_capture_session_id", "capture_session_id", "account",
 "selection_reason", "detail"}`, and a `tracing` event (`info` when it
-  succeeded, `warn` when it did not). A capture session id is not a
+  succeeded, `warn` when it did not). `time` is when the answer came back
+  (or the request gave up) and `sent` when the request went out, both UTC
+  RFC 3339 with milliseconds; the wait before the next request counts from
+  `sent`, so the spacing of `sent` is the relay's back-off however long the
+  proxy took to answer. A capture session id is not a
   credential: the proxy binds each id to the device and the token, so the
   log may name them, which correlates it with the proxy's own
   `closed capture session` lines and with its refusal lines, which name the

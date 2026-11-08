@@ -130,3 +130,49 @@
   =lint= fails again but on a *different* cause -- =test-nix-gc-roots=, not the
   =TS2300= -- so the docs-site and TypeScript fixes both hold and a new item
   takes their place.
+
+* Verified, 2026-11-08: every fix this campaign could test, tested
+
+  Run 3a45bd4883 gave both Rust legs a clean =Setup Nix= at last, and all five
+  fixes that earlier runs never reached came back good.
+
+** darwin: four fixes, none recurred
+
+   | fix                                             | result |
+   |-------------------------------------------------+--------|
+   | Chrome fixture seeded per platform (=ah-core=)   | passed |
+   | the same in =ah-cli='s wizard test              | passed |
+   | the model-defaults allowlist                    | passed |
+   | *=lima_own_missing_instance_is_not_retried=*, counted instead of timed | *passed* |
+
+   =library-unit= went from three failures to =21062 tests run: 21061 passed,
+   1 failed=, and =plugin-host= to =150 tests run: 149 passed, 1 failed=. The
+   lima one is the one to note: it had failed at 2.133625834 s and 2.047598667 s
+   against a 2-second budget, and the rewrite that counts =limactl=
+   invocations instead of timing them passes -- the first of the six
+   wall-clock tests converted, and it holds.
+
+   Two remain: the =detached_descendants_die_*= containment race (documented
+   separately, never reproduced locally in eleven attempts) and
+   =latched_env::tests::the_rebuild_applies_the_table=, which this session
+   reproduced locally in 67 ms and has a fix in hand.
+
+** linux: the alignment held, and what is left changed class
+
+   =21996 tests run: 21993 passed (6 slow), 3 failed=. Neither
+   =sandbox_environment_keeps_the_developers_tool_cache_locations= nor
+   =sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries=
+   appears: the =FSS-AREQ-WARM5= alignment is *verified*, which matters because
+   it is the one change this campaign landed that aarch64-darwin could not even
+   compile-check.
+
+   The three failures are all new, and two name their own nature:
+
+   | =ah-background audio::tests::always_on_switches_on_and_...=        |
+   | =ah-cloud-vm enrollment::tests::stalled_status_response...=        |
+   | =ah-rest-server handlers::vm_sessions::tests::timed_out...=        |
+
+   Six tests were marked slow in the same step. Linux's deterministic failures
+   are gone; what is left is the contended-host class this ledger describes at
+   length, and it is a different set of tests each run, which is the signature
+   of that class rather than of a defect.
