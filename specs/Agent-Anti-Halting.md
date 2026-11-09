@@ -649,7 +649,13 @@ stacks, `sock_diag`), and on other platforms one that answers `UnsupportedPlatfo
   therefore adds how far the descriptor's position (`/proc/<pid>/fdinfo/<fd>`) advanced since
   the last sample (`progress::linux::TmpfsWriteTracker`). That sees a command writing steadily
   into a file it holds open; it misses a tmpfs file opened, written and closed between two
-  samples, and `pwrite(2)` and shared-mapping writes, which leave the position where it was.
+  samples, and `pwrite(2)` and shared-mapping writes, which leave the position where it was. A
+  descriptor counts from where it is first seen, never from 0: a position is where the open file
+  is, not what this process wrote, and a child inheriting `> /tmp/build.log` at 10 MB must not
+  pass for 10 MB of work each time a stuck loop spawns one. The file system is identified from
+  the descriptor's `mnt_id` and `/proc/<pid>/mountinfo`, never by `stat` or `statfs` on the file,
+  which on a FUSE or NFS file wait for its server and would hang the sampler on the very hang it
+  is diagnosing.
 - **Prompts**: an interactive reading is corroborated (+0.05) when the command's last output
   matches an interactive prompt pattern.
 - **Runtime probes** run at L2 only when they apply to a process of the tree **and** are

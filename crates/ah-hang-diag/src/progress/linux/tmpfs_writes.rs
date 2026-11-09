@@ -27,7 +27,29 @@
 //! are left to `write_bytes`, which already counts them, so nothing is
 //! counted twice.
 //!
-//! # What it cannot see
+//! # Only growth that was observed counts
+//!
+//! A descriptor counts from where it is first seen, never from 0. Its
+//! position says where the open file is, not what *this* process wrote: a
+//! child inherits its parent's descriptors at their positions (a shell
+//! script's `> /tmp/build.log` at 10 MB, say), and a descriptor duplicated
+//! or reopened onto an existing file starts wherever that file is. Counting
+//! those positions as new writes would let a stuck loop that keeps spawning
+//! children (`sleep`, a retrying `curl`) pass for progress with every child.
+//! The cost is the writes a descriptor made before its first sample, at most
+//! one sampling interval's worth.
+//!
+//! # The file system is identified without touching the file
+//!
+//! A descriptor's file system is found from its `mnt_id` (`fdinfo`) and the
+//! process's `/proc/[pid]/mountinfo`, both answered from kernel memory. Only a
+//! descriptor already known to be on tmpfs or ramfs is `stat`ed (for its
+//! inode and type), because `stat` and `statfs` on a FUSE or NFS file call
+//! into its server and block while that server is hung — the very hang this
+//! sampler may be diagnosing, with the agent's own FUSE file system among the
+//! candidates (§ "Safety Invariants", 2).
+//!
+//! # What it cannot see, and what it counts twice
 //!
 //! The position is evidence of writes only while the descriptor is open, so
 //! a file opened, written and closed entirely between two samples is missed,
@@ -35,20 +57,31 @@
 //! a shared mapping. A command writing steadily into a file it holds open —
 //! the case that was invisible — is seen. Reads through a read-write
 //! descriptor also advance the position and are counted; tmpfs reads are no
-//! more visible to `read_bytes` than its writes are to `write_bytes`.
+//! more visible to `read_bytes` than its writes are to `write_bytes`. Every
+//! descriptor sharing one open file description (`dup(2)`, `2>&1`, or one
+//! inherited by a child that is sampled too) sees the same advance, so such
+//! writes count once per descriptor: an overcount of writes that did happen,
+//! never progress made up from none.
+//!
+//! # Bounds
+//!
+//! A sample examines at most [`MAX_FDS_PER_SAMPLE`] descriptors, in
+//! `/proc/[pid]/fd` order, for at most [`SAMPLE_DEADLINE`]. Descriptors past
+//! the count bound are not measured at all (the same ones each sample); one
+//! cut off by the deadline keeps its previous position and is measured when a
+//! later sample reaches it. Either way the signal can only undercount, which
+//! is the behaviour without this module.
 //!
 //! # References
 //!
-//! - proc(5), `/proc/[pid]/fdinfo/`: <https://man7.org/linux/man-pages/man5/proc.5.html>
-//! - statfs(2), `TMPFS_MAGIC`: <https://man7.org/linux/man-pages/man2/statfs.2.html>
+//! - proc(5), `/proc/[pid]/fdinfo/` and `/proc/[pid]/mountinfo`:
+//!   <https://man7.org/linux/man-pages/man5/proc.5.html>
 //! - Documentation/filesystems/proc.rst (`write_bytes`) in the Linux kernel
 //!   source: <https://docs.kernel.org/filesystems/proc.html>
 
 #![deny(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::HashMap;
-use std::ffi::CString;
-use std::os::unix::ffi::OsStrExt;
+use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Mutex;
@@ -65,9 +98,9 @@ const SAMPLE_DEADLINE: Duration = Duration::from_millis(50);
 /// Past this many tracked processes, those that exited are forgotten.
 const PRUNE_ABOVE_PIDS: usize = 1024;
 
-/// statfs(2) `f_type` of tmpfs and ramfs (`include/uapi/linux/magic.h`).
-const TMPFS_MAGIC: u32 = 0x0102_1994;
-const RAMFS_MAGIC: u32 = 0x8584_58f6;
+/// `mountinfo` file system types whose writes `write_bytes` never charges.
+/// tmpfs also backs `/dev/shm`; `devtmpfs` (device nodes) is not included.
+const UNCHARGED_FS_TYPES: [&str; 2] = ["tmpfs", "ramfs"];
 
 /// One tracked descriptor: the file it named and its position then.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,6 +129,7 @@ pub struct TmpfsWriteTracker {
 struct FdInfoFields {
     pos: u64,
     flags: u32,
+    mnt_id: u32,
 }
 
 impl TmpfsWriteTracker {
@@ -105,13 +139,13 @@ impl TmpfsWriteTracker {
     }
 
     /// The cumulative bytes written to tmpfs files by `pid`, as far as its
-    /// descriptors show.
+    /// descriptors show, since this tracker first sampled it. The first
+    /// sample of a process is therefore 0.
     ///
     /// `None` when its descriptor table cannot be read (exited, or another
     /// user's process): the caller degrades to the other signals.
     pub fn sample(&self, pid: u32) -> Option<u64> {
-        let fd_dir = format!("/proc/{pid}/fd");
-        let entries = std::fs::read_dir(&fd_dir).ok()?;
+        let entries = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
         let mut processes = match self.processes.lock() {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
@@ -122,6 +156,8 @@ impl TmpfsWriteTracker {
         let process = processes.entry(pid).or_default();
 
         let deadline = Instant::now() + SAMPLE_DEADLINE;
+        // Read once per sample, and only when a writable descriptor needs it.
+        let mut uncharged_mounts: Option<HashSet<u32>> = None;
         let mut seen: HashMap<u32, TrackedFd> = HashMap::new();
         let mut complete = true;
         for (examined, entry) in entries.enumerate() {
@@ -134,12 +170,18 @@ impl TmpfsWriteTracker {
             else {
                 continue;
             };
-            let Some(now) = writable_tmpfs_file(pid, fd) else {
+            let Some(fields) = writable_fd(pid, fd) else {
                 continue;
             };
-            let (current, append) = now;
+            let mounts = uncharged_mounts.get_or_insert_with(|| uncharged_mount_ids(pid));
+            if !mounts.contains(&fields.mnt_id) {
+                continue;
+            }
+            let Some(current) = tmpfs_regular_file(pid, fd, fields.pos) else {
+                continue;
+            };
             let before = process.fds.get(&fd).copied();
-            process.written = process.written.saturating_add(growth(before, current, append));
+            process.written = process.written.saturating_add(growth(before, current));
             seen.insert(fd, current);
         }
         if !complete {
@@ -155,85 +197,86 @@ impl TmpfsWriteTracker {
 
 /// How far a descriptor's position advanced since it was last seen.
 ///
-/// A descriptor not seen before (or now naming another file) counts from 0:
-/// what it has written since it was opened — the same convention as a new
-/// process, which contributes everything it has done. An `O_APPEND`
-/// descriptor's position is the file's size after its last write, not what
-/// it wrote, so a new one counts only from where it is first seen. A
-/// position that went back (a seek, or the same file reopened under the same
-/// number) is a new baseline, not negative progress.
-fn growth(before: Option<TrackedFd>, now: TrackedFd, append: bool) -> u64 {
+/// A descriptor not seen before, or whose number now names another file, is
+/// a new baseline and counts nothing (see "Only growth that was observed
+/// counts" above). A position that went back (a seek, or the same file
+/// reopened under the same number) is a new baseline too, not negative
+/// progress.
+fn growth(before: Option<TrackedFd>, now: TrackedFd) -> u64 {
     match before {
         Some(before) if before.dev == now.dev && before.ino == now.ino => {
             now.pos.saturating_sub(before.pos)
         }
-        _ if append => 0,
-        _ => now.pos,
+        _ => 0,
     }
 }
 
-/// The descriptor's file and position, and whether it appends, when `fd` of
-/// `pid` is open for writing on a regular file on tmpfs or ramfs.
-fn writable_tmpfs_file(pid: u32, fd: u32) -> Option<(TrackedFd, bool)> {
+/// The `fdinfo` of `fd` of `pid` when it is open for writing.
+fn writable_fd(pid: u32, fd: u32) -> Option<FdInfoFields> {
     let info = std::fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).ok()?;
     let fields = parse_fdinfo(&info)?;
     // `O_PATH` descriptors have access mode 0 (`O_RDONLY`) and are skipped
     // with the read-only ones.
     let access = fields.flags & libc::O_ACCMODE as u32;
-    if access == libc::O_RDONLY as u32 {
-        return None;
-    }
-    // The magic link resolves to the open file itself (even when unlinked)
-    // without opening anything, so a FIFO or a terminal is never touched.
-    let link = format!("/proc/{pid}/fd/{fd}");
-    let metadata = std::fs::metadata(&link).ok()?;
-    if !metadata.is_file() || !is_tmpfs(Path::new(&link)) {
-        return None;
-    }
-    let append = fields.flags & libc::O_APPEND as u32 != 0;
-    Some((
-        TrackedFd {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-            pos: fields.pos,
-        },
-        append,
-    ))
+    (access != libc::O_RDONLY as u32).then_some(fields)
 }
 
-/// Whether `path` is on a file system whose writes `write_bytes` does not
-/// charge: tmpfs (which also backs `/dev/shm` and memfds) or ramfs.
-fn is_tmpfs(path: &Path) -> bool {
-    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: `statfs` writes only into the zeroed buffer it is given, and
-    // `c_path` is a NUL-terminated string that outlives the call.
-    let mut stat: libc::statfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statfs(c_path.as_ptr(), &mut stat) } != 0 {
-        return false;
-    }
-    // `f_type` is a word whose width and signedness vary by architecture;
-    // the magic numbers are 32-bit.
-    let kind = stat.f_type as u32;
-    kind == TMPFS_MAGIC || kind == RAMFS_MAGIC
+/// The file `fd` of `pid` names, at `pos`, when it is a regular file. Called
+/// only for a descriptor on tmpfs or ramfs, whose `stat` is answered from
+/// memory; the magic link resolves to the open file itself, even unlinked,
+/// without opening anything.
+fn tmpfs_regular_file(pid: u32, fd: u32, pos: u64) -> Option<TrackedFd> {
+    let metadata = std::fs::metadata(format!("/proc/{pid}/fd/{fd}")).ok()?;
+    metadata.is_file().then(|| TrackedFd {
+        dev: metadata.dev(),
+        ino: metadata.ino(),
+        pos,
+    })
 }
 
-/// Parses the `pos:` (decimal) and `flags:` (octal) lines of an `fdinfo`
-/// file; `None` when either is missing or malformed.
+/// The mount ids of `pid`'s mount namespace whose file system is tmpfs or
+/// ramfs; empty when its `mountinfo` cannot be read, so nothing is counted.
+fn uncharged_mount_ids(pid: u32) -> HashSet<u32> {
+    std::fs::read_to_string(format!("/proc/{pid}/mountinfo"))
+        .map(|content| parse_uncharged_mount_ids(&content))
+        .unwrap_or_default()
+}
+
+/// Parses `mountinfo` lines (proc(5)): `<mount id> <parent id> <major:minor>
+/// <root> <mount point> <options> [<optional fields>...] - <fs type> <source>
+/// <super options>`. The optional fields vary in number, so the type is the
+/// field after the lone `-`.
+fn parse_uncharged_mount_ids(content: &str) -> HashSet<u32> {
+    content
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let id = fields.next()?.parse::<u32>().ok()?;
+            let fs_type = fields.skip_while(|field| *field != "-").nth(1)?;
+            UNCHARGED_FS_TYPES.contains(&fs_type).then_some(id)
+        })
+        .collect()
+}
+
+/// Parses the `pos:` (decimal), `flags:` (octal) and `mnt_id:` (decimal)
+/// lines of an `fdinfo` file; `None` when any is missing or malformed.
 fn parse_fdinfo(content: &str) -> Option<FdInfoFields> {
     let mut pos = None;
     let mut flags = None;
+    let mut mnt_id = None;
     for line in content.lines() {
         if let Some(value) = line.strip_prefix("pos:") {
             pos = value.trim().parse::<u64>().ok();
         } else if let Some(value) = line.strip_prefix("flags:") {
             flags = u32::from_str_radix(value.trim(), 8).ok();
+        } else if let Some(value) = line.strip_prefix("mnt_id:") {
+            mnt_id = value.trim().parse::<u32>().ok();
         }
     }
     Some(FdInfoFields {
         pos: pos?,
         flags: flags?,
+        mnt_id: mnt_id?,
     })
 }
 
@@ -250,58 +293,78 @@ mod tests {
     }
 
     #[test]
-    fn parses_pos_and_octal_flags() {
+    fn parses_pos_octal_flags_and_mount_id() {
         let info = "pos:\t8192\nflags:\t02102001\nmnt_id:\t25\nino:\t42\n";
         assert_eq!(
             parse_fdinfo(info),
             Some(FdInfoFields {
                 pos: 8192,
-                flags: 0o2102001
+                flags: 0o2102001,
+                mnt_id: 25
             })
         );
-        assert_eq!(parse_fdinfo("flags:\t02\n"), None);
+        assert_eq!(parse_fdinfo("flags:\t02\nmnt_id:\t1\n"), None);
+        assert_eq!(parse_fdinfo("pos:\t0\nflags:\t02\n"), None, "no mnt_id");
         assert_eq!(
-            parse_fdinfo("pos:\t1\nflags:\t9\n"),
+            parse_fdinfo("pos:\t1\nflags:\t9\nmnt_id:\t1\n"),
             None,
             "flags are octal"
         );
     }
 
     #[test]
-    fn growth_counts_advance_and_new_descriptors_but_never_goes_back() {
-        assert_eq!(growth(Some(tracked(7, 100)), tracked(7, 4196), false), 4096);
+    fn mountinfo_types_come_after_the_separator() {
+        let mountinfo = "\
+22 1 254:1 / / rw,relatime shared:1 - ext4 /dev/vda rw
+25 22 0:21 / /dev/shm rw,nosuid,nodev shared:3 - tmpfs tmpfs rw
+26 22 0:22 / /run rw,nosuid master:4 shared:5 - tmpfs tmpfs rw,mode=755
+27 22 0:5 / /dev rw,nosuid - devtmpfs devtmpfs rw,size=4096k
+28 22 0:40 / /mnt/fuse rw,nosuid - fuse.agentfs agentfs rw
+29 22 0:41 / /mnt/ram rw - ramfs none rw
+30 22 0:42 / /mnt/odd rw - - tmpfs rw
+garbage
+";
+        let ids = parse_uncharged_mount_ids(mountinfo);
+        assert_eq!(ids, HashSet::from([25, 26, 29]));
+    }
+
+    #[test]
+    fn growth_counts_only_observed_advance() {
+        assert_eq!(growth(Some(tracked(7, 100)), tracked(7, 4196)), 4096);
         assert_eq!(
-            growth(None, tracked(7, 4096), false),
-            4096,
-            "new: since open"
-        );
-        assert_eq!(
-            growth(None, tracked(7, 1 << 20), true),
+            growth(None, tracked(7, 1 << 20)),
             0,
-            "new O_APPEND: from here"
+            "new: from here, whatever its position"
         );
         assert_eq!(
-            growth(Some(tracked(7, 9000)), tracked(7, 10), false),
+            growth(Some(tracked(7, 9000)), tracked(7, 10)),
             0,
             "seek back"
         );
         assert_eq!(
-            growth(Some(tracked(7, 9000)), tracked(8, 10), false),
-            10,
-            "the number now names another file, opened since"
+            growth(Some(tracked(7, 9000)), tracked(8, 1 << 20)),
+            0,
+            "the number now names another file: from here"
         );
     }
 
     /// `/dev/shm` is tmpfs on every Linux host the suite runs on; a host
     /// where it is not cannot exercise this module and says so.
     fn shm_file(test: &str) -> (std::fs::File, std::path::PathBuf) {
+        let own = uncharged_mount_ids(std::process::id());
         let shm = Path::new("/dev/shm");
-        assert!(
-            is_tmpfs(shm),
-            "/dev/shm is not tmpfs on this host; the test needs a tmpfs directory"
-        );
         let path = shm.join(format!("ah-hang-diag-{test}-{}", std::process::id()));
         let file = std::fs::File::create(&path).expect("create a file in /dev/shm");
+        let fdinfo = std::fs::read_to_string(format!(
+            "/proc/self/fdinfo/{}",
+            std::os::fd::AsRawFd::as_raw_fd(&file)
+        ))
+        .expect("own fdinfo");
+        let mnt_id = parse_fdinfo(&fdinfo).expect("fdinfo fields").mnt_id;
+        assert!(
+            own.contains(&mnt_id),
+            "/dev/shm is not tmpfs on this host; the test needs a tmpfs directory"
+        );
         (file, path)
     }
 
@@ -324,6 +387,31 @@ mod tests {
         assert!(
             after - before >= (CHUNK * CHUNKS) as u64,
             "{before} -> {after}"
+        );
+    }
+
+    /// A descriptor's position is not what the process wrote: a process's
+    /// first sample, and a descriptor duplicated (or inherited) at a large
+    /// position, count nothing until the position moves.
+    #[test]
+    #[serial_test::serial(tmpfs_writes)]
+    fn a_position_reached_before_the_first_sample_is_not_counted() {
+        let (mut file, path) = shm_file("first-sight");
+        for _ in 0..CHUNKS {
+            file.write_all(&[b'z'; CHUNK]).expect("write");
+        }
+        let tracker = TmpfsWriteTracker::new();
+        let pid = std::process::id();
+        let first = tracker.sample(pid).expect("own descriptor table");
+        let duplicate = file.try_clone().expect("dup");
+        let after_dup = tracker.sample(pid).expect("own descriptor table");
+        drop(duplicate);
+        drop(file);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(first, 0, "a process's first sample is a baseline");
+        assert!(
+            after_dup < (CHUNK * CHUNKS) as u64,
+            "the duplicate's position is not new writes: {after_dup}"
         );
     }
 
