@@ -745,9 +745,9 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
   Code's and agy's, grok's box, opencode's `╹▀` edge), so the rows of a
   multi-line draft are not mistaken for a dialog. codex draws its composer
   with no edge and its footer is indented like a draft's rows, so a codex
-  draft of more than three extra rows reads as unknown and blocks; its
-  drafts of up to three extra rows are recognized, and the capture reads only
-  the first row of them (an open item, LU-M5).
+  draft whose extra rows and footer together exceed four rows reads as
+  unknown and blocks, and the capture reads only the first row of a shorter
+  one (an open item, LU-M5).
 - **Restore.** After the resume is confirmed and before the runner sends
   `RunnerReplaced` (so before viewers flush the keystrokes they buffered,
   step 6 of § Stop and resume), the runner types the draft back into the

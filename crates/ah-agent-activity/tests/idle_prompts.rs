@@ -97,7 +97,10 @@ fn idle_prompt_agy_dialogs_are_not_the_prompt() {
 #[test]
 fn an_empty_input_line_has_no_trailing_space() {
     assert_eq!(
-        classify("claude-code", "● Done.\n\n❯\n  ? for shortcuts"),
+        classify(
+            "claude-code",
+            "● Done.\n\n──────\n❯\n──────\n  ? for shortcuts"
+        ),
         Ui::IdlePrompt
     );
     assert_eq!(classify("codex", "• Lab reply.\n\n›\n"), Ui::IdlePrompt);

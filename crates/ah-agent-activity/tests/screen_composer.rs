@@ -163,6 +163,37 @@ fn a_stale_echo_under_a_rule_with_a_dialog_below_stays_unknown() {
     assert_eq!(classify("claude-code", &screen), Ui::Unknown);
 }
 
+/// A menu drawn between two rules (or in a box) has the shape of a multi-line
+/// draft except that its rows are options: a pointer row, or numbered rows. Such
+/// a screen is not the idle prompt.
+#[test]
+fn a_menu_between_the_composers_edges_is_not_a_composer() {
+    let claude = format!("{RULE}\n❯ Option A\n❯ Option B\n  Option C\n{RULE}\n  esc to cancel\n");
+    assert_eq!(classify("claude-code", &claude), Ui::Unknown);
+    let numbered = format!("{RULE}\n❯ say hi\n  1. Yes\n  2. No\n{RULE}\n  esc\n");
+    assert_eq!(classify("claude-code", &numbered), Ui::Unknown);
+    let agy = format!("{RULE}\n> gpt-a (current)\n> gpt-b\n  gpt-c\n{RULE}\nKeyboard: esc\n");
+    assert_eq!(classify("agy", &agy), Ui::Unknown);
+    let grok = "  ╭────╮\n  │ ❯ Yes │\n  │ ❯ No │\n  ╰────╯\n  Enter\n";
+    assert_eq!(classify("grok", grok), Ui::Unknown);
+    let grok_numbered = "  ╭────╮\n  │ ❯ ask │\n  │   1. Yes │\n  ╰────╯\n  Enter\n";
+    assert_eq!(classify("grok", grok_numbered), Ui::Unknown);
+}
+
+/// A stale echo with rules around it and a short dialog under the closing rule:
+/// the window under a closing edge is three rows, the footers measured are one
+/// or two. (A dialog of three rows or fewer there still reads idle; none was
+/// captured, and the question recognizer is the first line of defence.)
+#[test]
+fn four_dialog_rows_under_a_closing_rule_are_not_a_footer() {
+    let screen = format!(
+        "{RULE}\n❯ run it\n{RULE}\n Do you want to proceed?\n   Yes\n   No\n Esc to cancel\n"
+    );
+    assert_eq!(classify("claude-code", &screen), Ui::Unknown);
+    let footer = format!("{RULE}\n❯ run it\n{RULE}\n  ⏵⏵ auto mode on\n  tip\n  more\n");
+    assert_eq!(classify("claude-code", &footer), Ui::IdlePrompt);
+}
+
 /// opencode: the command palette leaves the composer and its edge on screen with
 /// the palette's rows below, which is no idle prompt.
 #[test]

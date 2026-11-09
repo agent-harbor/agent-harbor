@@ -89,7 +89,11 @@ YAML
           expectedAnswer: { optionIds: [one] }' ;;
     esac
     # Codex answers the question straight away; a text answer first ends its turn.
-    [ $agent = codex ] && STEP=${STEP#*$'\n          - [100, "There is a choice to make."]\n'}
+    # LAB_QUESTION_FIRST=1 does the same for any agent, whose question then
+    # is the model's first answer instead of a step after a finished turn.
+    if [ $agent = codex ] || [ "${LAB_QUESTION_FIRST:-0}" = 1 ]; then
+      STEP=${STEP#*$'\n          - [100, "There is a choice to make."]\n'}
+    fi
     STEP=${STEP/LAB_CMD_HERE/${LAB_CMD:-touch lab-created-file}}
     cat >"$dir/scenario.yaml" <<YAML
 name: lab_dialog_$agent
@@ -174,6 +178,8 @@ JSON
 case $cmd in
 up)
   setup
+  # LAB_EXTRA_ENV: more NAME=value words for the agent's environment (bash splits them).
+  ENVV="$ENVV ${LAB_EXTRA_ENV:-}"
   "$LLM" test-server --port $port --scenario-file "$dir/scenario.yaml" --agent-type ${TYPE[$agent]} --agent-version ${LAB_MOCK_VER:-${VER[$agent]}} >"$dir/mock.log" 2>&1 &
   echo $! >"$dir/mock.pid"
   for i in $(seq 1 50); do

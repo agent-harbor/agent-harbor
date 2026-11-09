@@ -14,10 +14,11 @@ use crate::record::Ui;
 /// How an agent frames its idle input line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptFrame {
-    /// The prompt starts the row (`❯ ` Claude Code, `› ` Codex).
+    /// The prompt starts the row and nothing frames the composer (`› ` Codex).
     Bare,
-    /// The prompt starts a row between two full-width rules (`> ` agy). A
-    /// menu's pointer row uses the same glyph but is not between rules.
+    /// The prompt starts a row between two full-width rules (`❯ ` Claude Code,
+    /// `> ` agy); a draft's continuation rows sit between them. A menu's
+    /// pointer row uses the same glyph but is not between rules.
     Ruled,
     /// The prompt is inside a box: `│ ❯ …│`, closed by a `╰…╯` row directly
     /// below (Grok). The history echoes its messages indented and unboxed.
@@ -53,15 +54,18 @@ pub fn classify_screen(
         return Ui::Unknown;
     }
     let rows: Vec<&str> = screen.lines().collect();
+    let glyph = idle_prompt.trim_end();
     let idle = match frame {
-        PromptFrame::Bare => last_prompt_row(&rows, idle_prompt, false).is_some_and(|row| {
-            bare_composer_end(&rows, row).is_some_and(|end| window_holds(&rows, end))
-        }),
+        // No edge to follow (codex): the window counts from the input row.
+        PromptFrame::Bare => last_prompt_row(&rows, idle_prompt, false)
+            .is_some_and(|row| window_holds(&rows, row + 1, MAX_ROWS_BELOW_PROMPT)),
         PromptFrame::Ruled => last_prompt_row(&rows, idle_prompt, false).is_some_and(|row| {
-            ruled_composer_end(&rows, row).is_some_and(|end| window_holds(&rows, end))
+            ruled_composer_end(&rows, row, glyph)
+                .is_some_and(|end| window_holds(&rows, end, MAX_ROWS_BELOW_EDGE))
         }),
         PromptFrame::Boxed => last_prompt_row(&rows, idle_prompt, true).is_some_and(|row| {
-            boxed_composer_end(&rows, row).is_some_and(|end| window_holds(&rows, end))
+            boxed_composer_end(&rows, row, glyph)
+                .is_some_and(|end| window_holds(&rows, end, MAX_ROWS_BELOW_EDGE))
         }),
         PromptFrame::BarBlock => rows
             .iter()
@@ -69,73 +73,89 @@ pub fn classify_screen(
             .is_some_and(|edge| {
                 edge > 0
                     && rows[edge - 1].trim_start().starts_with(idle_prompt)
-                    && window_holds(&rows, edge + 1)
+                    && window_holds(&rows, edge + 1, MAX_ROWS_BELOW_PROMPT)
             }),
     };
     if idle { Ui::IdlePrompt } else { Ui::Unknown }
 }
 
-/// How many non-blank rows may sit below the composer. The measured idle
-/// screens have at most three (a status line and hints, or opencode's hint row
-/// and working directory), and the stale echo of a submitted message
-/// (`❯ say hi`) that a dialog leaves above itself has nine or more rows of dialog
-/// below it (Claude Code's and codex's permission boxes,
-/// `tests/fixtures/dialogs/`).
+/// How many non-blank rows may sit below an input row that has no edge to
+/// follow (codex), or below opencode's edge: the measured idle screens have at
+/// most three (a status line and hints, or opencode's hint row and working
+/// directory), and the stale echo of a submitted message (`❯ say hi`) that a
+/// dialog leaves above itself has nine or more rows of dialog below it (Claude
+/// Code's and codex's permission boxes, `tests/fixtures/dialogs/`).
 const MAX_ROWS_BELOW_PROMPT: usize = 4;
+
+/// How many non-blank rows may sit below the closing edge of a composer that
+/// has one. The measured idle screens have one or two (a footer, or a footer and
+/// a hint), so the window is tighter than [`MAX_ROWS_BELOW_PROMPT`]: a dialog of
+/// four rows under a stale echo that happens to have rules around it is not an
+/// idle footer.
+const MAX_ROWS_BELOW_EDGE: usize = 3;
 
 /// The tallest composer taken for one: a multi-line draft is a few rows, and the
 /// agents cap what they draw. Anything taller between two edges is something
 /// else (a dialog that happens to sit between rules).
 const MAX_COMPOSER_ROWS: usize = 20;
 
-/// Whether at most [`MAX_ROWS_BELOW_PROMPT`] non-blank rows follow `from`.
-fn window_holds(rows: &[&str], from: usize) -> bool {
+/// Whether at most `limit` non-blank rows follow `from`.
+fn window_holds(rows: &[&str], from: usize, limit: usize) -> bool {
     rows.get(from..)
         .unwrap_or_default()
         .iter()
         .filter(|row| !row.trim().is_empty())
         .count()
-        <= MAX_ROWS_BELOW_PROMPT
+        <= limit
 }
 
-/// Where the composer that starts at the input row `row` ends (the first row
-/// below it), when the prompt is bare. A composer between two rules (Claude
-/// Code's) ends after the closing rule, however many rows its draft takes; with
-/// no rule above it (codex draws none) it ends with the input row, and the rows
-/// below, a multi-line draft's included, are counted against the window.
-fn bare_composer_end(rows: &[&str], row: usize) -> Option<usize> {
-    if row > 0 && is_rule(Some(rows[row - 1])) {
-        ruled_composer_end(rows, row)
-    } else {
-        Some(row + 1)
-    }
+/// Whether `row`, inside a composer, is a row of a menu rather than of a draft:
+/// it starts with the prompt's glyph (a pointer) or is a numbered option. A
+/// draft can start a row the same way, which then reads as unknown and blocks the
+/// checkpoint, the safe side of the two mistakes.
+fn is_menu_row(row: &str, glyph: &str) -> bool {
+    let text = row.trim_start();
+    let text = text.strip_prefix('│').map_or(text, str::trim_start);
+    let digits = text.chars().take_while(char::is_ascii_digit).count();
+    text.starts_with(glyph)
+        || (digits > 0 && (text[digits..].starts_with('.') || text[digits..].starts_with(')')))
 }
 
 /// A composer between two full-width rules: a rule directly above the input
 /// row, and the closing rule within [`MAX_COMPOSER_ROWS`] below it, with only
-/// the draft's continuation rows between. The end is the row after the closing
-/// rule. A draft taller than that, or a prompt with no closing rule (a dialog
-/// under a stale echo), is not a composer.
-fn ruled_composer_end(rows: &[&str], row: usize) -> Option<usize> {
+/// the draft's continuation rows between (rows of a menu are not). The end is the
+/// row after the closing rule. A draft taller than that, or a prompt with no
+/// closing rule (a dialog under a stale echo), is not a composer.
+fn ruled_composer_end(rows: &[&str], row: usize, glyph: &str) -> Option<usize> {
     if !(row > 0 && is_rule(Some(rows[row - 1]))) {
         return None;
     }
     let limit = rows.len().min(row + 1 + MAX_COMPOSER_ROWS);
-    (row + 1..limit)
-        .find(|&below| is_rule(Some(rows[below])))
-        .map(|closing| closing + 1)
+    let closing = (row + 1..limit).find(|&below| is_rule(Some(rows[below])))?;
+    rows[row + 1..closing]
+        .iter()
+        .all(|continuation| !is_menu_row(continuation, glyph))
+        .then_some(closing + 1)
 }
 
 /// A composer in a box: every row from the input row to the closing `╰` row
-/// starts with the box's wall `│`. The end is the row after the `╰` row.
-fn boxed_composer_end(rows: &[&str], row: usize) -> Option<usize> {
+/// starts with the box's wall `│` and is no menu row, above it as below. The end
+/// is the row after the `╰` row.
+fn boxed_composer_end(rows: &[&str], row: usize, glyph: &str) -> Option<usize> {
+    // The input row is the last pointer row of the box, so a menu's earlier
+    // options are above it: the rows over it inside the box must be none either.
+    for above in rows[..row].iter().rev().take_while(|r| r.trim_start().starts_with('│')) {
+        if is_menu_row(above, glyph) {
+            return None;
+        }
+    }
     let limit = rows.len().min(row + 1 + MAX_COMPOSER_ROWS);
     for (offset, below) in rows[row + 1..limit].iter().enumerate() {
         let text = below.trim_start();
         if text.starts_with('╰') {
             return Some(row + 1 + offset + 1);
         }
-        if !text.starts_with('│') {
+        if !text.starts_with('│') || is_menu_row(below, glyph) {
             return None;
         }
     }
@@ -150,7 +170,7 @@ fn boxed_composer_end(rows: &[&str], row: usize) -> Option<usize> {
 /// pointer row (a picker) decides against an earlier composer. Whether it is the
 /// composer, and not the stale echo a dialog leaves above itself, is the
 /// caller's question: the composer's own edges and the rows below it.
-fn last_prompt_row(rows: &[&str], prompt: &str, boxed: bool) -> Option<usize> {
+pub(crate) fn last_prompt_row(rows: &[&str], prompt: &str, boxed: bool) -> Option<usize> {
     let bare = prompt.trim_end();
     let candidate = |row: &str| -> Option<bool> {
         let row = if boxed {

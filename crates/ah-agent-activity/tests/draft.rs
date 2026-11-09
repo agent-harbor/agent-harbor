@@ -31,6 +31,38 @@ fn empty_input_line_is_an_empty_draft() {
     );
 }
 
+/// The terminal model drops the blank cells after an empty prompt, so an empty
+/// composer is the bare glyph. The stale echo of the last message above it must
+/// not be read as the draft (it would be typed back after the resume).
+#[test]
+fn an_empty_composer_after_an_echo_is_empty_not_the_echo() {
+    let screen = [
+        "❯ say hi",
+        "",
+        "● Lab reply.",
+        RULE_ROW,
+        "❯",
+        RULE_ROW,
+        "  footer",
+    ];
+    assert_eq!(
+        read_screen_draft(&screen, "❯ ", PromptFrame::Bare),
+        Draft::Empty
+    );
+}
+
+/// A menu's pointer row is no input line.
+#[test]
+fn a_numbered_menu_option_is_not_a_draft() {
+    let screen = ["❯ say hi", "❯ 1. Yes", "  2. No"];
+    assert_eq!(
+        read_screen_draft(&screen, "❯ ", PromptFrame::Bare),
+        Draft::Unreadable
+    );
+}
+
+const RULE_ROW: &str = "────────────────────";
+
 /// A collapsed paste is not the text the person typed in full, so it cannot be
 /// restored whole (OD-4): it counts as not readable.
 #[test]
@@ -56,7 +88,7 @@ const RULE: &str = "────────────────────
 /// A draft in a composer between rules is read whole when it is one row.
 #[test]
 fn a_one_row_draft_between_rules_is_read() {
-    for (prompt, frame) in [("❯ ", PromptFrame::Bare), ("> ", PromptFrame::Ruled)] {
+    for (prompt, frame) in [("❯ ", PromptFrame::Ruled), ("> ", PromptFrame::Ruled)] {
         let first = format!("{prompt}fix the flaky test");
         let screen = [RULE, first.as_str(), RULE, "  ? for shortcuts"];
         assert_eq!(
@@ -70,7 +102,7 @@ fn a_one_row_draft_between_rules_is_read() {
 /// it is not read: the first row alone would restore a truncated draft.
 #[test]
 fn a_multi_row_draft_between_rules_is_unreadable_not_truncated() {
-    for (prompt, frame) in [("❯ ", PromptFrame::Bare), ("> ", PromptFrame::Ruled)] {
+    for (prompt, frame) in [("❯ ", PromptFrame::Ruled), ("> ", PromptFrame::Ruled)] {
         let first = format!("{prompt}line one");
         let screen = [
             RULE,

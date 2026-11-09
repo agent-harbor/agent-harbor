@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::record::Draft;
-use crate::screen::{PromptFrame, is_rule};
+use crate::screen::{PromptFrame, is_rule, last_prompt_row};
 
 /// Marks a paste the agent collapsed into a placeholder. The text behind it is
 /// not on the screen, so the draft cannot be restored whole (OD-4).
@@ -31,10 +31,15 @@ const PASTE_END: &[u8] = b"\x1b[201~";
 /// joining the rows could restore a changed one (OD-4: a draft that cannot be
 /// read whole is reported, not restored).
 pub fn read_screen_draft(screen: &[&str], idle_prompt: &str, frame: PromptFrame) -> Draft {
-    let Some(index) = screen.iter().rposition(|line| line.starts_with(idle_prompt)) else {
+    // The input row is the last one that starts with the prompt and is no menu
+    // option. The terminal model drops the blank cells after an empty prompt, so
+    // an empty composer is the bare glyph: matching the prompt with its trailing
+    // space would skip it and read the stale echo of an earlier message instead.
+    let Some(index) = last_prompt_row(screen, idle_prompt, false) else {
         return Draft::Unreadable;
     };
-    let text = screen[index][idle_prompt.len()..].trim_end();
+    let after_glyph = &screen[index][idle_prompt.trim_end().len()..];
+    let text = after_glyph.strip_prefix(' ').unwrap_or(after_glyph).trim_end();
     if text.is_empty() {
         Draft::Empty
     } else if text.contains(COLLAPSED_PASTE) || continues_below(screen, index, frame) {
@@ -48,7 +53,7 @@ pub fn read_screen_draft(screen: &[&str], idle_prompt: &str, frame: PromptFrame)
 /// before its closing rule. Only a composer between rules shows that: codex
 /// draws no edge, and its footer is indented like a draft's rows.
 fn continues_below(screen: &[&str], index: usize, frame: PromptFrame) -> bool {
-    matches!(frame, PromptFrame::Bare | PromptFrame::Ruled)
+    matches!(frame, PromptFrame::Ruled)
         && index > 0
         && is_rule(Some(screen[index - 1]))
         && !screen.get(index + 1).is_some_and(|below| is_rule(Some(below)))
