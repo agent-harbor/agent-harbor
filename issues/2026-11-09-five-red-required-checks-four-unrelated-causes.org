@@ -93,6 +93,34 @@
   which is exactly what CI reported as =got=. The same method gives
   =449605dd= the hash this change records.
 
+  Another session reached the same value independently (=48a07b0ca3=, pushed to
+  =agents= while this was in flight) and fixed the one line. The rebase kept the
+  structure from here, since the hash agrees.
+
+** The guard's own commit would have taken =lint= down
+
+  =tests/cargo_registry_contract.py= keeps a copy of the eight hashes and reads
+  them back out of =nix/packages.nix= with a regex anchored on =gitDepHashes =
+  {=. Renaming that map to =gitDeps= left the regex matching nothing:
+
+  #+begin_example
+  ContractError: git dependency hash block is missing
+  #+end_example
+
+  =Verify Cargo registry policy= is a step of the =lint= job, so the change that
+  exists to stop a hash drifting from its revision would have turned the gate
+  red on its own, and the message says "missing" about a map that is right
+  there. The contract now parses the annotated form -- revision beside hash --
+  and refuses a return to a bare name-to-hash map, which is the shape that
+  cannot be checked against the lock at all; fed =48a07b0ca3='s own file it
+  reports exactly that. All ten hostile mutants are still rejected, with the
+  SQLx hash mutant retargeted at the =hash == line it now has to edit.
+
+  The lesson is the ordinary one about a test that mirrors a file's shape: it
+  passes until the shape improves, and then it is the improvement that looks
+  wrong. Found here by running the gate's own contract before pushing rather
+  than after.
+
 * Fourteen failures, one product timeout
 
   The x86_64-linux shard failed 14 =ah-cli= cases, every one of them between
