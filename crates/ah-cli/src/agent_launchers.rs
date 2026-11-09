@@ -1660,6 +1660,16 @@ fn scan_for_command_trace_shim(dir: &std::path::Path) -> Option<PathBuf> {
     ah_command_trace_proto::shim_artifact::find_in_dir(dir)
 }
 
+/// The command-trace shim the MITM launcher is told to preload (`--shim`)
+/// into a native agent.
+///
+/// Order: `AH_CMDTRACE_SHIM_PATH`, then `AH_COMMAND_TRACE_SHIM` (an existing
+/// file each, honoured even when it is not the shim this process runs
+/// under), then the shim already loaded into this process
+/// ([`ah_command_trace_proto::shim_artifact::loaded_in_process`]), then the
+/// proxy's own build or install tree. Under a session's shim the agent is so
+/// given the file it would inherit by propagation anyway, and loads one copy
+/// (`specs/Command-Execution-Tracing.md`, "Several copies of the shim").
 fn find_native_command_trace_shim_for_proxy(proxy_bin: &str) -> Option<PathBuf> {
     for key in ["AH_CMDTRACE_SHIM_PATH", "AH_COMMAND_TRACE_SHIM"] {
         if let Some(path) = std::env::var_os(key).map(PathBuf::from) {
@@ -1668,7 +1678,18 @@ fn find_native_command_trace_shim_for_proxy(proxy_bin: &str) -> Option<PathBuf> 
             }
         }
     }
+    if let Some(path) = ah_command_trace_proto::shim_artifact::loaded_in_process() {
+        return Some(path);
+    }
+    find_command_trace_shim_in_proxy_tree(proxy_bin)
+}
 
+/// The command-trace shim in `llm-api-proxy`'s own build or install tree: the
+/// proxy's directory, its `deps/`, and the `deps/` and `lib/` beside it. The
+/// last step of [`find_native_command_trace_shim_for_proxy`], split out so
+/// its artifact selection is tested the same whether or not the test process
+/// runs under a shim (which the full search takes first).
+fn find_command_trace_shim_in_proxy_tree(proxy_bin: &str) -> Option<PathBuf> {
     let proxy_path = PathBuf::from(proxy_bin);
     let proxy_path = if proxy_path.components().count() > 1 {
         proxy_path
@@ -5202,15 +5223,15 @@ mod tests {
     /// hard-coded `libah_command_trace_shim*.{so,dylib}`, so on Windows — where a
     /// cdylib is `ah_command_trace_shim.dll`, with no `lib` prefix — it returned
     /// `None` and every preload-family agent silently lost transparent capture.
+    ///
+    /// It checks the proxy-tree step itself, not the full search: run from an
+    /// Agent Harbor session, this test binary runs under the session's shim,
+    /// which the full search returns ahead of the tree.
     #[test]
-    #[serial_test::serial(env)]
     fn native_shim_discovery_resolves_the_host_platform_artifact() {
-        let _env = crate::test_env::EnvSnapshot::take();
-        let _shim_env = EnvGuard::unset("AH_CMDTRACE_SHIM_PATH");
-        let _shim_env_alt = EnvGuard::unset("AH_COMMAND_TRACE_SHIM");
         let (_dir, proxy_bin, shim_path) = plant_proxy_tree_with_shim();
 
-        let found = find_native_command_trace_shim_for_proxy(&proxy_bin.to_string_lossy())
+        let found = find_command_trace_shim_in_proxy_tree(&proxy_bin.to_string_lossy())
             .expect("native command-trace shim must be discoverable next to the proxy");
 
         assert_eq!(
@@ -5250,6 +5271,10 @@ mod tests {
             "transparent capture must engage once the native shim is discoverable on this platform",
         );
 
+        // Under a session's shim the wrapper names that one (see
+        // `find_native_command_trace_shim_for_proxy`).
+        let shim_path =
+            ah_command_trace_proto::shim_artifact::loaded_in_process().unwrap_or(shim_path);
         assert!(
             args.windows(2)
                 .any(|pair| { pair[0] == "--shim" && pair[1] == shim_path.to_string_lossy() }),

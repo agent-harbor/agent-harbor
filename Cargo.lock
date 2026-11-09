@@ -1730,6 +1730,7 @@ dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "hex",
+ "libc",
  "shell-words",
  "tempfile",
 ]
