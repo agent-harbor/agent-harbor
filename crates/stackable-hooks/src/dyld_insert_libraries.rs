@@ -3,7 +3,9 @@
 
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use crate::copy_election::{ROLE_ACTIVE, ROLE_ALONE, ROLE_UNDECIDED, Seen, elect};
 use libc::{c_char, c_int};
 
 #[cfg(target_pointer_width = "64")]
@@ -35,8 +37,8 @@ extern "C" {
 // `NSLookupSymbolInImage` options, as `<mach-o/dyld.h>` defines them
 // (`BIND` 0, `BIND_NOW` 1, `BIND_FULLY` 2, `RETURN_ON_ERROR` 4). Every lookup
 // here asks for `RETURN_ON_ERROR`: it looks for symbols an image may lack
-// (most images export no registry; an older copy exports no role), and a
-// missing one must come back as null rather than end the process.
+// (most images export no registry), and a missing one must come back as null
+// rather than end the process.
 const NSLOOKUPSYMBOLINIMAGE_OPTION_BIND_NOW: u32 = 0x1;
 const NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR: u32 = 0x4;
 
@@ -342,45 +344,54 @@ pub enum CopyRole {
     Inactive,
 }
 
-/// [`copy_role`]'s answer: [`ROLE_UNDECIDED`], then 1 + the role's index.
-///
-/// Exported under the same name by every copy, so that a copy loaded after
-/// the others decided (one loaded with `dlopen`) can read their decisions
-/// ([`decide_copy_role`]). Each copy's is looked up in its own image
-/// (`NSLookupSymbolInImage`), and a data symbol is not interposed, so each
-/// names that copy's own value; this copy's own code reads its own.
-#[no_mangle]
-static __STACKABLE_COPY_ROLE: core::sync::atomic::AtomicU8 =
-    core::sync::atomic::AtomicU8::new(ROLE_UNDECIDED);
+/// The name of the section that holds a copy's role cell
+/// ([`COPY_ROLE`]), in the `__DATA` segment. Mach-O section names are at most
+/// 16 bytes. The name is the layout contract: the section holds exactly one
+/// `AtomicU8` with a `copy_election::ROLE_*` value, and a different layout
+/// would take a different name, so that no copy reads another's cell as
+/// something it is not.
+const COPY_ROLE_SECTION: &core::ffi::CStr = c"__stk_copy_role";
 
-const ROLE_UNDECIDED: u8 = 0;
-const ROLE_ALONE: u8 = 1;
-const ROLE_ACTIVE: u8 = 2;
-const ROLE_INACTIVE: u8 = 3;
+/// This copy's role cell (`copy_election`): undecided, then its
+/// [`CopyRole`].
+///
+/// Kept in a section of its own, `__DATA,__stk_copy_role`, rather than
+/// exported as a symbol, so that another copy finds it with `getsectiondata`
+/// on that copy's image, as it finds the `__interpose` tuples, without a
+/// symbol lookup (`NSLookupSymbolInImage` is deprecated) and whether or not
+/// the image's symbols were stripped. An image without the section is a copy
+/// built before it, whose role is unknown (DESIGN.md, macOS, "Several
+/// copies").
+///
+/// `#[used]` keeps the static, which nothing but this copy's own code names,
+/// through the linker's dead stripping (it marks the symbol
+/// `no_dead_strip`) and LTO. `__DATA` stays writable for the life of the
+/// process (dyld makes `__DATA_CONST` read-only after binding, not
+/// `__DATA`), which the atomic needs: other copies write it too, with a
+/// compare-and-swap. Every access, this copy's and the others', is atomic on
+/// one naturally aligned byte, so the cell is shared memory between images
+/// as an `AtomicU8` in a `static` may be between threads.
+#[used]
+#[link_section = "__DATA,__stk_copy_role"]
+static COPY_ROLE: AtomicU8 = AtomicU8::new(ROLE_UNDECIDED);
 
 /// This copy's [`CopyRole`]. Decided once, by this library's constructor
 /// (or by a hooked call or a registration that runs before it), from the
-/// images loaded at that moment and the decisions the other copies among
-/// them have exported.
+/// images loaded at that moment and the other copies' role cells, unless a
+/// later copy claimed it inactive first (`copy_election::elect`).
 pub fn copy_role() -> CopyRole {
-    match __STACKABLE_COPY_ROLE.load(Ordering::Acquire) {
+    let role = match COPY_ROLE.load(Ordering::Acquire) {
+        ROLE_UNDECIDED => {
+            // SAFETY: reads dyld's image list, the images' own headers and
+            // the other copies' role cells.
+            unsafe { decide_copy_role() }
+        }
+        decided => decided,
+    };
+    match role {
         ROLE_ALONE => CopyRole::Alone,
         ROLE_ACTIVE => CopyRole::Active,
-        ROLE_INACTIVE => CopyRole::Inactive,
-        _ => {
-            // SAFETY: reads dyld's image list, the images' own headers and
-            // their exported roles.
-            let role = unsafe { decide_copy_role() };
-            __STACKABLE_COPY_ROLE.store(
-                match role {
-                    CopyRole::Alone => ROLE_ALONE,
-                    CopyRole::Active => ROLE_ACTIVE,
-                    CopyRole::Inactive => ROLE_INACTIVE,
-                },
-                Ordering::Release,
-            );
-            role
-        }
+        _ => CopyRole::Inactive,
     }
 }
 
@@ -501,57 +512,63 @@ unsafe fn this_image() -> *const MachHeader {
     image_of(this_image as *const c_void)
 }
 
-/// Whether `image` (another copy) has decided to run its hooks: its exported
-/// [`__STACKABLE_COPY_ROLE`] says `Alone` or `Active`. False for an undecided
-/// copy and for one built before the role was exported.
-unsafe fn copy_runs_hooks(image: *const MachHeader) -> bool {
-    let symbol = NSLookupSymbolInImage(
+/// `image`'s role cell: its `__DATA,__stk_copy_role` section ([`COPY_ROLE`]).
+/// `None` for an image without the section (a copy built before it) or with
+/// one that does not hold exactly one aligned `AtomicU8`.
+unsafe fn role_cell<'a>(image: *const MachHeader) -> Option<&'a AtomicU8> {
+    let mut size: libc::c_ulong = 0;
+    let data = getsectiondata(
         image,
-        c"___STACKABLE_COPY_ROLE".as_ptr(),
-        NSLOOKUPSYMBOLINIMAGE_OPTION_RETURN_ON_ERROR,
+        c"__DATA".as_ptr(),
+        COPY_ROLE_SECTION.as_ptr(),
+        &mut size,
     );
-    if symbol.is_null() {
-        return false;
+    let cell = data as *const AtomicU8;
+    if cell.is_null() || size as usize != core::mem::size_of::<AtomicU8>() || !cell.is_aligned() {
+        return None;
     }
-    let role = NSAddressOfSymbol(symbol) as *const core::sync::atomic::AtomicU8;
-    !role.is_null() && matches!((*role).load(Ordering::Acquire), ROLE_ALONE | ROLE_ACTIVE)
+    // SAFETY: the section is that copy's `COPY_ROLE`, a static `AtomicU8` in
+    // writable memory that lives as long as its image, accessed only
+    // atomically.
+    Some(&*cell)
 }
 
 /// Several **copies of one library** are what this guards: two different
 /// libraries built on stackable-hooks (the command-trace shim and the
 /// AgentHarborFS interpose shim) each keep their hooks, as before.
 ///
-/// A copy that finds another copy already running its hooks is inactive,
-/// whatever the load order: the copies loaded with the process are all in
-/// dyld's image list before any of them decides, so such a copy was loaded
-/// later (with `dlopen`), and the one already active keeps its hooks. Among
-/// the copies loaded with the process the last loaded is active.
-unsafe fn decide_copy_role() -> CopyRole {
+/// The election itself is `copy_election::elect`; this supplies its view,
+/// the copies of this library in dyld's image list in load order, each with
+/// its role cell. Nothing here waits for another copy (DESIGN.md, macOS,
+/// "Several copies", on dyld's loader lock).
+unsafe fn decide_copy_role() -> u8 {
     let this_copy = this_image();
-    if this_copy.is_null() {
-        return CopyRole::Alone;
-    }
-    let Some(name) = library_name(this_copy) else {
-        return CopyRole::Alone;
-    };
-    let mut copies = 0usize;
-    let mut last = core::ptr::null();
-    for image in loaded_images() {
-        if is_copy_of(image, name) {
-            if image != this_copy && copy_runs_hooks(image) {
-                return CopyRole::Inactive;
-            }
-            copies += 1;
-            last = image;
-        }
-    }
-    if copies <= 1 {
-        CopyRole::Alone
-    } else if last == this_copy {
-        CopyRole::Active
+    let name = if this_copy.is_null() {
+        None
     } else {
-        CopyRole::Inactive
-    }
+        library_name(this_copy)
+    };
+    let Some(name) = name else {
+        // Not identifiable as a copy of anything: alone, as before.
+        return match COPY_ROLE.compare_exchange(
+            ROLE_UNDECIDED,
+            ROLE_ALONE,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => ROLE_ALONE,
+            Err(role) => role,
+        };
+    };
+    elect(&COPY_ROLE, || {
+        loaded_images().filter(move |image| is_copy_of(*image, name)).map(move |image| {
+            if image == this_copy {
+                Seen::This
+            } else {
+                Seen::Other(role_cell(image))
+            }
+        })
+    })
 }
 
 /// The most copies [`resolve_past_copies`] passes through: far more than any

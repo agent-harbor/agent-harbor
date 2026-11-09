@@ -34,6 +34,15 @@
 //! active, and the shell's spawn overflowed the stack as with two inserted
 //! copies before the guard.
 //!
+//! The last case stands in for a copy built before copies kept their role in
+//! a `__DATA,__stk_copy_role` section: a small C library, compiled here,
+//! with the shim's install name, the propagation registry and an
+//! `__interpose` tuple for `posix_spawn` that forwards the call, and no role
+//! section. The election cannot read or claim its role, so it is elected by
+//! load order as before: the shim inserted after it is active and reports
+//! each process as one copy does; the shim inserted before it is inactive
+//! and the calls dyld sends to the older copy pass it by.
+//!
 //! Nothing is mocked: the shim, dyld, the processes and the recorder (the
 //! in-tree `ah-command-trace-server` behind its `TestServer`, which records
 //! every request it serves) are real.
@@ -401,5 +410,127 @@ fn a_copy_of_the_shim_loaded_later_with_dlopen_defers_to_the_active_one() {
          copy (per process and event: two copies, one copy)",
         shim.display(),
         copy.display(),
+    );
+}
+
+/// A stand-in for a copy of the shim built before the role section: the
+/// shim's install name (so the election takes it for a copy of the shim),
+/// the propagation registry every stackable-hooks build exports (with the
+/// layout of `PropagationRegistry`, since a shim inserted after it uses the
+/// first registry in the process), and a `posix_spawn` interposer that says
+/// once on stderr that it ran and forwards the call. It has no
+/// `__DATA,__stk_copy_role` section.
+const OLDER_COPY_SOURCE: &str = r#"
+#include <pthread.h>
+#include <spawn.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+struct registry { pthread_mutex_t lock; void *head; };
+struct registry __STACKABLE_PROPAGATION_REGISTRY = { PTHREAD_MUTEX_INITIALIZER, 0 };
+
+static int announced;
+
+static int older_posix_spawn(pid_t *pid, const char *path, const void *actions,
+                             const void *attr, char *const argv[], char *const envp[]) {
+    if (!announced) {
+        static const char line[] = "older-copy-dispatched-posix_spawn\n";
+        announced = 1;
+        write(2, line, sizeof line - 1);
+    }
+    return posix_spawn(pid, path, actions, attr, argv, envp);
+}
+
+__attribute__((used, section("__DATA,__interpose")))
+static const struct { const void *replacement; const void *replacee; } interposers[] = {
+    { (const void *)older_posix_spawn, (const void *)posix_spawn },
+};
+"#;
+
+/// What the older copy writes on stderr when a `posix_spawn` reaches it.
+const OLDER_COPY_MARKER: &str = "older-copy-dispatched-posix_spawn";
+
+/// Compile [`OLDER_COPY_SOURCE`] into `dir` as a library with the file and
+/// install name of `shim`, and return its path.
+fn build_older_copy(dir: &Path, shim: &Path) -> PathBuf {
+    let name = shim.file_name().expect("the shim's file name");
+    let library = dir.join(name);
+    let source = dir.join("older_copy.c");
+    std::fs::write(&source, OLDER_COPY_SOURCE).expect("write the older copy's source");
+    let compile = Command::new("cc")
+        .args(["-dynamiclib", "-O1", "-install_name"])
+        .arg(&library)
+        .arg("-o")
+        .arg(&library)
+        .arg(&source)
+        .output()
+        .expect("run cc");
+    assert!(
+        compile.status.success(),
+        "cc failed to build the older copy ({}): {}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    library
+}
+
+/// A copy built before the role section is elected by load order, as before
+/// the section existed: inserted before the shim, the shim is active and
+/// each process is reported as with one copy; inserted after it, the shim is
+/// inactive, the calls reach the older copy and the shim reports nothing.
+///
+/// Fails if a copy without the section is read as running its hooks: the
+/// shim inserted after it then goes inactive and reports nothing.
+///
+/// @spec specs/Command-Execution-Tracing.md
+#[test]
+fn a_copy_built_before_the_role_section_is_elected_by_load_order() {
+    let shim = shim();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let older = build_older_copy(dir.path(), &shim);
+
+    let single = run_case(&[&shim], None);
+    assert_eq!(
+        single.status,
+        Some(0),
+        "one copy of the shim must run the helper, stderr: {}",
+        single.stderr
+    );
+    assert!(
+        !single.counts.is_empty(),
+        "one copy must report the processes"
+    );
+
+    let shim_last = run_case(&[&older, &shim], None);
+    assert_eq!(
+        shim_last.status,
+        Some(0),
+        "the helper must run with the older copy inserted before the shim (None: killed by a \
+         signal), stderr: {}",
+        shim_last.stderr
+    );
+    assert_eq!(
+        shim_last.counts, single.counts,
+        "with the older copy inserted first the shim, loaded last, must be active and report \
+         each process as with one copy (per process and event: with the older copy, alone)"
+    );
+
+    let older_last = run_case(&[&shim, &older], None);
+    assert_eq!(
+        older_last.status,
+        Some(0),
+        "the helper must run with the older copy inserted after the shim, stderr: {}",
+        older_last.stderr
+    );
+    assert!(
+        older_last.stderr.contains(OLDER_COPY_MARKER),
+        "with the older copy inserted last the helper's spawns must reach it, or this case \
+         proves nothing, stderr: {}",
+        older_last.stderr
+    );
+    assert!(
+        older_last.counts.is_empty(),
+        "with the older copy inserted last the shim must be inactive and report nothing: {:?}",
+        older_last.counts
     );
 }

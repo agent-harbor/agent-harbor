@@ -17,6 +17,10 @@ pub use ld_preload::{HookGuard, disable_hooks, enable_hooks, hooks_allowed, with
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub mod dyld_insert_libraries;
 
+// The macOS copy election's protocol; its unit tests run on every platform.
+#[cfg(any(target_os = "macos", target_os = "ios", test))]
+mod copy_election;
+
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use dyld_insert_libraries::{
     CopyRole, HookGuard, copy_role, disable_hooks, enable_hooks, hooks_allowed,
