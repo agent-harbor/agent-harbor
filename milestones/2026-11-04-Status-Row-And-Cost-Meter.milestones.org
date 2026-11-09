@@ -18,7 +18,8 @@
 
    | Host              | Queue, in order                    | Why                                                                         |
    |-------------------+------------------------------------+-----------------------------------------------------------------------------|
-   | nixos-ci-bare-003 | M1, M2, M3, M4, M5, M6, M7, M9     | all platform-neutral work, in dependency order                              |
+   | nixos-ci-bare-003 | M1, M2, M3, M5, M9                 | the status row, ledger and template work, in dependency order               |
+   | nixos-ci-bare-004 | M4, M6, M7                         | the proxy breakdown, plan cost and runway, run alongside M3 and M5          |
    | m1                | M8                                 | the macOS terminal check, once m1's main workspace can cut a campaign again |
 
    Assigned 2026-11-05 by fleet load: xps-nixos, home-pc, arch, high-mem-server and
@@ -26,6 +27,12 @@
    workspace's `nixpkgs` and `third-party/*` clones reference a missing legacy object
    cache), so its proxy and daemon queue moved to nixos-ci-bare-003. M10 has no host
    until the operator decides.
+
+   Re-split 2026-11-09 after M2 landed: M4 depends only on M2, so a second queue on
+   nixos-ci-bare-004 (idle by fleet load) runs it alongside M3; M6 and M7 follow once
+   M5 lands. arch was considered first, but its main workspace has the same missing
+   legacy object cache as m1 (=third-party/aider=, =third-party/opencode=,
+   =ah-vm-image-templates=).
 
 ** External steps (approved before the campaign starts)
 
