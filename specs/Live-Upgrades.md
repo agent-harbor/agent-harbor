@@ -735,9 +735,19 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
 - **Capture.** The runner reads the draft from the input region of the
   screen, located by the declaration's `idle_prompt` pattern, or from the
   agent's own draft store where the declaration's `draft` field names one.
-  A draft the screen shows only in part (taller than the input region, or
-  collapsed into a paste placeholder) is read from that store or counts as
-  not readable; the declaration says which, per version.
+  A draft the screen shows only in part (taller than the input region,
+  collapsed into a paste placeholder, or of more than one row: a row break
+  may be the agent's wrapping of a long line and not a newline the person
+  typed, so joining the rows could restore a changed draft) is read from
+  that store or counts as not readable; the declaration says which, per
+  version. A draft of any height never blocks the checkpoint: the idle
+  prompt is recognized by the composer's own edges (the rules around Claude
+  Code's and agy's, grok's box, opencode's `╹▀` edge), so the rows of a
+  multi-line draft are not mistaken for a dialog. codex draws its composer
+  with no edge and its footer is indented like a draft's rows, so a codex
+  draft whose extra rows and footer together exceed four rows reads as
+  unknown and blocks, and the capture reads only the first row of a shorter
+  one (an open item, LU-M5).
 - **Restore.** After the resume is confirmed and before the runner sends
   `RunnerReplaced` (so before viewers flush the keystrokes they buffered,
   step 6 of § Stop and resume), the runner types the draft back into the

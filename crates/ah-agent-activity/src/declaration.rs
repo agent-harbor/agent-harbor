@@ -69,7 +69,7 @@ pub const DECLARATIONS: &[LiveUpgradeDeclaration] = &[
         agent: "claude-code",
         resume_argv: "claude --resume {id}",
         idle_prompt: "❯ ",
-        prompt_frame: PromptFrame::Bare,
+        prompt_frame: PromptFrame::Ruled,
         turn_end_report: Some("Stop hook"),
         sub_agent_report: Some(
             "PreToolUse on the Agent tool opens a sub-agent, keyed by its tool_use_id; SubagentStop closes it, keyed through the parent transcript's toolUseResult.agentId",
