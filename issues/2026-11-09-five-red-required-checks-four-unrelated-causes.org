@@ -121,6 +121,25 @@
   wrong. Found here by running the gate's own contract before pushing rather
   than after.
 
+  =docs/working-with-forked-cargo-packages.md= was stale for the same reason and
+  is updated with it: its step 7 told the next contributor to add a bare hash to
+  =gitDepHashes=, which is now the derived set and not the one to edit. It also
+  gains the clone-and-=nix hash path= method, since =nix-prefetch-git= is not on
+  the dev shell's PATH and ran for nine minutes here without producing
+  anything, and the instruction to check the method against a hash you already
+  have before trusting its answer.
+
+** One flat map is left, and it is out of this change's reach
+
+  =nix/ai-coding-agents-musl.nix= pins seven =outputHashes= against
+  =${codexSrc}/Cargo.lock=, with no revisions beside them. The hazard is the
+  same in kind -- move the =codexSrc= pin, leave a hash, and a cached
+  fixed-output path builds the previous source -- but the lock lives inside a
+  fetched source rather than in this repository, so the comparison the guard
+  makes is not available from the same text, and nothing in this campaign's red
+  checks touches it. Recorded rather than fixed, deliberately: the guard here
+  covers the workspace lock, which is where the failure happened.
+
 * Fourteen failures, one product timeout
 
   The x86_64-linux shard failed 14 =ah-cli= cases, every one of them between
