@@ -51,34 +51,18 @@ struct Launch {
     child_starts: usize,
 }
 
-/// The `llm-api-proxy` binary of this build, built if it is not there yet.
+/// The `llm-api-proxy` binary under test, built for this run.
 ///
 /// The binary is the code under test, yet `cargo nextest run` of this crate
-/// does not rebuild it: this crate depends on `llm-api-proxy` as a library.
-/// The workspace test build (`just build-rust-test-binaries`) builds it with
-/// every other test binary. A focused run must build it first
-/// (`cargo build -p llm-api-proxy --bin llm-api-proxy`), or it judges whatever
-/// binary an earlier build left. Building it here unconditionally is not an
-/// option: `-p llm-api-proxy` alone resolves other features than the
-/// workspace build, so it recompiles most of the dependency graph and the
-/// test outlives its timeout. This follows the crate's other launcher tests
-/// (`connect_redirect_mitm.rs`).
+/// would not rebuild it: this crate depends on `llm-api-proxy` only as a
+/// library. The nextest setup script
+/// (`scripts/build-workspace-binaries-for-tests.sh`, declared for this test
+/// binary in `.config/nextest.toml`) builds it before the tests start, with
+/// the workspace test build's feature set and outside the per-test timeout,
+/// and exports its path; without that path this fails rather than judge
+/// whatever binary an earlier build left.
 fn llm_api_proxy_path() -> PathBuf {
-    let exe = std::env::current_exe().expect("current test executable");
-    let profile_dir = exe
-        .parent()
-        .and_then(Path::parent)
-        .expect("the test executable is in <profile>/deps");
-    let path = profile_dir.join("llm-api-proxy");
-    if !path.is_file() {
-        let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-        let status = std::process::Command::new(cargo)
-            .args(["build", "-p", "llm-api-proxy", "--bin", "llm-api-proxy"])
-            .status()
-            .expect("invoke cargo build for llm-api-proxy");
-        assert!(status.success(), "failed to build llm-api-proxy");
-    }
-    path
+    ah_test_paths::require_workspace_binary("llm-api-proxy")
 }
 
 /// Fail unless this test process runs without a command-trace shim. Run from

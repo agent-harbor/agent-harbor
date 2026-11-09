@@ -43,11 +43,10 @@ mod private_sshd;
 use private_sshd::{OPENSSH_BINARIES, PrivateSshd};
 
 /// The shim to test: `AH_CMDTRACE_SHIM`, as the nextest setup script and
-/// the shim crate's own tests name it, or the one in the target directory.
+/// the shim crate's own tests name it, or the one in the target directory
+/// (`find_shim_path` prefers the variable).
 fn shim_under_test() -> PathBuf {
-    std::env::var_os("AH_CMDTRACE_SHIM")
-        .map(PathBuf::from)
-        .unwrap_or_else(ah_command_trace_e2e_tests::find_shim_path)
+    ah_command_trace_e2e_tests::find_shim_path()
 }
 
 /// Run `program args` with the shim preloaded and a recorder listening;
