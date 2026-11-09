@@ -21,7 +21,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ah_agent_activity::{
-    LabSession, PrivateTmux, PromptFrame, QuitSteps, RequestLog, ScreenObservation,
+    LabSession, PrivateTmux, PromptFrame, QuitSteps, RequestLog, ScreenObservation, TurnEndMarker,
     run_screen_checks,
 };
 
@@ -62,6 +62,7 @@ while :; do
   case "$line" in
   "probe turn one")
     ask "$line"
+    echo "agent turn-boundary started" >> "$TURN_MARKER"
     if [ "$MODE" = "dialog" ]; then
       # The reply is on the screen, but a dialog has replaced the prompt.
       echo "Lab reply."
@@ -69,6 +70,7 @@ while :; do
       sleep 600
     fi
     echo "Lab reply." | tee -a "$state"
+    [ "$MODE" = "nohook" ] || echo "agent turn-boundary ended" >> "$TURN_MARKER"
     ;;
   "probe turn two")
     ask "$line"
@@ -102,6 +104,10 @@ fn request_log(fixture: &Fixture) -> PathBuf {
     fixture.dir.path().join("requests.log")
 }
 
+fn marker(fixture: &Fixture) -> PathBuf {
+    fixture.dir.path().join("turn-end.marker")
+}
+
 fn session(fixture: &Fixture, mode: &str) -> LabSession {
     LabSession {
         launch: vec![fixture.agent.display().to_string()],
@@ -124,6 +130,10 @@ fn session(fixture: &Fixture, mode: &str) -> LabSession {
         quit: QuitSteps::Text("/exit".into()),
         reply: "Lab reply.".to_string(),
         request_log: Some(RequestLog::new(request_log(fixture))),
+        turn_end: Some(TurnEndMarker {
+            path: marker(fixture),
+            expect: "turn-boundary ended".to_string(),
+        }),
         ready_timeout: Duration::from_secs(10),
     }
 }
@@ -139,6 +149,7 @@ fn a_healthy_agent_passes_every_screen_check() {
             quit_exits: true,
             resume_shows_reply: true,
             resume_history_sent: Some(true),
+            turn_end_fired: Some(true),
         }
     );
     // The resume was made with the id the first run printed, and only once.
@@ -382,4 +393,49 @@ fn a_session_with_no_request_log_leaves_the_history_check_unmade() {
     let observed = run_screen_checks(&session).expect("tmux runs");
     assert!(observed.resume_shows_reply);
     assert_eq!(observed.resume_history_sent, None);
+}
+
+/// The agent's own turn-end signal is what the marker records: an agent whose
+/// hook does not fire fails that check, and nothing else.
+#[test]
+fn an_agent_whose_turn_end_hook_does_not_fire_fails_that_check_only() {
+    let fixture = fixture();
+    let session = LabSession {
+        ready_timeout: Duration::from_secs(3),
+        ..session(&fixture, "nohook")
+    };
+    let observed = run_screen_checks(&session).expect("tmux runs");
+    assert!(observed.turn_ends_at_idle && observed.quit_exits && observed.resume_shows_reply);
+    assert_eq!(observed.turn_end_fired, Some(false));
+}
+
+#[test]
+fn a_session_with_no_turn_end_marker_leaves_that_check_unmade() {
+    let fixture = fixture();
+    let session = LabSession {
+        turn_end: None,
+        ..session(&fixture, "ok")
+    };
+    let observed = run_screen_checks(&session).expect("tmux runs");
+    assert_eq!(observed.turn_end_fired, None);
+}
+
+/// Only a line with what the agent's signal says counts: a line from another
+/// edge (a start) is not the turn's end.
+#[test]
+fn a_marker_with_only_other_lines_is_not_a_turn_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = TurnEndMarker {
+        path: dir.path().join("marker"),
+        expect: "turn-boundary ended".to_string(),
+    };
+    assert!(!marker.fired(), "no file yet");
+    std::fs::write(&marker.path, "agent turn-boundary started\n").unwrap();
+    assert!(!marker.fired());
+    std::fs::write(
+        &marker.path,
+        "agent turn-boundary started\nagent turn-boundary ended\n",
+    )
+    .unwrap();
+    assert!(marker.fired());
 }

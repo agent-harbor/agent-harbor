@@ -875,6 +875,7 @@ dependencies = [
 name = "ah-agent-activity"
 version = "0.6.17"
 dependencies = [
+ "ah-agents",
  "ah-credentials",
  "ah-scenario-format",
  "libc",
@@ -882,6 +883,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "toml 0.8.2",
 ]
 
 [[package]]

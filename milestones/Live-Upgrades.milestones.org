@@ -625,9 +625,18 @@
           pass in the lab on 2026-11-09 with the two-step scenario; an agent that
           resumes with a summary or a server-side thread id and not the turn's
           text would fail it).
-        - [ ] The hook and relay checks (=turn_end_report=,
-          =tool_is_relay_child=), and the =ScenarioDriver= impl that joins them
-          to the screen and mock checks. Until then a version outside
+        - [X] The turn-end hooks (lu-m5e): =prepare_agent_lab= wires the hooks
+          Agent Harbor installs (=install_turn_hooks=, Claude Code's
+          =snapshot_hook_settings=) and codex's =notify= to a script that writes
+          a marker; =run_screen_checks= reads it after the first turn
+          (=ScreenObservation::turn_end_fired=). Measured in the lab for Claude
+          Code, codex, grok and opencode
+          (=specs/evidence/live-upgrades-lu-m5/turn-end-hooks.md=); agy loads its
+          hooks and runs none against the mock, so it has no turn-end check.
+          grok's config moved to =~/.grok= (=GROK_HOME= hides its hooks) with its
+          workspace trusted in advance.
+        - [ ] The relay check (=tool_is_relay_child=), and the =ScenarioDriver=
+          impl that joins the checks. Until then a version outside
           =tested_versions= reports =probe unavailable=.
 
 *** Verification
@@ -733,6 +742,59 @@
       =resume=, grok =--resume=, opencode =-s=, agy =--conversation=), which the
       driver reads; agy needs =C-c= twice; the mock's =LAB_REPLY_MS= delay does
       not hold a turn open (a =tail -f /dev/null= tool call does).
+
+*** Update (2026-11-09, fleet session lu-m5e, launched by agent-upgrades)
+    - Landed on =agents=: b09a66d6fb1 (codex drafts: =DraftSource::EmptyOnly=,
+      =read_draft=, an empty-first-row hole closed for codex and composers
+      between rules; evidence =codex-draft-store.md=; spec § Safe checkpoint
+      "Capture" amended), 14d4acfb098 (the mock check on resumed history), and
+      the turn-end hooks commit after it. Each part had a separate adversarial
+      review; the real findings are fixed with a test, each seen to fail with
+      the fix reverted.
+    - codex's draft: no store (memory only), so every non-empty codex draft is
+      reported unreadable. Ctrl-C writes the whole draft to =history.jsonl=
+      (a keystroke, not a store): an option for the manager, not used.
+    - Spec amendment (Live-Upgrades.md § Safe checkpoint, "Capture"): codex's
+      draft is not readable, an empty composer means nothing but the footer
+      follows its input row, the placeholder is matched whole.
+    - Not done, in order:
+      1. =tool_is_relay_child=. Lab findings: the shim rewrites only
+         shell-command spawns (=interposes_on=) and needs
+         =LD_PRELOAD=libah_command_trace_shim.so=, =AH_COMMAND_RELAY= and
+         =AH_ANTI_HALT_TAKEOVER= (a bound =TakeoverServer= socket, not tried).
+         codex runs its tools in the app-server daemon, which started
+         =tail -f /dev/null= directly (no relay) in the lab with those
+         variables set and no server; Claude Code's auto-mode classifier blocks
+         the tool call against the mock (its =settings.json= needs a Bash allow
+         rule and =permissions.defaultMode=). What is missing is a supervisor
+         (the =ah= recorder, as in the 2026-11-04 =ah claude= run) or a
+         =TakeoverServer= in the driver. The check itself is simple: a process
+         whose argv =is_relay_argv= under the agent's pid.
+      2. The =ScenarioDriver= impl joining the screen checks
+         (=LabScreenDriver::screen_checks=: idle, quit, resume, history sent,
+         turn end) with the relay check. Mapping decisions the review left:
+         =turn_end_fired= =None= (agy: hooks not exercisable here) must become
+         =ProbeUnavailable{TurnEndReport}=, not =false= and not skipped, while
+         agy's declaration still says =Stop hook=; a declared check with no
+         observation here (=sub_agent_report=, =background_command=,
+         =watcher_class= for Claude Code) is =ProbeUnavailable= too, because
+         =evaluate= fails a declared signal that was not observed; spec
+         § Versions no declaration covers "Unavailable" needs the per-check
+         wording (it speaks only of a host with no driver). The check must
+         also treat =turn_end_fired= as meaningful only when
+         =turn_ends_at_idle= holds.
+      3. =probe_exec.rs= =ScenarioObservation= has bool fields where the screen
+         observation has options: join through =ProbeUnavailable=.
+    - Lab notes: the five real agents pass =probe_lab_agents.rs= (run with
+      =AH_PROBE_LAB_MOCK= = the =llm-api-proxy= of a built =agent-harbor-cli=
+      and =AH_PROBE_LAB_AGENT_DIR=~/.nix-profile/bin=, through =just
+      test-rust-package-focused ah-agent-activity --run-ignored all <name>=);
+      the anti-halting shim may background a lab run as a "deadlock" while it
+      is only waiting; =repro exec= fails here (a =claude-code= interface
+      mismatch in =reprobuild-llm-agent-packages=), the commit hooks and
+      =just= work; the first commit is refused when rustfmt changes a file, so
+      restage; clippy may fail once on a =skia-bindings= download (504), retry;
+      grok keeps its config in =~/.grok= now (=GROK_HOME= hides its hooks).
 
 *** Hand-off (written 2026-11-08 by lu-cursor-m4, at its context limit)
     - Landed: 9997bd9096 (on =agents= through 7995b2aaed). The process-tree

@@ -2208,8 +2208,10 @@ fn user_status_line(
 /// boundaries (`Stop`, `UserPromptSubmit`; recorder notifications only), and
 /// `snapshot_cmd` after every file-changing tool call — present only when
 /// continuous snapshots are on. `|| true` keeps a failed hook from failing the
-/// turn or the tool call.
-fn snapshot_hook_settings(
+/// turn or the tool call. Public so that the live-upgrade version probe
+/// (`ah-agent-activity`) wires the very hooks a launch installs to its own
+/// marker script.
+pub fn snapshot_hook_settings(
     activity_cmd: Option<&str>,
     snapshot_cmd: Option<&str>,
 ) -> serde_json::Value {

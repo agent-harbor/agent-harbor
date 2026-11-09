@@ -13,8 +13,10 @@
 //!   both the first turn's prompt and the next one typed (the history was sent
 //!   to the model, not only drawn).
 //!
-//! The hook and relay checks (the turn-end report, the tool as a relay child)
-//! are the scenario driver's other half.
+//! - with a turn-end marker, the agent's own turn-end signal (its hook) fired.
+//!
+//! The relay check (the tool as a relay child) is the scenario driver's other
+//! half.
 
 use std::io;
 use std::path::PathBuf;
@@ -49,6 +51,25 @@ const SETTLE: Duration = Duration::from_millis(1000);
 /// in a tip) is not one.
 const MIN_ID_LEN: usize = 8;
 
+/// The file a turn-end hook writes to, and what its line says when the agent's
+/// own turn-end signal fired (the hook is wired by `prepare_agent_lab`).
+#[derive(Clone, Debug)]
+pub struct TurnEndMarker {
+    pub path: PathBuf,
+    /// Text a line of the file holds when the turn ended: another edge's line
+    /// (a turn start) or another turn's (codex also notifies for its own title
+    /// request) does not hold it.
+    pub expect: String,
+}
+
+impl TurnEndMarker {
+    /// Whether the marker has a line that says the turn ended.
+    pub fn fired(&self) -> bool {
+        std::fs::read_to_string(&self.path)
+            .is_ok_and(|text| text.lines().any(|line| line.contains(&self.expect)))
+    }
+}
+
 /// What ends the agent at its idle prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuitSteps {
@@ -81,6 +102,8 @@ pub struct LabSession {
     pub reply: String,
     /// The mock's request log. `None` leaves the history check unmade.
     pub request_log: Option<RequestLog>,
+    /// The turn-end hook's marker. `None` leaves that check unmade.
+    pub turn_end: Option<TurnEndMarker>,
     /// How long each wait for the screen (a first draw, a quit) may take.
     pub ready_timeout: Duration,
 }
@@ -101,6 +124,9 @@ pub struct ScreenObservation {
     /// no request log, or the resume did not show the first reply, so no second
     /// prompt was typed.
     pub resume_history_sent: Option<bool>,
+    /// The agent's own turn-end signal fired for the first turn. `None` when the
+    /// session has no marker (the agent's hook cannot be exercised on this lab).
+    pub turn_end_fired: Option<bool>,
 }
 
 /// Runs the screen-only checks. An `Err` is a host that could not run the
@@ -111,6 +137,7 @@ pub fn run_screen_checks(session: &LabSession) -> io::Result<ScreenObservation> 
         quit_exits: false,
         resume_shows_reply: false,
         resume_history_sent: None,
+        turn_end_fired: None,
     };
     let terminal = PrivateTmux::start(&session.cwd, &session.env, &session.launch)?;
     if !wait_for_screen(&terminal, session, |screen| is_idle(session, screen))? {
@@ -122,6 +149,16 @@ pub fn run_screen_checks(session: &LabSession) -> io::Result<ScreenObservation> 
     observed.turn_ends_at_idle = wait_for_screen(&terminal, session, |screen| {
         screen.contains(&session.reply) && is_idle(session, screen)
     })?;
+    // The hook is a separate signal from the screen: it is read whether or not
+    // the screen reached the idle prompt, and waited for only when it did (a
+    // turn that never ended has no end to report).
+    if let Some(marker) = &session.turn_end {
+        observed.turn_end_fired = Some(if observed.turn_ends_at_idle {
+            wait_until(session.ready_timeout, || Ok(marker.fired()))?
+        } else {
+            marker.fired()
+        });
+    }
     if !observed.turn_ends_at_idle {
         return Ok(observed);
     }
