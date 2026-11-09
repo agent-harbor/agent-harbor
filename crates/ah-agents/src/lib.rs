@@ -208,6 +208,9 @@ pub mod binary_resolver;
 // What a running session's agent runs, for pending-upgrade detection
 // (`specs/Live-Upgrades.md` § Detecting a pending upgrade).
 pub mod agent_record;
+// The file a runner leaves for its replacement (`specs/Live-Upgrades.md` §
+// Stop and resume).
+pub mod runner_handoff;
 pub mod snapshot;
 
 // Output matchers for terminal line mapping

@@ -934,6 +934,21 @@
       (workspace, sandbox, mounts, account), initial-prompt stripping, the
       socket and =.ahr= hand-over by generation, =version_transition= events
       and epochs, and automatic rollback (OD-11).
+      - [X] Slice 1 (2026-11-09): the hand-off file
+        (=ah_agents::runner_handoff::Handoff=: 0600, no link followed, bounded,
+        checked against the predecessor's manifest — final, or its process
+        gone) and =ah agent record --adopt <file>= (=ah_tui::runner_adopt=):
+        the new runner starts in the adopted workspace with the hand-off's
+        environment (not the old agent-file claim, which it makes again), binds
+        the released session socket, appends to the =.ahr= as the next
+        generation, and writes =runners/{id}.{generation}.json= with
+        =runner_generation=, =state= and =adopted=. One runner takes a
+        generation (an exclusive =.claim= file, and a served session socket is
+        refused); the hand-off's paths must be absolute and match the
+        predecessor's manifest. Not yet: who writes the hand-off
+        file and the final manifest (slice 2), the old runner's exit leaving the
+        agent file alone, the frame sequence continuing
+        (=last_emitted_frame_seq= is read, nothing emits one yet, slice 3).
     - [ ] From LU-M4: viewers wait while the session reports
       =RunnerReplacing= before they upgrade (=viewer_and_agent_upgrade_at_once=),
       and the agent rollback starts the older agent outside the newer
@@ -963,6 +978,26 @@
       =upgrade_with_two_viewers=; =viewer_and_agent_upgrade_at_once=;
       =draft_survives_the_restart_<agent>=;
       =upgrade_waits_for_background_up_to_the_bound=.
+    - test_name: the_new_runner_adopts_the_workspace_socket_and_recording
+      file: crates/ah-cli/tests/runner_adopt_m6.rs
+      description: A real ah agent record --adopt starts in the hand-off's workspace with its environment, serves the released session socket, appends to the .ahr after the old generation's output, writes its generation manifest and removes it on exit.
+      status: passing (failed with the recording created instead of appended, 2026-11-09)
+    - test_name: a_runner_that_still_writes_is_not_replaced
+      file: crates/ah-cli/tests/runner_adopt_m6.rs
+      description: With the predecessor alive and no final manifest the adopting runner exits non-zero naming it, starts nothing and writes no manifest.
+      status: passing (2026-11-09)
+    - test_name: a_hand_off_for_the_wrong_generation_or_readable_by_others_is_refused
+      file: crates/ah-cli/tests/runner_adopt_m6.rs
+      description: A hand-off that is not the next generation, or is readable by other users, is refused and nothing starts.
+      status: passing (2026-11-09)
+    - test_name: a_second_adopter_of_the_same_generation_is_refused_and_disturbs_nothing
+      file: crates/ah-cli/tests/runner_adopt_m6.rs
+      description: A second runner started from the same hand-off while the first lives is refused (generation claim, served socket), runs no agent, and leaves the first runner's manifest and exit untouched.
+      status: passing (failed with the claim and the served-socket refusal removed, 2026-11-09)
+    - test_name: what_the_hand_off_names_must_be_what_the_predecessor_served
+      file: crates/ah-agents/src/runner_handoff.rs
+      description: Relative paths, a bad variable name, another session's or socket's manifest, pid 0, a non-socket at the socket path and a linked recording are refused.
+      status: passing (2026-11-09)
     - test_name: an_agent_launch_claims_its_runners_record
       file: crates/ah-cli/tests/agent_record_launch.rs
       description: A real ah agent start with a stand-in claude writes its runner's empty agent-file claim with the executable its own resolution chose; a second launch leaves the record.

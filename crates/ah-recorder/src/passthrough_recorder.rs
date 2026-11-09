@@ -273,6 +273,10 @@ pub struct PassthroughRecorderConfig {
     /// Output file path for .ahr recording (optional)
     pub out_file: Option<PathBuf>,
 
+    /// Append to `out_file` instead of creating it: this recorder continues
+    /// a session another runner recorded.
+    pub append_recording: bool,
+
     /// Brotli compression quality (0-11)
     pub brotli_q: u32,
 
@@ -440,6 +444,7 @@ impl Default for PassthroughRecorderConfig {
             pty_cols: 120,
             pty_rows: 40,
             out_file: None,
+            append_recording: false,
             brotli_q: 4,
             session_socket_max_frames: 1_024,
             session_socket_max_bytes: 4 * 1024 * 1024, // 4 MiB
@@ -1687,7 +1692,10 @@ impl PassthroughRecorder {
         // Create AHR writer (only if output file is specified)
         let writer = if let Some(ref path) = config.out_file {
             let writer_config = WriterConfig::default().with_brotli_quality(config.brotli_q);
-            Some(AhrWriter::create(path, writer_config).context("Failed to create AHR writer")?)
+            Some(
+                AhrWriter::create_or_append(path, writer_config, config.append_recording)
+                    .context("Failed to open the AHR writer")?,
+            )
         } else {
             None
         };
@@ -2307,7 +2315,10 @@ impl PassthroughRecorder {
         // AHR writer (parity with run_spawned: the remote path writes the .ahr).
         let writer = if let Some(ref path) = config.out_file {
             let writer_config = WriterConfig::default().with_brotli_quality(config.brotli_q);
-            Some(AhrWriter::create(path, writer_config).context("Failed to create AHR writer")?)
+            Some(
+                AhrWriter::create_or_append(path, writer_config, config.append_recording)
+                    .context("Failed to open the AHR writer")?,
+            )
         } else {
             None
         };

@@ -6540,6 +6540,7 @@ fn external_pty_relay_recorder_config(
         pty_cols: cols,
         pty_rows: rows,
         out_file: None, // Don't record to .ahr file
+        append_recording: false,
         brotli_q: 4,
         session_socket_max_frames: 1024,
         session_socket_max_bytes: 4 * 1024 * 1024, // 4 MiB
