@@ -1416,6 +1416,18 @@ priority. Event sequence numbers continue across generations: the new runner
 starts at the old runner's last emitted frame sequence plus one, read from
 the final manifest.
 
+**Known behaviour: concurrent resumes of one conversation.** Because the
+resume goes through the inner launch with the agent's own resume option
+(step 4), the launch pins nothing and forks nothing, and the agent continues
+the native session **under its own id**. An operator who runs `ah claude --
+--resume <id>` by hand against the same conversation while a session is
+proxied therefore continues it under that id too, and the two resumes share
+one transcript. Agent Harbor neither prevents nor reconciles this: it cannot
+tell the operator's resume from its own, and forking the conversation would
+break the identity the proxy correlates the session by. A rollback restores
+the native session files copied at step 1, so it discards whatever the other
+resume appended after that copy.
+
 ### Failure and rollback
 
 Both upgrade policies authorize an automatic rollback ([OD-11](#od-11-automatic-rollback-of-a-version-transition)):
