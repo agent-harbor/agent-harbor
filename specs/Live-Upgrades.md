@@ -1114,6 +1114,23 @@ first ([OD-20](#od-20-upgrading-to-an-agent-version-no-declaration-covers)).
     runs for real, in a scratch home with the environment dropped and a
     timeout; a build that fails it fails the probe whether or not a driver
     exists.
+  - **Unavailable per check (amended in LU-M5, 2026-11-09, decided by the
+    manager).** A host with a driver can still be unable to exercise one
+    check for one agent: agy's hooks run none against the mock, so it has no
+    `turn_end_report` reading, and a declared signal that the scenario does
+    not exercise (`sub_agent_report`, `background_command`, `watcher_class`
+    for Claude Code) has no reading either. Such a check is
+    `ProbeUnavailable` **for that check**, and the driver gives the reason. It is
+    never `false` (the executable did not fail it) and never skipped (a
+    declared signal that nothing observed would otherwise pass). A version
+    whose required checks include an unavailable one is treated as
+    **untested**: the session stays on its version and shows the probe as
+    unavailable for that check, no live upgrade happens on it, and the answer
+    is not cached. A check that fails still names itself
+    first (`probe failed: <check>`), so one unavailable check does not hide
+    a failure of a later one. A `turn_end_report` reading counts only when
+    the turn reached the idle prompt; a hook that fires on a turn that
+    never ended is not a reading.
 - **Recoveries**, which must start some executable, use the current one only
   if it passed the probe, else the recorded one. If the current one failed
   and the recorded one was removed (§ When an old version may be
