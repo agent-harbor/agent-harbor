@@ -243,12 +243,12 @@ fn signal_group(pid: u32) {
 }
 
 /// A scratch home removed when dropped.
-struct ScratchHome(PathBuf);
+pub(crate) struct ScratchHome(PathBuf);
 
 impl ScratchHome {
     /// Creates the directory, owner-only, and fails if the name is taken, so a
     /// directory (or a link) someone else planted is never used.
-    fn create() -> io::Result<Self> {
+    pub(crate) fn create() -> io::Result<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -268,7 +268,7 @@ impl ScratchHome {
         Ok(Self(path))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }

@@ -297,15 +297,20 @@ unsafe fn remove_from_environ(name: &[u8]) {
 ///
 /// `entry` must be a NUL-terminated string.
 unsafe fn entry_is_for(entry: *const libc::c_char, name: &[u8]) -> bool {
+    // `c_char` is `i8` on x86_64 and Apple targets but `u8` on Linux aarch64,
+    // so the bytes are read through a `u8` view of the pointer rather than
+    // cast one by one: a per-byte `as u8` is needed where `c_char` is signed
+    // and is an `unnecessary_cast` lint error where it is not.
+    let entry = entry.cast::<u8>();
     // SAFETY: each byte read is at or before `entry`'s NUL: the loop stops at
     // the first byte that differs from `name`, and `name` holds no NUL.
     unsafe {
         for (offset, expected) in name.iter().enumerate() {
-            if *entry.add(offset) as u8 != *expected {
+            if *entry.add(offset) != *expected {
                 return false;
             }
         }
-        *entry.add(name.len()) as u8 == b'='
+        *entry.add(name.len()) == b'='
     }
 }
 

@@ -41,7 +41,17 @@ mod declaration;
 mod discrepancy;
 mod draft;
 mod probe;
+#[cfg(unix)]
+mod probe_agents;
+#[cfg(unix)]
+mod probe_driver;
 mod probe_exec;
+#[cfg(unix)]
+mod probe_mock;
+#[cfg(unix)]
+mod probe_screen;
+#[cfg(unix)]
+mod probe_tmux;
 mod process_tree;
 mod record;
 mod screen;
@@ -70,10 +80,20 @@ pub use draft::{DraftStore, bracketed_paste, read_screen_draft};
 pub use probe::{
     ProbeCache, ProbeCheck, ProbeObservation, ProbeOutcome, ProbeRunner, ProbeUnavailable, evaluate,
 };
+#[cfg(unix)]
+pub use probe_agents::{LAB_REPLY, PreparedLab, prepare_agent_lab};
+#[cfg(unix)]
+pub use probe_driver::LabScreenDriver;
 pub use probe_exec::{
     ExecutableIdentity, ExecutableProbeRunner, ProbeStore, ScenarioDriver, ScenarioObservation,
     VersionError, run_version,
 };
+#[cfg(unix)]
+pub use probe_mock::{ScenarioMock, free_port};
+#[cfg(unix)]
+pub use probe_screen::{LabSession, QuitSteps, ScreenObservation, run_screen_checks};
+#[cfg(unix)]
+pub use probe_tmux::PrivateTmux;
 #[cfg(target_os = "linux")]
 pub use process_tree::list_descendants;
 pub use process_tree::{

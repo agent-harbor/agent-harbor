@@ -27,6 +27,22 @@
 //! events for each process as with one copy: a process with two copies is
 //! reported once, not once per copy.
 //!
+//! A further case inserts one copy and has the helper `dlopen` the second file
+//! before it spawns anything: a copy loaded after the process started, which
+//! the load-time election cannot see among the images dyld loaded with the
+//! process. It used to consider itself the active copy beside the one already
+//! active, and the shell's spawn overflowed the stack as with two inserted
+//! copies before the guard.
+//!
+//! The last case stands in for a copy built before copies kept their role in
+//! a `__DATA,__stk_copy_role` section: a small C library, compiled here,
+//! with the shim's install name, the propagation registry and an
+//! `__interpose` tuple for `posix_spawn` that forwards the call, and no role
+//! section. The election cannot read or claim its role, so it is elected by
+//! load order as before: the shim inserted after it is active and reports
+//! each process as one copy does; the shim inserted before it is inactive
+//! and the calls dyld sends to the older copy pass it by.
+//!
 //! Nothing is mocked: the shim, dyld, the processes and the recorder (the
 //! in-tree `ah-command-trace-server` behind its `TestServer`, which records
 //! every request it serves) are real.
@@ -42,8 +58,13 @@ use std::time::{Duration, Instant};
 use ah_command_trace_proto::Request;
 use ah_command_trace_server::test_utils::TestServer;
 
-/// Selects the helper: `parent` (spawns the two children) or `child`.
+/// Selects the helper: `parent` (spawns the two children), `dlopen-parent`
+/// (loads [`DLOPEN_COPY_ENV`]'s file first, then does what `parent` does) or
+/// `child`.
 const HELPER_ENV: &str = "AH_TEST_STACKED_SHIM_COPIES_HELPER";
+
+/// The second copy of the shim that the `dlopen-parent` helper loads.
+const DLOPEN_COPY_ENV: &str = "AH_TEST_STACKED_SHIM_COPIES_DLOPEN";
 
 /// The argument the parent gives the child, by which its events are told
 /// apart from the parent's (both run this binary).
@@ -53,6 +74,7 @@ const CHILD_ARG: &str = "stacked-shim-copies-child";
 /// for the shim's doing.
 const EXIT_SPAWN_FAILED: i32 = 91;
 const EXIT_CHILD_FAILED: i32 = 92;
+const EXIT_DLOPEN_FAILED: i32 = 93;
 
 /// The bound on one case: well under a second when healthy.
 const CASE_LIMIT: Duration = Duration::from_secs(30);
@@ -69,6 +91,7 @@ fn stacked_shim_copies_helper() {
     };
     let code = match mode.to_str() {
         Some("parent") => helper::parent(),
+        Some("dlopen-parent") => helper::dlopen_copy().unwrap_or_else(helper::parent),
         Some("child") => 0,
         _ => EXIT_SPAWN_FAILED,
     };
@@ -112,6 +135,20 @@ mod helper {
             return EXIT_CHILD_FAILED;
         }
         libc::WEXITSTATUS(status)
+    }
+
+    /// Load the second copy of the shim named by [`DLOPEN_COPY_ENV`]; `Some`
+    /// exit code when that fails.
+    pub(super) fn dlopen_copy() -> Option<i32> {
+        let path = std::env::var_os(DLOPEN_COPY_ENV)?;
+        let Ok(path) = CString::new(std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()))
+        else {
+            return Some(EXIT_DLOPEN_FAILED);
+        };
+        // SAFETY: a NUL-terminated path; the handle is kept open for the
+        // rest of the process, as a library a program loads would be.
+        let handle = unsafe { libc::dlopen(path.as_ptr(), libc::RTLD_NOW) };
+        handle.is_null().then_some(EXIT_DLOPEN_FAILED)
     }
 
     /// Spawn a SIP-protected shell (the image the spawn hook probes) and
@@ -163,8 +200,9 @@ struct Run {
 }
 
 /// Run the parent helper with `DYLD_INSERT_LIBRARIES=<inserted joined by :>`
-/// and a live recorder.
-fn run_case(inserted: &[&Path]) -> Run {
+/// and a live recorder; with `loaded_later`, the helper loads that file with
+/// `dlopen` first.
+fn run_case(inserted: &[&Path], loaded_later: Option<&Path>) -> Run {
     let dir = tempfile::Builder::new().prefix("shimcopies").tempdir().expect("temp dir");
     let socket = dir.path().join("rec.sock");
     let home = dir.path().join("home");
@@ -188,9 +226,13 @@ fn run_case(inserted: &[&Path]) -> Run {
         .join(":");
     let stderr_path = dir.path().join("stderr");
     let exe = std::env::current_exe().expect("this test binary");
-    let mut child = Command::new(&exe)
-        .env_clear()
-        .env(HELPER_ENV, "parent")
+    let mut helper = Command::new(&exe);
+    helper.env_clear();
+    match loaded_later {
+        Some(copy) => helper.env(HELPER_ENV, "dlopen-parent").env(DLOPEN_COPY_ENV, copy),
+        None => helper.env(HELPER_ENV, "parent"),
+    };
+    let mut child = helper
         .env("AH_CMDTRACE_SOCKET", &socket)
         .env("AH_CMDTRACE_LOG", "0")
         .env("DYLD_INSERT_LIBRARIES", &insert)
@@ -210,7 +252,10 @@ fn run_case(inserted: &[&Path]) -> Run {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("DYLD_INSERT_LIBRARIES={insert}: the helper did not finish in {CASE_LIMIT:?}");
+            panic!(
+                "DYLD_INSERT_LIBRARIES={insert}, dlopen {loaded_later:?}: the helper did not finish \
+                 in {CASE_LIMIT:?}"
+            );
         }
         std::thread::sleep(Duration::from_millis(10));
     };
@@ -284,7 +329,7 @@ fn two_copies_of_the_shim_run_a_process_and_report_it_once() {
     let copy = dir.path().join(shim.file_name().expect("the shim's file name"));
     std::fs::copy(&shim, &copy).expect("copy the shim");
 
-    let single = run_case(&[&shim]);
+    let single = run_case(&[&shim], None);
     assert_eq!(
         single.status,
         Some(0),
@@ -304,7 +349,7 @@ fn two_copies_of_the_shim_run_a_process_and_report_it_once() {
         [shim.as_path(), copy.as_path()],
         [copy.as_path(), shim.as_path()],
     ] {
-        let run = run_case(&order);
+        let run = run_case(&order, None);
         assert_eq!(
             run.status,
             Some(0),
@@ -323,4 +368,169 @@ fn two_copies_of_the_shim_run_a_process_and_report_it_once() {
             order[1].display(),
         );
     }
+}
+
+/// A second copy of the shim loaded with `dlopen` after the process started
+/// goes inactive beside the copy already active: the process runs a
+/// SIP-protected shell and a traced child, and each is reported as with one
+/// copy.
+///
+/// Fails before the late copy deferred to the active one: the helper is
+/// killed by a signal (`SIGSEGV`, the stack overflowed between the copies).
+///
+/// @spec specs/Command-Execution-Tracing.md
+#[test]
+fn a_copy_of_the_shim_loaded_later_with_dlopen_defers_to_the_active_one() {
+    let shim = shim();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let copy = dir.path().join(shim.file_name().expect("the shim's file name"));
+    std::fs::copy(&shim, &copy).expect("copy the shim");
+
+    let single = run_case(&[&shim], None);
+    assert_eq!(
+        single.status,
+        Some(0),
+        "one copy of the shim must run the helper, stderr: {}",
+        single.stderr
+    );
+    let run = run_case(&[&shim], Some(&copy));
+    assert_eq!(
+        run.status,
+        Some(0),
+        "the helper must run with {} inserted and {} loaded with dlopen (None: killed by a \
+         signal; 93: dlopen failed), stderr: {}",
+        shim.display(),
+        copy.display(),
+        run.stderr
+    );
+    assert_eq!(
+        run.counts,
+        single.counts,
+        "with {} inserted and {} loaded with dlopen each process must be reported as with one \
+         copy (per process and event: two copies, one copy)",
+        shim.display(),
+        copy.display(),
+    );
+}
+
+/// A stand-in for a copy of the shim built before the role section: the
+/// shim's install name (so the election takes it for a copy of the shim),
+/// the propagation registry every stackable-hooks build exports (with the
+/// layout of `PropagationRegistry`, since a shim inserted after it uses the
+/// first registry in the process), and a `posix_spawn` interposer that says
+/// once on stderr that it ran and forwards the call. It has no
+/// `__DATA,__stk_copy_role` section.
+const OLDER_COPY_SOURCE: &str = r#"
+#include <pthread.h>
+#include <spawn.h>
+#include <sys/types.h>
+#include <unistd.h>
+
+struct registry { pthread_mutex_t lock; void *head; };
+struct registry __STACKABLE_PROPAGATION_REGISTRY = { PTHREAD_MUTEX_INITIALIZER, 0 };
+
+static int announced;
+
+static int older_posix_spawn(pid_t *pid, const char *path, const void *actions,
+                             const void *attr, char *const argv[], char *const envp[]) {
+    if (!announced) {
+        static const char line[] = "older-copy-dispatched-posix_spawn\n";
+        announced = 1;
+        write(2, line, sizeof line - 1);
+    }
+    return posix_spawn(pid, path, actions, attr, argv, envp);
+}
+
+__attribute__((used, section("__DATA,__interpose")))
+static const struct { const void *replacement; const void *replacee; } interposers[] = {
+    { (const void *)older_posix_spawn, (const void *)posix_spawn },
+};
+"#;
+
+/// What the older copy writes on stderr when a `posix_spawn` reaches it.
+const OLDER_COPY_MARKER: &str = "older-copy-dispatched-posix_spawn";
+
+/// Compile [`OLDER_COPY_SOURCE`] into `dir` as a library with the file and
+/// install name of `shim`, and return its path.
+fn build_older_copy(dir: &Path, shim: &Path) -> PathBuf {
+    let name = shim.file_name().expect("the shim's file name");
+    let library = dir.join(name);
+    let source = dir.join("older_copy.c");
+    std::fs::write(&source, OLDER_COPY_SOURCE).expect("write the older copy's source");
+    let compile = Command::new("cc")
+        .args(["-dynamiclib", "-O1", "-install_name"])
+        .arg(&library)
+        .arg("-o")
+        .arg(&library)
+        .arg(&source)
+        .output()
+        .expect("run cc");
+    assert!(
+        compile.status.success(),
+        "cc failed to build the older copy ({}): {}",
+        compile.status,
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    library
+}
+
+/// A copy built before the role section is elected by load order, as before
+/// the section existed: inserted before the shim, the shim is active and
+/// each process is reported as with one copy; inserted after it, the shim is
+/// inactive, the calls reach the older copy and the shim reports nothing.
+///
+/// Fails if a copy without the section is read as running its hooks: the
+/// shim inserted after it then goes inactive and reports nothing.
+///
+/// @spec specs/Command-Execution-Tracing.md
+#[test]
+fn a_copy_built_before_the_role_section_is_elected_by_load_order() {
+    let shim = shim();
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let older = build_older_copy(dir.path(), &shim);
+
+    let single = run_case(&[&shim], None);
+    assert_eq!(
+        single.status,
+        Some(0),
+        "one copy of the shim must run the helper, stderr: {}",
+        single.stderr
+    );
+    assert!(
+        !single.counts.is_empty(),
+        "one copy must report the processes"
+    );
+
+    let shim_last = run_case(&[&older, &shim], None);
+    assert_eq!(
+        shim_last.status,
+        Some(0),
+        "the helper must run with the older copy inserted before the shim (None: killed by a \
+         signal), stderr: {}",
+        shim_last.stderr
+    );
+    assert_eq!(
+        shim_last.counts, single.counts,
+        "with the older copy inserted first the shim, loaded last, must be active and report \
+         each process as with one copy (per process and event: with the older copy, alone)"
+    );
+
+    let older_last = run_case(&[&shim, &older], None);
+    assert_eq!(
+        older_last.status,
+        Some(0),
+        "the helper must run with the older copy inserted after the shim, stderr: {}",
+        older_last.stderr
+    );
+    assert!(
+        older_last.stderr.contains(OLDER_COPY_MARKER),
+        "with the older copy inserted last the helper's spawns must reach it, or this case \
+         proves nothing, stderr: {}",
+        older_last.stderr
+    );
+    assert!(
+        older_last.counts.is_empty(),
+        "with the older copy inserted last the shim must be inactive and report nothing: {:?}",
+        older_last.counts
+    );
 }

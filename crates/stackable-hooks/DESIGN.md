@@ -148,7 +148,29 @@ So exactly one copy is active:
    and nothing below applies. Otherwise the last loaded one is `Active`
    (it is where every other image's calls arrive) and the others are
    `Inactive`. Another library built on stackable-hooks has a different
-   install name and keeps its hooks.
+   install name and keeps its hooks. Each copy keeps its role in a cell of
+   its own, one `AtomicU8` in a section of its own, `__DATA,__stk_copy_role`,
+   which another copy reads with `getsectiondata` on that copy's image (as
+   it reads the `__interpose` tuples): no symbol lookup, so stripping the
+   symbols does not hide it, and `#[used]` keeps it through dead stripping
+   and LTO. `__DATA` stays writable for the life of the process (dyld makes
+   `__DATA_CONST` read-only after binding, not `__DATA`), and every access
+   to the cell, by its own copy or another, is atomic, so the cell is shared
+   memory between images as a `static` atomic is between threads. The
+   section's name is its layout contract: a different layout takes a
+   different name. A copy that finds another copy already decided `Alone`
+   or `Active` is `Inactive` whatever the load order: that is a copy loaded
+   with `dlopen` after the process started. The copies loaded with the
+   process are all in dyld's image list before any of them decides, so
+   among them the rule is the load order alone; a copy loaded later finds
+   the active one already decided and defers to it, rather than making a
+   second active copy as the image list alone would. Whatever calls dyld
+   routes to the late copy reach the real function past the copies, as an
+   inactive copy's do (3), so the active copy's hooks run once per call and
+   their own libc calls never re-enter them. An image without the section
+   is a copy built before it: its role is unknown, so it is never read as
+   decided and never claimed (below); it is counted by load order alone, as
+   every copy was before the roles were shared.
 2. **Inactive copies pass calls through**: they register no hook nodes and no
    propagation node, and their dispatchers call the real function at once
    (resolved as in 3, cached in the copy itself). The active copy's own
@@ -162,19 +184,75 @@ So exactly one copy is active:
    replacement it is (`resolve_past_copies`). With one copy it scans as
    before.
 
-**Limitations:** a copy loaded later with `dlopen` is not counted (both it
-and the earlier copy then consider themselves the active one, and a hooked
-`posix_spawn` overflows the stack as it did before this guard); copies older
-than this guard do not take part (an older copy beside a current one still
-runs its hooks: loaded after the current one it is harmless, since the
-current one is then an inactive pass-through, but loaded before it the two
-still overflow the stack); and the role is per library, not per symbol, so a
-symbol hooked only by an inactive copy (a different build that hooks more)
-is not hooked. Both crashes were measured on macOS 26 with a C program
-spawning `/bin/zsh` (2026-11-08); neither arises from Agent Harbor's own
-launches, which never `dlopen` the shim and, by the launcher rule in
-`specs/Command-Execution-Tracing.md`, hand a child the shim its parent
-already runs.
+4. **A copy deciding while another is loaded** (`copy_election::elect`):
+   a role read from the image list and the other cells is stale the moment
+   it is read. A copy that looked before a second copy was listed (and so
+   would be `Alone`) and a second copy, loaded with `dlopen` on another
+   thread, that looks before the first has set its cell (and so would be
+   `Active`, the last loaded) both ran their hooks. The cells close that
+   window with compare-and-swap and no waiting:
+   - a cell is set exactly once, from undecided, and never changes again;
+   - a copy that would run its hooks beside others first **claims** every
+     copy loaded before it that is still undecided, setting that copy's
+     cell from undecided to `Inactive`; a claim that finds the cell already
+     `Alone` or `Active` means that copy decided first, and the claimer is
+     `Inactive`;
+   - a copy then sets its own cell from undecided to its decision; if a
+     later copy claimed it first, the claim is its role.
+
+   Of two copies that would both run their hooks, the later-loaded one
+   always sees the earlier one (it was listed before the later one's code
+   could run) and claims it, so both race on the earlier copy's one cell,
+   where exactly one compare-and-swap wins: either the earlier copy decided
+   first and the later yields, or the later claimed first and the earlier
+   adopts `Inactive`. The copy loaded last is claimed by no one, so after
+   every copy has decided exactly one runs its hooks. Copies loaded
+   together decide as before (the later copy claims only what the earlier
+   would have decided anyway). In the race itself the late copy can win;
+   the launch copy then passes calls through, and the hooks see only the
+   calls dyld routes to the late copy (dyld does not rebind the images
+   already loaded to a `dlopen`ed image's interposers), which loses tracing
+   for the rest but never crashes. The window is open only to a thread that
+   loads a copy before the launch copy has set its cell, which it does in
+   its constructor (or in a hooked call made before it): a thread started
+   by an earlier initializer. That is code of the process's own running
+   before `main`, which can make its system calls directly anyway, so the
+   trade-off gives a process no way out of tracing it lacks already
+   (`specs/Command-Execution-Tracing.md`, "Several copies of the shim").
+
+   No copy waits for another, deliberately. A "deciding" marker that other
+   copies honour would make a copy that meets it either wait or guess.
+   Waiting can deadlock: a copy loaded with `dlopen` runs its constructor
+   on the `dlopen`ing thread with dyld's loader lock held, while the copy it
+   would wait for may itself be blocked entering dyld (its election calls
+   `dladdr` and reads the image list, which take that lock). Guessing
+   either leaves two copies active or none. A claim instead settles the
+   other copy's role on the spot, and a copy that is claimed while it
+   decides adopts the claim when its own compare-and-swap fails. Two
+   threads of one copy deciding at once race the same way on its own cell,
+   and the loser adopts the winner's role. The unit tests in
+   `copy_election.rs` play these orderings, and a threaded case runs
+   four copies each deciding at once with the copies loaded up to it.
+
+**Limitations:** copies older than this guard do not take part (an older
+copy beside a current one still runs its hooks: loaded after the current one
+it is harmless, since the current one is then an inactive pass-through, but
+loaded before it the two still overflow the stack); a copy built before the
+role section (`__stk_copy_role`, including the builds that exported the
+role as the symbol `__STACKABLE_COPY_ROLE` instead) has no role a current
+copy can read or claim, so a current copy loaded beside it with `dlopen` is
+elected by load order and both run their hooks, as before; only code in the
+older copy could change either. The role is per library, not per symbol, so
+a symbol hooked only by an inactive copy (a different build that hooks
+more) is not hooked. The crash with an older copy loaded first was measured
+on macOS 26 with a C program spawning `/bin/zsh` (2026-11-08); it does not
+arise from Agent Harbor's own launches, which never `dlopen` the shim and,
+by the launcher rule in `specs/Command-Execution-Tracing.md`, hand a child
+the shim its parent already runs.
+`ah-command-trace-shim/tests/stacked_shim_copies_macos.rs` covers two
+inserted copies in either order, a copy loaded with `dlopen`, and a stand-in
+for a copy built before the role section (a C library with the shim's
+install name and no section), inserted before and after the shim.
 
 #### Linux (`ld_preload.rs`)
 

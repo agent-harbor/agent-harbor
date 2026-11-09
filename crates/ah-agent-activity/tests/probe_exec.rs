@@ -140,7 +140,8 @@ fn run_version_scrubs_the_environment() {
     let output = run_version(&agent, "9.9.9", Duration::from_secs(10)).unwrap();
     // `LD_PRELOAD` and its macOS counterpart are not the probe's: a host that
     // runs this under the command-trace shim has the shim add them to every
-    // process it sees spawned, whatever environment the spawner chose.
+    // process it sees spawned, whatever environment the spawner chose; so do its
+    // socket (`AH_CMDTRACE_SOCKET`) and spawn-mode (`POSIX_SPAWN_USEVFORK`) variables.
     let allowed = [
         "HOME",
         "LANG",
@@ -156,6 +157,8 @@ fn run_version_scrubs_the_environment() {
         "_",
         "LD_PRELOAD",
         "DYLD_INSERT_LIBRARIES",
+        "AH_CMDTRACE_SOCKET",
+        "POSIX_SPAWN_USEVFORK",
     ];
     let names = output.lines().next().unwrap_or_default();
     for name in names.split_whitespace() {

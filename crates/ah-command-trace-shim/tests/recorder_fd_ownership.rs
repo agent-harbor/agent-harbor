@@ -179,8 +179,15 @@ mod helper {
             {
                 return None;
             }
-            let bytes: Vec<u8> =
-                addr.sun_path.iter().take_while(|&&c| c != 0).map(|&c| c as u8).collect();
+            // `c_char` is `i8` on some targets and `u8` on others (Linux
+            // aarch64), where `c as u8` is an `unnecessary_cast` lint error;
+            // `to_ne_bytes` gives the byte on both.
+            let bytes: Vec<u8> = addr
+                .sun_path
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c.to_ne_bytes()[0])
+                .collect();
             Some(PathBuf::from(std::ffi::OsStr::from_bytes(&bytes)))
         }
     }

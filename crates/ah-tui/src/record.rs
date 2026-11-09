@@ -14534,7 +14534,20 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 }
                             }
                             Event::Resize(width, height) => {
-                                let _ = terminal.autoresize();
+                                // Clear and draw in full even at an unchanged
+                                // size: tmux may have changed the pane anyway
+                                // (`specs/ah-agent-record.md` §6).
+                                info!(width, height, "Outer terminal resized");
+                                if let Err(e) =
+                                    crate::terminal::redraw_in_full_after_resize(&mut **terminal)
+                                {
+                                    warn!(error = %e, "Failed to clear the terminal after a resize");
+                                    // The relay refused the clear: the next
+                                    // frame clears and draws in full instead.
+                                    if let Some(relay) = live_relay.as_mut() {
+                                        relay.frame_refused();
+                                    }
+                                }
                                 // The viewer now covers the resized terminal,
                                 // and the agent's PTY gets the area the viewer
                                 // gives it, as at the start: every column, and
@@ -14743,7 +14756,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             Event::Resize(_width, _height) => {
                                 if record_mode == RecordMode::Overlay {
                                     if let Some((_, _, terminal)) = &mut overlay_viewer {
-                                        let _ = terminal.autoresize();
+                                        let _ = crate::terminal::redraw_in_full_after_resize(
+                                            &mut **terminal,
+                                        );
+                                        // The cleared screen needs its frame.
+                                        needs_redraw = true;
                                     }
                                 }
                                 // In headless mode, tmux handles resize natively

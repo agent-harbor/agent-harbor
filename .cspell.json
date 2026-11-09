@@ -1170,6 +1170,7 @@
     "getpwuid",
     "getrandom",
     "getrusage",
+    "getsectiondata",
     "getsid",
     "getsize",
     "getsockopt",
