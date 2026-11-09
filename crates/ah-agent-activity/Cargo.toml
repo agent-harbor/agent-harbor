@@ -23,3 +23,6 @@ serde_json = { workspace = true }
 # The session-state scenario files and their Claude Code transcript renderer (NI-M1).
 ah-scenario-format = { workspace = true }
 tempfile = { workspace = true }
+# Ends the process group a probe started when it times out.
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

@@ -25,8 +25,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 use ah_agent_activity::{
-    ActivityTracker, ClaudeTaskLedger, ParkKind, SessionState, Signal, Ui, declaration_for,
-    parse_rfc3339_ms, session_state,
+    ActivityTracker, ClaudeTaskLedger, ParkKind, SessionState, Signal, Ui, parse_rfc3339_ms,
+    session_state,
 };
 use serde_json::Value;
 
@@ -131,9 +131,7 @@ fn session_lines(main: &Path) -> std::io::Result<Vec<(u64, bool, usize, Value)>>
 }
 
 fn replay(main: &Path, bound: bool) -> std::io::Result<Vec<StopOutcome>> {
-    let declaration = declaration_for("claude-code").expect("claude-code is declared");
-    let mut tracker =
-        ActivityTracker::new(ClaudeTaskLedger::observability(declaration.observability));
+    let mut tracker = ActivityTracker::new(ClaudeTaskLedger::observability());
     if !bound {
         tracker = tracker.with_background_bound(None);
     }

@@ -70,15 +70,24 @@ impl ClaudeTaskLedger {
     /// The classes the ledger observes. A runner that feeds the ledger every
     /// transcript line can read them as known; one that does not must keep
     /// them unobservable (OD-19 (c)).
-    pub fn observability(base: Observability) -> Observability {
-        Observability {
-            sub_agents: true,
-            background: true,
-            watchers: true,
-            schedules: true,
-            queued_input: true,
-            ..base
-        }
+    ///
+    /// It observes every class. The main agent's tool calls are among them:
+    /// each `tool_use` is a started execution until its `tool_result` (LU-M5),
+    /// so the runner does not need the command relays to observe them for
+    /// Claude Code.
+    pub fn observability() -> Observability {
+        Observability::all()
+    }
+
+    /// The signals of one raw transcript line, as a session-file watcher
+    /// reads it from the main or a sub-agent transcript: a sub-agent's lines
+    /// carry `isSidechain: true`. A line that is not JSON gives none.
+    pub fn raw_line_signals(&mut self, raw: &str, now_ms: u64) -> Vec<Signal> {
+        let Ok(line) = serde_json::from_str::<Value>(raw) else {
+            return Vec::new();
+        };
+        let sidechain = line.get("isSidechain").and_then(Value::as_bool).unwrap_or(false);
+        self.signals(&line, sidechain, now_ms)
     }
 
     /// The signals one transcript line gives. `sidechain` is true for a line

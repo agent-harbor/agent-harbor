@@ -156,6 +156,10 @@
       sections: FOBS-AREQ4; 3.1 Common rules; 8. Implementation
       summary: A log record is scrubbed at its writer with redact_secret_tokens (secrets recognised by their own shape) rather than redact_secrets, whose key/value patterns run to the end of a JSON record and corrupt it; error text stored or reported still passes redact_secrets.
       approval: pending operator review (amendment found during implementation, reported 2026-11-06)
+    - spec: specs/Fleet-Observability.md
+      sections: 3.2 Daemon (upstream_server_offline)
+      summary: upstream_server_offline is folded into upstream_server_reconnect_failed, whose first WARN of a streak already logs that transition with the same fields; a second WARN for one transition would repeat it.
+      approval: pending operator review (amendment found during implementation, reported 2026-11-07)
 
 *** Verification
     - test_name: test_fobs_m2_every_planned_event_is_logged_once_at_its_level

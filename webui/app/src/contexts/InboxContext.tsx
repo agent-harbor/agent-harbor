@@ -95,11 +95,14 @@ const PLACE_KEY = 'ah.inbox.place';
 
 interface SavedPlace {
   place: NavigatorPlace;
-  /** The item Prev / Next opened, so the page shows its position. */
-  navigated: string;
+  /**
+   * The item Prev / Next opened, so the page shows its position; `null` when
+   * the item on screen was reached another way (the browser's Back, a link).
+   */
+  navigated: string | null;
 }
 
-function savePlace(navigator: InboxNavigator, navigated: string): void {
+function savePlace(navigator: InboxNavigator, navigated: string | null): void {
   try {
     const saved: SavedPlace = { place: navigator.place(), navigated };
     window.sessionStorage.setItem(PLACE_KEY, JSON.stringify(saved));
@@ -117,7 +120,7 @@ function takePlace(): SavedPlace | null {
     const saved = JSON.parse(raw) as Partial<SavedPlace>;
     const place = saved.place;
     if (
-      typeof saved.navigated !== 'string' ||
+      (typeof saved.navigated !== 'string' && saved.navigated !== null) ||
       !place ||
       !Array.isArray(place.visited) ||
       !Array.isArray(place.items)
@@ -248,6 +251,11 @@ export function InboxProvider(props: { children: JSX.Element }) {
     if (sessionId === navigator.currentSessionId()) return;
     navigator.show(sessionId);
     if (navigated() !== sessionId) setNavigated(null);
+    // Saved here too, not only by Prev / Next: the browser's Back moves the
+    // place without them, and a reload must find the place the operator is
+    // at, with every item Prev walks back through (Instant Next: "reload and
+    // the browser's Back still open the same item").
+    if (!isServer) savePlace(navigator, navigated());
     changed();
   };
 

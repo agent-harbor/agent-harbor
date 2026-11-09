@@ -612,6 +612,16 @@ fn samples() -> Vec<(&'static str, SessionEvent)> {
             }),
         ),
         (
+            "AgentCacheReport",
+            SessionEvent::AgentCacheReport(SessionAgentCacheReportEvent {
+                warm: true,
+                ttl_secs: Some(3600),
+                expires_at: Some(1_800_003_600),
+                recache_tokens_if_cold: Some(45_000),
+                timestamp: 1_800_000_000_000,
+            }),
+        ),
+        (
             "LlmUsage",
             SessionEvent::LlmUsage(SessionLlmUsageEvent {
                 request_id: b"request_id".to_vec(),

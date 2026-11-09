@@ -1429,6 +1429,7 @@ mod tests {
                 workers: &[],
                 priority: Default::default(),
                 description: None,
+                name: None,
             })
             .await;
         assert!(database_holds_session(&database, held).await);

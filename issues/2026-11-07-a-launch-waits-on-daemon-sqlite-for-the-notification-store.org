@@ -1,0 +1,374 @@
+#+TITLE: An ah <agent> launch spends seconds to minutes opening the notification store while daemon.sqlite is contended
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-07
+  :resolved: 2026-11-08
+  :observed_in: high-mem-server, fleet pin 6zr8x8g9 (ah 0.6.16), =ah claude ... -- --version= probes
+  :area: crates/ah-cli/src/session_progress.rs (opening the notification store at launch), crates/ah-notification-routing (migration lock), crates/ah-local-db
+  :related: [[file:2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced.org][2026-11-03-an-ah-agent-launch-hangs-blank-after-its-daemon-is-replaced]]
+  :END:
+
+* Observed
+
+  The fleet's main manager reported two =ai --ah-lite claude --resume <id>= launches
+  on high-mem-server at about 01:40Z on 2026-11-07 that hung for over a minute
+  without starting claude, while =ai --no-ah claude --resume= started at once. Those
+  launches never reached the remote LLM proxy (its log has no request from the
+  device in 01:36-01:47Z), and wrote no request-capture directory.
+
+  Probes of the same launch path (=RUST_LOG=debug ah --log-file ... claude
+  --no-sandbox --working-copy in-place --fs-snapshots disable --home-isolation host
+  -- --version=, in a fresh Git directory) took 12 s to 31 s at 01:59-02:02Z, and
+  one at 01:52Z took about 165 s before its capture session was opened. In the
+  31 s probe, the time before the recorder started went to the device's own
+  =~/.local/share/agent-harbor/daemon.sqlite=:
+
+  #+begin_example
+  01:59:09.045  PRAGMA journal_mode = WAL (notification store)
+  01:59:14.053  WARN ah_cli::session_progress: could not open the notification store; publishing no notifications: ... (code: 5) database is locked
+  01:59:19.059  WARN sqlx::query: slow statement ... INSERT INTO ah_notification_migration_lock (id) ...
+  01:59:19.083  WARN ah_cli::session_progress: could not open the notification store; ... database is locked
+  01:59:24.089  WARN sqlx::query: slow statement ... INSERT INTO ah_notification_migration_lock (id) ...
+  01:59:31.745  session_git: capturing the session's Git baseline
+  #+end_example
+
+  About 22 s of 31 s passed before the agent started, at least 10 s of it in two
+  5-second busy timeouts that end in giving up. =fuser= showed eight long-running
+  =ah claude= / =.ah-wrapped= processes of four different builds holding the
+  database, and from 01:48Z the daemon itself logged =database is locked= every
+  few seconds (operations worker, auto-approval reaper, delivery projection).
+
+* Expected
+
+  Opening the notification store is optional for a launch (it already proceeds
+  without it), so it should not delay the agent's start by more than a bounded,
+  small amount, and a contended database should not add tens of seconds or
+  minutes to a launch. The 2026-11-03 issue covers the related daemon-replacement
+  hang; this one occurs with no daemon replacement in the window.
+
+* Evidence
+
+  Probe logs on high-mem-server: =/tmp/proxy-probe/ah.log= (last probe only; the
+  earlier ones were overwritten). Remote proxy journal on macbook-2012 (unit
+  =agent-harbor-llm-proxy=), read-only.
+
+* Suggested direction
+
+  Open the notification store off the launch's critical path (in the background,
+  publishing once it is open), and find which of the long-running sessions holds
+  the write lock for seconds at a time.
+
+* Root cause found in the code (not reproduced on the live host)
+
+  The live process (pid 1019773 on high-mem-server) could not be inspected: this
+  workstation's key is refused there (=publickey=). The mechanism below comes
+  from the code and from a scenario test, not from the host.
+
+  - =NotificationStore::open_at_url= set =journal_mode(WAL)= on the connect
+    options, so sqlx issued =PRAGMA journal_mode = WAL= on every pooled
+    connection. =ah-local-db= documents that assigning it while the file is
+    already in WAL can ask SQLite for a transition lock the busy handler cannot
+    wait on (=ensure_sqlite_file_uses_wal=). This matches the =PRAGMA journal_mode
+    = WAL (notification store)= line at 01:59:09 followed by the lock error.
+  - =run_migrations= took the write lock on every open, even when the schema was
+    already current (the =ON CONFLICT DO UPDATE= lock-row write ran
+    unconditionally), so every launch and every viewer open competed for the
+    file's one writer.
+  - =ProgressChannel::open= gave the store open no bound of its own; the 5 s
+    busy wait stacked on a 10 s pool acquire timeout.
+
+* What changed (this push)
+
+  - Spec: =specs/Agent-Notification-Channel.md= § "Opening the queue does not take
+    the daemon's write lock" (current-schema opens take no write lock; WAL is
+    assigned only when needed; launch opens are bounded by
+    =LAUNCH_DATABASE_LOCK_WAIT= with a named cause; the daemon is the single
+    writer as the target, with the gap recorded here).
+  - =crates/ah-notification-routing/src/store.rs=: =ensure_wal= assigns WAL only
+    when the file is not in it; =schema_is_current= validates a current schema in
+    a read-only transaction and returns before the migration path; the migration
+    compares against =CURRENT_SCHEMA_STATE=.
+  - =crates/ah-cli/src/session_progress.rs=: the notification store open is
+    bounded by =LAUNCH_DATABASE_LOCK_WAIT=; on timeout the run logs and prints
+    one named line and publishes nothing.
+  - Test: =crates/ah-notification-routing/tests/open_under_daemon_write_lock.rs=
+    (=opening_a_current_store_takes_no_write_lock=). It fails on the previous
+    =store.rs= (the open waited for the blocker) and passes with this change.
+    =genesis_schema.rs='s =migrations_over_a_current_database_wait_for_an_unrelated_writer=
+    comment is corrected; the package passes (275/275).
+
+* Still open (as of the first push; superseded by the Resolution below)
+
+  - *Direct writers to =daemon.sqlite= outside the daemon are not moved.* Viewers
+    and launchers still open the database and write it in about 70 call sites
+    (=grep -rn "Database::open_sqlite_path\|default_daemon_path\|NotificationStore::open"
+    crates apps=), among them =run_sessions.rs=, =session_progress.rs=,
+    =agent/session_affinity.rs=, =agent/prompt_assembly.rs=, =detach.rs=,
+    =session_report.rs=, =agent/limit_rollover.rs=, =credentials/usage_refresh.rs=
+    and =daemon/account_limits_*.rs=. Moving them behind the daemon's API or IPC
+    is a design change that needs a human decision on the route for each kind of
+    write; it is not done here.
+  - *The launch-level scenario test is not written.* The CLI-level test (several
+    viewers holding write transactions, a launch that must start its agent) needs
+    a full =ah-cli= test build, which this host takes most of an hour to produce.
+    The store-level test above reproduces the wait it targets.
+  - *Launch writes are not bounded.* The notification and feed opens are bounded
+    now; the session-row and event writes a launch makes after them still use the
+    daemon database's 60 s busy timeout, so a long write lock can still delay the
+    start. This needs the writes moved or bounded as the first item requires.
+  - *Descriptor exhaustion (manager evidence, 2026-11-08, m1 macOS).* After a
+    home-switch the pin-16 daemon crashed with =Too many open files (os error 24)=
+    on its IPC socket, and its log could not write. The default soft limit is 256.
+    The restarted daemon held 234 descriptors five seconds after start: 45 on
+    =daemon.sqlite= and 44 on its WAL, plus 15 unix sockets and 15 kqueues. Two
+    asks follow from it, neither done here: (a) the daemon raises its
+    =RLIMIT_NOFILE= soft limit to the hard limit at startup and logs both values;
+    the daemon has no such code today. (b) The SQLite pools get an explicit bound
+    per process; each viewer opening its own pool is the source of the handle
+    count. Both need a test that the daemon survives a low inherited descriptor
+    limit, which can run on Linux only.
+
+* Residual after this change (found by adversarial review)
+
+  - The launch bound covers the open only. Each publish after a successful open
+    (=note_slow=, =publish_finished=) still waits up to the pool's 5 s
+    =busy_timeout= on the daemon's write lock, outside =LAUNCH_DATABASE_LOCK_WAIT=.
+  - =ensure_wal= now refuses a file that does not reach WAL, but two processes
+    opening a fresh rollback-mode file at once can still race on the switch; the
+    migration lock that serialises first migrations is not taken for it.
+  - A timeout drops the open future, but statements already queued on sqlx's
+    SQLite worker still run; a first-ever migration that outlasts the bound keeps
+    the writer lock until they finish and roll back.
+  - The scenario test covers only the current-schema open under a held lock. A
+    non-current open under the same lock, and the timeout branch's stderr line,
+    have no test yet.
+
+* Status against the three parts of the scope (2026-11-08, first push; superseded by the Resolution below)
+
+  1. *Viewers stop writing daemon.sqlite; the daemon is the only writer.* Not met.
+     No writer has been moved behind the daemon's API or IPC. What changed is
+     that a viewer's notification-store open takes no write lock when the schema
+     is current. Viewers still write the file directly. The writers still in
+     place, grouped by what they write:
+     - notification channel and session events: =session_progress.rs= (publish,
+       mirror to the workspace feed), =agent/monitor.rs=, =agent/start.rs=,
+       =supervisor_notify.rs=, and =ah-notification-routing= callers;
+     - run registration: =run_sessions.rs= (session rows), =review/run.rs=,
+       =detach.rs=, =session_priority.rs=, =agent/start.rs=;
+     - session, cost, report and history reads and writes: =session_cost.rs=,
+       =session_report.rs=, =agent/session_affinity.rs=, =agent/prompt_assembly.rs=,
+       =workspace_db_layer.rs=, =workspace_enrollment.rs=, =workspace_migrate.rs=,
+       =sub_session_reporting.rs=, =branch_context.rs=, =sandbox_jobs.rs=;
+     - account limits: =credentials/usage_refresh.rs=, =agent/limit_rollover.rs=,
+       =daemon/account_limits_import.rs=, =daemon/account_limits_sync.rs=,
+       =daemon/account_limits_scheduler.rs=;
+     - other: =agent/launch_wait=, =server/enrollment_pool.rs=, =detach.rs=.
+     Moving any group needs a route for that write kind, a decision a human
+     should make, and a pinned-viewer rule for the rollout.
+
+  2. *A launch times out with a named cause.* Partly met. The notification-store
+     open is bounded at =LAUNCH_DATABASE_LOCK_WAIT= and names its cause on the
+     terminal and in the log. The session registration in =RunSessions::open=
+     is already bounded as a whole: =ah_local_db::Database::open_with_migration_lock_wait=
+     wraps the entire open in =timeout_at(deadline + 250 ms)= and names the lock
+     holder (=connection.rs=, =open_with_migration_lock_wait=). An outer timeout
+     there was written and reverted: it added nothing, and its comment was wrong.
+     The launch's later session and event writes, made after the open, still use
+     the pool's 60 s busy timeout and are not bounded at all. That is the open
+     gap.
+
+  3. *The daemon raises RLIMIT_NOFILE at startup and bounds its SQLite pool.*
+     Met in code, with tests for the raise. The raise runs at daemon startup
+     and logs both values (=daemon/nofile.rs=, =daemon/runtime.rs=). The
+     daemon's own database opens (ten sites) use a four-connection pool instead
+     of the library default of ten. One shared pool is the further step. A
+     daemon-level test that the daemon survives a low inherited limit is not
+     written: the raise is tested as a function, and the daemon's behaviour
+     under a low limit is not run.
+
+* Residual after the descriptor-limit change (adversarial review, 2026-11-08)
+
+  - The admission budget for =state.db= in =runtime.rs= is still sized from the
+    library default of ten connections, while the daemon's ten opens now use four.
+    Not a regression, but the budget does not model the real count.
+  - The account-limits workers open the daemon database with the default pool
+    (=daemon/account_limits_*.rs=); the four-connection bound does not reach them.
+  - On macOS, the 10240 ceiling is taken from =OPEN_MAX= and was not checked on a
+    Mac. If =setrlimit= rejects it, the raise fails, the daemon logs that, and it
+    runs at 256. No downward retry exists yet.
+  - The bounded =RunSessions::open= (launch registration) was written, reverted for
+    lack of a regression test, and is still to do.
+
+* Hand-off (2026-11-08): part (2) remaining, part (1), and the 256-fd test (carried out; see the Resolution)
+
+** Part (2): bound the launch-path writes after the open (not started)
+
+  The open is already bounded as a whole (=open_with_migration_lock_wait=,
+  =timeout_at(deadline + 250 ms)=, names the lock holder). What still waits is
+  every write a launch makes after it, through the pool's fixed 60 s
+  =busy_timeout= (=SQLITE_RUNTIME_CONNECTION_PRAGMAS=, =connection.rs= ~79 and
+  ~1521). The writes are in =run_sessions.rs= (=register_launch=, =set_status=,
+  =write_session=, =record_owner_pid=, =finish_run=, =stop_run=, and others) and
+  =session_progress.rs= publishes.
+
+  The one lever that covers all of them is a per-pool busy timeout. =PoolConfig=
+  has no such field, and it is built as a literal at 85 sites, so adding one is a
+  wide change. The smaller alternative is a wrapper per write, about 25 call
+  sites. Choose one before writing the failing test. The test should hold a write
+  lock on a migrated file, run a launch write, and assert it fails with a named
+  cause within the bound.
+
+** Part (1): viewers' writes behind the daemon (not started)
+
+  Route decision needed first (see the inventory above). Suggested order:
+  1. Notification channel (=session_progress.rs= publish and mirror). The daemon
+     already hosts the REST notification routes, and the append-only supervisor
+     endpoint (=supervisor_notify.rs=) and the monitor drain endpoint
+     (=AH_NOTIFICATION_MONITOR_SOCKET=) show the socket pattern.
+  2. Anti-halting ladder events and =agent_session_events=.
+  3. Run registration and session rows (=run_sessions.rs=).
+
+  Constraints: an older pinned viewer still writes directly during a rollout, so
+  the daemon must accept those writes (the spec now says so, in
+  =Agent-Notification-Channel.md= § "Opening the queue does not take the daemon's
+  write lock"). Test plan: several viewer processes holding write transactions
+  and a launch that must not hang, on isolated =AH_HOME= and a private tmux
+  socket, following =launch_with_held_database_migration_lock.rs=. The ah-cli
+  test build is slow on a loaded host; run it through
+  =just test-rust-package-focused ah-cli <filter>=.
+
+** Daemon-level test: low inherited descriptor limit (not written)
+
+  Linux only. Start the daemon with a soft =RLIMIT_NOFILE= of 256 set in =pre_exec=,
+  using the daemon-spawn harness in =daemon_hot_upgrade_m3.rs= or a similar test.
+  Then read =/proc/<pid>/limits=, and assert that the soft limit is at least the
+  hard limit capped by the platform ceiling, and that the daemon log has the
+  =raised the daemon's open-file soft limit= line with both values. The macOS
+  ceiling (10240) is not verified on hardware: m1 refused this checkout's key.
+
+* Outcome of the hand-off (2026-11-08, second pass)
+
+  Route decision: forward viewer writes over the daemon's existing control socket,
+  with a direct-write fallback for an old or absent daemon, and the daemon
+  tolerating old viewers' direct writes. Chosen by the manager agent
+  =agent-upgrades=; the spec section records it as not yet approved by a named
+  person. Spec amended: =specs/Agent-Notification-Channel.md= § "Opening the queue
+  does not take the daemon's write lock" (the bounded-writes bullet) and § "The
+  daemon is the single writer" (route, trust boundary, Windows exemption, the
+  daemon's write budget, the Unavailable fallback).
+
+** Part 2, launch waits: met, with the residuals below
+
+  - =ah_local_db::Database::open_with_migration_lock_wait(AtMost(bound))= now
+    bounds the pool's =busy_timeout=, not only the open
+    (=crates/ah-local-db/tests/bounded_open_bounds_writes.rs=; fails with the bound
+    removed).
+  - =RunSessions= writes are bounded and named on the terminal and in the log
+    (=run_sessions.rs=): after one lock timeout the writes that are not a run's end
+    are skipped for 30 s; the terminal status write is tried three times;
+    =with_database_path= (used to settle an unrecorded launch's row) is bounded.
+  - The launch's waits to start or join the daemon are capped at 30 s and named
+    (=within_launch_daemon_wait=, =detach.rs=, =session_priority.rs=).
+  - Scenario test =crates/ah-cli/tests/launch_with_busy_database_writers.rs=: four
+    processes take turns holding the daemon database's write lock for 15 s; the
+    launch starts its agent in about 8 s and names =daemon.sqlite= on stderr. With
+    the write bound reverted the agent did not start inside 60 s.
+
+** Part 1, viewers stop writing: the notification channel moved; the rest did not
+
+  Moved behind the daemon (=ControlRequest::QueueWrite=, =queue_forward.rs=):
+  =AgentEventQueue= append, supersede, retract (so every =ProgressChannel= producer:
+  =session.*=, the anti-halting =stall.*= events, =safety.prompt.parked=,
+  =workflow.milestone_landed=, =issue.confirmed=, proxy-silence incidents), the
+  workspace-feed mirror of =session.*=, the readers' cursor writes (drain, claim,
+  advance) for the drain endpoint, the TUI injector and the LLM proxy, and the
+  monitor's presence (heartbeat, record-delivery, withdraw).
+
+  Tests: =ah-notification-routing/tests/queue_forward.rs=, =queue_forward_cursors.rs=
+  (viewer pool is read-only, so a pass proves the viewer wrote nothing);
+  =ah-cli/tests/daemon_single_writer.rs= (real daemon: publish through it, an old
+  viewer's direct writes tolerated, a held lock named inside the deadline, no
+  daemon means a direct write, a timed-out drain consumes nothing);
+  =ah-server/tests/control_plane_steering_gate.rs= (a sandboxed peer cannot write a
+  queue).
+
+  *Not moved (each needs a route and a decision):*
+  - run and session rows: =run_sessions.rs=, =review/run.rs=, =detach.rs=,
+    =session_priority.rs=, =agent/start.rs= (bounded and named, still written by
+    the launching process);
+  - session, cost, report and history writes: =session_cost.rs=, =session_report.rs=,
+    =agent/session_affinity.rs=, =agent/prompt_assembly.rs=, =workspace_db_layer.rs=,
+    =workspace_enrollment.rs=, =workspace_migrate.rs=, =sub_session_reporting.rs=,
+    =branch_context.rs=, =sandbox_jobs.rs=;
+  - account limits: =credentials/usage_refresh.rs=, =agent/limit_rollover.rs=,
+    =daemon/account_limits_*.rs=;
+  - other: =agent/launch_wait=, =server/enrollment_pool.rs=, =supervisor_notify.rs=,
+    =agent_session_safety_prompt.rs=, =ah-fs-snapshots/src/cleanup.rs= (store open).
+  - Every =NotificationStore::open_at_url= still yields a writable pool; only calls
+    routed through a forwarder are forwarded.
+
+** Part 3, descriptor limit: met
+
+  =crates/ah-cli/tests/daemon_low_open_file_limit.rs= starts the real daemon under
+  =ulimit -S -n 256=, checks =/proc/<pid>/limits= (soft raised to the hard limit
+  capped at 2^20), the log line with =soft_before=256=, 300 concurrent control
+  connections (more than 256 descriptors), and a forwarded queue write under that
+  load. Weaker than the incident: the load is idle sockets plus one write, not the
+  SQLite handle mix; the macOS ceiling and a rejected =setrlimit= are not tested.
+
+** Residuals found by adversarial review (this pass)
+
+  - The daemon's 4 s write budget is shorter than the viewer's 5 s deadline, so a
+    lost drain/claim reply moves no cursor except when the two cross at the
+    boundary. A protocol-level answer (an idempotency token for drain and claim)
+    is not designed.
+  - The forwarder dial (=ah_ipc::connect=) is outside the deadline.
+  - A hanging old daemon (accepts, never answers) costs each monitor heartbeat
+    5 s and never gets a heartbeat through; presence then lapses after 30 s.
+  - A sandboxed caller that heartbeats pays a refused round trip plus an
+    =ah_audit= warning each time; whether the monitor runs sandboxed was not
+    determined.
+  - Frame length is read as a =u32= and allocated before the steering gate runs
+    (pre-existing); nothing caps the new payload's strings or vectors, and
+    =max_events= is honoured as sent.
+  - The forwarder trusts the pid file's control socket path.
+  - Windows is fail-open for sandbox attestation; the pipe ACL is the boundary.
+  - The daemon's admission budget for =state.db= is sized from a pool of ten while
+    its pools use four (=daemon/runtime.rs=, =ConnectionBudget=); the account-limits
+    workers still use the default pool.
+  - Launch waits not yet bounded or named: =agent/prompt_assembly.rs= (default
+    open), =workspace_db_layer.rs= (every command's config load),
+    =agent/workspace.rs= and =agent/branch.rs= (default opens), the terminal
+    write's follow-ups (=record_badge_attribution=, =reconcile_parent_task=)
+    after a lock timeout, and the pool's 30 s connection-acquire timeout.
+  - A skipped registration returns as success: =warn_if_name_unrecorded= is not
+    called, and the =tasks.create= row stays orphaned.
+  - Tests: the forwarder wiring in =notification_drain.rs=, the TUI injector, the
+    proxy and =monitor.rs= is not covered by a test that fails if
+    =.with_forwarder(...)= is removed (the monitor tests pass a dummy database
+    path); =MirrorToFeed= is not tested over a real socket.
+  - =just lint-rust= could not run in this session's =just= shell
+    (=cargo-clippy is not on PATH=); clippy ran with =nix develop= over the seven
+    changed packages and was clean after three fixes.
+
+
+* Resolution
+
+  Closed 2026-11-08 with the scope that landed (commits =e5d11e52fab=, merged to
+  =agents= by =1e84a21f43b=):
+
+  - *Viewer progress-channel writes go through the daemon.* The queue-write route over
+    the control socket, with the direct-write fallback and tolerance of older viewers;
+    the writers moved are listed above.
+  - *Launch waits are bounded and name their cause,* on the terminal and in the log:
+    the pool's busy timeout under a bounded open, the =RunSessions= writes, the daemon
+    start and join waits.
+  - *The daemon survives a low inherited descriptor limit* (the Linux scenario test).
+
+  Everything else this issue found, and nothing it fixed, moved to
+  [[file:2026-11-08-the-daemon-is-not-yet-the-only-writer-of-daemon-sqlite-and-some-launch-waits-are-unbounded.org][2026-11-08-the-daemon-is-not-yet-the-only-writer-of-daemon-sqlite-and-some-launch-waits-are-unbounded]]:
+  the unmoved writers, the unbounded default-pool opens, the skipped registration that
+  returns as success, and the residuals of the route. The spec section's approval is
+  with the operator.

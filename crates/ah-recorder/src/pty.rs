@@ -1418,6 +1418,16 @@ impl RecordingSession {
         self.write_bytes(s.as_bytes());
     }
 
+    /// The text the terminal shows now, without formatting or scrollback; empty
+    /// when the recording keeps no terminal model. The activity record reads the
+    /// idle prompt from it (Live-Upgrades.md § Generic signals).
+    pub fn visible_text(&self) -> String {
+        self.recording_terminal_state
+            .as_ref()
+            .map(|state| state.borrow().visible_text())
+            .unwrap_or_default()
+    }
+
     /// Get current terminal features for input encoding
     pub fn term_features(&self) -> crate::TermFeatures {
         self.recording_terminal_state.as_ref().unwrap().borrow().term_features()

@@ -833,6 +833,14 @@ pub fn session_event_from_contract(event: ah_rest_api_contract::SessionEvent) ->
                 ts: datetime_ts,
             }
         }
+        // The agent's prompt-cache report feeds the warmth estimate, not the
+        // timeline.
+        ah_rest_api_contract::SessionEvent::AgentCacheReport(_) => SessionEvent::Log {
+            level: LogLevel::Debug,
+            message: "the agent reported its prompt cache".to_string(),
+            tool_execution_id: None,
+            ts: datetime_ts,
+        },
         // A usage record (LRC-AREQ1) is read through `ah_llm_cost::live_usage`
         // by the consumers that need it, not shown on the timeline; logged at
         // debug level like the other ledger facts.

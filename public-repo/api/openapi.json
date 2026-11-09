@@ -9,7 +9,7 @@
     "license": {
       "name": "Apache-2.0"
     },
-    "version": "0.6.16"
+    "version": "0.6.17"
   },
   "servers": [
     {
@@ -3933,6 +3933,30 @@
           "child_processes"
         ]
       },
+      "AmbiguousSessionReference": {
+        "type": "object",
+        "description": "The body of the `409` answer to a reference that names more than one\nsession (SH-AREQ7): every candidate, so a client can list them.",
+        "required": [
+          "code",
+          "message",
+          "candidates"
+        ],
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SessionReferenceCandidate"
+            }
+          },
+          "code": {
+            "type": "string",
+            "description": "Always [`AMBIGUOUS_SESSION_REFERENCE_CODE`]."
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
       "AnalyticsCounter": {
         "type": "object",
         "description": "A summable analytics counter row at the requested scope (Session-Analytics M5).",
@@ -6746,6 +6770,13 @@
               "type": "string"
             }
           },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's name (`--name`, `specs/Session-Handles.md` SH-AREQ2):\na slug unique among the live sessions of its scope. Without one the\nsession is given a generated name (SH-AREQ3). A name a live session\nholds is refused with `409` naming that session, unless `replace`."
+          },
           "output": {
             "oneOf": [
               {
@@ -6774,6 +6805,10 @@
           "prompt": {
             "type": "string",
             "description": "The prompt/instruction for this session"
+          },
+          "replace": {
+            "type": "boolean",
+            "description": "Take the name over from the live session holding it (`--replace`,\nSH-AREQ5). That session keeps running and keeps the name in its\nrecord, marked superseded."
           },
           "role": {
             "type": [
@@ -8801,7 +8836,7 @@
               "string",
               "null"
             ],
-            "description": "Provenance of the enrollment that put this executor in the fleet:\n`\"operator\"` for a row a human installed with `ah enroll install`\n(Executor-Enrollment.md §2.3), `\"auto\"` for one the signed-in user's\nper-user daemon enrolled on their behalf (§2.4).\n\n§2.4.4 makes the distinction load-bearing for display: an `auto`\nexecutor going offline is the expected outcome of closing a laptop,\nwhile an `operator` executor's disappearance is an operator alert. A\nfleet view that cannot tell them apart cannot present either honestly.\n\nAbsent when the server has no durable evidence either way (the\nin-memory host-registry rows, which predate enrollment provenance)."
+            "description": "Provenance of the enrollment that put this executor in the fleet:\n`\"operator\"` for a row a human installed with the unattended `ah login`\n(Executor-Enrollment.md §2.3), `\"auto\"` for one the signed-in user's\nper-user daemon enrolled on their behalf (§2.4).\n\n§2.4.4 makes the distinction load-bearing for display: an `auto`\nexecutor going offline is the expected outcome of closing a laptop,\nwhile an `operator` executor's disappearance is an operator alert. A\nfleet view that cannot tell them apart cannot present either honestly.\n\nAbsent when the server has no durable evidence either way (the\nin-memory host-registry rows, which predate enrollment provenance)."
           },
           "tenantId": {
             "type": [
@@ -11135,6 +11170,17 @@
           "agent": {
             "$ref": "#/components/schemas/AgentSoftware",
             "description": "The agent software (`agent.agent.software`)."
+          },
+          "handle": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionHandleView",
+                "description": "The session's handle ([`Session::handle`], SH-AREQ6), when it has one."
+              }
+            ]
           },
           "host": {
             "type": [
@@ -16139,6 +16185,17 @@
                   }
                 ]
               },
+              "handle": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/SessionHandleView",
+                    "description": "The session's handle, the name it is quoted by\n(`specs/Session-Handles.md` SH-AREQ1, SH-AREQ6): `<qualifier>:<name>`\nin `display`. A child session shows its parent's handle followed by\n`.<suffix>`. Absent for a session written before handles existed, and\nfrom a server that predates them."
+                  }
+                ]
+              },
               "headSnapshot": {
                 "oneOf": [
                   {
@@ -16347,6 +16404,34 @@
               }
             ]
           },
+          "checkpoint_blockers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "Why the session is not at a safe checkpoint (`turn_running`,\n`tool_execution`, `sub_agent`, `menu`, `dialog`, `question`,\n`unobservable:<class>`); empty when it is one. Published by every\nrunner as `session.activity.checkpoint`\n(`specs/Live-Upgrades.md` § Safe checkpoint). Absent from a runner that\npredates it: the checkpoint is then unknown, never reached."
+          },
+          "checkpoint_reported_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the runner published that report (epoch milliseconds, the event's\ntime). A report older than the staleness bound is unknown: the runner\nmay have died or been replaced by one that publishes none.",
+            "minimum": 0
+          },
+          "checkpoint_since": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the checkpoint condition began to hold, in epoch milliseconds of\nthe runner's clock. The 5 s quiet period counts from here.",
+            "minimum": 0
+          },
           "contextReconstruction": {
             "type": [
               "string",
@@ -16387,6 +16472,54 @@
           "runner_behind": {
             "type": "boolean",
             "description": "The session is `running`, and its runner (the process that owns the\nagent's terminal) is on an older Agent Harbor build than the one\ninstalled on its host. This is information, not a pending upgrade:\nan Agent Harbor update alone never restarts an agent, so the runner\nmoves to the installed build the next time its agent restarts anyway.\nClients show it as `runner behind`. Absent (false) otherwise, when the\nhost has no installed version to compare with, and from servers that\npredate it."
+          },
+          "state": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The session's activity state (`specs/Session-Activity-States.md`\n§ States): `idle`, `working`, `waiting_on_background`,\n`waiting_on_operator` or `ended`. Absent when nothing the session\nrecorded decides it; a consumer then falls back to `awaiting_input`,\nwhich stays the needs-input predicate (`state = waiting_on_operator`)."
+          },
+          "state_counts": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "How many items each observable class holds: `sub_agents`,\n`tool_executions`, `background`, `watchers`, `schedules` and\n`queued_input`. A class the agent cannot observe is absent here and\nnamed in `state_unobservable`.",
+            "additionalProperties": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "state_since": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "When the session entered `state`, in epoch milliseconds.",
+            "minimum": 0
+          },
+          "state_source": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "What decided `state`: `claude-task-ledger`, `turn-end-hook`,\n`native-question`, `session-status` (the session's terminal status) or\n`legacy-park` (a recorder that predates the state, read from its park)."
+          },
+          "state_unobservable": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            },
+            "description": "The classes the agent's signals cannot observe."
           }
         }
       },
@@ -16422,6 +16555,53 @@
             "format": "int64",
             "description": "Unix timestamp.",
             "minimum": 0
+          }
+        }
+      },
+      "SessionAgentCacheReportEvent": {
+        "type": "object",
+        "description": "The agent's own report of its main conversation's prompt cache: Claude\nCode's status-line `prompt_cache` object (2.1.251 and later,\n<https://code.claude.com/docs/en/statusline#prompt-cache-fields>), as Agent\nHarbor's status-line command forwards it. The session's warmth estimate\ntakes it over every other source while no later main-conversation request\nwas made.",
+        "required": [
+          "warm",
+          "timestamp"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`prompt_cache.expires_at`, Unix seconds; absent when the agent's last\nresponse reported no cache tokens.",
+            "minimum": 0
+          },
+          "recache_tokens_if_cold": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`prompt_cache.recache_tokens_if_cold`.",
+            "minimum": 0
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64",
+            "description": "When the agent reported it, Unix milliseconds.",
+            "minimum": 0
+          },
+          "ttl_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "`prompt_cache.ttl` in seconds (`\"5m\"` is 300, `\"1h\"` 3600).",
+            "minimum": 0
+          },
+          "warm": {
+            "type": "boolean",
+            "description": "`prompt_cache.warm`: the cached prefix is within its lifetime."
           }
         }
       },
@@ -18815,6 +18995,29 @@
           {
             "allOf": [
               {
+                "$ref": "#/components/schemas/SessionAgentCacheReportEvent",
+                "description": "The agent reported its main conversation's prompt cache (Claude\nCode's status line). Appended last so every earlier SSZ union index\nis unchanged; a reader that does not know it drops it."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "agent_cache_report"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "The agent reported its main conversation's prompt cache (Claude\nCode's status line). Appended last so every earlier SSZ union index\nis unchanged; a reader that does not know it drops it."
+          },
+          {
+            "allOf": [
+              {
                 "$ref": "#/components/schemas/SessionLlmUsageEvent",
                 "description": "One usage record: the provider's usage of one LLM request, in every\nproxy mode (`specs/LLM-Request-Capture.md` LRC-AREQ1). Appended last\nso every earlier SSZ union index is unchanged; a reader that does not\nknow it drops it."
               },
@@ -19594,6 +19797,39 @@
             "format": "int64",
             "description": "The commit event's `timestamp`.",
             "minimum": 0
+          }
+        }
+      },
+      "SessionHandleView": {
+        "type": "object",
+        "description": "A session's handle as the API shows it (SH-AREQ6).\n\n`display` is always the full form, `<qualifier>:<name>`: a client that\nknows it shows sessions of one scope only may shorten it to `@<name>`.\nA child session (`<parent>.<suffix>`, an `ah review` reviewer) has no\nhandle of its own; it is shown as its parent's handle followed by\n`.<suffix>` (SH-AREQ1), so its `name` is the parent's name with the\nsuffix appended.",
+        "required": [
+          "scope",
+          "qualifier",
+          "name",
+          "display"
+        ],
+        "properties": {
+          "display": {
+            "type": "string",
+            "description": "The full form, `<qualifier>:<name>`."
+          },
+          "name": {
+            "type": "string",
+            "description": "The name (for a child session, the parent's name and `.<suffix>`)."
+          },
+          "qualifier": {
+            "type": "string",
+            "description": "Which instance of the scope: the device name for `host`."
+          },
+          "scope": {
+            "type": "string",
+            "description": "The kind of scope the name is unique in: `host`, `workspace`,\n`project` or `org` (SH-AREQ4).",
+            "example": "host"
+          },
+          "superseded": {
+            "type": "boolean",
+            "description": "`true` when the session no longer holds this handle: it moved to\nanother session (`--replace`) or was claimed after the session ended,\nand the session keeps it in its record marked superseded (SH-AREQ5).\nOmitted while the session holds it."
           }
         }
       },
@@ -21270,6 +21506,29 @@
           "kind": {
             "type": "string",
             "description": "Reference kind. Always `session`."
+          }
+        }
+      },
+      "SessionReferenceCandidate": {
+        "type": "object",
+        "description": "One session an ambiguous reference names.",
+        "required": [
+          "id"
+        ],
+        "properties": {
+          "handle": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SessionHandleView",
+                "description": "The candidate's handle; absent for a session that has none (an id\nprefix can match one written before handles existed)."
+              }
+            ]
+          },
+          "id": {
+            "type": "string"
           }
         }
       },

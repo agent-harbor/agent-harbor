@@ -17,7 +17,7 @@
 //!   executor it runs on — and the index tracks its status from running to
 //!   completed, as the hub records it. The hub is a real `ah server start`
 //!   process and the executor a real `ah server enrollment-agent` process
-//!   enrolled through `ah enroll install` (`common/oss_hub_harness.rs`).
+//!   enrolled through `ah login --bootstrap-token-file` (`common/oss_hub_harness.rs`).
 //! * `test_session_attach_brokered_through_local_daemon` — `ah session attach
 //!   <ID>` with no `--server`, for a session on an enrolled executor of the
 //!   hub, is attached by the local daemon: the session's terminal repaints,
@@ -102,7 +102,7 @@ struct GatedExecutor {
     _daemon: ChildGuard,
 }
 
-/// Enroll an executor with the hub (`ah enroll install` with a minted
+/// Enroll an executor with the hub (`ah login --bootstrap-token-file` with a minted
 /// token), give it a stand-in agent that records that it started and then
 /// waits for a release file, start its enrollment daemon, and wait for the
 /// hub's gateway lease.

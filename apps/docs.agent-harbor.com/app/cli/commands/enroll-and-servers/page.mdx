@@ -26,7 +26,7 @@ Running `ah login` automatically:
 
 ---
 
-## Managing Fleet Executors & Headless Servers (`ah executors` & `ah enroll`)
+## Managing Fleet Executors & Headless Servers (`ah executors` & unattended `ah login`)
 
 ```bash
 # List, inspect, drain, or remove enlisted executors in your account
@@ -36,9 +36,21 @@ ah executors drain <name>
 ah executors undrain <name>
 ah executors remove <name>
 
-# Optional (headless server provisioning): mint a single-use token and install the system service
-ah executors mint-token --name <hostname> [--labels key=val,...] [--ttl 15m]
-sudo ah enroll install --token <token> [--server <url>]
+# Optional (headless server provisioning): mint a single-use token on a signed-in machine...
+ah executors mint-token --server <server-name> [--executor-id <hostname>] [--ttl 15m]
+# ...then, on the headless server, start the enrollment service and enroll it
+# unattended (no person is signed in; the enrollment outlives any sign-in)
+sudo ah login service enable
+sudo ah login --server <url> --fleet-url <fleet-url> --bootstrap-token-file <path> \
+  [--enrollment <name>] [--default] [--unless-enrolled]
+
+# Manage this host's enrollments
+ah login list
+ah login status [<name>] [--json]
+sudo ah login pause <name>
+sudo ah login resume <name>
+sudo ah login set-default <name>
+sudo ah logout --enrollment <name>    # remove an unattended enrollment, wipe its identity
 ```
 
 ---

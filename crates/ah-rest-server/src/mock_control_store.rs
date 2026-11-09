@@ -324,6 +324,7 @@ impl SessionStore for MockControlSessionStore {
                     head_snapshot: None,
                     activity: Default::default(),
                     description: None,
+                    handle: None,
                     withheld: Vec::new(),
                     links: ah_rest_api_contract::SessionLinks {
                         self_link: format!("/api/v1/sessions/{}", session_id),
@@ -818,6 +819,7 @@ mod tests {
                 head_snapshot: None,
                 activity: Default::default(),
                 description: None,
+                handle: None,
                 withheld: Vec::new(),
                 links: ah_rest_api_contract::SessionLinks {
                     self_link: format!("/api/v1/sessions/{session_id}"),

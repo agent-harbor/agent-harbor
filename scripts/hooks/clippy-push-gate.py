@@ -38,7 +38,15 @@ remembers passing runs and uses them to narrow the retry:
    selection names, plus their reverse dependencies, or the whole workspace
    when the selection falls back to it. That narrowed run checks part of
    the tree, so it is recorded only when the remote tip's tree is itself a
-   recorded pass.
+   recorded pass. A change to the hook configuration or to a script the
+   hook entry runs (``HOOK_INPUTS``) selects the whole workspace wherever a
+   change is read (here and in 2): no crate compiles those files, yet they
+   decide what clippy checks and how.
+
+When ``cargo metadata`` fails, the plan is the whole workspace, unrecorded,
+and the gate prints one line saying what to do: the command that checks out
+the submodule cargo could not read (``git submodule update --init
+platform``), or cargo's first error line.
 
 Only a push narrows: the hook outside ``git push`` (CI runs it with
 ``prek run --all-files --hook-stage pre-push``) always lints the whole
@@ -50,6 +58,16 @@ commit and the working tree is clean, with no assume-unchanged or
 skip-worktree index entry hiding a difference (the hook lints the working
 tree, not the pushed commit); otherwise the whole workspace is linted and nothing is
 recorded.
+
+The commonest way to get there is a rebase or pull that moves the
+``platform`` pin: without ``submodule.recurse`` (an opt-in, see
+docs/contributors/how-to-fix-pre-commit-issues.md) git moves the gitlink but
+leaves the checkout at the old commit, so clippy reads the old platform
+sources. The plan
+names each such submodule and ``git submodule update --init <path>``. prek
+hides a passing hook's output, so the ``submodule-checkout-current`` pre-push
+hook, which is verbose, runs ``warn-stale-submodules`` to print the same
+warning on every push that has it; it never fails the push.
 
 The key holds every lint input that is not in the tree: the platform, the
 hook entry's text and arguments, the features and excluded packages, the
@@ -79,12 +97,14 @@ Usage, from the hook entry::
 
     clippy-push-gate.py plan [--features=F] [--exclude P ...] -- MODE [ARGS...]
     clippy-push-gate.py record --token TOKEN [--features=F] [--exclude P ...] -- MODE [ARGS...]
+    clippy-push-gate.py warn-stale-submodules
 
 ``plan`` prints one line: ``skip``, or a record token (``-`` when the run must
 not be recorded) followed by the cargo package arguments. ``record`` stores a
 pass after clippy succeeded. Neither ever fails the hook by itself: a plan
 that cannot be computed lints the whole workspace, unrecorded, and a record
-that cannot be written is reported and dropped.
+that cannot be written is reported and dropped. ``warn-stale-submodules``
+prints the stale-submodule warning, or nothing, and always exits 0.
 """
 
 from __future__ import annotations
@@ -128,9 +148,20 @@ CACHE_DIR_NAME = "ah-clippy-push-gate"
 #: in the incoming change) never reuses a pass.
 HOOK_SCRIPTS = (
     "scripts/hooks/clippy-push-gate.py",
+    "scripts/hooks/cargo_disk_guard.py",
     "scripts/check-cargo-subcommand-toolchain.sh",
     "dev-bin/cargo",
 )
+#: Lint inputs that no crate compiles: the hook configuration (the entry, its
+#: arguments, features and excluded crates) and every script the entry runs
+#: (``HOOK_SCRIPTS`` and the selector, scripts/hooks/clippy-scope.py, which
+#: is also one of its own global paths, so is not in the key). A change to
+#: one lints the whole workspace, since the crate selection would read it as
+#: reaching no crate. scripts/test_clippy_push_gate.py derives the scripts
+#: from the entry and checks that each is here or global.
+HOOK_INPUTS = (".pre-commit-config.yaml", "scripts/hooks/clippy-scope.py", *HOOK_SCRIPTS)
+#: The selection reason a changed ``HOOK_INPUTS`` path gets, after the path.
+HOOK_INPUT_REASON = "the clippy hook's configuration or a script it runs -> whole workspace"
 
 #: ``CARGO_*``/``RUST*`` variables that cannot change a lint result: output
 #: locations and parallelism, terminal and logging, network and credentials
@@ -366,7 +397,15 @@ def lint_key(tree: str, mode_args: list[str], features: str, excludes: list[str]
 # -- the plan -----------------------------------------------------------------
 
 
+_SCOPE: Any = None
+
+
 def _load_scope():
+    """scripts/hooks/clippy-scope.py, loaded once, so its exception types stay the same objects."""
+
+    global _SCOPE
+    if _SCOPE is not None:
+        return _SCOPE
     # A `__pycache__/` beside the selector would make the working tree read as
     # dirty to `record`, in a checkout that does not ignore it.
     sys.dont_write_bytecode = True
@@ -376,6 +415,7 @@ def _load_scope():
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
+    _SCOPE = module
     return module
 
 
@@ -394,6 +434,85 @@ def _clean_working_tree() -> bool:
         if record and (record[:1].islower() or record[:1] == b"S"):
             return False
     return True
+
+
+@dataclass(frozen=True)
+class StaleSubmodule:
+    path: str
+    pinned: str
+    checked_out: str
+
+
+def stale_submodules() -> list[StaleSubmodule]:
+    """Every submodule checked out at a commit other than the one HEAD pins.
+
+    `git rebase` and `git pull --rebase` move the gitlink but not the
+    checkout unless `submodule.recurse` is set, so after a rebase onto a
+    commit that moves the `platform` pin the working tree differs from HEAD
+    there: clippy then reads the old platform sources, and the gate lints
+    the whole workspace and records nothing. A submodule that is not checked
+    out (no `.git`) is not stale, only absent.
+    """
+
+    if _commit("HEAD") is None:
+        return []
+    # The superproject's repository variables (GIT_DIR and the rest, which git
+    # exports to a hook) must not reach a command run in the submodule, as
+    # git-submodule itself clears them.
+    local = set(_git_out("rev-parse", "--local-env-vars").split())
+    env = {name: value for name, value in os.environ.items() if name not in local}
+    stale = []
+    for record in _git("ls-tree", "-r", "-z", "--full-tree", "HEAD").stdout.decode("utf-8", "surrogateescape").split("\0"):
+        if not record.startswith("160000 "):
+            continue
+        meta, _, path = record.partition("\t")
+        pinned = meta.split()[2]
+        checkout = ROOT / path
+        if not (checkout / ".git").exists():
+            continue
+        result = subprocess.run(
+            ["git", "-C", str(checkout), "rev-parse", "--verify", "--quiet", "HEAD"], env=env, capture_output=True, check=False
+        )
+        checked_out = result.stdout.decode().strip()
+        if result.returncode == 0 and checked_out != pinned:
+            stale.append(StaleSubmodule(path, pinned, checked_out))
+    return stale
+
+
+def stale_submodule_lines(stale: list[StaleSubmodule]) -> list[str]:
+    """What to tell the user about ``stale``: what differs, what it costs, the command."""
+
+    lines = [f"{s.path} is checked out at {s.checked_out[:12]}, but HEAD pins {s.pinned[:12]}" for s in stale]
+    lines.append(
+        "a rebase or pull moves a submodule's pin but not its checkout unless submodule.recurse is set; "
+        "clippy lints the checked-out sources, not the pushed ones, and with the working tree differing "
+        "from HEAD it lints the whole workspace and records no pass"
+    )
+    lines.append(f"to check out what HEAD pins: git submodule update --init {' '.join(s.path for s in stale)}")
+    # The opt-in that makes rebase and pull do it is documented with its costs
+    # (it also makes `git reset --hard` discard edits inside a submodule), so
+    # the warning points there rather than naming the setting as the fix.
+    lines.append(
+        "to make rebase and pull move submodule checkouts themselves, see \"Opting in to `submodule.recurse`\" in "
+        "docs/contributors/how-to-fix-pre-commit-issues.md"
+    )
+    return lines
+
+
+def warn_stale_submodules() -> None:
+    """The `submodule-checkout-current` pre-push hook: warn, never fail.
+
+    prek prints a passing hook's output only when the hook is `verbose`, so
+    this runs as a hook of its own, verbose, rather than inside the clippy
+    entry, whose output (cargo's included) a passing push hides.
+    """
+
+    stale = stale_submodules()
+    if not stale:
+        return
+    print("clippy-push-gate: WARNING: the push is not linted against the submodules it pins")
+    for line in stale_submodule_lines(stale):
+        print(f"clippy-push-gate: {line}")
 
 
 def _commit(ref: str) -> str | None:
@@ -663,6 +782,12 @@ def incoming_selection(passed_tree: str, tree: str, excludes: list[str]):
 
     scope = _load_scope()
     paths, gitlinks = _changed_paths(passed_tree, tree)
+    hook_inputs = [path for path in paths if path in HOOK_INPUTS]
+    if hook_inputs:
+        return paths, scope.Selection(
+            "workspace",
+            reasons=tuple(f"{path}: {HOOK_INPUT_REASON}" for path in hook_inputs),
+        )
     if gitlinks:
         # A submodule bump changes the member crates inside it (`platform/`),
         # and the selection never sees their sources as paths.
@@ -688,14 +813,10 @@ def incoming_selection(passed_tree: str, tree: str, excludes: list[str]):
     )
     if not extra:
         return paths, selection
-    reasons = (*selection.reasons, *extra_reasons)
-    lintable = {p.name for p in packages} - set(excludes)
-    chosen = scope.reverse_closure(set(selection.packages) | extra, packages) & lintable
-    if lintable and lintable <= chosen:
-        return paths, scope.Selection("workspace", reasons=(*reasons, "the selection covers every member -> whole workspace"))
-    if not chosen:
-        return paths, scope.Selection("none", reasons=(*reasons, "every selected package is excluded"))
-    return paths, scope.Selection("packages", tuple(sorted(chosen)), reasons)
+    # `narrowed` applies the selector's own exclusion and promotion rules, so a
+    # widened selection reaching half the lintable members lints them all too.
+    widened = scope.reverse_closure(set(selection.packages) | extra, packages)
+    return paths, scope.narrowed(widened, packages, excludes, (*selection.reasons, *extra_reasons))
 
 
 #: The paths the hook's ``files`` pattern used to match (the pre-commit
@@ -765,12 +886,24 @@ def plan(mode_args: list[str], features: str, excludes: list[str]) -> str:
             "-> nothing to lint, not recorded"
         )
         return "skip"
+    if change is not None and change.selection.mode == "workspace":
+        # Said before any reuse of a pass, so a push that changes the hook
+        # and lints everything says why.
+        for reason in change.selection.reasons:
+            if reason.endswith(HOOK_INPUT_REASON):
+                _log(f"clippy-scope: {reason}")
     head = _commit("HEAD")
     if head is None:
         _log("no HEAD commit -> whole workspace, not recorded")
         return f"- {whole}"
     tree = _git_out("rev-parse", "HEAD^{tree}")
     if not _clean_working_tree():
+        # Said here too, where a failing push shows it; a passing push shows
+        # only the `submodule-checkout-current` hook's copy.
+        stale = stale_submodules()
+        if stale:
+            for line in stale_submodule_lines(stale):
+                _log(line)
         _log("the working tree differs from HEAD -> whole workspace, not recorded")
         return f"- {whole}"
     key = lint_key(tree, mode_args, features, excludes)
@@ -865,16 +998,29 @@ def record(token: str, mode_args: list[str], features: str, excludes: list[str])
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("action", choices=("plan", "record"))
+    parser.add_argument("action", choices=("plan", "record", "warn-stale-submodules"))
     parser.add_argument("--token", help="record: the token `plan` printed")
     parser.add_argument("--features", default="")
     parser.add_argument("--exclude", action="append", default=[], metavar="PACKAGE")
     parser.add_argument("mode_args", nargs="*", help="the hook's own arguments, after --")
     args = parser.parse_args(argv)
+    if args.action == "warn-stale-submodules":
+        try:
+            warn_stale_submodules()
+        except Exception as error:  # noqa: BLE001 - a warning must never stop a push
+            _log(f"cannot compare the submodule checkouts with HEAD ({type(error).__name__}: {error})")
+        return 0
     if args.action == "plan":
         try:
             print(plan(args.mode_args, args.features, args.exclude))
         except Exception as error:  # noqa: BLE001 - any failure must lint everything
+            if _SCOPE is not None and isinstance(error, _SCOPE.MetadataError):
+                # The clippy run that follows fails the same way, with cargo's
+                # whole error; this says what to do about it.
+                _log("`cargo metadata` failed, so what the push reaches is unknown -> whole workspace, not recorded")
+                _log(error.hint)
+                print(f"- {_workspace_args(args.exclude)}")
+                return 0
             _log(f"cannot use the cache ({type(error).__name__}: {error}) -> whole workspace, not recorded")
             print(f"- {_workspace_args(args.exclude)}")
         return 0

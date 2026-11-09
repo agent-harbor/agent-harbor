@@ -102,6 +102,7 @@ pub mod predictive_echo;
 #[cfg(windows)]
 pub mod private_workload;
 pub(crate) mod provider_discovery;
+pub mod queue_forwarder;
 pub mod record_snapshot_cmd;
 pub mod remote;
 pub mod repo;
@@ -173,6 +174,8 @@ pub mod tui;
 pub(crate) mod unit_test_log;
 pub mod upgrade_cmd;
 pub mod use_cmd;
+pub mod viewer_respawn;
+pub mod viewer_upgrade;
 pub mod vm;
 pub mod voice;
 pub mod webui;
@@ -453,7 +456,9 @@ pub enum Commands {
     Onboard(onboard::OnboardArgs),
     /// Open Agent Harbor URLs in editor integrations
     Open(open::OpenArgs),
-    /// Authenticate to the Agent Harbor platform (device flow by default)
+    /// Sign in to the Agent Harbor platform (device flow by default), or enroll
+    /// this host in a fleet unattended (`ah login --bootstrap-token-file`);
+    /// `ah login list|status|service` manage the enrollments
     Login(login::LoginArgs),
     /// Revoke the local platform session and lock the vault
     Logout(logout::LogoutArgs),
@@ -540,8 +545,6 @@ pub enum Commands {
     /// Executor management commands
     #[command(alias = "executors")]
     Executor(executor::ExecutorArgs),
-    /// Manage the per-host enrollment-daemon's enrollment registry (M9).
-    Enroll(enroll::EnrollArgs),
     /// Editor integration helpers
     #[command(name = "editor")]
     Editor(editor::EditorArgs),
@@ -745,6 +748,13 @@ pub enum AgentCommands {
     /// `specs/Agent-Notification-Channel.md` § "TUI injection".
     #[command(hide = true)]
     TurnBoundary(agent::turn_boundary::AgentTurnBoundaryArgs),
+    /// The status-line command Agent Harbor launches Claude Code with: it
+    /// forwards the `prompt_cache` report in Claude Code's status-line input
+    /// to the session recorder, then prints the user's own status line. Always
+    /// exits 0. See `specs/Inbox-Prioritization.md` § "Sources, in order of
+    /// precedence".
+    #[command(hide = true)]
+    StatusLine(agent::status_line::AgentStatusLineArgs),
     /// Report, withdraw or read a confirmed defect.
     ///
     /// The push side of the agent notification channel's `issue.confirmed`
@@ -999,7 +1009,6 @@ impl Cli {
             Some(Commands::Server(_)) => {}
             Some(Commands::Servers(_)) => {}
             Some(Commands::Executor(_)) => {}
-            Some(Commands::Enroll(_)) => {}
             Some(Commands::Editor(_)) => {}
             Some(Commands::EditorMux(_)) => {}
             Some(Commands::Gc(_)) => {}

@@ -128,12 +128,17 @@ have been failing, run just that test on `origin/agents` with
   (plus their dependents), and the whole workspace when that diff cannot be
   computed (no `HEAD` lock, a lock the index does not change or the working
   tree holds differently, a parse error, a lock `version` change, a changed
-  entry no member reaches). The pre-push `clippy-workspace`
+  entry no member reaches). A source of a crate outside the workspace
+  (`vendor/`, patched in by path) selects the members whose locked graph
+  reaches it, and nothing when no member compiles it. A selection of half the
+  members clippy lints or more lints the whole workspace. The pre-push `clippy-workspace`
   hook and CI lint the whole workspace, so a green commit can still be refused
   at push; fix the lint, do not skip the hook. A push that changes no file a
   crate compiles (`.rs`, Cargo files, or a non-Rust file a crate includes or
   its build script reads) lints nothing; one that changes only non-Rust
-  files crates compile lints those crates and their dependents. A push retried after losing the
+  files crates compile lints those crates and their dependents, and one that
+  changes `.pre-commit-config.yaml` or a script the clippy entry runs lints
+  the whole workspace. A push retried after losing the
   race reuses the earlier pass (`scripts/hooks/clippy-push-gate.py`): the same
   tree lints nothing, and a merge or rebase onto the new remote tip without
   hand edits lints only the crates the incoming change reaches. Details:

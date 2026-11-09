@@ -157,6 +157,50 @@ aside and the choice repeats; when none can be, the last refusal is
 answered. An agent with no active account at all is `remote_proxy_no_account`
 (the only code `llm-proxy.unserved-agents = "direct"` falls back on, Q31).
 
+<a id="a-session-whose-account-leaves-the-pool"></a>
+
+**A session whose account leaves the pool (decision Q118).** The proxy
+resolves a session's bound account again for every `CONNECT`, every
+request on a connection whose session another connection switched, and
+every answer of an auth host. When the account is then gone from the proxy
+host's registry (`remote_proxy_account_not_found`, an operator's
+`ah credentials remove`) or not active (`remote_proxy_account_inactive`: a
+status other than active, a credential another device now holds, an
+interrupted handover), the proxy does not refuse a session that did not name
+it. It moves the session before it answers:
+
+- the account is chosen as for a new unnamed session of the same agent
+  under the session's policy (steps 4 and 5), without the lost account and
+  without the affinity record and hint, which named it. Unlike a runtime
+  switch's alternate, a limited account may be chosen: the session has no
+  account to stay on, and a limited one serves it after its reset. The
+  normal limit handling then applies to it as to any bound account
+  ([§ Runtime switching](#runtime-switching-and-wait-out)): a request on it
+  while it is known limited is switched before sending to a permitted
+  alternate that is not limited (`known_limited`) when the wait-out rules
+  call for a switch and one exists, and a limit it meets is held, switched or answered `429` as for any
+  other account;
+- the session, its affinity record and its `session.json` are re-bound to
+  it, and the move is the event `account_switched` with `from_account` the
+  lost account and reason `account_removed` or `account_inactive`, logged
+  and counted like every switch;
+- connections of one session that meet the loss together move it once, and
+  a move counts in the live load of the next selection;
+- with no account left (none permitted, or none that can be presented
+  now), the request is refused `403` `remote_proxy_no_account`, with a
+  message that names the lost account and what happened to it; a policy
+  that admits no account names its own cause
+  (`disjoint-repository-llm-policy`). The binding is kept, so the session
+  moves once an account is added back.
+
+A named session (step 1) is never moved: its refusal stays
+`remote_proxy_account_not_found` or `remote_proxy_account_inactive`. Nor is
+a session over any other refusal of its account (locked, unsupported, a
+held login's own failure): those keep their codes. A tunnel already open
+keeps the credential it was opened with until it closes; the next `CONNECT`
+moves the session. The device's relay needs no new session for any of
+this, so relays built before Q118 recover as soon as the proxy runs it.
+
 ## Affinity
 
 Serves: RAR-AREQ6.
@@ -179,6 +223,28 @@ re-binds it. The binding is durable on the proxy host:
   `account_switched`, `waiting_for_limit_reset` and `limit_wait_completed`
   with the accounts, the reason and the reset time: switches are reported
   against the capture session id.
+- **The operator's log.** An operator must be able to tell from the logs
+  alone which account a device's launch got, without the session files.
+  The proxy logs, at `info`, one `issued capture session` line per capture
+  session, with the `device_id`, the `ah_session_id`, the
+  `capture_session_id`, the `agent`, the `account` label and the
+  `selection_reason`. Every account event above is logged as it is written
+  (`capture session account event`), with the same three ids and its
+  `account`, `from_account` and `reason`. A capture session the proxy
+  refuses is logged with the device id and the refusal code, and with the
+  AH session id once the request was read; so are a request refused for
+  want of a credential and the `no permitted alternate account` line that
+  says why a fault reached the agent. On the device, the launch logs one
+  line when its capture session is opened:
+  `the remote LLM proxy bound the launch to an account`. It names the
+  `ah_session_id`, the `capture_session_id`, the `agent`, the `account`
+  label, the `selection_reason` and the proxy. It goes to the launching
+  `ah` process's log (`agent-harbor.log`); the resident daemon's
+  `daemon.log` does not see launches. A capture session the relay reopens
+  mid-launch (its old one expired or was evicted) is recorded in the
+  relay's tunnel log and, as an `issued capture session` line under the
+  same AH session id, in the proxy's log. None of these lines carries a
+  credential, a placeholder's value or a token.
 
 The device records the answered account as the session row's
 `associated_account` when the row has none (lineage reason `initial`). The
@@ -257,7 +323,9 @@ Serves: RLP-AREQ1, RAR-AREQ4, RAR-AREQ8.
 
 On an upstream `429`, `401` or `403` to a request the proxy forwarded, before
 anything is passed to the agent, the proxy reads the answer's body (at most
-64 KiB; a larger one is passed on untouched) and classifies the fault
+64 KiB; a larger one is passed on untouched) and classifies the fault on the
+body's decoded content
+([§ Fault bodies are read decoded](#fault-bodies-are-read-decoded))
 (`classify_upstream_fault`, with the limit book's held window as the cached
 reset). It then decides with `decide_rate_limit_action`:
 
@@ -294,6 +362,11 @@ reset). It then decides with `decide_rate_limit_action`:
   (`request_detoured`) and the session stays where it is; to an unhealthy
   one, the session is switched as above (`account_switched`, reason
   `account_unhealthy`);
+- an account removed from the pool or made inactive moves an unnamed session
+  as [§ A session whose account leaves the pool](#a-session-whose-account-leaves-the-pool)
+  says (`account_switched`, reason `account_removed` or `account_inactive`,
+  decision Q118), when the proxy next needs the account's credential, with
+  no fault from the provider;
 - a fault to a request sent on the account the session has since left (another
   connection switched it) is replayed at once on the session's current
   account, when that one is not limited and this request has not been sent
@@ -347,11 +420,58 @@ provider that goes through the replay:
   provider's own, unchanged.
 
 A `401` to a login the proxy refreshes (held, Google) keeps Q21: the login is
-refreshed and the `401` passed on. Only the account-bound headers change on a
+refreshed and the `401` passed on (not the organization refusal, § The
+organization refusal). Only the account-bound headers change on a
 replay; the body is the one the agent sent. Only a `401`, `403` or `429` is
 replayed, and only after its whole body (at most 64 KiB) has been read and
 before any byte of it is passed on; a response already streaming to the agent
 is never replayed.
+
+### Fault bodies are read decoded
+
+Serves: RLP-AREQ1. Decision Q116.
+
+The proxy forwards the agent's `Accept-Encoding` upstream unchanged, so the
+provider may compress a fault answer, and Anthropic does: a request offering
+`gzip, deflate, br, zstd` (Claude Code's) gets even a small `401` or `403`
+with `content-encoding: br`. Every decision read from a fault body (the
+organization refusal, the account-level `403` markers, the `401` class
+recorded as health evidence, the limit and usage-limit bodies of
+`classify_upstream_fault`, OpenAI's overload `503`, the `usage_limit_reached`
+reset rewrite) reads its **decoded content**:
+
+- the body is decoded once, when it is buffered (`buffer_fault_body`), from
+  every coding its `Content-Encoding` names: identity, `gzip`/`x-gzip`,
+  `deflate` (zlib-wrapped or raw), `br` and `zstd`, and a list of them
+  (several codings, or several header lines) undone last to first
+  ([RFC 9110 § 8.4](https://www.rfc-editor.org/rfc/rfc9110#section-8.4));
+- the decoded content is bounded by the same 64 KiB as the encoded body,
+  enforced while decoding, so a compressed body that expands past it is
+  never decoded to its end;
+- a body that does not decode (an unknown coding, a corrupt stream) or
+  whose content passes the bound is classified as **matching no rule**:
+  the decision sees an empty body, so only the status and headers inform
+  it (a `429`'s reset headers still do); passing the answer on is never
+  blocked by a body the proxy cannot read;
+- what is passed on to the agent is **unchanged**: the provider's encoded
+  bytes and its headers, `content-encoding` included. A `gzip` body is the
+  HTTP client's own exception, not this rule's: `reqwest` 0.12 is built
+  with its `gzip` decompression only, and decodes a response whose
+  `content-encoding` is exactly `gzip` whoever set `Accept-Encoding`,
+  dropping that header and `content-length`, so a `gzip` fault was already
+  classified decoded and reaches the agent decoded (as before this rule).
+  The one exception the proxy makes is
+  a body the proxy itself rewrites (the earliest-reset `usage_limit_reached`
+  body, Q94; the overload hand-off of
+  [Halt-Discovery.md § Provider overload absorption](Halt-Discovery.md#provider-overload-absorption)):
+  it is written from the decoded content and sent without
+  `content-encoding`.
+
+Before this rule the body was classified as the raw bytes the provider sent,
+so a brotli-compressed organization refusal was not recognised and three
+accounts stayed healthy and selected while refusing every request
+(2026-11-07,
+[issue](../issues/2026-11-07-an-organization-that-disabled-claude-code-subscription-access-strands-sessions-on-its-accounts.org)).
 
 ## Telemetry and health
 
@@ -406,11 +526,14 @@ Not counted, because the proxy caused them or the provider did not send them:
   no health record and no `account_suspect` after it);
 - a `403`: an account-level `403` (suspension, billing) keeps its five-minute
   back-off ([§ Telemetry and health](#telemetry-and-health)), a request-level
-  one is passed on.
+  one is passed on. The one exception is the organization refusal, on a
+  `403` as on a `401` ([§ The organization refusal](#the-organization-refusal)).
 
 A `401` to a login the proxy refreshes (held, Google, an exchanged Cursor
 token) is counted too, and Q21 is unchanged: the login is refreshed and the
-`401` passed on. A refresh that works is followed by a success, which ends
+`401` passed on, except the organization refusal
+([§ The organization refusal](#the-organization-refusal)). A refresh that
+works is followed by a success, which ends
 the episode; one that does not leaves the `401`s coming.
 
 ### States
@@ -455,7 +578,9 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   registry records after the episode began (`ah credentials verify`, a
   re-authentication or new login that verifies, `HealthTelemetry::record_success`),
   which is also the operator's way to clear a mark once the credential is
-  fixed. A second-channel denial is not a recovery.
+  fixed. A second-channel denial is not a recovery. An organization refusal
+  recovers by the verification alone, never by a success
+  ([§ The organization refusal](#the-organization-refusal)).
 
 ### What each state does
 
@@ -468,7 +593,8 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   (`request_detoured`, `from_account` the suspect account, reason
   `suspect_401`). A detour's own fault is recorded (its limit marked, its
   `401` counted) and its answer goes to the agent: a request is detoured at
-  most once. With no alternate (a named session, a single permitted
+  most once (a detour its organization refuses excepted, § The organization
+  refusal). With no alternate (a named session, a single permitted
   account) the `401` goes to the agent. A suspect account's first `401` is
   logged as `account_suspect` (reason: the class) on the session that met
   it. The detoured request's line in `requests.jsonl` names the account
@@ -476,6 +602,7 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   are that account's.
 - **Unhealthy**: the account is held back like a limited one, with no reset
   to wait for: no new session is bound to it (except by the load fallback,
+  never to one its organization refused,
   when every permitted account is held back), it is never an alternate,
   and a session bound to it is switched to a permitted alternate before its
   next request is sent (`account_switched`, reason `account_unhealthy`). The
@@ -483,6 +610,166 @@ healthy ----------> suspect -- or the second channel confirms -----> unhealthy
   way. An unhealthy account names no reset in the agent's last `429`
   (Q94): it is left out of the earliest release. A named session is never
   switched.
+- **Removed or inactive** (not a health state, decision Q118): an account
+  the operator removed from the pool, or that is not active, serves nothing
+  at all; an unnamed session bound to it is moved when its next `CONNECT`
+  resolves it, before anything reaches the provider
+  ([§ A session whose account leaves the pool](#a-session-whose-account-leaves-the-pool)).
+  An unhealthy account's `CONNECT` is still answered, and its session moves
+  at its first request, as above.
+
+### The organization refusal
+
+An account whose organization does not allow its subscription login is
+not a transient fault: an organization admin turned off Claude Code's
+subscription access, and every request on the account is refused until an
+operator acts. Anthropic answers it with a `401` or a `403` whose message is
+"OAuth authentication is currently not allowed for this organization";
+Claude Code shows a Team or Enterprise login "Your organization has disabled
+Claude subscription access for Claude Code" (its `oauth_org_not_allowed`
+error) and stops, and nothing it can do gets past it. Before this rule the
+`403` form matched none of the account-level markers and was passed on, so
+the fleet's sessions on such an account sat at the message, and selection
+kept handing the account out (2026-11-07, two accounts, at least four
+launches).
+
+The proxy recognises the answer by that phrase (case-insensitive, on a
+`401` or a `403`; `ah_credentials::account_health::is_organization_refusal`),
+in the body's decoded content whatever coding the provider compressed it
+with ([§ Fault bodies are read decoded](#fault-bodies-are-read-decoded),
+Q116), and, on its **first** occurrence:
+
+- marks the account **unhealthy at once**, with no persistence window and
+  no second-channel check (they could only confirm what the provider
+  already said): cause `organization_refused`, class `oauth_org_not_allowed`,
+  the count and times kept as for any episode. A suspect account, or one
+  unhealthy for another cause, takes the refusal as its cause;
+- switches the session to a permitted alternate and replays the request
+  there, as for an unhealthy account's `401` (`account_switched`, reason
+  `account_unhealthy`); the agent gets the alternate's answer. A login the
+  proxy refreshes is refreshed by its `401` as before, but the refusal is
+  not passed on for the agent to retry (Q21's exception: no refresh changes
+  it). A detour's own refusal (the request was detoured off a suspect
+  account onto one its organization refuses) is detoured once more, within
+  the replay bound, with reason `organization_refused`; the session stays
+  on its own account. With no alternate (a named session, a single
+  permitted account) the refusal goes to the agent: the proxy cannot park
+  the device's session (decision Q37), and the mark is what the operator
+  acts on. A refusal of a WebSocket upgrade reaches the agent too: an
+  upgrade is neither recognised nor replayed. In a session whose credential shim carries the
+  switch ([Credential-Switching-Shim.md](3rd-Party-Agents/Credential-Switching-Shim.md)),
+  the switch is ordered through the shim and the agent retries on the
+  alternate, instead of the proxy replaying the request;
+- holds the account back from selection, more firmly than another unhealthy
+  account: it is never the load fallback and no affinity or associated-account
+  hint binds a session to it, because unlike a limited account it never
+  serves again by itself (a named session that names it is still served).
+
+The mark is not cleared by a successful answer to another endpoint,
+because the account's other endpoints (its profile, its usage) keep
+answering it while inference is refused. It ends with a verification
+recorded after it (`ah credentials verify`, a re-authentication or a new
+login), or when the proxy's own re-check finds inference served again
+([§ Tracking a refusal to its resolution](#tracking-a-refusal-to-its-resolution),
+RLP-AREQ7); if the refusal recurs the account is marked again at its first
+answer. `ah credentials status` shows it as "refused by its organization".
+The `403` form adds no five-minute back-off: the mark alone holds the
+account back, so its end makes the account selectable at once.
+
+A build from before this rule cannot read a health file holding the
+`organization_refused` cause: its `ah credentials status` shows no health
+at all, and a proxy downgraded to it starts with no marks. Builds from this
+rule on read a cause they do not know as unhealthy for an unknown
+cause, and keep the rest of the file.
+
+### Tracking a refusal to its resolution
+
+Serves: [RLP-AREQ7](Remote-LLM-Proxy.md#rlp-areq7-an-account-its-organization-refuses-is-tracked-until-its-access-returns).
+
+An organization refusal has an outside cause that the proxy cannot see: an
+admin turned the access off, or the subscription is paused (on 2026-11-07
+one of the two refused accounts had an unpaid invoice; the provider's answer
+is the same for both). It ends when someone outside the fleet acts, at a
+time nobody tells the proxy. The proxy therefore finds the end itself, and
+keeps the episode where the operator can follow it.
+
+**The re-check.** For every account marked with the cause
+`organization_refused`, the proxy sends one re-check off the request path:
+the first `organization-refusal-recheck-interval` after the mark (key in
+`[credentials.switching]`, default **1 hour**, clamped to 10 minutes - 24
+hours), then once per interval while the mark stands, and at most one in
+flight per account. A re-check is one minimal inference request with the
+account's credential, the request shape of the setup-token probe (one
+message, at most one output token, the cheapest model the account's
+provider serves to it; [Account-Limits-Dashboard.md § Staleness-triggered
+refresh and the setup-token probe](Account-Limits-Dashboard.md#staleness-triggered-refresh-and-the-setup-token-probe)).
+It is attributed to no capture session and to no device. Its outcome:
+
+- **`refused`**: a `401` or `403` that is the organization refusal
+  (`is_organization_refusal`). The mark stays; the record counts the check.
+- **`restored`**: a status below 400, or a `429` that is not the refusal
+  (the provider authenticated the account and answered with a limit). The
+  mark ends with the recovery cause `recheck` at once: the account is
+  selectable again (a `429` marks it limited as any limit does), and the
+  proxy logs `account_recovered` (reason `recheck`) with the episode's
+  duration.
+- **`inconclusive`**: anything else (another `401`/`403`, a `5xx`, a
+  timeout, a credential the proxy cannot load or refresh). The mark stays;
+  the next check runs at the next interval. A check never refreshes the
+  stored login beyond what a request on it would.
+
+Rationale for ending the mark on a re-check: unlike the profile and usage
+endpoints, an inference answer is the very thing the refusal withheld, so
+it is first-hand evidence that the access is back. The operator decided
+this on 2026-11-08, accepting the proposal that a successful probe clears
+the mark rather than only flagging it for a manual verification.
+
+Quota: a refused re-check spends none (the provider served nothing). The
+one re-check that comes back `restored` spends one request of at most one
+output token per episode; this is the second exception to
+[AL-AREQ11](Account-Limits-Dashboard.md#al-areq11-collecting-limits-spends-no-model-quota),
+and it applies only to accounts the provider is refusing.
+
+**The record.** The account's `account-health.json` record
+([§ Evidence](#evidence-and-ah-credentials-status)) gains `rechecks`
+(count), `last_recheck_at_ms`, `last_recheck_outcome` (`refused`,
+`restored`, `inconclusive`) and `last_recheck_detail` (the provider's error
+code or the HTTP status, never a body); an ended refusal episode gains
+`recovered.cause` `recheck` or `verified`. The record of an ended refusal
+episode is kept **30 days** after it ended (other ended episodes: a day), so
+the operator can see when and how it was resolved. A build that predates
+these fields keeps reading the file (unknown fields are kept, as for an
+unknown cause).
+
+**The operator's note.** `ah credentials note <account> <text>` (on the
+proxy host; `--clear` removes it) stores a short free-text note on the
+account's registry entry, with its time: the cause the operator learned and
+who resolves it ("unpaid invoice; owner pays by Nov 10"). The registry,
+not the health file, holds it, so the proxy remains the one writer of
+`account-health.json`. `ah credentials status` shows the note under the
+health block, `--json` as `note` and `note_at_ms`; it is never exported as a
+metric label.
+
+**Where the operator sees it.**
+
+- `ah credentials status`: AVAILABLE reads `refused by its organization
+since <time>`; the single-account view adds the re-checks (count, the
+  last one's time and outcome, the next one's time) and the note; an
+  episode resolved within 30 days reads `refusal resolved <time> by
+<recheck|verification> after <duration>`.
+- The proxy's `accounts` status document carries the same fields.
+- Metrics ([Remote-LLM-Proxy.md § Metrics](Remote-LLM-Proxy.md#metrics)):
+  `account_health_cause{agent,account,cause}` (1 for the current unhealthy
+  cause), `account_refused_since_timestamp_seconds{agent,account}`,
+  `account_refusal_last_recheck_timestamp_seconds{agent,account}`,
+  `account_refusal_rechecks_total{agent,account,outcome}` and
+  `account_refusal_resolved_timestamp_seconds{agent,account,cause}` (for
+  the 30 days the ended record is kept).
+- Grafana (infra, `services/monitoring/dashboards/agent-harbor-control-plane.json`):
+  a table of refused accounts (account, since, how long, last re-check and
+  outcome) and of refusals resolved in the last 30 days; an alert rule that
+  fires when an account is refused, so the operator learns of it without
+  looking.
 
 ### Local mode
 
@@ -513,7 +800,11 @@ the same rule with the same state machine
 
 Local mode uses the default thresholds (3 minutes, two `401`s), keeps its
 records in memory only (no health file; `ah credentials status` shows the
-remote proxy host's) and has no second channel.
+remote proxy host's) and has no second channel. It does not recognise the
+organization refusal yet ([§ The organization refusal](#the-organization-refusal)
+is the remote proxy's): there its `401` form counts as any `401`, and its
+`403` form is passed on to the agent (the local switcher's own error
+classification reads it as a request-level `403`).
 
 ### The second channel
 
@@ -869,3 +1160,50 @@ hi claude` started on an account `ah credentials status` showed at 100 %
   roll-over, which already serves the request on a free account before the
   agent sees the `429`". A cold prompt cache on the alternate costs less
   than a turn the agent abandons.
+- **Q116. A fault body is classified on its decoded content.** _Resolved
+  (2026-11-07, fleet issue
+  [2026-11-07 an organization that disabled Claude Code subscription access](../issues/2026-11-07-an-organization-that-disabled-claude-code-subscription-access-strands-sessions-on-its-accounts.org),
+  reopened):_ every decision read from a buffered fault body reads it
+  decoded from its `Content-Encoding` (identity, `gzip`/`x-gzip`, `deflate`,
+  `br`, `zstd`, and a stacked list undone in order), bounded at 64 KiB of
+  decoded content; a body that does not decode or passes the bound
+  recognises nothing and is passed on. The agent is passed the provider's
+  bytes and headers unchanged; only a body the proxy rewrites is sent
+  decoded, without `content-encoding`
+  ([§ Fault bodies are read decoded](#fault-bodies-are-read-decoded)).
+  Rationale: the agent's `Accept-Encoding` is forwarded (the proxy must not
+  change what the agent negotiated), the proxy's HTTP client decodes only
+  `gzip` (the one `reqwest` decompression feature built), and Anthropic
+  compresses its errors with `br`; a
+  classifier fed the raw bytes missed the organization refusal on every
+  production request. Decoding only for the decision, rather than stripping
+  `Accept-Encoding` upstream, leaves the agent's traffic as it was.
+- **Q118. A session whose account leaves the pool moves to another
+  account.** _Resolved (2026-11-08, decided by the fleet's main-manager,
+  fleet issue
+  [2026-11-08 a session bound to a removed account is refused until its agent is relaunched](../issues/2026-11-08-a-session-bound-to-a-removed-account-is-refused-until-its-agent-is-relaunched.org)):_
+  when the account an unnamed session is bound to is removed from the proxy
+  host's registry (`remote_proxy_account_not_found`) or not active
+  (`remote_proxy_account_inactive`, including a credential another device
+  now holds), the proxy re-binds the session, wherever it resolves the
+  account (`CONNECT`, a connection whose session another switched, an auth
+  host), to the account a new unnamed session of the agent would get under
+  its policy without the lost one (a limited account allowed), and records
+  `account_switched` with reason `account_removed` or `account_inactive`.
+  With no account left it refuses `403` `remote_proxy_no_account`, naming
+  the lost account. A named session is never moved (step 1, Q37). The
+  device's relay passes on the proxy's refusal of its own capture-session
+  request, and spaces those requests 10 s apart, doubling after each
+  failure to at most 5 minutes
+  ([LLM-Request-Capture.md LRC-AREQ5](LLM-Request-Capture.md#lrc-areq5)).
+  Rationale: Q111 made these refusals final because retrying cannot change
+  them until an operator acts; removing the account _is_ the operator's act,
+  and an unnamed session was never tied to that account by anyone's choice,
+  so the refusal is final for the binding, not the session. Before Q118
+  every `CONNECT` of such a session was refused until its agent was
+  relaunched (777 refusals over 4 sessions on 3 devices in the incident),
+  because the unhealthy switch runs on a forwarded request and a removed
+  account never reaches one. Doing it on the proxy rather than by relay
+  re-registration covers relays already deployed, guest relays, held-login
+  sessions (whose relay would refuse a new session bound to a login of
+  another shape) and the in-tunnel and auth-host paths the relay cannot see.

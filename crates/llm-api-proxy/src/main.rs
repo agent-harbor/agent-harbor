@@ -450,7 +450,21 @@ static VERSION_LINE: std::sync::LazyLock<String> =
 #[command(name = "llm-api-proxy")]
 #[command(about = "LLM API Proxy for testing and development")]
 #[command(version = VERSION_LINE.as_str())]
+// The logging flags of the CLI policy (`specs/Logging-Guidelines.md`
+// § Command-Line Interface Policy) are global here, so they may follow the
+// subcommand (`llm-api-proxy proxy --log-file proxy.log`) as well as precede
+// it. `ah` itself, which flattens the same arguments, takes them only before
+// its subcommand; `ah_logging::CliLoggingArgs` is left as it is for them.
+#[command(mut_arg("log_level", |arg| arg.global(true)))]
+#[command(mut_arg("log_format", |arg| arg.global(true)))]
+#[command(mut_arg("log_dir", |arg| arg.global(true)))]
+#[command(mut_arg("log_file", |arg| arg.global(true)))]
 struct Cli {
+    /// `--log-level`, `--log-format`, `--log-dir` and `--log-file`, for
+    /// every command ([`LogDestination::resolve`], [`log_filter`]).
+    #[command(flatten)]
+    logging: ah_logging::CliLoggingArgs,
+
     #[command(subcommand)]
     command: Commands,
 }
@@ -1162,6 +1176,20 @@ enum Commands {
         )]
         remote_proxy_credential_fifo: Option<PathBuf>,
 
+        /// The launch's capture-session replay: the JSON body `ah` opened the
+        /// capture session with and the placeholder descriptor the proxy
+        /// answered (`{"request", "placeholder"}`). The relay sends the request
+        /// again to open a new session when the remote proxy closes or no
+        /// longer knows the one on the credential pipe (LRC-AREQ5 of `specs/LLM-Request-Capture.md`).
+        /// Read once, before the agent starts; it holds no secret. Without it
+        /// the relay keeps presenting the closed session.
+        #[arg(
+            long = "remote-proxy-capture-session-request",
+            value_name = "FILE",
+            requires = "remote_proxy"
+        )]
+        remote_proxy_capture_session_request: Option<PathBuf>,
+
         /// Open the TCP connection to the remote proxy at this address
         /// (`IP:PORT`) instead of the `--remote-proxy` URL's host and port.
         /// The TLS handshake still verifies the URL's host against
@@ -1414,17 +1442,10 @@ enum Commands {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
-    // The device relay (`raw-tls-mitm-launch --remote-proxy`) shares its
-    // stdout with the agent it starts (`--inherit-child-stdio`), so its log
-    // goes to stderr: on stdout it would land inside the agent's own output,
-    // even in the middle of a line.
-    init_tracing(matches!(
-        cli.command,
-        Commands::RawTlsMitmLaunch {
-            remote_proxy: Some(_),
-            ..
-        }
-    ));
+    // Kept alive until the process ends; the launches below drop it before
+    // `process::exit`, which runs no destructor, so the file gets their last
+    // records.
+    let logging_guard = init_logging(&cli);
 
     match cli.command {
         Commands::Proxy {
@@ -1547,6 +1568,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             remote_proxy_ca,
             remote_proxy_ca_sha256,
             remote_proxy_credential_fifo,
+            remote_proxy_capture_session_request,
             remote_proxy_dial,
             remote_proxy_session_hosts,
             remote_proxy_credential_shim_root,
@@ -1569,6 +1591,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         ca: remote_proxy_ca,
                         ca_sha256: remote_proxy_ca_sha256,
                         credential_fifo: remote_proxy_credential_fifo,
+                        capture_session_request: remote_proxy_capture_session_request,
                         dial: remote_proxy_dial,
                         session_hosts: remote_proxy_session_hosts,
                         credential_shim: CredentialShimCliArgs {
@@ -1592,6 +1615,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     command,
                 )
                 .await?;
+                drop(logging_guard);
                 std::process::exit(exit_code);
             }
             let exit_code = run_raw_tls_mitm_launch(
@@ -1657,6 +1681,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 command,
             )
             .await?;
+            drop(logging_guard);
             std::process::exit(exit_code);
         }
         Commands::AccountCacheSimulator {
@@ -2191,13 +2216,195 @@ fn run_rotate_ca(
 /// WebSocket upgrades carrying the injected or rewritten account credential.
 const CREDENTIAL_BEARING_LOG_TARGETS: &[&str] = &["tungstenite::handshake::client=debug"];
 
-/// Install the log subscriber: on stdout, or on stderr with `to_stderr`.
-/// Every record passes `redact_secrets` on its way out, so an upstream's
-/// error text that quotes a credential is scrubbed (specs/Fleet-Observability.md
-/// FOBS-AREQ4).
-fn init_tracing(to_stderr: bool) {
-    let mut env_filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new("info,llm_api_proxy=debug"));
+/// Where this process's log goes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LogDestination {
+    Stdout,
+    Stderr,
+    /// A file: one named by `--log-file` / `--log-dir`, or, for a launch
+    /// whose stdio is the agent's terminal, `AH_LOG_FILE` or the standard
+    /// `llm-api-proxy` log file.
+    File(PathBuf),
+}
+
+/// The component name of the log file a launch writes when its caller named
+/// none (`AH_LOG_FILE`), and of the file `--log-dir` alone names.
+const LOG_COMPONENT: &str = "llm-api-proxy";
+
+impl LogDestination {
+    /// The destination for `cli`, reading `AH_LOG_FILE` from the
+    /// environment ([`Self::resolve`]).
+    fn for_cli(cli: &Cli) -> Self {
+        Self::resolve(
+            &cli.command,
+            &cli.logging,
+            std::env::var_os(ah_logging::AH_LOG_FILE_ENV),
+        )
+    }
+
+    /// Where `command` logs (`specs/LLM-Request-Capture.md` § "The wrapper's
+    /// own log"), in this order:
+    ///
+    /// 1. `--log-file` / `--log-dir`, for every command: the file they name
+    ///    (`ah_logging::CliLoggingArgs::resolve_log_path`; `--log-dir` alone
+    ///    names `llm-api-proxy.log` in it). An explicit flag wins over
+    ///    `AH_LOG_FILE`.
+    /// 2. `AH_LOG_FILE`, only for a command `ah` starts
+    ///    ([`Self::started_by_ah`]). An agent's shell inside an `ah` session
+    ///    inherits `ah`'s `AH_LOG_FILE`; a `proxy` or `serve-remote` an
+    ///    operator runs there by hand must not log into `ah`'s file.
+    /// 3. A launch that hands its own stdio to the agent
+    ///    (`raw-tls-mitm-launch --inherit-child-stdio`, local or device
+    ///    relay) shares the agent's terminal, a recorded session's PTY on
+    ///    which the agent's TUI is drawn, so it never logs there: without
+    ///    either of the above it logs to the standard `llm-api-proxy` log
+    ///    file.
+    /// 4. Otherwise the operator's terminal: stdout, except the device relay
+    ///    without inherited stdio, which keeps stderr.
+    fn resolve(
+        command: &Commands,
+        logging: &ah_logging::CliLoggingArgs,
+        ah_log_file: Option<std::ffi::OsString>,
+    ) -> Self {
+        if let Some(path) = Self::named_by_flags(logging) {
+            return Self::File(path);
+        }
+        if let Some(path) = ah_log_file
+            .filter(|path| !path.is_empty())
+            .filter(|_| Self::started_by_ah(command))
+        {
+            return Self::File(PathBuf::from(path));
+        }
+        match command {
+            Commands::RawTlsMitmLaunch {
+                inherit_child_stdio: true,
+                ..
+            } => Self::File(ah_logging::get_standard_log_path_for_component(
+                LOG_COMPONENT,
+            )),
+            // Without `--inherit-child-stdio` the agent's output goes to the
+            // launch directory and the relay's stdout is its caller's; the
+            // relay keeps its log on stderr as before, apart from the
+            // `[llm-api-proxy]` lines it prints on stdout.
+            Commands::RawTlsMitmLaunch {
+                remote_proxy: Some(_),
+                ..
+            } => Self::Stderr,
+            _ => Self::Stdout,
+        }
+    }
+
+    /// The file `--log-file` / `--log-dir` name, if either is given and not
+    /// empty.
+    fn named_by_flags(logging: &ah_logging::CliLoggingArgs) -> Option<PathBuf> {
+        let named = ah_logging::CliLoggingArgs {
+            log_file: logging.log_file.clone().filter(|file| !file.is_empty()),
+            log_dir: logging.log_dir.clone().filter(|dir| !dir.is_empty()),
+            ..ah_logging::CliLoggingArgs::default()
+        };
+        // With either set, `resolve_log_path` names the file from them alone
+        // and never consults `AH_LOG_FILE` (only its no-flag fallback, the
+        // standard path, does).
+        (named.log_file.is_some() || named.log_dir.is_some())
+            .then(|| named.resolve_log_path(LOG_COMPONENT))
+    }
+
+    /// The commands `ah` starts, and so the only ones `AH_LOG_FILE` applies
+    /// to. Each spawning site passes `--inherit-child-stdio`:
+    ///
+    /// - `raw-tls-mitm-launch --inherit-child-stdio`, the request-capture
+    ///   wrapper of a local launch (`ah-cli`
+    ///   `agent_launchers::wrap_command_with_transparent_request_capture_backend`);
+    /// - the same, in collection mode (`ah-cli`
+    ///   `agent_launchers::CollectionCapturePlan::wrapper_args`);
+    /// - the same, as the device relay of a remote-proxy launch, with
+    ///   `--remote-proxy` (`ah-cli` `agent::remote_llm_proxy::wrap_in_relay`).
+    ///
+    /// `ah agent start` sets `AH_LOG_FILE` on the wrapper to its own log file
+    /// (`agent::start`, `get_current_log_file_path`).
+    ///
+    /// No other subcommand is started by `ah`: `test-server` is started only
+    /// by test harnesses, `serve-remote`, `proxy`, `raw-tls-mitm`,
+    /// `credential-broker-serve` and `account-cache-simulator` by an operator,
+    /// a service manager or a script. A launch run by hand with
+    /// `--inherit-child-stdio` inside an `ah` session cannot be told apart
+    /// from `ah`'s and logs into `AH_LOG_FILE` too.
+    fn started_by_ah(command: &Commands) -> bool {
+        matches!(
+            command,
+            Commands::RawTlsMitmLaunch {
+                inherit_child_stdio: true,
+                ..
+            }
+        )
+    }
+}
+
+/// The variable that sets the log file's filter: an `EnvFilter` directive
+/// string, as `RUST_LOG` takes, in place of [`DEFAULT_LOG_FILTER`]. A
+/// diagnostic knob that works in both directions: it may raise the level
+/// (`trace`) or lower it (`warn`, `off`).
+const PROXY_LOG_ENV: &str = "AH_LLM_API_PROXY_LOG";
+
+/// The wrapper's own filter when `RUST_LOG` (on stdout or stderr) or
+/// `AH_LLM_API_PROXY_LOG` (in a log file) names none, and `--log-level`
+/// was not given.
+const DEFAULT_LOG_FILTER: &str = "info,llm_api_proxy=debug";
+
+/// The log filter for `destination`, and a note for the log when a filter it
+/// was given does not parse.
+///
+/// An explicit `--log-level` (`level`) sets that level for every target and
+/// wins over both variables (specs/Logging-Guidelines.md § Environment
+/// Variable Integration: the CLI takes precedence over `RUST_LOG`). The
+/// variables are inherited, and an agent's shell inside a recorded session
+/// carries the recorder's `RUST_LOG=error`; a flag typed there must not be
+/// silently overruled by it.
+///
+/// Without the flag, a variable replaces [`DEFAULT_LOG_FILTER`] when it is
+/// set and parses: on stdout or stderr `RUST_LOG` (`rust_log`), in a log file
+/// `AH_LLM_API_PROXY_LOG` (`proxy_log`). A log file ignores `RUST_LOG`: a
+/// launch logs to a file because its stdio is the agent's terminal, and the
+/// `RUST_LOG` it inherits there is the recorder's quiet default for that
+/// terminal (`error`, `ah_recorder::pty::apply_recorded_child_logging_defaults`),
+/// not a choice for the file. `AH_LLM_API_PROXY_LOG` applies when set and
+/// not empty, whether it raises the level or lowers it; one that does not
+/// parse leaves the default filter and is noted. Whatever the filter, the
+/// credential-bearing targets are capped.
+fn log_filter(
+    destination: &LogDestination,
+    level: Option<ah_logging::CliLogLevel>,
+    rust_log: Option<&str>,
+    proxy_log: Option<&str>,
+) -> (EnvFilter, Option<String>) {
+    let mut note = None;
+    let chosen = match (level, destination) {
+        (Some(level), _) => Some(EnvFilter::new(level.to_string())),
+        (None, LogDestination::File(_)) => match proxy_log
+            .filter(|directives| !directives.is_empty())
+        {
+            None => None,
+            Some(directives) => match EnvFilter::try_new(directives) {
+                Ok(filter) => Some(filter),
+                Err(error) => {
+                    // Scrubbed before it is quoted: the quoting escapes a
+                    // newline as `\n` and a quote as `\"`, which would hide
+                    // a key after it from the scrubber's word boundary, or
+                    // end a token's match early.
+                    let shown = ah_rest_api_contract::redaction::redact_secret_tokens(directives);
+                    note = Some(format!(
+                        "{PROXY_LOG_ENV}={shown:?} is not a log filter ({error}); the \
+                         default filter {DEFAULT_LOG_FILTER} applies"
+                    ));
+                    None
+                }
+            },
+        },
+        (None, LogDestination::Stdout | LogDestination::Stderr) => {
+            rust_log.and_then(|directives| EnvFilter::try_new(directives).ok())
+        }
+    };
+    let mut env_filter = chosen.unwrap_or_else(|| EnvFilter::new(DEFAULT_LOG_FILTER));
     // The directives are constants checked by
     // `credential_bearing_log_targets_parse`; a failed parse is impossible.
     for directive in CREDENTIAL_BEARING_LOG_TARGETS {
@@ -2205,17 +2412,109 @@ fn init_tracing(to_stderr: bool) {
             env_filter = env_filter.add_directive(directive);
         }
     }
+    (env_filter, note)
+}
 
-    let builder = tracing_subscriber::fmt().with_env_filter(env_filter).with_target(true);
-    let _ = if to_stderr {
-        builder
-            .with_writer(ah_logging::RedactingMakeWriter::new(std::io::stderr))
-            .try_init()
-    } else {
-        builder
-            .with_writer(ah_logging::RedactingMakeWriter::new(std::io::stdout))
-            .try_init()
+/// Install the log subscriber for `cli`: at [`LogDestination::for_cli`],
+/// filtered by [`log_filter`], in the `--log-format` format (plaintext when
+/// not given).
+fn init_logging(cli: &Cli) -> Option<ah_logging::LoggingGuard> {
+    init_tracing(
+        LogDestination::for_cli(cli),
+        cli.logging.log_level,
+        cli.logging.log_format.unwrap_or(ah_logging::LogFormat::Plaintext),
+    )
+}
+
+/// Install the log subscriber at `destination`. Every record passes
+/// `redact_secrets` on its way out, so an upstream's error text that quotes a
+/// credential is scrubbed (specs/Fleet-Observability.md FOBS-AREQ4).
+///
+/// A log file that cannot be opened leaves the process without a log rather
+/// than falling back to a terminal the agent draws on; the reason is the one
+/// line written to stderr, before the agent starts. An
+/// `AH_LLM_API_PROXY_LOG` that does not parse is said the same way, in one
+/// line on stderr scrubbed as the records are, as well as in a WARN record in
+/// the log file. A process
+/// that logs to a file also records its panics there
+/// (`ah_logging::install_panic_hook`).
+fn init_tracing(
+    destination: LogDestination,
+    level: Option<ah_logging::CliLogLevel>,
+    format: ah_logging::LogFormat,
+) -> Option<ah_logging::LoggingGuard> {
+    let (env_filter, note) = log_filter(
+        &destination,
+        level,
+        std::env::var("RUST_LOG").ok().as_deref(),
+        std::env::var(PROXY_LOG_ENV).ok().as_deref(),
+    );
+
+    match destination {
+        LogDestination::File(path) => {
+            match ah_logging::init_to_file_with_filter(
+                env_filter,
+                format,
+                &path,
+                ah_logging::FileLoggingConfig::default(),
+            ) {
+                Ok(guard) => {
+                    ah_logging::install_panic_hook();
+                    if let Some(note) = note {
+                        say_before_the_agent_starts(&note);
+                        tracing::warn!("{note}");
+                    }
+                    Some(guard)
+                }
+                Err(error) => {
+                    say_before_the_agent_starts(&format!(
+                        "cannot open the log file {}: {error:#}; this launch keeps no log",
+                        path.display()
+                    ));
+                    // Without a log, this line is the only way the operator
+                    // who set the variable learns that it was not used.
+                    if let Some(note) = note {
+                        say_before_the_agent_starts(&note);
+                    }
+                    None
+                }
+            }
+        }
+        LogDestination::Stderr => {
+            init_terminal_log(env_filter, format, std::io::stderr);
+            None
+        }
+        LogDestination::Stdout => {
+            init_terminal_log(env_filter, format, std::io::stdout);
+            None
+        }
+    }
+}
+
+/// Install the log subscriber on a terminal stream, in `format`.
+fn init_terminal_log<W>(env_filter: EnvFilter, format: ah_logging::LogFormat, writer: W)
+where
+    W: for<'writer> tracing_subscriber::fmt::MakeWriter<'writer> + Send + Sync + 'static,
+{
+    let builder = tracing_subscriber::fmt()
+        .with_env_filter(env_filter)
+        .with_target(true)
+        .with_writer(ah_logging::RedactingMakeWriter::new(writer));
+    let _ = match format {
+        ah_logging::LogFormat::Plaintext => builder.try_init(),
+        ah_logging::LogFormat::Json => builder.json().try_init(),
     };
+}
+
+/// Say `line` on stderr, as one line of the wrapper's own, while it sets up
+/// its log. The agent has not started: the terminal is still the operator's.
+/// The line is scrubbed as a record is by the log's writer
+/// (`redact_secret_tokens`), so a credential in it, such as one pasted into
+/// `AH_LLM_API_PROXY_LOG`, is not echoed.
+fn say_before_the_agent_starts(line: &str) {
+    use std::io::Write as _;
+    let said = ah_rest_api_contract::redaction::redact_secret_tokens(line);
+    let _ = writeln!(std::io::stderr().lock(), "llm-api-proxy: {said}");
 }
 
 /// Handle exposed by [`NotificationSocketServer`] for graceful shutdown
@@ -2513,6 +2812,10 @@ struct SecretShieldingCliArgs {
 /// on the response.
 struct ShieldingComponents {
     request_shield_runtime: Arc<RequestShieldRuntime>,
+    /// The session's telemetry scanner over the same known values, so an
+    /// exported span carries the placeholder the provider saw
+    /// (`specs/OpenTelemetry-Observability-Export.md` § "Structural Rules").
+    telemetry_shield: ah_otel::TelemetryShield,
     /// `None` for a `third_party_no_store` session. Not "disabled": TPWI M16
     /// deliverable 2 requires the reversible un-shield to be structurally
     /// unavailable, and
@@ -2610,6 +2913,7 @@ fn build_shielding_components(
     Some(ShieldingComponents {
         request_shield_runtime,
         response_rehydrator,
+        telemetry_shield: llm_api_proxy::secret_shielding::telemetry_shield(Some(&resolved)),
     })
 }
 
@@ -2751,6 +3055,8 @@ struct RemoteRelayCliArgs {
     ca: Option<PathBuf>,
     ca_sha256: Option<String>,
     credential_fifo: Option<PathBuf>,
+    /// `--remote-proxy-capture-session-request` (LRC-AREQ5).
+    capture_session_request: Option<PathBuf>,
     dial: Option<SocketAddr>,
     session_hosts: Vec<String>,
     credential_shim: CredentialShimCliArgs,
@@ -2863,6 +3169,13 @@ async fn run_remote_relay_launch(
     // without consuming the pipe.
     let placeholder: SocketAddr = SocketAddr::new(listen, 0);
     expand_child_env_templates(&child_env_templates, placeholder)?;
+    // LRC-AREQ5: read before the credential too, so a bad file fails the
+    // launch without consuming the pipe.
+    let capture_session_replay = args
+        .capture_session_request
+        .as_deref()
+        .map(relay::read_capture_session_replay)
+        .transpose()?;
 
     #[cfg(unix)]
     let credential = relay::read_credential_fifo(
@@ -2889,6 +3202,10 @@ async fn run_remote_relay_launch(
             "remote_relay_unsupported_on_platform: the device relay takes its credential on a \
              named pipe, which this build supports on Unix and Windows only",
         )));
+    };
+    let credential = match capture_session_replay {
+        Some(replay) => credential.with_capture_session_replay(replay),
+        None => credential,
     };
 
     let exit_code = relay::run_launch(relay::RelayLaunch {
@@ -3439,13 +3756,22 @@ async fn run_raw_tls_mitm_launch(
     // `session_trust` was resolved at the very top of this function, before any
     // side effect — see the comment there for why the position matters.
     let shielding = build_shielding_components(&secret_shielding, &session_trust);
-    let (request_shield_runtime, response_rehydrator) = match shielding {
+    let (request_shield_runtime, response_rehydrator, telemetry_shield) = match shielding {
         Some(components) => (
             Some(components.request_shield_runtime),
             components.response_rehydrator,
+            components.telemetry_shield,
         ),
-        None => (None, None),
+        None => (
+            None,
+            None,
+            llm_api_proxy::secret_shielding::telemetry_shield(None),
+        ),
     };
+    // OpenTelemetry: the session's LLM spans, when the launcher handed this
+    // wrapper an enabled `[telemetry.otel]` table.
+    let telemetry = llm_api_proxy::otel::ProxyTelemetry::install_from_env_or_log(telemetry_shield);
+    let telemetry_for_shutdown = telemetry.clone();
     // Native SSH-Remote-Sessions routing (Proxy-Driven-Command-Routing, M20
     // steps 3-4): when the launcher requests proxy-sourced command routing
     // (`--populate-command-allowlist`, emitted by `ah agent start` for native
@@ -3546,6 +3872,7 @@ async fn run_raw_tls_mitm_launch(
             event_tx: notification_event_tx.clone(),
             request_shield_runtime,
             response_rehydrator,
+            telemetry,
             shield_event_tx: None,
             pattern_event_tx: None,
             allowlist: allowlist_handle,
@@ -3792,18 +4119,43 @@ async fn run_raw_tls_mitm_launch(
     // it. On Linux the agent runs as this process's stand-in: termination
     // signals are passed on, the agent dies with this process, and the exit
     // code is the agent's (`ah_proc_contain::forward_signals`).
+    // The agent draws on the terminal this process shares with it: while it
+    // runs, nothing of this process's goes to stderr (its log is a file,
+    // `LogDestination`; ah-logging's own notices and a panic's message wait).
+    // When this process exits because of a stop received meanwhile, the
+    // notices kept until then go to the log file instead; a stop it outlives
+    // leaves them for stderr (`llm_api_proxy::terminal_reservation`).
+    let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
+    spawn_test_panic_trigger();
     #[cfg(target_os = "linux")]
     let exit_code = {
         let mut agent = child.into_std();
-        let status = tokio::task::spawn_blocking(move || {
-            ah_proc_contain::forward_signals::run_as_stand_in(&mut agent)
+        tokio::task::spawn_blocking(move || {
+            llm_api_proxy::terminal_reservation::run_agent_as_stand_in(
+                &mut agent,
+                stderr_reservation,
+            )
         })
         .await
-        .map_err(std::io::Error::other)??;
-        ah_proc_contain::forward_signals::stand_in_exit_code(status)
+        .map_err(std::io::Error::other)??
     };
+    // Elsewhere a stop is not passed on and ends this process at once
+    // (issue 2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent).
     #[cfg(not(target_os = "linux"))]
-    let exit_code = child.status().await?.code().unwrap_or(128);
+    let exit_code = {
+        #[cfg(unix)]
+        let kept_notices_on_stop =
+            llm_api_proxy::terminal_reservation::KeptNoticesOnStop::while_reserved(
+                stderr_reservation.is_some(),
+            );
+        let exit_code = child.status().await?.code().unwrap_or(128);
+        #[cfg(unix)]
+        drop(kept_notices_on_stop);
+        // The agent exited and this process outlived every stop meanwhile:
+        // the terminal is the operator's again.
+        drop(stderr_reservation);
+        exit_code
+    };
     // Graceful shutdown sequence:
     //
     // 1. Stop the accept loop so no new connection can enter the tracker.
@@ -3869,12 +4221,53 @@ async fn run_raw_tls_mitm_launch(
         let _ = server_join.await;
     }
     finish_capture_log(capture_tx, capture_task, RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT).await?;
+    // 5. Ship the drained exchanges' LLM spans (bounded, like every drain
+    //    here): the exporter batches on a timer, so the last turn's spans
+    //    would otherwise still be queued when this process exits.
+    if let Some(telemetry) = &telemetry_for_shutdown {
+        if !telemetry.flush(RAW_MITM_SHUTDOWN_DRAIN_TIMEOUT).await {
+            tracing::warn!("OpenTelemetry flush timed out; the last LLM spans may be lost");
+        }
+    }
     // After the drain above, every exchange that completed is in the ledger.
     if let Some(ledger) = account_cache_ledger {
         ledger.write_summary(&out_dir.join(CACHE_AFFINITY_SUMMARY_FILE))?;
     }
 
     Ok(exit_code)
+}
+
+/// Test hook: with `AH_LLM_API_PROXY_TEST_PANIC_TRIGGER` naming a file, a
+/// thread of this process panics once that file appears, so a test can make
+/// the wrapper panic while the agent runs
+/// (`capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal`
+/// in `ah-cli`). Unset, as in every real launch, it does nothing. Compiled
+/// only into a build with debug assertions (development and test builds):
+/// the release build that ships has neither the hook nor its variable.
+#[cfg(debug_assertions)]
+fn spawn_test_panic_trigger() {
+    let Some(trigger) = test_panic_trigger(|name| std::env::var_os(name)) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("test-panic-trigger".to_string())
+        .spawn(move || {
+            while !trigger.exists() {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            panic!("injected capture-wrapper panic (AH_LLM_API_PROXY_TEST_PANIC_TRIGGER)");
+        });
+}
+
+/// A build without debug assertions has no test hooks.
+#[cfg(not(debug_assertions))]
+fn spawn_test_panic_trigger() {}
+
+/// The file the test hook `AH_LLM_API_PROXY_TEST_PANIC_TRIGGER` names, as
+/// `var` reads the environment.
+#[cfg(debug_assertions)]
+fn test_panic_trigger(var: impl FnOnce(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    var("AH_LLM_API_PROXY_TEST_PANIC_TRIGGER").map(PathBuf::from)
 }
 
 fn expand_child_env_templates(
@@ -4325,6 +4718,11 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         event_tx: notification_event_tx,
         request_shield_runtime: None,
         response_rehydrator: None,
+        // OpenTelemetry, when the launcher handed this listener an enabled
+        // `[telemetry.otel]` table; no session secrets are shielded here.
+        telemetry: llm_api_proxy::otel::ProxyTelemetry::install_from_env_or_log(
+            llm_api_proxy::secret_shielding::telemetry_shield(None),
+        ),
         shield_event_tx: None,
         pattern_event_tx: None,
         allowlist: None,
@@ -4728,6 +5126,16 @@ async fn run_proxy_server(
                 p.set_exchange_monitors(p.exchange_monitors().clone().with_capture(Arc::new(
                     llm_api_proxy::traffic_capture::LlmTrafficCapture::new(policy, ""),
                 )));
+            }
+            // OpenTelemetry: export this proxy's LLM spans when the launcher
+            // handed it an enabled `[telemetry.otel]` table
+            // (`specs/OpenTelemetry-Observability-Export.md`). This proxy
+            // shields no session secrets, so the telemetry scanner runs the
+            // pattern backstop and the URL-credential stripper only.
+            if let Some(telemetry) = llm_api_proxy::otel::ProxyTelemetry::install_from_env_or_log(
+                llm_api_proxy::secret_shielding::telemetry_shield(None),
+            ) {
+                p.set_telemetry(telemetry);
             }
             p
         }
@@ -12012,9 +12420,664 @@ timeline:
         }
     }
 
-    /// `serve-remote` requires its listener options, and `serve-remote
-    /// rotate-ca` needs only the state directory and public names (and
-    /// refuses listener options).
+    /// `argv` (after the program name) parsed as the binary parses it.
+    fn parse_cli(argv: &[&str]) -> Cli {
+        let mut full = vec!["llm-api-proxy"];
+        full.extend_from_slice(argv);
+        Cli::try_parse_from(full).expect("parse")
+    }
+
+    /// One argv per command, each a `raw-tls-mitm-launch` shape the
+    /// destination depends on, and where each logs with no flag and no
+    /// `AH_LOG_FILE`. `None` stands for the standard `llm-api-proxy` file.
+    fn log_destination_matrix() -> Vec<(&'static str, Vec<&'static str>, Option<LogDestination>)> {
+        const RELAY: &[&str] = &[
+            "raw-tls-mitm-launch",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--remote-proxy",
+            "https://proxy.example.invalid:8443",
+            "--remote-proxy-ca",
+            "/tmp/ah-raw-mitm/ca.pem",
+            "--remote-proxy-ca-sha256",
+            "00",
+            "--remote-proxy-credential-fifo",
+            "/tmp/ah-raw-mitm/credential",
+        ];
+        const LOCAL: &[&str] = &[
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+        ];
+        let with = |head: &[&'static str], tail: &[&'static str]| {
+            head.iter().chain(tail).copied().collect::<Vec<_>>()
+        };
+        vec![
+            (
+                "launch sharing the terminal",
+                with(LOCAL, &["--inherit-child-stdio", "--", "true"]),
+                None,
+            ),
+            (
+                "relay sharing the terminal",
+                with(RELAY, &["--inherit-child-stdio", "--", "true"]),
+                None,
+            ),
+            (
+                "launch with its own stdio",
+                with(LOCAL, &["--", "true"]),
+                Some(LogDestination::Stdout),
+            ),
+            (
+                "relay with its own stdio",
+                with(RELAY, &["--", "true"]),
+                Some(LogDestination::Stderr),
+            ),
+            ("proxy", vec!["proxy"], Some(LogDestination::Stdout)),
+            (
+                "raw-tls-mitm",
+                vec![
+                    "raw-tls-mitm",
+                    "--ca-cert",
+                    "/ca.pem",
+                    "--ca-key",
+                    "/ca-key.pem",
+                ],
+                Some(LogDestination::Stdout),
+            ),
+            (
+                "serve-remote",
+                vec![
+                    "serve-remote",
+                    "--state-dir",
+                    "/state",
+                    "--public-name",
+                    "proxy.example.com",
+                    "--device-tokens",
+                    "/tokens",
+                ],
+                Some(LogDestination::Stdout),
+            ),
+            (
+                "serve-remote rotate-ca",
+                vec![
+                    "serve-remote",
+                    "rotate-ca",
+                    "--state-dir",
+                    "/state",
+                    "--public-name",
+                    "proxy.example.com",
+                ],
+                Some(LogDestination::Stdout),
+            ),
+            (
+                "account-cache-simulator",
+                vec!["account-cache-simulator", "--config", "/sim.toml"],
+                Some(LogDestination::Stdout),
+            ),
+            (
+                "credential-broker-serve",
+                vec![
+                    "credential-broker-serve",
+                    "--dir",
+                    "/broker",
+                    "--secret-file",
+                    "/secret",
+                ],
+                Some(LogDestination::Stdout),
+            ),
+            (
+                "test-server",
+                vec!["test-server", "--scenario-file", "/scenario.yaml"],
+                Some(LogDestination::Stdout),
+            ),
+        ]
+    }
+
+    /// Where every command logs, for each of: `--log-file` / `--log-dir`,
+    /// `AH_LOG_FILE` only, neither. The flags name a file for every command
+    /// and win over `AH_LOG_FILE`; `AH_LOG_FILE` applies only to the launch
+    /// `ah` starts, the one sharing the agent's terminal, which never logs to
+    /// that terminal; every other command keeps its operator's stdout (the
+    /// relay with its own stdio, stderr), so a `proxy` run by hand in an
+    /// agent's shell, which inherits `ah`'s `AH_LOG_FILE`, does not log into
+    /// `ah`'s file.
+    #[test]
+    fn every_command_logs_where_its_flags_or_its_starter_say() {
+        use super::LogDestination;
+        let ah_log_file = || Some(std::ffi::OsString::from("/var/log/ah/session.log"));
+        let standard = LogDestination::File(ah_logging::get_standard_log_path_for_component(
+            super::LOG_COMPONENT,
+        ));
+        for (name, argv, unflagged) in log_destination_matrix() {
+            let plain = parse_cli(&argv);
+            // The commands `ah` starts are exactly the terminal-sharing
+            // launches, the ones the matrix gives the standard file.
+            let ah_starts = unflagged.is_none();
+            let unflagged = unflagged.unwrap_or_else(|| standard.clone());
+            assert_eq!(
+                LogDestination::resolve(&plain.command, &plain.logging, None),
+                unflagged,
+                "{name}, neither"
+            );
+            let with_ah_log_file = if ah_starts {
+                LogDestination::File(PathBuf::from("/var/log/ah/session.log"))
+            } else {
+                unflagged.clone()
+            };
+            assert_eq!(
+                LogDestination::resolve(&plain.command, &plain.logging, ah_log_file()),
+                with_ah_log_file,
+                "{name}, AH_LOG_FILE only"
+            );
+
+            // The flags, before the subcommand and after it (they are
+            // global), each with and without `AH_LOG_FILE`.
+            let mut before = vec!["--log-file", "/srv/logs/proxy.log"];
+            before.extend_from_slice(&argv);
+            let mut after = argv.clone();
+            let tail = after.iter().position(|arg| *arg == "--").unwrap_or(after.len());
+            after.splice(tail..tail, ["--log-file", "/srv/logs/proxy.log"]);
+            let mut dir_only = vec!["--log-dir", "/srv/logs"];
+            dir_only.extend_from_slice(&argv);
+            for (flags, expected) in [
+                (before, "/srv/logs/proxy.log"),
+                (after, "/srv/logs/proxy.log"),
+                (dir_only, "/srv/logs/llm-api-proxy.log"),
+            ] {
+                let cli = parse_cli(&flags);
+                for env in [None, ah_log_file()] {
+                    assert_eq!(
+                        LogDestination::resolve(&cli.command, &cli.logging, env.clone()),
+                        LogDestination::File(PathBuf::from(expected)),
+                        "{name}, {flags:?}, AH_LOG_FILE {env:?}"
+                    );
+                }
+            }
+
+            // `--log-level` alone sets a level, not a destination.
+            let mut leveled = vec!["--log-level", "trace"];
+            leveled.extend_from_slice(&argv);
+            let cli = parse_cli(&leveled);
+            assert_eq!(
+                LogDestination::resolve(&cli.command, &cli.logging, None),
+                unflagged,
+                "{name}, --log-level only"
+            );
+        }
+    }
+
+    /// An empty `AH_LOG_FILE`, `--log-file` or `--log-dir` names nothing.
+    #[test]
+    fn an_empty_log_file_names_nothing() {
+        use super::LogDestination;
+        let standard = LogDestination::File(ah_logging::get_standard_log_path_for_component(
+            super::LOG_COMPONENT,
+        ));
+        let cli = parse_cli(&[
+            "--log-file",
+            "",
+            "--log-dir",
+            "",
+            "raw-tls-mitm-launch",
+            "--origin",
+            "93.184.216.34:443",
+            "--out-dir",
+            "/tmp/ah-raw-mitm",
+            "--inherit-child-stdio",
+            "--",
+            "true",
+        ]);
+        assert_eq!(
+            LogDestination::resolve(&cli.command, &cli.logging, Some("".into())),
+            standard
+        );
+        let proxy = parse_cli(&["--log-file", "", "proxy"]);
+        assert_eq!(
+            LogDestination::resolve(&proxy.command, &proxy.logging, Some("".into())),
+            LogDestination::Stdout
+        );
+    }
+
+    /// `--log-level` replaces the default filter, on a file and on a
+    /// terminal, and wins over the destination's variable
+    /// (`AH_LLM_API_PROXY_LOG`, `RUST_LOG`), which an agent's shell inherits
+    /// (specs/Logging-Guidelines.md § Environment Variable Integration); the
+    /// credential-bearing caps stay.
+    #[test]
+    fn log_level_sets_the_filter_over_the_variables() {
+        use super::{LogDestination, log_filter};
+        let has = |filter: &tracing_subscriber::EnvFilter, directive: &str| {
+            filter.to_string().split(',').any(|found| found == directive)
+        };
+        let file = LogDestination::File(PathBuf::from("/var/log/ah/session.log"));
+        for destination in [file.clone(), LogDestination::Stdout, LogDestination::Stderr] {
+            let (filter, _) = log_filter(
+                &destination,
+                Some(ah_logging::CliLogLevel::Warn),
+                None,
+                None,
+            );
+            assert!(has(&filter, "warn"), "{filter}");
+            assert!(
+                !filter.to_string().contains("llm_api_proxy=debug"),
+                "{filter}"
+            );
+            assert!(
+                filter.to_string().contains("tungstenite::handshake::client=debug"),
+                "{filter}"
+            );
+
+            // The recorder's quiet `RUST_LOG` and a raised
+            // `AH_LLM_API_PROXY_LOG`, both inherited, do not overrule it.
+            let (filter, note) = log_filter(
+                &destination,
+                Some(ah_logging::CliLogLevel::Warn),
+                Some("error"),
+                Some("trace"),
+            );
+            assert!(has(&filter, "warn"), "{destination:?}: {filter}");
+            assert!(
+                !has(&filter, "error") && !has(&filter, "trace"),
+                "{destination:?}: {filter}"
+            );
+            assert_eq!(note, None);
+        }
+        // A variable that does not parse is not consulted under the flag.
+        let (filter, note) = log_filter(
+            &file,
+            Some(ah_logging::CliLogLevel::Debug),
+            None,
+            Some("llm_api_proxy=verbose"),
+        );
+        assert!(has(&filter, "debug"), "{filter}");
+        assert_eq!(note, None);
+    }
+
+    /// A launch that logs to a file uses the wrapper's own filter, whatever
+    /// `RUST_LOG` it inherited (under a recorder, `error`); a log on stdout or
+    /// stderr follows `RUST_LOG`.
+    #[test]
+    fn the_file_log_filter_ignores_an_inherited_rust_log() {
+        use super::{LogDestination, log_filter};
+        let file = LogDestination::File(PathBuf::from("/var/log/ah/session.log"));
+        let to_file = log_filter(&file, None, Some("error"), None).0.to_string();
+        assert!(to_file.contains("llm_api_proxy=debug"), "{to_file}");
+        assert!(
+            !to_file.split(',').any(|directive| directive == "error"),
+            "{to_file}"
+        );
+        for terminal in [LogDestination::Stdout, LogDestination::Stderr] {
+            let filter = log_filter(&terminal, None, Some("error"), None).0.to_string();
+            assert!(!filter.contains("llm_api_proxy=debug"), "{filter}");
+            let unset = log_filter(&terminal, None, None, None).0.to_string();
+            assert!(unset.contains("llm_api_proxy=debug"), "{unset}");
+        }
+    }
+
+    /// `AH_LLM_API_PROXY_LOG` sets the log file's filter in place of the
+    /// default, whatever `RUST_LOG` says, and keeps the credential-bearing
+    /// caps. An empty value is unset; one that does not parse leaves the
+    /// default and a note for the log file that names it. A log on stdout or
+    /// stderr follows `RUST_LOG` and ignores it.
+    #[test]
+    fn the_file_log_filter_follows_ah_llm_api_proxy_log() {
+        use super::{LogDestination, log_filter};
+        let file = LogDestination::File(PathBuf::from("/var/log/ah/session.log"));
+
+        let (raised, note) = log_filter(&file, None, Some("error"), Some("trace"));
+        let raised = raised.to_string();
+        assert!(
+            raised.split(',').any(|directive| directive == "trace"),
+            "{raised}"
+        );
+        assert!(!raised.contains("llm_api_proxy=debug"), "{raised}");
+        assert!(
+            raised.contains("tungstenite::handshake::client=debug"),
+            "the credential-bearing caps stay: {raised}"
+        );
+        assert_eq!(note, None);
+
+        let (empty, note) = log_filter(&file, None, None, Some(""));
+        assert!(empty.to_string().contains("llm_api_proxy=debug"));
+        assert_eq!(note, None, "an empty value is unset");
+
+        let (fallback, note) = log_filter(&file, None, None, Some("llm_api_proxy=verbose"));
+        assert!(
+            fallback.to_string().contains("llm_api_proxy=debug"),
+            "an invalid value leaves the default: {fallback}"
+        );
+        let note = note.expect("an invalid value is noted");
+        assert!(
+            note.contains("AH_LLM_API_PROXY_LOG") && note.contains("llm_api_proxy=verbose"),
+            "{note}"
+        );
+
+        for terminal in [LogDestination::Stdout, LogDestination::Stderr] {
+            let (filter, note) = log_filter(&terminal, None, Some("error"), Some("trace"));
+            let filter = filter.to_string();
+            assert!(
+                !filter.split(',').any(|directive| directive == "trace"),
+                "{filter}"
+            );
+            assert_eq!(note, None);
+        }
+    }
+
+    /// The variable that makes a test binary a child that only sets up the
+    /// wrapper's real file logging (`init_tracing`) at the path it holds.
+    const INIT_TRACING_CHILD_LOG: &str = "AH_TEST_INVALID_PROXY_LOG_FILE";
+
+    /// In the child of [`run_init_tracing_child`]: set up the file log and
+    /// exit. Elsewhere: return. Whether the log file opened is for the
+    /// parent to check, from the file.
+    fn init_tracing_if_a_child() {
+        if let Some(log) = std::env::var_os(INIT_TRACING_CHILD_LOG) {
+            drop(super::init_tracing(
+                LogDestination::File(PathBuf::from(log)),
+                None,
+                ah_logging::LogFormat::Plaintext,
+            ));
+            std::process::exit(0);
+        }
+    }
+
+    /// The variable that makes a test binary a child that parses the
+    /// command line it holds (arguments separated by newlines) as
+    /// `llm-api-proxy` does, sets up its logging as `main` does
+    /// (`init_logging`), logs [`LOGGING_CHILD_MARKER`] and exits.
+    const LOGGING_CHILD_ARGV: &str = "AH_TEST_PROXY_LOGGING_ARGV";
+
+    /// The record the child of [`run_logging_child`] logs.
+    const LOGGING_CHILD_MARKER: &str = "logging-child-marker-7f3a";
+
+    /// In the child of [`run_logging_child`]: set up logging from the
+    /// command line, log the marker and exit. Elsewhere: return.
+    fn init_logging_if_a_child() {
+        if let Some(argv) = std::env::var_os(LOGGING_CHILD_ARGV) {
+            let argv = argv.to_string_lossy().into_owned();
+            let cli = parse_cli(&argv.split('\n').collect::<Vec<_>>());
+            let guard = super::init_logging(&cli);
+            tracing::info!("{LOGGING_CHILD_MARKER}");
+            drop(guard);
+            std::process::exit(0);
+        }
+    }
+
+    /// Re-run `test` of this binary as a child that sets up logging for
+    /// `argv`, with `AH_LOG_FILE` set to `ah_log_file` when given. Returns
+    /// its stdout and the path of the report written for the run.
+    fn run_logging_child(
+        test: &str,
+        argv: &[&str],
+        ah_log_file: Option<&FsPath>,
+    ) -> (String, PathBuf) {
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .env(LOGGING_CHILD_ARGV, argv.join("\n"))
+            .env_remove(super::PROXY_LOG_ENV)
+            .env_remove("RUST_LOG")
+            .env_remove(ah_logging::AH_LOG_FILE_ENV);
+        if let Some(path) = ah_log_file {
+            command.env(ah_logging::AH_LOG_FILE_ENV, path);
+        }
+        let output = command.output().expect("the child runs");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let report = write_unit_test_log(
+            "logging-child",
+            &format!(
+                "argv: {argv:?}\nAH_LOG_FILE: {ah_log_file:?}\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        );
+        assert!(
+            output.status.success(),
+            "the child succeeds; see {}",
+            report.display()
+        );
+        (stdout, report)
+    }
+
+    /// `--log-file` on a command other than the terminal-sharing launch
+    /// (`proxy`, as run by hand) writes its log to that file and not to
+    /// stdout, even with `AH_LOG_FILE` set; `AH_LOG_FILE` alone does not
+    /// take a hand-run `proxy`'s log from its stdout. The test re-runs
+    /// itself as a child that sets up logging exactly as `main` does.
+    #[test]
+    fn log_file_flag_writes_a_hand_run_commands_log_to_that_file() {
+        const TEST: &str = "tests::log_file_flag_writes_a_hand_run_commands_log_to_that_file";
+        init_logging_if_a_child();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let named = dir.path().join("proxy.log");
+        let ah_log = dir.path().join("ah.log");
+        let named_arg = named.to_str().expect("utf-8 temp path");
+        let read = |path: &FsPath| std::fs::read_to_string(path).unwrap_or_default();
+
+        let (stdout, report) = run_logging_child(TEST, &["proxy", "--log-file", named_arg], None);
+        assert!(
+            read(&named).contains(LOGGING_CHILD_MARKER),
+            "--log-file after the subcommand writes the file; see {}",
+            report.display()
+        );
+        assert!(
+            !stdout.contains(LOGGING_CHILD_MARKER),
+            "nothing on stdout; see {}",
+            report.display()
+        );
+        std::fs::remove_file(&named).expect("remove the log");
+
+        let (stdout, report) =
+            run_logging_child(TEST, &["--log-file", named_arg, "proxy"], Some(&ah_log));
+        assert!(
+            read(&named).contains(LOGGING_CHILD_MARKER) && !stdout.contains(LOGGING_CHILD_MARKER),
+            "the flag wins over AH_LOG_FILE; see {}",
+            report.display()
+        );
+        assert!(
+            !read(&ah_log).contains(LOGGING_CHILD_MARKER),
+            "AH_LOG_FILE's file is not written; see {}",
+            report.display()
+        );
+
+        let (stdout, report) = run_logging_child(TEST, &["proxy"], Some(&ah_log));
+        assert!(
+            stdout.contains(LOGGING_CHILD_MARKER) && !read(&ah_log).contains(LOGGING_CHILD_MARKER),
+            "a hand-run proxy keeps stdout under an inherited AH_LOG_FILE; see {}",
+            report.display()
+        );
+    }
+
+    /// Re-run `test` of this binary as a child with `AH_LLM_API_PROXY_LOG`
+    /// set to `value`, logging to a file in a temp dir. Returns its stderr,
+    /// the log file's text and the path of the report written for the run.
+    fn run_init_tracing_child(test: &str, value: &str) -> (String, String, PathBuf) {
+        let dir = tempfile::tempdir().expect("temp dir");
+        run_init_tracing_child_logging_to(test, value, &dir.path().join("wrapper.log"))
+    }
+
+    /// [`run_init_tracing_child`] with the log file at `log`.
+    fn run_init_tracing_child_logging_to(
+        test: &str,
+        value: &str,
+        log: &FsPath,
+    ) -> (String, String, PathBuf) {
+        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args(["--exact", test, "--test-threads=1", "--nocapture"])
+            .env(INIT_TRACING_CHILD_LOG, log)
+            .env(super::PROXY_LOG_ENV, value)
+            .env_remove("RUST_LOG")
+            .output()
+            .expect("the child runs");
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let log_text = std::fs::read_to_string(log).unwrap_or_default();
+        let report = write_unit_test_log(
+            "invalid-proxy-log",
+            &format!(
+                "status: {}\nstderr:\n{stderr}\nlog:\n{log_text}",
+                output.status
+            ),
+        );
+        assert!(
+            output.status.success(),
+            "the child succeeds; see {}",
+            report.display()
+        );
+        (stderr, log_text, report)
+    }
+
+    /// An `AH_LLM_API_PROXY_LOG` that does not parse is said in one line on
+    /// stderr when the log file is set up, before the agent starts and so
+    /// before the wrapper reserves the terminal, in the style of a log file
+    /// that cannot be opened; the log file's WARN record says it too. The
+    /// test re-runs itself as a child, which sets up the wrapper's real file
+    /// logging (`init_tracing`) with the variable set.
+    #[test]
+    fn an_invalid_ah_llm_api_proxy_log_is_said_on_stderr_before_the_agent_starts() {
+        const INVALID: &str = "llm_api_proxy=verbose";
+        init_tracing_if_a_child();
+        let (stderr, log_text, report) = run_init_tracing_child(
+            "tests::an_invalid_ah_llm_api_proxy_log_is_said_on_stderr_before_the_agent_starts",
+            INVALID,
+        );
+        let notices: Vec<&str> =
+            stderr.lines().filter(|line| line.contains(super::PROXY_LOG_ENV)).collect();
+        assert_eq!(
+            notices.len(),
+            1,
+            "one stderr line names the variable; see {}",
+            report.display()
+        );
+        assert!(
+            notices[0].starts_with("llm-api-proxy: ")
+                && notices[0].contains(INVALID)
+                && notices[0].contains(super::DEFAULT_LOG_FILTER),
+            "the line names the wrapper, the value and the filter kept: {}",
+            notices[0]
+        );
+        assert!(
+            log_text
+                .lines()
+                .any(|line| line.contains("WARN") && line.contains(super::PROXY_LOG_ENV)),
+            "the log file has the WARN record too; see {}",
+            report.display()
+        );
+    }
+
+    /// The stderr line for an `AH_LLM_API_PROXY_LOG` that does not parse is
+    /// scrubbed exactly as the log file's WARN record is
+    /// (`redact_secret_tokens`, the scrub of `ah_logging`'s writer): a
+    /// credential pasted into the variable reaches neither, and the line says
+    /// what the record says. That holds for a key after a newline too, which
+    /// the quoted value shows as `\n`, a word character before the key.
+    #[test]
+    fn the_stderr_line_for_an_invalid_ah_llm_api_proxy_log_is_scrubbed_like_the_log_record() {
+        const DEVICE_TOKEN: &str = "ahpx_canaryDEVICE0123456789";
+        const OPENAI_KEY: &str = "sk-canaryOPENAI0123456789abcdef";
+        init_tracing_if_a_child();
+        for (value, leaks) in [
+            (
+                format!("llm_api_proxy={DEVICE_TOKEN}"),
+                ["ahpx_", "canaryDEVICE"],
+            ),
+            (
+                format!("llm_api_proxy=x\n{OPENAI_KEY}"),
+                ["sk-canary", "canaryOPENAI"],
+            ),
+        ] {
+            assert_scrubbed_like_the_log_record(&value, leaks);
+        }
+    }
+
+    /// Run the child with `AH_LLM_API_PROXY_LOG` set to `value`: none of
+    /// `leaks` reaches its stderr or its log, and its one stderr line ends
+    /// the log's WARN record.
+    fn assert_scrubbed_like_the_log_record(value: &str, leaks: [&str; 2]) {
+        let (stderr, log_text, report) = run_init_tracing_child(
+            "tests::the_stderr_line_for_an_invalid_ah_llm_api_proxy_log_is_scrubbed_like_the_log_record",
+            value,
+        );
+        for leaked in leaks {
+            assert!(
+                !stderr.contains(leaked) && !log_text.contains(leaked),
+                "{leaked} reached stderr or the log; see {}",
+                report.display()
+            );
+        }
+        let notices: Vec<&str> =
+            stderr.lines().filter(|line| line.contains(super::PROXY_LOG_ENV)).collect();
+        assert_eq!(
+            notices.len(),
+            1,
+            "one stderr line names the variable; see {}",
+            report.display()
+        );
+        let said = notices[0].strip_prefix("llm-api-proxy: ").expect("the wrapper's line");
+        assert!(
+            log_text.lines().any(|line| line.contains("WARN") && line.ends_with(said)),
+            "the WARN record says what the stderr line says; see {}",
+            report.display()
+        );
+    }
+
+    /// A log file that cannot be opened does not hide an
+    /// `AH_LLM_API_PROXY_LOG` that does not parse: both are said, one line
+    /// each and the log file's first, before the agent starts. The operator
+    /// who set the variable learns that it was not used, as with a log file.
+    #[test]
+    fn an_invalid_ah_llm_api_proxy_log_is_said_when_the_log_file_cannot_be_opened() {
+        const INVALID: &str = "llm_api_proxy=verbose";
+        init_tracing_if_a_child();
+        let dir = tempfile::tempdir().expect("temp dir");
+        // A regular file where the log's directory should be: the log file
+        // cannot be created beneath it.
+        let not_a_dir = dir.path().join("not-a-dir");
+        std::fs::write(&not_a_dir, b"").expect("a plain file");
+        let (stderr, _, report) = run_init_tracing_child_logging_to(
+            "tests::an_invalid_ah_llm_api_proxy_log_is_said_when_the_log_file_cannot_be_opened",
+            INVALID,
+            &not_a_dir.join("wrapper.log"),
+        );
+        let lines: Vec<&str> = stderr.lines().filter(|line| !line.trim().is_empty()).collect();
+        assert_eq!(
+            lines.len(),
+            2,
+            "one line for the log file, one for the filter; see {}",
+            report.display()
+        );
+        assert!(
+            lines[0].starts_with("llm-api-proxy: ")
+                && lines[0].contains("cannot open the log file"),
+            "the log file's line is said first; see {}",
+            report.display()
+        );
+        assert!(
+            lines[1].starts_with("llm-api-proxy: ")
+                && lines[1].contains(super::PROXY_LOG_ENV)
+                && lines[1].contains(INVALID),
+            "the filter's line is said after it; see {}",
+            report.display()
+        );
+    }
+
+    /// The panic trigger is a test hook of a build with debug assertions,
+    /// which tests are: it follows `AH_LLM_API_PROXY_TEST_PANIC_TRIGGER`. A
+    /// build without them does not compile it in.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn the_panic_trigger_follows_its_variable() {
+        use super::test_panic_trigger;
+        let trigger = test_panic_trigger(|name| {
+            assert_eq!(name, "AH_LLM_API_PROXY_TEST_PANIC_TRIGGER");
+            Some("/tmp/trigger".into())
+        });
+        assert_eq!(trigger, Some(PathBuf::from("/tmp/trigger")));
+        assert_eq!(test_panic_trigger(|_| None), None);
+    }
+
     #[test]
     fn credential_bearing_log_targets_parse() {
         for directive in super::CREDENTIAL_BEARING_LOG_TARGETS {
@@ -12025,6 +13088,9 @@ timeline:
         }
     }
 
+    /// `serve-remote` requires its listener options, and `serve-remote
+    /// rotate-ca` needs only the state directory and public names (and
+    /// refuses listener options).
     #[test]
     fn serve_remote_cli_parses_the_token_verifier_choice() {
         let base = [

@@ -54,7 +54,7 @@ pub use usage::{
     usage_object,
 };
 pub use warmth::{
-    ActivityAnchor, CacheWarmth, GapSample, ObservedRequest, ReachMargin, RequestShape,
-    SessionChange, SessionChangeKind, SessionContext, SessionObservations, Stake, WarmthConfidence,
-    WarmthSource, WarmthState, deadline_state, fit_learned_lifetime, warmth,
+    ActivityAnchor, AgentCacheReport, CacheWarmth, GapSample, ObservedRequest, ReachMargin,
+    RequestShape, SessionChange, SessionChangeKind, SessionContext, SessionObservations, Stake,
+    WarmthConfidence, WarmthSource, WarmthState, deadline_state, fit_learned_lifetime, warmth,
 };

@@ -19,7 +19,8 @@ pub mod dyld_insert_libraries;
 
 #[cfg(any(target_os = "macos", target_os = "ios"))]
 pub use dyld_insert_libraries::{
-    HookGuard, disable_hooks, enable_hooks, hooks_allowed, with_reentrancy,
+    CopyRole, HookGuard, copy_role, disable_hooks, enable_hooks, hooks_allowed,
+    this_copy_is_active, with_reentrancy,
 };
 
 #[cfg(windows)]
@@ -33,6 +34,12 @@ pub use detours_windows::{HookGuard, disable_hooks, enable_hooks, hooks_allowed,
 pub mod auto_propagation;
 #[cfg(any(target_env = "gnu", any(target_os = "macos", target_os = "ios")))]
 pub use auto_propagation::{disable_auto_propagation, enable_auto_propagation};
+
+// The configuration every child is rebuilt from (Command-Execution-Tracing.md § 8)
+#[cfg(any(target_env = "gnu", any(target_os = "macos", target_os = "ios")))]
+pub mod latched_env;
+#[cfg(any(target_env = "gnu", any(target_os = "macos", target_os = "ios")))]
+pub use latched_env::{declare_overridable, declare_pinned_group};
 #[cfg(windows)]
 pub mod auto_propagation_windows;
 #[cfg(windows)]
@@ -70,3 +77,25 @@ pub use exec_image_compat as image_compat;
 #[cfg(feature = "propagation-hooks")]
 #[cfg(any(target_env = "gnu", any(target_os = "macos", target_os = "ios")))]
 mod propagation_hooks;
+
+// The exported names of exec_wrappers.c (glibc, x86-64 and aarch64)
+#[cfg(feature = "propagation-hooks")]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+mod exec_trampolines;
+
+// Elsewhere on glibc the wrappers are compiled but have no exported names, so
+// `execl`, `system`, `popen` and `wordexp` would start children unhooked.
+#[cfg(feature = "propagation-hooks")]
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    not(any(target_arch = "x86_64", target_arch = "aarch64"))
+))]
+compile_error!(
+    "stackable-hooks: exec_trampolines.rs has no tail jump for this architecture; add one \
+     (Command-Execution-Tracing.md § 8)"
+);

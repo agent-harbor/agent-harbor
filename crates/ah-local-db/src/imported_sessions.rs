@@ -7,13 +7,14 @@
 //! An agent-native session that Agent Harbor never recorded is converted to
 //! AHR on the host that holds it and registered with the server as an
 //! *imported* session. On the server it is an ordinary `sessions` row with a
-//! terminal status and no placement, plus one `imported_sessions` row. The
-//! presence of that row is the session kind `imported`: the `sessions` column
-//! lists, which every session query reads in both dialects, stay unchanged.
-//! The one copy of the fact on the session row is its `imported` marker
-//! (migration `20261027000200_sessions_imported_marker`), which
-//! [`ImportedSessions::insert`] sets for the readers that cannot read this
-//! table (`mark_session_imported`).
+//! terminal status and no placement, plus one `imported_sessions` row, which
+//! describes where the session came from. Nothing branches on that row's
+//! existence: what the server does with the session follows from the
+//! session's own properties (`specs/Fleet-Session-Archive.md` §3 "Session
+//! properties"). The registration gives the session the one property an
+//! import needs, a recording uploaded only by its origin node under
+//! recording generations ([`crate::RecordingGenerations`], on the session
+//! row), in the transaction that writes this row.
 //!
 //! The row holds the provenance (origin node, agent, agent version, model,
 //! native session id and path, the importing host's name), the key
@@ -22,10 +23,12 @@
 //! produced the recording and the length and SHA-256 of the covered native
 //! bytes it was converted from. The registration route
 //! (`ah-rest-server` `handlers::session_import`) decides from them whether a
-//! re-registration changes nothing, appends, or re-imports.
-//! It also holds the recording generation (migration
-//! `20261025000100_imported_sessions_recording_generation`), which every
-//! re-import and every append registration raises, and every append or finalize of the recording must name.
+//! re-registration changes nothing, appends, or re-imports. The
+//! `imported_sessions.recording_generation` column (migration
+//! `20261025000100_imported_sessions_recording_generation`) is no longer
+//! read or written: the generation moved to `sessions.recording_generation`
+//! (migration `20261107000100_sessions_recording_generation`), which every
+//! read here joins in.
 //!
 //! Links between imported sessions are named by native ids, because the
 //! importing host knows no server ids: a sub-agent or fork names its parent
@@ -74,10 +77,11 @@ pub struct ImportedSessionRecord {
     pub native_len: i64,
     /// Lowercase hex SHA-256 of those bytes.
     pub native_sha256: String,
-    /// Which upload the recording accepts: 1 at creation, raised by one by
-    /// every re-import together with its truncation and by every append
-    /// registration together with the grown values
-    /// ([`ImportedSessions::advance_recording_generation`]). The recording
+    /// The session's recording generation (`sessions.recording_generation`,
+    /// joined in by every read): which upload the recording accepts. 1 at
+    /// creation, raised by one by every re-import together with its
+    /// truncation and by every append registration together with the grown
+    /// values ([`crate::RecordingGenerations::advance`]). The recording
     /// routes refuse an append or finalize that names another generation.
     pub recording_generation: i64,
     /// The native id of the session this one is a sub-agent or fork of.
@@ -137,18 +141,26 @@ pub struct NewImportedSession<'a> {
 /// The imported sessions of one organization.
 pub struct ImportedSessions;
 
-/// The columns a registration writes; `recording_generation` takes its
-/// default, 1.
+/// The columns a registration writes. The table's own
+/// `recording_generation` keeps its default; the session's generation is on
+/// its `sessions` row.
 const INSERT_COLUMNS: &str = "session_id, org_id, origin_node, agent, native_session_id, \
      origin_host, native_path, agent_version, model, converter_version, native_len, \
      native_sha256, parent_native_session_id, parent_relation, continued_in_native_session_id, \
      owner_user_id, imported_at, updated_at";
 
-/// The columns every read maps ([`ImportedSessions::map`]).
-const COLUMNS: &str = "session_id, org_id, origin_node, agent, native_session_id, origin_host, \
-     native_path, agent_version, model, converter_version, native_len, native_sha256, \
-     parent_native_session_id, parent_relation, continued_in_native_session_id, owner_user_id, \
-     imported_at, updated_at, recording_generation";
+/// The columns every read maps ([`ImportedSessions::map`]), from
+/// `imported_sessions i` joined with its session row `s` ([`FROM`]).
+const COLUMNS: &str = "i.session_id, i.org_id, i.origin_node, i.agent, i.native_session_id, \
+     i.origin_host, i.native_path, i.agent_version, i.model, i.converter_version, i.native_len, \
+     i.native_sha256, i.parent_native_session_id, i.parent_relation, \
+     i.continued_in_native_session_id, i.owner_user_id, i.imported_at, i.updated_at, \
+     s.recording_generation";
+
+/// The relations every read selects from: the session's recording generation
+/// is on its `sessions` row (`specs/Fleet-Session-Archive.md` §3 "Session
+/// properties").
+const FROM: &str = "imported_sessions i JOIN sessions s ON s.id = i.session_id";
 
 impl ImportedSessions {
     fn map(row: &sqlx::any::AnyRow) -> crate::Result<ImportedSessionRecord> {
@@ -165,7 +177,13 @@ impl ImportedSessions {
             converter_version: row.try_get("converter_version")?,
             native_len: row.try_get("native_len")?,
             native_sha256: row.try_get("native_sha256")?,
-            recording_generation: row.try_get("recording_generation")?,
+            recording_generation: row
+                .try_get::<Option<i64>, _>("recording_generation")?
+                .ok_or_else(|| {
+                    crate::Error::generic(
+                        "an imported session's recording is not under recording generations",
+                    )
+                })?,
             parent_native_session_id: row.try_get("parent_native_session_id")?,
             parent_relation: row.try_get("parent_relation")?,
             continued_in_native_session_id: row.try_get("continued_in_native_session_id")?,
@@ -184,7 +202,7 @@ impl ImportedSessions {
     ) -> crate::Result<Option<ImportedSessionRecord>> {
         let sql = portable_conn(
             conn,
-            &format!("SELECT {COLUMNS} FROM imported_sessions WHERE org_id = ? AND session_id = ?"),
+            &format!("SELECT {COLUMNS} FROM {FROM} WHERE i.org_id = ? AND i.session_id = ?"),
         );
         let row = sqlx::query(&sql)
             .bind(org_id)
@@ -203,8 +221,8 @@ impl ImportedSessions {
         let sql = portable_conn(
             conn,
             &format!(
-                "SELECT {COLUMNS} FROM imported_sessions WHERE org_id = ? AND origin_node = ? \
-                 AND agent = ? AND native_session_id = ?"
+                "SELECT {COLUMNS} FROM {FROM} WHERE i.org_id = ? AND i.origin_node = ? \
+                 AND i.agent = ? AND i.native_session_id = ?"
             ),
         );
         let row = sqlx::query(&sql)
@@ -218,9 +236,11 @@ impl ImportedSessions {
     }
 
     /// Record `new` beside its `sessions` row, which the caller has written
-    /// on the same connection, and set that row's `imported` marker
-    /// ([`mark_session_imported`]). Returns `false`, writing nothing, when the
-    /// key is registered already (a concurrent registration won): the caller
+    /// on the same connection, and put that session's recording under
+    /// recording generations ([`crate::RecordingGenerations::start`]), which
+    /// fails when the tenant has no such session row. Returns `false`,
+    /// writing nothing, when the key is registered already (a concurrent
+    /// registration won): the caller
     /// rolls its transaction back, dropping the session row it wrote, and
     /// re-registers against the existing session.
     pub async fn insert(
@@ -262,7 +282,7 @@ impl ImportedSessions {
         if result.rows_affected() != 1 {
             return Ok(false);
         }
-        mark_session_imported(conn, org_id, new.session_id).await?;
+        crate::RecordingGenerations::start(conn, org_id, new.session_id).await?;
         Ok(true)
     }
 
@@ -313,33 +333,6 @@ impl ImportedSessions {
             .execute(&mut *conn)
             .await?;
         Ok(result.rows_affected() == 1)
-    }
-
-    /// Raise the recording generation of `session_id` by one and return the
-    /// new value; `None` when it is not an imported session of `org_id`.
-    ///
-    /// A re-import calls this in the transaction that truncates the
-    /// recording, so the new generation and the empty recording commit or
-    /// roll back together, and an upload that still names the old generation
-    /// is refused from the commit on.
-    /// An append registration calls it in the transaction that stores the
-    /// grown values, which supersedes the earlier upload the same way.
-    pub async fn advance_recording_generation(
-        conn: &mut sqlx::AnyConnection,
-        org_id: &str,
-        session_id: &str,
-    ) -> crate::Result<Option<i64>> {
-        let sql = portable_conn(
-            conn,
-            "UPDATE imported_sessions SET recording_generation = recording_generation + 1 \
-             WHERE org_id = ? AND session_id = ? RETURNING recording_generation",
-        );
-        let row = sqlx::query(&sql)
-            .bind(org_id)
-            .bind(session_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-        Ok(row.map(|row| row.try_get::<i64, _>(0)).transpose()?)
     }
 
     /// Resolve the links of `session` (an imported session of `org_id`) in
@@ -470,43 +463,6 @@ fn validate_parent_relation(relation: Option<&str>) -> crate::Result<()> {
     }
 }
 
-/// Set the `imported` marker of `session_id`'s `sessions` row (migration
-/// `20261027000200_sessions_imported_marker`), in the transaction that
-/// writes its `imported_sessions` row, so the two never disagree. Nothing
-/// clears it: a session is imported from its creation or never.
-///
-/// The marker exists for the readers that cannot read `imported_sessions`:
-/// on the hosted platform that table is request-signed, while the server's
-/// background store, which also projects sub-session events into their
-/// parents, connects as the worker login, which reads `sessions` through its
-/// cross-organization policy (Fleet-Session-Archive.md §3, "Sub-agents and
-/// forks"). [`crate::SessionStore::is_imported`] reads it.
-///
-/// Fails when the session row is not in `org_id`: an `imported_sessions` row
-/// whose session the projection could not see as imported must not commit.
-async fn mark_session_imported(
-    conn: &mut sqlx::AnyConnection,
-    org_id: &str,
-    session_id: &str,
-) -> crate::Result<()> {
-    let sql = portable_conn(
-        conn,
-        "UPDATE sessions SET imported = 1 WHERE id = ? AND CAST(org_id AS TEXT) = ?",
-    );
-    let marked = sqlx::query(&sql)
-        .bind(session_id)
-        .bind(org_id)
-        .execute(&mut *conn)
-        .await?
-        .rows_affected();
-    if marked != 1 {
-        return Err(crate::Error::generic(format!(
-            "imported session {session_id} has no sessions row in its tenant to mark"
-        )));
-    }
-    Ok(())
-}
-
 /// `child`'s parentage becomes `[parent]`.
 async fn set_parent(
     conn: &mut sqlx::AnyConnection,
@@ -556,10 +512,13 @@ async fn set_continues_from(
 
 #[cfg(test)]
 mod tests {
-    //! The `sessions.imported` marker on SQLite, against the real migrated
-    //! schema (no mocks): set by the registration's insert in its
-    //! transaction, read by `SessionStore::is_imported`, and backfilled by
-    //! its migration for sessions imported before it.
+    //! The session's recording generation and the retired `sessions.imported`
+    //! marker on SQLite, against the real migrated schema (no mocks): the
+    //! registration's insert puts the session under recording generations in
+    //! its transaction, `SessionStore::recording_generation` reads it, and
+    //! the marker's migration still backfills the sessions imported before
+    //! it. The conversion of the marker into the generation is
+    //! `tests/sessions_recording_generation_migration.rs`, on both dialects.
 
     use super::*;
     use crate::tenant::{TenantContext, TenantId};
@@ -585,12 +544,14 @@ mod tests {
         }
     }
 
-    /// Registration marks its session in the same transaction, a lost key
-    /// race marks nothing, a live session stays unmarked, the marker is
-    /// tenant-scoped, and an import whose session row is missing in the
-    /// tenant is refused rather than left unmarked.
+    /// Registration puts its session under recording generation 1 in the
+    /// same transaction, a lost key race changes nothing, a live session
+    /// stays outside them, the read is tenant-scoped, an advance raises only
+    /// a session under generations, and an import whose session row is
+    /// missing in the tenant is refused rather than left without the
+    /// property.
     #[tokio::test]
-    async fn insert_marks_the_imported_session_row() {
+    async fn insert_puts_the_session_under_recording_generations() {
         let db = crate::Database::open_in_memory().await.expect("db");
         let tenant = TenantContext::default();
         let org = tenant.org_id().as_str().to_string();
@@ -607,7 +568,8 @@ mod tests {
                 .await
                 .expect("insert")
         );
-        // The same key again: the registration lost the race and marks nothing.
+        // The same key again: the registration lost the race and changes
+        // nothing.
         assert!(
             !ImportedSessions::insert(tx.as_mut(), &org, &new_import("loser", "n1"))
                 .await
@@ -615,19 +577,62 @@ mod tests {
         );
         tx.commit().await.expect("commit");
 
-        assert!(store.is_imported("imported").await.expect("read"));
-        assert!(!store.is_imported("loser").await.expect("read"));
-        assert!(!store.is_imported("live").await.expect("read"));
-        assert!(!store.is_imported("absent").await.expect("read"));
+        assert_eq!(
+            store.recording_generation("imported").await.expect("read"),
+            Some(1)
+        );
+        assert_eq!(
+            store.recording_generation("loser").await.expect("read"),
+            None
+        );
+        assert_eq!(
+            store.recording_generation("live").await.expect("read"),
+            None
+        );
+        assert_eq!(
+            store.recording_generation("absent").await.expect("read"),
+            None
+        );
         let other = TenantContext::new(
             TenantId::new("00000000-0000-4000-8000-0000000000b2".to_string()).expect("org"),
         );
-        assert!(
-            !crate::SessionStore::new(db.pool(), &other)
-                .is_imported("imported")
+        assert_eq!(
+            crate::SessionStore::new(db.pool(), &other)
+                .recording_generation("imported")
                 .await
                 .expect("read"),
-            "another tenant does not see the marker"
+            None,
+            "another tenant does not see the generation"
+        );
+
+        // The record joins the session's generation in; an advance raises it
+        // and leaves a live session outside recording generations.
+        let mut tx = db.pool().begin().await.expect("tx");
+        let record = ImportedSessions::get(tx.as_mut(), &org, "imported")
+            .await
+            .expect("get")
+            .expect("the imported record");
+        assert_eq!(record.recording_generation, 1);
+        assert_eq!(
+            crate::RecordingGenerations::advance(tx.as_mut(), &org, "imported")
+                .await
+                .expect("advance"),
+            Some(2)
+        );
+        assert_eq!(
+            crate::RecordingGenerations::advance(tx.as_mut(), &org, "live")
+                .await
+                .expect("advance a live session"),
+            None
+        );
+        tx.commit().await.expect("commit");
+        assert_eq!(
+            store.recording_generation("imported").await.expect("read"),
+            Some(2)
+        );
+        assert_eq!(
+            store.recording_generation("live").await.expect("read"),
+            None
         );
 
         // No session row in the tenant: the insert fails, and its transaction
@@ -638,7 +643,8 @@ mod tests {
         drop(tx);
         assert!(
             missing.is_err(),
-            "an import with no session row to mark must fail: {missing:?}"
+            "an import with no session row to put under recording generations must fail: \
+             {missing:?}"
         );
     }
 
@@ -742,7 +748,13 @@ mod tests {
             Some(MARKER_VERSION),
             "this test pins the upgrade into the imported marker"
         );
-        for migration in pending {
+        // The marker's migration alone: its down migration below runs against
+        // the schema it produced, as a rollback in version order would (the
+        // FSA10 migration after it, whose triggers read the marker, is
+        // `tests/sessions_recording_generation_migration.rs`).
+        for migration in
+            pending.into_iter().take_while(|migration| migration.version == MARKER_VERSION)
+        {
             sqlx::raw_sql(migration.sql.as_ref())
                 .execute(&pool)
                 .await

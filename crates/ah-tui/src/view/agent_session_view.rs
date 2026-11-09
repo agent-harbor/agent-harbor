@@ -809,6 +809,11 @@ fn line_to_content_line(line: Line<'static>) -> ContentLine {
     ContentLine::with_spans(spans)
 }
 
+/// Control-box time shown for a card whose row carries no event time
+/// (AFID-AREQ7: a value the view cannot know is shown as unknown, never as a
+/// plausible clock reading).
+const UNKNOWN_TIME: &str = "--:--";
+
 fn format_activity_row(
     row: &AgentActivityRow,
     theme: &Theme,
@@ -827,7 +832,7 @@ fn format_activity_row(
                     label: "THOUGHT".into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -863,7 +868,7 @@ fn format_activity_row(
                     label: "EDITED".into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -881,7 +886,7 @@ fn format_activity_row(
                     label: "READ".into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -902,7 +907,7 @@ fn format_activity_row(
                     label: "DELETED".into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -927,7 +932,7 @@ fn format_activity_row(
                 format!("{} {}", author.to_ascii_uppercase(), verb)
             };
 
-            let segments: Vec<ControlSegment> = vec!["❐".into(), "▼".into(), "14:22".into()];
+            let segments: Vec<ControlSegment> = vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()];
 
             // Place spinner inside the card body (lower-right) instead of control box.
             // For unconfirmed input, show a spinner indicator to reflect optimistic UI state.
@@ -1083,7 +1088,7 @@ fn format_activity_row(
                     label: title_label.into(),
                 }),
                 control_box: ControlBox {
-                    segments: vec!["❐".into(), "▼".into(), "14:30".into()],
+                    segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
                     focused_segment: None,
                 },
                 content_area: ContentArea {
@@ -1185,7 +1190,7 @@ fn format_agent_question_card(
             label: "AGENT QUESTION".into(),
         }),
         control_box: ControlBox {
-            segments: vec!["❐".into(), "▼".into(), "14:22".into()],
+            segments: vec!["❐".into(), "▼".into(), UNKNOWN_TIME.into()],
             focused_segment: None,
         },
         content_area: ContentArea { lines },
@@ -1985,7 +1990,60 @@ pub fn render_agent_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::view_model::task_execution::PipelineSegment;
+    use crate::view_model::task_execution::{InputType, PipelineSegment};
+
+    /// AF-M5 / AFID-AREQ7 (specs/Activity-View-Fidelity.md): a card whose row
+    /// carries no event time must show the time as unknown. The views used to
+    /// print a fixed `14:22` on every thought, edit, read, delete and user
+    /// prompt, which reads as a real timestamp and is wrong for every session.
+    #[test]
+    fn rows_without_event_time_show_unknown_not_a_fabricated_clock() {
+        let theme = Theme::default();
+        let rows = [
+            AgentActivityRow::AgentThought {
+                thought: "reasoning".into(),
+            },
+            AgentActivityRow::AgentEdit {
+                file_path: "src/lib.rs".into(),
+                lines_added: 1,
+                lines_removed: 0,
+                description: None,
+            },
+            AgentActivityRow::AgentRead {
+                file_path: "src/lib.rs".into(),
+                range: None,
+            },
+            AgentActivityRow::AgentDeleted {
+                file_path: "src/old.rs".into(),
+                lines_removed: 3,
+            },
+            AgentActivityRow::UserInput {
+                author: "you".into(),
+                content: "hello".into(),
+                input_type: InputType::Text,
+                confirmed: true,
+                timestamp: std::time::Instant::now(),
+            },
+            AgentActivityRow::Plan {
+                entries: Vec::new(),
+                is_update: false,
+                timestamp: None,
+            },
+        ];
+        for row in &rows {
+            let card = format_activity_row(row, &theme, false, None);
+            let segments: Vec<&str> =
+                card.control_box.segments.iter().map(|s| s.content.as_str()).collect();
+            assert!(
+                !segments.contains(&"14:22"),
+                "{row:?} shows the fixed clock 14:22: {segments:?}"
+            );
+            assert!(
+                segments.contains(&UNKNOWN_TIME),
+                "{row:?} must mark its time as unknown: {segments:?}"
+            );
+        }
+    }
 
     /// Verifies pipeline commands are colored based on their execution status.
     #[test]

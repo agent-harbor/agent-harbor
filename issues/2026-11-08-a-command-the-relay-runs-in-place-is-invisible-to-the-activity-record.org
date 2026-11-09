@@ -1,0 +1,60 @@
+#+TITLE: A command the relay runs in place is invisible to the activity record's tool executions
+
+* Issue
+  :PROPERTIES:
+  :status: resolved
+  :recorded: 2026-11-08
+  :observed_in: code read during the LU-M5 review (agents @ c60fbc2d60 + the LU-M5 process-tree change)
+  :area: crates/ah-command-relay/src/relay.rs (=exec_in_place=), crates/ah-agent-activity/src/process_tree.rs (=is_relay_argv=)
+  :spec: specs/Live-Upgrades.md § Generic signals (amended in LU-M5), § Safe checkpoint
+  :END:
+
+* Observed
+
+  The activity record's =tool_executions= are the outermost relays under
+  the command-tree supervisor's main child, recognised by their argv
+  (=<relay> --exec <program> -- <argv…>=). When the relay cannot take its
+  command over, it runs it in its own place: =exec_in_place= =execve=s the
+  command in the same process. That happens when the recorder does not
+  answer the relay's hello within 2 s (a loaded host), for a command that
+  shares the controlling terminal without using it for its standard
+  streams, for a standard stream another inherited descriptor duplicates,
+  when the fork or the socket pair fails, and for a Claude Code command that
+  is not its Bash tool's.
+
+  After the =execve= the process shows the command's argv and executable,
+  and nothing marks it as a relayed command, so the process tree reports no
+  tool execution while it runs.
+
+* Expected
+
+  § Safe checkpoint requires =tool_executions = ∅= at a checkpoint, and
+  § Generic signals counts a command the agent waits on as a tool
+  execution. A command run in place is still one.
+
+* Consequence
+
+  While the agent's turn runs, the turn itself keeps the checkpoint closed.
+  A command run in place that outlives the turn (a background terminal) is
+  in neither =tool_executions= nor =background=, so nothing in the record
+  holds the checkpoint for it.
+
+* Possible fix
+
+  The relay marks the command it runs in place, for example with a variable
+  in the environment it passes to =execve= (=/proc/<pid>/environ= keeps the
+  exec-time environment), and the process-tree reader counts the outermost
+  marked process as a tool execution. The marker would be inherited by the
+  command's own children, which the "outermost" rule already excludes.
+
+* Resolution
+
+  The relay sets =AH_COMMAND_RELAY_IN_PLACE=1 in the environment of a command
+  it runs in place (=exec_in_place=), and the process-tree reader
+  (=has_in_place_marker=, =classify=) counts the outermost relay-or-marked
+  process as a tool execution. Tests:
+  =test_a_command_run_in_place_carries_the_in_place_marker= (ah-command-relay),
+  =a_command_run_in_place_is_a_tool_execution=,
+  =a_command_run_in_place_holds_the_checkpoint_and_its_orphan_is_background=
+  and =the_reader_sees_the_in_place_marker_of_a_real_process=
+  (ah-agent-activity). Each fails with the fix reverted.

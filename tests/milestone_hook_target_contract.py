@@ -2,7 +2,14 @@
 # Copyright 2026 Schelling Point Labs Inc
 # SPDX-License-Identifier: AGPL-3.0-only
 
-"""Executable contract for freshly built milestone hooks and Cargo targets."""
+"""Executable contract for freshly built milestone hooks and Cargo targets.
+
+The hooks are `python3 scripts/hooks/ah_lint_gate.py ...` entries. For a run that
+is not a docs-only commit the gate must resolve the Cargo target, build `ah`
+once, unconditionally, `--locked`, and only then run that fresh binary with the
+exact argv and status. A docs-only commit builds nothing: that half, and the
+free-disk floor, are covered by scripts/test_ah_lint_gate.py.
+"""
 
 from __future__ import annotations
 
@@ -13,19 +20,39 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+import sys
+
+import yaml
+
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.append(str(ROOT))
+
+from scripts.hook_test_env import scrubbed_git_env  # noqa: E402
 PRE_COMMIT = ROOT / ".pre-commit-config.yaml"
 JUSTFILE = ROOT / "Justfile"
 CI_WORKFLOW = ROOT / ".github/workflows/ci.yml"
+GATE = ROOT / "scripts/hooks/ah_lint_gate.py"
+GUARD = ROOT / "scripts/hooks/cargo_disk_guard.py"
 
 HOOK_IDS = ("milestone-lint", "milestone-status-gate")
-TARGET_EXPRESSION = "${CARGO_TARGET_DIR:-target}/debug/ah"
-BUILD_COMMAND = "cargo build --locked -p ah-cli --bin ah >/dev/null"
-UNLOCKED_BUILD_COMMAND = "cargo build -p ah-cli --bin ah >/dev/null"
-LINT_EXEC = 'exec "$AH_BIN" lint "$@"'
 STATUS_PATH = "milestones/Durable-Execution-State-and-HA.milestones.org"
-STATUS_EXEC = f'exec "$AH_BIN" lint --status-gate {STATUS_PATH}'
+ENTRIES = {
+    "milestone-lint": ["python3", "scripts/hooks/ah_lint_gate.py", "lint"],
+    "milestone-status-gate": [
+        "python3",
+        "scripts/hooks/ah_lint_gate.py",
+        "status-gate",
+        STATUS_PATH,
+    ],
+}
+#: What the gate script must contain, once, for the policy to hold.
+TARGET_EXPRESSION = 'Path(env.get("CARGO_TARGET_DIR") or "target") / "debug" / exe'
+BUILD_COMMAND = 'BUILD_COMMAND = ("cargo", "build", "--locked", "-p", "ah-cli", "--bin", "ah")'
+BUILD_RUN = "built = subprocess.run(BUILD_COMMAND, check=False, stdout=subprocess.DEVNULL)"
+BUILD_FAILURE = "return _status(built.returncode)"
+LINT_RUN = "return _status(subprocess.run([str(binary), *lint_argv], check=False).returncode)"
 
 
 class ContractError(RuntimeError):
@@ -41,49 +68,13 @@ def read(path: Path) -> str:
     return path.read_text(encoding="utf-8")
 
 
-def extract_hook_entry(config: str, hook_id: str) -> str:
-    """Extract one literal hook entry without accepting a YAML implementation shim."""
-
-    lines = config.splitlines()
-    marker = f"      - id: {hook_id}"
-    try:
-        start = lines.index(marker)
-    except ValueError as error:
-        raise ContractError(f"missing {hook_id} hook") from error
-
-    end = len(lines)
-    for index in range(start + 1, len(lines)):
-        if lines[index].startswith("      - id: "):
-            end = index
-            break
-
-    section = lines[start:end]
-    try:
-        entry_index = section.index("        entry: |")
-    except ValueError as error:
-        raise ContractError(f"{hook_id} entry must remain a literal block") from error
-
-    entry_lines: list[str] = []
-    for line in section[entry_index + 1 :]:
-        if line and not line.startswith("          "):
-            break
-        entry_lines.append(line[10:] if line else "")
-    entry = "\n".join(entry_lines).rstrip()
-    require(bool(entry), f"{hook_id} entry is empty")
-    return entry
-
-
-def parse_hook_script(config: str, hook_id: str) -> str:
-    entry = extract_hook_entry(config, hook_id)
-    try:
-        command = shlex.split(entry)
-    except ValueError as error:
-        raise ContractError(f"{hook_id} entry is not valid shell syntax") from error
-    require(
-        len(command) == 4 and command[:2] == ["bash", "-c"] and command[3] == "--",
-        f"{hook_id} entry must invoke exactly bash -c <script> --",
-    )
-    return command[2]
+def hook_argv(config: str, hook_id: str) -> list[str]:
+    """The argv prek starts for `hook_id`, before it appends the matched files."""
+    for repo in yaml.safe_load(config)["repos"]:
+        for hook in repo["hooks"]:
+            if hook["id"] == hook_id:
+                return shlex.split(hook["entry"]) + list(hook.get("args", []))
+    raise ContractError(f"missing {hook_id} hook")
 
 
 def extract_ci_job(workflow: str, job_id: str) -> str:
@@ -104,64 +95,59 @@ def extract_ci_job(workflow: str, job_id: str) -> str:
     return "\n".join(lines[start:end])
 
 
-def validate_source_contract(config: str, justfile: str, workflow: str) -> None:
-    scripts = {hook_id: parse_hook_script(config, hook_id) for hook_id in HOOK_IDS}
+def validate_source_contract(
+    config: str, justfile: str, workflow: str, gate: str
+) -> None:
+    for hook_id in HOOK_IDS:
+        require(
+            hook_argv(config, hook_id) == ENTRIES[hook_id],
+            f"{hook_id} must run exactly {' '.join(ENTRIES[hook_id])} "
+            "(prek appends the matched files)",
+        )
 
-    for hook_id, script in scripts.items():
-        # Comments may explain the stale-binary hazard, but the executable
-        # policy is intentionally narrow: resolve, build once, then exec.
-        active_commands = tuple(
-            line.strip()
-            for line in script.splitlines()
-            if line.strip() and not line.lstrip().startswith("#")
-        )
-        expected_exec = LINT_EXEC if hook_id == "milestone-lint" else STATUS_EXEC
+    # The gate's executable policy is intentionally narrow: for a run that is
+    # not a docs-only commit, resolve the target, build once, then run the
+    # fresh binary with the exact argv and status.
+    for needle, why in (
+        (TARGET_EXPRESSION, "derive ah from CARGO_TARGET_DIR with target fallback"),
+        (BUILD_COMMAND, "preserve the exact locked ah-cli build command"),
+        (BUILD_RUN, "run the build once, discarding only its stdout"),
+        (BUILD_FAILURE, "return the build's own failing status"),
+        (LINT_RUN, "run ah with its exact argv and return its status"),
+        (
+            '*(["--status-gate"] if mode == "status-gate" else [])',
+            "pass --status-gate to the status gate only",
+        ),
+    ):
+        require(gate.count(needle) == 1, f"ah_lint_gate.py must {why} exactly once")
+    # Whole statements must stand alone on their line: a suffix such as
+    # `... if not binary.exists() else None` would keep the text and change the policy.
+    lines = {line.strip() for line in gate.splitlines()}
+    for statement in (BUILD_COMMAND, BUILD_RUN, BUILD_FAILURE, LINT_RUN):
         require(
-            active_commands
-            == (
-                "set -euo pipefail",
-                f'AH_BIN="{TARGET_EXPRESSION}"',
-                BUILD_COMMAND,
-                expected_exec,
-            ),
-            f"{hook_id} must resolve the Cargo target, build exactly once "
-            "unconditionally, then exec the fresh ah with exact argv/status",
+            statement in lines,
+            f"ah_lint_gate.py must keep {statement!r} as a whole, unconditional statement",
         )
-        require(
-            script.count(f'AH_BIN="{TARGET_EXPRESSION}"') == 1,
-            f"{hook_id} must derive ah exactly once from CARGO_TARGET_DIR with target fallback",
-        )
-        require(
-            script.count(BUILD_COMMAND) == 1,
-            f"{hook_id} must preserve the exact ah-cli build command",
-        )
-        require(
-            script.count("set -euo pipefail") == 1,
-            f"{hook_id} must retain fail-closed shell settings",
-        )
-        lowered = "\n".join(active_commands).lower()
-        for forbidden in (
-            "sleep",
-            "retry",
-            "|| true",
-            "exit 0",
-            "skip",
-            "if false",
-            "if [",
-        ):
-            require(
-                forbidden not in lowered,
-                f"{hook_id} must not mask failures with {forbidden!r}",
-            )
-
     require(
-        scripts["milestone-lint"].count(LINT_EXEC) == 1,
-        "milestone-lint must preserve lint and every filename argument",
+        gate.index(BUILD_RUN) < gate.index(LINT_RUN),
+        "ah_lint_gate.py must build before it runs ah",
     )
+    # The build branch is the `else:` of the docs-only test and must be
+    # unconditional: reusing a binary that already exists is the stale-binary
+    # hazard this contract exists for.
+    build_branch = gate[gate.index("    else:\n") : gate.index(BUILD_RUN)]
     require(
-        scripts["milestone-status-gate"].count(STATUS_EXEC) == 1,
-        "milestone-status-gate must preserve its exact gate and milestone path",
+        "binary" not in build_branch,
+        "ah_lint_gate.py must not condition the build on an existing binary",
     )
+    active = "\n".join(
+        line for line in gate.splitlines() if not line.lstrip().startswith("#")
+    ).lower()
+    for forbidden in ("sleep", "retry", "|| true", "execv", "os.system"):
+        require(
+            forbidden not in active,
+            f"ah_lint_gate.py must not mask failures with {forbidden!r}",
+        )
 
     just_recipe = (
         "test-milestone-hook-target-contract:\n"
@@ -187,174 +173,72 @@ def validate_source_contract(config: str, justfile: str, workflow: str) -> None:
 
 
 def assert_hostile_mutations_are_rejected(
-    config: str, justfile: str, workflow: str
+    config: str, justfile: str, workflow: str, gate: str
 ) -> int:
     """Prove the source oracle rejects the known regression classes."""
 
+    lint_entry = "entry: python3 scripts/hooks/ah_lint_gate.py lint\n"
+    status_entry = f"scripts/hooks/ah_lint_gate.py status-gate {STATUS_PATH}"
     config_mutations = (
         (
-            "remove unconditional build from milestone-lint",
-            config.replace(BUILD_COMMAND, "", 1),
-        ),
-        (
-            "remove unconditional build from milestone-status-gate",
-            config.replace(f"{BUILD_COMMAND}\n          {STATUS_EXEC}", STATUS_EXEC, 1),
-        ),
-        (
-            "execute milestone-lint before its build",
+            "restore a bash entry for milestone-lint",
             config.replace(
-                f"{BUILD_COMMAND}\n          {LINT_EXEC}",
-                f"{LINT_EXEC}\n          {BUILD_COMMAND}",
+                lint_entry,
+                "entry: bash -c 'cargo build -p ah-cli --bin ah; exec ah lint \"$@\"' --\n",
                 1,
             ),
         ),
         (
-            "execute milestone-status-gate before its build",
-            config.replace(
-                f"{BUILD_COMMAND}\n          {STATUS_EXEC}",
-                f"{STATUS_EXEC}\n          {BUILD_COMMAND}",
-                1,
-            ),
-        ),
-        (
-            "move Cargo build ahead of target resolution",
-            config.replace(
-                f'AH_BIN="{TARGET_EXPRESSION}"\n          {BUILD_COMMAND}',
-                f'{BUILD_COMMAND}\n          AH_BIN="{TARGET_EXPRESSION}"',
-                1,
-            ),
-        ),
-        (
-            "reuse a preexisting executable instead of always building",
-            config.replace(
-                BUILD_COMMAND,
-                f'[ -x "$AH_BIN" ] || {BUILD_COMMAND}',
-                1,
-            ),
-        ),
-        (
-            "conditionally build only when ah is absent",
-            config.replace(
-                BUILD_COMMAND,
-                f'if [ ! -x "$AH_BIN" ]; then\n          {BUILD_COMMAND}\n          fi',
-                1,
-            ),
-        ),
-        (
-            "mask Cargo build failure",
-            config.replace(BUILD_COMMAND, f"{BUILD_COMMAND} || true", 1),
-        ),
-        (
-            "remove Cargo.lock enforcement from milestone-lint",
-            config.replace(BUILD_COMMAND, UNLOCKED_BUILD_COMMAND, 1),
-        ),
-        (
-            "remove Cargo.lock enforcement from milestone-status-gate",
-            config.replace(
-                f"{BUILD_COMMAND}\n          {STATUS_EXEC}",
-                f"{UNLOCKED_BUILD_COMMAND}\n          {STATUS_EXEC}",
-                1,
-            ),
-        ),
-        (
-            "reorder Cargo.lock enforcement in milestone-lint",
-            config.replace(
-                BUILD_COMMAND,
-                "cargo build -p ah-cli --locked --bin ah >/dev/null",
-                1,
-            ),
-        ),
-        (
-            "reorder Cargo.lock enforcement in milestone-status-gate",
-            config.replace(
-                f"{BUILD_COMMAND}\n          {STATUS_EXEC}",
-                "cargo build -p ah-cli --locked --bin ah >/dev/null\n"
-                f"          {STATUS_EXEC}",
-                1,
-            ),
-        ),
-        (
-            "fall back to an unlocked milestone-lint build after locked failure",
-            config.replace(
-                BUILD_COMMAND,
-                f"{BUILD_COMMAND} || {UNLOCKED_BUILD_COMMAND}",
-                1,
-            ),
-        ),
-        (
-            "fall back to an unlocked milestone-status-gate build after locked failure",
-            config.replace(
-                f"{BUILD_COMMAND}\n          {STATUS_EXEC}",
-                f"{BUILD_COMMAND} || {UNLOCKED_BUILD_COMMAND}\n"
-                f"          {STATUS_EXEC}",
-                1,
-            ),
-        ),
-        (
-            "build the wrong binary",
-            config.replace(
-                BUILD_COMMAND,
-                "cargo build --locked -p ah-cli --bin ah-rest >/dev/null",
-                1,
-            ),
-        ),
-        (
-            "restore hard-coded target in milestone-lint",
-            config.replace(
-                f'AH_BIN="{TARGET_EXPRESSION}"', 'AH_BIN="target/debug/ah"', 1
-            ),
-        ),
-        (
-            "restore hard-coded target in milestone-status-gate",
-            config.replace(
-                f'AH_BIN="{TARGET_EXPRESSION}"', 'AH_BIN="target/debug/ah"', 2
-            ).replace('AH_BIN="target/debug/ah"', f'AH_BIN="{TARGET_EXPRESSION}"', 1),
-        ),
-        (
-            "remove relocation support",
-            config.replace("${CARGO_TARGET_DIR:-target}", "target"),
-        ),
-        (
-            "remove milestone lint argv",
-            config.replace(LINT_EXEC, 'exec "$AH_BIN" lint'),
-        ),
-        (
-            "discard the executable exit status",
-            config.replace(LINT_EXEC, '"$AH_BIN" lint "$@"; exit 0'),
-        ),
-        (
-            "remove status-gate flag",
-            config.replace(STATUS_EXEC, f'exec "$AH_BIN" lint {STATUS_PATH}'),
+            "drop the status-gate mode",
+            config.replace(status_entry, f"scripts/hooks/ah_lint_gate.py lint {STATUS_PATH}"),
         ),
         (
             "weaken status-gate path",
             config.replace(STATUS_PATH, "specs/Public"),
         ),
         (
-            "mask ah nonzero status",
-            config.replace(LINT_EXEC, '"$AH_BIN" lint "$@" || true'),
+            "gate a different script",
+            config.replace("scripts/hooks/ah_lint_gate.py lint", "scripts/hooks/other.py lint", 1),
+        ),
+    )
+    gate_mutations = (
+        ("remove Cargo.lock enforcement", gate.replace('"--locked", ', "", 1)),
+        ("build the wrong binary", gate.replace('"--bin", "ah")', '"--bin", "ah-rest")', 1)),
+        ("remove the build", gate.replace(BUILD_RUN, "built = None", 1)),
+        (
+            "reuse a preexisting executable instead of always building",
+            gate.replace(
+                BUILD_RUN,
+                "built = subprocess.run(BUILD_COMMAND, check=False, stdout=subprocess.DEVNULL) "
+                "if not binary.exists() else None",
+                1,
+            ),
+        ),
+        ("mask Cargo build failure", gate.replace(BUILD_FAILURE, "pass", 1)),
+        (
+            "discard the executable exit status",
+            gate.replace(LINT_RUN, "subprocess.run([str(binary), *lint_argv], check=False); return 0", 1),
         ),
         (
-            "mask status-gate nonzero status",
-            config.replace(
-                STATUS_EXEC, f'"$AH_BIN" lint --status-gate {STATUS_PATH} || true'
-            ),
+            "restore a hard-coded target",
+            gate.replace(TARGET_EXPRESSION, 'Path("target") / "debug" / exe', 1),
+        ),
+        (
+            "remove status-gate flag",
+            gate.replace('["--status-gate"] if mode == "status-gate" else []', "[]", 1),
         ),
         (
             "add retry and sleep behavior",
-            config.replace(
-                BUILD_COMMAND, f"until {BUILD_COMMAND}; do sleep 1; done", 1
-            ),
-        ),
-        (
-            "skip the status gate",
-            config.replace(STATUS_EXEC, f"if false; then {STATUS_EXEC}; fi"),
+            gate.replace(BUILD_FAILURE, "time.sleep(1)  # retry\n            " + BUILD_FAILURE, 1),
         ),
     )
 
     mutations = [
-        (name, mutant, justfile, workflow) for name, mutant in config_mutations
+        (name, mutant, justfile, workflow, gate) for name, mutant in config_mutations
     ]
+    mutations.extend(
+        (name, config, justfile, workflow, mutant) for name, mutant in gate_mutations
+    )
     mutations.extend(
         (
             (
@@ -366,6 +250,7 @@ def assert_hostile_mutations_are_rejected(
                     1,
                 ),
                 workflow,
+                gate,
             ),
             (
                 "disconnect focused executable from Justfile target",
@@ -376,6 +261,7 @@ def assert_hostile_mutations_are_rejected(
                     1,
                 ),
                 workflow,
+                gate,
             ),
             (
                 "disconnect required lint CI invocation",
@@ -386,18 +272,18 @@ def assert_hostile_mutations_are_rejected(
                     "run: just test-milestone-hook-target-contract-disconnected",
                     1,
                 ),
+                gate,
             ),
         )
     )
 
-    for name, config_mutant, justfile_mutant, workflow_mutant in mutations:
+    for name, *mutant in mutations:
         require(
-            (config_mutant, justfile_mutant, workflow_mutant)
-            != (config, justfile, workflow),
+            tuple(mutant) != (config, justfile, workflow, gate),
             f"mutation did not alter source: {name}",
         )
         try:
-            validate_source_contract(config_mutant, justfile_mutant, workflow_mutant)
+            validate_source_contract(*mutant)
         except ContractError:
             continue
         raise ContractError(f"source oracle accepted hostile mutation: {name}")
@@ -431,8 +317,39 @@ def write_executable(path: Path, content: str) -> None:
     path.chmod(0o755)
 
 
+def git(workspace: Path, env: dict[str, str], *args: str) -> None:
+    subprocess.run(
+        [
+            "git",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@example.invalid",
+            *args,
+        ],
+        cwd=workspace,
+        env=env,
+        check=True,
+        capture_output=True,
+    )
+
+
+def stage_a_code_commit(workspace: Path, env: dict[str, str]) -> None:
+    """A synthetic repository whose index changes a Rust file, so the gate builds."""
+    lib = workspace / "crates/x/src/lib.rs"
+    lib.parent.mkdir(parents=True)
+    lib.write_text("pub fn x() {}\n", encoding="utf-8")
+    git(workspace, env, "init", "-q")
+    git(workspace, env, "add", "-A")
+    git(workspace, env, "commit", "-q", "--no-verify", "-m", "initial")
+    lib.write_text("pub fn x() { 1; }\n", encoding="utf-8")
+    git(workspace, env, "add", "-A")
+
+
 def run_hook(
-    script: str,
+    config: str,
     case: HookCase,
     workspace: Path,
     target_dir: Path | None,
@@ -486,10 +403,15 @@ def run_hook(
             "exit 91\n",
         )
 
-    env = os.environ.copy()
+    env = scrubbed_git_env()
     env.update(
         {
-            "PATH": f"{fake_bin}{os.pathsep}{env['PATH']}",
+            "PATH": f"{fake_bin}{os.pathsep}{os.environ['PATH']}",
+            "PYTHONDONTWRITEBYTECODE": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
+            # The disk floor has its own tests; this contract is about the build.
+            "AH_HOOK_MIN_FREE_DISK_GB": "0",
             "AH_ARGS_LOG": str(args_log),
             "AH_EXIT_CODE": str(exit_code),
             "AH_FIXTURE_BIN": str(fixture_ah),
@@ -502,8 +424,14 @@ def run_hook(
     else:
         env["CARGO_TARGET_DIR"] = str(target_dir)
 
+    for script in (GATE, GUARD):
+        copy = workspace / "scripts/hooks" / script.name
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_text(script.read_text(encoding="utf-8"), encoding="utf-8")
+    stage_a_code_commit(workspace, env)
+
     result = subprocess.run(
-        ["bash", "-c", script, "--", *case.argv],
+        [*hook_argv(config, case.hook_id), *case.argv],
         cwd=workspace,
         env=env,
         check=False,
@@ -558,7 +486,6 @@ def run_hook(
 
 
 def validate_runtime_contract(config: str) -> int:
-    scripts = {hook_id: parse_hook_script(config, hook_id) for hook_id in HOOK_IDS}
     scenario_count = 0
     with tempfile.TemporaryDirectory(prefix="ah-milestone-hook-target-") as tmp_dir:
         base = Path(tmp_dir)
@@ -577,7 +504,7 @@ def validate_runtime_contract(config: str) -> int:
                 workspace.mkdir(parents=True)
                 scenario_target = workspace / "relocated-target" if relocated else None
                 run_hook(
-                    scripts[case.hook_id],
+                    config,
                     case,
                     workspace,
                     scenario_target,
@@ -593,8 +520,11 @@ def main() -> None:
     config = read(PRE_COMMIT)
     justfile = read(JUSTFILE)
     workflow = read(CI_WORKFLOW)
-    validate_source_contract(config, justfile, workflow)
-    mutation_count = assert_hostile_mutations_are_rejected(config, justfile, workflow)
+    gate = read(GATE)
+    validate_source_contract(config, justfile, workflow, gate)
+    mutation_count = assert_hostile_mutations_are_rejected(
+        config, justfile, workflow, gate
+    )
     scenario_count = validate_runtime_contract(config)
     print(
         f"validated {len(HOOK_IDS)} hooks, {scenario_count} runtime scenarios, "

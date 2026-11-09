@@ -213,6 +213,13 @@ fn known_platform_and_interpose_payloads_map_to_documented_components() {
         "`ah-rest-server`, `ah-admin-api`, `ah-access-pointd`, `ah-billing`",
     );
     assert_known_component("ah-migrate", "nix/packages.nix", "`ah-migrate`");
+    for (component, source) in [
+        ("ah-background", "electron-app/electron-builder.yml"),
+        ("ah-background.exe", "electron-app/electron-builder.yml"),
+        ("ah-background-portable", "nix/packages.nix"),
+    ] {
+        assert_known_component(component, source, "Background Process (`ah-background`)");
+    }
 }
 
 #[test]
@@ -222,6 +229,7 @@ fn test_only_harness_and_config_builder_payloads_are_explicitly_out_of_scope() {
         "ah-m8-faults-check",
         "ah-m16-redteam-check",
         "formats.toml",
+        "writeShellScript",
     ] {
         assert!(
             matches!(
@@ -872,6 +880,9 @@ fn stateless_or_out_of_scope_reason(component: &str, _source: &str) -> Option<&'
         "writetext" => {
             "Nix text-file builder helper; generated service config is not an executable payload"
         }
+        "writeshellscript" => {
+            "Nix shell-script builder helper; the script it writes is a unit's generated start wrapper (service metadata), and the program that wrapper runs is inventoried on its own"
+        }
         "cacert" => {
             "third-party certificate authority bundle is data-only container support, not an Agent Harbor process or hook"
         }
@@ -951,6 +962,10 @@ fn requirement_for(component: &str) -> Option<ComponentRequirement> {
         "agentharborfskitextension.appex" => ComponentRequirement {
             canonical: "macOS FSKit extension",
             aliases: &["macos fskit extension", "fskit extension"],
+        },
+        "ah-background" => ComponentRequirement {
+            canonical: "Background Process (`ah-background`)",
+            aliases: &["`ah-background`"],
         },
         "electron" | "agent harbor.app" => ComponentRequirement {
             canonical: "Electron app resources and GUI shell",

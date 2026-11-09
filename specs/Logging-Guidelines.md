@@ -133,6 +133,81 @@ info!(api_key = %redact(api_key), "API key configured");
 // Output: api_key="[REDACTED]"
 ```
 
+## Panics
+
+Release builds abort on a panic. Two things follow, and both are rules:
+
+- **A panic is recorded in the log file before the process aborts.** The
+  standard library prints the panic message only to stderr, and the file log
+  is written by a background thread from a queue that an abort discards. The
+  panic hook therefore writes one ERROR record itself, through the same writer
+  rules as every record (directory, permissions, rotation, secret scrubbing):
+  the message, where the panic happened (`file:line:column`), the thread and
+  the process id. A panic on the log-writer thread is not recorded, because
+  that thread may hold the log's lock, nor one on the helper thread that
+  writes the record, and the hook waits at most 2 s for the
+  record, so a log locked by a stopped process does not keep the panicking one
+  from aborting. Before it writes, the hook waits, also at most 2 s, until the
+  background writer has written the records queued before the panic, as the
+  kept notices do ([A terminal another program draws on](#a-terminal-another-program-draws-on)):
+  the panic record follows what led up to it, and an abort does not discard
+  that lead-up. The two waits may hold an abort back by up to about 4 s.
+  `ah` installs this hook at startup
+  (`ah_logging::record_panic`), and so does the capture wrapper
+  `llm-api-proxy` when it logs to a file (`ah_logging::install_panic_hook`).
+  The session-file audit worker replaces it on purpose, because its panic
+  messages may quote session records. Other binaries that log to a file (the
+  snapshots daemon, the test agents) do not install it yet.
+- **A failed write to stdout or stderr is not a panic.** A viewer's stderr is
+  the terminal it runs in, which may be gone (a closed tmux pane, where every
+  write fails with `EIO`), and `println!` and `eprintln!` panic on a failed
+  write. Code that writes to the terminal after the work it reports on (a
+  run settling, a summary, a complaint) writes through `std::io::Write` and
+  ignores the error, after logging what it says. The one exception is the
+  broken-pipe convention for stdout, which `ah` keeps: a closed stdout pipe
+  ends the process as `SIGPIPE` would.
+
+## A terminal another program draws on
+
+A process whose stdio is a terminal another program draws on writes nothing
+there while that program runs. The capture wrapper
+(`llm-api-proxy raw-tls-mitm-launch --inherit-child-stdio`) shares the agent's
+terminal, on which the agent's TUI is drawn: it logs to a file, and from the
+agent's start to its exit it holds `ah_logging::reserve_stderr()`. While a
+reservation is held, ah-logging's own stderr notices (an omitted oversized
+record, a failed write, dropped records) are kept, at most 64 and then
+counted, and written in order when the last reservation ends; the panic hook
+of `ah_logging::install_panic_hook` records the panic in the log file and keeps
+a one-line notice naming the thread, the location and the log file in place
+of the standard library's message. When the panic ends the process (release
+builds abort, see [Panics](#panics)), the reservation never ends: the hook
+writes the kept notices and its own at once, before the abort
+([LLM-Request-Capture.md § The wrapper's own log](LLM-Request-Capture.md#the-wrappers-own-log)).
+
+A process that exits because of a stop (`SIGTERM`, `SIGINT`, `SIGHUP`) it
+received while stderr was reserved is leaving a terminal that is being shut
+down or interrupted, so the kept notices go to the log file instead: a
+reservation ended with `StderrReservation::end_into_log_file` writes them
+there, and a process that the signal is about to end, whose reservation never
+ends, writes them with `ah_logging::write_kept_notices_to_log_file`. A signal
+the process outlives need not be a stop: a Ctrl-C the program on the terminal
+handles, after which both carry on, leaves the notices for stderr when the
+reservation ends, as without a signal, while the capture wrapper counts a
+`SIGTERM` or `SIGHUP` as a stop even when it outlives it. Which exits count
+is the caller's to decide
+([LLM-Request-Capture.md § The wrapper's own log](LLM-Request-Capture.md#the-wrappers-own-log)).
+Each notice becomes one WARN record of target `ah_logging` in the log's own
+format, written synchronously through the same writer rules as the panic
+record (bounded by the same 2 s wait), and scrubbed of secrets. Before they
+are written, the records still queued for the background log writer are
+written, so the notices follow every record logged before them; that wait is
+bounded by 2 s too, and it is never made from a signal handler (the caller of
+`write_kept_notices_to_log_file` is an ordinary thread). The two waits
+together may hold a stop back by up to about 4 s before the process ends. The
+wait puts a marker into the writer's queue; a queue that is full drops the
+marker like a record, and it is counted as one in the dropped records notice
+while the wait ends at its deadline. Without a log file they go to stderr.
+
 ## Default Log Levels
 
 ### Development Environment
@@ -240,6 +315,10 @@ Log output destination is determined automatically based on binary type and prov
 - **Linux**: `~/.local/share/agent-harbor/{binary-name}.log`
 - **Windows**: `%APPDATA%\agent-harbor\{binary-name}.log`
 
+A dev build in dev mode inside a git worktree logs below the worktree's own
+`{dirname}-{hash}` directory instead, the component that isolates its state
+([Local-State-Channels.md](Local-State-Channels.md)).
+
 #### Optional CLI Parameters
 
 These parameters control log output format and file location:
@@ -274,6 +353,18 @@ Specifies the directory for log files.
 - For other binaries: Enables file logging and specifies the directory
 - Used as the base directory when `--log-file` contains relative paths
 - Defaults to platform-specific log directory when file logging is enabled
+
+#### `AH_LOG_FILE` in a helper `ah` starts
+
+`AH_LOG_FILE` carries `ah`'s log file across `exec` boundaries to the
+processes `ah` starts. An agent's shell inside an `ah` session inherits it
+too, so a helper binary whose commands are also run by hand applies it only
+to the commands `ah` starts, and an explicit `--log-file` / `--log-dir` wins
+over it. `llm-api-proxy` takes the flags above on every command (global to
+its subcommands) and applies `AH_LOG_FILE` only to
+`raw-tls-mitm-launch --inherit-child-stdio`, the one command `ah` starts; a
+`proxy` or `serve-remote` run by hand logs to stdout unless a flag names a
+file ([LLM-Request-Capture.md § The wrapper's own log](LLM-Request-Capture.md#the-wrappers-own-log)).
 
 ### File Security and Retention
 
@@ -354,10 +445,13 @@ File-backed logging is bounded and private by default:
 - Cooperating Agent Harbor processes serialize writes and rotation for a shared
   log path.
 - A bounded asynchronous queue keeps application threads nonblocking. Queue
-  overflow drops are counted and reported on stderr when the guard shuts down.
+  overflow drops are counted and reported on stderr when the guard shuts down
+  (kept until a stderr reservation ends, see
+  [A terminal another program draws on](#a-terminal-another-program-draws-on)).
 - A single formatted event larger than the file limit is omitted instead of
   being split across rotations. The writer emits a bounded format-valid marker
-  when one fits and reports the omission on stderr.
+  when one fits and reports the omission on stderr (kept until a stderr
+  reservation ends).
 
 Symlinked log directory scenarios:
 

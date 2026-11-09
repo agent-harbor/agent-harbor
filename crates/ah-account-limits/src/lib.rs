@@ -101,7 +101,10 @@ pub use key_check::{
     AnthropicCompatibleKeyCheck, KIMI_CODE_BASE_URL, KIMI_CODE_KEY_CHECK, KeyVerdict,
     KimiCodeKeyCheckCollector, verdict_for_status,
 };
-pub use probe::{ANTHROPIC_UNIFIED_PROBE, AnthropicUnifiedProbeCollector};
+pub use probe::{
+    ANTHROPIC_UNIFIED_PROBE, AnthropicUnifiedProbeCollector, SETUP_TOKEN_PROBE_SOURCE_DETAIL,
+    is_probe_source_detail,
+};
 pub use schedule::{
     IntervalBounds, IntervalReason, NextCollection, exponential_backoff_ms, next_collection,
     parse_retry_after,

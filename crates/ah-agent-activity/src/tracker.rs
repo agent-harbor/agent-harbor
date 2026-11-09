@@ -204,6 +204,8 @@ pub struct ActivityTracker {
     now_ms: u64,
     /// When the turn last ended, by the tracker's clock.
     turn_ended_at_ms: Option<u64>,
+    /// What the screen showed when the open question was drawn over it.
+    ui_before_question: Option<Ui>,
     /// The agent process exited.
     exited: bool,
 }
@@ -233,6 +235,7 @@ impl ActivityTracker {
             queued_count: 0,
             now_ms: 0,
             turn_ended_at_ms: None,
+            ui_before_question: None,
             exited: false,
         }
     }
@@ -251,6 +254,18 @@ impl ActivityTracker {
     /// Whether the agent process has exited.
     pub fn exited(&self) -> bool {
         self.exited
+    }
+
+    /// While a question parked the turn (`ParkKind::QuestionPending`), what
+    /// the screen showed before the question was drawn over it: what it shows
+    /// again once the question closes. `None` when no question is on the
+    /// screen.
+    pub fn ui_before_question(&self) -> Option<&Ui> {
+        if self.record.ui == Ui::Question {
+            self.ui_before_question.as_ref()
+        } else {
+            None
+        }
     }
 
     /// The earliest instant an item ends by itself, if any.
@@ -295,7 +310,11 @@ impl ActivityTracker {
             Signal::SubAgentFinished { id } => remove_id(&mut self.record.sub_agents, &id),
             Signal::BackgroundStarted { pid, command, cwd } => push(
                 &mut self.record.background,
-                item("relay-keeper", Some(pid.to_string()), Some(command), cwd),
+                // The capture names the process (Live-Upgrades.md § The restart capture).
+                ActivityItem {
+                    pid: Some(pid),
+                    ..item("relay-keeper", Some(pid.to_string()), Some(command), cwd)
+                },
             ),
             Signal::BackgroundEnded { pid } => {
                 remove_id(&mut self.record.background, &pid.to_string())
@@ -458,6 +477,9 @@ impl ActivityTracker {
             // has not ended. The screen shows the question (OD-19 (a)).
             ParkKind::QuestionPending => {
                 self.record.turn = Turn::Running;
+                if self.record.ui != Ui::Question {
+                    self.ui_before_question = Some(self.record.ui.clone());
+                }
                 self.record.ui = Ui::Question;
             }
             // Never read as a turn end (OD-19; LU-AREQ8 readings).

@@ -1,0 +1,29 @@
+#+TITLE: A first push lints the whole workspace even when the remote tip is a recorded pass
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-06; follow-up agreed with the manager, not started)
+  :recorded: 2026-11-06
+  :observed_in: agent-harbor @ origin/agents e8ff1d4a748
+  :area: scripts/hooks/clippy-push-gate.py
+  :END:
+
+* Observed
+
+  The push gate narrows its lint only on a retry: when the pushed tree is
+  the clean merge of a tree that already passed with the remote tip. A
+  session's first push of new work still lints the whole workspace (about
+  560 s warm and 1250 s cold on a loaded 32-core host), even when the
+  remote tip's tree is itself in the cache as a recorded pass, for example
+  because the session pulled after its own last push passed.
+
+* Expected
+
+  When the remote tip's tree (=PRE_COMMIT_FROM_REF=) is a recorded pass
+  with the same lint inputs, and the pushed tree differs from it only by
+  the push's own commits, the gate lints the crates those commits reach,
+  as on the merge path. It records the result as a pass of the pushed
+  tree. Every other first push keeps the whole lint.
+
+* Decision (manager, 2026-11-06)
+
+  File it as a follow-up.

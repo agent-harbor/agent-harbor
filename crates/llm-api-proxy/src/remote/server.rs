@@ -464,6 +464,7 @@ impl Generation {
             event_tx: None,
             request_shield_runtime: None,
             response_rehydrator: None,
+            telemetry: None,
             shield_event_tx: None,
             pattern_event_tx: None,
             allowlist: None,
@@ -524,9 +525,9 @@ struct Shared {
     second_ca: Option<ProxyCa>,
     settings: Settings,
     verifier: Arc<dyn DeviceTokenVerifier>,
-    credentials: Arc<dyn UpstreamCredentialSource>,
     capture_sessions: Arc<CaptureSessions>,
-    /// Account selection and runtime switching (`super::selection`).
+    /// Account selection and runtime switching (`super::selection`), and
+    /// the credential source they resolve accounts with.
     accounts: Arc<RemoteAccounts>,
     current: RwLock<Arc<Generation>>,
     /// Told the CA the listener serves (see
@@ -805,7 +806,6 @@ impl RemoteProxyServer {
                 second_ca,
                 settings,
                 verifier: config.verifier,
-                credentials: config.credentials,
                 capture_sessions,
                 accounts,
                 current: RwLock::new(Arc::new(generation)),
@@ -1357,8 +1357,14 @@ fn bound_session(
         });
     };
     shared.capture_sessions.bind(session_id, device).map_err(|error| {
+        // The id, so the refusal can be matched to the session's close; only
+        // in canonical form, since the device chose these bytes.
+        let capture_session_id = uuid::Uuid::parse_str(session_id)
+            .map(|id| id.hyphenated().to_string())
+            .unwrap_or_else(|_| "<not a capture session id>".to_string());
         tracing::info!(
             device_id = %device.identity.device_id,
+            %capture_session_id,
             code = error.code(),
             "refused a request naming an unusable capture session"
         );
@@ -1399,7 +1405,7 @@ async fn connection_hooks(
         let session = bound_session(shared, device)?;
         return Ok(Arc::new(AuthHostHooks::new(
             session,
-            shared.credentials.clone(),
+            shared.accounts.clone(),
             device.identity.device_id.clone(),
             shared.settings.issuers.clone(),
         )));
@@ -1421,6 +1427,7 @@ async fn connection_injection(
     let refuse = |error: InjectionError| {
         tracing::info!(
             device_id = %device.identity.device_id,
+            ah_session_id = %session.ah_session_id(),
             capture_session_id = %session.id(),
             code = error.code(),
             error = %error,
@@ -1482,7 +1489,17 @@ where
         .and_then(|body| CaptureSessions::selection_of(&body).map(|selection| (body, selection)));
     let (body, selection) = match parsed {
         Ok(parsed) => parsed,
-        Err(error) => return Refusal::capture_session(&error).send(&mut stream).await,
+        Err(error) => {
+            // No AH session id is taken from a body refused as invalid; the
+            // device is authenticated (spec § Affinity, the operator's log).
+            tracing::info!(
+                device_id = %device.identity.device_id,
+                code = error.code(),
+                error = %error,
+                "refused a capture session: invalid request"
+            );
+            return Refusal::capture_session(&error).send(&mut stream).await;
+        }
     };
     // The account: named, the session's affinity, or the proxy host's
     // selection (`specs/Remote-LLM-Proxy-Account-Selection.md`). An unnamed
@@ -1499,6 +1516,7 @@ where
         Err(error) => {
             tracing::info!(
                 device_id = %device.identity.device_id,
+                ah_session_id = %body.ah_session_id,
                 agent = %selection.agent.cli_arg(),
                 code = error.code(),
                 error = %error,
@@ -1517,6 +1535,7 @@ where
     }) {
         tracing::warn!(
             device_id = %device.identity.device_id,
+            ah_session_id = %body.ah_session_id,
             agent = %selection.agent.cli_arg(),
             account = %credential.account_name(),
             host = missing,
@@ -1529,7 +1548,13 @@ where
     let session = match shared.capture_sessions.issue(device, &body, &account, selected.reason) {
         Ok(session) => session,
         Err(error) => {
-            tracing::warn!(%error, "cannot issue a capture session");
+            tracing::warn!(
+                device_id = %device.identity.device_id,
+                ah_session_id = %body.ah_session_id,
+                code = error.code(),
+                %error,
+                "cannot issue a capture session"
+            );
             return Refusal::capture_session(&error).send(&mut stream).await;
         }
     };
@@ -1551,10 +1576,11 @@ where
     let record = session.record();
     tracing::info!(
         device_id = %record.device_id,
+        ah_session_id = %record.ah_session_id,
         capture_session_id = %record.capture_session_id,
         agent = %record.agent,
         account = %account,
-        selection_reason = selected.reason.as_str(),
+        selection_reason = %selected.reason.as_str(),
         placeholder = placeholder.as_ref().map(|placeholder| placeholder.shape()).unwrap_or("none"),
         "issued capture session"
     );

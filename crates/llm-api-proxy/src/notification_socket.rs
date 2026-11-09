@@ -959,7 +959,9 @@ impl NotificationSocketServer {
         let shutdown = self.shutdown.clone();
         self.client_tracker.spawn(async move {
             if let Err(e) = handle_client_connection(stream, greeting, event_rx, shutdown).await {
-                if e.kind() != io::ErrorKind::ConnectionReset {
+                if is_client_disconnect(&e) {
+                    debug!("The notification sink disconnected: {}", e);
+                } else {
                     error!("Error delivering to the notification sink: {}", e);
                 }
             }
@@ -1007,8 +1009,9 @@ impl NotificationSocketServer {
 
                             self.client_tracker.spawn(async move {
                                 if let Err(e) = handle_client_connection(stream, greeting, event_rx, shutdown).await {
-                                    // Don't log connection reset as error - it's normal when client disconnects
-                                    if e.kind() != io::ErrorKind::ConnectionReset {
+                                    if is_client_disconnect(&e) {
+                                        debug!("Notification client disconnected: {}", e);
+                                    } else {
                                         error!("Error handling notification client: {}", e);
                                     }
                                 }
@@ -1047,6 +1050,23 @@ impl NotificationSocketServer {
     pub fn shutdown_flag(&self) -> Arc<AtomicBool> {
         self.shutdown.clone()
     }
+}
+
+/// Whether `error`, from writing to a notification client, means only that
+/// the client went away: it closed its end (`BrokenPipe`), reset the
+/// connection (`ConnectionReset`, `ConnectionAborted`), was no longer
+/// connected (`NotConnected`) or ended mid-message (`UnexpectedEof`). Clients
+/// connect and disconnect at will, the recorder among them, so a disconnect is
+/// logged at `debug`, not as an error of the proxy's.
+pub(crate) fn is_client_disconnect(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::NotConnected
+            | io::ErrorKind::UnexpectedEof
+    )
 }
 
 /// Handle a single client connection.
@@ -1126,7 +1146,12 @@ async fn handle_client_connection(
         match event_rx.try_recv() {
             Ok(request) => {
                 if let Err(e) = send_request(reader.get_mut(), request).await {
-                    if e.kind() != io::ErrorKind::ConnectionReset {
+                    if is_client_disconnect(&e) {
+                        debug!(
+                            "Notification client disconnected before the shutdown flush: {}",
+                            e
+                        );
+                    } else {
                         warn!("Failed to flush queued notification on shutdown: {}", e);
                     }
                     break;
@@ -1691,6 +1716,117 @@ mod tests {
             .expect("the event arrives");
         assert_eq!(second, later);
         run.abort();
+    }
+
+    /// The log records of one test, captured from its own subscriber.
+    #[derive(Clone, Default)]
+    struct CapturedLog(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CapturedLog {
+        type Writer = CapturedLog;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    impl CapturedLog {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner()))
+                .into_owned()
+        }
+    }
+
+    /// A notification client that goes away before the server has written to
+    /// it is a disconnect, not an error of the proxy's: the server's greeting
+    /// write fails with `EPIPE`, and the log says so at `debug`, never at
+    /// `ERROR`. A fleet session showed `ERROR ... Error handling notification
+    /// client: Broken pipe (os error 32)`, printed into the agent's terminal.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_client_that_disconnects_is_logged_as_a_disconnect_not_an_error() {
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        let log = CapturedLog::default();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_subscriber::filter::LevelFilter::DEBUG)
+            .with(tracing_subscriber::fmt::layer().with_ansi(false).with_writer(log.clone()));
+        let _default = tracing::subscriber::set_default(subscriber);
+
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let socket_path = temp_dir.path().join("disconnect.sock");
+        let mut server = NotificationSocketServer::bind(&socket_path).await.expect("bind");
+        server.set_greeting(ExpectedEventRequest::TrafficSourceRecords(
+            local_capture_sources_declaration(false),
+        ));
+        let clients = server.client_tracker();
+        let shutdown = server.shutdown_flag();
+        // The client connects and closes before the server runs at all, so
+        // the server's first write, the greeting, goes to a closed peer. This
+        // test's runtime has one thread: nothing below runs until it awaits.
+        drop(ah_ipc::connect(&socket_path).await.expect("connect"));
+        let run = tokio::spawn(server.run());
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !log.text().contains("disconnected") && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            if log.text().contains("ERROR") {
+                break;
+            }
+        }
+        shutdown.store(true, Ordering::Relaxed);
+        clients.close();
+        clients.wait().await;
+        let _ = run.await;
+
+        let text = log.text();
+        assert!(
+            !text.lines().any(|line| line.contains("ERROR")),
+            "a client disconnect must not be logged as an error:\n{text}"
+        );
+        assert!(
+            text.lines().any(|line| line.contains("DEBUG")
+                && line.contains("Notification client disconnected")
+                && line.contains("Broken pipe")),
+            "the disconnect is logged at debug, with its cause:\n{text}"
+        );
+    }
+
+    /// Every way a write learns that the client went away is a disconnect;
+    /// anything else stays an error.
+    #[test]
+    fn client_disconnects_are_told_from_errors() {
+        for kind in [
+            io::ErrorKind::BrokenPipe,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::NotConnected,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            assert!(is_client_disconnect(&io::Error::from(kind)), "{kind:?}");
+        }
+        for kind in [
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Other,
+        ] {
+            assert!(!is_client_disconnect(&io::Error::from(kind)), "{kind:?}");
+        }
     }
 
     #[tokio::test]

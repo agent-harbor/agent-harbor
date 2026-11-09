@@ -1,0 +1,55 @@
+#+TITLE: The onboarding status examples show a nested =enrollment= block with an =executorId=, which the REST body is flat and must never carry
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-07
+  :observed_in: agent-harbor @ ff9b07291ca (Login-First Onboarding M3), found while reviewing M3
+  :area: specs/User-Onboarding.md (=GET /api/onboard/status= and =GET /api/onboard/sign-in/status= examples, =EnrollmentSummary=); crates/ah-rest-server/src/handlers/onboard.rs (=PlatformConnectionBody=)
+  :END:
+
+* Observed
+
+  Both JSON examples in [[file:../specs/User-Onboarding.md][User-Onboarding.md]]
+  (=GET /api/onboard/status= → =platformConnection=, and
+  =GET /api/onboard/sign-in/status=) show the enrollment as a nested object:
+
+  #+begin_example
+  "enrollment": {
+    "state": "connected",
+    "executorId": "byo-9f2c…-alice-mbp",
+    "fleetSize": 4
+  },
+  #+end_example
+
+  The body the server sends, =PlatformConnectionBody=, is flat:
+  =signedIn=, =server=, =account=, =deviceName=, =enrollmentState=,
+  =fleetSize=, =reason=, =summary=, =vaultSync=. It has no =enrollment=
+  object and no executor id, and its doc comment says the absence is
+  deliberate ("the anti-requirement that no executor id, bootstrap token or
+  QUIC URL reaches the wizard is enforced by what this struct does NOT
+  carry"). The Rust sketch of =EnrollmentSummary= in the same spec lists
+  =executor_id= too.
+
+  A GUI written from the examples reads =platformConnection.enrollment.state=
+  and gets =undefined=.
+
+* Expected
+
+  The same spec forbids the wizard from showing an executor id:
+  User-Onboarding.md § Step 2 "Anti-requirement: the GUI MUST NOT display an
+  executor id, a bootstrap token…", and the TUI equivalent ("executor id,
+  bootstrap token, QUIC gateway, SVID"). The examples should show the body
+  the server actually sends, which keeps the id off the wire.
+
+* Suggested direction
+
+  Rewrite both examples to the flat form (=enrollmentState=, =fleetSize=,
+  =reason=, =summary=) and drop =executor_id= from the =EnrollmentSummary=
+  sketch, or mark it as backend-internal. The alternative, nesting the body
+  as the examples show, is a wire change the Electron wizard would have to
+  follow; the executor id stays out either way.
+
+* Related
+
+  - [[file:../milestones/2026-10-22-Login-First-Onboarding-and-Vault-Sync.milestones.org][Login-First Onboarding M3]] amended the =sign-in/status= example's other keys to camelCase and left this part as found.

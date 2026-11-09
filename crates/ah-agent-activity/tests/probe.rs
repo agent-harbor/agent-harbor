@@ -98,9 +98,10 @@ impl ProbeRunner for CountingRunner {
         &self,
         _executable: &Path,
         _declaration: &LiveUpgradeDeclaration,
-    ) -> ProbeObservation {
+        _version: &str,
+    ) -> Result<ProbeObservation, ah_agent_activity::ProbeUnavailable> {
         self.calls.set(self.calls.get() + 1);
-        self.observation.clone()
+        Ok(self.observation.clone())
     }
 }
 

@@ -299,12 +299,14 @@ class IdleThreshold:
         limit = self.server_load_fraction * snap["ncpu"]
         if snap["loadavg"][0] > limit:
             out.append(f"talker host load {when} {snap['loadavg'][0]:.2f} > {limit:.2f}")
-        if check_gpu:
-            busy = [g for g in snap.get("gpus", []) if g["util_pct"] > self.gpu_util_max]
-            if busy:
-                out.append(f"talker host GPU busy {when}: " +
-                           ", ".join(f"GPU {g['index']} {g['util_pct']}%" for g in busy))
-        return out
+        return out + (self.gpu_reasons(snap, when) if check_gpu else [])
+
+    def gpu_reasons(self, snap: dict, when: str) -> list[str]:
+        """Every talker-host GPU at most `gpu_util_max` % busy (checked before a run)."""
+        busy = [g for g in snap.get("gpus", []) if g["util_pct"] > self.gpu_util_max]
+        if busy:
+            return [f"talker host GPU busy {when}: " + ", ".join(f"GPU {g['index']} {g['util_pct']}%" for g in busy)]
+        return []
 
     def talker_reasons(self, health_before: dict | None, clients_max) -> list[str]:
         out = []
@@ -394,10 +396,18 @@ class EverydayThreshold(IdleThreshold):
     - the conductor's feed lag must be recorded, but no limit applies;
     - a run is discarded only when it fails outright (the conductor's exit,
       or a talker-side failure below).
-    The talker-host, client-count and recovery conditions are IdleThreshold's,
-    unchanged: they are not about m1-mini's load, and a run that shared the
-    talker with another client, or found it still recovering from an
-    out-of-memory, did not measure this conversation.
+    The talker host's load (gpu-server-002, the talker and the STT service):
+    the operator's answer to Q2 (decided 2026-11-07 by Zahary Karadjov) drops
+    its limit (1.0 × its CPUs, 24) in this mode as well: its 1-minute load
+    average must be recorded before and after every run, beside m1-mini's,
+    and no limit applies (`server_load_fraction` None). The GPU-idle check
+    before a run, the client-count and the recovery conditions are
+    IdleThreshold's, unchanged: the decision covers the load only, and a run
+    that shared the talker with another client, or found it still recovering
+    from an out-of-memory, did not measure this conversation.
+
+    `EverydayThreshold(server_load_fraction=1.0)` is the rule from 2026-11-04
+    to 2026-11-07, which kept gpu-server-002's limit (SUPERSEDED_THRESHOLDS).
 
     The bench stops (rather than waits) when m1-mini's memory pressure is
     critical: the desktop visibly suffers (`stop_reasons`).
@@ -408,6 +418,7 @@ class EverydayThreshold(IdleThreshold):
     load_fraction: float | None = None
     memory_pressure: str | None = None
     feed_lag_max: float | None = None
+    server_load_fraction: float | None = None
     stop_memory_pressure: str = "critical"
 
     def host_reasons(self, snap: dict | None, when: str) -> list[str]:
@@ -422,6 +433,15 @@ class EverydayThreshold(IdleThreshold):
 
     def feed_lag_reasons(self, lag, prefix: str = "conductor ") -> list[str]:
         return [] if isinstance(lag, (int, float)) else [f"{prefix}feed lag not recorded"]
+
+    def server_reasons(self, snap: dict | None, when: str, check_gpu: bool) -> list[str]:
+        if self.server_load_fraction is not None:  # the superseded 2026-11-04 rule: the limit kept
+            return super().server_reasons(snap, when, check_gpu)
+        load = (snap or {}).get("loadavg")
+        if not isinstance(load, list) or not load or not isinstance(load[0], (int, float)) \
+                or not isinstance((snap or {}).get("ncpu"), int):
+            return [f"talker host load {when}: not recorded ({(snap or {}).get('error', 'missing')})"]
+        return self.gpu_reasons(snap, when) if check_gpu else []
 
     def stop_reasons(self, host: dict | None) -> list[str]:
         if (host or {}).get("memory_pressure") == self.stop_memory_pressure:
@@ -438,6 +458,44 @@ def threshold_for(mode: str) -> IdleThreshold:
     if mode == "m1-mini":
         return EverydayThreshold()
     raise ValueError(f"unknown host mode {mode!r} (one of {', '.join(HOST_MODES)})")
+
+
+# Thresholds an export may record although guard no longer writes them, per
+# host mode, each with the decision that replaced it. A checker accepts one of
+# these only as recorded in the export, exactly, and re-checks the export's
+# accepted runs against the current threshold (which must not be stricter, so
+# a run accepted then is accepted now). The rejected attempts the earlier rule
+# set aside are not re-judged: the operator accepted that they were run
+# again (the plan's item (f), Q6, decided 2026-11-08 by Zahary Karadjov).
+SUPERSEDED_THRESHOLDS = {
+    "m4": (),
+    "m1-mini": (
+        (EverydayThreshold(server_load_fraction=1.0).as_dict(),
+         "the m1-mini rule of 2026-11-04 (decided by Zahary Karadjov), which kept gpu-server-002's load limit "
+         "(1.0 × its CPUs); replaced by Q2, decided 2026-11-07 by Zahary Karadjov: no limit, its load recorded"),
+    ),
+}
+
+
+def recorded_threshold(recorded, mode: str) -> tuple[bool, str | None]:
+    """Whether an export's recorded threshold is acceptable for `--host-mode
+    mode`: guard's current threshold for the mode, or one of the mode's
+    SUPERSEDED_THRESHOLDS exactly (so never a loosened one). Returns (ok,
+    note); the note names the superseded rule when the export was taken
+    under one. In m4 mode only the current IdleThreshold is acceptable."""
+    if recorded == threshold_for(mode).as_dict():
+        return True, None
+    for d, why in SUPERSEDED_THRESHOLDS.get(mode, ()):
+        if recorded == d:
+            return True, f"the export was taken under {why}"
+    return False, None
+
+
+def only_talker_host_load(reasons) -> bool:
+    """A rejected attempt whose reasons are all the talker host's load limit
+    (the reasons IdleThreshold.server_reasons gives), so the current m1-mini
+    rule would have counted it."""
+    return bool(reasons) and all(r.startswith("talker host load ") and " > " in r for r in reasons)
 
 
 def threshold_from_dict(d: dict) -> IdleThreshold:

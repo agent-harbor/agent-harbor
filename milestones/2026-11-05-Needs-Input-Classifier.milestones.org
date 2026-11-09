@@ -106,31 +106,59 @@
       description: A Monitor-only turn end is a checkpoint and not needs-input; a sub-agent blocks both; an unobservable sub-agent class blocks the checkpoint only.
       status: passing (2026-11-05)
     - test_name: replay_transcripts
-      description: The shipped detector on one host's 189 recorded sessions, judged after the 5 s quiet period: precision 0.556 / recall 0.539 against 0.092 / 0.983 today (Session-Activity-States.md § Evidence).
+      description: The shipped detector on one host's 214 recorded sessions (4,366 Stops, 2026-11-07), judged after the 5 s quiet period: precision 0.851 / recall 0.429 against 0.090 / 1.000 for the quiet period alone and 0.088 / 1.000 today (Session-Activity-States.md § Evidence).
       status: passing (2026-11-05)
 
 ** NI-M3: Recorder, daemon and REST server end to end
    :PROPERTIES:
-   :status: planned
+   :status: in_progress
    :depends_on: NI-M2
    :END:
 
    Coordinated with the hub-session-identity work (registration carries
-   =activity.state=) and the inbox work (the selector consumes it).
+   =state=) and the inbox work (the selector consumes it).
 
 *** Deliverables
-    - [ ] The Claude Code session watcher passes every raw record of the main and sub-agent transcripts to the recorder's ledger, with its file: its parser drops =queue-operation= and the =system= records (=stop_hook_summary=, =scheduled_task_fire=) the ledger reads (crates/ah-agents/src/session_watchers/claude_code.rs).
-    - [ ] The recorder tails the transcripts, feeds the ledger, emits =SessionAwaitingInput= only for waiting_on_operator, and =session.activity.state= on every change.
-    - [ ] =activity.state=, =state_source=, =state_since=, =state_counts= and =state_unobservable= on the REST server's and the hub's session list and detail responses and on =ah session list --json= / =ah session show --json= (requested by the fleet managers, 2026-11-05, to replace pane scraping); the inbox fold releases a wait on a non-operator state.
-    - [ ] The stand-in =claude= that plays a scenario's steps under the real launcher, recorder, daemon and REST server.
+    - [X] The Claude Code session watcher's records reach the ledger. Read again on 2026-11-07, the watcher already forwards every record with its raw line, the ones it does not convert (=queue-operation=, the =system= notices) as =Unknown= events, and the sub-agent transcripts beside the main one; the plan's premise that its parser drops them was wrong. The recorder reads the first part of each record and skips the copy of a record Claude Code wrote again (=ClaudeCodeSessionWatcher::is_record_written_again=), so each record reaches the ledger once.
+    - [X] Both recorders (passthrough and native TUI) run the state feed for Claude Code with its watcher: =ClaudeTaskLedger= and the tracker fed every transcript line and the clock once a second, =SessionAwaitingInput= only once waiting_on_operator has held for 5 s, =SessionResumed= when a parked session leaves it, =session.activity.state= on every change (=StatePublisher=, crates/ah-agent-activity/src/state.rs; =SessionStateFeed=, crates/ah-tui/src/record.rs). The ledger alone keeps =sub_agents= then; the LU-M5 hooks are not applied.
+    - [-] =state=, =state_source=, =state_since=, =state_counts= and =state_unobservable= (requested by the fleet managers, 2026-11-05, to replace pane scraping). Done: the REST server's session list and detail responses, and so =ah session list --json= / =ah session show --json=, which print them; the inbox fold releases a wait on a non-operator state. Open: the hub's responses (with hub-session-identity).
+    - [X] The stand-in =claude= that plays a scenario's steps under the real launcher, recorder, daemon and REST server. All 19 scenarios pass under the native TUI recorder and 17 under the passthrough recorder (the two that draw a question are skipped there: that backend reads no screen); see § Hand-off (2026-11-08).
+
+*** Hand-off (2026-11-08)
+    State: three commits on =needs-input-classifier=, rebased on =origin/agents=, not pushed. An adversarial review of the earlier WIP found no blocker; its findings are fixed here.
+    Fixed in NI-M3 (each behaviour change with a test that failed first):
+    - Recorder (=crates/ah-tui/src/record.rs=): both recorders publish the agent's exit (T6) before the terminal status; the native question pipe's safety-tick path feeds the state feed, and question-pipe events are written to the recorder's own recording; a question's resume puts the screen back to what the record held before the question (=ActivityTracker::ui_before_question=; =Ui::Unknown= in the native recorder, so a checkpoint still errs toward waiting) and does not restart a turn that ended since the question (the =Stop= can land before the pipe notices the answer).
+    - Inbox and session view (=crates/ah-rest-server=): the inbox lists the sessions that exist only as a recording, as the session list does, over every recording (no page window), read on a blocking thread through a summary cache keyed by length and modification time (=issues/2026-11-08-the-inbox-misses-sessions-that-exist-only-as-a-recording.org=). Once a session has published =session.activity.state=, a =tool_use= / =user_input= (a sub-agent's) no longer releases its park, in the fold and in the session view, which read the payload with one parser (=inbox::PublishedState=).
+    - End to end: the stand-in claude plays every scenario under the real launcher, recorder, daemon stand-in and REST server; the stand-ins merge =--settings= with the user settings; launches do not inherit the caller's notification and fork sockets; =writtenBefore= is placed relative to the previous step.
+    Open, needs a decision: a session view of a session =stopped= on a question shows =awaiting_input= false (state =ended=), while the inbox keeps it as an item. The review asked to align the view with the inbox, but Session-Activity-States.md § States makes =ended= win once the agent process has exited and defines =awaiting_input= as =state = waiting_on_operator=, while Inbox-Prioritization.md and Agent-Question-Automation.md keep a stopped session's question in the inbox. The specs need reconciling first; the code is unchanged on this point.
+    Known failures outside this change: =direct_session_activity::passthrough_claude_stop_hook_projects_awaiting_input_into_session_show= (the passthrough recorder does not exit within the test's 15 s; not caused by the exit-state publish; =issues/2026-11-08-the-passthrough-claude-recorder-does-not-exit-within-15-s-of-its-agent.org=), and =direct_session_activity::acp_model_error_finishes_session_and_publishes_report_and_monitor_event= before the rebase (it waited for a =session/set_model= the retired model policy sent; =origin/agents= changed the test).
+    Open: the hub's responses carry the state fields (with hub-session-identity). The session fields are top-level =state=, =state_source=, … (not =activity.state=).
 
 *** Verification
+    - test_name: test_ni_m3_a_plain_turn_end_parks_after_the_quiet_period
+      description: The publisher parks a plain turn end once waiting_on_operator has held for 5 s, once (and the rest of crates/ah-agent-activity/tests/publisher.rs: a continuation within the quiet period, self-resuming work, a resume, counts, a question, unobservable classes, the exit).
+      status: passing
+    - test_name: test_ni_m3_session_summary_projects_the_activity_state
+      description: The REST session view carries the published state and its fields, a non-operator state releases the park, a legacy recorder's park and release read as legacy-park, and a terminal session is ended.
+      status: passing
+    - test_name: test_ni_m3_a_published_state_other_than_waiting_on_operator_releases_the_park
+      description: The inbox fold releases a park on a published state other than waiting_on_operator, and on nothing else.
+      status: passing
+    - test_name: test_ni_m3_a_tool_call_does_not_release_a_park_once_the_state_is_published
+      description: Once a state is published, a tool call or user input (a sub-agent's) does not release the park in the inbox fold; a resume, a non-operator state or a final status does (and the session-summary twin, test_ni_m3_a_tool_call_does_not_release_a_park_in_the_session_summary_once_the_state_is_published).
+      status: passing (2026-11-08; both failed before the fix)
+    - test_name: test_ni_m3_the_inbox_lists_a_recording_only_session
+      description: A parked session that exists only as a recording is an inbox item, under the session list's tenant and filter rules.
+      status: passing (2026-11-08; failed before the fix with an empty inbox)
+    - test_name: test_ni_m3_a_parked_recording_older_than_the_list_window_stays_in_the_inbox
+      description: A parked recording-only session older than the session list's page window (250 newer recordings) is still an inbox item, and leaves it when its recording changes to a final status.
+      status: passing (2026-11-08; failed before the fix)
     - test_name: test_ni_m3_session_state_scenarios_end_to_end
       description: Each scenario played by the stand-in claude under a private daemon matches ah session show --json, GET /api/v1/inbox and the recorded session.activity.state after every step.
-      status: pending
+      status: passing (2026-11-08, native TUI and passthrough recorders; failed before the recording-only inbox fix at the first parking step of every scenario)
     - test_name: test_ni_m3_old_recorder_park_still_lists
       description: A park with no session.activity.state (a recorder that predates NI-M3) is still an inbox item.
-      status: pending
+      status: passing (2026-11-08)
 
 ** NI-M4: The safe checkpoint reads the same state
    :PROPERTIES:

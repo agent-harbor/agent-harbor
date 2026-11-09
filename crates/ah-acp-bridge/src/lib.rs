@@ -260,6 +260,10 @@ pub fn session_event_to_notification(
             "[commit patch id] {}",
             bytes_to_string(&evt.commit_sha)
         )),
+        ApiSessionEvent::AgentCacheReport(evt) => agent_chunk(&format!(
+            "[agent cache report] warm={} expires_at={:?}",
+            evt.warm, evt.expires_at
+        )),
         ApiSessionEvent::SessionPullRequestAttributed(evt) => agent_chunk(&format!(
             "[pull request attributed] {} #{} {}",
             evt.forge_kind.as_str(),
@@ -1372,6 +1376,14 @@ fn session_event_meta(event: &ApiSessionEvent) -> Value {
             "repo_fingerprint": bytes_to_string(&evt.repo_fingerprint),
             "commit_sha": bytes_to_string(&evt.commit_sha),
             "patch_id_sha256": bytes_to_string(&evt.patch_id_sha256),
+            "timestamp": evt.timestamp,
+        }),
+        ApiSessionEvent::AgentCacheReport(evt) => json!({
+            "type": "agent_cache_report",
+            "warm": evt.warm,
+            "ttl_secs": evt.ttl_secs,
+            "expires_at": evt.expires_at,
+            "recache_tokens_if_cold": evt.recache_tokens_if_cold,
             "timestamp": evt.timestamp,
         }),
         ApiSessionEvent::SessionPullRequestAttributed(evt) => json!({

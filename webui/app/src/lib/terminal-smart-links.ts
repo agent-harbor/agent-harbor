@@ -322,12 +322,12 @@ export class TerminalLinkResolver {
     // last, so a text that only looks like a handle takes nothing away.
     const askHub: TerminalToken[] = [];
     for (const handle of handles) {
-      const resolution =
-        directory?.resolveHandle(handle.value, viewed ? { excludeId: viewed } : {}) ??
-        ({ kind: 'none' } as const);
-      if (resolution.kind === 'match') {
+      // Resolved with the viewed session included: its own handle claims the
+      // extent too, so nothing inside it links to another session.
+      const resolution = directory?.resolveHandle(handle.value) ?? ({ kind: 'none' } as const);
+      if (resolution.kind === 'match' && resolution.id !== viewed) {
         place(handle.start, handle.end, () => this.resolveToken(handle));
-      } else if (resolution.kind === 'ambiguous') {
+      } else if (resolution.kind === 'match' || resolution.kind === 'ambiguous') {
         // Not a link, and no shorter name inside it is one either.
         place(handle.start, handle.end, async () => null);
       } else if (resolution.kind === 'ask-hub') {
@@ -345,10 +345,11 @@ export class TerminalLinkResolver {
     }
     const names = directory?.findNames(line.text, viewed ? { excludeId: viewed } : {}) ?? [];
     for (const name of names) {
-      // A bare `name@manager` inside a handle on a listed host is that
-      // handle's to name: on another host it may be another session. The
-      // full `<host>:<label>` spelling starts with the handle and still links.
-      if (askHub.some(handle => name.start > handle.start && name.end <= handle.end)) continue;
+      // A bare `name@manager` inside a handle is that handle's to name: on
+      // another host it may be another session, and a host the list does not
+      // name holds none the hub knows (Session-Handles.md SH-AREQ7). The full
+      // `<host>:<label>` spelling starts with the handle and still links.
+      if (handles.some(handle => name.start > handle.start && name.end <= handle.end)) continue;
       const action: TerminalLinkAction = { kind: 'session', sessionId: name.id, label: name.label };
       place(name.start, name.end, async () => action);
     }

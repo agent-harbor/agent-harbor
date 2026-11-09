@@ -120,11 +120,12 @@ pub fn unstored_priority_warning(resolved: &ResolvedPriority, why: &str) -> Opti
 /// Print [`unstored_priority_warning`] to stderr, when there is one.
 ///
 /// Stderr on purpose: the warning is for the person or agent that typed the
-/// command, and stdout may be an agent's output a caller parses.
-#[allow(clippy::disallowed_methods)]
+/// command, and stdout may be an agent's output a caller parses. Best effort:
+/// stderr may be a terminal that is gone, and a failed write must not panic
+/// (`specs/Logging-Guidelines.md` § Panics).
 pub fn warn_if_priority_unstored(resolved: &ResolvedPriority, why: &str) {
     if let Some(warning) = unstored_priority_warning(resolved, why) {
-        eprintln!("{warning}");
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{warning}\n"));
     }
 }
 
@@ -218,6 +219,40 @@ pub fn session_record_holder(task_manager_socket: Option<&Path>) -> Option<Sessi
         socket,
         session_id: non_empty_env(SESSION_ID_ENV),
     })
+}
+
+/// Refuse a launch whose `--name` (`requested`) a live session holds, without
+/// `--replace` (`specs/Session-Handles.md` SH-AREQ5), before the launch does
+/// anything: the refusal names the holder
+/// ([`ah_local_db::Error::SessionNameHeld`]).
+///
+/// `recorded` is whether this launch records itself (no `--no-record`), and
+/// so whether its row will be one of its own, not yet written, rather than
+/// the row of the session an enclosing recorder reports (`AH_SESSION_ID`).
+/// Checked against the row the launch will register, which is never its own
+/// competitor ([`crate::run_sessions::RunSessions::refuse_a_held_launch_name`]).
+/// Nothing is checked for a launch whose launcher already registered its row
+/// (a detached child, a recorded launch's `--no-record` child): that launcher
+/// checked the name before it started this process.
+pub async fn refuse_a_held_launch_name(
+    requested: Option<&crate::run_sessions::RequestedName>,
+    recorded: bool,
+) -> anyhow::Result<()> {
+    let Some(requested) = requested else {
+        return Ok(());
+    };
+    if crate::detach::detached_child_session_id().is_some()
+        || non_empty_env(LAUNCH_SESSION_REGISTERED_ENV).is_some()
+    {
+        return Ok(());
+    }
+    let session_id = if recorded {
+        None
+    } else {
+        non_empty_env(SESSION_ID_ENV)
+    }
+    .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    crate::run_sessions::RunSessions::refuse_a_held_launch_name(&session_id, requested).await
 }
 
 /// The session row an unrecorded launch registered itself, because the
@@ -446,10 +481,15 @@ pub async fn settle_adopted_session_row(location: &AdoptedRowLocation, end: Adop
 /// it moments after it signalled readiness.)
 async fn join_recording_daemon() {
     let started = std::time::Instant::now();
-    match ah_server::ensure_daemon_running(ah_tui::record::recording_daemon_ensure_options()).await
+    match crate::run_sessions::within_launch_daemon_wait(
+        "joining the daemon this launch's recorder reports to",
+        ah_server::ensure_daemon_running(ah_tui::record::recording_daemon_ensure_options()),
+    )
+    .await
     {
-        Ok(stream) => drop(stream),
-        Err(error) => tracing::warn!(
+        None => {}
+        Some(Ok(stream)) => drop(stream),
+        Some(Err(error)) => tracing::warn!(
             elapsed_ms = started.elapsed().as_millis() as u64,
             "could not reach the daemon this launch's recorder reports to before registering \
              the session row: {error:#}"
@@ -486,34 +526,58 @@ fn terminal_outcome(succeeded: bool) -> ah_notification_routing::TerminalOutcome
 ///   than the local daemon) is reported as not applied; an inherited
 ///   `AH_PRIORITY` or configured default is the ambient setting the owner
 ///   resolved too.
+///
+/// Fails only when that registration refuses the launch's `--name`, held by a
+/// live session without `--replace` (`specs/Session-Handles.md` SH-AREQ5); the
+/// launch must then not start.
 pub async fn settle_unrecorded_launch_priority(
     resolved: &ResolvedPriority,
     task_manager_socket: Option<&Path>,
     launch: impl FnOnce() -> crate::detach::LaunchSession,
     unstored_why: &str,
-) -> LaunchAdoption {
+) -> anyhow::Result<LaunchAdoption> {
     let (socket, session_id) = match session_record_holder(task_manager_socket) {
         None => {
             warn_if_priority_unstored(resolved, unstored_why);
-            return LaunchAdoption::default();
+            return Ok(LaunchAdoption::default());
         }
         Some(SessionRecordHolder::RemoteServer | SessionRecordHolder::Launcher) => {
-            return LaunchAdoption::default();
+            return Ok(LaunchAdoption::default());
         }
         Some(SessionRecordHolder::TaskManager { socket, session_id }) => (socket, session_id),
+    };
+    let mut launch = launch();
+    // Every way out below but the registration leaves the row to its owner,
+    // and the row's name with it: a `--name` this launch asked for is then
+    // not the session's, and is said to be dropped rather than dropped in
+    // silence.
+    let requested_name = launch.name.clone();
+    let name_unrecorded = |why: &str| {
+        crate::detach::warn_if_name_unrecorded(requested_name.as_ref(), why);
     };
     let stored = match session_id.filter(|_| is_local_daemon_socket(&socket)) {
         Some(session_id) => {
             let sessions = crate::run_sessions::RunSessions::open(&session_id).await;
             match sessions.as_ref() {
                 Some(opened) => match daemon_row(opened).await {
-                    DaemonRow::Stored(level) => Some(level),
+                    DaemonRow::Stored(level) => {
+                        name_unrecorded(
+                            "the session this launch runs in already has a row, written by the \
+                             recorder's owner, and keeps the name that owner gave it",
+                        );
+                        Some(level)
+                    }
                     // Not written over: the registration below is a full
                     // upsert, so a row that exists but could not be read would
                     // lose its owner's columns (and level) to this launch's.
-                    DaemonRow::Unreadable => None,
+                    DaemonRow::Unreadable => {
+                        name_unrecorded(
+                            "the row of the session this launch runs in could not be read, so \
+                             it is left as it is",
+                        );
+                        None
+                    }
                     DaemonRow::Absent => {
-                        let mut launch = launch();
                         launch.priority = resolved.level;
                         // From before the row exists, a stop signal must not
                         // end this launch by its default action and leave the
@@ -540,18 +604,29 @@ pub async fn settle_unrecorded_launch_priority(
                             crate::detach::FOREGROUND_LAUNCH_ROLE,
                             false,
                         )
-                        .await
+                        // A `--name` a live session holds refuses the launch
+                        // here, before its agent starts (SH-AREQ5).
+                        .await?
                         .registered();
-                        return LaunchAdoption::after_registration(
+                        return Ok(LaunchAdoption::after_registration(
                             pending,
                             registered.map(|sessions| (sessions, session_id)),
-                        );
+                        ));
                     }
                 },
-                None => None,
+                None => {
+                    name_unrecorded("the session database could not be opened");
+                    None
+                }
             }
         }
-        None => None,
+        None => {
+            name_unrecorded(
+                "this launch reports to a task manager other than this machine's daemon, which \
+                 owns its session record",
+            );
+            None
+        }
     };
     if resolved.is_explicit() && stored != Some(resolved.level) {
         warn_if_priority_unstored(
@@ -560,7 +635,7 @@ pub async fn settle_unrecorded_launch_priority(
              level when it created it; change it with `ah session priority`",
         );
     }
-    LaunchAdoption::default()
+    Ok(LaunchAdoption::default())
 }
 
 /// What the daemon database holds for the session an unrecorded launch runs
@@ -989,6 +1064,7 @@ mod tests {
             workers: &[],
             priority: SessionPriority::Low,
             description: None,
+            name: None,
         })
         .await;
         assert_eq!(

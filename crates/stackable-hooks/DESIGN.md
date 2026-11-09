@@ -1,4 +1,4 @@
-<!-- cspell:ignore LINKMAP NOLOAD -->
+<!-- cspell:ignore LINKMAP NOLOAD replacee replacees -->
 
 # stackable-hooks Design Document
 
@@ -114,6 +114,67 @@ This design ensures that:
 - Libraries can be loaded in any order
 - All hooks execute regardless of which library won the interpose slot
 - The hook execution order is deterministic (based on priorities, not load order)
+
+#### macOS: several copies of one library
+
+The scheme above is for **different** libraries. Two copies of **one**
+library (two files of the same build, or two builds of it, such as an agent
+given a command-trace shim by its launcher and another by the propagation
+of an outer session's shim) do not work under it, because of how dyld
+chains interposers of the same function:
+
+- each copy's `__interpose` replacee is bound with every earlier copy's
+  interposing applied, so the first copy's replacee is the real function
+  and each later copy's is the previous copy's dispatcher;
+- every image's calls reach the copy loaded **last**, and a copy's own
+  calls (which dyld does not interpose with its own tuples) reach another
+  copy's dispatcher;
+- a lookup of the real function by scanning the images
+  (`resolve_by_scanning`) is interposed the same way, so it returned the
+  other copy's dispatcher, which both copies then cached as "real".
+
+`HOOK_DEPTH` is per copy, so a hook's own libc call (the spawn hook's probe
+of the target image, which `posix_spawn`s) ran the other copy's dispatcher
+with a depth of zero, whose hook made the same call back into the first
+copy, until the stack overflowed (issue
+`2026-11-08-on-macos-live-anti-halting-concludes-an-mcp-server-and-misses-an-acp-agents-stall`).
+
+So exactly one copy is active:
+
+1. **Role** (`copy_role`, decided once in a constructor): the copies of a
+   library are the loaded `MH_DYLIB` images that interpose something,
+   export `__STACKABLE_PROPAGATION_REGISTRY` and have the same install-name
+   file name (`LC_ID_DYLIB`) as this one. With one, this copy is `Alone`
+   and nothing below applies. Otherwise the last loaded one is `Active`
+   (it is where every other image's calls arrive) and the others are
+   `Inactive`. Another library built on stackable-hooks has a different
+   install name and keeps its hooks.
+2. **Inactive copies pass calls through**: they register no hook nodes and no
+   propagation node, and their dispatchers call the real function at once
+   (resolved as in 3, cached in the copy itself). The active copy's own
+   calls reach them and so reach the real function, exactly as a single
+   copy's own calls do. `this_copy_is_active()` lets the library built on
+   stackable-hooks skip its own initialisation in an inactive copy (the
+   command-trace shim's recorder connection and self-report).
+3. **The real function**: with several copies, `resolve_original` starts
+   from the copy's own tuple's replacee and, while that lies in a copy of
+   the library, replaces it with the replacee of that copy's tuple whose
+   replacement it is (`resolve_past_copies`). With one copy it scans as
+   before.
+
+**Limitations:** a copy loaded later with `dlopen` is not counted (both it
+and the earlier copy then consider themselves the active one, and a hooked
+`posix_spawn` overflows the stack as it did before this guard); copies older
+than this guard do not take part (an older copy beside a current one still
+runs its hooks: loaded after the current one it is harmless, since the
+current one is then an inactive pass-through, but loaded before it the two
+still overflow the stack); and the role is per library, not per symbol, so a
+symbol hooked only by an inactive copy (a different build that hooks more)
+is not hooked. Both crashes were measured on macOS 26 with a C program
+spawning `/bin/zsh` (2026-11-08); neither arises from Agent Harbor's own
+launches, which never `dlopen` the shim and, by the launcher rule in
+`specs/Command-Execution-Tracing.md`, hand a child the shim its parent
+already runs.
 
 #### Linux (`ld_preload.rs`)
 
@@ -314,31 +375,40 @@ Low-priority hooks (priority 1000) on subprocess functions:
 
 - `execve`, `execvp`, `execv`, `execvpe` (Linux), `execveat` (Linux)
 - `posix_spawn`, `posix_spawnp`
+- Linux: `fexecve`, `pidfd_spawn`, `pidfd_spawnp`, and the glibc functions
+  that reach the kernel through internal symbols no hook sees (`execl`,
+  `execle`, `execlp`, `system`, `popen`, `wordexp`, with the `_IO_popen` and
+  `__libc_system` aliases), re-implemented in `exec_wrappers.c` over the
+  hooked entry points and exported through `exec_trampolines.rs`
+  (`specs/Command-Execution-Tracing.md` § 8)
 
 **Hook Flow:**
 
-1. Lock the propagation registry
-2. Traverse the linked list of nodes
-3. Collect paths where `enabled.load(Ordering::Acquire)` is `true`
-4. Unlock the registry
-5. Append each path the environment's `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`
-   does not already name to its value, keeping every existing entry in its
-   order (the variable is created when absent): the child must still load
-   the libraries its parent preloaded
-6. Create new environment array with that `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES`
-7. Call next hook or real function with modified environment
-8. Free the temporary environment array
+1. Walk the registry without its lock (it only grows at its head; a lock
+   another thread held at a `fork` would never be released in the child),
+   at most 64 nodes, and collect the paths whose `enabled` flag is set
+2. Rebuild the child's environment from the caller's `envp` (`NULL` is an
+   empty environment on Linux, as for `execve(2)`) and the configuration the
+   libraries latched at load (`latched_env`): pinned variables at their
+   values from load, overridable ones restored when removed or emptied, and
+   `LD_AUDIT` dropped in a veto-armed process
+3. Keep the caller's `LD_PRELOAD`/`DYLD_INSERT_LIBRARIES` value byte for
+   byte and append each collected path it does not already name, by path or
+   by file identity (the variable is created when absent): the child must
+   still load the libraries its parent preloaded
+4. Call the next hook or the real function with that environment; in a
+   veto-armed process an environment that cannot be built refuses the exec
+   with `ENOMEM` instead of passing the caller's on
+5. Release the environment block
 
 #### Memory Management
 
-Environment modification:
-
-- `modify_envp_with_injection()` - Allocates new envp array via `libc::malloc`
-- Duplicates each string via `libc::strdup`
-- Returns new NULL-terminated array
-- `free_modified_envp()` - Frees each string and the array itself
-
-This ensures the modified environment doesn't reference temporary Rust data.
+The rebuild runs in the child of a `vfork`, and of a `fork` from a
+multithreaded process, so it allocates nothing from the heap and takes no
+lock: it measures the child's environment, maps exactly that much with
+`mmap(2)`, writes it there, and `free_modified_envp()` unmaps it. A block
+that grew between measuring and writing (another thread's `setenv`) is
+discarded rather than overrun.
 
 ### Rationale for Per-Library Tracking
 

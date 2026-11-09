@@ -112,6 +112,13 @@ const TOKEN_EXPIRY_MARGIN: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
 /// Per-request timeout towards the proxy.
 const PROXY_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long one call to the server may take, its connect retries included.
+/// The REST client sets no timeout of its own, so without this a launch
+/// whose server accepts the connection and never answers (a stalled
+/// database behind it) would wait for ever before its agent starts; with
+/// it, the launch fails with [`RemoteProxyClientError::ServerUnreachable`].
+const SERVER_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// How long `ah health fix-proxy-trust` waits for the server's CA report
 /// ([`RemoteProxyClient::ca_report`]) before it counts as unavailable.
 pub const CA_REPORT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -567,23 +574,30 @@ impl CacheDir {
 /// and the client. A failure to connect is retried within `retry`'s budget
 /// (decision Q103); it never sent the request, so retrying a `POST` or a
 /// `DELETE` cannot apply it twice. An answer, whatever its status, is
-/// returned as it is.
+/// returned as it is. The whole call, retries included, is bounded by
+/// `deadline` ([`SERVER_CALL_TIMEOUT`]).
 async fn server_call<B: Serialize>(
     server: &RestTarget,
     server_url: &str,
     retry: &ConnectRetry,
+    deadline: Duration,
     method: Method,
     route: &str,
     body: Option<&B>,
 ) -> ClientResult<(StatusCode, String)> {
     let path = format!("{API}/{route}");
-    retry
-        .run(
-            &format!("{method} {server_url}{path}"),
-            || server.send_json_status(method.clone(), &path, body),
-            crate::connect_retry::transient_connect_failure_anyhow,
-        )
+    let label = format!("{method} {server_url}{path}");
+    let call = retry.run(
+        &label,
+        || server.send_json_status(method.clone(), &path, body),
+        crate::connect_retry::transient_connect_failure_anyhow,
+    );
+    tokio::time::timeout(deadline, call)
         .await
+        .map_err(|_| RemoteProxyClientError::ServerUnreachable {
+            server: server_url.to_string(),
+            detail: format!("{method} {path} got no answer within {deadline:?}"),
+        })?
         .map_err(|failed| RemoteProxyClientError::ServerUnreachable {
             server: server_url.to_string(),
             detail: format!("{:#}{}", failed.error, failed.note()),
@@ -611,6 +625,8 @@ pub struct DeviceTokenStore {
     allow_plain_http: bool,
     /// The budget for transient connection failures (decision Q103).
     retry: ConnectRetry,
+    /// How long one server call may take ([`SERVER_CALL_TIMEOUT`]).
+    server_deadline: Duration,
 }
 
 impl DeviceTokenStore {
@@ -630,6 +646,7 @@ impl DeviceTokenStore {
             device_id,
             allow_plain_http: false,
             retry: ConnectRetry::new(),
+            server_deadline: SERVER_CALL_TIMEOUT,
         }
     }
 
@@ -837,6 +854,7 @@ impl DeviceTokenStore {
             &self.server,
             &self.server_url,
             &self.retry,
+            self.server_deadline,
             Method::POST,
             "device-tokens",
             Some(&request),
@@ -871,6 +889,7 @@ impl DeviceTokenStore {
             &self.server,
             &self.server_url,
             &self.retry,
+            self.server_deadline,
             Method::DELETE,
             &route,
             None::<&()>,
@@ -899,6 +918,8 @@ pub struct RemoteProxyClient {
     /// The budget for transient connection failures, shared with the token
     /// store (decision Q103).
     retry: ConnectRetry,
+    /// How long one server call may take ([`SERVER_CALL_TIMEOUT`]).
+    server_deadline: Duration,
 }
 
 impl RemoteProxyClient {
@@ -923,6 +944,7 @@ impl RemoteProxyClient {
             server_url,
             server,
             retry: ConnectRetry::new(),
+            server_deadline: SERVER_CALL_TIMEOUT,
         }
     }
 
@@ -932,6 +954,15 @@ impl RemoteProxyClient {
     pub fn with_connect_retry(mut self, retry: ConnectRetry) -> Self {
         self.tokens = self.tokens.with_connect_retry(retry.clone());
         self.retry = retry;
+        self
+    }
+
+    /// Bound each server call by `deadline` instead of
+    /// [`SERVER_CALL_TIMEOUT`] (tests, which cannot wait that long).
+    #[cfg(test)]
+    fn with_server_deadline(mut self, deadline: Duration) -> Self {
+        self.tokens.server_deadline = deadline;
+        self.server_deadline = deadline;
         self
     }
 
@@ -1086,6 +1117,7 @@ impl RemoteProxyClient {
             &self.server,
             &self.server_url,
             &self.retry,
+            self.server_deadline,
             Method::GET,
             "registration",
             None::<&()>,
@@ -1789,6 +1821,35 @@ mod tests {
         let error = classify_ca_report(StatusCode::OK, Some("application/json"), &body)
             .expect_err("not a registration");
         assert!(error.len() < 256 && !error.contains(&long), "{error}");
+    }
+
+    /// A launch whose server accepts the connection and never answers (a hub
+    /// stalled on its database, as on 2026-11-07) fails within the
+    /// server-call deadline with a diagnostic naming the server, instead of
+    /// waiting for ever before its agent starts.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn launch_preparation_gives_up_on_a_server_that_never_answers() {
+        let silent = stub_server(None).await;
+        let state = tempfile::tempdir().expect("state");
+        let client = client_for(&silent, None, state.path())
+            .with_server_deadline(Duration::from_millis(500));
+        let started = std::time::Instant::now();
+        let error = tokio::time::timeout(Duration::from_secs(20), client.verified_ca())
+            .await
+            .expect("the launch preparation did not hang")
+            .expect_err("a silent server yields no CA");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "bounded by the deadline: {:?}",
+            started.elapsed()
+        );
+        let message = error.to_string();
+        assert!(
+            matches!(error, RemoteProxyClientError::ServerUnreachable { .. })
+                && message.contains("no answer within"),
+            "{message}"
+        );
     }
 
     /// [`RemoteProxyClient::ca_report`] over a real connection: a valid

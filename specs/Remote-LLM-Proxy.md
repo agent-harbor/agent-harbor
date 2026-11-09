@@ -253,6 +253,35 @@ host satisfies the policy.
   refused with the policy error when the proxy host has no permitted
   account.
 
+### RLP-AREQ7: An account its organization refuses is tracked until its access returns
+
+✗ Not met. Design:
+[Remote-LLM-Proxy-Account-Selection.md § The organization refusal](Remote-LLM-Proxy-Account-Selection.md#the-organization-refusal)
+and [§ Tracking a refusal to its resolution](Remote-LLM-Proxy-Account-Selection.md#tracking-a-refusal-to-its-resolution).
+
+Operator, 2026-11-07: "simeon paunov has an unpaid invoice and its
+subscription has been paused. We should be able to somehow detect this
+state and track the resolution"; 2026-11-08, approving the proposal that a
+successful re-check ends the mark by itself.
+
+An account whose provider refuses it for a reason outside the fleet (its
+organization turned subscription access off, or the subscription is paused)
+stops being given to sessions from its first refusal, and the operator can
+see, without asking any session, which accounts are refused, since when,
+when they were last re-checked and what the operator noted about the cause.
+When the access returns, the account serves again without operator action,
+and the episode's start, end and how it ended stay visible for a month.
+
+- _Rationale:_ on 2026-11-07 two refused accounts kept being handed out and
+  stalled at least four launches, and nothing showed the operator that they
+  were refused or told anyone when they were fixed.
+- _Observed:_ against a fixture provider that refuses an account and later
+  serves it, the account leaves selection at the first refusal, the
+  re-check finds the return within one interval and the account is selected
+  again; the refusal and its resolution appear in `ah credentials status`,
+  the metrics and the Grafana table, and the alert fires while it is
+  refused.
+
 ## Documents
 
 | Document                                                                           | Holds                                                                                                                                                      |
@@ -438,8 +467,9 @@ Prometheus' `rate()` absorbs):
 - **Switches**, one per `account_switched` event a session records, by the
   session's agent and the event's `reason`: `rate_limit` (a request met a
   time-bounded limit), `known_limited` (moved before sending, decision Q94),
-  `account_unhealthy` (decision Q95, before sending or on a `401`) or
-  `auth_failure` (another account fault).
+  `account_unhealthy` (decision Q95, before sending or on a `401`),
+  `auth_failure` (another account fault), or `account_removed` and
+  `account_inactive` (decision Q118: the session's account left the pool).
 - **Shim outcomes**, by the session's agent, an `outcome` and a `reason`:
 
   | `outcome`     | Counted when                                                                                                                                     | `reason`                        |
@@ -461,7 +491,8 @@ Prometheus' `rate()` absorbs):
   is never judged, and a second request meeting an acknowledged M2 order is
   counted `next_turn` again without a new order. A switch made
   before anything was sent (`known_limited`, and `account_unhealthy` before
-  sending) sends the request with the new account directly and asks the
+  sending, and `account_removed` and `account_inactive`) sends the request
+  with the new account directly and asks the
   coordinator nothing, so it has no shim outcome; only a switch on a
   request's fault (`rate_limit`, `auth_failure`, `account_unhealthy` on a
   `401`) has exactly one of `ordered`, `answered` and `substituted` (and,
@@ -513,24 +544,26 @@ names, window kinds and scopes, request outcomes, health states, switch
 reasons, shim outcomes, pass-on causes and backend names; no token, token
 digest, credential, device id or capture session id is exported.
 
-| Metric                                                                                          | Type           | Served by    |
-| ----------------------------------------------------------------------------------------------- | -------------- | ------------ |
-| `requests_total{outcome}`                                                                       | counter        | both         |
-| `active_requests`                                                                               | gauge          | both         |
-| `request_duration_seconds` (`_sum`, `_count`)                                                   | summary        | both         |
-| `credential_wait_seconds_total`, `rate_limit_wait_seconds_total`                                | counter        | both         |
-| `account_healthy{agent,account}`, `account_health_state{agent,account,state}`                   | gauge          | serve-remote |
-| `account_limited{agent,account}`                                                                | gauge          | serve-remote |
-| `account_window_utilization_ratio{agent,account,window,scope}`                                  | gauge          | serve-remote |
-| `account_window_reset_timestamp_seconds{agent,account,window,scope}`                            | gauge          | serve-remote |
-| `capture_sessions_active`, `account_live_sessions{agent,account}`                               | gauge          | serve-remote |
-| `live_tokens_active`, `live_connections`, `attached_shims`, `switch_not_adopted_versions`       | gauge          | serve-remote |
-| `account_switches_total{agent,reason}`, `switch_shim_outcomes_total{agent,outcome,reason}`      | counter        | serve-remote |
-| `limits_passed_on_total{agent,cause}`                                                           | counter        | serve-remote |
-| `ingest_buffer_entries`; `ingest_dropped_total`, `ingest_rejected_total`                        | gauge; counter | serve-remote |
-| `ca_not_after_timestamp_seconds`                                                                | gauge          | serve-remote |
-| `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                           | gauge; counter | proxy        |
-| `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}` | gauge          | proxy        |
+| Metric                                                                                                                                                                                                                                                | Type           | Served by    |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------- | ------------ |
+| `requests_total{outcome}`                                                                                                                                                                                                                             | counter        | both         |
+| `active_requests`                                                                                                                                                                                                                                     | gauge          | both         |
+| `request_duration_seconds` (`_sum`, `_count`)                                                                                                                                                                                                         | summary        | both         |
+| `credential_wait_seconds_total`, `rate_limit_wait_seconds_total`                                                                                                                                                                                      | counter        | both         |
+| `account_healthy{agent,account}`, `account_health_state{agent,account,state}`                                                                                                                                                                         | gauge          | serve-remote |
+| `account_health_cause{agent,account,cause}`, `account_refused_since_timestamp_seconds{agent,account}`, `account_refusal_last_recheck_timestamp_seconds{agent,account}`, `account_refusal_resolved_timestamp_seconds{agent,account,cause}` (RLP-AREQ7) | gauge          | serve-remote |
+| `account_refusal_rechecks_total{agent,account,outcome}` (RLP-AREQ7)                                                                                                                                                                                   | counter        | serve-remote |
+| `account_limited{agent,account}`                                                                                                                                                                                                                      | gauge          | serve-remote |
+| `account_window_utilization_ratio{agent,account,window,scope}`                                                                                                                                                                                        | gauge          | serve-remote |
+| `account_window_reset_timestamp_seconds{agent,account,window,scope}`                                                                                                                                                                                  | gauge          | serve-remote |
+| `capture_sessions_active`, `account_live_sessions{agent,account}`                                                                                                                                                                                     | gauge          | serve-remote |
+| `live_tokens_active`, `live_connections`, `attached_shims`, `switch_not_adopted_versions`                                                                                                                                                             | gauge          | serve-remote |
+| `account_switches_total{agent,reason}`, `switch_shim_outcomes_total{agent,outcome,reason}`                                                                                                                                                            | counter        | serve-remote |
+| `limits_passed_on_total{agent,cause}`                                                                                                                                                                                                                 | counter        | serve-remote |
+| `ingest_buffer_entries`; `ingest_dropped_total`, `ingest_rejected_total`                                                                                                                                                                              | gauge; counter | serve-remote |
+| `ca_not_after_timestamp_seconds`                                                                                                                                                                                                                      | gauge          | serve-remote |
+| `prepared_sessions`, `prompt_tokens_total`, `completion_tokens_total`                                                                                                                                                                                 | gauge; counter | proxy        |
+| `backend_healthy{backend}`, `backend_circuit_open{backend}`, `backend_active_requests{backend}`                                                                                                                                                       | gauge          | proxy        |
 
 The names follow the Prometheus naming practice
 (<https://prometheus.io/docs/practices/naming/>): base units (seconds, not
@@ -677,6 +710,8 @@ in the file named.
 | Q113 | Operator decision, 2026-10-30: a second, narrowly-scoped CA (not a widened fleet CA) signs for agy's Unleash host, selected per connection by SNI           | [Trust § Per-host CA selection](Remote-LLM-Proxy-Trust.md#per-host-ca-selection)                 |
 | Q114 | A wait-out the agent's hold limit cannot serve switches to a permitted alternate; a `429` passed on is counted by cause; the build is in `/status`          | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 | Q115 | The relay also dials its proven address when a lookup answers without it; refusals name their cause; capture directories are `0700`                         | [Launch § Decisions](Remote-LLM-Proxy-Launch.md#decisions)                                       |
+| Q116 | A fault body is classified on its decoded content (gzip, deflate, br, zstd, stacked); the agent gets the bytes unchanged                                    | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
+| Q118 | An unnamed session whose account is removed or inactive is moved to another; the relay passes on its re-registration refusal, backing off to 5 min          | [Account selection § Decisions](Remote-LLM-Proxy-Account-Selection.md#decisions)                 |
 
 ## Open Questions
 

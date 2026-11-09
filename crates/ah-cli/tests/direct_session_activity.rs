@@ -204,10 +204,19 @@ async fn claude_stop_hook_projects_awaiting_input(passthrough: bool) {
 import json, os, pathlib, subprocess, sys, time
 if '--version' in sys.argv:
     print('2.1.272 (Claude Code)'); sys.exit(0)
+# Claude Code runs the hooks of every settings source, so the process
+# settings (`--settings`, which may hold only the status line) add to the
+# user's file, where an isolated launch writes its hooks.
+documents = []
+user_settings = pathlib.Path.home() / '.claude/settings.json'
+if user_settings.exists():
+    documents.append(json.loads(user_settings.read_text()))
 if '--settings' in sys.argv:
-    settings = json.loads(sys.argv[sys.argv.index('--settings') + 1])
-else:
-    settings = json.loads((pathlib.Path.home() / '.claude/settings.json').read_text())
+    documents.append(json.loads(sys.argv[sys.argv.index('--settings') + 1]))
+settings = {{'hooks': {{}}}}
+for document in documents:
+    for name, groups in document.get('hooks', {{}}).items():
+        settings['hooks'].setdefault(name, []).extend(groups)
 def hook(name):
     for group in settings.get('hooks', {{}}).get(name, []):
         for entry in group.get('hooks', []):
@@ -490,10 +499,12 @@ for line in sys.stdin:
         }
     }
     let _owner = OwnerCleanup(home.join("detached-runs").join(id), log.clone());
+    // The bridge's ACP session exists once the agent has answered
+    // `session/new`; the first prompt below is sent to it.
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let text = std::fs::read_to_string(&trace).unwrap_or_default();
-            if text.contains("session/set_model") {
+            if text.contains("session/new") {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -502,7 +513,7 @@ for line in sys.stdin:
     .await
     .unwrap_or_else(|_| {
         panic!(
-            "known ACP launch must select a model explicitly; log={}",
+            "the ACP launch never opened its agent session; log={}",
             log.display()
         )
     });
@@ -511,13 +522,13 @@ for line in sys.stdin:
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
-    let selection = requests
-        .iter()
-        .find(|request| request["method"] == "session/set_model")
-        .unwrap();
-    assert_eq!(
-        selection["params"]["modelId"],
-        ah_domain_types::model_defaults::provider_model("claude")
+    // No model was requested, so none is selected: the agent keeps its own
+    // default (specs/Model-Selection.md, b21c81ff0f). This test used to wait
+    // for the `session/set_model` the retired quality-first policy sent.
+    assert!(
+        requests.iter().all(|request| request["method"] != "session/set_model"),
+        "a launch that requested no model must not select one; log={}",
+        log.display()
     );
     let prompt = command(&["session", "prompt", id, "First prompt title\nmore detail"])
         .output()
@@ -561,11 +572,11 @@ for line in sys.stdin:
         String::from_utf8_lossy(&show.stderr)
     );
     let show: serde_json::Value = serde_json::from_slice(&show.stdout).unwrap();
-    assert_eq!(
-        show["agent"]["model"],
-        ah_domain_types::model_defaults::provider_model("claude"),
-        "{show}"
-    );
+    // No model was requested and none was selected. The REST contract shows
+    // that as the sentinel `default` ("The value `default` ... means no
+    // request", specs/Model-Selection.md), never as a model Agent Harbor
+    // picked.
+    assert_eq!(show["agent"]["model"], "default", "{show}");
     let db = ah_local_db::Database::open_sqlite_path(
         &home.join("daemon.sqlite"),
         &ah_local_db::PoolConfig::default(),
@@ -582,8 +593,8 @@ for line in sys.stdin:
         serde_json::from_str(row.agent_config.as_deref().unwrap()).unwrap();
     assert_eq!(
         stored["model"],
-        ah_domain_types::model_defaults::provider_model("claude"),
-        "persisted metadata; log={}",
+        "default",
+        "persisted metadata records the no-request sentinel, not a model; log={}",
         log.display()
     );
     assert_eq!(show["status"], "failed", "{show}");
@@ -789,4 +800,140 @@ async fn a_foreground_launch_whose_agent_is_killed_says_which_signal() {
         "agent exited with status 143 (SIGTERM)",
     )
     .await;
+}
+
+/// A direct `ah claude` launch in the `ai --ah-lite` composition (host HOME,
+/// `--home-isolation host`; `specs/CLI/direct-launchers.md` "Host-home
+/// launches") whose Claude transcript lands where Claude Code writes it,
+/// `$HOME/.claude/projects/<slug>/<id>.jsonl`, must deliver the transcript's
+/// content (user input, tool use, tool result) to the daemon's event store.
+///
+/// Only the LLM/agent is faked: a script behind `AH_CLAUDE_BINARY` that writes
+/// the recorded Claude transcript fixture. The `ah` launcher, recorder,
+/// aggregator and AHR reader are the real ones.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn direct_claude_host_home_launch_content_reaches_local_event_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("ah-home");
+    let host_home = tmp.path().join("host-home");
+    std::fs::create_dir_all(&host_home).unwrap();
+    let (_services, _url, _task, pid, control) = services(&home).await;
+    let work = tmp.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    initialize_workspace(&work);
+    let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../ah-tui/tests/fixtures/dual_ui/claude.session.jsonl");
+    let fake = tmp.path().join("claude");
+    // Mirrors Claude Code: transcript under $HOME/.claude/projects/<cwd slug>/.
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import datetime, json, os, pathlib, sys, time
+if '--version' in sys.argv:
+    print('2.1.272 (Claude Code)'); sys.exit(0)
+time.sleep(0.5)
+cwd = os.getcwd()
+base = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=30)
+project = pathlib.Path(os.environ.get('CLAUDE_CONFIG_DIR') or pathlib.Path.home() / '.claude') / 'projects' / cwd.replace('/', '-')
+project.mkdir(parents=True, exist_ok=True)
+out = project / 'fake-claude-session.jsonl'
+with out.open('w') as f:
+    for i, line in enumerate(pathlib.Path({fixture:?}).read_text().splitlines()):
+        row = json.loads(line)
+        row['cwd'] = cwd
+        row['timestamp'] = (base + datetime.timedelta(seconds=i)).isoformat()
+        f.write(json.dumps(row) + '\n')
+        f.flush()
+        time.sleep(0.2)
+time.sleep(3)
+"#,
+        fixture = fixture.to_string_lossy()
+    );
+    ah_test_process_tree::write_executable(&fake, script).unwrap();
+    let log_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/test-logs/direct-session-activity");
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log = log_dir.join(format!(
+        "direct-claude-content-{}.log",
+        uuid::Uuid::new_v4()
+    ));
+    let output = tokio::time::timeout(
+        Duration::from_secs(90),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_ah"))
+            .args([
+                "claude",
+                "--non-interactive",
+                "--no-viewer",
+                "--no-sandbox",
+                "--working-copy",
+                "in-place",
+                "--fs-snapshots",
+                "disable",
+                "--home-isolation",
+                "host",
+                "content test",
+            ])
+            .env("HOME", &host_home)
+            // The launcher resolves the caller's home from the passwd database; this
+            // test-only override (`ah_core::user_home::AH_TEST_HOME_ENV`) points it at
+            // the fixture home the stand-in agent writes to.
+            .env("_AH_TEST_HOME", &host_home)
+            .env("AH_HOME", &home)
+            .env("AH_CLAUDE_BINARY", &fake)
+            .env("ANTHROPIC_API_KEY", FAKE_ANTHROPIC_API_KEY)
+            .env("AH_DAEMON_PID_FILE", pid)
+            .env("AH_DAEMON_CONTROL_SOCK", control)
+            .env_remove("ANTHROPIC_AUTH_TOKEN")
+            .env_remove("ANTHROPIC_API_KEY_FILE")
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("AH_CLAUDE_CREDENTIALS_JSON_FILE")
+            .current_dir(&work)
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    std::fs::write(
+        &log,
+        format!(
+            "status={}\nstdout={}\nstderr={}\n",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
+    .unwrap();
+    let recordings = home.join("recordings");
+    let mut dirs: Vec<String> = std::fs::read_dir(&recordings)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    dirs.sort();
+    let id = dirs
+        .iter()
+        .find(|d| recordings.join(d).join("events.ahr").exists())
+        .unwrap_or_else(|| {
+            panic!(
+                "no session wrote events.ahr; dirs={dirs:?}; log={}",
+                log.display()
+            )
+        })
+        .clone();
+    let persisted = ah_rest_server::ahr_events::reconstruct_session_events(
+        &recordings.join(&id).join("events.ahr"),
+    )
+    .unwrap();
+    let kinds: Vec<String> = persisted
+        .iter()
+        .map(|e| serde_json::to_value(e).unwrap()["type"].as_str().unwrap_or("?").to_owned())
+        .collect();
+    for wanted in ["user_input", "tool_use", "tool_result"] {
+        assert!(
+            kinds.iter().any(|k| k == wanted),
+            "daemon event store (events.ahr of {id}) missing `{wanted}`; kinds={kinds:?}; log={}",
+            log.display()
+        );
+    }
 }

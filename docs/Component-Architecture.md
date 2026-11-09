@@ -172,7 +172,7 @@ inventory below is generated from `crates/ah-cli/src/lib.rs`
 | `ah starting-points`        | `src/starting_points.rs`               | Manage Layer-4 starting-point artifacts.                                      |
 | `ah server <sub>`           | `src/server/`                          | Long-lived server processes — see Part 1.1.4.                                 |
 | `ah executor <sub>`         | `src/executor/`                        | Provision a new executor over SSH/WinRM.                                      |
-| `ah enroll <sub>`           | `src/enroll/`                          | Operator surface for the per-host enrollment registry (Part 3.2).             |
+| `ah login <sub>`            | `src/login/`, `src/enroll/`            | Unattended enrollment and the per-host enrollment registry (Part 3.2).        |
 | `ah editor` / `editor-mux`  | `src/editor.rs`, `src/editor_mux.rs`   | Editor integration helpers (VS Code, Cursor, Windsurf launchers).             |
 | `ah gc`                     | `src/gc.rs`                            | Garbage-collect old snapshots, recordings, starting points.                   |
 | `ah lint`                   | `src/lint.rs`                          | Lint AH-specific files (`.status.org`, `.milestones.org`, `.plan.org`).       |
@@ -223,7 +223,7 @@ These run inside the per-session context. Source: `src/agent/`.
 | `ah agent workspace`         | `agent/workspace.rs`                                                                                | Per-session workspace preparation.                                             |
 | `ah sandbox` (top level)     | `sandbox.rs`                                                                                        | Run a command inside the configured sandbox substrate.                         |
 | `ah agent access-point`      | `agent/access_point.rs` (hidden alias for `ah server start`)                                        | The actual server-side loop — see Part 1.1.4.                                  |
-| `ah agent enroll`            | `agent/enroll.rs` (hidden alias for `ah enroll`)                                                    | Manage the per-host enrollment registry.                                       |
+| `ah executor enroll`         | `agent/enroll.rs` (deprecated; writes the same registry row as the unattended `ah login`)           | Legacy alias of the unattended `ah login` enrollment.                          |
 | `ah agent start`             | `agent/start.rs` (hidden — replaced by the direct launchers `ah codex` / `ah claude` / `ah cursor`) | Legacy unified entry; spawns an agent under the recording stack.               |
 | `ah agent models`            | `agent/models.rs`                                                                                   | List available models for an agent.                                            |
 | `ah agent record`            | (via `ah_tui::record`)                                                                              | Record a session interactively for replay.                                     |
@@ -259,11 +259,16 @@ These run inside the per-session context. Source: `src/agent/`.
 
 ### 1.1.5 Other helper subcommand groups inside `ah`
 
-- `ah enroll` (`src/enroll/`): the long-form operator surface for the
-  enrollment registry. Subcommands include `install`, `list`, `status`,
-  `pause`, `resume`, `set-default`, `uninstall`, plus `daemon enable
-/ disable / status / restart` which dispatch through the SC2
-  `ServiceActivator` per OS (`crates/ah-cli/src/server/service_activator.rs`).
+- The enrollment forms of `ah login` (`src/login/enrollment.rs`, over the
+  registry operations in `src/enroll/`): the operator surface for the
+  enrollment registry, which replaced `ah enroll` (Login-First-Onboarding
+  M6). The unattended form (`ah login --bootstrap-token[-file]`,
+  `--api-key-file`, `--identity-provider …`) writes an operator enrollment;
+  the subcommands `list`, `status`, `pause`, `resume`, `set-default`,
+  `reload` and `share --team` manage enrollments; `ah logout --enrollment
+<NAME>` removes one; and `ah login service enable / disable / status /
+restart / set` dispatches through the SC2 `ServiceActivator` per OS
+  (`crates/ah-cli/src/server/service_activator.rs`).
 - `ah executor` (`src/executor/`): `executor/provision.rs` ships the
   SSH / WinRM provisioning flow that installs `ah` on a remote host
   and enrolls it. The `RemoteTransport` trait there has two impls
@@ -966,12 +971,13 @@ context, and uploader replay buffer. Records carry an `enrollment`
 selector that the daemon's router uses to pick the outbound
 connection.
 
-Operator surface: `ah enroll install / list / status / pause /
-resume / set-default / uninstall`. Implementation:
-`crates/ah-cli/src/agent/enroll.rs` +
-`crates/ah-enroll-config/`. The OS-unit lifecycle is owned by
-`ah enroll daemon {enable,disable,status,restart}` and dispatches via
-the SC2 `service_activator.rs` per OS.
+Operator surface: the unattended `ah login --bootstrap-token[-file] …`
+and `ah login list / status / pause / resume / set-default / reload`,
+with `ah logout --enrollment <NAME>` to remove an enrollment.
+Implementation: `crates/ah-cli/src/login/enrollment.rs` +
+`crates/ah-cli/src/enroll/` + `crates/ah-enroll-config/`. The OS-unit
+lifecycle is owned by `ah login service {enable,disable,status,restart}`
+and dispatches via the SC2 `service_activator.rs` per OS.
 
 ### 3.2.2 In-VM execution
 

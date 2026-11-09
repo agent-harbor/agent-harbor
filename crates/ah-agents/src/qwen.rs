@@ -459,6 +459,7 @@ mod tests {
             web_search: false,
             snapshot_cmd: None,
             activity_cmd: None,
+            status_line_cmd: None,
             model: Some("gpt-4o".to_string()),
             acp_binary: None,
             acp_stdio_command: None,

@@ -1,0 +1,326 @@
+// Copyright 2026 Schelling Point Labs Inc
+// SPDX-License-Identifier: AGPL-3.0-only
+
+//! Two copies of the command-trace shim inserted into one process on macOS.
+//!
+//! Spec: `specs/Command-Execution-Tracing.md` § "Several copies of the shim";
+//! `crates/stackable-hooks/DESIGN.md`, macOS, "Several copies". Issue:
+//! `issues/2026-11-08-on-macos-live-anti-halting-concludes-an-mcp-server-and-misses-an-acp-agents-stall.org`
+//! (the `acp_client` cell: an ACP agent given one shim by its client and
+//! another by the recorder's propagation died with `SIGSEGV` at its first
+//! command).
+//!
+//! dyld chains the interposers of one function: every image's calls reach
+//! the copy loaded last, and each copy's own calls reach the other one. With
+//! both copies running hooks, the spawn hook of one probed the target image
+//! with a `posix_spawn` that the other copy's hooks took, whose probe the
+//! first copy's took, until the stack overflowed. Spawning a SIP-protected
+//! shell (`/bin/zsh`) is what makes the hook probe, so the helper does that.
+//!
+//! Each case runs **this test binary** with `DYLD_INSERT_LIBRARIES` naming
+//! the shim (and, in the two-copy cases, a second file of it, in either
+//! order) and a recorder listening. The helper is a constructor, so it runs
+//! before libtest's `main`: it spawns `/bin/zsh -c 'exit 0'` and this binary
+//! again (a child that loads both copies itself and only exits), and exits
+//! with their statuses. The test checks that the helper finished, and that
+//! the recorder got the same number of `CommandStart` and `CommandEnd`
+//! events for each process as with one copy: a process with two copies is
+//! reported once, not once per copy.
+//!
+//! Nothing is mocked: the shim, dyld, the processes and the recorder (the
+//! in-tree `ah-command-trace-server` behind its `TestServer`, which records
+//! every request it serves) are real.
+
+#![cfg(target_os = "macos")]
+
+use std::collections::BTreeMap;
+use std::ffi::CString;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use ah_command_trace_proto::Request;
+use ah_command_trace_server::test_utils::TestServer;
+
+/// Selects the helper: `parent` (spawns the two children) or `child`.
+const HELPER_ENV: &str = "AH_TEST_STACKED_SHIM_COPIES_HELPER";
+
+/// The argument the parent gives the child, by which its events are told
+/// apart from the parent's (both run this binary).
+const CHILD_ARG: &str = "stacked-shim-copies-child";
+
+/// Exit codes for a failed precondition, so a broken helper is not mistaken
+/// for the shim's doing.
+const EXIT_SPAWN_FAILED: i32 = 91;
+const EXIT_CHILD_FAILED: i32 = 92;
+
+/// The bound on one case: well under a second when healthy.
+const CASE_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long the recorder's request count must stay unchanged, after the
+/// helper exited, before the events are counted.
+const EVENTS_SETTLE: Duration = Duration::from_millis(500);
+const EVENTS_LIMIT: Duration = Duration::from_secs(10);
+
+#[ctor::ctor]
+fn stacked_shim_copies_helper() {
+    let Some(mode) = std::env::var_os(HELPER_ENV) else {
+        return;
+    };
+    let code = match mode.to_str() {
+        Some("parent") => helper::parent(),
+        Some("child") => 0,
+        _ => EXIT_SPAWN_FAILED,
+    };
+    // SAFETY: ends the helper through the hooked libc `exit`, as a program's
+    // `main` returning would.
+    unsafe { libc::exit(code) };
+}
+
+mod helper {
+    use super::*;
+
+    extern "C" {
+        static environ: *const *mut libc::c_char;
+    }
+
+    /// `posix_spawn` `argv` with the process environment and wait for it;
+    /// its exit code, or [`EXIT_CHILD_FAILED`].
+    fn spawn_and_wait(argv: &[&str]) -> i32 {
+        let args: Vec<CString> = argv.iter().map(|arg| CString::new(*arg).unwrap()).collect();
+        let mut pointers: Vec<*mut libc::c_char> =
+            args.iter().map(|arg| arg.as_ptr() as *mut libc::c_char).collect();
+        pointers.push(std::ptr::null_mut());
+        let mut pid: libc::pid_t = 0;
+        // SAFETY: NUL-terminated argv and the process's own environment.
+        let rc = unsafe {
+            libc::posix_spawn(
+                &mut pid,
+                args[0].as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                pointers.as_ptr(),
+                environ,
+            )
+        };
+        if rc != 0 {
+            return EXIT_SPAWN_FAILED;
+        }
+        let mut status = 0;
+        // SAFETY: waits for the child spawned above.
+        if unsafe { libc::waitpid(pid, &mut status, 0) } != pid || !libc::WIFEXITED(status) {
+            return EXIT_CHILD_FAILED;
+        }
+        libc::WEXITSTATUS(status)
+    }
+
+    /// Spawn a SIP-protected shell (the image the spawn hook probes) and
+    /// this binary as the `child`; 0 when both exit 0.
+    pub(super) fn parent() -> i32 {
+        let shell = spawn_and_wait(&["/bin/zsh", "-c", "exit 0"]);
+        if shell != 0 {
+            return shell;
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return EXIT_SPAWN_FAILED;
+        };
+        std::env::set_var(HELPER_ENV, "child");
+        spawn_and_wait(&[&exe.display().to_string(), CHILD_ARG])
+    }
+}
+
+/// The shim under test: `AH_CMDTRACE_SHIM` (the nextest setup script's), or
+/// the one built next to this test.
+fn shim() -> PathBuf {
+    ah_safety_harness::locate_command_trace_shim().expect("the built shim")
+}
+
+fn wait_for_socket(socket: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::os::unix::net::UnixStream::connect(socket).is_err() {
+        assert!(Instant::now() < deadline, "the recorder never listened");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Which process an event is about, as the cases compare them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Role {
+    Parent,
+    Shell,
+    Child,
+    Other,
+}
+
+/// The `CommandStart` and `CommandEnd` events per process, and what the
+/// helper exited with.
+#[derive(Debug)]
+struct Run {
+    status: Option<i32>,
+    stderr: String,
+    /// (role, "start" | "end") → events.
+    counts: BTreeMap<(Role, &'static str), usize>,
+}
+
+/// Run the parent helper with `DYLD_INSERT_LIBRARIES=<inserted joined by :>`
+/// and a live recorder.
+fn run_case(inserted: &[&Path]) -> Run {
+    let dir = tempfile::Builder::new().prefix("shimcopies").tempdir().expect("temp dir");
+    let socket = dir.path().join("rec.sock");
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).expect("isolated home");
+
+    let server = TestServer::new(&socket);
+    let serving = server.clone();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("recorder runtime");
+        let _ = runtime.block_on(serving.run());
+    });
+    wait_for_socket(&socket);
+
+    let insert = inserted
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(":");
+    let stderr_path = dir.path().join("stderr");
+    let exe = std::env::current_exe().expect("this test binary");
+    let mut child = Command::new(&exe)
+        .env_clear()
+        .env(HELPER_ENV, "parent")
+        .env("AH_CMDTRACE_SOCKET", &socket)
+        .env("AH_CMDTRACE_LOG", "0")
+        .env("DYLD_INSERT_LIBRARIES", &insert)
+        .env("HOME", &home)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(std::fs::File::create(&stderr_path).expect("stderr file"))
+        .spawn()
+        .expect("spawn the helper");
+    let parent_pid = child.id();
+    let deadline = Instant::now() + CASE_LIMIT;
+    let status = loop {
+        if let Some(status) = child.try_wait().expect("wait") {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("DYLD_INSERT_LIBRARIES={insert}: the helper did not finish in {CASE_LIMIT:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+
+    // Count once the recorder has stopped receiving.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("query runtime");
+    let started = Instant::now();
+    let mut seen = 0;
+    let mut stable_since = Instant::now();
+    let requests = loop {
+        let requests = runtime.block_on(server.get_requests());
+        if requests.len() != seen {
+            seen = requests.len();
+            stable_since = Instant::now();
+        } else if stable_since.elapsed() >= EVENTS_SETTLE || started.elapsed() >= EVENTS_LIMIT {
+            break requests;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    // Every message about a process carries its `command_id`
+    // (`ah_command_trace_proto::command_id_for_pid`); a `CommandEnd` has no pid.
+    let mut roles: BTreeMap<u64, Role> = BTreeMap::new();
+    for request in &requests {
+        if let Request::CommandStart(start) = request {
+            let executable = String::from_utf8_lossy(&start.executable).into_owned();
+            let child_arg = start.args.iter().any(|arg| arg.as_slice() == CHILD_ARG.as_bytes());
+            let role = if start.pid == parent_pid {
+                Role::Parent
+            } else if executable.ends_with("/zsh") {
+                Role::Shell
+            } else if child_arg {
+                Role::Child
+            } else {
+                Role::Other
+            };
+            roles.insert(start.command_id, role);
+        }
+    }
+    let mut counts = BTreeMap::new();
+    for request in &requests {
+        let (id, kind) = match request {
+            Request::CommandStart(start) => (start.command_id, "start"),
+            Request::CommandEnd(end) => (end.command_id, "end"),
+            _ => continue,
+        };
+        let role = roles.get(&id).copied().unwrap_or(Role::Other);
+        *counts.entry((role, kind)).or_insert(0) += 1;
+    }
+    Run {
+        status: status.code(),
+        stderr: std::fs::read_to_string(&stderr_path).unwrap_or_default(),
+        counts,
+    }
+}
+
+/// Two copies of the shim, in either order, run a process that spawns a
+/// SIP-protected shell and a traced child, and report each process as one
+/// copy does.
+///
+/// @spec specs/Command-Execution-Tracing.md
+#[test]
+fn two_copies_of_the_shim_run_a_process_and_report_it_once() {
+    let shim = shim();
+    // A second file is a second image to dyld, as cargo's `deps/` artifact
+    // and its copy one level up are.
+    let dir = tempfile::tempdir().expect("temporary directory");
+    let copy = dir.path().join(shim.file_name().expect("the shim's file name"));
+    std::fs::copy(&shim, &copy).expect("copy the shim");
+
+    let single = run_case(&[&shim]);
+    assert_eq!(
+        single.status,
+        Some(0),
+        "one copy of the shim must run the helper (91: spawn failed, 92: a child failed), \
+         stderr: {}",
+        single.stderr
+    );
+    for role in [Role::Parent, Role::Shell, Role::Child] {
+        assert!(
+            single.counts.get(&(role, "start")).copied().unwrap_or(0) > 0,
+            "with one copy the recorder must see a CommandStart for the {role:?}: {:?}",
+            single.counts
+        );
+    }
+
+    for order in [
+        [shim.as_path(), copy.as_path()],
+        [copy.as_path(), shim.as_path()],
+    ] {
+        let run = run_case(&order);
+        assert_eq!(
+            run.status,
+            Some(0),
+            "the helper must run with DYLD_INSERT_LIBRARIES={}:{} (None: killed by a signal, \
+             SIGSEGV before the fix), stderr: {}",
+            order[0].display(),
+            order[1].display(),
+            run.stderr
+        );
+        assert_eq!(
+            run.counts,
+            single.counts,
+            "with DYLD_INSERT_LIBRARIES={}:{} each process must be reported as with one copy \
+             (per process and event: two copies, one copy)",
+            order[0].display(),
+            order[1].display(),
+        );
+    }
+}

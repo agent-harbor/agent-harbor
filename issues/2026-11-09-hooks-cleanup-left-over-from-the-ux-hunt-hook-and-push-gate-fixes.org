@@ -1,0 +1,52 @@
+#+TITLE: Hooks cleanup left over from the UX-hunt hook and push-gate fixes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-09
+  :observed_in: agent-harbor @ origin/agents 1daa02338; collected from the reviews of the g35, g50 and g52 fixes (ac352e2c0e, 3365e7d7b2 and the clippy push-gate work)
+  :area: scripts/install-git-hooks.sh, scripts/hooks/clippy-push-gate.py, scripts/hooks/clippy-scope.py, .pre-commit-config.yaml, docs/contributors/how-to-fix-pre-commit-issues.md
+  :END:
+
+* Observed
+
+  Six points that the reviews of the UX-hunt hook and push-gate fixes
+  raised and left open. The manager decided on 2026-11-09 to keep them
+  together here, outside the UX queue (question 16 of
+  =notes/ux-hunt-queue-handoff.md=, item D of its reconciled list). Each is
+  small, but each changes a push gate, the most expensive thing to push,
+  so they are best done in one pass:
+
+  1. The installer's =-f= semantics: what it overwrites, and the fact that
+     hooks it moved aside as =.legacy.<n>= no longer run. A user's own hook
+     moved aside so is silently disabled. Decide whether =-f= chains them,
+     warns about them, or only replaces the managed ones.
+  2. The hook-config rule (a pushed change to =.pre-commit-config.yaml= or a
+     script the clippy entry runs lints the whole workspace) is broader
+     than it needs to be. A rule keyed to the entries that a change touches
+     would lint less.
+  3. The hook scripts need a Python newer than 3.9. A host whose
+     =python3= is 3.9 (older macOS command-line tools) fails with a syntax
+     or import error instead of a clear message, or a fallback.
+  4. Bumping a submodule that is not initialized in the checkout (the
+     =platform= pin moved by a commit made where =platform/= is empty) is
+     not handled by the stale-submodule warning or the push gate.
+  5. The docs and messages say both "initialise" and "check out" for
+     =git submodule update --init=. Use one wording.
+  6. g35: the clippy push gate could lint less for a push that touches only
+     some Rust paths, and the "half of the members or more lints the whole
+     workspace" rule's denominator should be defined: all members, or the
+     members clippy lints.
+
+* Expected
+
+  AGENTS.md "Testing your changes" (the clippy scopes) and
+  docs/contributors/how-to-fix-pre-commit-issues.md describe the gates
+  precisely. Each point above is a place where the behaviour is broader,
+  silent or undefined compared with that description.
+
+* Suggested direction
+
+  Take the points in one change to the installer and the push gate, with
+  tests in =scripts/test_install_git_hooks.py= and
+  =scripts/test_clippy_push_gate.py=, and push it once.

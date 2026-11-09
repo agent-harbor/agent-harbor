@@ -182,8 +182,31 @@ impl Bound {
             .await
             .expect("reach the endpoint");
         let (reader, mut writer) = stream.into_split();
-        writer.write_all(payload).await.expect("send the bytes");
-        writer.flush().await.expect("flush");
+        // An endpoint that stops reading at its frame bound and closes may do
+        // so while this write is still going. Whether the writer sees that
+        // depends on the kernel's AF_UNIX buffering: Linux buffers a 64 KiB
+        // frame whole, so the write completes; macOS buffers about 8 KiB, so
+        // the rest of the write meets the closed socket with EPIPE (or
+        // ECONNRESET). Either way the endpoint has already answered, and that
+        // answer is what the tests assert on, so a write cut short by the
+        // endpoint is not a failure here.
+        let cut_short = |error: std::io::Error| {
+            assert!(
+                matches!(
+                    error.kind(),
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                ),
+                "send the bytes: {error}"
+            );
+        };
+        match writer.write_all(payload).await {
+            Ok(()) => {
+                if let Err(error) = writer.flush().await {
+                    cut_short(error);
+                }
+            }
+            Err(error) => cut_short(error),
+        }
         let _ = writer.shutdown().await;
         let mut reader = BufReader::new(reader);
         let mut lines = Vec::new();

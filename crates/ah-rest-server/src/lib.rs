@@ -137,6 +137,7 @@ pub mod services;
 pub mod session_credentials;
 pub mod session_delivery;
 pub mod session_git;
+pub mod session_handles;
 pub mod session_index;
 pub mod session_lifecycle;
 pub mod session_presence;

@@ -1,0 +1,67 @@
+#+TITLE: The inbox misses a session that exists only as a recording, which the session list lists
+
+* Issue
+  :PROPERTIES:
+  :status: resolved (NI-M3)
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor 97b95eaa3 (=needs-input-classifier=, on =origin/agents=), Linux x86_64 (NixOS), a private stand-in daemon in a temporary AH_HOME
+  :area: crates/ah-rest-server/src/inbox.rs (=ranked_inbox=), crates/ah-rest-server/src/handlers/sessions.rs (=append_legacy_recording_sessions=, =legacy_recording_candidates_for_list=)
+  :related: [[file:../specs/Inbox-Prioritization.md][Inbox-Prioritization.md]] § "How the server serves it"; [[file:../specs/Session-Activity-States.md][Session-Activity-States.md]] § "Where the state is computed and how it travels"
+  :END:
+
+* Observed
+
+  The NI-M3 end-to-end scenarios (=crates/ah-cli/tests/session_state_scenarios_e2e.rs=)
+  play a stand-in =claude= under the real recorder, a private daemon and the
+  REST server. When a scenario step parks the session, =ah session show
+  --json= and =GET /api/v1/sessions= report it with =awaiting_input: true=
+  and =state: waiting_on_operator=, and the recording holds the park, but
+  =GET /api/v1/inbox= returns no item for it. The daemon's database held no
+  session row: the launches' sessions existed only as recordings
+  (=<recordings>/<session>/events.ahr=).
+
+* Expected
+
+  Inbox-Prioritization.md § "How the server serves it": the candidates are
+  "every session the caller may list (the session list's scoping)" whose
+  timeline says it waits. Session-Activity-States.md says the inbox reads
+  the same =waiting_on_operator= fact as =ah session list= (NI-AREQ1), so a
+  session the list shows as needing input must be an inbox item. The
+  launcher (=crates/ah-cli/src/agent_launchers.rs=) treats a failed session
+  row write as never fatal because such a session is still listed from its
+  recording.
+
+* Cause
+
+  The session list appends, in single-user mode, the sessions found in the
+  recordings directory that have no store row
+  (=append_legacy_recording_sessions=). The inbox iterated only the store's
+  rows (=session_store.list_sessions_for_team=), so a recording-only session
+  that parked never became an item.
+
+* Fix
+
+  The inbox takes the session list's recording-only sessions too, through
+  =handlers::sessions::recording_only_inbox_sessions=: the list's tenant
+  and filter rules (only for a caller that may see unscoped sessions, which
+  is single-user mode; none under a project, task or agent filter, or
+  another organization's filter) and its recorder reconciliation, but over
+  every recording. The list reads only a page window of the newest
+  recordings; the inbox has no pages, and a parked session stops writing to
+  its recording, so the window would drop it once enough newer recordings
+  exist. The recordings are read on a blocking thread through a cache of
+  per-recording summaries keyed by length and modification time
+  (=RecordingSummaries=, kept by the inbox tracker), so the inbox reads the
+  cache-expiry notifier makes on every park and release do not parse every
+  recording again.
+
+  Tests (=crates/ah-rest-server/src/inbox_tests.rs=, real =events.ahr=
+  files): =test_ni_m3_the_inbox_lists_a_recording_only_session= and
+  =test_ni_m3_a_parked_recording_older_than_the_list_window_stays_in_the_inbox=,
+  and the NI-M3 scenarios end to end.
+
+* Found during
+
+  NI-M3 (the session-state scenarios end to end). The operator decided that
+  the inbox lists what the session list lists, recording-only sessions
+  included.

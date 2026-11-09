@@ -45,6 +45,7 @@ pub mod fan_out_parent;
 pub mod handlers;
 pub mod model;
 pub mod publish_await;
+pub mod queue_forward;
 pub mod reaper;
 pub mod request_attention;
 pub mod resolver;
@@ -139,6 +140,10 @@ pub use model::{
     TimeWindow, Trust, Urgency,
 };
 pub use publish_await::{AwaitCancellation, AwaitOutcome, PendingAwaitRegistry};
+pub use queue_forward::{
+    DAEMON_WRITE_BUDGET, ForwardUnavailable, QUEUE_WRITE_PROTOCOL_VERSION, QueueWrite,
+    QueueWriteForwarder, QueueWriteReply, QueueWriteRequest, RefusalKind, execute_queue_write,
+};
 pub use reaper::{DEFAULT_REAPER_INTERVAL, TtlReaper};
 pub use request_attention::{
     AmpaAttentionOpts, AmpaRateLimitOpts, AttentionKind, DesktopAttentionOpts,

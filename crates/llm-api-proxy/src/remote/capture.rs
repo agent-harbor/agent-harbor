@@ -434,6 +434,11 @@ impl CaptureSession {
         self.binding.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
     }
 
+    /// The device the session is bound to.
+    pub fn device_id(&self) -> &str {
+        &self.record.device_id
+    }
+
     /// Whether the device named the account (`--account`): such a session
     /// is never switched (decision Q37).
     pub fn is_named(&self) -> bool {
@@ -509,6 +514,8 @@ impl CaptureSession {
     /// and changes nothing else.
     pub fn record_event(&self, event: &AccountEventLine) {
         tracing::info!(
+            device_id = %self.record.device_id,
+            ah_session_id = %self.record.ah_session_id,
             capture_session_id = %self.record.capture_session_id,
             event = %event.event,
             account = %event.account,

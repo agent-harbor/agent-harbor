@@ -105,6 +105,14 @@ fn should_enable_auto_propagation(
 /// Initialize the shim on library load
 #[ctor]
 fn initialize_shim() {
+    // Two copies of the shim in one process (an agent given one by its
+    // launcher and another propagated by an outer session's shim): only the
+    // copy whose hooks run initialises, so the process is connected to one
+    // recorder, reported once, and its preload variable handled once
+    // (specs/Command-Execution-Tracing.md, "Several copies of the shim").
+    if !stackable_hooks::this_copy_is_active() {
+        return;
+    }
     info!("[ah-command-trace-shim] Initializing macOS shim");
 
     let state = core::initialize_shim_state();

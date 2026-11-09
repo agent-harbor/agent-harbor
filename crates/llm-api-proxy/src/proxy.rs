@@ -359,7 +359,13 @@ fn same_wire_family(left: ApiFormat, right: ApiFormat) -> bool {
 /// ([`is_account_bound_header`]) and every account claim
 /// ([`is_agent_account_claim`]). It drops the connection's and the body's
 /// own headers ([`is_connection_or_framing_header`]) and the proxy's own
-/// control headers ([`is_proxy_control_header`]).
+/// control headers ([`is_proxy_control_header`]). It drops every W3C trace
+/// context header, Agent Harbor's internal `ah-traceparent` included
+/// ([`ah_otel::trace_context::is_trace_context_header`]): the proxy consumes
+/// the internal one to parent its LLM span, and neither Agent Harbor's trace
+/// ids nor the agent's own may reach a provider
+/// (`specs/OpenTelemetry-Observability-Export.md` § "Trace Context Isolation
+/// from Upstream LLM Providers").
 ///
 /// Nothing is forwarded when the request is not the agent's own for this
 /// provider: a different wire format (the proxy then sends a request the
@@ -382,6 +388,7 @@ fn forwardable_client_headers(
                 && !is_agent_account_claim(name)
                 && !is_connection_or_framing_header(name)
                 && !is_proxy_control_header(name)
+                && !ah_otel::trace_context::is_trace_context_header(name)
         })
         .map(|(name, value)| (name.to_ascii_lowercase(), value.clone()))
         .collect();
@@ -2508,6 +2515,9 @@ pub struct LlmApiProxy {
     /// `--proxy-silence-threshold` was given). Two independent opt-ins
     /// ([`Self::set_exchange_monitors`]).
     monitors: crate::traffic_capture::ExchangeMonitors,
+    /// OpenTelemetry export of this proxy's LLM spans, when configured
+    /// ([`Self::set_telemetry`]).
+    telemetry: Option<Arc<crate::otel::ProxyTelemetry>>,
 }
 
 impl LlmApiProxy {
@@ -2579,7 +2589,14 @@ impl LlmApiProxy {
             overload_policy,
             account_health: Arc::default(),
             monitors: crate::traffic_capture::ExchangeMonitors::default(),
+            telemetry: None,
         })
+    }
+
+    /// Export an LLM generation span for every request this proxy serves
+    /// (`specs/OpenTelemetry-Observability-Export.md`).
+    pub fn set_telemetry(&mut self, telemetry: Arc<crate::otel::ProxyTelemetry>) {
+        self.telemetry = Some(telemetry);
     }
 
     /// Observe every exchange this proxy serves with `monitors`: the AHR
@@ -3029,13 +3046,32 @@ impl LlmApiProxy {
         // history, and decide whether the response may carry one.
         let note = self.note_request_stage(&mut request).await;
 
+        // OpenTelemetry: the LLM span parents under the request's internal
+        // `ah-traceparent` (the recorder's current turn) or the session
+        // context. The header itself never leaves: `forwardable_client_headers`
+        // strips every trace-context header before the provider request.
+        let otel_span = self.telemetry.as_ref().map(|telemetry| {
+            let parent =
+                telemetry.parent_for(request.headers.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+            let operation = match request.client_format {
+                ApiFormat::OpenAIResponses => "responses",
+                ApiFormat::OpenAI | ApiFormat::Anthropic => "chat",
+            };
+            let model = request.payload.get("model").and_then(|m| m.as_str());
+            telemetry.start_llm_span(parent.as_ref(), operation, model)
+        });
+
         let start_time = std::time::Instant::now();
 
         // Record request metrics
         self.metrics.record_request_start(&request).await;
 
+        // The waits the proxy absorbs inside this request, kept here (not in
+        // the response) so a request that ends in an error still reports
+        // them on its span.
+        let mut wait_timing = RequestWaitTiming::default();
         let result = match request.mode {
-            ProxyMode::Live => self.handle_live_request(&request).await,
+            ProxyMode::Live => self.handle_live_request(&request, &mut wait_timing).await,
             ProxyMode::Scenario => self.handle_scenario_request(&request).await,
         };
 
@@ -3050,6 +3086,52 @@ impl LlmApiProxy {
             }
         }
 
+        if let (Some(telemetry), Some(mut span)) = (self.telemetry.as_ref(), otel_span) {
+            match &result {
+                Ok(response) if response.status >= 400 => {
+                    span.set_error(format!("provider responded with HTTP {}", response.status));
+                }
+                Ok(_) => {}
+                Err(error) => span.set_error(error.to_string()),
+            }
+            if let Ok(response) = &result {
+                span.set_attribute("http.response.status_code", i64::from(response.status));
+            }
+            // What the provider answered, before any note was added: the
+            // streamed events, or the JSON document.
+            let response_body = match &result {
+                Ok(response) => match response.provider_sse_data() {
+                    Some(sse) => sse.as_bytes().to_vec(),
+                    None => serde_json::to_vec(response.provider_payload()).unwrap_or_default(),
+                },
+                Err(_) => Vec::new(),
+            };
+            // The session's prompt-cache stream, keyed by a hash of its key:
+            // the key itself never sits in telemetry state.
+            let cache_stream = Self::extract_api_key_from_headers(&request.headers)
+                .map(|key| crate::metrics::credential_account_attribute(&key, true))
+                .unwrap_or_default();
+            let exchange = crate::metrics::LlmExchange {
+                dialect: match request.client_format {
+                    ApiFormat::Anthropic => ah_llm_cost::UsageDialect::AnthropicMessages,
+                    ApiFormat::OpenAI => ah_llm_cost::UsageDialect::OpenAiChatCompletions,
+                    ApiFormat::OpenAIResponses => ah_llm_cost::UsageDialect::OpenAiResponses,
+                },
+                provider_host: None,
+                request: Some(&request.payload),
+                request_model: request.payload.get("model").and_then(|m| m.as_str()),
+                response_body: &response_body,
+                latency: duration,
+                waits: &wait_timing.intervals,
+                credential_account: result
+                    .as_ref()
+                    .ok()
+                    .and_then(|response| response.serving_credential_account.as_deref()),
+                cache_stream: &cache_stream,
+            };
+            self.metrics.export(telemetry, span, &exchange);
+        }
+
         // The metrics above describe the provider's response; the note is
         // added after them.
         match (result, note) {
@@ -3061,7 +3143,11 @@ impl LlmApiProxy {
     }
 
     /// Handle a live API request (route to real providers)
-    async fn handle_live_request(&self, request: &ProxyRequest) -> Result<ProxyResponse> {
+    async fn handle_live_request(
+        &self,
+        request: &ProxyRequest,
+        wait_timing: &mut RequestWaitTiming,
+    ) -> Result<ProxyResponse> {
         // Try local backends first (if configured).
         if let Some(backend_router) = &self.backend_router {
             if let Some(model) = request.payload.get("model").and_then(|m| m.as_str()) {
@@ -3153,7 +3239,6 @@ impl LlmApiProxy {
         // credential/rate-limit wait durations the proxy absorbs transparently
         // are accumulated here so model-wait vs proxy-wait is derivable
         // downstream (Session-Analytics M0 agent-wait-time capture).
-        let mut wait_timing = RequestWaitTiming::default();
         // Track the credentials account that actually served the request so PM1
         // per-subscription attribution is per-request (reflecting any mid-request
         // switch). Only the auto-switch path resolves an account.
@@ -3165,7 +3250,7 @@ impl LlmApiProxy {
                         &provider,
                         converted_request,
                         request.client_format,
-                        &mut wait_timing,
+                        wait_timing,
                     )
                     .await
                 {
@@ -3176,7 +3261,7 @@ impl LlmApiProxy {
                         wait,
                         ..
                     }) => {
-                        self.metrics.record_request_wait(request, &wait_timing).await;
+                        self.metrics.record_request_wait(request, wait_timing).await;
                         return Ok(session_parked_response(
                             request.client_format,
                             &account,
@@ -3196,7 +3281,7 @@ impl LlmApiProxy {
                         request.client_format,
                         OverloadAccounting {
                             budget: &mut crate::overload::OverloadRetry::new(self.overload_policy),
-                            timing: &mut wait_timing,
+                            timing: wait_timing,
                         },
                     )
                     .await?,
@@ -3207,14 +3292,15 @@ impl LlmApiProxy {
         // Surface the structured proxy-wait so it is captured (not discarded to
         // logs, the prior behavior). The metrics collector is the proxy-side
         // sink; the emitted `LlmApiCallData` carries the same fields.
-        self.metrics.record_request_wait(request, &wait_timing).await;
+        self.metrics.record_request_wait(request, wait_timing).await;
 
         // Convert response back to client's expected format
         let mut final_response = self.convert_response_for_client(response, request).await?;
         // Stamp the serving account onto the response so the capture layer can
         // emit it on the `LlmApiCallData` (Platform-Analytics PM1).
         final_response.serving_credential_account = serving_credential_account;
-        final_response.rate_limit_absorbed = wait_timing.prevented_halts.rate_limit_absorbed;
+        final_response.rate_limit_absorbed =
+            wait_timing.prevented_halts.rate_limit_absorbed.clone();
 
         Ok(final_response)
     }
@@ -3251,6 +3337,7 @@ impl LlmApiProxy {
             if is_connection_or_framing_header(key)
                 || is_agent_account_claim(key)
                 || is_proxy_control_header(key)
+                || ah_otel::trace_context::is_trace_context_header(key)
             {
                 continue;
             }
@@ -5328,6 +5415,10 @@ pub struct RequestWaitTiming {
     /// counts (Session-Analytics M1, see
     /// `specs/Prevented-Halts-Metric.md`).
     pub prevented_halts: PreventedHaltEvidence,
+    /// Each wait above as a wall-clock interval, in the order it happened:
+    /// the `ah.proxy.credential_wait` / `ah.proxy.rate_limit_wait` child
+    /// spans of the request's LLM span (`specs/OpenTelemetry-Observability-Export.md`).
+    pub intervals: Vec<crate::metrics::WaitInterval>,
 }
 
 /// Objective prevented-halt evidence the proxy accumulates while recovering a
@@ -5370,14 +5461,24 @@ pub struct RateLimitAbsorbed {
 }
 
 impl RequestWaitTiming {
-    /// Record additional credential-rotation wait.
+    /// Record additional credential-rotation wait that has just ended (the
+    /// switch paths call this with the elapsed time of the switch).
     pub fn add_credential_wait(&mut self, d: Duration) {
         self.credential_wait_ms = self.credential_wait_ms.saturating_add(d.as_millis() as u64);
+        self.intervals.push(crate::metrics::WaitInterval::ended_now(
+            crate::metrics::WaitPhase::Credential,
+            d,
+        ));
     }
 
-    /// Record additional rate-limit-absorb wait.
+    /// Record additional rate-limit-absorb wait that starts now: every
+    /// caller records the hold and then sleeps for exactly `d`.
     pub fn add_rate_limit_wait(&mut self, d: Duration) {
         self.rate_limit_wait_ms = self.rate_limit_wait_ms.saturating_add(d.as_millis() as u64);
+        self.intervals.push(crate::metrics::WaitInterval::starting_now(
+            crate::metrics::WaitPhase::RateLimit,
+            d,
+        ));
     }
 
     /// Record a successful transparent credential rotation (objective evidence
@@ -8003,5 +8104,300 @@ mod tests {
         );
         assert_eq!(absorbed_ev.attempts, 2);
         assert_eq!(absorbed_ev.cumulative_wait_ms, 3000);
+    }
+}
+
+#[cfg(test)]
+mod otel_trace_propagation_tests {
+    //! OpenTelemetry export M1: W3C trace context propagation from the task
+    //! executor through the recorder into the proxy, and its isolation from
+    //! the upstream provider
+    //! (`specs/OpenTelemetry-Observability-Export.md` § "W3C Trace Context
+    //! Propagation Across Process Boundaries").
+    //!
+    //! Mocks, and why:
+    //! - a local mock LLM upstream (an axum route answering an OpenAI Chat
+    //!   Completions body): the negative control is about the raw headers a
+    //!   provider *receives*, so the test needs the far side of the proxy's
+    //!   egress, and real providers are not reachable from tests;
+    //! - `ah_otel::test_support::OtlpHttpReceiver`, an in-process OTLP/HTTP
+    //!   collector: the assertions are about the spans actually serialized on
+    //!   the wire, decoded with the official protobuf messages.
+    //!
+    //! The executor and recorder hops run the same functions their crates run
+    //! in production (`ah_otel::SessionTraceIds::derive`, which
+    //! `TaskExecutor::session_trace_env` calls, and
+    //! `ah_recorder::trace_context::SessionTrace`); the proxy hop is the real
+    //! `LlmApiProxy::proxy_request` path.
+    use super::*;
+    use crate::config::ProxyConfig;
+    use ah_otel::test_support::{OtlpHttpReceiver, TestLog, span_string_attribute};
+    use ah_otel::{
+        ContentPolicy, ExportPipeline, ExporterSettings, SpanKind, SpanRecord, TelemetryEmitter,
+    };
+    use ah_recorder::trace_context::SessionTrace;
+
+    /// A provider that answers every Chat Completions request with a fixed
+    /// completion and records the raw request headers it received.
+    async fn spawn_header_recording_upstream()
+    -> (String, Arc<std::sync::Mutex<Vec<axum::http::HeaderMap>>>) {
+        use axum::http::HeaderMap;
+        use axum::{Json, Router, routing::post};
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let handler_seen = Arc::clone(&seen);
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let handler_seen = Arc::clone(&handler_seen);
+                async move {
+                    handler_seen.lock().unwrap().push(headers);
+                    Json(serde_json::json!({
+                        "id": "chatcmpl-otel",
+                        "object": "chat.completion",
+                        "created": 0,
+                        "model": "gpt-4o",
+                        "choices": [{
+                            "index": 0,
+                            "message": {"role": "assistant", "content": "ok"},
+                            "finish_reason": "stop"
+                        }],
+                        "usage": {"prompt_tokens": 3, "completion_tokens": 1, "total_tokens": 4}
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{address}/v1"), seen)
+    }
+
+    async fn proxy_for(base_url: String) -> (LlmApiProxy, String) {
+        let proxy = LlmApiProxy::new(ProxyConfig::default()).await.unwrap();
+        let session_api_key = "sk-session-otel-test".to_string();
+        proxy
+            .prepare_session_extended(
+                session_api_key.clone(),
+                vec![ExtendedProviderDefinition {
+                    provider: ProviderDefinition {
+                        name: "openai".to_string(),
+                        base_url,
+                        headers: HashMap::from([(
+                            "authorization".to_string(),
+                            "Bearer provider-token".to_string(),
+                        )]),
+                        auth_mode: AuthMode::ApiKey,
+                        cloaking: false,
+                        browser_backend: None,
+                    },
+                    alternate_credentials: Vec::new(),
+                    dynamic_credential_source: None,
+                }],
+                vec![ModelMapping {
+                    source_pattern: "gpt".to_string(),
+                    provider: "openai".to_string(),
+                    model: "gpt-4o".to_string(),
+                }],
+                "openai".to_string(),
+                false,
+            )
+            .await
+            .unwrap();
+        (proxy, session_api_key)
+    }
+
+    fn chat_request(session_api_key: &str, headers: &[(&str, String)]) -> ProxyRequest {
+        let mut map = HashMap::from([(
+            "authorization".to_string(),
+            format!("Bearer {session_api_key}"),
+        )]);
+        for (name, value) in headers {
+            map.insert(name.to_string(), value.clone());
+        }
+        ProxyRequest {
+            client_format: ApiFormat::OpenAI,
+            mode: ProxyMode::Live,
+            payload: serde_json::json!({
+                "model": "gpt-4o",
+                "messages": [{"role": "user", "content": "hello"}]
+            }),
+            headers: map,
+            request_id: "otel-trace-test".to_string(),
+            streaming: false,
+        }
+    }
+
+    fn find<'a>(
+        spans: &'a [ah_otel::proto::tonic::trace::v1::Span],
+        name: &str,
+    ) -> &'a ah_otel::proto::tonic::trace::v1::Span {
+        spans
+            .iter()
+            .find(|span| span.name == name)
+            .unwrap_or_else(|| panic!("no span named {name}"))
+    }
+
+    #[tokio::test]
+    async fn test_w3c_traceparent_propagates_across_server_recorder_and_proxy_without_leaking_upstream()
+     {
+        let mut log = TestLog::new("w3c-traceparent-propagation");
+        let receiver = OtlpHttpReceiver::start().await;
+        let pipeline = ExportPipeline::start(ExporterSettings {
+            protocol: ah_config_types::telemetry::OtelProtocol::OtlpHttp,
+            endpoint: receiver.endpoint().to_string(),
+            headers: Vec::new(),
+            service_name: "agent-harbor".into(),
+            environment: None,
+            max_queue_size: 64,
+            max_export_batch_size: 64,
+            scheduled_delay: std::time::Duration::from_millis(50),
+            export_timeout: std::time::Duration::from_secs(5),
+        })
+        .unwrap();
+        let emitter = TelemetryEmitter::new(
+            Arc::clone(&pipeline),
+            crate::secret_shielding::telemetry_shield(None),
+            ContentPolicy::default(),
+        );
+
+        // Hop 1 — task executor: the campaign root and the session span, and
+        // the `AH_TRACEPARENT` it exports to the recorder.
+        let ids = ah_otel::SessionTraceIds::derive("root-session-0001", "child-session-0002");
+        let executor_env = ids.session.env_pairs();
+        log.record("executor env", &executor_env);
+        emitter.emit(SpanRecord::with_context(
+            "ah.campaign",
+            SpanKind::Internal,
+            ids.campaign.clone(),
+            None,
+        ));
+        emitter.emit(SpanRecord::with_context(
+            "ah.session",
+            SpanKind::Internal,
+            ids.session.clone(),
+            Some(ids.campaign.span_id),
+        ));
+
+        // Hop 2 — recorder: parse the inherited value, re-export it to the
+        // proxy, and derive the turn whose `ah-traceparent` the proxy sees.
+        let traceparent = &executor_env.iter().find(|(k, _)| k == "AH_TRACEPARENT").unwrap().1;
+        let recorder = SessionTrace::from_traceparent(traceparent, None).unwrap();
+        let turn = recorder.turn(1);
+        emitter.emit(SpanRecord::with_context(
+            "ah.turn",
+            SpanKind::Internal,
+            turn.clone(),
+            Some(recorder.session_context().span_id),
+        ));
+        let proxy_env = recorder.child_env();
+        let proxy_session =
+            context_from_env(&proxy_env).expect("recorder re-exports AH_TRACEPARENT");
+
+        // Hop 3 — proxy: the real request path, with the turn's internal
+        // header, an agent-native `traceparent`/`tracestate`, and an ordinary
+        // agent header that must still be forwarded (the positive control).
+        let (upstream, seen_headers) = spawn_header_recording_upstream().await;
+        let (mut proxy, key) = proxy_for(upstream).await;
+        proxy.set_telemetry(Arc::new(crate::otel::ProxyTelemetry::new(
+            emitter.clone(),
+            Some(proxy_session),
+        )));
+        let (header_name, header_value) = SessionTrace::turn_header(&turn);
+        let agent_trace = "00-11111111111111111111111111111111-2222222222222222-01".to_string();
+        let response = proxy
+            .proxy_request(chat_request(
+                &key,
+                &[
+                    (header_name, header_value.clone()),
+                    ("ah-tracestate", "ah=internal".to_string()),
+                    ("traceparent", agent_trace.clone()),
+                    ("tracestate", "agent=1".to_string()),
+                    ("x-agent-probe", "forwarded".to_string()),
+                ],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        // Without the internal header the LLM span parents under the session.
+        proxy.proxy_request(chat_request(&key, &[])).await.unwrap();
+        assert!(pipeline.flush(std::time::Duration::from_secs(10)).await);
+
+        // Negative control: the raw headers the provider received.
+        let seen = seen_headers.lock().unwrap().clone();
+        log.record("upstream headers", &seen);
+        assert_eq!(seen.len(), 2);
+        let first = &seen[0];
+        assert_eq!(
+            first.get("x-agent-probe").and_then(|v| v.to_str().ok()),
+            Some("forwarded"),
+            "agent headers are forwarded at all (else the absence below proves nothing)"
+        );
+        for header in [
+            "ah-traceparent",
+            "ah-tracestate",
+            "traceparent",
+            "tracestate",
+        ] {
+            assert!(
+                first.get(header).is_none(),
+                "{header} leaked upstream: {first:?}"
+            );
+        }
+        let rendered = format!("{seen:?}");
+        assert!(
+            !rendered.contains(&ids.session.trace_id.to_string()),
+            "trace id leaked upstream"
+        );
+
+        // Vacuity guard: one tree, one trace id, parent linkage at every hop.
+        let spans = receiver.spans();
+        log.record("exported spans", &spans);
+        let campaign = find(&spans, "ah.campaign");
+        let session = find(&spans, "ah.session");
+        let turn_span = find(&spans, "ah.turn");
+        let llm: Vec<_> = spans
+            .iter()
+            .filter(|span| span_string_attribute(span, "gen_ai.operation.name") == Some("chat"))
+            .collect();
+        assert_eq!(llm.len(), 2, "one gen_ai.chat span per request");
+        let trace_id = ids.campaign.trace_id.to_bytes().to_vec();
+        for span in [campaign, session, turn_span, llm[0], llm[1]] {
+            assert_eq!(
+                span.trace_id, trace_id,
+                "span {} is in another trace",
+                span.name
+            );
+        }
+        assert!(campaign.parent_span_id.is_empty());
+        assert_eq!(session.parent_span_id, campaign.span_id);
+        assert_eq!(turn_span.parent_span_id, session.span_id);
+        assert_eq!(llm[0].parent_span_id, turn_span.span_id);
+        assert_eq!(llm[1].parent_span_id, session.span_id);
+        assert_eq!(llm[0].name, "chat gpt-4o");
+        assert_eq!(
+            span_string_attribute(llm[0], "gen_ai.request.model"),
+            Some("gpt-4o")
+        );
+        assert_eq!(
+            llm[0].kind,
+            ah_otel::proto::tonic::trace::v1::span::SpanKind::Client as i32
+        );
+        // The agent's own trace never became a parent.
+        assert!(
+            spans
+                .iter()
+                .all(|s| s.trace_id != hex::decode("11111111111111111111111111111111").unwrap())
+        );
+    }
+
+    /// The proxy's half of `TraceContext::from_env`, over the environment the
+    /// recorder hands its child.
+    fn context_from_env(env: &[(String, String)]) -> Option<ah_otel::TraceContext> {
+        ah_otel::TraceContext::from_env_lookup(|name| {
+            env.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+        })?
+        .ok()
     }
 }

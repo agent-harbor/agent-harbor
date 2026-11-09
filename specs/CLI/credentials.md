@@ -877,7 +877,14 @@ OUTPUT
   "Thu 15:00", "Oct 31, 09:30"), with no share (milestone AL51), and still
   counts as 0 % for AVAILABLE and the order; the single-account view prints
   "reset 14:05 — not observed since". `--json` serves the window unchanged
-  (`used_percent` 0, `status` `unknown`). OTHER is any
+  (`used_percent` 0, `status` `unknown`). ☐ Planned (AL54): on a terminal with
+  `NO_COLOR` unset or empty, each share in 5H, WEEKLY and OTHER is coloured by
+  severity (green below 75 %, amber from 75 %, red from 90 % and when limited);
+  off a terminal or under `NO_COLOR` the bytes are unchanged. The table draws no
+  bar. ☐ Planned (AL55): dead accounts (retired, or a login expired or signed
+  out for 7 days) are left out of the table with a one-line counting footer,
+  `--dead` and `--all` list them, and `--json` still carries every account
+  (Account-Limits-Dashboard.md § Dead accounts). OTHER is any
   other window ("opus 88% ↺3d4h", "2 windows ≤35%") or a credits balance
   ("credits 50.00", "credits 12.50 usd", "credits unlimited"; a balance,
   never a percentage). A window the account does not have prints "-".
@@ -1036,9 +1043,13 @@ OUTPUT
   of the proxy (decision Q95) also carries health: the record as the proxy
   stored it ({account_id, state, first_failure_at_ms, last_failure_at_ms,
   failures, failure_class, window_ms, min_failures, unhealthy_at_ms?,
-  cause? (persisted | second_channel_confirmed), second_channel? {outcome,
-  at_ms, method, detail?}, recovered? {cause, at_ms}}) with state as of now
-  and why, the human view's explanation. It is added by the command from
+  cause? (persisted | second_channel_confirmed | organization_refused),
+  second_channel? {outcome,
+  at_ms, method, detail?}, recovered? {cause (success | verified | recheck),
+  at_ms}, rechecks?, last_recheck_at_ms?, last_recheck_outcome? (refused |
+  restored | inconclusive), last_recheck_detail?}) with state as of now
+  and why, the human view's explanation, plus note and note_at_ms when the
+  operator noted the account (ah credentials note; RLP-AREQ7). It is added by the command from
   this host's store, not served by the daemon; --watch --json does not
   carry it yet.
 
@@ -1066,6 +1077,27 @@ EXAMPLES
   ah credentials status --refresh --provider anthropic
   ah credentials status claude:work-a --history weekly --since 7d
   ah credentials status claude:work-a --history 5h --since 2026-10-24T00:00:00Z --json
+```
+
+### ah credentials note
+
+```text
+ah credentials note <ACCOUNT> <TEXT>
+ah credentials note <ACCOUNT> --clear
+
+Store a short free-text note on an account of this host's registry, with
+the time it was written: typically why the provider refuses the account and
+who resolves it ("unpaid invoice; owner pays by Nov 10"). One note per
+account; a new one replaces the old. At most 500 characters; it must not
+hold a secret (it is shown on every surface that shows the account).
+ah credentials status shows it under the account's health block, --json as
+note and note_at_ms. Never a metric label. Design:
+Remote-LLM-Proxy-Account-Selection.md § Tracking a refusal to its
+resolution (RLP-AREQ7).
+
+EXAMPLES
+  ah credentials note claude:work-b "unpaid invoice, subscription paused; owner to pay"
+  ah credentials note claude:work-b --clear
 ```
 
 ### ah credentials refresh-usage
@@ -1113,6 +1145,11 @@ ah credentials delete <ACCOUNT> [--force] [--json]
 DESCRIPTION
   Remove an account or vault credential and delete both plaintext and encrypted files.
   Errors on unknown accounts. `delete` is an alias of `remove`.
+
+  `remove` acts on this device's registry only. An account the hub's fleet view lists
+  because a device that is gone still names it cannot be removed here. ☐ Pending (AL55-hub,
+  blocked until the operator assigns its owner): `ah account-limits forget <ACCOUNT>` would
+  hide it from the hub's listing, reversibly ([account-limits.md](account-limits.md)).
 
   When `ah credentials email-forwarding setup` recorded a login mailbox for the account, the
   mailbox is revoked on its recorded server first. If that revoke fails, the account is kept and
@@ -1602,6 +1639,10 @@ DESCRIPTION
   long-lived token mint is refused before anything runs without --consent-url. The intent is removed only when every
   requested credential was established; on failure the command exits non-zero and keeps
   the factors still missing for a retry. Never prints a seed, key or code.
+
+  AH_MINT_BROWSER_ARGS (env) adds shell-quoted flags to the enrollment browser and to the
+  setup-token mint's browser (for example --no-sandbox in a container); a diagnostic and test
+  knob.
 
   Progress is recorded for the WebUI (`GET /api/v1/login-requests/{id}/enrollment`, factor kinds and
   states only), so the Credentials page shows each credential become "Set up" as this runs.

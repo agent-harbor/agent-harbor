@@ -105,10 +105,15 @@ Authorization: ApiKey <key>
 
 `ah executors mint-token --server <name> [--executor-id <id>] [--ttl <dur>]`
 prints a bootstrap token (wrapping `POST /api/v1/executors/bootstrap-token`).
-`ah enroll install --remote-server <url> --bootstrap-token <T> [--fleet-url <url>]`
-is documented in CLI/server.md and Executor-Enrollment §2.3. The NixOS
+The unattended `ah login --server <url> --bootstrap-token <T> [--fleet-url <url>]`
+is documented in [CLI/login.md](CLI/login.md#unattended-enrollment-and-enrollment-management)
+and Executor-Enrollment §2.3. The NixOS
 enrollment-daemon module accepts the token from a file so that headless hosts
-enroll declaratively.
+enroll declaratively. Because a token expires within 15 minutes, a host whose
+secrets arrive with a later deployment instead holds a long-lived, revocable API
+key (`enrollments.<name>.apiKeyFile`): while it is not enrolled, each start runs
+`ah login --server … --api-key-file … --unless-enrolled`, which mints a fresh token
+and redeems it; once enrolled, no further mint is made.
 
 ### 3.3 Durable OSS hub identity
 
@@ -183,9 +188,10 @@ and listener binding, and an API key read from a file.
   `maxSessionLifetime`: the session-instance deadline of
   [Executor-Enrollment.md §3.1.1](Executor-Enrollment.md#311-identity-domains),
   `AH_MAX_SESSION_LIFETIME_SECS`, 24 hours by default, at most 366 days) and
-  `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`,
-  which runs `ah enroll install --bootstrap-token-file … --unless-enrolled`
-  before the daemon starts (§3.2).
+  `services.agent-harbor.enrollment-daemon.enrollments.<name>.bootstrapTokenFile`
+  or `.apiKeyFile` (exactly one), which runs
+  `ah login --server … --bootstrap-token-file … --unless-enrolled` (or
+  `--api-key-file …`, minting the token first) before the daemon starts (§3.2).
 
 ### 3.3.1 HTTPS for the hub
 
@@ -341,7 +347,9 @@ the entry's session or API key, including the attach WebSocket.
   is an OSS session when its refresh token carries `token_use = oss_refresh`
   (an OSS server answers the hosted endpoint with `401`, so the response alone
   cannot tell), and otherwise tries the platform endpoint and falls back to the
-  grant when the server does not serve it. The new pair replaces the old one in one atomic write, under
+  grant when the server does not serve it. Every grant returns a pair distinct from every earlier one,
+  even two grants for one subject in one second (each OSS token carries `iat` and a per-grant `jti`,
+  RFC 7519 §4.1.6–4.1.7), so a renewal is observable. The new pair replaces the old one in one atomic write, under
   the session store's lock and after re-reading the store, so concurrent
   commands neither lose each other's sessions nor spend one refresh token
   twice. A refused refresh fails the command with

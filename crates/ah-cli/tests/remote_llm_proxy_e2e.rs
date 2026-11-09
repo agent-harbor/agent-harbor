@@ -1001,7 +1001,7 @@ struct LiveCounted {
 }
 
 /// `text` without its ANSI escape sequences (a plaintext log may carry
-/// them).
+/// them; `ah`'s log file is coloured).
 fn strip_ansi(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -2682,6 +2682,65 @@ async fn e2e_remote_proxy_account_resolved_on_proxy_host() {
         affinity.associated_account.as_deref() == Some(PERSISTED_ACCOUNT)
             && affinity.account_lineage.len() == 1,
         format!("the persisted binding was not re-bound from the device's registry: {affinity:?}"),
+    );
+
+    // ---- the device's log names the account each launch got ----
+    // Spec § Affinity, the operator's log: one line per launch, when its
+    // capture session is opened, joining the AH session id to the capture
+    // session and the account the proxy host chose, with why. The launch
+    // runs in the `ah` process, which logs to `agent-harbor.log`.
+    let device_log: String = files_under(&[&device.home])
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("agent-harbor") && name.contains(".log"))
+        })
+        .map(|path| strip_ansi(&std::fs::read_to_string(path).unwrap_or_default()))
+        .collect();
+    let issued: Vec<Value> = files_under(&[&proxy.state_dir.join("capture-sessions")])
+        .into_iter()
+        .filter(|path| path.file_name().is_some_and(|name| name == "session.json"))
+        .filter_map(|path| serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok())
+        .collect();
+    log.check(
+        issued.len() == 3,
+        format!("three launches opened capture sessions: {issued:?}"),
+    );
+    for record in &issued {
+        let id = record["capture_session_id"].as_str().unwrap_or("<missing>");
+        // The account and reason as issued: `session.json` follows a later
+        // switch, the session's `account_selected` event does not.
+        let selected: Value = std::fs::read_to_string(
+            proxy.state_dir.join("capture-sessions").join(id).join("events.jsonl"),
+        )
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| event["event"] == "account_selected")
+        .unwrap_or(Value::Null);
+        let field =
+            |name: &str, value: &Value| format!("{name}={}", value.as_str().unwrap_or("<missing>"));
+        let fields = [
+            field("ah_session_id", &record["ah_session_id"]),
+            format!("capture_session_id={id}"),
+            "agent=claude".to_string(),
+            field("account", &selected["account"]),
+            field("selection_reason", &selected["reason"]),
+        ];
+        let lines = device_log
+            .lines()
+            .filter(|line| line.contains("the remote LLM proxy bound the launch to an account"))
+            .filter(|line| fields.iter().all(|field| line.split(' ').any(|word| word == field)))
+            .count();
+        log.check(
+            lines == 1,
+            format!("the device's log has one launch line with {fields:?}"),
+        );
+    }
+    log.check(
+        !device_log.contains(HOST_CLAUDE_KEY) && !device_log.contains(HOST_TEAM_KEY),
+        "the device's log carries no account key",
     );
 
     // ---- nothing of the device's account reached the agent or the relay ----

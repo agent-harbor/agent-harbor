@@ -42,6 +42,10 @@ pub const ACTIVATION_STORE_ENV: &str = "AH_ACTIVATION_STORE";
 /// activation handed over (`ah server activate-installed-version`).
 pub const PID_FILE_METADATA_KEY: &str = "daemon_pid_file";
 
+/// The current pointer's metadata key naming the version id of the build it
+/// points to (`ah server activate-installed-version`).
+pub const VERSION_METADATA_KEY: &str = "version_id";
+
 /// The runtime root of the host's current Agent Harbor build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CurrentBuild {
@@ -51,6 +55,9 @@ pub struct CurrentBuild {
     /// The PID file of the daemon the store was activated for, when the
     /// activation recorded one.
     daemon_pid_file: Option<PathBuf>,
+    /// The version id the activation recorded ([`VERSION_METADATA_KEY`]),
+    /// when it recorded one.
+    version: Option<String>,
 }
 
 /// What the environment says about the current build, for one daemon.
@@ -131,10 +138,12 @@ impl CurrentBuild {
                         .map_err(|error| format!("{}: {error}", current_json.display()))?;
                 let daemon_pid_file =
                     current.metadata.get(PID_FILE_METADATA_KEY).map(PathBuf::from);
+                let version = current.metadata.get(VERSION_METADATA_KEY).cloned();
                 return Self::from_root(&current.root)
                     .map(|build| {
                         Some(Self {
                             daemon_pid_file,
+                            version,
                             ..build
                         })
                     })
@@ -168,6 +177,7 @@ impl CurrentBuild {
         root.canonicalize().ok().map(|root| Self {
             root,
             daemon_pid_file: None,
+            version: None,
         })
     }
 
@@ -185,6 +195,19 @@ impl CurrentBuild {
     /// The canonical runtime root.
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The build's version as a person reads it: the version id its
+    /// activation recorded, else the runtime root's name (a Nix store path's
+    /// `<hash>-agent-harbor-<version>`, an activation store's version
+    /// directory).
+    pub fn version(&self) -> String {
+        self.version.clone().unwrap_or_else(|| {
+            self.root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| self.root.display().to_string())
+        })
     }
 
     /// Whether `executable` belongs to this build: its path, or its canonical
@@ -241,8 +264,22 @@ impl CurrentBuild {
         }
         let launcher = self.launcher()?;
         let mut args = spawn_args.to_vec();
-        args[0] = launcher.clone().into_os_string();
+        args[0] = launcher.into_os_string();
+        let env = self.launch_environment(spawn_env)?;
+        Some(DaemonSpawn { args, env })
+    }
 
+    /// The complete environment for running this build's launcher from a
+    /// process of another build: this process's environment, then `spawn_env`,
+    /// with what belongs to the running build replaced (see
+    /// [`Self::daemon_spawn`]). `None` when the build has no launcher. A daemon
+    /// spawn and a viewer upgrade (`ah session attach --resume-viewer`) share
+    /// it, so both start the new build as its own launcher would.
+    pub fn launch_environment(
+        &self,
+        spawn_env: &[(OsString, OsString)],
+    ) -> Option<Vec<(OsString, OsString)>> {
+        let launcher = self.launcher()?;
         let mut env: Vec<(OsString, OsString)> = Vec::new();
         for (key, value) in std::env::vars_os().chain(spawn_env.iter().cloned()) {
             env.retain(|(existing, _)| existing != &key);
@@ -272,7 +309,7 @@ impl CurrentBuild {
         if let Some(path) = path {
             env.push(("PATH".into(), path));
         }
-        Some(DaemonSpawn { args, env })
+        Some(env)
     }
 }
 

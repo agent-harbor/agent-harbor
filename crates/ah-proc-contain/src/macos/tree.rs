@@ -251,6 +251,11 @@ impl ProcessTable {
 /// `sysinfo` reports) if it names a live, non-zombie process. One syscall for
 /// one process; see the module docs.
 fn live_start_time(pid: u32) -> Option<u64> {
+    live_start_and_parent(pid).map(|(start_time, _)| start_time)
+}
+
+/// [`live_start_time`] with the parent PID the kernel reports for `pid`.
+fn live_start_and_parent(pid: u32) -> Option<(u64, u32)> {
     let raw = libc::pid_t::try_from(pid).ok()?;
     // SAFETY: proc_bsdinfo is plain data, and zeroed is a valid value of it.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
@@ -265,7 +270,8 @@ fn live_start_time(pid: u32) -> Option<u64> {
             size,
         )
     };
-    (written == size && info.pbi_status != libc::SZOMB).then_some(info.pbi_start_tvsec)
+    (written == size && info.pbi_status != libc::SZOMB)
+        .then_some((info.pbi_start_tvsec, info.pbi_ppid))
 }
 
 /// The direct children of `pid` (`proc_listchildpids`, libproc.h), which
@@ -313,29 +319,40 @@ pub fn is_current_now(identity: &ProcessIdentity) -> bool {
 pub fn walk_descendants(roots: &[ProcessIdentity]) -> Vec<ProcessIdentity> {
     let mut identities: Vec<ProcessIdentity> = Vec::new();
     let mut seen: HashMap<u32, usize> = HashMap::new();
-    let mut frontier: Vec<(u32, usize)> = Vec::new();
+    let mut frontier: Vec<(u32, u64, usize)> = Vec::new();
 
     for root in roots {
         if !is_current_now(root) || seen.contains_key(&root.pid) {
             continue;
         }
         seen.insert(root.pid, root.depth);
-        frontier.push((root.pid, root.depth));
+        frontier.push((root.pid, root.start_time, root.depth));
         identities.push(root.clone());
     }
 
-    while let Some((pid, depth)) = frontier.pop() {
-        for child in child_pids(pid) {
+    while let Some((pid, start_time, depth)) = frontier.pop() {
+        let children = child_pids(pid);
+        // A parent that died and whose PID was reused while it was listed
+        // would hand us a stranger's children.
+        if live_start_time(pid) != Some(start_time) {
+            continue;
+        }
+        for child in children {
             // The same guards as the table walk: PID 0 and 1 are never
             // members, and a revisited PID would loop a racing kernel's view.
             if !is_signallable_pid(child) || seen.contains_key(&child) {
                 continue;
             }
-            let Some(start_time) = live_start_time(child) else {
+            // A child whose PID was reused since it was listed is no longer
+            // this parent's.
+            let Some((start_time, parent)) = live_start_and_parent(child) else {
                 continue;
             };
+            if parent != pid {
+                continue;
+            }
             seen.insert(child, depth + 1);
-            frontier.push((child, depth + 1));
+            frontier.push((child, start_time, depth + 1));
             identities.push(ProcessIdentity {
                 pid: child,
                 start_time,

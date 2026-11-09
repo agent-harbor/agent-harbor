@@ -28,6 +28,7 @@
 pub mod api_key;
 pub mod browser_flow;
 pub mod device_flow;
+pub mod enrollment;
 pub mod pkce;
 pub mod renewal;
 pub mod session;
@@ -57,7 +58,40 @@ pub enum UnlockMethod {
 }
 
 #[derive(Debug, Clone, Args)]
+// Login-First-Onboarding M6: `ah login <SUBCOMMAND>` manages enrollments, and
+// a plain `ah login [flags]` keeps signing in. A subcommand takes no sign-in or
+// unattended flag (`enrollment::validate_subcommand`), so the two forms cannot
+// be mixed by accident. That is checked after parsing rather than with clap's
+// `args_conflicts_with_subcommands`, which would also refuse the location
+// flags (`--state-dir`, `--control-socket`) before the subcommand.
 pub struct LoginArgs {
+    // Manage this machine's enrollments instead of signing in
+    // (CLI/login.md § Unattended enrollment and enrollment management).
+    #[command(subcommand)]
+    pub command: Option<enrollment::LoginCommands>,
+
+    // Where the enrollment registry and the enrollment-agent's control
+    // socket live (the unattended form and the subcommands).
+    #[command(flatten)]
+    pub location: enrollment::EnrollmentLocationArgs,
+
+    // The unattended form: enroll this host for the hub as an operator
+    // enrollment, with no interactive sign-in.
+    #[command(flatten)]
+    pub operator: crate::enroll::OperatorEnrollmentArgs,
+
+    /// Name of the operator enrollment the unattended form writes. Defaults
+    /// to the hub's host, the name of the automatic enrollment signing in
+    /// makes, so a bootstrap token for a hub this machine is signed in to
+    /// promotes that enrollment.
+    #[arg(long = "enrollment", value_name = "NAME")]
+    pub enrollment: Option<String>,
+
+    /// Mark the unattended form's enrollment as the default for local
+    /// sessions.
+    #[arg(long = "default")]
+    pub default_enrollment: bool,
+
     /// Platform server, as a NAME from config or a raw http(s) URL. Resolved
     /// through the standard remote-server precedence (flag → config →
     /// `AH_REMOTE_SERVER`/`AH_REST_BASE_URL`).
@@ -97,7 +131,17 @@ pub struct LoginArgs {
     /// file for a session (Self-Hosted-Fleet §3.1). Use with `--server <URL>`
     /// when no `[servers.<name>]` catalog entry exists yet; the CLI then offers
     /// to add one. Ignored when the resolved server already carries an API key.
-    #[arg(long = "api-key-file", value_name = "PATH")]
+    ///
+    /// In the unattended form (with `--unless-enrolled`, `--fleet-url`,
+    /// `--enrollment`, an identity option, …) the key instead mints a
+    /// bootstrap token for this host at `--server` and installs an operator
+    /// enrollment with it (Self-Hosted-Fleet §3.2). Not combinable with
+    /// `--bootstrap-token[-file]`.
+    #[arg(
+        long = "api-key-file",
+        value_name = "PATH",
+        conflicts_with_all = ["bootstrap_token", "bootstrap_token_file"]
+    )]
     pub api_key_file: Option<PathBuf>,
 
     /// Emit machine-readable JSON instead of human text.
@@ -236,6 +280,17 @@ fn device_name_hint() -> String {
 
 impl LoginArgs {
     pub async fn run(self, config: &ConfigResult) -> Result<()> {
+        // Login-First-Onboarding M6: the enrollment subcommands, and the
+        // unattended form that writes an operator enrollment and signs nobody
+        // in. Neither reaches the sign-in below.
+        if let Some(command) = self.command.clone() {
+            enrollment::validate_subcommand(&self)?;
+            return enrollment::run_command(command, &self.location, self.json, config).await;
+        }
+        if enrollment::is_unattended(&self) {
+            return enrollment::run_unattended(&self, config).await;
+        }
+
         let target =
             resolve_login_target(self.server.as_deref(), self.api_key_file.as_deref(), config)?;
         let server = target.url.clone();
@@ -282,7 +337,7 @@ impl LoginArgs {
                 print_line(&format!("Logged in to {server}."));
                 if fleet_summary.is_some() {
                     print_line(
-                        "This computer is joining your fleet; run `ah enroll status` to check.",
+                        "This computer is joining your fleet; run `ah login status` to check.",
                     );
                 }
                 // "Offer to add one" when logging in by URL with no catalog entry.
@@ -353,7 +408,7 @@ impl LoginArgs {
             }
             print_line(&format!("Logged in to {server}."));
             if fleet_summary.is_some() {
-                print_line("This computer is joining your fleet; run `ah enroll status` to check.");
+                print_line("This computer is joining your fleet; run `ah login status` to check.");
             }
             if synced {
                 print_line(

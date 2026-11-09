@@ -1,7 +1,7 @@
 ---
 title: LLM Request Capture Design Rationale
 status: Draft
-last_updated: 2026-10-20
+last_updated: 2026-11-07
 ---
 
 # LLM Request Capture Design Rationale
@@ -356,6 +356,157 @@ launches and the recording reports the degraded profile. The installed
 shim in `lib/`, next to `ah`, so the default also works outside a development
 tree.
 
+#### The wrapper's own log
+
+The wrapper shares the agent's terminal: with `--inherit-child-stdio` its
+stdin, stdout and stderr are the ones it hands the agent, in a recorded launch
+the recorder's PTY on which the agent's TUI is drawn. So its log never goes to
+them. `raw-tls-mitm-launch --inherit-child-stdio`, local or device relay
+(`--remote-proxy`), logs to the file `--log-file` / `--log-dir` name, else to
+the file named by `AH_LOG_FILE` (`ah agent start`
+passes the file it logs to itself) and, when that is unset, to the standard
+`llm-api-proxy.log` beside Agent Harbor's own log, through the same bounded,
+owner-only, credential-redacting writer as `ah`
+(`ah_logging::init_to_file_with_filter`). This covers every in-process
+component of the wrapper (the MITM, the notification socket, the device
+relay, the limit recorder), at the wrapper's own filter
+`info,llm_api_proxy=debug` (or `--log-level`, below). The file ignores an
+inherited `RUST_LOG`: under a recorder that is `error`, the quiet default the recorder gives its child for
+the terminal (`ah_recorder::pty::apply_recorded_child_logging_defaults`), not a
+choice for the file. The file's filter is set instead by `AH_LLM_API_PROXY_LOG`,
+which the wrapper inherits like any variable of its caller's: an `EnvFilter`
+directive string in `RUST_LOG`'s syntax that replaces the default. It is a
+diagnostic knob and works in both directions: it may raise the level
+(`trace`, `info,llm_api_proxy=trace`) or lower it (`warn`, `error`, `off`).
+An empty value is the same as none. A value that does not parse leaves the
+default in force: the log file's first records include a warning naming the
+variable, the value and the parse error, and the wrapper says the same in one
+line on stderr when it sets up its log, before the agent starts (as for a log
+file that cannot be opened, below). The stderr line is scrubbed of secrets
+exactly as the record is (`redact_secret_tokens`), so neither echoes a
+credential pasted into the variable. The value is scrubbed before it is
+quoted, so a key after a newline, which the quoting shows as `\n`, is
+caught as well. Whatever the filter, the
+credential-bearing targets stay
+capped. A launch that logs to its stdout or stderr still follows `RUST_LOG`
+and ignores `AH_LLM_API_PROXY_LOG`. An explicit `--log-level` wins over
+either variable (below).
+
+Every `llm-api-proxy` command also takes the logging flags of the CLI policy
+([Logging-Guidelines.md § Command-Line Interface Policy](Logging-Guidelines.md#command-line-interface-policy)):
+`--log-file`, `--log-dir`, `--log-level` and `--log-format`, before or after
+the subcommand (`ah_logging::CliLoggingArgs`, global to the subcommands).
+Where a command logs is decided in this order
+(`LogDestination::resolve` in `crates/llm-api-proxy/src/main.rs`):
+
+1. `--log-file` / `--log-dir`, for every command: the file they name
+   (`--log-dir` alone names `llm-api-proxy.log` in it). An explicit flag wins
+   over `AH_LOG_FILE`. An empty value names nothing.
+2. `AH_LOG_FILE`, only for a command `ah` starts. `ah` starts only
+   `raw-tls-mitm-launch --inherit-child-stdio`: the request-capture wrapper
+   of a local launch, the same in collection mode, and the device relay of a
+   remote-proxy launch; `ah agent start` sets `AH_LOG_FILE` on it to its own
+   log file. An agent's shell inside an `ah` session inherits `ah`'s
+   `AH_LOG_FILE`, so `proxy`, `serve-remote`, `raw-tls-mitm`,
+   `credential-broker-serve`, `account-cache-simulator`, `test-server` and a
+   launch without `--inherit-child-stdio` ignore it: run there by hand, they
+   do not log into `ah`'s file. A terminal-sharing launch run by hand in such
+   a shell cannot be told apart from `ah`'s, and logs into `AH_LOG_FILE` too.
+3. A launch sharing the agent's terminal (`--inherit-child-stdio`) never logs
+   to it: without either of the above it logs to the standard
+   `llm-api-proxy.log`.
+4. Otherwise the operator's terminal: stdout, except the device relay without
+   inherited stdio, which keeps stderr.
+
+The filter is, for every destination: `--log-level <LEVEL>` when given, which
+sets that level for every target and wins over the variables, as the CLI
+policy has it ([Logging-Guidelines.md § Environment Variable Integration](Logging-Guidelines.md#environment-variable-integration)):
+both are inherited, and an agent's shell in a recorded session carries the
+recorder's `RUST_LOG=error`, which must not silently overrule a flag typed
+there; else the destination's variable when set and it parses
+(`AH_LLM_API_PROXY_LOG` for a file, `RUST_LOG` for stdout or stderr); else the
+default `info,llm_api_proxy=debug`. The credential-bearing targets
+stay capped whatever the filter. `--log-format json` writes JSON records to
+the file or the terminal; plaintext is the default. A file log keeps the
+`fmt` layer's ANSI colour codes, as `ah`'s file logs do.
+
+While the agent runs, nothing of the wrapper's reaches stderr either. It
+reserves its stderr from the agent's start to its exit
+(`ah_logging::reserve_stderr`): ah-logging's own notices (an omitted oversized
+record, a failed write, dropped records) wait for the agent's exit, and a
+panic is recorded in the log file by the panic hook `ah` uses
+(`ah_logging::install_panic_hook`, `record_panic`), with a one-line notice
+naming the log file in place of the standard library's message, also kept
+until the agent exits. A release build aborts on a panic, which on Linux ends
+the agent too: the hook then writes the kept notices and its own at once.
+A stop ends the reservation differently. When the wrapper exits because of a
+`SIGTERM`, `SIGINT` or `SIGHUP` it received while the agent ran, the session's
+terminal is being shut down (a session stop, a closed terminal) or
+interrupted, so the kept notices go to the log file, not to stderr, before the
+wrapper exits (`llm_api_proxy::terminal_reservation`,
+`ah_logging::StderrReservation::end_into_log_file`). A `SIGTERM` or `SIGHUP`
+it received is always a stop, even when the agent traps or survives it and
+exits on its own: a session stop, a supervisor or a closed terminal sent it,
+and the terminal is going away. A `SIGINT` the wrapper outlives is not one:
+when the agent survives it (an interactive agent reads Ctrl-C as "interrupt
+the turn") and later exits normally, the kept notices go to stderr after the
+agent's exit, as without a signal.
+On Linux the local launch and the device relay pass the stop on to the agent
+and outlive it (see above), then exit with the agent's code; the relay runs
+its clean-up after the agent's exit (the final traffic report, the
+refused-tunnel summary) after a stop too. The wrapper exits because of the
+stop when it received a `SIGTERM` or `SIGHUP` while the agent ran
+(`forward_signals::termination_signals_received_while_forwarding`), however
+the agent ended, whether or not a `SIGINT` came before it. This covers an
+agent killed by `SIGKILL` (exit 137) after a `SIGTERM`, as a supervisor
+escalates. After only a `SIGINT`, it exits because of the stop when the agent
+ended on a stop too, so that the wrapper exits with `128 + N` for `SIGHUP`,
+`SIGINT` or `SIGTERM` (the agent killed by one, or exiting with the code a
+shell reports for that); 137 is then an exit like any other, as is every
+code with no stop received. Only then does the reservation end into the
+log file. Every launch on other Unix platforms, local or relay (issue
+`2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent`),
+does not pass stops on, so the signal ends the wrapper at once: there it always
+exits because of the stop. While the agent runs, such a wrapper handles the
+three signals (`KeptNoticesOnStop`): it writes the kept
+notices to the log file (`ah_logging::write_kept_notices_to_log_file`), then
+restores the signal's default action and raises it again, so it ends as it
+did before. Writing them may hold the stop back by up to about 4 s before the
+signal is raised again: up to 2 s for the records still queued for the log
+writer, then up to 2 s for the notices themselves. The handler only wakes a watcher thread, which does the writing;
+a signal it caught is acted on even if the agent exits meanwhile. A signal the wrapper inherited ignored (`nohup`) stays ignored.
+Kept notices without a log file (it could not be opened) go to stderr, as at
+the agent's exit.
+Before the agent starts and after it exits the wrapper
+may write to stderr: a log file that cannot be opened is said in one line
+before the agent starts (the launch then keeps no log; it never falls back
+to the terminal), and so is an `AH_LLM_API_PROXY_LOG` that does not parse,
+in a line of its own after that one when both hold;
+the device CA refusal (decision Q108) comes before the agent too, and the
+relay's refused-tunnel summary
+([Remote-mode launch](#remote-mode-launch-device-relay), decision Q104) after it.
+Without `--inherit-child-stdio` the agent's output goes to the launch
+directory, and the wrapper keeps logging to its own stdout (stderr for the
+relay), which is its caller's; the `[llm-api-proxy]` status lines a launch
+prints are suppressed with `--inherit-child-stdio`.
+(`a_launch_sharing_the_agents_terminal_logs_to_a_file`,
+`the_file_log_filter_ignores_an_inherited_rust_log` and
+`the_file_log_filter_follows_ah_llm_api_proxy_log` and
+`an_invalid_ah_llm_api_proxy_log_is_said_on_stderr_before_the_agent_starts`
+in `llm-api-proxy`, and
+the tests of `llm_api_proxy::terminal_reservation`;
+`ah-logging/tests/stderr_reservation.rs`;
+`capture_wrapper_logs_and_panics_reach_the_log_file_not_the_agents_terminal`
+in `ah-cli/tests/recorder_terminal_input_e2e.rs`, which makes the wrapper
+panic through the test hook `AH_LLM_API_PROXY_TEST_PANIC_TRIGGER`.)
+
+That hook is compiled only into a build with debug assertions (development
+and test builds, `#[cfg(debug_assertions)]` on `spawn_test_panic_trigger` in
+`llm-api-proxy`'s `main.rs`): a release build, the one that ships, contains
+neither the hook nor its variable's name, so the e2e test above needs a
+debug `llm-api-proxy`. The same holds for the AgentHarborFS daemon's
+`AGENTHARBORFS_DAEMON_TEST_PANIC_ON_STAT_PATH` (`stat_test_hook`).
+
 ## Process-Scoped Trust Injection
 
 Agent Harbor should prefer per-process trust configuration over global trust
@@ -613,6 +764,13 @@ the explicit proxy path:
 
 Capturing plaintext files alone is not sufficient. The recorder and AHR fusion
 layer operate on semantic notifications, not only on decoded HTTP artifacts.
+
+Clients connect to the notification socket and go away at will, the recorder
+among them. A write that finds its client gone (`EPIPE`, a reset or aborted
+connection, a socket no longer connected, an end of stream) ends that
+client's delivery and is logged at `debug`, never as an error of the proxy's;
+any other failure of a client's delivery is an error
+(`notification_socket::is_client_disconnect`).
 
 The request-capture layer is responsible for provider-specific parsing:
 
@@ -1017,8 +1175,11 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   30, 0 disables the cache, never past the token's expiry); a negative answer
   is never cached. When the server is unreachable or answers anything but an
   introspection result, the request is refused (`503`): there is no fallback.
-  A rejected token closes every capture session issued under it, so a tunnel
-  opened earlier carries nothing more, and the tokens of open connections are
+  A rejected token closes every capture session issued under it that the
+  proxy holds in memory, so a tunnel opened earlier carries nothing more (a
+  session only on disk, not used since the proxy started, is not closed; it
+  is usable again only once the token is accepted again, which binding it
+  needs), and the tokens of open connections are
   verified again every `--token-revalidate-interval` seconds (default 30; 0
   disables), so a revoked token stops even without a new connection.
   Revalidation fails closed as admission does: when the server cannot be
@@ -1075,7 +1236,8 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   - A request under a closed session from its own device and token gets
     `403` `remote_proxy_capture_session_expired` (`502` with that code when
     it arrives inside an already open tunnel). Nothing is sent upstream. The
-    device opens a new session. Any other device still gets
+    device opens a new session: a running relay does so itself and retries
+    the refused tunnel ([LRC-AREQ5](#lrc-areq5)). Any other device still gets
     `remote_proxy_capture_session_rejected`.
   - After a restart, a reloaded session's last use is the later of its
     creation and the last write to its `requests.jsonl`.
@@ -1098,6 +1260,10 @@ llm-api-proxy serve-remote rotate-ca --state-dir DIR --public-name NAME...
   `remote_proxy_host_not_served_by_account` and
   `remote_proxy_no_injection_rule`, as is a session whose repository LLM
   policy admits no proxy-host account (`disjoint-repository-llm-policy`).
+  An unnamed session whose bound account was removed or is not active is
+  first moved to another account, and is refused `remote_proxy_no_account`
+  (naming the account it lost) only when none is left (decision Q118,
+  [Remote-LLM-Proxy-Account-Selection.md § A session whose account leaves the pool](Remote-LLM-Proxy-Account-Selection.md#a-session-whose-account-leaves-the-pool)).
   `remote_proxy_credential_store_unavailable` (the proxy host's store cannot
   be read now) stays `502`, and a provider's verdict on a held or served
   login (`..._needs_login`, `..._reuse_detected`, the Cursor refusals) is
@@ -1473,6 +1639,7 @@ provider traffic goes.
        --remote-proxy https://HOST:PORT --remote-proxy-ca PEM \
        --remote-proxy-ca-sha256 HEX --remote-proxy-credential-fifo PATH \
        [--remote-proxy-dial IP:PORT] \
+       [--remote-proxy-capture-session-request FILE] \
        [--remote-proxy-credential-shim-root DIR \
         --remote-proxy-credential-shim-layout home|goose-path-root|grok-home|claude-secure-storage \
         --remote-proxy-credential-shim-agent AGENT \
@@ -1593,6 +1760,135 @@ remote mode is ruled out and the launch proceeds as before.
 (`{"url", "capture_session_id"}`, never the token) and writes it as
 `session_metadata.llm_proxy`, so the remote proxy's per-session capture log
 can be correlated with the AHR recording.
+
+<a id="lrc-areq5"></a>
+
+#### LRC-AREQ5: A relay whose capture session was closed opens a new one and retries
+
+(Requested by the fleet's main-manager on 2026-11-07 after the incident
+below; not yet approved by a human.) When the remote proxy answers a
+provider `CONNECT` of a running relay `403` with
+`remote_proxy_capture_session_expired` (the session was closed: expired,
+evicted, or closed because the proxy could not revalidate the token it was
+opened with) or `remote_proxy_capture_session_rejected` (the proxy does not
+know the session, for example after its state was lost), the relay opens a
+new capture session itself and repeats that `CONNECT` once under it, before
+it answers the agent. The agent sees an opened tunnel, not
+`ERR_PROXY_TUNNEL`.
+
+- **The request.** The relay sends exactly the capture-session request the
+  closed session was opened with (`ah_session_id`, `agent`, and `account`,
+  `associated_account` and `llm_policy` when the launch had them) to
+  `POST /.well-known/agent-harbor/capture-sessions` with
+  `Proxy-Authorization: Bearer <token>`, over its own TLS connection that
+  trusts only the verified CA. `ah` keeps that request from the moment it
+  opens the session (a recorded launch hands it to the inner launch in
+  `AH_RECORD_LLM_PROXY`, `capture_request`, which is not recorded), so the
+  new session names the same AH session even when no session id was given.
+  `ah` writes it, with the `placeholder` descriptor the proxy answered, to
+  `capture-session-request.json` in the launch's directory
+  (`{"request", "placeholder"}`) and passes it as
+  `--remote-proxy-capture-session-request FILE`; the relay reads it once,
+  before the agent starts, so the agent cannot change what is sent later. It
+  holds no secret. A guest relay gets the same in memory. A relay started
+  without it does not re-register, as before. The proxy's session affinity
+  ([Remote-LLM-Proxy-Account-Selection.md](Remote-LLM-Proxy-Account-Selection.md))
+  binds the new session to the account the AH session last had, or to the
+  account the request names.
+- **The same login.** A new session whose `placeholder` descriptor differs
+  from the first session's (it is bound to another held login, whose
+  placeholder the agent was not given) is not used: the request counts as
+  failed, and the refusal stands.
+- **One session for every tunnel.** Every later `CONNECT`, and the credential
+  shim link, present the new session. A refusal of a session the relay has
+  already replaced is repeated under the replacement without a new request,
+  so a burst of tunnels refused together opens one session. A shim link
+  refused for its session is retried, with its back-off, until the relay
+  has a new one.
+- **Bounds.** At most one new session and one repetition per `CONNECT`.
+  The relay sends its next capture-session request no sooner than 10
+  seconds after its last one, successful or not; after a request that
+  opened no usable session the wait is twice the wait before it (10 s,
+  20 s, 40 s, … at most 5 minutes), and it is 10 seconds again once a
+  tunnel opens under the session the relay presents (decision Q118). The
+  request has 30 seconds in all, and a tunnel waits at most 30 seconds for
+  a request another tunnel is making. A tunnel refused again after its
+  repetition gets the proxy's refusal verbatim.
+- **The cause the agent is told** (decision Q118). When the proxy refuses
+  the request itself (`403` `remote_proxy_no_account` when no account can
+  serve the session, another `403` policy refusal, `401` for a rejected
+  token, a `503` from a verifier it cannot reach), the agent's tunnel is
+  answered with that refusal (its status, its JSON body and its
+  `Retry-After`), and so is every tunnel refused for the closed session
+  before the relay's next request, so the agent learns why no session
+  opens rather than that its old one closed. A request that got no answer,
+  or whose session the relay could not use (another login's placeholder),
+  leaves the tunnel's own refusal, verbatim. Before Q118 the relay passed
+  the closed session's refusal on and asked again every 10 seconds for as
+  long as the agent kept connecting. It never replaces the device token
+  (Q28). A device running more relays than `--capture-sessions-per-device`
+  allows (64 by default) makes each re-registration evict the least
+  recently used session of another relay, which re-registers on its next
+  `CONNECT`; before LRC-AREQ5 that relay stopped working instead.
+- **Recorded.** Each request is one line of `relay-tunnels.jsonl`, written
+  even past the file's 4 MiB soft limit as a refusal is:
+  `{"time", "method": "POST", "target": <the proxy's host:port>, "sent":
+<when the relay sent the request>, "route": "remote_proxy", "outcome":
+"capture_session_reopened" | "capture_session_reopen_failed", "status":
+<the proxy's answer to the request, 0 when there was none>, "code": <the
+refusal that triggered it>,
+"previous_capture_session_id", "capture_session_id", "account",
+"selection_reason", "detail"}`, and a `tracing` event (`info` when it
+  succeeded, `warn` when it did not). `time` is when the answer came back
+  (or the request gave up) and `sent` when the request went out, both UTC
+  RFC 3339 with milliseconds; the wait before the next request counts from
+  `sent`, so the spacing of `sent` is the relay's back-off however long the
+  proxy took to answer. A capture session id is not a
+  credential: the proxy binds each id to the device and the token, so the
+  log may name them, which correlates it with the proxy's own
+  `closed capture session` lines and with its refusal lines, which name the
+  refused session too. A failed request's `detail` ends with the wait
+  before the next one (decision Q118), and a tunnel answered with the
+  request's refusal is a `refused` line with that refusal's status and
+  code.
+- **Traffic sources.** The relay's traffic report reads the proxy's request
+  records of each session in the order the relay presented them. It moves
+  on from a session once the proxy reports it closed and every record is
+  read (or the proxy no longer knows it), sends that session's last batch
+  as final, and declares the next session as a proxy capture source of its
+  own, read from its first record
+  ([LLM-Traffic-Sources.md](LLM-Traffic-Sources.md)). The recording's
+  `session_metadata.llm_proxy` still names the first session.
+- **Out of scope.** A request inside a tunnel that was already open when its
+  session closed is answered `502` `remote_proxy_capture_session_expired` by
+  the proxy inside the agent's TLS session, which the relay cannot see or
+  repeat. The agent's next `CONNECT` is served under a new session.
+
+_Why_: on 2026-11-06 from 23:52 EET the Agent Harbor server that
+macbook-2012's proxy verifies tokens with stalled on its database for up to
+30 s at a time, so introspection timed out (10 s) and, because revalidation
+fails closed and the 30 s positive cache had lapsed, the proxy closed every
+capture session it held in memory for the affected tokens (46 sessions on 5
+devices in five such events by 00:50). The relays of the running sessions
+kept presenting the closed sessions, so every provider `CONNECT` they made
+after that was refused `403` `remote_proxy_capture_session_expired`
+(m4: 14 of its 38 relays, each refused on every provider tunnel), and each
+session sat idle after `ERR_PROXY_TUNNEL` until it was relaunched. The
+relays whose sessions were only on disk at the time (not used since the
+proxy's last start) were not closed, which is why the failure looked
+intermittent across a device's sessions. This section already said that
+the device opens a new session, but no relay did. _Observed_:
+`device_relay_reopens_a_capture_session_the_proxy_closed_mid_session`
+(`crates/llm-api-proxy/tests/device_relay.rs`): the proxy evicts a running
+relay's session, and the agent's next two requests are both served, under
+one new session, with one `capture_session_reopened` line;
+`device_relay_opens_one_new_session_for_tunnels_refused_together`: five
+tunnels refused together are served after one request, and the traffic
+report delivers the first session's records as final and the new
+session's after its declaration;
+`device_relay_passes_the_refusal_on_when_no_new_capture_session_opens`: a
+request the proxy refuses leaves the agent the original `403`, with one
+`capture_session_reopen_failed` line for two refused tunnels.
 
 ## Automated Test Strategy
 

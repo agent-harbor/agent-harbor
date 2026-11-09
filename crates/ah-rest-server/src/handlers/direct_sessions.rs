@@ -17,7 +17,9 @@
 //!   session this server placed or imported itself — is `409`. The row names
 //!   its origin's host and description and lists what that machine withholds
 //!   (working directory, prompt, repository), which reads back empty rather
-//!   than as a placeholder (`runtime_config` below).
+//!   than as a placeholder (`runtime_config` below). Each registration is
+//!   recorded in the session lifecycle feed (`publish_lifecycle`), which
+//!   the rows written here would otherwise bypass.
 //! * **Uploads.** The recording routes of a direct session admit only its
 //!   origin ([`require_direct_upload_origin`]).
 //! * **Reverse stream.** The daemon's `GET /api/v1/daemon-channel` carries the
@@ -73,7 +75,7 @@ const NOT_APPLICABLE: &str = "-";
 /// length or a token. Only an id of 1-128 ASCII letters, digits, `.`, `_` or
 /// `-` that does not look like an Agent Harbor token is echoed; any other is
 /// logged as `invalid`.
-fn loggable_id(session_id: &str) -> &str {
+pub(crate) fn loggable_id(session_id: &str) -> &str {
     let plain = !session_id.is_empty()
         && session_id.len() <= MAX_DEVICE_ID_LEN
         && session_id
@@ -165,6 +167,25 @@ fn single_user_only(state: &AppState) -> Result<(), Response> {
 
 fn internal(error: ah_local_db::Error) -> Response {
     ServerError::Database(error).into_response()
+}
+
+/// Whether `error` from writing a registration's row is a concurrent
+/// registration's doing: a unique key it took first, or a name a claim
+/// racing this one holds. The message is read too: `sqlx`'s `Any` driver
+/// does not forward `is_unique_violation` consistently, and SQLite and
+/// PostgreSQL word it differently (as `ah_local_db::branch_workspaces`
+/// notes for the same check).
+fn is_concurrent_write(error: &ah_local_db::Error) -> bool {
+    match error {
+        ah_local_db::Error::Database(sqlx::Error::Database(database)) => {
+            let message = database.message().to_ascii_lowercase();
+            database.is_unique_violation()
+                || message.contains("unique constraint")
+                || message.contains("duplicate key")
+        }
+        ah_local_db::Error::SessionNameHeld { .. } | ah_local_db::Error::Conflict(_) => true,
+        _ => false,
+    }
 }
 
 fn conflict() -> Response {
@@ -321,7 +342,57 @@ fn runtime_config(registration: &DirectSessionRegistration) -> String {
             ah_rest_api_contract::SESSION_WITHHELD_VCS,
         ]),
     );
+    // The upgrade marks its daemon reported, shown while the session runs
+    // (`specs/Live-Upgrades.md` § Display); replaced by every registration,
+    // so one that omits them clears them.
+    let registration = registration.clone().without_marks_unless_running();
+    if let Some(marks) = crate::models::reported_upgrade_marks_json(
+        registration.runner_behind,
+        registration.agent_upgrade_pending,
+    ) {
+        config.insert(
+            crate::models::PERSISTED_REPORTED_UPGRADE_KEY.to_string(),
+            marks,
+        );
+    }
     serde_json::Value::Object(config).to_string()
+}
+
+/// The `runtime_config` of a direct session's first registration: the
+/// identity ([`runtime_config`]) and what the store claims its handle from
+/// (`specs/Session-Handles.md` SH-AREQ5). The name is claimed in the host
+/// scope the registration names; a live session there holding it gives the
+/// session a generated name rather than refusing the registration, unless
+/// the launch passed `--replace` and the registration names its host (one
+/// with none is claimed in this server's own scope, where `replace` is not
+/// honoured). Re-registrations rewrite the identity
+/// only: the store claims a handle once, when the row is first written.
+fn first_runtime_config(registration: &DirectSessionRegistration) -> String {
+    let mut config: serde_json::Value = serde_json::from_str(&runtime_config(registration))
+        .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
+    if let serde_json::Value::Object(map) = &mut config {
+        if let Some(name) = registration.name.as_deref() {
+            map.insert(
+                ah_local_db::session_handles::RUNTIME_CONFIG_NAME_KEY.to_string(),
+                json!(name),
+            );
+        }
+        // A registration naming no host is claimed in this server's own host
+        // scope, beside the sessions this server runs itself: there it never
+        // takes a name over, or another machine's session could move the
+        // handle of one of them.
+        if registration.replace && registration.host.is_some() {
+            map.insert(
+                ah_local_db::session_handles::RUNTIME_CONFIG_REPLACE_KEY.to_string(),
+                json!(true),
+            );
+        }
+        map.insert(
+            ah_local_db::session_handles::RUNTIME_CONFIG_CONFLICT_KEY.to_string(),
+            json!("generate"),
+        );
+    }
+    config.to_string()
 }
 
 fn session_record(session_id: &str, registration: &DirectSessionRegistration) -> SessionRecord {
@@ -350,7 +421,7 @@ fn session_record(session_id: &str, registration: &DirectSessionRegistration) ->
         started_at: started_at.to_rfc3339(),
         ended_at: registration.ended_at.map(|at| at.to_rfc3339()),
         agent_config: agent_config(registration, None),
-        runtime_config: Some(runtime_config(registration)),
+        runtime_config: Some(first_runtime_config(registration)),
         parent_session_ids: None,
         continues_from: None,
         forked_from_session_id: None,
@@ -449,8 +520,13 @@ pub async fn register_direct_session(
                 )
                 .await
                 .map_err(internal)?,
-                // A concurrent registration wrote the row first.
-                Err(_) => false,
+                // A concurrent registration wrote the row first: read back
+                // below. Any other failure (the store, or the handle claim
+                // written with the row) is the server's, answered `500`,
+                // never a `409` telling the daemon the id is another
+                // machine's.
+                Err(error) if is_concurrent_write(&error) => false,
+                Err(error) => return Err(internal(error)),
             };
             if !inserted {
                 drop(tx);
@@ -459,9 +535,16 @@ pub async fn register_direct_session(
                     .map_err(IntoResponse::into_response)?
                 {
                     Some(row) if row.origin_device_id == origin => {
-                        update_registered(&state, &tenant_ctx, &session_id, &origin, &registration)
-                            .await?;
-                        Ok(registered(StatusCode::OK, &session_id, &origin))
+                        let previous = update_registered(
+                            &state,
+                            &tenant_ctx,
+                            &session_id,
+                            &origin,
+                            &registration,
+                        )
+                        .await?;
+                        publish_lifecycle(&state, &tenant_ctx, &session_id, Some(previous)).await;
+                        registered(&state, &tenant_ctx, StatusCode::OK, &session_id, &origin).await
                     }
                     Some(row) => {
                         log_refused(
@@ -502,26 +585,92 @@ pub async fn register_direct_session(
             true
         }
     };
-    if !created {
-        update_registered(&state, &tenant_ctx, &session_id, &origin, &registration).await?;
-    }
+    // `None` for a creation, else the status the row held before.
+    let previous = if created {
+        None
+    } else {
+        Some(update_registered(&state, &tenant_ctx, &session_id, &origin, &registration).await?)
+    };
+    publish_lifecycle(&state, &tenant_ctx, &session_id, previous).await;
     let status = if created {
         StatusCode::CREATED
     } else {
         StatusCode::OK
     };
-    Ok(registered(status, &session_id, &origin))
+    registered(&state, &tenant_ctx, status, &session_id, &origin).await
 }
 
-fn registered(status: StatusCode, session_id: &str, origin: &str) -> Response {
-    (
+/// Record a registration in the session store's lifecycle journal, the
+/// source of `GET /api/v1/session-lifecycle/events`: a first registration
+/// as the session's creation (`previous` is `None`), a re-registration as
+/// its current status, `previous` being the status the row held before it
+/// (`Some(None)` when that did not parse). A re-registration that leaves the
+/// row's status as it was publishes nothing, and the journal drops one that
+/// repeats the status it last published: so the re-registrations a daemon
+/// sends on each connection publish nothing, after a server restart too.
+///
+/// The registration writes the row itself rather than through the store's
+/// writes, which journal every other session's changes, so without this a
+/// daemon following this server would learn of a direct session only at its
+/// next resync, while this server's inbox already serves it. Only the
+/// journal is written: no event reaches the session's recording, which is
+/// its origin's. A failed read only leaves the change to the next resync.
+async fn publish_lifecycle(
+    state: &AppState,
+    tenant: &TenantContext,
+    session_id: &str,
+    previous: Option<Option<SessionStatus>>,
+) {
+    let Some(journal) = state.session_store.session_lifecycle() else {
+        return;
+    };
+    // Direct sessions are served by single-user servers only, which also
+    // serve the sessions recorded without a tenant.
+    match state
+        .session_store
+        .get_session_for_tenant(session_id, tenant.org_id().as_str(), true)
+        .await
+    {
+        // The team scope is left to the feed, which asks the store.
+        Ok(Some(internal)) => match &previous {
+            None => journal.session_created(&internal.session, None),
+            // Not even handed to the journal: one it records as published
+            // would make it drop the creation of a registration racing this
+            // one that has not published yet.
+            Some(Some(previous)) if *previous == internal.session.status => {}
+            Some(previous) => journal.session_updated(&internal.session, previous.as_ref(), None),
+        },
+        Ok(None) => {}
+        Err(error) => warn!(
+            session_id = %loggable_id(session_id),
+            error = %format!("{error:#}"),
+            "could not publish a direct session's lifecycle change; a resync will list it"
+        ),
+    }
+}
+
+/// The answer of a registration, with the handle this server gave the
+/// session (`specs/Session-Handles.md` SH-AREQ5), which the daemon adopts.
+async fn registered(
+    state: &AppState,
+    tenant: &TenantContext,
+    status: StatusCode,
+    session_id: &str,
+    origin: &str,
+) -> Result<Response, Response> {
+    let handle = crate::session_handles::handle_views(&state.db, tenant, &[session_id])
+        .await
+        .map_err(internal)?
+        .remove(session_id);
+    Ok((
         status,
         Json(DirectSessionRegistered {
             session_id: session_id.to_string(),
             origin: origin.to_string(),
+            handle,
         }),
     )
-        .into_response()
+        .into_response())
 }
 
 /// Apply a re-registration: the origin's status, times and identity (agent
@@ -532,7 +681,7 @@ async fn update_registered(
     session_id: &str,
     origin: &str,
     registration: &DirectSessionRegistration,
-) -> Result<(), Response> {
+) -> Result<Option<SessionStatus>, Response> {
     let org_id = tenant.org_id().as_str();
     let mut tx = state.db.begin_tenant_tx(org_id).await.map_err(internal)?;
     DirectSessions::touch(
@@ -584,7 +733,8 @@ async fn update_registered(
             writers.finalize_session(session_id);
         }
     }
-    Ok(())
+    // The status the row held before, for the lifecycle journal.
+    Ok(stored.and_then(|record| SessionStatus::from_wire_str(&record.status)))
 }
 
 /// Log a re-registration against what the hub held before it

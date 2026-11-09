@@ -1,0 +1,55 @@
+#+TITLE: An abandoned MITM WebSocket LLM turn exports its span without the rate-limit-wait child spans it absorbed
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor @ 33ce4d171 (agents), code reading during the OpenTelemetry M2 review; not reproduced
+  :area: crates/llm-api-proxy/src/mitm.rs (abandon_websocket_llm_span, WsTurnSpan)
+  :END:
+
+* Observed
+
+  *Code reading, not a reproduction.* Found by the review of
+  OpenTelemetry-Observability-Export M2.
+
+  A turn of an OpenAI Responses WebSocket relayed by the transparent MITM
+  collects the overload holds it absorbed in =WsTurnSpan::waits=. When the
+  turn reaches =response.completed=, =finish_websocket_llm_span= exports
+  them as =ah.proxy.rate_limit_wait= child spans. When the socket abandons
+  the turn instead (it closes, a plaintext frame write fails, or the agent
+  sends another =response.create= first), =abandon_websocket_llm_span=
+  marks the turn's span failed and emits only that span:
+
+  #+begin_example
+  fn abandon_websocket_llm_span(context: &MitmProxyContext, turn: WsTurnSpan) {
+      let Some(telemetry) = context.telemetry.as_ref() else { return; };
+      let mut span = turn.span;
+      span.set_error("the WebSocket turn ended before response.completed");
+      telemetry.emit(span);
+  }
+  #+end_example
+
+  =turn.waits= is dropped. So an exported trace has no record of an
+  overload wait the proxy absorbed in a turn that was then abandoned.
+  Overload retries are exactly what makes such a turn likely.
+
+* Expected
+
+  [[file:../specs/OpenTelemetry-Observability-Export.md][OpenTelemetry-Observability-Export.md]]
+  § "Child spans of an LLM generation span": there is one
+  =ah.proxy.credential_wait= / =ah.proxy.rate_limit_wait= span "per wait the
+  proxy absorbed inside the request". § "Which exchanges emit the span" says
+  an abandoned turn is exported as a failed span without usage. It does not
+  exempt the turn's waits from being exported.
+
+  The abandoned turn should emit its absorbed waits as child spans, as the
+  completed path does.
+
+* Notes
+
+  - Only the abandoned-turn path is affected. The completed-turn path and
+    the HTTP/1.1, HTTP/2 and base-URL paths export their waits.
+  - Nothing exports in production until the OpenTelemetry M4 deliverable
+    for loading =[telemetry.otel]= into the launchers lands, so this has no
+    user-visible effect yet.

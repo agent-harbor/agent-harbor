@@ -47,7 +47,8 @@ pub use config::{
     read_existing_selections, user_config_path, user_scope_pins,
 };
 pub use detection::{
-    detect_agents, detect_browser_profiles, detect_multiplexers, migrate_browser_cookies,
+    detect_agents, detect_agents_in, detect_browser_profiles, detect_multiplexers,
+    migrate_browser_cookies, onboarding_credentials_config,
 };
 pub use types::{
     BrowserMigrationResult, CredentialSource, DetectedAgent, DetectedBrowserProfile,

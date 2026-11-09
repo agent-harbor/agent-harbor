@@ -264,7 +264,7 @@ pub fn effective_requirements(
 /// Executor-Enrollment.md §2.4.5's owner scoping through
 /// [`ExecutorPlacementMatcher::with_owner_scope`]: a self-enrolled machine is a
 /// candidate only for its enrolling user, or for a live member of a team that
-/// user widened it to with `ah enroll share --team`. The scope is a required
+/// user widened it to with `ah login share --team`. The scope is a required
 /// argument rather than an option because "we could not work out who this is
 /// for" must fail closed — and it can only fail closed if every caller is made
 /// to answer the question.

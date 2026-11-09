@@ -1,0 +1,62 @@
+#+title: The hosted test fixture's teardown does not drop the badge service role
+#+date: 2026-11-07
+#+status: resolved
+#+resolved: 2026-11-07
+
+* Summary
+
+=ah-migrate='s =full-current= convergence now creates a cluster-global NOLOGIN
+role per deployment, the badge service role of
+=specs/Hosted-Tenant-Isolation.md= class B
+(=ah_local_db::hosted_badge_service_role=, =ah_badge_service= in production, a
+derived =ah_badge_service_<digest>= name for a test fixture's request role).
+The platform's hosted test fixture
+(=platform/crates/ah-platform-api/src/test_support.rs=,
+=isolated_pg_fixture_roles= / =hosted_fixture_role_names=) lists the roles a
+fixture leaves in the cluster and drops them on release, and it does not list
+this one. Every hosted fixture (=hosted_rls_boot.rs=, =hosted_boot_pg.rs=, the
+platform's =*_pg= suites) therefore leaves one NOLOGIN role behind in the
+PostgreSQL cluster.
+
+* Expected
+
+=Hosted-Tenant-Isolation.md= and =hosted_rls_boot.rs='s header: a fixture's
+cluster-global footprint is released by its guard, and the guard's release
+asserts the listed roles are gone. The badge role is part of that footprint.
+
+* Impact
+
+The ephemeral cluster of =scripts/with-ephemeral-postgres.sh= is discarded
+after each run, so nothing fails. Against a long-lived =DATABASE_URL= the
+leftover roles accumulate. A leftover role holds no privilege (its database
+was dropped) and no member (its member, the fixture's request role, was
+dropped), so it grants nothing.
+
+* Fix
+
+In the platform repository, add
+=ah_local_db::hosted_badge_service_role(&names.request)= to
+=isolated_pg_fixture_roles=, beside the delivery worker and gateway roles it
+already derives from =ah_local_db=, and move the platform pin. The badge
+service isolation test
+(=hosted_badge_relations_are_reachable_only_through_the_badge_service_role=)
+drops its own role until then. Not done in the change that introduced the
+role because that change could not commit to the =platform= submodule.
+
+* Resolution
+
+Fixed in the platform repository by =4391982= (=agents=):
+=isolated_pg_fixture_roles= lists =ah_local_db::hosted_badge_service_role(&names.request)=
+as the eighth role of the fixture footprint, so =hosted_fixture_role_names=,
+=release_isolated_pg_roles= and the fixture guard release it and the leak checks
+built on that list look for it; =hosted_fixture_role_names_cover_the_whole_cluster_global_footprint=
+asserts it. =ah-migrate-hosted='s =drop_bridge_roles= drops it too. The same
+commit closes the related gap recorded in =specs/Hosted-Tenant-Isolation.md=:
+the catalog guardrail
+(=every_tenant_column_table_is_forced_rls_or_a_reviewed_known_gap=) now checks
+the forced =ah_user_isolation= floor of the user-keyed badge relations as it
+does the personal vault's; dropping that policy on =badge_user_rollups= makes
+it fail. Agent Harbor's =platform= pin moved to =4391982=, and
+=hosted_badge_relations_are_reachable_only_through_the_badge_service_role= no
+longer drops the role by hand.
+

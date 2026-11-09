@@ -22,6 +22,8 @@ pub mod lifecycle_sync;
 pub mod paths;
 pub mod pidfile;
 pub mod port;
+pub mod primary_state_guard;
+pub mod queue_forwarder;
 pub mod recorder;
 pub mod rpc;
 pub mod server_pool;

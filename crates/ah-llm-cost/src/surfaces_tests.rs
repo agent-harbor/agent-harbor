@@ -407,3 +407,32 @@ min_agent_version = "{second_min}"
         "{error}"
     );
 }
+
+/// A model is compared without the decorations that name no other model: a
+/// date snapshot, a routing prefix, a Bedrock cross-region profile's region,
+/// and a reasoning-effort suffix (an effort change is not a model switch, and
+/// `gpt-5.2-codex/high` must not become the model `high`).
+#[test]
+fn test_surface_model_id_drops_what_names_no_other_model() {
+    for (spelling, model) in [
+        ("claude-opus-4-5", "claude-opus-4-5"),
+        ("claude-opus-4-5-20251101", "claude-opus-4-5"),
+        ("anthropic.claude-opus-4-5-20251101-v1:0", "claude-opus-4-5"),
+        (
+            "us.anthropic.claude-opus-4-5-20251101-v1:0",
+            "claude-opus-4-5",
+        ),
+        ("global.anthropic.claude-sonnet-4-5", "claude-sonnet-4-5"),
+        ("gpt-5.2-codex/high", "gpt-5.2-codex"),
+        ("openai/gpt-5.2-codex/XHigh", "gpt-5.2-codex"),
+        ("openai/gpt-5.2-codex", "gpt-5.2-codex"),
+        ("models/gemini-2.5-pro", "gemini-2.5-pro"),
+    ] {
+        assert_eq!(surface_model_id(spelling), model, "{spelling}");
+    }
+    assert_ne!(
+        surface_model_id("gpt-5.2-codex/high"),
+        surface_model_id("gpt-5.1-codex-max/high"),
+        "two models at one effort are two models"
+    );
+}

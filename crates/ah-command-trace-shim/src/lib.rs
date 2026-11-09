@@ -46,6 +46,11 @@ pub mod command_relay;
 /// @spec specs/Agent-Safety-Prompts.md § "Exec-time veto"
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod exec_veto;
+
+// What a veto-armed exec hook knows about the image it starts (Linux)
+#[cfg(target_os = "linux")]
+pub mod image_judge;
+
 /// `close_range`/`closefrom` for the hooks when the C library has neither.
 #[cfg(target_os = "linux")]
 mod fd_range_close;
@@ -74,6 +79,9 @@ pub mod posix;
 /// signal handler (the wait family, `_exit`).
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 mod signal_safe;
+/// The directory a posix_spawn child runs in (Linux).
+#[cfg(target_os = "linux")]
+pub mod spawn_chdir;
 
 /// Core types and logic shared across platforms
 pub mod core {

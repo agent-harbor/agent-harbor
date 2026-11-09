@@ -159,6 +159,9 @@ function toTaskSessionInfo(session: Session): TaskSessionInfo {
     started_at: session.createdAt,
     prompt: session.prompt,
   };
+  if (session.handle !== undefined) {
+    info.handle = session.handle;
+  }
   if (session.parentSessionIds !== undefined) {
     info.parentSessionIds = session.parentSessionIds;
   }

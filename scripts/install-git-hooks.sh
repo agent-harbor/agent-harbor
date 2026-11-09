@@ -202,6 +202,18 @@
 # own directory -- gets hooks at all. Before that, an ordinary `git commit`
 # there ran neither its prek hooks nor anything else.
 #
+# It does not set `submodule.recurse` or `push.recurseSubmodules`.
+# `submodule.recurse=true` keeps the `platform` checkout at its pin after a
+# rebase or pull, but it also makes `git reset --hard` discard uncommitted
+# edits inside `platform`, so it is an opt-in
+# (docs/contributors/how-to-fix-pre-commit-issues.md); the
+# `submodule-checkout-current` pre-push hook warns about a stale checkout.
+# The installer of ac352e2c0e did set both, so a checkout that still has
+# exactly that pair, without the documented opt-in's marker
+# `ah.submoduleRecurseOptIn=true`, gets a one-line notice naming the removal
+# command (`ah_hooks_notice_old_submodule_recurse`); the setting itself is
+# left alone.
+#
 # The dev shell runs it on entry (nix/devshell.nix, `ah_install_prek_hooks`);
 # `just reinstall-pre-commit-hooks` runs it with `-f`. The behaviour of the
 # installed wrapper is specified by `scripts/test_install_git_hooks.py`.
@@ -1805,6 +1817,39 @@ ah_hooks_install_atomically() {
   return "$status"
 }
 
+# --- Configuration an older installer left behind ----------------------------
+#
+# The installer of ac352e2c0e wrote `submodule.recurse=true` followed by
+# `push.recurseSubmodules=no` into the repository's local configuration, and
+# 3365e7d7b2 stopped doing so: `submodule.recurse` also makes `git reset
+# --hard`, `git checkout -- .` and `git restore .` discard uncommitted edits
+# inside `platform`. A checkout whose dev shell ran the older installer still
+# has the pair. The documented opt-in (docs/contributors/
+# how-to-fix-pre-commit-issues.md, "Opting in to `submodule.recurse`") writes
+# the same pair plus the marker `ah.submoduleRecurseOptIn=true`, which the old
+# installer never wrote: with the marker the pair is deliberate and there is no
+# notice, so an opted-in checkout is not told on every dev-shell entry.
+# Without it the pair may still be deliberate (an opt-in made before the
+# marker existed), so this only says what to run and never changes the
+# configuration.
+#
+# Only exactly that pair, one value of each, in the local configuration: one
+# key alone or another value is not what the old installer wrote. The marker
+# counts in any scope, as any boolean spelling of true. Not in the
+# nested installs (`ah_hooks_install_nested`), which the old installer skipped
+# too, so a run prints the notice at most once.
+ah_hooks_notice_old_submodule_recurse() {
+  [ -z "${AH_GIT_HOOKS_NESTED:-}" ] || return 0
+  local recurse push
+  recurse="$(git config --local --get-all submodule.recurse 2>/dev/null)" || return 0
+  push="$(git config --local --get-all push.recurseSubmodules 2>/dev/null)" || return 0
+  [ "$recurse" = true ] && [ "$push" = no ] || return 0
+  # An unset or unparsable marker reads as absent.
+  [ "$(git config --type=bool --get ah.submoduleRecurseOptIn 2>/dev/null)" != true ] || return 0
+  echo 1>&2 "install-git-hooks: this repository's git configuration has submodule.recurse=true with push.recurseSubmodules=no, probably left over from an older version of this installer (submodule.recurse also makes 'git reset --hard' discard uncommitted edits in submodules such as platform). Unless you opted in deliberately, remove it: git config --unset submodule.recurse (to keep it, mark the opt-in: git config --local ah.submoduleRecurseOptIn true)"
+  return 0
+}
+
 # --- Nested checkouts -------------------------------------------------------
 #
 # Install the hooks of every declared submodule that carries its own hook
@@ -1948,6 +1993,10 @@ main() {
   # Everything from here to the end reads and writes the shared hooks
   # directory, so it runs under the install lock (see "Concurrent installs").
   ah_hooks_lock
+
+  # Before the branches below, every one of which may return: the notice is
+  # about the repository's configuration, not its hooks.
+  ah_hooks_notice_old_submodule_recurse
 
   # Whether core.hooksPath is set outside the repository (see below), asked once:
   # both branches act on the answer.

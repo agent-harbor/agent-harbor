@@ -3099,7 +3099,8 @@ impl DaemonState {
                                             | TaskManagerMessage::TerminalStatusPublished(_)
                                             | TaskManagerMessage::ProducerDrained(_)
                                             | TaskManagerMessage::RegisterRecorderControl(_)
-                                            | TaskManagerMessage::RecorderControlVerdict(_),
+                                            | TaskManagerMessage::RecorderControlVerdict(_)
+                                            | TaskManagerMessage::ScreenBacklogRequest(..),
                                         ) => {
                                             // These recorder-originated or ACP-only messages are
                                             // not controls for this child process. BacklogFloor is

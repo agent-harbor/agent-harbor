@@ -7,7 +7,7 @@
 //!
 //! * The **control** half ([`enable`], [`disable`], [`status`],
 //!   [`restart`], [`start_existing_service`]) drives the SCM from an
-//!   ordinary console process. `ah enroll daemon *` and
+//!   ordinary console process. `ah login service *` and
 //!   [`crate::server::service_activator::WindowsScmActivator`] both go
 //!   through it.
 //! * The **service** half ([`run_service_dispatcher`]) is what the SCM
@@ -273,7 +273,7 @@ pub fn enable(spec: &ServiceSpec) -> Result<()> {
                 if code == ERROR_SERVICE_MARKED_FOR_DELETE {
                     bail!(
                         "service '{}' is marked for deletion from a previous \
-                         `ah enroll daemon disable`; close any open services.msc \
+                         `ah login service disable`; close any open services.msc \
                          window (it holds a handle) and retry",
                         spec.name
                     );
@@ -547,7 +547,7 @@ pub fn restart(spec: &ServiceSpec) -> Result<()> {
     )?
     else {
         bail!(
-            "service '{}' is not registered; run `ah enroll daemon enable` first",
+            "service '{}' is not registered; run `ah login service enable` first",
             spec.name
         );
     };
@@ -805,7 +805,7 @@ pub fn run_service_dispatcher(args: EnrollmentAgentArgs, service_name: &str) -> 
         return Err(win32_err("StartServiceCtrlDispatcherW", last_error())).context(
             "this process was started with --windows-service but is not running under \
              the Windows Service Control Manager; the flag is set automatically by \
-             `ah enroll daemon enable` and is not meant to be passed by hand",
+             `ah login service enable` and is not meant to be passed by hand",
         );
     }
 

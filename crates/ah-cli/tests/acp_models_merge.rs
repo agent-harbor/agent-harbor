@@ -283,6 +283,25 @@ impl IsolatedOpenCode {
                 "XDG_CONFIG_HOME".to_string(),
                 self.home.join(".config").to_string_lossy().to_string(),
             ),
+            // OpenCode keeps its SQLite database under `XDG_DATA_HOME`
+            // (`opencode/opencode.db`) and its logs and caches under the
+            // state and cache bases. `scripts/run-test-suite.sh` exports one
+            // suite-wide value for each, which every child inherits, so with
+            // HOME alone the two upstreams prewarmed concurrently below
+            // migrated the SAME database and one exited with "database is
+            // locked". Each instance gets all of its stores under its home.
+            (
+                "XDG_DATA_HOME".to_string(),
+                self.home.join(".local/share").to_string_lossy().to_string(),
+            ),
+            (
+                "XDG_STATE_HOME".to_string(),
+                self.home.join(".local/state").to_string_lossy().to_string(),
+            ),
+            (
+                "XDG_CACHE_HOME".to_string(),
+                self.home.join(".cache").to_string_lossy().to_string(),
+            ),
             (
                 "OPENCODE_CONFIG".to_string(),
                 self.config_path.to_string_lossy().to_string(),

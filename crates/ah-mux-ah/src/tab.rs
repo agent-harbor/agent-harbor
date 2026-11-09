@@ -346,6 +346,9 @@ impl AhTab {
     pub fn check_pane_statuses(&mut self) {
         for pane in self.panes.values_mut() {
             pane.check_child_status();
+            // A pane whose process ended on its own may be respawned in place
+            // by its owner's policy (a crashed viewer, LU-M4).
+            pane.apply_exit_policy();
         }
     }
 

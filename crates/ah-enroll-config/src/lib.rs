@@ -5,7 +5,7 @@
 //! `$STATE/agent-harbor/enrollment-daemon/enrollments.toml`.
 //!
 //! This is the canonical on-disk representation of the enrollments the
-//! enrollment-daemon should connect to. The CLI (`ah enroll …`) writes
+//! enrollment-daemon should connect to. The CLI (`ah login …`) writes
 //! into this file atomically; the daemon hot-reloads via the control
 //! socket protocol defined in `ah-cli` (M9).
 //!
@@ -24,7 +24,7 @@ use thiserror::Error;
 /// Current schema version emitted by [`EnrollmentRegistry::save_atomic`].
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
-/// Identity provider kinds accepted by `ah enroll install`.
+/// Identity provider kinds accepted by the unattended `ah login`.
 ///
 /// Mirrors the CLI's `--identity-provider` enum. Stored as a lowercase
 /// string in TOML so the file stays human-editable.
@@ -70,7 +70,7 @@ pub enum EnrollmentState {
 /// * **Presence semantics** — an [`Auto`] executor going `Lost` is the
 ///   expected outcome of closing a laptop and MUST NOT raise the operator
 ///   alert an [`Operator`] executor's disappearance raises.
-/// * **Display** — `ah enroll list` tags the row so it is obvious which
+/// * **Display** — `ah login list` tags the row so it is obvious which
 ///   enrollments the user manages and which the daemon manages for them.
 ///
 /// [`Operator`]: EnrollmentSource::Operator
@@ -78,11 +78,11 @@ pub enum EnrollmentState {
 ///
 /// `Operator` is the default so an `enrollments.toml` written before this
 /// field existed loads unchanged — every such row was, by construction,
-/// written by `ah enroll install`.
+/// written by the unattended `ah login`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum EnrollmentSource {
-    /// Written by a human through `ah enroll install` (§2.3).
+    /// Written by a human through the unattended `ah login` (§2.3).
     #[default]
     Operator,
     /// Written by the per-user daemon on the signed-in user's behalf (§2.4).
@@ -242,7 +242,7 @@ pub struct EnrollmentEntry {
     ///
     /// Executor-Enrollment.md §2.4.2 requires that a self-enrollment failure
     /// (offline, expired login, `executor.self_enroll` denied by tenant policy)
-    /// "is recorded on the enrollment row and surfaced by `ah enroll status`,
+    /// "is recorded on the enrollment row and surfaced by `ah login status`,
     /// but it **never** fails the user's actual command". The row is the record
     /// because the daemon that observed the failure may well have exited by the
     /// time the user asks; an in-memory status would lose exactly the
@@ -278,7 +278,7 @@ impl EnrollmentEntry {
     /// methods or by direct mutation.
     ///
     /// The row is [`EnrollmentSource::Operator`] because this is the shape
-    /// `ah enroll install` writes; the daemon's rows go through
+    /// the unattended `ah login` writes; the daemon's rows go through
     /// [`Self::with_source`].
     pub fn new(name: impl Into<String>, remote_server: impl Into<String>) -> Self {
         Self {
@@ -354,13 +354,14 @@ pub const REGISTRY_LOCK_FILE: &str = "enrollments.lock";
 ///
 /// [`EnrollmentRegistry::save_atomic`] already makes a single *write* atomic
 /// (temp file + fsync + rename), so no reader ever sees a half-written file.
-/// That is not the property the daemon needs. Reconciliation and
-/// `ah enroll install` each perform a **read-modify-write**: load the registry,
-/// change one row, save the whole thing back. Two of those interleaving loses
+/// That is not the property the daemon needs. Reconciliation and the
+/// unattended `ah login` each perform a **read-modify-write**: load the
+/// registry, change one row, save the whole thing back. Two of those interleaving loses
 /// whichever row was written second-to-last — a torn *registry*, assembled out
 /// of two atomic writes. The Fleet Connect M2 deliverable ("a concurrent
-/// `ah enroll install` cannot produce a torn row") is about that window, so the
-/// lock spans the cycle, not the write.
+/// `ah enroll install` cannot produce a torn row", a command since folded into
+/// `ah login`) is about that window, so the lock spans the cycle, not the
+/// write.
 ///
 /// The lock is `flock`-style and advisory: it binds only processes that ask for
 /// it, which is every writer in this workspace. It is released when the guard
@@ -736,7 +737,7 @@ mod tests {
         let path = dir.path().join("enrollments.toml");
 
         // A pre-M0 file: no `source` key anywhere. Every such row was written
-        // by `ah enroll install`, so it must load as `operator`.
+        // by the unattended `ah login`, so it must load as `operator`.
         let legacy = r#"
 version = 1
 default = "legacy"
@@ -825,7 +826,7 @@ remote-server = "https://legacy.example"
             assert_eq!(again.get(name).unwrap().source, EnrollmentSource::Operator);
         }
 
-        // §2.4.4's escape hatch: `ah enroll install` over an auto row promotes
+        // §2.4.4's escape hatch: the unattended `ah login` over an auto row promotes
         // it to operator in place, and the promotion sticks across a save.
         let mut again = again;
         again.upsert(EnrollmentEntry::new("auto-row", "https://fleet-2.example"));
@@ -835,7 +836,7 @@ remote-server = "https://legacy.example"
         assert_eq!(
             promoted.get("auto-row").unwrap().source,
             EnrollmentSource::Operator,
-            "`ah enroll install` over an auto row must promote it to operator"
+            "the unattended `ah login` over an auto row must promote it to operator"
         );
     }
 

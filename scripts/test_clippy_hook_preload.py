@@ -21,6 +21,27 @@ started through `env`, so a shim the test runner itself runs under (an Agent
 Harbor session) cannot replace the `LD_PRELOAD` the test sets.
 
 Most tests preload empty stand-in libraries, which only check the filtering.
+On macOS (arm64) they are built for arm64 and arm64e: the toolchain check is a
+`#!/usr/bin/env bash` script, and on a host that lets DYLD_* reach system
+binaries (SIP off) dyld aborts an arm64e system binary such as /usr/bin/env
+that is asked to insert an arm64-only library.
+
+What cargo receives is recorded by a stub run by the PATH's `bash` and `env`,
+which on macOS must lie outside the SIP-protected directories. With SIP on, dyld removes DYLD_*
+from the environment of a SIP-protected binary (/bin/sh, /usr/bin/env, ...),
+so a recorder run by one would see no DYLD_INSERT_LIBRARIES whatever the
+hook did, and every "the shim is absent" assertion would hold vacuously.
+`test_a_dyld_insert_libraries_without_the_shim_is_left_alone` is the control:
+it fails when the recorder cannot see the variable. The toolchain check's own
+cargo calls do go through /usr/bin/env, so on macOS a library kept there may
+be pruned before it reaches them; those calls are checked only for the shim's
+absence.
+
+`RealShimTests` run the entry under the installed command-trace shim itself,
+when `AH_TEST_REAL_CMDTRACE_SHIM` names its library (it is used from that
+path, never copied or installed). They first show that the shim does carry
+itself across an `exec` that removed it, so its absence from cargo's
+environment means something.
 On Linux, `REINJECTING_SHIM` also stands in for the shim's behaviour that
 makes filtering alone fail: loaded into a process, it puts
 `LD_PRELOAD=<itself>` into the environment of every `execve` that process
@@ -54,10 +75,13 @@ RUSTC_VERSION = "rustc 1.94.0 (4a4ef493e 2026-03-02)"
 
 #: The stub cargo: answers the toolchain check, records every call, and exits
 #: with $STUB_CARGO_STATUS for `cargo clippy --locked ...`.
-STUB_CARGO = f"""#!/bin/sh
+#: Records argv and environment. The interpreter and `env` are filled in with
+#: the PATH's, resolved and checked to be outside the SIP-protected
+#: directories (see ``unprotected``).
+STUB_CARGO = f"""#!@BASH@
 n=$$
 printf '%s\\0' "$@" > "$STUB_LOG/$n.argv"
-env -0 > "$STUB_LOG/$n.env"
+@ENV@ -0 > "$STUB_LOG/$n.env"
 if [ "$1 $2" = "clippy --version" ]; then echo "{CLIPPY_VERSION}"; exit 0; fi
 if [ "$1 $2" = "clippy --locked" ]; then exit "${{STUB_CARGO_STATUS:-0}}"; fi
 exit 0
@@ -110,8 +134,37 @@ int execvp(const char *file, char *const argv[]) {
 }
 """
 
+#: Where macOS keeps SIP-protected binaries, whose DYLD_* dyld discards.
+SIP_PROTECTED = ("/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/libexec/", "/System/")
+
+
+def unprotected(name: str) -> str:
+    """The PATH's ``name``, resolved; on macOS, one that DYLD_* can reach.
+
+    The hook runs `bash` and `env` from PATH, and the stub cargo records with
+    them. With SIP on, dyld removes DYLD_* from a SIP-protected binary's
+    environment, so with /bin/bash or /usr/bin/env the tests could not tell
+    what cargo receives.
+    """
+
+    found = shutil.which(name)
+    if found is None:
+        raise unittest.SkipTest(f"{name} is needed on PATH")
+    found = os.path.abspath(found)
+    # Not the resolved path itself: coreutils' `env` is a link to a
+    # multi-call binary that dispatches on its name.
+    target = os.path.realpath(found)
+    if sys.platform == "darwin" and target.startswith(SIP_PROTECTED):
+        raise unittest.SkipTest(f"{target} is SIP-protected, so DYLD_* would not reach it; use the dev shell's {name}")
+    return found
+
+
 #: Copied into the fixture: the scripts the entry runs.
-ENTRY_SCRIPTS = ("scripts/check-cargo-subcommand-toolchain.sh", "scripts/hooks/clippy-push-gate.py")
+ENTRY_SCRIPTS = (
+    "scripts/check-cargo-subcommand-toolchain.sh",
+    "scripts/hooks/clippy-push-gate.py",
+    "scripts/hooks/cargo_disk_guard.py",
+)
 
 
 def clippy_workspace_argv() -> list[str]:
@@ -123,7 +176,9 @@ def clippy_workspace_argv() -> list[str]:
     return [*shlex.split(hooks[0]["entry"]), *hooks[0].get("args", [])]
 
 
-class ClippyEntryPreloadTests(unittest.TestCase):
+class EntryFixture(unittest.TestCase):
+    """A checkout holding the entry's scripts, stub tools that record cargo's calls, and stand-in libraries."""
+
     def setUp(self) -> None:
         self.tmp = Path(tempfile.mkdtemp(prefix="clippy-hook-preload-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
@@ -133,7 +188,8 @@ class ClippyEntryPreloadTests(unittest.TestCase):
             shutil.copy2(ROOT / relative, self.repo / relative)
         stubs = self.tmp / "bin"
         stubs.mkdir()
-        for name, text in (("cargo", STUB_CARGO), ("cargo-clippy", STUB_CARGO_CLIPPY), ("rustc", STUB_RUSTC)):
+        stub_cargo = STUB_CARGO.replace("@BASH@", unprotected("bash")).replace("@ENV@", unprotected("env"))
+        for name, text in (("cargo", stub_cargo), ("cargo-clippy", STUB_CARGO_CLIPPY), ("rustc", STUB_RUSTC)):
             (stubs / name).write_text(text)
             (stubs / name).chmod(0o755)
         self.log = self.tmp / "log"
@@ -147,7 +203,17 @@ class ClippyEntryPreloadTests(unittest.TestCase):
             self.skipTest("a C compiler is needed to build the stand-in libraries; use the dev shell")
         (self.tmp / "empty.c").write_text("int clippy_hook_preload_stand_in;\n")
         self.empty = self.tmp / "empty.so"
-        subprocess.run([compiler, "-shared", "-fPIC", "-o", str(self.empty), str(self.tmp / "empty.c")], check=True)
+        build = [compiler, "-shared", "-fPIC", "-o", str(self.empty), str(self.tmp / "empty.c")]
+        # Inside the fixture: a two-architecture clang leaves an empty
+        # directory per architecture in TMPDIR.
+        cc_env = {**os.environ, "TMPDIR": str(self.tmp)}
+        if sys.platform == "darwin" and os.uname().machine == "arm64":
+            # Loadable by arm64e system binaries as well (see the module docstring).
+            fat = subprocess.run([*build, "-arch", "arm64", "-arch", "arm64e"], capture_output=True, env=cc_env)
+            if fat.returncode != 0:
+                subprocess.run(build, check=True, env=cc_env)
+        else:
+            subprocess.run(build, check=True, env=cc_env)
         self.compiler = compiler
         env = scrubbed_git_env()
         for name in list(env):
@@ -196,6 +262,8 @@ class ClippyEntryPreloadTests(unittest.TestCase):
             shutil.copy2(self.empty, path)
         return str(path)
 
+
+class ClippyEntryPreloadTests(EntryFixture):
     def test_the_shim_is_dropped_and_the_other_libraries_are_kept(self) -> None:
         # Colon- and space-separated, every spelling the shim ships under.
         preload = (
@@ -212,7 +280,12 @@ class ClippyEntryPreloadTests(unittest.TestCase):
             self.assertEqual(
                 env.get("LD_PRELOAD"), f"{self.lib('libother.so')}:{self.lib('libsecond.so')}", (argv, self.output)
             )
-            self.assertEqual(env.get("DYLD_INSERT_LIBRARIES"), self.lib("libthird.dylib"), (argv, self.output))
+            kept = {self.lib("libthird.dylib")}
+            if sys.platform == "darwin" and argv[:2] != ["clippy", "--locked"]:
+                # Run from a `#!/usr/bin/env bash` script: with SIP on, dyld
+                # has removed DYLD_* by then.
+                kept.add(None)
+            self.assertIn(env.get("DYLD_INSERT_LIBRARIES"), kept, (argv, self.output))
 
     def test_a_preload_holding_only_the_shim_is_removed(self) -> None:
         result = self.run_entry(
@@ -232,6 +305,14 @@ class ClippyEntryPreloadTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, self.output)
         _, env = self.clippy_call()
         self.assertEqual(env.get("LD_PRELOAD"), preload, self.output)
+
+    def test_a_dyld_insert_libraries_without_the_shim_is_left_alone(self) -> None:
+        # Also the control for the DYLD assertions: the recorder sees the variable.
+        inserted = f"{self.lib('libother.dylib')}:{self.lib('libsecond.dylib')}"
+        result = self.run_entry({"DYLD_INSERT_LIBRARIES": inserted})
+        self.assertEqual(result.returncode, 0, self.output)
+        _, env = self.clippy_call()
+        self.assertEqual(env.get("DYLD_INSERT_LIBRARIES"), inserted, self.output)
 
     def reinjecting_shim(self) -> str:
         if not sys.platform.startswith("linux"):
@@ -298,6 +379,74 @@ class ClippyEntryPreloadTests(unittest.TestCase):
         if sys.platform == "darwin" and not Path("/Library/Filesystems/macfuse.fs").is_dir():
             excluded += ["agentharborfs-fuse", "agentharborfs-fuse-stress", "loop-driver-poc", "ah-fs-snapshots"]
         return [arg for name in excluded for arg in ("--exclude", name)]
+
+
+#: The variable the dynamic loader preloads from, per platform.
+PRELOAD_VAR = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
+
+
+class RealShimTests(EntryFixture):
+    """The entry under the installed command-trace shim (``AH_TEST_REAL_CMDTRACE_SHIM``)."""
+
+    def setUp(self) -> None:
+        shim = os.environ.get("AH_TEST_REAL_CMDTRACE_SHIM")
+        if not shim:
+            self.skipTest("set AH_TEST_REAL_CMDTRACE_SHIM to the installed libah_command_trace_shim library")
+        if not Path(shim).is_file():
+            self.fail(f"AH_TEST_REAL_CMDTRACE_SHIM={shim} is not a file")
+        super().setUp()
+        # Canonical, as the shim writes itself back (dyld reports a
+        # `bin/../lib` path resolved); a spelling the shim never writes would
+        # make the absence checks below hold vacuously.
+        self.shim = os.path.realpath(shim)
+        # No session: the shim neither traces nor connects anywhere, but it
+        # still carries itself into every process it starts.
+        self.env["HOME"] = str(self.tmp / "home")
+
+    @staticmethod
+    def canonical(preload: str | None) -> str | None:
+        return None if preload is None else os.path.realpath(preload)
+
+    def recorded(self, script: str) -> dict[str, str]:
+        """The environment the stub cargo records when ``script`` runs it under the shim."""
+
+        for stale in self.log.iterdir():
+            stale.unlink()
+        subprocess.run(
+            ["env", f"{PRELOAD_VAR}={self.shim}", unprotected("bash"), "-c", script],
+            cwd=self.repo, env=self.env, check=True, capture_output=True, timeout=60,
+        )
+        calls = self.cargo_calls()
+        self.assertEqual(len(calls), 1)
+        return calls[0][1]
+
+    def test_the_real_shim_carries_itself_across_an_exec_that_removed_it(self) -> None:
+        # Without this the tests below would prove nothing.
+        env = self.recorded(f"unset {PRELOAD_VAR}; exec cargo probe")
+        self.assertEqual(self.canonical(env.get(PRELOAD_VAR)), self.shim)
+        if sys.platform == "darwin":
+            # On macOS, also through `env`'s execvp unless the flag was set
+            # before `env` loaded it: why the entry sets it.
+            env = self.recorded(f"exec env -u {PRELOAD_VAR} cargo probe")
+            self.assertEqual(self.canonical(env.get(PRELOAD_VAR)), self.shim)
+        env = self.recorded(f"AH_CMDTRACE_DISABLE_AUTO_PROPAGATION=1 exec env -u {PRELOAD_VAR} cargo probe")
+        self.assertNotIn(PRELOAD_VAR, env)
+
+    def test_no_cargo_the_entry_runs_has_the_real_shim(self) -> None:
+        result = self.run_entry({PRELOAD_VAR: self.shim})
+        self.assertEqual(result.returncode, 0, self.output)
+        calls = self.cargo_calls()
+        self.assertTrue(any(argv[:2] == ["clippy", "--locked"] for argv, _ in calls), self.output)
+        for argv, env in calls:
+            loaded = [self.canonical(lib) for lib in env.get(PRELOAD_VAR, "").replace(" ", ":").split(":") if lib]
+            self.assertNotIn(self.shim, loaded, (argv, self.output))
+
+    def test_the_real_shim_is_dropped_and_another_library_kept(self) -> None:
+        other = self.lib("libother.dylib" if sys.platform == "darwin" else "libother.so")
+        result = self.run_entry({PRELOAD_VAR: f"{self.shim}:{other}"})
+        self.assertEqual(result.returncode, 0, self.output)
+        _, env = self.clippy_call()
+        self.assertEqual(env.get(PRELOAD_VAR), other, self.output)
 
 
 if __name__ == "__main__":

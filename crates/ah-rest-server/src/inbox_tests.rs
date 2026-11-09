@@ -1,9 +1,19 @@
 // Copyright 2026 Schelling Point Labs Inc
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Unit tests of the inbox's wait fold, its tracker's hydration and its
-//! settings. Nothing is mocked: events are built with the contract's own
-//! constructors, as recorders report them.
+//! Unit tests of the inbox's wait fold, its tracker's hydration, its
+//! settings and the served inbox. The events are built with the contract's
+//! own constructors, as recorders report them.
+//!
+//! The tests of the served inbox (`inbox_for`) run on
+//! `MockServerDependencies`, the server's in-memory dependency set. That is
+//! justified because what they cover is the inbox over sessions that exist
+//! only as a recording: a store that holds no session row is exactly the case
+//! under test, the in-memory store implements the same `SessionStore` trait
+//! the daemon's SQLite store does, and the recordings are real `events.ahr`
+//! files written by the server's own writer in a temporary directory. The
+//! daemon end to end is covered by
+//! `crates/ah-cli/tests/session_state_scenarios_e2e.rs`.
 
 use std::time::Duration;
 
@@ -43,6 +53,406 @@ fn question(offset: u64, text: &str) -> SessionEvent {
 
 fn status(offset: u64, status: SessionStatus) -> SessionEvent {
     SessionEvent::status(status, at(offset))
+}
+
+/// NI-M3: a `session.activity.state` other than `waiting_on_operator`
+/// releases a park; `waiting_on_operator` and an unreadable payload do not,
+/// and a later park opens a new wait
+/// (`specs/Session-Activity-States.md` § Where the state is computed and how
+/// it travels).
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#where-the-state-is-computed-and-how-it-travels
+#[test]
+fn test_ni_m3_a_published_state_other_than_waiting_on_operator_releases_the_park() {
+    let state = |offset: u64, state: &str| {
+        SessionEvent::session_activity_observation(
+            ah_agent_activity::STATE_EVENT,
+            format!(
+                r#"{{"state":"{state}","source":"claude-task-ledger","since":{}}}"#,
+                at(offset)
+            ),
+            at(offset),
+        )
+    };
+    for released in ["working", "waiting_on_background", "idle", "ended"] {
+        let events = [parked(10), state(11, released)];
+        assert!(WaitFold::of(&events).waiting().is_none(), "{released}");
+        assert!(WaitFold::is_relevant(&events[1]));
+    }
+    let held = [
+        state(9, "waiting_on_operator"),
+        parked(10),
+        state(11, "waiting_on_operator"),
+    ];
+    assert_eq!(
+        WaitFold::of(&held).waiting().map(|w| w.since),
+        Some(time(10))
+    );
+    let garbled = SessionEvent::session_activity_observation(
+        ah_agent_activity::STATE_EVENT,
+        "not json",
+        at(11),
+    );
+    assert!(WaitFold::of(&[parked(10), garbled]).waiting().is_some());
+    // Another observation is not the state.
+    let other = SessionEvent::session_activity_observation(
+        ah_agent_activity::SNAPSHOT_EVENT,
+        r#"{"state":"working"}"#,
+        at(11),
+    );
+    assert!(!WaitFold::is_relevant(&other));
+    assert!(WaitFold::of(&[parked(10), other]).waiting().is_some());
+    // A park after the release is a new wait.
+    let again = [parked(10), state(11, "working"), parked(20)];
+    assert_eq!(
+        WaitFold::of(&again).waiting().map(|w| w.since),
+        Some(time(20))
+    );
+}
+
+/// NI-M3, NI-AREQ1: once the recorder publishes `session.activity.state`,
+/// a tool call or user input does not release its park. A sub-agent's tool
+/// calls reach the server as `tool_use` while the main agent's question is
+/// open (the session watcher forwards sub-agent transcripts too), and a
+/// question needs input whatever else runs. Only a resume, a published state
+/// other than `waiting_on_operator` or a final status releases it. A
+/// recorder that publishes no state keeps the old release on any tool call
+/// or input (`test_wait_fold_parks_and_releases`).
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Session-Activity-States.md#where-the-state-is-computed-and-how-it-travels
+#[test]
+fn test_ni_m3_a_tool_call_does_not_release_a_park_once_the_state_is_published() {
+    let state = |offset: u64, state: &str| {
+        SessionEvent::session_activity_observation(
+            ah_agent_activity::STATE_EVENT,
+            format!(
+                r#"{{"state":"{state}","source":"native-question","since":{}}}"#,
+                at(offset)
+            ),
+            at(offset),
+        )
+    };
+    let tool = |offset: u64| {
+        SessionEvent::tool_use(
+            "Bash".to_string(),
+            "ls".to_string(),
+            "toolu_sub_1".to_string(),
+            ah_rest_api_contract::SessionToolStatus::Started,
+            at(offset),
+        )
+    };
+    let input = |offset: u64| {
+        SessionEvent::user_input(
+            "sub-agent prompt".to_string(),
+            "text",
+            None,
+            None,
+            at(offset),
+        )
+    };
+    let open = [
+        state(9, "waiting_on_operator"),
+        question(10, "Rebase?"),
+        tool(11),
+        input(12),
+    ];
+    let fold = WaitFold::of(&open);
+    let waiting = fold.waiting().expect("the question still waits");
+    assert_eq!(
+        (waiting.kind, waiting.since),
+        (Kind::BlockedQuestion, time(10))
+    );
+    // A state published only after the park counts as well.
+    let late = [
+        question(10, "Rebase?"),
+        state(10, "waiting_on_operator"),
+        tool(11),
+    ];
+    assert!(WaitFold::of(&late).waiting().is_some(), "state after park");
+    // The releases that remain.
+    for release in [
+        SessionEvent::session_resumed(SessionDeliverer::Human, at(13)),
+        state(13, "working"),
+        status(13, SessionStatus::Completed),
+    ] {
+        let events: Vec<_> = open.iter().cloned().chain([release.clone()]).collect();
+        assert_eq!(WaitFold::of(&events).waiting(), None, "{release:?}");
+    }
+    // A payload that does not parse is no published state: the old rule.
+    let garbled =
+        SessionEvent::session_activity_observation(ah_agent_activity::STATE_EVENT, "{", at(9));
+    assert_eq!(
+        WaitFold::of(&[garbled, question(10, "?"), tool(11)]).waiting(),
+        None
+    );
+}
+
+/// The inbox lists what the session list lists: a session that exists only
+/// as a recording (no store row, as a recorded launch whose row write failed
+/// or never ran) and parks is an inbox item, under the session list's tenant
+/// and filter rules (single-user mode only, not under a project filter or
+/// another organization's filter). A recording-only session that was released
+/// or has a final outcome is not an item.
+///
+/// The recordings are real `events.ahr` files written by the server's own
+/// writer, and the state is the mock dependencies' in-memory store with no
+/// rows: the defect is exactly that the store holds none.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#how-the-server-serves-it
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_ni_m3_the_inbox_lists_a_recording_only_session() {
+    let temp = tempfile::TempDir::new().expect("recordings tempdir");
+    let recordings_dir = temp.path().join("recordings");
+    let writer = crate::ahr_events::AhrEventWriterRegistry::new(
+        recordings_dir.clone(),
+        ah_core::EventStoragePolicy::AhrOnly,
+    );
+    let recordings: [(&str, Vec<SessionEvent>); 3] = [
+        (
+            "recording-only-parked",
+            vec![status(1, SessionStatus::Running), parked(10)],
+        ),
+        (
+            "recording-only-released",
+            vec![
+                status(1, SessionStatus::Running),
+                parked(10),
+                SessionEvent::session_resumed(SessionDeliverer::Human, at(11)),
+            ],
+        ),
+        (
+            "recording-only-completed",
+            vec![
+                status(1, SessionStatus::Running),
+                parked(10),
+                status(12, SessionStatus::Completed),
+            ],
+        ),
+    ];
+    for (id, events) in &recordings {
+        for event in events {
+            writer.write_event(id, event, 0).expect("write recording event");
+        }
+        writer.flush_session(id);
+    }
+    let state_in = |mode: crate::config::DeploymentMode| {
+        let recordings_dir = recordings_dir.clone();
+        async move {
+            crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig {
+                recordings_dir: Some(recordings_dir),
+                deployment_mode: mode,
+                ..Default::default()
+            })
+            .await
+            .expect("mock dependencies")
+            .into_state()
+        }
+    };
+    let org = ah_local_db::DEFAULT_TENANT_ID;
+    let listed = |inbox: InboxResponse| {
+        inbox.items.into_iter().map(|item| item.session.id).collect::<Vec<_>>()
+    };
+
+    let state = state_in(crate::config::DeploymentMode::SingleUser).await;
+    let inbox = inbox_for(&state, &FilterQuery::default(), org, None, true)
+        .await
+        .expect("inbox");
+    assert_eq!(listed(inbox.clone()), vec!["recording-only-parked"]);
+    assert_eq!(
+        inbox.items[0].id,
+        format!("recording-only-parked@{}", at(10)),
+        "the wait starts at the recorded park"
+    );
+
+    // The session list's filter rules: a project or another organization
+    // narrows recording-only sessions away (they carry neither), the
+    // caller's own organization does not.
+    let project = FilterQuery {
+        project_id: Some("p-1".to_string()),
+        ..FilterQuery::default()
+    };
+    let inbox = inbox_for(&state, &project, org, None, true).await.expect("inbox");
+    assert!(listed(inbox).is_empty(), "a project filter");
+    let other_org = FilterQuery {
+        org_id: Some("11111111-1111-1111-1111-111111111111".to_string()),
+        ..FilterQuery::default()
+    };
+    let inbox = inbox_for(&state, &other_org, org, None, true).await.expect("inbox");
+    assert!(listed(inbox).is_empty(), "another organization");
+    let own_org = FilterQuery {
+        org_id: Some(org.to_string()),
+        ..FilterQuery::default()
+    };
+    let inbox = inbox_for(&state, &own_org, org, None, true).await.expect("inbox");
+    assert_eq!(listed(inbox), vec!["recording-only-parked"], "own org");
+
+    // A multi-tenant server never lists unscoped recordings.
+    let hosted = state_in(crate::config::DeploymentMode::MultiTenant).await;
+    let inbox = inbox_for(&hosted, &FilterQuery::default(), org, None, false)
+        .await
+        .expect("inbox");
+    assert!(listed(inbox).is_empty(), "hosted");
+    // The caller's scope decides, not the deployment mode alone: a caller
+    // that may not see unscoped sessions sees no recording-only one.
+    let inbox = inbox_for(&state, &FilterQuery::default(), org, None, false)
+        .await
+        .expect("inbox");
+    assert!(listed(inbox).is_empty(), "allow_unscoped = false");
+}
+
+/// The inbox has no pages, so it does not inherit the session list's page
+/// window over recordings (the newest few hundred by modification time). A
+/// parked session stops writing to its recording, so once enough newer
+/// recordings exist the window would drop it although nothing answered it.
+/// The inbox scans every recording; a recording that changes is read again
+/// (here: its session completes and leaves the inbox).
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#how-the-server-serves-it
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_ni_m3_a_parked_recording_older_than_the_list_window_stays_in_the_inbox() {
+    let temp = tempfile::TempDir::new().expect("recordings tempdir");
+    let recordings_dir = temp.path().join("recordings");
+    let writer = crate::ahr_events::AhrEventWriterRegistry::new(
+        recordings_dir.clone(),
+        ah_core::EventStoragePolicy::AhrOnly,
+    );
+    let parked_id = "recording-only-parked-long-ago";
+    for event in [status(1, SessionStatus::Running), parked(10)] {
+        writer.write_event(parked_id, &event, 0).expect("write recording event");
+    }
+    writer.flush_session(parked_id);
+    let parked_path = crate::ahr_events::events_ahr_path(&recordings_dir, parked_id);
+    let a_day_ago = std::time::SystemTime::now() - Duration::from_secs(24 * 60 * 60);
+    std::fs::File::options()
+        .write(true)
+        .open(&parked_path)
+        .and_then(|file| file.set_modified(a_day_ago))
+        .expect("age the parked recording");
+    // More newer recordings than the list's default window (200) holds.
+    for index in 0..250 {
+        let id = format!("recording-only-newer-{index:03}");
+        writer
+            .write_event(&id, &status(20, SessionStatus::Completed), 0)
+            .expect("write recording event");
+        writer.flush_session(&id);
+    }
+    let state = crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig {
+        recordings_dir: Some(recordings_dir.clone()),
+        deployment_mode: crate::config::DeploymentMode::SingleUser,
+        ..Default::default()
+    })
+    .await
+    .expect("mock dependencies")
+    .into_state();
+    let org = ah_local_db::DEFAULT_TENANT_ID;
+    let ids = |inbox: InboxResponse| {
+        inbox.items.into_iter().map(|item| item.session.id).collect::<Vec<_>>()
+    };
+
+    let inbox = inbox_for(&state, &FilterQuery::default(), org, None, true)
+        .await
+        .expect("inbox");
+    assert_eq!(ids(inbox), vec![parked_id]);
+    // Read again: the same answer.
+    let inbox = inbox_for(&state, &FilterQuery::default(), org, None, true)
+        .await
+        .expect("inbox");
+    assert_eq!(ids(inbox), vec![parked_id]);
+
+    // The session completes: its recording changes and is read again.
+    writer
+        .write_event(parked_id, &status(30, SessionStatus::Completed), 0)
+        .expect("write recording event");
+    writer.flush_session(parked_id);
+    let inbox = inbox_for(&state, &FilterQuery::default(), org, None, true)
+        .await
+        .expect("inbox");
+    assert!(ids(inbox).is_empty(), "a completed session is no item");
+}
+
+/// The inbox reads only the recordings of sessions the store does not hold.
+/// The daemon writes a recording for every recorded session, so most
+/// recordings belong to store-backed sessions, and those are the ones that
+/// keep growing: reading them would re-parse every active recording on each
+/// park and release (the cache-expiry notifier reads the inbox on each). A
+/// store-backed session's recording is never parsed, so it is never cached.
+///
+/// The store is the mock dependencies' in-memory one, as in
+/// `test_ni_m3_the_inbox_lists_a_recording_only_session`.
+///
+/// @tag inbox-prioritization
+/// @tag unit
+/// @spec specs/Inbox-Prioritization.md#how-the-server-serves-it
+#[tokio::test]
+#[serial_test::parallel(env)]
+async fn test_ni_m3_the_inbox_does_not_read_the_recordings_of_store_backed_sessions() {
+    let temp = tempfile::TempDir::new().expect("recordings tempdir");
+    let recordings_dir = temp.path().join("recordings");
+    let state = crate::mock_dependencies::MockServerDependencies::new(crate::ServerConfig {
+        recordings_dir: Some(recordings_dir.clone()),
+        deployment_mode: crate::config::DeploymentMode::SingleUser,
+        ..Default::default()
+    })
+    .await
+    .expect("mock dependencies")
+    .into_state();
+    let request: ah_rest_api_contract::CreateTaskRequest =
+        serde_json::from_value(serde_json::json!({
+            "prompt": "store-backed",
+            "repo": {"mode": "none"},
+            "runtime": {"type": "local"},
+            "output": {"format": "text", "flavor": "native"},
+            "agents": [{
+                "agent": {"software": "claude", "version": "latest"},
+                "model": "test-model",
+                "count": 1,
+            }],
+        }))
+        .expect("a minimal task request");
+    let store_backed = state
+        .session_store
+        .create_session(&request)
+        .await
+        .expect("create a store-backed session")
+        .pop()
+        .expect("one session");
+    let writer = crate::ahr_events::AhrEventWriterRegistry::new(
+        recordings_dir.clone(),
+        ah_core::EventStoragePolicy::AhrOnly,
+    );
+    let recording_only = "recording-only-parked";
+    for id in [store_backed.as_str(), recording_only] {
+        for event in [status(1, SessionStatus::Running), parked(10)] {
+            writer.write_event(id, &event, 0).expect("write recording event");
+        }
+        writer.flush_session(id);
+    }
+
+    inbox_for(
+        &state,
+        &FilterQuery::default(),
+        ah_local_db::DEFAULT_TENANT_ID,
+        None,
+        true,
+    )
+    .await
+    .expect("inbox");
+    let read = state.inbox.recording_summaries().cached_session_ids();
+    assert!(read.contains(recording_only), "{read:?}");
+    assert!(
+        !read.contains(&store_backed),
+        "the store-backed session's recording was read: {read:?}"
+    );
 }
 
 /// Each park starts a wait at its time, each release ends it, and a wait
@@ -365,6 +775,7 @@ fn wire(id: &str, priority: SessionPriority, boost_until: Option<u64>, entered: 
             host: None,
             agent: ah_domain_types::AgentSoftware::Claude,
             status: SessionStatus::Stopped,
+            handle: None,
             label: String::new(),
         },
         priority,

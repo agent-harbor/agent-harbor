@@ -39,6 +39,22 @@ pub enum Blocker {
     Unobservable(&'static str),
 }
 
+impl Blocker {
+    /// The blocker's name on the wire (`session.activity.checkpoint`): stable,
+    /// lower snake case, and `unobservable:<field>` for OD-19 (c).
+    pub fn label(&self) -> String {
+        match self {
+            Blocker::TurnRunning => "turn_running".to_owned(),
+            Blocker::ToolExecution => "tool_execution".to_owned(),
+            Blocker::SubAgent => "sub_agent".to_owned(),
+            Blocker::Menu => "menu".to_owned(),
+            Blocker::Dialog => "dialog".to_owned(),
+            Blocker::Question => "question".to_owned(),
+            Blocker::Unobservable(field) => format!("unobservable:{field}"),
+        }
+    }
+}
+
 /// Every reason `record` is not a safe checkpoint, in a fixed order. Empty when
 /// it is one.
 pub fn checkpoint_blockers(record: &ActivityRecord) -> Vec<Blocker> {

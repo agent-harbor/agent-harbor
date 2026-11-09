@@ -40,6 +40,8 @@ use tempfile::TempDir;
 
 #[path = "common/failure_log.rs"]
 mod failure_log;
+#[path = "common/isolated_keychain.rs"]
+mod isolated_keychain;
 use failure_log::FailureLog;
 
 const SUITE: &str = "chat-history-bundle";
@@ -63,9 +65,13 @@ impl Device {
             history_key: [key_byte; 32],
         };
         std::fs::create_dir_all(device.home()).expect("mkdir home");
+        // macOS keeps the history key in the login Keychain only; give this
+        // home one of its own (see the module).
+        isolated_keychain::provision(&device.home());
         std::fs::create_dir_all(device.runtime_dir()).expect("mkdir runtime dir");
-        // A pre-provisioned chat history key keeps the store off the OS
-        // keychain, which a headless test host may not have.
+        // A pre-provisioned chat history master key: on Linux it keeps the
+        // store off the Secret Service, which a headless test host may not
+        // have; on macOS the first `ah` imports it into the test keychain.
         std::fs::write(device.key_file(), device.history_key).expect("write chat history key");
         device
     }

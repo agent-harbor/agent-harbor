@@ -10,6 +10,14 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+# OpenTelemetry spans of item transactions (`telemetry`): the
+# `ah.active_proxy.transaction` child span of the exchange's LLM generation
+# span (`specs/OpenTelemetry-Observability-Export.md`). Optional, so a
+# consumer that only needs the shield or the assembler links no exporter.
+otel = ["dep:ah-otel"]
+
 [dependencies]
 # Department shielding (`shield`): the session trust class and the
 # `TrustedLocalWitness` that makes cleartext rehydration structurally
@@ -20,6 +28,8 @@ ah-config-types = { workspace = true }
 ah-domain-types = { workspace = true }
 # EP14: the shared provider usage normaliser behind `wire::normalize_usage`.
 ah-llm-cost = { workspace = true }
+# Feature `otel`: the span model and W3C trace context of the transaction span.
+ah-otel = { workspace = true, optional = true }
 # Keyed candidate digests: the precondition every correction proposal names
 # and the deployment-keyed original/delivered digests of the audit record
 # (`specs/Active-Proxy.md` §"Audit and observability"). Blake3 is the digest
@@ -48,6 +58,9 @@ tungstenite = { version = "0.24", default-features = false }
 zeroize = "1.8"
 
 [dev-dependencies]
+# The unit tests cover the `otel` feature's transaction span
+# (`transaction::tests`).
+ah-active-proxy = { path = ".", features = ["otel"] }
 # Schema oracles only: every fixture event must deserialize through the same
 # provider SDK types llm-api-proxy already uses, so the fragmentation corpus
 # cannot drift into shapes a real provider never emits.

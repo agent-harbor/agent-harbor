@@ -1331,6 +1331,123 @@ file groups on disk without restarting or compacting:
        Manager Journal entries matching its campaign or repositories plus workspace-wide
        `fleet` entries, preventing a firehose of unrelated campaign updates.
 
+### Opening the queue does not take the daemon's write lock
+
+A producer opens the queue on the same SQLite file the daemon writes to
+constantly, so every open competes for the file's one write lock. Four rules
+keep an open from costing a launch its start:
+
+- **An open of a database already at the current schema takes no write lock.**
+  The schema is inspected read-only and the open proceeds. Only a database that
+  must be migrated is written, and it is written under the migration lock
+  (`ah_notification_migration_lock`). Opening a current store while another
+  connection holds the write lock succeeds at once.
+- **An open never re-issues `journal_mode = WAL` on a database already in WAL.**
+  Assigning it can ask SQLite for an exclusive transition lock that the busy
+  handler cannot wait on (see `ah-local-db`'s `ensure_sqlite_file_uses_wal`).
+  The mode is checked first and assigned only when it differs.
+- **A launch's optional opens are bounded.** The notification store and the
+  workspace feed are not needed to start the agent. Each is given at most
+  `LAUNCH_DATABASE_LOCK_WAIT` (5 s) for the database's write lock. When that
+  bound passes, the launch goes on without the channel and says why, once, on
+  the terminal and in the log, naming the cause: the daemon database is locked
+  by another writer.
+- **Every write a launch makes is bounded, and a bound that passes is named.**
+  The bound on an open covers the pool the open returns: a database opened with
+  `MigrationLockWait::AtMost(bound)` gives its connections a `busy_timeout` of
+  `bound`, so a later write (the session row, its status, the run's origin) fails
+  after `bound`, not after the runtime default of 60 s. The failure is reported on
+  the terminal and in the log with its cause (the daemon database stayed
+  write-locked by another process for the launch's bound), and the launch goes
+  on without that write.
+- **The daemon is the single writer** (next section).
+
+### The daemon is the single writer
+
+SQLite admits one writer at a time. With a daemon and several long-running
+viewers (`ah` launchers, recorders, reviewers) each holding its own write
+transaction, every writer queues behind every other, and a launch that only
+wanted to say "I finished" waited minutes on `database is locked`. The daemon is
+the one process that must write the file, so a viewer asks it to.
+
+**Decision.** The route below (forward over the daemon's existing control
+socket, a direct-write fallback for an old or absent daemon, and tolerance of
+old viewers' direct writes) was chosen by the manager agent `agent-upgrades`
+over bounded direct writes alone and a separate write socket. It is not yet
+approved by a named person.
+
+**Route.** A viewer sends the daemon a `QueueWrite` request on the daemon's
+control socket (`ControlRequest::QueueWrite`, `ah-core`'s `control_plane_wire`).
+The payload is a `QueueWriteRequest` (`ah-notification-routing`'s
+`queue_forward`): a protocol version, the database file the write is for, and one
+operation: `append`, `supersede`, `retract` (the three mutations of
+`AgentEventQueue`), or `mirror_to_feed` (the workspace-feed entry that mirrors a
+`session.*` event); the readers' cursor operations (`drain`, `claim`,
+`advance_cursor`); and the monitor's presence operations (`heartbeat`,
+`record_delivery`, `withdraw`). The answer is a `QueueWriteReply` or a refusal with a kind.
+The control socket is the route because it already attests its peer: the daemon
+refuses the request to any peer the kernel does not attest unsandboxed, since the
+write names a session and an organization and appends to that session's queue,
+which its agent reads as instructions from Agent Harbor. A sandboxed process
+keeps its append-only endpoints (§ _A launched sub-session and its supervisor_,
+the drain endpoints).
+
+The trust boundary is therefore _an unsandboxed process of the daemon's own
+user_. That process is trusted with every field of the request (organization,
+session, reader, trust, positions): it could already write `daemon.sqlite`
+directly, so the route widens nothing for it, and the daemon checks only what it
+can check without a peer identity (database, version, admission, reserved
+source). On Windows the sandbox attestation is not available and the gate
+admits the peer (`authorize_session_steering`); the named pipe's access control
+is the only boundary there.
+
+**What the daemon checks.** It performs the write only on the database it owns
+(`wrong_database` otherwise), only at the protocol version it speaks, and it
+re-applies default-deny admission and the reserved retraction source on its own
+allowlist, because a viewer's claim that an event is admitted is not evidence.
+
+**What the viewer does with the answer.**
+
+- _Performed_: done. The viewer never opened a write transaction.
+- _Unavailable_ (no running daemon, a daemon that predates the request and closes
+  the connection on it, a sandboxed caller, an unreadable answer) or _declined as
+  version skew_ (`wrong_database`, `unsupported_version`, `unsupported`,
+  `not_admitted`): the viewer writes the file itself, exactly as before. A write
+  is never lost to a version mismatch in either direction. A viewer older than
+  this rule never forwards and writes directly; the daemon tolerates it, because
+  its own writes are ordinary writers of one WAL file under SQLite's busy handler.
+- _Failed_ (the daemon tried and its database was locked) or _no answer within
+  `LAUNCH_DATABASE_LOCK_WAIT`_: the viewer does **not** write the file itself,
+  because it would wait on the same lock. The run goes on without the
+  notification and says why, once, on the terminal and in the log.
+- _Unavailable_ (the daemon could not open its own store for the write, for
+  instance for lack of descriptors): nothing was attempted, so the viewer writes
+  directly, as for an absent daemon.
+
+**The daemon gives up before its viewer does.** The daemon works on one write
+for at most `DAEMON_WRITE_BUDGET` (4 s) and then rolls its transaction back and
+answers _Failed_; the viewer waits `LAUNCH_DATABASE_LOCK_WAIT` (5 s). Otherwise a
+drain or a claim the daemon finished after its viewer stopped waiting would have
+moved the reader's cursor and lost the events it handed over. In the last
+instants before the deadline the two can still cross; a reader that must not
+lose an event there has no protocol answer yet (see the issue).
+
+**Which writers moved** (the notification channel): `AgentEventQueue::append`,
+`supersede` and `retract` for every producer built on `ProgressChannel`
+(`session.finished`, `session.slow`, `workflow.milestone_landed`,
+`safety.prompt.parked`, `issue.confirmed`, the anti-halting `stall.*` events and
+the proxy-silence incidents), and the workspace-feed mirror of the `session.*`
+kinds. These are the events in `agent_session_events`. Also moved: the readers'
+cursor writes (`drain_for_reader_above`, `claim_unless_delivered_elsewhere`,
+`advance_reader_cursor`) of the drain endpoints, and the monitor's presence
+(`heartbeat`, `record_delivery_above`, `withdraw`), whose heartbeat is the
+steadiest viewer write.
+
+**Which writers did not move** are listed, with the reason, in the issue that
+records the gap (`issues/2026-11-07-a-launch-waits-on-daemon-sqlite-for-the-notification-store.org`).
+They are not covered by this rule and remain direct writers until each has a
+route of its own.
+
 ### Whose queue a producer publishes to
 
 The queue is session-scoped, so a producer has to name a recipient session, and

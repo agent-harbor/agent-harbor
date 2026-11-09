@@ -2769,6 +2769,28 @@ where
     future.await
 }
 
+/// The model the session's metadata names for a direct launch: the one the
+/// agent CLI is given.
+///
+/// A model chosen after `--` is the one the agent runs: Agent Harbor then adds
+/// no `--model` of its own, not even the operator's `ah --model`
+/// (`specs/CLI/direct-launchers.md` § "Arguments after `--`"). Otherwise it is
+/// `ah`'s own `--model`, and with neither the recorder records its `default`
+/// stand-in, which the agent's own report may replace later.
+fn recorded_launch_model(
+    agent: AgentSoftware,
+    ah_model: Option<&str>,
+    passthrough: &[String],
+) -> Option<String> {
+    // A bare `--model` after `--` still suppresses `ah`'s own, so it names
+    // no model rather than falling back to one the agent was never given.
+    if ah_agents::passthrough_args::selects_model(agent, passthrough) {
+        ah_agents::passthrough_args::selected_model(agent, passthrough)
+    } else {
+        ah_model.map(str::to_string)
+    }
+}
+
 /// Generate a direct-launcher Args struct for a specific agent.
 /// One agent launch, independent of which subcommand spelled it.
 ///
@@ -2930,8 +2952,32 @@ impl AgentLaunch {
         // local agent to record or to detach from, so neither the recorder
         // nor the detach decision below applies.
         if let Some(server) = server_target {
+            // The session-creation request a server target receives has no
+            // name field yet (`specs/Session-Handles.md` § Implementation
+            // status: milestone M5 adds it to `CreateTaskRequest`), and a
+            // name accepted here and then dropped would leave the caller
+            // quoting a handle nothing holds.
+            if let Some(name) = &self.common.name {
+                anyhow::bail!(
+                    "--name {name} cannot be sent to server {server} yet; launch without --name \
+                     there, or on this machine"
+                );
+            }
             return self.run_on_server(&server).await;
         }
+
+        // SH-AREQ5: a `--name` a live session holds, without `--replace`,
+        // refuses the launch HERE — before the detach decision, so a detached
+        // and a foreground launch refuse alike, and before a recorded launch
+        // opens its remote LLM proxy capture session, binds its fork endpoint
+        // or starts its monitors, none of which a later refusal undoes. The
+        // registration checks again, and the store a third time as the row is
+        // written, which is what decides a race between two launches.
+        crate::session_priority::refuse_a_held_launch_name(
+            self.common.requested_name().as_ref(),
+            !self.common.no_record,
+        )
+        .await?;
 
         // The detach decision, resolved through the one helper every
         // launching command uses, before any work is done — so a
@@ -2939,7 +2985,41 @@ impl AgentLaunch {
         // agent run. The child re-execs this same argv with
         // `AH_DETACHED_CHILD` set, which is what stops it detaching
         // again.
-        let work = crate::detach::DetachableWork {
+        let work = self.detachable_work(empty_start, json, priority);
+        // The same session facts the detached registration writes, for the
+        // row a recorded foreground launch registers itself.
+        let launch_session = work.launch_session();
+        // A recorded launch a terminal shows becomes its viewer: the agent runs
+        // in a detached runner, and this process only draws it (Live-Upgrades
+        // LU-M3). Anything else keeps the in-process recorder it always had.
+        let view = cfg!(unix)
+            && crate::detach::foreground_viewer_wanted(
+                std::env::var_os(crate::detach::FOREGROUND_VIEWER_ENV).as_deref(),
+            )
+            && !self.common.no_record
+            && !self
+                .common
+                .recording_headless(crate::common_agent_flags::viewer_terminal_available());
+        crate::detach::run_detachable_or_view(
+            work,
+            view,
+            // Boxed: the body's future is large, and inlining it into `run`
+            // overflows the entrypoint stack in debug builds.
+            Box::pin(self.run_in_this_process(launch_session, resolved_priority)),
+        )
+        .await
+    }
+
+    /// What the detach decision runs, and what every session row this launch
+    /// registers is written from ([`crate::detach::DetachableWork::launch_session`]).
+    fn detachable_work(
+        &self,
+        empty_start: bool,
+        json: bool,
+        priority: ah_domain_types::SessionPriority,
+    ) -> crate::detach::DetachableWork {
+        let agent = self.agent;
+        crate::detach::DetachableWork {
             // The person-versus-agent split, and the ONLY place it is
             // taken: `auto` is the parameter M4 made it, and an empty
             // start supplies a different one. See
@@ -2972,29 +3052,8 @@ impl AgentLaunch {
             final_message: self.final_message_format(),
             priority: Some(priority),
             description: self.common.description.clone(),
-        };
-        // The same session facts the detached registration writes, for the
-        // row a recorded foreground launch registers itself.
-        let launch_session = work.launch_session();
-        // A recorded launch a terminal shows becomes its viewer: the agent runs
-        // in a detached runner, and this process only draws it (Live-Upgrades
-        // LU-M3). Anything else keeps the in-process recorder it always had.
-        let view = cfg!(unix)
-            && crate::detach::foreground_viewer_wanted(
-                std::env::var_os(crate::detach::FOREGROUND_VIEWER_ENV).as_deref(),
-            )
-            && !self.common.no_record
-            && !self
-                .common
-                .recording_headless(crate::common_agent_flags::viewer_terminal_available());
-        crate::detach::run_detachable_or_view(
-            work,
-            view,
-            // Boxed: the body's future is large, and inlining it into `run`
-            // overflows the entrypoint stack in debug builds.
-            Box::pin(self.run_in_this_process(launch_session, resolved_priority)),
-        )
-        .await
+            name: self.common.requested_name(),
+        }
     }
 
     /// Where this launch's agent leaves its final message in the detached log,
@@ -3071,7 +3130,7 @@ impl AgentLaunch {
              inbox or `ah session priority` can see; launch without `--no-record` (or with \
              `--detach`) to give the session a priority",
         )
-        .await;
+        .await?;
 
         // No recording — run the agent directly
         let mut common = self.common;
@@ -3232,7 +3291,8 @@ impl AgentLaunch {
             recording_backend_for(headless, hooks_available, initial_input.as_deref());
         let notification_socket =
             monitoring_enabled.then(|| recording_notification_socket(&session_id));
-        let agent_model = self.common.model.clone();
+        let agent_model =
+            recorded_launch_model(agent, self.common.model.as_deref(), &self.extra_args);
         let task_prompt = recording_task_prompt(prompt);
         let workspace_provider = recording_workspace_provider();
         let remote_starting_point = recording_remote_starting_point();
@@ -3448,7 +3508,36 @@ impl AgentLaunch {
             daemon_unreachable_after: None,
             passthrough: false,
             cmd: None,
-            session_socket: None,
+            // The runner serves its viewers a follower socket whose snapshot
+            // carries the screen, cursor and modes (`specs/Live-Upgrades.md` §
+            // The runner's duties, duty 3), so a viewer attaching late, or
+            // after a viewer upgrade, repaints exactly. It is private: the
+            // agent is not told about it. Unix only: a Windows named pipe
+            // leaves no file for `ah session attach` to discover, and there
+            // an unattested peer may steer it (LU-W1 owns that platform).
+            // Its directory is created private to this user first, and one
+            // that cannot be (another account owns it) means no socket: the
+            // viewers then attach through the daemon.
+            session_socket: cfg!(unix)
+                .then(|| {
+                    crate::session_cmd::ensure_local_session_socket_dir(&session_id)
+                        .map_err(|error| {
+                            tracing::warn!(
+                                session_id = %session_id,
+                                error = %error,
+                                "cannot create the session's socket directory; the runner \
+                                 serves no follower socket"
+                            );
+                        })
+                        .ok()
+                })
+                .flatten()
+                .map(|_| {
+                    crate::session_cmd::launch_runner_session_socket(&session_id)
+                        .display()
+                        .to_string()
+                }),
+            private_session_socket: true,
             parent_recorder_socket: None,
             runner_manifest: None,
             notification_socket,
@@ -3616,7 +3705,7 @@ impl AgentLaunch {
                 crate::detach::FOREGROUND_LAUNCH_ROLE,
                 record_args.task_manager_socket.is_some(),
             )
-            .await;
+            .await?;
             // The daemon this launch just failed to start is the one the
             // recorder would dial next; tell it so, rather than have the
             // launch wait for the same failing discovery twice.
@@ -3840,6 +3929,52 @@ mod tests {
     fn wrapper_options(line: &[String]) -> Vec<&str> {
         let separator = line.iter().position(|arg| arg == "--").expect("a `--`");
         line[..separator].iter().map(String::as_str).collect()
+    }
+
+    /// A direct launch's recorded model is the one its agent runs: a model
+    /// chosen after `--` (which suppresses `ah`'s own `--model`), else `ah`'s
+    /// `--model`, else none.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_model_chosen_after_the_separator_is_the_launch_model() {
+        let passthrough =
+            |list: &[&str]| list.iter().map(|arg| arg.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            recorded_launch_model(
+                AgentSoftware::Claude,
+                None,
+                &passthrough(&["--model", "fable"])
+            ),
+            Some("fable".to_string())
+        );
+        assert_eq!(
+            recorded_launch_model(
+                AgentSoftware::Claude,
+                Some("opus"),
+                &passthrough(&["--model=sonnet"])
+            ),
+            Some("sonnet".to_string())
+        );
+        assert_eq!(
+            recorded_launch_model(
+                AgentSoftware::Claude,
+                Some("opus"),
+                &passthrough(&["--verbose"])
+            ),
+            Some("opus".to_string())
+        );
+        assert_eq!(
+            recorded_launch_model(AgentSoftware::Claude, None, &passthrough(&["--verbose"])),
+            None
+        );
+        assert_eq!(
+            recorded_launch_model(
+                AgentSoftware::Claude,
+                Some("opus"),
+                &passthrough(&["--model", "--verbose"])
+            ),
+            None
+        );
     }
 
     /// Account Limits Dashboard AL2b: a launch on a stored account hands the
@@ -4426,6 +4561,124 @@ mod tests {
             "{} launchers are generated and {} are asserted ({covered:?}); every launcher the \
              macro defines gets these flags, so every launcher is checked for them",
             generated,
+            covered.len(),
+        );
+    }
+
+    /// SH-AREQ1: `--name` and `--replace` are declared on every generated
+    /// launcher and on `ah session new` (both flatten `CommonAgentFlags`),
+    /// parse into the shared struct, and reach the `LaunchSession` the launch
+    /// registers its session row from (`DetachableWork::launch_session`, for a
+    /// detached and a recorded foreground launch alike), checked three ways
+    /// (declared, parsed, carried), because a flag accepted and then dropped
+    /// is worse than one that does not exist. `--replace` alone is refused: it
+    /// takes a name over and names nothing.
+    ///
+    /// Fails if a launcher lacks either flag, if `--name` is not carried as
+    /// the name it was given, or if `--replace` is lost on the way.
+    ///
+    /// @tag ah-cli
+    /// @tag cli
+    /// @tag unit
+    #[test]
+    #[serial_test::parallel(env)]
+    fn sh_areq1_every_launcher_accepts_name_and_replace() {
+        let requested = crate::run_sessions::RequestedName {
+            name: ah_domain_types::session_handle::SessionName::parse(
+                "webui-term-links@agent-upgrades",
+            )
+            .expect("a valid name"),
+            replace: true,
+        };
+        /// Parse `args` with the flags of `$type` and check the shared
+        /// struct and the start arguments both carry the name.
+        macro_rules! assert_carries_name_and_replace {
+            ($($name:literal => $type:ty, $agent:expr;)*) => {{
+                let mut covered: Vec<&'static str> = Vec::new();
+                $({
+                    let command = || <$type as clap::Args>::augment_args(clap::Command::new("probe"));
+                    let matches = command()
+                        .try_get_matches_from([
+                            "probe",
+                            "--name",
+                            "webui-term-links@agent-upgrades",
+                            "--replace",
+                        ])
+                        .unwrap_or_else(|error| panic!("`ah {}`: {error}", $name));
+                    let parsed = <$type as clap::FromArgMatches>::from_arg_matches(&matches)
+                        .unwrap_or_else(|error| panic!("`ah {}`: {error}", $name));
+                    assert_eq!(
+                        parsed.common.requested_name().as_ref(),
+                        Some(&requested),
+                        "`ah {}` parsed --name and --replace into the shared struct",
+                        $name,
+                    );
+                    // What the launch registers its session row from, detached
+                    // or recorded in the foreground: `DetachableWork`'s
+                    // `LaunchSession`.
+                    let launch = AgentLaunch {
+                        agent: $agent,
+                        prompt: None,
+                        prompt_file: None,
+                        common: parsed.common,
+                        detach: parsed.detach,
+                        extra_args: Vec::new(),
+                        subcommand_words: 1,
+                    };
+                    let work = launch.detachable_work(
+                        false,
+                        false,
+                        ah_domain_types::SessionPriority::default(),
+                    );
+                    assert_eq!(
+                        work.launch_session().name.as_ref(),
+                        Some(&requested),
+                        "`ah {}` carried --name and --replace onto the session it registers",
+                        $name,
+                    );
+                    let error = command()
+                        .try_get_matches_from(["probe", "--replace"])
+                        .expect_err("--replace without --name is refused");
+                    assert_eq!(
+                        error.kind(),
+                        clap::error::ErrorKind::MissingRequiredArgument,
+                        "`ah {}`: --replace alone: {error}",
+                        $name,
+                    );
+                    covered.push($name);
+                })*
+                covered
+            }};
+        }
+
+        let covered = assert_carries_name_and_replace! {
+            "codex" => CodexArgs, AgentSoftware::Codex;
+            "claude" => ClaudeArgs, AgentSoftware::Claude;
+            "copilot" => CopilotArgs, AgentSoftware::Copilot;
+            "gemini" => GeminiArgs, AgentSoftware::Gemini;
+            "goose" => GooseArgs, AgentSoftware::Goose;
+            "amp" => AmpArgs, AgentSoftware::Amp;
+            "cursor" => CursorArgs, AgentSoftware::CursorCli;
+            "cursor-gui" => CursorGuiArgs, AgentSoftware::Cursor;
+            "cursor-agent" => CursorAgentArgs, AgentSoftware::CursorCli;
+            "opencode" => OpencodeArgs, AgentSoftware::Opencode;
+            "qwen" => QwenArgs, AgentSoftware::Qwen;
+            "grok" => GrokArgs, AgentSoftware::Grok;
+            "muse" => MuseArgs, AgentSoftware::Muse;
+            "antigravity" => AntigravityGuiArgs, AgentSoftware::Antigravity;
+            "agy" => AntiGravityArgs, AgentSoftware::AntiGravity;
+            "session new" => crate::session_cmd::SessionNewArgs, AgentSoftware::Claude;
+        };
+
+        // Every generated launcher, measured from the source as the
+        // `--branch`/`--role` cell above does, plus `ah session new`.
+        let generated =
+            include_str!("agent_launchers.rs").matches("\ndefine_agent_launcher!(").count();
+        assert_eq!(
+            covered.len(),
+            generated + 1,
+            "{generated} launchers are generated, plus `ah session new`, and {} are asserted \
+             ({covered:?})",
             covered.len(),
         );
     }

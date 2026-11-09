@@ -409,7 +409,7 @@ pub async fn single_user_refusal(
     };
     let listing = match connected.as_deref() {
         Some([]) => "No executor is connected to this server; enroll one (`ah login` on the \
-                     machine, or `ah enroll install` with a token from `ah executors mint-token`)."
+                     machine, or `ah login --bootstrap-token-file` with a token from `ah executors mint-token`)."
             .to_string(),
         Some(connected) => format!(
             "Connected executors (with what each advertises in `connectedExecutors`): {}.",

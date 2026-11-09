@@ -101,6 +101,173 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(30);
 /// to the device's cache after the check cannot change what the agent trusts.
 pub const REMOTE_CA_FILE_NAME: &str = "remote-proxy-ca.pem";
 
+/// The file `ah` writes the launch's capture-session replay to, in the
+/// launch's output directory, for `--remote-proxy-capture-session-request`
+/// (LRC-AREQ5 of `specs/LLM-Request-Capture.md`).
+pub const CAPTURE_SESSION_REQUEST_FILE_NAME: &str = "capture-session-request.json";
+
+/// The shortest time between two capture-session requests of one relay
+/// (LRC-AREQ5): a proxy that keeps closing sessions, or refuses to open
+/// one, gets at most one request per interval, whatever the agent does.
+/// After a failed request the wait doubles, up to
+/// [`CAPTURE_SESSION_REOPEN_LONGEST`] (decision Q118).
+pub const CAPTURE_SESSION_REOPEN_INTERVAL: Duration = Duration::from_secs(10);
+
+/// The longest wait between two capture-session requests of one relay whose
+/// requests keep failing (decision Q118 of `specs/Remote-LLM-Proxy.md`).
+pub const CAPTURE_SESSION_REOPEN_LONGEST: Duration = Duration::from_secs(300);
+
+/// How long a relay waits between its capture-session requests (LRC-AREQ5,
+/// decision Q118): `first` after a request, and after each failed one twice
+/// the wait before, up to `longest`, until a tunnel opens under the session
+/// it presents. Production relays use [`ReopenBackoff::default`]; a test
+/// shortens it through [`CaptureSessionReplay::with_backoff`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReopenBackoff {
+    /// The wait after a request, and after the first failed one.
+    pub first: Duration,
+    /// The longest wait.
+    pub longest: Duration,
+}
+
+impl Default for ReopenBackoff {
+    fn default() -> Self {
+        Self {
+            first: CAPTURE_SESSION_REOPEN_INTERVAL,
+            longest: CAPTURE_SESSION_REOPEN_LONGEST,
+        }
+    }
+}
+
+impl ReopenBackoff {
+    /// The wait after a failure that followed a wait of `previous`.
+    fn after_failure(self, previous: Duration) -> Duration {
+        previous.saturating_mul(2).min(self.longest).max(self.first)
+    }
+}
+
+/// Whether the proxy's refusal (`status`, JSON `code`) of a tunnel says the
+/// capture session the relay presented is closed or unknown, so that a new
+/// session can serve the tunnel (LRC-AREQ5).
+pub fn refusal_names_an_unusable_capture_session(status: u16, code: &str) -> bool {
+    use super::capture::CaptureSessionError;
+    status == 403
+        && (code == CaptureSessionError::Expired.code()
+            || code == CaptureSessionError::Rejected.code())
+}
+
+/// The largest capture-session replay file accepted: the request (at most
+/// [`super::capture::MAX_CAPTURE_SESSION_REQUEST_BYTES`]) and a placeholder
+/// descriptor (about a kilobyte).
+const MAX_CAPTURE_SESSION_REPLAY_BYTES: usize =
+    super::capture::MAX_CAPTURE_SESSION_REQUEST_BYTES + 8 * 1024;
+
+/// What a relay needs to replace its capture session when the proxy closes
+/// it (LRC-AREQ5 of `specs/LLM-Request-Capture.md`): the exact request body
+/// the session was opened with, and the placeholder descriptor the proxy
+/// answered then (`None`: the account is not a held login). A replacement
+/// whose descriptor differs is not used, since the agent's placeholder login
+/// was written from the first one. Holds no secret.
+///
+/// Its file ([`CAPTURE_SESSION_REQUEST_FILE_NAME`]) is one JSON object,
+/// `{"request": {...}, "placeholder": {...}}` (`placeholder` omitted when
+/// there is none).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CaptureSessionReplay {
+    request: Vec<u8>,
+    placeholder: Option<serde_json::Value>,
+    /// Not in the file: the relay's own bounds.
+    backoff: ReopenBackoff,
+}
+
+/// The file form of [`CaptureSessionReplay`].
+#[derive(serde::Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CaptureSessionReplayFile {
+    request: serde_json::Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    placeholder: Option<serde_json::Value>,
+}
+
+impl CaptureSessionReplay {
+    /// The replay of a session opened with `request` and answered with
+    /// `placeholder`. The request is checked with the proxy's own parser, so
+    /// a request the proxy would refuse fails here; the error never quotes it.
+    pub fn new(
+        request: &serde_json::Value,
+        placeholder: Option<serde_json::Value>,
+    ) -> Result<Self, RelayError> {
+        let request = serde_json::to_vec(request)
+            .map_err(|_| RelayError::Invalid("the capture-session request is not JSON".into()))?;
+        super::capture::CaptureSessions::parse_request(&request).map_err(|error| {
+            RelayError::Invalid(format!("the capture-session request: {error}"))
+        })?;
+        if placeholder.as_ref().is_some_and(|value| !value.is_object()) {
+            return Err(RelayError::Invalid(
+                "the placeholder descriptor is not a JSON object".into(),
+            ));
+        }
+        Ok(Self {
+            request,
+            placeholder,
+            backoff: ReopenBackoff::default(),
+        })
+    }
+
+    /// The same replay, sent with `backoff` instead of the default bounds
+    /// (for a test that cannot wait minutes; nothing in a launch sets it).
+    /// A `longest` shorter than `first` is raised to it, so the wait never
+    /// shrinks after a failure (and `Duration::clamp` never sees inverted
+    /// bounds).
+    pub fn with_backoff(mut self, backoff: ReopenBackoff) -> Self {
+        self.backoff = ReopenBackoff {
+            first: backoff.first,
+            longest: backoff.longest.max(backoff.first),
+        };
+        self
+    }
+
+    /// Parse a replay file's contents.
+    pub fn parse(file: &[u8]) -> Result<Self, RelayError> {
+        // The serde error is dropped: it could quote the file.
+        let parsed: CaptureSessionReplayFile = serde_json::from_slice(file).map_err(|_| {
+            RelayError::Invalid(
+                "the capture-session replay is not {\"request\", \"placeholder\"} JSON".into(),
+            )
+        })?;
+        Self::new(&parsed.request, parsed.placeholder)
+    }
+
+    /// The file's contents, which [`CaptureSessionReplay::parse`] reads back.
+    pub fn to_file_bytes(&self) -> Result<Vec<u8>, RelayError> {
+        let request = serde_json::from_slice(&self.request)
+            .map_err(|_| RelayError::Invalid("the capture-session request is not JSON".into()))?;
+        serde_json::to_vec(&CaptureSessionReplayFile {
+            request,
+            placeholder: self.placeholder.clone(),
+        })
+        .map_err(|_| RelayError::Invalid("the capture-session replay is not JSON".into()))
+    }
+}
+
+/// Read the capture-session replay `ah` wrote for the relay
+/// ([`CAPTURE_SESSION_REQUEST_FILE_NAME`]). It is read once, before the
+/// agent starts, so the agent cannot change what the relay sends later.
+pub fn read_capture_session_replay(path: &Path) -> Result<CaptureSessionReplay, RelayError> {
+    use std::io::Read as _;
+    let limit = MAX_CAPTURE_SESSION_REPLAY_BYTES;
+    let invalid = |detail: String| RelayError::Invalid(format!("{}: {detail}", path.display()));
+    let file = std::fs::File::open(path).map_err(|error| invalid(error.to_string()))?;
+    let mut body = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|error| invalid(error.to_string()))?;
+    if body.len() > limit {
+        return Err(invalid(format!("larger than {limit} bytes")));
+    }
+    CaptureSessionReplay::parse(&body).map_err(|error| invalid(error.to_string()))
+}
+
 /// Hosts the agent reaches without any proxy (`NO_PROXY`).
 const NO_PROXY_HOSTS: &str = "localhost,127.0.0.1,::1";
 
@@ -135,6 +302,9 @@ pub struct RelayCredential {
     token: String,
     /// The shim key's text, when the launch runs a shim.
     shim_key: Option<String>,
+    /// What replaces the session when the proxy closes it (LRC-AREQ5);
+    /// `None`: the relay does not re-register. Holds no secret.
+    replay: Option<CaptureSessionReplay>,
 }
 
 impl std::fmt::Debug for RelayCredential {
@@ -190,6 +360,7 @@ impl RelayCredential {
             capture_session_id,
             token,
             shim_key: None,
+            replay: None,
         })
     }
 
@@ -207,6 +378,15 @@ impl RelayCredential {
         }
         self.shim_key = Some(key);
         Ok(self)
+    }
+
+    /// This credential with the replay of its capture session
+    /// ([`CaptureSessionReplay`]), so the relay can open a new session when
+    /// the proxy closes this one (LRC-AREQ5 of
+    /// `specs/LLM-Request-Capture.md`).
+    pub fn with_capture_session_replay(mut self, replay: CaptureSessionReplay) -> Self {
+        self.replay = Some(replay);
+        self
     }
 
     /// The session's shim key, when the launcher handed one.
@@ -467,10 +647,24 @@ struct RelayInner {
     /// How each tunnel reaches the proxy: the lookup, the remembered
     /// address and the transient retries (decision Q112).
     dialer: Dialer,
-    /// The `Proxy-Authorization` value. Secret: never logged.
-    authorization: String,
-    /// The capture session the credential names (the shim's session).
-    capture_session_id: String,
+    /// The capture session the relay presents, replaced when the proxy
+    /// closes it, and the sessions it presented before (LRC-AREQ5).
+    session: std::sync::RwLock<SessionState>,
+    /// The device token, for the relay's own capture-session requests.
+    /// Secret: never logged.
+    token: String,
+    /// What replaces a closed session; `None`: the relay does not
+    /// re-register.
+    replay: Option<CaptureSessionReplay>,
+    /// Held while the relay asks for a new session, so tunnels refused
+    /// together wait for one request; it holds when the next one may be
+    /// sent, and the proxy's refusal of the last one ([`ReopenGate`]).
+    reopen_gate: tokio::sync::Mutex<ReopenGate>,
+    /// The wait after the next failed capture-session request, in
+    /// milliseconds ([`ReopenBackoff`]); back to the first wait when a
+    /// tunnel opens. Outside the gate, so an opened tunnel never waits for
+    /// a request in flight.
+    reopen_failure_wait_ms: std::sync::atomic::AtomicU64,
     /// The remote proxy's `host:port`, for the `Host` of the relay's own
     /// requests.
     proxy_authority: String,
@@ -482,6 +676,389 @@ struct RelayInner {
     /// Every request the relay answers, refusals above all (decision Q104,
     /// [`super::relay_log`]).
     tunnel_log: Arc<TunnelLog>,
+}
+
+/// The capture session a relay presents, and the `Proxy-Authorization`
+/// that names it with the device token. `Debug` never shows the header.
+#[derive(Clone)]
+struct PresentedSession {
+    capture_session_id: String,
+    /// `Basic base64(capture_session_id:token)`. Secret: never logged.
+    authorization: String,
+}
+
+impl PresentedSession {
+    fn of(credential: &RelayCredential) -> Self {
+        Self {
+            capture_session_id: credential.capture_session_id.clone(),
+            authorization: credential.proxy_authorization(),
+        }
+    }
+}
+
+/// The most capture sessions a relay remembers having presented, for its
+/// traffic report ([`CaptureRecordsReader::session_after`]). A relay opens
+/// at most one every [`CAPTURE_SESSION_REOPEN_INTERVAL`], so this covers
+/// hours of a proxy closing every session it is given.
+const MAX_REMEMBERED_SESSIONS: usize = 1024;
+
+/// The session a relay presents, and the ones it presented before, oldest
+/// first (LRC-AREQ5).
+struct SessionState {
+    current: PresentedSession,
+    /// Every session presented, oldest first, ending with `current`'s;
+    /// at most [`MAX_REMEMBERED_SESSIONS`].
+    succession: std::collections::VecDeque<String>,
+}
+
+impl SessionState {
+    fn new(current: PresentedSession) -> Self {
+        let succession = std::iter::once(current.capture_session_id.clone()).collect();
+        Self {
+            current,
+            succession,
+        }
+    }
+
+    fn replace(&mut self, next: PresentedSession) {
+        if self.succession.len() >= MAX_REMEMBERED_SESSIONS {
+            self.succession.pop_front();
+        }
+        self.succession.push_back(next.capture_session_id.clone());
+        self.current = next;
+    }
+
+    /// The session that replaced `id`, when one did.
+    fn after(&self, id: &str) -> Option<String> {
+        let index = self.succession.iter().position(|known| known == id)?;
+        self.succession.get(index + 1).cloned()
+    }
+}
+
+/// Why a capture-session request of the relay opened no usable session.
+/// Never carries the token.
+struct ReopenFailure {
+    /// The proxy's answer, `0` when there was none.
+    status: u16,
+    detail: String,
+    /// The proxy's refusal of the request, when it answered one with a
+    /// code: what the refused tunnel's agent gets (decision Q118).
+    refusal: Option<ProxyRefusal>,
+}
+
+/// A refusal the proxy answered the relay's capture-session request with
+/// (`{"error": <code>, "message": ...}`), passed on to the agent whose
+/// tunnel the request was for (decision Q118). Never carries the token: the
+/// proxy does not echo it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProxyRefusal {
+    status: u16,
+    code: String,
+    /// The proxy's JSON body, at most [`MAX_ERROR_BODY_BYTES`].
+    body: Vec<u8>,
+    /// The proxy's `Retry-After`, when it sent one.
+    retry_after: Option<String>,
+}
+
+impl ProxyRefusal {
+    /// The refusal of `status` with `body`, when the body names a code and
+    /// the status is a refusal.
+    fn of(status: u16, head: &[u8], body: &[u8]) -> Option<Self> {
+        if !(400..=599).contains(&status) {
+            return None;
+        }
+        let code = serde_json::from_slice::<serde_json::Value>(body)
+            .ok()?
+            .get("error")?
+            .as_str()
+            .filter(|code| !code.is_empty())?
+            .to_string();
+        Some(Self {
+            status,
+            code,
+            body: body[..body.len().min(MAX_ERROR_BODY_BYTES)].to_vec(),
+            retry_after: header_value(head, "retry-after")
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+                .map(str::to_string),
+        })
+    }
+
+    /// The answer to the agent's `CONNECT`: the proxy's status and body.
+    fn response(&self) -> Vec<u8> {
+        let reason = match self.status {
+            401 => "Unauthorized",
+            403 => "Forbidden",
+            409 => "Conflict",
+            429 => "Too Many Requests",
+            502 => "Bad Gateway",
+            503 => "Service Unavailable",
+            _ => "Refused",
+        };
+        let retry_after = self
+            .retry_after
+            .as_deref()
+            .map(|value| format!("Retry-After: {value}\r\n"))
+            .unwrap_or_default();
+        let mut response = format!(
+            "HTTP/1.1 {} {reason}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n{retry_after}Connection: close\r\n\r\n",
+            self.status,
+            self.body.len()
+        )
+        .into_bytes();
+        response.extend_from_slice(&self.body);
+        response
+    }
+}
+
+/// The state of a relay's capture-session requests (LRC-AREQ5, Q118).
+#[derive(Debug, Default)]
+struct ReopenGate {
+    /// No request is sent before this; `None` before the first.
+    next_allowed: Option<tokio::time::Instant>,
+    /// The proxy's refusal of the last request, which a tunnel refused
+    /// before the next one may be sent gets too.
+    refusal: Option<ProxyRefusal>,
+}
+
+/// What [`RelayInner::reopen_after`] gives a refused tunnel.
+enum Reopened {
+    /// The session to repeat the tunnel under.
+    Session(PresentedSession),
+    /// The proxy refused the relay's capture-session request: the agent gets
+    /// that refusal instead of the tunnel's (decision Q118).
+    Refused(ProxyRefusal),
+    /// No new session; the tunnel's own refusal stands.
+    Stands,
+}
+
+impl RelayInner {
+    /// The capture session the relay presents now.
+    fn presented(&self) -> PresentedSession {
+        self.session_state().current.clone()
+    }
+
+    fn session_state(&self) -> std::sync::RwLockReadGuard<'_, SessionState> {
+        self.session.read().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// LRC-AREQ5 of `specs/LLM-Request-Capture.md`: the proxy refused
+    /// `refused`, the session a request presented, with `code` (closed or
+    /// unknown). Returns the session to repeat the request under, the
+    /// proxy's refusal of the relay's capture-session request (decision
+    /// Q118), or [`Reopened::Stands`] when the tunnel's refusal stands.
+    ///
+    /// One request at a time: a request refused while another opens a
+    /// session waits for it (at most [`STEP_TIMEOUT`]), and gets the session
+    /// it opened without asking again. A new request is sent only when
+    /// `refused` is still the presented session, the launch handed the relay
+    /// its [`CaptureSessionReplay`], and its [`ReopenBackoff`] wait since the
+    /// last one has passed: the first wait after a request, doubled after
+    /// each failed one up to the longest, back to the first once a tunnel
+    /// opens. A tunnel refused during the wait gets the proxy's refusal of
+    /// the last request, when it refused it. A request is given
+    /// [`STEP_TIMEOUT`] in all.
+    async fn reopen_after(&self, refused: &PresentedSession, code: &str) -> Reopened {
+        use std::sync::atomic::Ordering;
+        let Some(replay) = self.replay.as_ref() else {
+            return Reopened::Stands;
+        };
+        let Ok(mut gate) = tokio::time::timeout(STEP_TIMEOUT, self.reopen_gate.lock()).await else {
+            tracing::debug!(
+                trigger = code,
+                "device relay: still waiting for a capture session"
+            );
+            return Reopened::Stands;
+        };
+        let current = self.presented();
+        if current.capture_session_id != refused.capture_session_id {
+            return Reopened::Session(current);
+        }
+        if gate.next_allowed.is_some_and(|at| tokio::time::Instant::now() < at) {
+            tracing::debug!(
+                trigger = code,
+                "device relay: the last capture-session request was too recent; the refusal stands"
+            );
+            return gate.refusal.clone().map_or(Reopened::Stands, Reopened::Refused);
+        }
+        let backoff = replay.backoff;
+        // The gate counts the next wait from `sent_at`; the record carries
+        // the same instant on the wall clock (`sent`), since the line's
+        // `time` is written only once the proxy has answered.
+        let sent_at = tokio::time::Instant::now();
+        let sent = chrono::Utc::now();
+        let mut record = super::relay_log::CaptureSessionReopen {
+            target: self.proxy_authority.clone(),
+            sent,
+            status: 0,
+            trigger_code: code.to_string(),
+            previous_capture_session_id: refused.capture_session_id.clone(),
+            capture_session_id: None,
+            account: None,
+            selection_reason: None,
+            detail: None,
+        };
+        let requested =
+            tokio::time::timeout(STEP_TIMEOUT, self.request_capture_session(&replay.request))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(ReopenFailure {
+                        status: 0,
+                        detail: format!("no answer within {} seconds", STEP_TIMEOUT.as_secs()),
+                        refusal: None,
+                    })
+                });
+        let issued = requested.and_then(|issued| {
+            // The agent's placeholder login was written from the first
+            // session's descriptor: a session bound to another held login
+            // would not match it.
+            let placeholder =
+                issued.placeholder.as_ref().and_then(|p| serde_json::to_value(p).ok());
+            if placeholder != replay.placeholder {
+                return Err(ReopenFailure {
+                    status: 201,
+                    detail: format!(
+                        "the new session {} is bound to a login other than the one the agent \
+                         runs with (account {}); it is not used",
+                        issued.capture_session_id,
+                        issued.account.as_deref().unwrap_or("none"),
+                    ),
+                    refusal: None,
+                });
+            }
+            // The id becomes the `Basic` user name: checked as the pipe's is.
+            RelayCredential::new(issued.capture_session_id.clone(), self.token.clone())
+                .map(|credential| (issued, PresentedSession::of(&credential)))
+                .map_err(|error| ReopenFailure {
+                    status: 201,
+                    detail: error.to_string(),
+                    refusal: None,
+                })
+        });
+        let reopened = match issued {
+            Ok((issued, replacement)) => {
+                gate.next_allowed = Some(sent_at + backoff.first);
+                gate.refusal = None;
+                record.status = 201;
+                record.capture_session_id = Some(issued.capture_session_id);
+                record.account = issued.account;
+                record.selection_reason = issued.selection_reason;
+                self.session
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .replace(replacement.clone());
+                Reopened::Session(replacement)
+            }
+            Err(failure) => {
+                // Decision Q118: each failure doubles the wait before the
+                // next request, up to the longest.
+                let wait =
+                    Duration::from_millis(self.reopen_failure_wait_ms.load(Ordering::Relaxed))
+                        .clamp(backoff.first, backoff.longest);
+                gate.next_allowed = Some(sent_at + wait);
+                self.reopen_failure_wait_ms.store(
+                    u64::try_from(backoff.after_failure(wait).as_millis()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+                gate.refusal = failure.refusal.clone();
+                record.status = failure.status;
+                record.detail = Some(format!(
+                    "{}; the next request is sent no sooner than {} ms from this one",
+                    failure.detail,
+                    wait.as_millis()
+                ));
+                failure.refusal.map_or(Reopened::Stands, Reopened::Refused)
+            }
+        };
+        self.tunnel_log.record_reopen(&record);
+        reopened
+    }
+
+    /// A tunnel opened under the presented session: the wait after the next
+    /// failed capture-session request is the first one again (decision
+    /// Q118).
+    fn session_served(&self) {
+        use std::sync::atomic::Ordering;
+        if let Some(replay) = &self.replay {
+            let first = u64::try_from(replay.backoff.first.as_millis()).unwrap_or(u64::MAX);
+            self.reopen_failure_wait_ms.store(first, Ordering::Relaxed);
+        }
+    }
+
+    /// `POST /.well-known/agent-harbor/capture-sessions` with `body` and the
+    /// device token, on the relay's own TLS to the proxy (trusting only the
+    /// verified CA). Never repeated here: the caller's interval bounds it.
+    async fn request_capture_session(
+        &self,
+        body: &[u8],
+    ) -> Result<super::capture::CaptureSessionIssued, ReopenFailure> {
+        use super::capture::{MAX_CAPTURE_SESSION_REQUEST_BYTES, WELL_KNOWN_CAPTURE_SESSIONS};
+        let failed = |status: u16, detail: String| ReopenFailure {
+            status,
+            detail,
+            refusal: None,
+        };
+        let mut remote = dial_remote(self).await.map_err(|error| match error {
+            RemoteDialError::Unreachable(error) => failed(0, error.detail().to_string()),
+            RemoteDialError::Tls(error) => failed(0, format!("TLS to the proxy failed: {error}")),
+        })?;
+        let mut head = format!(
+            "POST {WELL_KNOWN_CAPTURE_SESSIONS} HTTP/1.1\r\nHost: {authority}\r\n\
+             Proxy-Authorization: Bearer {token}\r\nContent-Type: application/json\r\n\
+             Content-Length: {length}\r\nConnection: close\r\n\r\n",
+            authority = self.proxy_authority,
+            token = self.token,
+            length = body.len(),
+        )
+        .into_bytes();
+        let sent = async {
+            remote.write_all(&head).await?;
+            remote.write_all(body).await?;
+            remote.flush().await
+        }
+        .await;
+        // It held the token; scrubbed before it is freed.
+        head.iter_mut().for_each(|byte| *byte = 0);
+        sent.map_err(|error| failed(0, format!("sending the request: {error}")))?;
+        let (answer, mut answer_body) = tokio::time::timeout(STEP_TIMEOUT, read_head(&mut remote))
+            .await
+            .map_err(|_| failed(0, "the proxy sent no answer in time".to_string()))?
+            .map_err(|error| failed(0, format!("the proxy sent no answer: {error}")))?;
+        let status = std::str::from_utf8(&answer)
+            .ok()
+            .and_then(|text| text.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        // `Connection: close`: the body ends with the connection, or after
+        // its `Content-Length`, whichever comes first.
+        let length = header_value(&answer, "content-length")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(MAX_CAPTURE_SESSION_REQUEST_BYTES)
+            .min(MAX_CAPTURE_SESSION_REQUEST_BYTES);
+        let _ = tokio::time::timeout(
+            STEP_TIMEOUT,
+            (&mut remote)
+                .take(length.saturating_sub(answer_body.len()) as u64)
+                .read_to_end(&mut answer_body),
+        )
+        .await;
+        if status != 201 {
+            let code = serde_json::from_slice::<serde_json::Value>(&answer_body)
+                .ok()
+                .and_then(|value| value["error"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            return Err(ReopenFailure {
+                refusal: ProxyRefusal::of(status, &answer, &answer_body),
+                ..failed(
+                    status,
+                    format!("the proxy refused the capture-session request: {status} {code}"),
+                )
+            });
+        }
+        serde_json::from_slice(&answer_body)
+            .map_err(|error| failed(status, format!("the proxy's answer is malformed: {error}")))
+    }
 }
 
 /// The `Proxy-Authorization` user name a guest presents to its guest relay,
@@ -692,8 +1269,17 @@ impl DeviceRelay {
                     },
                     STEP_TIMEOUT,
                 ),
-                authorization: target.credential.proxy_authorization(),
-                capture_session_id: target.credential.capture_session_id().to_string(),
+                session: std::sync::RwLock::new(SessionState::new(PresentedSession::of(
+                    &target.credential,
+                ))),
+                token: target.credential.token.clone(),
+                replay: target.credential.replay.clone(),
+                reopen_gate: tokio::sync::Mutex::new(ReopenGate::default()),
+                reopen_failure_wait_ms: std::sync::atomic::AtomicU64::new(
+                    target.credential.replay.as_ref().map_or(0, |replay| {
+                        u64::try_from(replay.backoff.first.as_millis()).unwrap_or(u64::MAX)
+                    }),
+                ),
                 proxy_authority: format!("{}:{}", target.url.host(), target.url.port()),
                 intercept_hosts: intercept_hosts
                     .into_iter()
@@ -1183,14 +1769,24 @@ pub struct CaptureRecordsReader {
 }
 
 impl CaptureRecordsReader {
-    /// The capture session whose records are read.
-    pub fn capture_session_id(&self) -> &str {
-        &self.inner.capture_session_id
+    /// The capture session the relay presents now: the launch's, or the
+    /// one that replaced it when the proxy closed it (LRC-AREQ5).
+    pub fn capture_session_id(&self) -> String {
+        self.inner.presented().capture_session_id
     }
 
-    /// The records after line `after`, one page.
+    /// The session that replaced `capture_session_id` when the proxy closed
+    /// it (LRC-AREQ5), if one did.
+    pub fn session_after(&self, capture_session_id: &str) -> Option<String> {
+        self.inner.session_state().after(capture_session_id)
+    }
+
+    /// The records of `capture_session_id` (one of this relay's sessions,
+    /// open or closed: the proxy serves a session's log to the token it was
+    /// issued under) after line `after`, one page.
     pub async fn read_after(
         &self,
+        capture_session_id: &str,
         after: u64,
     ) -> Result<super::capture::CaptureRequestsPage, RecordsReadError> {
         use super::capture::WELL_KNOWN_CAPTURE_SESSIONS;
@@ -1204,9 +1800,9 @@ impl CaptureRecordsReader {
         let mut head = format!(
             "GET {WELL_KNOWN_CAPTURE_SESSIONS}/{id}/requests?after={after} HTTP/1.1\r\nHost: \
              {authority}\r\nProxy-Authorization: {authorization}\r\nConnection: close\r\n\r\n",
-            id = self.inner.capture_session_id,
+            id = capture_session_id,
             authority = self.inner.proxy_authority,
-            authorization = self.inner.authorization,
+            authorization = self.inner.presented().authorization,
         )
         .into_bytes();
         let sent = async {
@@ -1269,9 +1865,10 @@ pub struct ShimLink {
 const SHIM_LINK_BACKOFF: (Duration, Duration) = (Duration::from_secs(1), Duration::from_secs(30));
 
 impl ShimLink {
-    /// The capture session the link is for.
-    pub fn capture_session_id(&self) -> &str {
-        &self.inner.capture_session_id
+    /// The capture session the link is for: the one the relay presents now
+    /// (LRC-AREQ5).
+    pub fn capture_session_id(&self) -> String {
+        self.inner.presented().capture_session_id
     }
 
     /// Open the link: `POST` the attach `request` to
@@ -1281,6 +1878,15 @@ impl ShimLink {
     pub async fn open(
         &self,
         request: &super::shim_link::ShimAttachRequest,
+    ) -> Result<OpenShimLink, ShimLinkError> {
+        self.open_as(request, &self.inner.presented()).await
+    }
+
+    /// [`ShimLink::open`] presenting `presented`.
+    async fn open_as(
+        &self,
+        request: &super::shim_link::ShimAttachRequest,
+        presented: &PresentedSession,
     ) -> Result<OpenShimLink, ShimLinkError> {
         use super::shim_link::{CREDENTIAL_SHIM_PATH, CREDENTIAL_SHIM_PROTOCOL};
         let mut remote = dial_remote(&self.inner).await.map_err(|error| match error {
@@ -1296,7 +1902,7 @@ impl ShimLink {
              {authorization}\r\nConnection: Upgrade\r\nUpgrade: {CREDENTIAL_SHIM_PROTOCOL}\r\n\
              Content-Type: application/json\r\nContent-Length: {length}\r\n\r\n",
             authority = self.inner.proxy_authority,
-            authorization = self.inner.authorization,
+            authorization = presented.authorization,
             length = body.len(),
         );
         let mut head = head.into_bytes();
@@ -1354,9 +1960,11 @@ impl ShimLink {
     ) {
         use ah_credentials::switch_shim::{NativeLoginWriter, serve_shim_channel};
         use tokio::io::AsyncReadExt as _;
-        let writer =
-            || NativeLoginWriter::new(&launch.root, self.capture_session_id(), key.clone());
-        if let Err(error) = writer() {
+        // Each connection's writer names the session the link attached under.
+        let writer = |capture_session_id: &str| {
+            NativeLoginWriter::new(&launch.root, capture_session_id, key.clone())
+        };
+        if let Err(error) = writer(&self.capture_session_id()) {
             tracing::warn!(
                 agent = launch.agent.cli_arg(),
                 %error,
@@ -1369,7 +1977,8 @@ impl ShimLink {
         let (first, longest) = SHIM_LINK_BACKOFF;
         let mut backoff = first;
         loop {
-            match self.open(&request).await {
+            let presented = self.inner.presented();
+            match self.open_as(&request, &presented).await {
                 Ok((stream, rest)) => {
                     backoff = first;
                     tracing::info!(
@@ -1377,7 +1986,7 @@ impl ShimLink {
                         version = %launch.version,
                         "credential shim attached to the remote proxy"
                     );
-                    let Ok(mut native) = writer() else {
+                    let Ok(mut native) = writer(&presented.capture_session_id) else {
                         return;
                     };
                     let (reader, output) = tokio::io::split(stream);
@@ -1386,6 +1995,26 @@ impl ShimLink {
                         Ok(()) => tracing::info!("credential shim link closed by the proxy"),
                         Err(error) => tracing::info!(%error, "credential shim link ended"),
                     }
+                }
+                // LRC-AREQ5: the proxy closed the session the link named;
+                // the link follows the session the relay opens instead, and
+                // is retried until it has one.
+                Err(ShimLinkError::Refused { status, code })
+                    if self.inner.replay.is_some()
+                        && refusal_names_an_unusable_capture_session(status, &code) =>
+                {
+                    if let Reopened::Session(_) = self.inner.reopen_after(&presented, &code).await {
+                        tracing::info!(
+                            "credential shim: its capture session was replaced; reattaching"
+                        );
+                        backoff = first;
+                        continue;
+                    }
+                    tracing::info!(
+                        code = %code,
+                        "credential shim: its capture session is closed and no new one is open \
+                         yet; retrying"
+                    );
                 }
                 Err(error) if error.is_final() => {
                     tracing::warn!(
@@ -1407,6 +2036,11 @@ impl ShimLink {
 
 /// A provider target goes to the remote proxy, over TLS trusting only the
 /// verified CA, with the relay's own `Proxy-Authorization`.
+///
+/// A refusal naming the presented capture session as closed or unknown is
+/// repeated once under a new session (LRC-AREQ5 of
+/// `specs/LLM-Request-Capture.md`, [`RelayInner::reopen_after`]); every
+/// other refusal, and a repeated one, goes to the agent verbatim.
 async fn forward_to_remote(
     inner: &RelayInner,
     mut agent: TcpStream,
@@ -1418,66 +2052,71 @@ async fn forward_to_remote(
         TunnelEvent::new("CONNECT", target, TunnelRoute::RemoteProxy, status).host(host)
     };
     let bad_gateway = "502 Bad Gateway";
-    let mut remote = match dial_remote(inner).await {
-        Ok(tls) => tls,
-        Err(RemoteDialError::Tls(error)) => {
-            return refuse(
-                inner,
-                &mut agent,
-                event(502)
-                    .code("remote_relay_proxy_tls_failed")
-                    .cause("the proxy's certificate is not the verified CA's")
-                    .detail(error.to_string()),
-                bad_gateway,
-                "",
-                "the remote LLM proxy's certificate is not trusted",
-            )
-            .await;
+    let mut presented = inner.presented();
+    let mut may_reopen = true;
+    let (mut remote, rest) = loop {
+        let mut remote = match dial_remote(inner).await {
+            Ok(tls) => tls,
+            Err(RemoteDialError::Tls(error)) => {
+                return refuse(
+                    inner,
+                    &mut agent,
+                    event(502)
+                        .code("remote_relay_proxy_tls_failed")
+                        .cause("the proxy's certificate is not the verified CA's")
+                        .detail(error.to_string()),
+                    bad_gateway,
+                    "",
+                    "the remote LLM proxy's certificate is not trusted",
+                )
+                .await;
+            }
+            Err(RemoteDialError::Unreachable(error)) => {
+                return refuse(
+                    inner,
+                    &mut agent,
+                    event(502)
+                        .code(error.code())
+                        .cause(error.cause())
+                        .detail(error.detail().to_string()),
+                    bad_gateway,
+                    "",
+                    &error.agent_message(),
+                )
+                .await;
+            }
+        };
+        let connect = format!(
+            "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: {}\r\n\r\n",
+            presented.authorization
+        );
+        remote.write_all(connect.as_bytes()).await?;
+        remote.flush().await?;
+        let (head, rest) = match read_head(&mut remote).await {
+            Ok(read) => read,
+            Err(error) => {
+                return refuse(
+                    inner,
+                    &mut agent,
+                    event(502)
+                        .code("remote_relay_proxy_unreachable")
+                        .cause("the proxy closed the connection before answering")
+                        .detail(format!("the proxy answered no CONNECT head: {error}")),
+                    bad_gateway,
+                    "",
+                    "the remote LLM proxy closed the connection",
+                )
+                .await;
+            }
+        };
+        let status = std::str::from_utf8(&head)
+            .ok()
+            .and_then(|text| text.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or(0);
+        if status == 200 {
+            break (remote, rest);
         }
-        Err(RemoteDialError::Unreachable(error)) => {
-            return refuse(
-                inner,
-                &mut agent,
-                event(502)
-                    .code(error.code())
-                    .cause(error.cause())
-                    .detail(error.detail().to_string()),
-                bad_gateway,
-                "",
-                &error.agent_message(),
-            )
-            .await;
-        }
-    };
-    let connect = format!(
-        "CONNECT {target} HTTP/1.1\r\nHost: {target}\r\nProxy-Authorization: {}\r\n\r\n",
-        inner.authorization
-    );
-    remote.write_all(connect.as_bytes()).await?;
-    remote.flush().await?;
-    let (head, rest) = match read_head(&mut remote).await {
-        Ok(read) => read,
-        Err(error) => {
-            return refuse(
-                inner,
-                &mut agent,
-                event(502)
-                    .code("remote_relay_proxy_unreachable")
-                    .cause("the proxy closed the connection before answering")
-                    .detail(format!("the proxy answered no CONNECT head: {error}")),
-                bad_gateway,
-                "",
-                "the remote LLM proxy closed the connection",
-            )
-            .await;
-        }
-    };
-    let status = std::str::from_utf8(&head)
-        .ok()
-        .and_then(|text| text.split_whitespace().nth(1))
-        .and_then(|code| code.parse::<u16>().ok())
-        .unwrap_or(0);
-    if status != 200 {
         // Relay the refusal (status and the proxy's JSON error) verbatim, so
         // the agent's diagnostic names the proxy's reason. Nothing in it is
         // secret: the proxy never echoes the token. The body is read first
@@ -1494,6 +2133,30 @@ async fn forward_to_remote(
             .ok()
             .and_then(|value| value.get("error").and_then(|code| code.as_str()).map(str::to_string))
             .unwrap_or_else(|| "remote_proxy_refused".to_string());
+        if may_reopen && refusal_names_an_unusable_capture_session(status, &code) {
+            may_reopen = false;
+            match inner.reopen_after(&presented, &code).await {
+                Reopened::Session(replacement) => {
+                    presented = replacement;
+                    continue;
+                }
+                // Decision Q118: the agent is told why no session opens
+                // (`remote_proxy_no_account`, a policy refusal, a rejected
+                // token), not that the closed one is closed.
+                Reopened::Refused(refusal) => {
+                    inner.tunnel_log.record(&event(refusal.status).code(&refusal.code).detail(
+                        format!(
+                            "the proxy refused the relay's request for a capture session to \
+                             replace the closed one ({code}); its refusal is passed on"
+                        ),
+                    ));
+                    agent.write_all(&refusal.response()).await?;
+                    agent.flush().await?;
+                    return Ok(());
+                }
+                Reopened::Stands => {}
+            }
+        }
         inner.tunnel_log.record(
             &event(status)
                 .code(&code)
@@ -1503,7 +2166,10 @@ async fn forward_to_remote(
         agent.write_all(&body).await?;
         agent.flush().await?;
         return Ok(());
-    }
+    };
+    // Decision Q118: the presented session serves, so the back-off of the
+    // relay's capture-session requests starts over.
+    inner.session_served();
     inner.tunnel_log.record(&event(200));
     agent.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
     if !rest.is_empty() {
@@ -1802,7 +2468,48 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
         }
         _ => None,
     };
-    let status = child.status().await;
+    // The agent draws on the terminal this process shares with it: while it
+    // runs, nothing of this process's goes to stderr (its log is a file; the
+    // refused-tunnel summary below waits for the agent's exit as before).
+    let stderr_reservation = inherit_child_stdio.then(ah_logging::reserve_stderr);
+    // The relay's caller waits for it in the agent's place, as for the local
+    // launch, so a stop addressed to the relay must reach the agent, and the
+    // agent must not outlive it. On Linux the agent runs as this process's
+    // stand-in (`ah_proc_contain::forward_signals`): `SIGHUP`, `SIGINT` and
+    // `SIGTERM` are passed on, the agent dies with this process, the exit
+    // code is the agent's, and the reservation ends into the log file only
+    // when this process exits because of a stop
+    // (`terminal_reservation::run_agent_as_stand_in`). It blocks on a thread
+    // of its own that lives until the agent exits: the parent-death signal
+    // belongs to the thread that forked the agent. The clean-up below then
+    // runs after a stop too.
+    #[cfg(target_os = "linux")]
+    let exit_code: std::io::Result<i32> = {
+        let mut agent = child.into_std();
+        match tokio::task::spawn_blocking(move || {
+            crate::terminal_reservation::run_agent_as_stand_in(&mut agent, stderr_reservation)
+        })
+        .await
+        {
+            Ok(exit_code) => exit_code,
+            Err(join_error) => Err(std::io::Error::other(join_error)),
+        }
+    };
+    // Elsewhere a stop is not passed on and ends this process at once (issue
+    // 2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent),
+    // after the notices kept from the terminal are written to the log file.
+    #[cfg(not(target_os = "linux"))]
+    let exit_code: std::io::Result<i32> = {
+        #[cfg(unix)]
+        let kept_notices_on_stop = crate::terminal_reservation::KeptNoticesOnStop::while_reserved(
+            stderr_reservation.is_some(),
+        );
+        let status = child.status().await;
+        #[cfg(unix)]
+        drop(kept_notices_on_stop);
+        drop(stderr_reservation);
+        status.map(|status| status.code().unwrap_or(128))
+    };
     // The agent is gone: its shim goes with it, which closes its link, and
     // the proxy detaches the session's channel.
     if let Some(shim_task) = shim_task {
@@ -1826,7 +2533,7 @@ pub async fn run_launch(launch: RelayLaunch) -> Result<i32, RelayError> {
             eprintln!("{line}");
         }
     }
-    Ok(status?.code().unwrap_or(128))
+    Ok(exit_code?)
 }
 
 #[cfg(test)]
@@ -2545,6 +3252,133 @@ mod tests {
         assert!(env.contains(&("HTTPS_PROXY", "http://127.0.0.1:4321".to_string())));
         assert!(env.contains(&("https_proxy", "http://127.0.0.1:4321".to_string())));
         assert!(env.contains(&("NO_PROXY", NO_PROXY_HOSTS.to_string())));
+    }
+
+    /// LRC-AREQ5: the replay file round-trips, and a request the proxy
+    /// would refuse, a malformed file or a non-object placeholder is
+    /// refused without being quoted.
+    #[test]
+    fn capture_session_replay_round_trips_and_refuses_what_the_proxy_would() {
+        let request = serde_json::json!({ "ah_session_id": "ah-1", "agent": "claude" });
+        let placeholder = serde_json::json!({ "shape": "codex-chatgpt", "account_id": "a" });
+        for placeholder in [None, Some(placeholder)] {
+            let replay = CaptureSessionReplay::new(&request, placeholder.clone()).expect("valid");
+            let file = replay.to_file_bytes().expect("render");
+            assert_eq!(CaptureSessionReplay::parse(&file).expect("parse"), replay);
+            assert_eq!(replay.placeholder, placeholder);
+        }
+        let refused = [
+            serde_json::json!({ "request": { "ah_session_id": "x y", "agent": "claude" } }),
+            serde_json::json!({ "request": { "ah_session_id": "ah-1", "agent": "no-such-agent" } }),
+            serde_json::json!({ "request": request, "placeholder": "secret-ish" }),
+            serde_json::json!({ "request": request, "extra": 1 }),
+        ];
+        for file in refused {
+            let error = CaptureSessionReplay::parse(file.to_string().as_bytes())
+                .expect_err("refused")
+                .to_string();
+            assert!(
+                !error.contains("secret-ish") && !error.contains("x y"),
+                "{error}"
+            );
+        }
+    }
+
+    /// Decision Q118: the wait after a failed capture-session request
+    /// doubles from the first wait up to the longest, never below the first.
+    #[test]
+    fn reopen_backoff_doubles_to_the_longest() {
+        let backoff = ReopenBackoff::default();
+        assert_eq!(backoff.first, Duration::from_secs(10));
+        assert_eq!(backoff.longest, Duration::from_secs(300));
+        let mut wait = backoff.first;
+        let mut waits = vec![wait];
+        for _ in 0..7 {
+            wait = backoff.after_failure(wait);
+            waits.push(wait);
+        }
+        assert_eq!(
+            waits.iter().map(Duration::as_secs).collect::<Vec<_>>(),
+            [10, 20, 40, 80, 160, 300, 300, 300]
+        );
+        assert_eq!(backoff.after_failure(Duration::ZERO), backoff.first);
+        // The bounds are the relay's own: the replay file never carries them.
+        let request = serde_json::json!({ "ah_session_id": "ah-1", "agent": "claude" });
+        let short = ReopenBackoff {
+            first: Duration::from_millis(5),
+            longest: Duration::from_millis(20),
+        };
+        let replay = CaptureSessionReplay::new(&request, None).expect("valid").with_backoff(short);
+        let parsed =
+            CaptureSessionReplay::parse(&replay.to_file_bytes().expect("render")).expect("parse");
+        assert_eq!(parsed.backoff, ReopenBackoff::default());
+    }
+
+    /// Decision Q118: the proxy's refusal of the relay's capture-session
+    /// request is what the agent gets, status, code, body and `Retry-After`;
+    /// an answer that names no code, or is no refusal, gives nothing.
+    #[test]
+    fn a_refused_capture_session_request_is_passed_on_as_the_proxy_answered_it() {
+        let body = br#"{"error":"remote_proxy_no_account","message":"no account"}"#;
+        let refusal =
+            ProxyRefusal::of(403, b"HTTP/1.1 403 Forbidden\r\n\r\n", body).expect("a refusal");
+        assert_eq!(refusal.code, "remote_proxy_no_account");
+        let response = String::from_utf8(refusal.response()).expect("text");
+        assert!(
+            response.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "{response}"
+        );
+        assert!(response.contains(&format!("Content-Length: {}\r\n", body.len())));
+        assert!(response.ends_with(std::str::from_utf8(body).expect("text")));
+        assert!(!response.contains("Retry-After"));
+
+        let unavailable = ProxyRefusal::of(
+            503,
+            b"HTTP/1.1 503 Service Unavailable\r\nRetry-After: 7\r\n\r\n",
+            br#"{"error":"remote_proxy_token_verifier_unavailable"}"#,
+        )
+        .expect("a refusal");
+        assert!(String::from_utf8_lossy(&unavailable.response()).contains("Retry-After: 7\r\n"));
+
+        assert_eq!(ProxyRefusal::of(201, b"", body), None, "not a refusal");
+        assert_eq!(ProxyRefusal::of(403, b"", b"not json"), None, "no code");
+        assert_eq!(
+            ProxyRefusal::of(403, b"", br#"{"error":""}"#),
+            None,
+            "empty code"
+        );
+        assert_eq!(
+            ProxyRefusal::of(
+                503,
+                b"HTTP/1.1 503 X\r\nRetry-After: soon\r\n",
+                br#"{"error":"x"}"#
+            )
+            .and_then(|refusal| refusal.retry_after),
+            None,
+            "only a delay in seconds is passed on"
+        );
+    }
+
+    /// LRC-AREQ5: the relay's sessions in order, for the traffic report.
+    #[test]
+    fn session_succession_names_each_replacement() {
+        let session = |id: &str| PresentedSession {
+            capture_session_id: id.to_string(),
+            authorization: String::new(),
+        };
+        let mut state = SessionState::new(session("a"));
+        assert_eq!(state.after("a"), None);
+        state.replace(session("b"));
+        state.replace(session("c"));
+        assert_eq!(state.after("a").as_deref(), Some("b"));
+        assert_eq!(state.after("b").as_deref(), Some("c"));
+        assert_eq!(state.after("c"), None);
+        assert_eq!(state.after("unknown"), None);
+        assert_eq!(state.current.capture_session_id, "c");
+        for n in 0..MAX_REMEMBERED_SESSIONS {
+            state.replace(session(&format!("s{n}")));
+        }
+        assert_eq!(state.succession.len(), MAX_REMEMBERED_SESSIONS, "bounded");
     }
 
     /// The payload every platform's hand-off carries (the Unix FIFO, the
