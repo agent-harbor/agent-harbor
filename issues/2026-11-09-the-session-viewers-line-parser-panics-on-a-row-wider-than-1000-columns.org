@@ -1,0 +1,28 @@
+#+TITLE: The session viewer's line parser panics on a row wider than 1000 columns
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-09; found while removing the viewer's narrow-VS16 heuristic, g37 follow-up 6)
+  :recorded: 2026-11-09
+  :observed_in: agent-harbor ba4547a9a, vt100 fork agent-harbor 449605d
+  :area: crates/ah-tui/src/view/session_viewer.rs (ansi_content_to_spans: vt100::Parser::new(1, 1000, 0)), the vt100 fork's Grid::col_wrap
+  :END:
+
+* Observed
+
+  =ansi_content_to_spans= re-parses each formatted line in a parser one row
+  high and 1000 columns wide. When the line runs past column 999, the
+  parser wraps in a one-row grid, and =Grid::col_wrap= panics under debug
+  overflow checks at =prev_pos.row -= scrolled= (upstream vt100 code). Only
+  an agent row wider than 1000 columns can produce such a line. What a
+  release build draws there was not checked.
+
+* Expected
+
+  The viewer draws a line of any width the agent's terminal can have
+  without panicking: the parser is sized to the recorder's column count,
+  or the wrap in a one-row grid does not underflow.
+
+* Not yet known
+
+  - Whether a terminal wider than 1000 columns occurs in practice (a
+    very small font on a wide display, or a resized tmux pane).

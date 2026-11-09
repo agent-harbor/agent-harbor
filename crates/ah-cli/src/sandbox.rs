@@ -6540,6 +6540,7 @@ fn external_pty_relay_recorder_config(
         pty_cols: cols,
         pty_rows: rows,
         out_file: None, // Don't record to .ahr file
+        append_recording: false,
         brotli_q: 4,
         session_socket_max_frames: 1024,
         session_socket_max_bytes: 4 * 1024 * 1024, // 4 MiB
@@ -6558,6 +6559,8 @@ fn external_pty_relay_recorder_config(
         // (like the MITM/trace-shim injection above, it doesn't own the
         // agent's environment here), so no link-resolver root.
         link_resolver_root: None,
+        // A relay records nothing, so it has no session spans to export.
+        telemetry: None,
         // Best-effort finalization, the value every other production
         // construction site takes via `Default`; the one exception is ACP
         // `terminal/create` in `ah-agents`, which spawns and owns its command
@@ -8258,8 +8261,13 @@ pub(crate) fn find_agentharborfs_daemon_binary() -> Option<std::path::PathBuf> {
 ///
 /// Search order:
 /// 1. `AH_CMDTRACE_SHIM_PATH` (explicit override)
-/// 2. Direct path in target/<profile>/
-/// 3. The workspace `target/<profile>/deps/`
+/// 2. The shim already loaded into this process
+///    ([`ah_command_trace_proto::shim_artifact::loaded_in_process`]): the
+///    sandboxed child inherits it by propagation anyway, so naming the same
+///    file keeps it to one copy (`specs/Command-Execution-Tracing.md`,
+///    "Several copies of the shim")
+/// 3. Direct path in target/<profile>/
+/// 4. The workspace `target/<profile>/deps/`
 #[cfg(target_os = "macos")]
 fn find_command_trace_shim() -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
@@ -8272,7 +8280,12 @@ fn find_command_trace_shim() -> Option<std::path::PathBuf> {
         }
     }
 
-    // 2/3. The workspace build roots, honoring CARGO_TARGET_DIR (see
+    // 2. The shim this process already runs under.
+    if let Some(loaded) = ah_command_trace_proto::shim_artifact::loaded_in_process() {
+        return Some(loaded);
+    }
+
+    // 3/4. The workspace build roots, honoring CARGO_TARGET_DIR (see
     // crate::workspace_artifacts). The stable linked name first, then Cargo's
     // hash-suffixed copy under deps/, which is the only copy present when the
     // shim has not been re-linked under its stable name.
@@ -9095,6 +9108,10 @@ mod tests {
         assert!(
             config.link_resolver_root.is_none(),
             "link resolution belongs to the spawn path"
+        );
+        assert!(
+            config.telemetry.is_none(),
+            "a relay records no session, so it exports no session spans"
         );
 
         // Session-socket transport only; no `.ahr` file is produced here.

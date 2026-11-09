@@ -160,38 +160,40 @@ pub struct StubFireDispatcher {
     /// yet reached dispatch (state = Pending).
     pub cancelled: Arc<Mutex<Vec<Option<String>>>>,
 
+    /// Each `(scheduled_task_id, run_id, failure_reason)` the dispatcher's
+    /// [`FireDispatcher::notify_failure`] was called with: the
+    /// `ScheduledTaskFailed` notifications the Runner published.
+    pub notified: Arc<Mutex<Vec<NotifiedFailure>>>,
+
     /// Closure invoked on each dispatch to produce the outcome
     /// (success or error).
     pub outcome_fn: Arc<OutcomeFn>,
 }
 
+/// One [`FireDispatcher::notify_failure`] call a [`StubFireDispatcher`]
+/// recorded: `(scheduled_task_id, run_id, failure_reason)`.
+pub type NotifiedFailure = (ScheduledTaskId, ScheduledTaskRunId, Option<String>);
+
 impl StubFireDispatcher {
-    /// Construct a dispatcher that always returns an empty
-    /// [`DispatchOutcome::default`] on success.
-    pub fn always_succeeds() -> Self {
+    fn with_outcome(outcome_fn: Arc<OutcomeFn>) -> Self {
         Self {
             dispatched: Arc::new(Mutex::new(Vec::new())),
             cancelled: Arc::new(Mutex::new(Vec::new())),
-            outcome_fn: Arc::new(|_task| Ok(DispatchOutcome::default())),
+            notified: Arc::new(Mutex::new(Vec::new())),
+            outcome_fn,
         }
+    }
+
+    /// Construct a dispatcher that always returns an empty
+    /// [`DispatchOutcome::default`] on success.
+    pub fn always_succeeds() -> Self {
+        Self::with_outcome(Arc::new(|_task| Ok(DispatchOutcome::default())))
     }
 
     /// Construct a dispatcher that always returns the given
     /// [`DispatchError`].
     pub fn always_fails(err: DispatchError) -> Self {
-        let err_str = err.to_string();
-        let kind_is_transport = matches!(err, DispatchError::Transport(_));
-        Self {
-            dispatched: Arc::new(Mutex::new(Vec::new())),
-            cancelled: Arc::new(Mutex::new(Vec::new())),
-            outcome_fn: Arc::new(move |_task| {
-                if kind_is_transport {
-                    Err(DispatchError::Transport(err_str.clone()))
-                } else {
-                    Err(DispatchError::Rejected(err_str.clone()))
-                }
-            }),
-        }
+        Self::with_outcome(Arc::new(move |_task| Err(err.clone())))
     }
 
     /// Construct a dispatcher whose outcome is determined by `f`.
@@ -199,11 +201,12 @@ impl StubFireDispatcher {
     where
         F: Fn(&ScheduledTask) -> Result<DispatchOutcome, DispatchError> + Send + Sync + 'static,
     {
-        Self {
-            dispatched: Arc::new(Mutex::new(Vec::new())),
-            cancelled: Arc::new(Mutex::new(Vec::new())),
-            outcome_fn: Arc::new(f),
-        }
+        Self::with_outcome(Arc::new(f))
+    }
+
+    /// Snapshot of the failure notifications published so far.
+    pub fn notified_snapshot(&self) -> Vec<NotifiedFailure> {
+        self.notified.lock().expect("StubFireDispatcher mutex").clone()
     }
 
     /// Number of dispatch calls recorded so far.
@@ -259,6 +262,20 @@ impl FireDispatcher for StubFireDispatcher {
         let mut guard = self.cancelled.lock().expect("StubFireDispatcher mutex");
         guard.push(target_task_id.map(|s| s.to_string()));
         Ok(())
+    }
+
+    async fn notify_failure(
+        &self,
+        task: &ScheduledTask,
+        run: &ScheduledTaskRun,
+        failure_reason: Option<&str>,
+        _error: &str,
+    ) {
+        self.notified.lock().expect("StubFireDispatcher mutex").push((
+            task.id.clone(),
+            run.id.clone(),
+            failure_reason.map(str::to_string),
+        ));
     }
 }
 

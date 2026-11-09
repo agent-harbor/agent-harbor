@@ -523,9 +523,9 @@
   mid-job in the tenth entry. m3's free space moved between 11 GiB and 44 GiB
   across this run. Nothing was collected or deleted from here.
 
-* A pattern behind six of this campaign's "flaky" failures
+* A pattern behind eight of this campaign's "flaky" failures
 
-  Six assertions have now failed on contended hosts, and they share a shape
+  Eight assertions have now failed on contended hosts, and they share a shape
   worth naming, because it says the remedy is not a bigger budget.
 
   | test                                        | the question it means to ask | how it asks                 | observed        |
@@ -536,6 +536,8 @@
   | =a_live_monitor_keeps_warning...=           | does it keep warning?        | log lines within a window   | 0 warnings      |
   | =test_cpu_delta=                            | did it accrue CPU?           | a 120 ms *wall-clock* loop  | under 80 ms CPU |
   | =test_detecting_over_long_commands_is_fast= | is the detector linear?      | the clock, per its name      | over budget, loaded host |
+  | =stalled_status_response_respects...=       | did the deadline bound it?   | =wall_time < 1 s= for a 100 ms deadline | 1.551855708 s |
+  | =timed_out_terminal_inspection_still...=    | did the 25 ms capture bound it? | =elapsed < 1 s= over the whole teardown | over 1 s |
 
   Each has a structural answer available -- how many =limactl= invocations
   happened, what the growth rate is across two input sizes, whether the
@@ -581,15 +583,81 @@
    locally on aarch64-darwin after that change. Different mechanism, different
    file, and it fails on load.
 
-** The question
+** The seventh and eighth, and both are now converted (run 42480827856)
 
-   Is it worth converting these five to structural assertions? It is more work
-   than widening a budget and it is the only version that is both quiet and
-   truthful. The owners of each test should decide; the measurements above are
-   what they need, and the margins (6.7%, 18%) show how little headroom the
-   current form has. =test_cpu_delta= is the one to start with, because its
-   structural form is a two-line change and it is already measuring the right
-   quantity -- it just lets the wall clock decide when to stop looking.
+   The Linux leg's three failures on 3a45bd4883 were two more instances of this
+   pattern and one of a different shape worth naming beside it.
+
+   =ah-cloud-vm enrollment::tests::stalled_status_response_respects_overall_deadline=
+   measured =wall_time= around the whole call and allowed it 1 s for a 100 ms
+   deadline; it took 1.551855708 s. The implementation is not at fault and the
+   reading is not "the deadline was missed by 15x": =wait_for_enrollment_with_opts=
+   bounds both the request (=remaining.min(10s)=) and the sleep
+   (=poll_interval.min(remaining)=), and it starts its clock *after* building a
+   blocking reqwest client, which brings up a tokio runtime. The test measured
+   that setup, which the deadline does not govern. Converted to assert the
+   =elapsed= the call itself reports, against the quantity the deadline must
+   beat -- one =poll_interval=.
+
+   =ah-rest-server handlers::vm_sessions::tests::timed_out_terminal_inspection_still_tears_down_runtime=
+   allowed 1 s to a teardown whose capture deadline is 25 ms, measuring the
+   whole of =teardown_active_vm_session_launch_with_capture_timeout= -- the
+   lifecycle lock, the claim, the launcher teardown and the DB writes, none of
+   which the capture deadline bounds. Nothing else in that path has a timeout
+   (=await_lifecycle_task= just awaits the join handle) and
+   =HangingInspectionClient= is =std::future::pending()=, so the only
+   alternative the test rules out is the capture running under
+   =TERMINAL_INSPECTION_CAPTURE_TIMEOUT= -- which is *120 seconds*. Converted to
+   compare against that bound instead of a flat second: generous against any
+   load, and still decisive about the thing it is testing.
+
+** A companion shape: sampling a counter the event does not order
+
+   =ah-background audio::tests::always_on_switches_on_and_off_at_runtime= failed
+   =assert_eq!(capture.calls(), 2)= with =left: 1=. No clock appears in it, so it
+   is not the pattern above -- but the remedy is the same kind of thing.
+
+   =spawn_always_on_listener_with_capture= sends =ListeningEnabled= and *then*
+   calls the capture:
+
+   #+begin_src rust
+     while !stop.load(Ordering::SeqCst) {
+         let _ = event_tx.send(AudioEntryEvent::State(TrayAudioState::ListeningEnabled));
+         let stop_requested = || stop.load(Ordering::SeqCst);
+         let wav_data = match capture.record_vad_segment_until_stopped(...)
+   #+end_src
+
+   So the count lags the event the test waits for by a thread switch, and the
+   test sampled it the instant the event arrived. Converted to wait for the
+   count (=wait_until=, which this module already uses) and then assert it.
+
+   Its three siblings that assert =calls()= after a *post-capture* state --
+   =Idle=, a =Transcript= event -- are correctly ordered and were left alone.
+   While there, the module's three hang backstops went from 2 s to 30 s: they
+   exist so a broken case fails instead of hanging, they are not budgets, and
+   2 s is a thread switch on an idle host and a coin toss on a runner carrying
+   21,996 tests. The one test in the module that *does* bound a duration,
+   =always_on_stop_exits_listener_promptly=, asserts it itself and is untouched.
+
+** The question, and where it stands
+
+   Is it worth converting these to structural assertions? It is more work than
+   widening a budget and it is the only version that is both quiet and truthful.
+
+   Three of the eight are converted, by this campaign, each verified red then
+   green: =lima_own_missing_instance_is_not_retried= (count the =limactl=
+   invocations -- its budget was already =initial_delay * 20=, so it was reasoning
+   about retries and could simply count them),
+   =stalled_status_response_respects_overall_deadline= and
+   =timed_out_terminal_inspection_still_tears_down_runtime= (above).
+
+   The other five stay with their owners: =hostile_markup_converts_in_linear_time=,
+   =test_remaining_decreases=, =a_live_monitor_keeps_warning...=, =test_cpu_delta=
+   and =test_detecting_over_long_commands_is_fast=. The measurements above are what
+   they need, and the margins (6.7%, 18%) show how little headroom the current form
+   has. =test_cpu_delta= is the one to start with, because its structural form is a
+   two-line change and it is already measuring the right quantity -- it just lets
+   the wall clock decide when to stop looking.
 
 * Thirteenth entry: a segfaulting linker ended Sandbox isolation's green streak
 
@@ -666,13 +734,25 @@
    one load-bearing for a build script that =#[path]=-includes its file. It will
    not recur.
 
-** The two that are honestly unclassified
+** The two that were unclassified are now settled, and were the tree's fault
 
-   The =agent::start= pair. Their panic messages are truncated at the line edge
-   in the job log, and this workspace is aarch64-darwin, so running them was not
-   an option. They did *not* fail on the darwin leg of the same run, so they are
-   Linux-only in manifestation at least. Anyone on Linux can settle them in a
-   minute; guessing from a truncated line would not have been worth the words.
+   The =agent::start= pair --
+   =sandbox_process_environment_drops_supervisor_state_and_keeps_explicit_entries=
+   and =sandbox_environment_keeps_the_developers_tool_cache_locations= -- had
+   panic messages truncated at the line edge, so this entry declined to guess.
+   They were not the fleet: both tests forbade =CARGO_TARGET_DIR= in the session
+   environment, and =FSS-AREQ-WARM5= requires the opposite -- the launcher's
+   build-output location MUST be preserved into the session unchanged, and names
+   that variable. The code (5ae5294681, 2026-11-05) implements the requirement;
+   the tests (4be77410ce, 2026-10-14) predate it and were never updated.
+
+   Fixed in f87f021eed, which inverts the assertion to require the value through
+   rather than forbid it. Verified in CI: the Linux leg of 3a45bd4883 ran
+   21,996 tests and neither of these two appears among its three failures.
+
+   Worth keeping as a lesson about this ledger's own habit: twelve of its
+   fourteen entries were the fleet, which makes "the fleet" the cheap reading,
+   and these two were a requirement the tests contradicted.
 
 ** What this run settles about the aggregate, which is worth knowing first
 
@@ -1033,3 +1113,236 @@
    checking the one test in the same file that measures exactly that. The
    sibling's result was in the logs I had already read. Three host checks sent
    to the next reader would have come back clean and cost them the time.
+
+* Addendum to the eighteenth: the same SIGKILL at 42 minutes, not 100
+
+  =Build package | x86_64-linux= on a9e5c3362f was killed the same way on the
+  ephemeral runner =garm-gerdbjhuoazv=:
+
+  | started   | 18:23:20Z                                   |
+  | completed | 19:05:09Z (*41.8 min*)                      |
+  | last line | =agent-harbor-background> Executing cargoBuildHook= at 19:03:33 |
+  | exit      | *137* = 128+9, SIGKILL                      |
+
+  The eighteenth entry recorded this at 100 minutes and read it as "killed from
+  outside". Forty-two minutes says the same thing and removes duration as the
+  variable: it is not a job creeping up on a cap, it is the ephemeral pool
+  killing a build partway through. The kill leaves no line in the job log
+  because the kernel logs it on the host, which is where the next look belongs
+  (=dmesg= on the GARM guest, or the pool's own accounting).
+
+  Both package legs on this sha therefore failed for host reasons and neither is
+  the tree: ENOSPC on m3 (next entry) and SIGKILL on a GARM guest here. For the
+  record, since this sha is the one carrying the GC-roots change:
+  =scripts/nix-pkg-build.sh= does not source =scripts/lib/nix-gc-roots.sh= --
+  only the two Linux stagers and the three =build-*-darwin= recipes do -- so the
+  package build does not touch the changed code at all.
+
+* Nineteenth entry: m3 ran out of disk under the campaign's own promotion run
+
+  =Build package | aarch64-darwin= on promotion sha a9e5c3362f failed on
+  =m3-agent-harbor-001=, and for once the reason needs no inference:
+
+  #+begin_example
+  error: failed to build archive at `.../libproc_macro2-3b86f1c43a22c507.rlib`:
+         No space left on device (os error 28)
+  error: Cannot build '/nix/store/...-agent-harbor-cli-0.6.17.drv'
+         Reason: builder failed with exit code 101.
+  #+end_example
+
+  Nix was already collecting as hard as it could: *641* =deleting
+  '/nix/store/...'= lines inside that one job, and it still ran out.
+
+  The host at the time:
+
+  | =/= available                     | 35--39 GiB (1.8T of 1.9T used) |
+  | =~/.cache/ah/cargo-target=        | *239 GiB* across 12 target dirs |
+  | =~/ah/stabilize-agent-harbor/target= | 22 GiB                      |
+  | Nix =min-free= on this host       | 32 GiB                         |
+  | the commit hook's floor           | 42 GiB                         |
+
+  This is the twelfth entry's subject again (m3's disk floor, there as exit 78
+  from the gosti gate) and the fifteenth's (=Build package | x86_64-linux=
+  SIGKILLed at 100 minutes), so the ledger now has three distinct required-gate
+  failures from one host running out of room.
+
+** The hook called it before CI did
+
+  The same condition refused this session's Rust commits in this worktree, and
+  its message is exactly what then happened in CI:
+
+  #+begin_quote
+  A build that starts here fails on a truncated object file, or finishes and
+  leaves the host below Nix's min-free (32 GiB), which stalls every Nix
+  operation on it.
+  #+end_quote
+
+  A truncated object file is precisely =failed to build archive ... os error 28=.
+  The guard is well calibrated and worth keeping in mind as a *predictor* rather
+  than an obstacle: when it fires, CI on the same host is about to fail the same
+  way, and the useful response is to free space rather than to lower
+  =AH_HOOK_MIN_FREE_DISK_GB= (which, as the message says, only moves the line).
+
+** Not fixed from here, by standing rule
+
+  m3's disk is main-manager's, and the rule for this session is to tell the
+  operator before deleting anything to make room. The sanctioned remedy is in
+  [[file:../docs/contributors/Cargo-Target-Disk-Policy.md]]:
+
+  #+begin_src sh
+    just sweep-cargo-target --free-floor-gb=42
+  #+end_src
+
+  Put in front of the operator in a split pane, with the numbers above and the
+  re-run that follows it: =gh run rerun --job 128815645011=, the failed job
+  alone, because two checks on this sha are already green and a whole-run
+  re-run discards them (the tenth entry's lesson, learned the same way).
+
+** Why it matters to this campaign's conclusion
+
+  Four of the ten required contexts on a9e5c3362f are green (both devshells,
+  =Deploy WebUI=, =Deploy Website=). =lint= -- the one carrying the GC-roots fix
+  this run exists to verify -- had not reported when the disk gave out, and
+  =Rust tests | aarch64-darwin= had not started and runs on this same host. So
+  the campaign's last open question is not a defect in the tree: it is 42 GiB on
+  one Mac.
+
+  /Superseded by the twentieth entry below: =lint= did report, and the host
+  problem on m3 was not only the disk./
+
+* Twentieth entry: three =attic watch-store= processes held 98.4% of m3's file table
+
+  The morning after the disk recovered on its own (35 -> 70 GiB, no sweep
+  needed), m3 stopped being able to run =git push= at all. =kern.num_files= sat
+  at *524251 of 524288*, and it was not climbing -- it was clamped, because
+  opens were already failing.
+
+** The errors a full file table invents
+
+  This is the second time this campaign has been sent after a phantom by this
+  condition, so it is worth listing what it says instead of what it means:
+
+  | =cargo=        | dozens of =E0463 can't find crate= in a crate that just built |
+  | =git config=   | =fatal: bad config line 15 in file ~/.config/git/config=      |
+  | =git rebase=   | exits non-zero, which my own script read as a *conflict*       |
+  | =git status=   | =could not open directory 'docs/app/cli/'=                    |
+  | pre-push hook  | =cannot create a temporary file to enter the dev shell=        |
+
+  None of those name the real subsystem. The rebase one is the worst: a script
+  that treats a non-zero =git rebase= as a conflict will report a conflict that
+  does not exist, and mine did.
+
+** What held them
+
+  | fds        | process                                              | age   |
+  |------------+------------------------------------------------------+-------|
+  | 189168     | =attic watch-store --jobs 1 metacraft-private-infrastructure= | 1d08h |
+  | 166093     | same                                                 | 2d00h |
+  | 160536     | same                                                 | 19h51 |
+  | *515797*   | *= 98.4% of 524288*                                  |       |
+
+  All three owned by =_github-runner-mcl=, all three orphaned to PPID 1.
+  =attic watch-store= watches the Nix store, and on macOS that is *kqueue, which
+  costs one descriptor per watched path*: ~170k store paths cost ~170k
+  descriptors per watcher. Nothing reaps them, so each new one adds a full set,
+  which is why the table filled over days rather than during one job.
+
+** A method error worth recording, because it cost the right answer
+
+  I ran =lsof= unprivileged, saw 12k descriptors against the kernel's 524k, and
+  concluded "not a leak -- the ceiling is just too low for this host's role". I
+  then proposed killing four leaked =agentharborfs= test daemons.
+
+  *Unprivileged =lsof= cannot see other users' open files, and the runners do
+  not run as me.* The 40x gap between 12k and 524k was the finding, and I
+  explained it away instead of chasing it. =sudo lsof= produced the real answer
+  in one command. The four daemons I had fingered hold *15 to 19 descriptors
+  each* -- killing them would have freed 0.013% and fixed nothing.
+
+  They are real leaks (5 and 9 days old, from a =cargo-target= build tree, one
+  serving =/Users/Shared/.aht-4c082e2b/run-87665/=) and worth cleaning, but they
+  were never this. Nor was the =AgentHarbor-0.6.15-arm64.dmg= still attached at
+  =/Volumes/AgentHarbor= from a packaging job on agent-harbor-001.
+
+** Where the fix belongs
+
+  Not in this repository, and not in dotfiles: the =watch-store= instances come
+  from the *infra* runner setup. Dotfiles' own =bin/cache-push= does an explicit
+  =attic push= after a build and has no watch cost, which is the pattern to
+  prefer on a macOS host. Infra should either stop running =watch-store= on the
+  macOS runners or supervise it so exactly one runs and is reaped.
+
+  Immediate relief is =sudo kill= on the three, which returns ~515k descriptors
+  at once and loses only an opportunistic push. Handed to the operator in a
+  split pane with the measurement, since killing an infra service on a host
+  holding CI jobs is not mine to decide.
+
+** Why it matters to this campaign's conclusion
+
+  =Build package | aarch64-darwin= is a required context on PR #663 *and it runs
+  on this host*. So does =Rust tests | aarch64-darwin=. Any failure either
+  reports while the file table is full has to be re-read before it is believed,
+  and the eighteenth entry's habit of reaching for the tree first is exactly the
+  wrong instinct here.
+
+  The nineteenth entry closed by saying the campaign's last open question was
+  "42 GiB on one Mac". That was wrong twice over. The disk recovered without a
+  sweep, and =lint= did report on a9e5c3362f -- see the gc-roots issue: it
+  failed because the *test's own sandbox* still lived in the private /tmp, which
+  is fixed and waiting on this push.
+
+* Twenty-first entry: the file table refilled, with a fourth watcher, and the condition is episodic
+
+  Two things the twentieth entry got wrong about *shape*, both corrected by
+  watching the same host for one more day.
+
+** It is episodic, not monotonic
+
+  I wrote that the table "only grows until the watchers are killed". It does
+  not. On 2026-11-09 it was full at 09:45, and at 14:30 *159646 descriptors
+  were free with the same two watchers still running* -- =watch-store= cycles
+  its watch set rather than holding it. The queued commit of that morning
+  landed by itself on that headroom, with nobody intervening.
+
+  The practical consequence is a working method, so it is worth stating as one:
+  **wait for headroom and retry, rather than block on a human.** A loop on
+  =kern.maxfiles - kern.num_files= gets the work done without an operator in
+  the path, and the kill only makes it immediate rather than eventual. I had
+  put a yes/no prompt in front of the operator arguing from "nothing can build
+  or commit"; the premise stopped being true before they reached it, and I
+  withdrew it rather than leave them acting on a stale demand.
+
+** A fourth instance accumulated the same day
+
+  By 17:55 the table was back at *524155 of 524288* and there were three
+  processes again -- the two long-lived ones (=30342=, 1d16h; =64051=, 2d08h)
+  and a *new* one eight minutes old (=20267=). That is the accumulation the
+  twentieth entry described, observed happening: nothing reaps them, so each
+  new instance adds a full set of ~170k kqueue descriptors.
+
+  What it cost, measured rather than guessed: =nix print-dev-env= burned 1.28 s
+  of CPU in 3.5 minutes of wall clock (waiting, not computing), =prettier=
+  returned =ENFILE: file table overflow= on most files, and =grep= returned
+  =pipe failed: too many open files in system=. Formatting work that needed the
+  dev shell was done instead from the cached =.direnv= profile of 2026-10-31,
+  after checking that it carries the same nixfmt 1.2.0, prettier 3.6.2 and
+  shfmt 3.13.1 the CI lint job used -- the versions are what make formatter
+  output comparable, and they matched.
+
+  The durable fix has not moved: it is infra's. m3's system layer is
+  =managedElsewhere= in dotfiles' =home.nim=, and the runner setup should either
+  stop running =attic watch-store= on macOS runners or supervise it so exactly
+  one runs and is reaped. Dotfiles' own =bin/cache-push= does an explicit
+  =attic push= after a build and has no watch cost, which is the pattern to
+  prefer on a macOS host.
+
+** And the disk is low again, which is a separate clock
+
+  While the descriptors were being recovered, =/= on m3 went to *27-28 GiB
+  free of 1859*, which is under Nix's own =min-free= of 32 GiB and under the
+  42 GiB floor =scripts/hooks/cargo_disk_guard.py= sets for darwin. That floor
+  is why eleven fixture tests stop before cargo here, and it is doing its job:
+  the nineteenth entry's ENOSPC is what it exists to prevent. Not swept from
+  this session -- freeing space on m3 belongs to the fleet shepherd, and
+  guessing at what is expendable on a host running fourteen runners is how a
+  cache that something is mid-build against disappears.

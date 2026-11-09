@@ -3669,12 +3669,18 @@ async fn run_raw_tls_mitm_launch(
         NotificationSocketServerShutdown,
         tokio::task::JoinHandle<()>,
     )> = None;
+    // The recorder's current `ah.turn`, which it reports over the
+    // notification socket; the LLM spans parent under it
+    // (`specs/OpenTelemetry-Observability-Export.md` § "W3C Trace Context
+    // Propagation Across Process Boundaries").
+    let recorder_turn = llm_api_proxy::otel::RecorderTurn::default();
     let notification_event_tx = if let Some(socket_path) = notification_socket {
         tracing::info!(
             "Starting raw MITM launch notification socket at {:?}",
             socket_path
         );
         let mut server = NotificationSocketServer::bind(&socket_path).await?;
+        server.set_recorder_turn(recorder_turn.clone());
         // LLM-Traffic-Sources: this wrapper runs the agent and captures its
         // requests, so it declares the launch's sources, and only it knows
         // whether bodies are recorded. Every connection gets the declaration
@@ -3770,7 +3776,10 @@ async fn run_raw_tls_mitm_launch(
     };
     // OpenTelemetry: the session's LLM spans, when the launcher handed this
     // wrapper an enabled `[telemetry.otel]` table.
-    let telemetry = llm_api_proxy::otel::ProxyTelemetry::install_from_env_or_log(telemetry_shield);
+    let telemetry = llm_api_proxy::otel::ProxyTelemetry::install_from_env_or_log(
+        telemetry_shield,
+        recorder_turn,
+    );
     let telemetry_for_shutdown = telemetry.clone();
     // Native SSH-Remote-Sessions routing (Proxy-Driven-Command-Routing, M20
     // steps 3-4): when the launcher requests proxy-sourced command routing
@@ -4693,9 +4702,12 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
     })?;
     let routes = parse_mitm_routes(route_args)?;
 
+    // See the raw-tls-mitm-launch entry point: the recorder's reported turn.
+    let recorder_turn = llm_api_proxy::otel::RecorderTurn::default();
     let notification_event_tx = if let Some(socket_path) = notification_socket {
         tracing::info!("Starting notification socket server at {:?}", socket_path);
-        let server = NotificationSocketServer::bind(&socket_path).await?;
+        let mut server = NotificationSocketServer::bind(&socket_path).await?;
+        server.set_recorder_turn(recorder_turn.clone());
         let event_tx = server.event_sender();
         tokio::spawn(async move {
             if let Err(e) = server.run().await {
@@ -4722,6 +4734,7 @@ async fn run_raw_tls_mitm(config: RawTlsMitmRunConfig) -> Result<(), Box<dyn std
         // `[telemetry.otel]` table; no session secrets are shielded here.
         telemetry: llm_api_proxy::otel::ProxyTelemetry::install_from_env_or_log(
             llm_api_proxy::secret_shielding::telemetry_shield(None),
+            recorder_turn,
         ),
         shield_event_tx: None,
         pattern_event_tx: None,
@@ -4877,6 +4890,16 @@ async fn wait_for_notification_subscriber(
     }
 }
 
+/// The command-trace shim `raw-tls-mitm-launch` preloads into its child.
+///
+/// Order: an explicit `--shim`, then `AH_COMMAND_TRACE_SHIM` (both taken as
+/// given, even when they name a file other than the shim this process runs
+/// under), then the shim already loaded into this process, then the
+/// executable's `deps/`. The loaded shim comes before the search so that a
+/// launcher started under a session's shim gives its child that same file:
+/// propagation then adds nothing and the child loads one copy, where a
+/// `deps/` copy beside it made every hook run twice on Linux
+/// (`specs/Command-Execution-Tracing.md`, "Several copies of the shim").
 fn resolve_command_trace_shim(
     explicit: Option<PathBuf>,
 ) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -4885,6 +4908,9 @@ fn resolve_command_trace_shim(
     }
     if let Some(path) = std::env::var_os("AH_COMMAND_TRACE_SHIM") {
         return Ok(PathBuf::from(path));
+    }
+    if let Some(path) = ah_command_trace_proto::shim_artifact::loaded_in_process() {
+        return Ok(path);
     }
 
     let current_exe = std::env::current_exe()?;
@@ -5116,6 +5142,10 @@ async fn run_proxy_server(
         }
     }
 
+    // The recorder's current `ah.turn`, which it reports over the
+    // notification socket bound below; the LLM spans parent under it.
+    let recorder_turn = llm_api_proxy::otel::RecorderTurn::default();
+
     // Create the proxy
     tracing::info!("Creating proxy in live mode");
     let proxy = match LlmApiProxy::new(config).await {
@@ -5134,6 +5164,7 @@ async fn run_proxy_server(
             // pattern backstop and the URL-credential stripper only.
             if let Some(telemetry) = llm_api_proxy::otel::ProxyTelemetry::install_from_env_or_log(
                 llm_api_proxy::secret_shielding::telemetry_shield(None),
+                recorder_turn.clone(),
             ) {
                 p.set_telemetry(telemetry);
             }
@@ -5152,7 +5183,8 @@ async fn run_proxy_server(
     let notification_event_tx: EventSender = if let Some(socket_path) = notification_socket {
         tracing::info!("Starting notification socket server at {:?}", socket_path);
         match NotificationSocketServer::bind(&socket_path).await {
-            Ok(server) => {
+            Ok(mut server) => {
+                server.set_recorder_turn(recorder_turn.clone());
                 let event_tx = Arc::new(server.event_sender());
                 // Spawn server task in background
                 tokio::spawn(async move {

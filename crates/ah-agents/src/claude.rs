@@ -1374,8 +1374,20 @@ impl AgentExecutor for ClaudeAgent {
             .as_ref()
             .and_then(|launch| launch.conversation_id.as_deref())
         {
-            cmd.arg("--session-id");
-            cmd.arg(conversation_id);
+            // A launch that resumes this very conversation (a live agent
+            // upgrade restarting the agent on a newer executable,
+            // `specs/Live-Upgrades.md` § Stop and resume) pins and forks
+            // nothing: `claude --resume <id>` continues the session under the
+            // id the launcher already pinned, which is what the proxy's
+            // `X-Claude-Code-Session-Id` correlation needs.
+            let resumes_this_conversation =
+                crate::passthrough_args::claude_in_place_resume_id(&config.passthrough_args)
+                    .as_deref()
+                    == Some(conversation_id);
+            if !resumes_this_conversation {
+                cmd.arg("--session-id");
+                cmd.arg(conversation_id);
+            }
 
             // Claude Code refuses `--session-id` together with a passthrough
             // `--resume`/`--continue` unless `--fork-session` is also given
@@ -1387,7 +1399,8 @@ impl AgentExecutor for ClaudeAgent {
             // session's id and the LLM proxy's `X-Claude-Code-Session-Id`
             // correlation is preserved. Skip it if the operator already passed
             // `--fork-session`.
-            if crate::passthrough_args::claude_resumes_or_continues(&config.passthrough_args)
+            if !resumes_this_conversation
+                && crate::passthrough_args::claude_resumes_or_continues(&config.passthrough_args)
                 && !crate::passthrough_args::contains_option(
                     &config.passthrough_args,
                     &crate::passthrough_args::CLAUDE_FORK_SESSION,
@@ -2208,8 +2221,10 @@ fn user_status_line(
 /// boundaries (`Stop`, `UserPromptSubmit`; recorder notifications only), and
 /// `snapshot_cmd` after every file-changing tool call — present only when
 /// continuous snapshots are on. `|| true` keeps a failed hook from failing the
-/// turn or the tool call.
-fn snapshot_hook_settings(
+/// turn or the tool call. Public so that the live-upgrade version probe
+/// (`ah-agent-activity`) wires the very hooks a launch installs to its own
+/// marker script.
+pub fn snapshot_hook_settings(
     activity_cmd: Option<&str>,
     snapshot_cmd: Option<&str>,
 ) -> serde_json::Value {
@@ -4508,7 +4523,8 @@ mod tests {
         // --continue or --resume if --fork-session is also specified".
         let mut config = snapshot_hook_launch_config(real_home.path(), work.path());
         config.monitor_bootstrap = Some(launch.clone());
-        config.passthrough_args = vec!["--resume".into(), conversation.into()];
+        let other_session = "5b1f3c1e-0000-4000-8000-000000000001";
+        config.passthrough_args = vec!["--resume".into(), other_session.into()];
         let cmd = agent.prepare_launch(config).await.unwrap();
         let args = args_of(&cmd);
         assert_pinned(&args, "resume + pinned id");
@@ -4523,7 +4539,7 @@ mod tests {
         config.monitor_bootstrap = Some(launch.clone());
         config.passthrough_args = vec![
             "--resume".into(),
-            conversation.into(),
+            other_session.into(),
             "--fork-session".into(),
         ];
         let cmd = agent.prepare_launch(config).await.unwrap();
@@ -4532,6 +4548,24 @@ mod tests {
             args.iter().filter(|a| *a == "--fork-session").count(),
             1,
             "operator-supplied --fork-session is not duplicated: {args:?}"
+        );
+
+        // Resuming the pinned conversation itself (a live upgrade restarting
+        // the agent): no `--session-id` and no `--fork-session`; Claude Code
+        // continues the session under its own id.
+        let mut config = snapshot_hook_launch_config(real_home.path(), work.path());
+        config.monitor_bootstrap = Some(launch.clone());
+        config.passthrough_args = vec!["--resume".into(), conversation.into()];
+        let cmd = agent.prepare_launch(config).await.unwrap();
+        let args = args_of(&cmd);
+        assert!(
+            !args.iter().any(|a| a == "--session-id" || a == "--fork-session"),
+            "resuming the pinned conversation pins and forks nothing: {args:?}"
+        );
+        assert_eq!(
+            args.iter().filter(|a| *a == conversation).count(),
+            1,
+            "and names it once, through --resume: {args:?}"
         );
 
         // Not armed: no rule anywhere, no pinned conversation.

@@ -6,7 +6,7 @@
 //! earlier reply, and a turn ends at the measured idle prompt.
 //!
 //! No mocks: tmux is real, on a private socket, and the "agent" is a real shell
-//! script that draws a Claude-Code-shaped prompt, answers `say hi` with the
+//! script that draws a Claude-Code-shaped prompt, answers the first prompt with the
 //! scenario's reply and prints a resume hint when it quits. A script stands in
 //! for an agent here because the five real agents, the scenario mock and their
 //! provider endpoints are the lab's (`probe_lab_agents.rs`, run on a host that
@@ -21,10 +21,12 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use ah_agent_activity::{
-    LabSession, PrivateTmux, PromptFrame, QuitSteps, ScreenObservation, run_screen_checks,
+    LabSession, PrivateTmux, PromptFrame, QuitSteps, RequestLog, ScreenObservation, TurnEndMarker,
+    run_screen_checks,
 };
 
-/// A fake agent: the prompt is `❯ `, `say hi` is answered with `Lab reply.`, and
+/// A fake agent: the prompt is `❯ `, the first prompt is answered with `Lab reply.`, the
+/// second with `Lab reply two.`, each model request is logged as the mock logs it, and
 /// `QUIT_WORD` quits with a resume hint. `MODE` makes it misbehave in one way.
 const FAKE_AGENT: &str = r#"#!/bin/sh
 # usage: fake-agent [--resume ID]
@@ -42,13 +44,25 @@ if [ "$1" = "--resume" ]; then
   echo "$2" >> "$FAKE_HOME/resumed"
   if [ "$2" != "$id" ]; then echo "no such conversation: $2"; exit 1; fi
   [ "$MODE" = "forget" ] || cat "$state" 2>/dev/null
+  # What the agent sends the model after a resume: `forget` and `shows` (which
+  # draws the earlier reply but does not send the earlier turn) drop the history.
+  case "$MODE" in forget|shows) rm -f "$FAKE_HOME/prompts" ;; esac
 fi
+# One model request, logged as the mock logs it: the body holds every earlier
+# prompt the agent remembers and this one.
+ask() {
+  earlier=$(tr '\n' ' ' < "$FAKE_HOME/prompts" 2>/dev/null)
+  printf '{"type":"request","body":{"messages":"%s%s"}}\n' "$earlier" "$1" >> "$REQUEST_LOG"
+  echo "$1" >> "$FAKE_HOME/prompts"
+}
 [ "$MODE" = "sigint" ] && trap 'hint; exit 0' INT
 while :; do
   printf '\n────────\n❯ '
   read -r line || exit 0
   case "$line" in
-  "say hi")
+  "probe turn one")
+    ask "$line"
+    echo "agent turn-boundary started" >> "$TURN_MARKER"
     if [ "$MODE" = "dialog" ]; then
       # The reply is on the screen, but a dialog has replaced the prompt.
       echo "Lab reply."
@@ -56,6 +70,11 @@ while :; do
       sleep 600
     fi
     echo "Lab reply." | tee -a "$state"
+    [ "$MODE" = "nohook" ] || echo "agent turn-boundary ended" >> "$TURN_MARKER"
+    ;;
+  "probe turn two")
+    ask "$line"
+    echo "Lab reply two."
     ;;
   "$QUIT_WORD")
     [ "$MODE" = "stay" ] && continue
@@ -81,6 +100,14 @@ fn fixture() -> Fixture {
     Fixture { dir, agent }
 }
 
+fn request_log(fixture: &Fixture) -> PathBuf {
+    fixture.dir.path().join("requests.log")
+}
+
+fn marker(fixture: &Fixture) -> PathBuf {
+    fixture.dir.path().join("turn-end.marker")
+}
+
 fn session(fixture: &Fixture, mode: &str) -> LabSession {
     LabSession {
         launch: vec![fixture.agent.display().to_string()],
@@ -90,6 +117,11 @@ fn session(fixture: &Fixture, mode: &str) -> LabSession {
             ("MODE".into(), mode.into()),
             ("QUIT_WORD".into(), "/exit".into()),
             ("FAKE_HOME".into(), fixture.dir.path().display().to_string()),
+            (
+                "REQUEST_LOG".into(),
+                request_log(fixture).display().to_string(),
+            ),
+            ("TURN_MARKER".into(), marker(fixture).display().to_string()),
             ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
         ],
         cwd: fixture.dir.path().join("work"),
@@ -98,6 +130,11 @@ fn session(fixture: &Fixture, mode: &str) -> LabSession {
         prompt_frame: PromptFrame::Bare,
         quit: QuitSteps::Text("/exit".into()),
         reply: "Lab reply.".to_string(),
+        request_log: Some(RequestLog::new(request_log(fixture))),
+        turn_end: Some(TurnEndMarker {
+            path: marker(fixture),
+            expect: "turn-boundary ended".to_string(),
+        }),
         ready_timeout: Duration::from_secs(10),
     }
 }
@@ -112,6 +149,8 @@ fn a_healthy_agent_passes_every_screen_check() {
             turn_ends_at_idle: true,
             quit_exits: true,
             resume_shows_reply: true,
+            resume_history_sent: Some(true),
+            turn_end_fired: Some(true),
         }
     );
     // The resume was made with the id the first run printed, and only once.
@@ -323,4 +362,81 @@ fn wait_for(terminal: &PrivateTmux, mut wanted: impl FnMut(&str) -> bool) {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// The screen shows the earlier reply but the resumed agent does not send the
+/// earlier turn to the model: the history was drawn, not restored.
+#[test]
+fn a_resume_that_draws_the_history_but_does_not_send_it_fails_that_check_only() {
+    let fixture = fixture();
+    let observed = run_screen_checks(&session(&fixture, "shows")).expect("tmux runs");
+    assert!(observed.resume_shows_reply);
+    assert_eq!(observed.resume_history_sent, Some(false));
+}
+
+#[test]
+fn a_resume_that_shows_nothing_leaves_the_history_check_unmade() {
+    let fixture = fixture();
+    let observed = run_screen_checks(&session(&fixture, "forget")).expect("tmux runs");
+    assert!(!observed.resume_shows_reply);
+    // No second turn is typed into a resume that did not show the first.
+    assert_eq!(observed.resume_history_sent, None);
+}
+
+/// Without a request log the check is not made, which is not a failure.
+#[test]
+fn a_session_with_no_request_log_leaves_the_history_check_unmade() {
+    let fixture = fixture();
+    let session = LabSession {
+        request_log: None,
+        ..session(&fixture, "ok")
+    };
+    let observed = run_screen_checks(&session).expect("tmux runs");
+    assert!(observed.resume_shows_reply);
+    assert_eq!(observed.resume_history_sent, None);
+}
+
+/// The agent's own turn-end signal is what the marker records: an agent whose
+/// hook does not fire fails that check, and nothing else.
+#[test]
+fn an_agent_whose_turn_end_hook_does_not_fire_fails_that_check_only() {
+    let fixture = fixture();
+    let session = LabSession {
+        ready_timeout: Duration::from_secs(3),
+        ..session(&fixture, "nohook")
+    };
+    let observed = run_screen_checks(&session).expect("tmux runs");
+    assert!(observed.turn_ends_at_idle && observed.quit_exits && observed.resume_shows_reply);
+    assert_eq!(observed.turn_end_fired, Some(false));
+}
+
+#[test]
+fn a_session_with_no_turn_end_marker_leaves_that_check_unmade() {
+    let fixture = fixture();
+    let session = LabSession {
+        turn_end: None,
+        ..session(&fixture, "ok")
+    };
+    let observed = run_screen_checks(&session).expect("tmux runs");
+    assert_eq!(observed.turn_end_fired, None);
+}
+
+/// Only a line with what the agent's signal says counts: a line from another
+/// edge (a start) is not the turn's end.
+#[test]
+fn a_marker_with_only_other_lines_is_not_a_turn_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = TurnEndMarker {
+        path: dir.path().join("marker"),
+        expect: "turn-boundary ended".to_string(),
+    };
+    assert!(!marker.fired(), "no file yet");
+    std::fs::write(&marker.path, "agent turn-boundary started\n").unwrap();
+    assert!(!marker.fired());
+    std::fs::write(
+        &marker.path,
+        "agent turn-boundary started\nagent turn-boundary ended\n",
+    )
+    .unwrap();
+    assert!(marker.fired());
 }

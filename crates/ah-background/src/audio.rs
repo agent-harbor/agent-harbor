@@ -1200,7 +1200,8 @@ mod tests {
 
         fn wait_until_reached(&self) {
             let (reached_lock, reached_cvar) = &self.reached;
-            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            // A backstop, not a budget: see `wait_until`.
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
             let mut reached = reached_lock.lock().expect("handoff reached mutex");
             while !*reached {
                 let now = std::time::Instant::now();
@@ -1244,7 +1245,8 @@ mod tests {
         label: &str,
         mut matches: impl FnMut(&AudioEntryEvent) -> bool,
     ) -> Vec<AudioEntryEvent> {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        // A backstop, not a budget: see `wait_until`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         let mut events = Vec::new();
         loop {
             let now = std::time::Instant::now();
@@ -1315,7 +1317,9 @@ mod tests {
     }
 
     fn wait_until(label: &str, mut done: impl FnMut() -> bool) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        // A backstop, so a broken case fails instead of hanging -- not a budget. Tests
+        // that mean to bound a duration assert on it themselves.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
         while std::time::Instant::now() < deadline {
             if done() {
                 return;
@@ -2001,6 +2005,13 @@ mod tests {
         events.extend(wait_for_state(&event_rx, TrayAudioState::ListeningEnabled));
         log.write(format!("runtime_toggle_events={events:?}"));
 
+        // `spawn_always_on_listener_with_capture` emits ListeningEnabled *before* it
+        // calls the capture, so the count lags that event by a thread switch: wait for
+        // it rather than sampling it the instant the event arrives. A contended runner
+        // measured `left: 1, right: 2` here.
+        wait_until("one listening session per switch-on", || {
+            capture.calls() >= 2
+        });
         assert_eq!(capture.calls(), 2, "one listening session per switch-on");
         assert_eq!(runner.calls().len(), 0);
         controller.send(AudioEntryCommand::StopAudioCapture);

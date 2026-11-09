@@ -2,10 +2,10 @@
 
 * Document
   :PROPERTIES:
-  :next_steps: Implement M3 — ah.session / ah.turn / ah.command_exec spans in ah-recorder with snapshot metadata, deliver the recorder's current turn to the proxy as ah-traceparent, and bridge ah-analytics derivations to OTel metrics.
-  :last_updated: 2026-11-08
-  :current_milestone: M3
-  :executive_summary: M1 done (crates/ah-otel exporter, AH_TRACEPARENT propagation, telemetry shield). M2 done (gen_ai.* / ah.cost.* LLM spans on both proxy paths, wait child spans, Active Proxy transaction span; proxies install their exporter from AH_TELEMETRY_OTEL); loading [telemetry.otel] from layered config in ah-cli / ah-server / recorder lands with M4. Planned: native OpenTelemetry (OTLP/gRPC and OTLP/HTTP) span and metric export bridge across llm-api-proxy, ah-active-proxy, ah-recorder, and ah-server using gen_ai.* and ah.* semantic conventions, guaranteed Outbound Secret Shielding before export, and turnkey presets for Langfuse, Datadog, Grafana Tempo, and Honeycomb.
+  :next_steps: Implement M4 — preset resolvers (langfuse, datadog, grafana, honeycomb), ah telemetry status / test-export, backpressure tests, and loading [telemetry.otel] from layered configuration: install the daemon's and recorder's exporters (RecordArgs::otel with the launcher-known session attributes) and export AH_TELEMETRY_OTEL to the proxies. Separately, a human decides who samples a session's CPU and I/O (issues/2026-11-09-no-component-samples-a-sessions-cpu-and-io-so-its-otel-resource-metrics-have-no-producer.org).
+  :last_updated: 2026-11-09
+  :current_milestone: M4
+  :executive_summary: M1 done (crates/ah-otel exporter, AH_TRACEPARENT propagation, telemetry shield). M2 done (gen_ai.* / ah.cost.* LLM spans on both proxy paths, wait child spans, Active Proxy transaction span; proxies install their exporter from AH_TELEMETRY_OTEL). M3 done (OTLP metrics in ah-otel; ah.session / ah.turn / ah.command_exec spans from both the foreground and the headless passthrough recorder, with pre/post snapshot association and the snapshot service's reclaimable bytes; the recorder's current turn delivered to the proxy over the notification socket; ah-analytics bridge exporting ah.prevented_halts.count, gen_ai.client.token.usage, ah.llm.cost.usd and ah.anti_halting.recoveries; the CPU/I-O metric bridge is ready but has no production sampler, whose owner no spec names — recorded as an issue for a human decision); loading [telemetry.otel] from layered config in ah-cli / ah-server / recorder lands with M4. Planned: native OpenTelemetry (OTLP/gRPC and OTLP/HTTP) span and metric export bridge across llm-api-proxy, ah-active-proxy, ah-recorder, and ah-server using gen_ai.* and ah.* semantic conventions, guaranteed Outbound Secret Shielding before export, and turnkey presets for Langfuse, Datadog, Grafana Tempo, and Honeycomb.
   :END:
 
 * Introduction
@@ -221,19 +221,19 @@
 
 ** M3: Recorder, Command Execution, Snapshot & Anti-Halting Span Bridge
    :PROPERTIES:
-   :status: planned
+   :status: completed
    :depends_on: M1 M2
    :END:
 
 *** Deliverables
-    - [ ] Instrument =crates/ah-recorder/src/event_fusion.rs= and =crates/ah-recorder/src/command_exec.rs= to emit =ah.session=, =ah.turn=, and =ah.command_exec= spans carrying =ah.campaign_id=, =ah.milestone_id=, =ah.role=, =ah.sandbox_type=, and =ah.snapshot_provider=.
-    - [ ] Attach pre-command and post-command CoW snapshot metadata (=ah.snapshot.pre_id=, =ah.snapshot.post_id=, =ah.snapshot.reclaimable_bytes=) from =crates/ah-recorder/src/snapshot_association.rs= onto =ah.command_exec= spans.
-    - [ ] Bridge =crates/ah-analytics= derivations (=PreventedHaltsDerivation=, =TokenAndModelDerivation=, =cpu_io=) to emit OTel metrics (=ah.prevented_halts.count=, =gen_ai.client.token.usage=, =ah.llm.cost.usd=, =ah.session.cpu.utilization=, =ah.session.io.bytes=) and stamp cumulative =ah.anti_halting.recoveries= onto the session span.
+    - [X] Instrument =crates/ah-recorder/src/event_fusion.rs= and =crates/ah-recorder/src/command_exec.rs= to emit =ah.session=, =ah.turn=, and =ah.command_exec= spans carrying =ah.campaign_id=, =ah.milestone_id=, =ah.role=, =ah.sandbox_type=, and =ah.snapshot_provider=.
+    - [X] Attach pre-command and post-command CoW snapshot metadata (=ah.snapshot.pre_id=, =ah.snapshot.post_id=, =ah.snapshot.reclaimable_bytes=) from =crates/ah-recorder/src/snapshot_association.rs= onto =ah.command_exec= spans.
+    - [X] Bridge =crates/ah-analytics= derivations (=PreventedHaltsDerivation=, =TokenAndModelDerivation=, =cpu_io=) to emit OTel metrics (=ah.prevented_halts.count=, =gen_ai.client.token.usage=, =ah.llm.cost.usd=, =ah.session.cpu.utilization=, =ah.session.io.bytes=) and stamp cumulative =ah.anti_halting.recoveries= onto the session span. (The CPU and I/O metrics are bridged and tested, but no production component samples a session's CPU and I/O: no spec names one — see Implementation Details. The bridge takes cumulative =ResourceSample=s rather than =cpu_io='s =ProgressSample=, whose single combined I/O counter cannot carry =ah.io.direction=.)
 
 *** Verification
     - test_name: test_recorder_event_fusion_emits_turn_command_and_snapshot_spans
       description: A recorded session that executes a shell command between two CoW snapshots emits a hierarchical ah.session -> ah.turn -> ah.command_exec trace with sandbox_type, snapshot_provider, pre/post snapshot IDs, and scrubbed command argv.
-      status: pending
+      status: passing
       file: crates/ah-recorder/src/event_fusion.rs
       vacuity_guard: Asserts that `ah.command_exec` carries `ah.snapshot.pre_id`, `ah.snapshot.post_id`, `ah.sandbox_type`, `ah.snapshot_provider`, and `process.exit_code == 0`, parented under `ah.turn`.
       negative_control: A command argument containing `GITHUB_TOKEN=ghp_secret123` is scrubbed by the M1 secret shield before the `ah.command_exec` span reaches the OTLP collector.
@@ -242,21 +242,186 @@
 
     - test_name: test_analytics_prevented_halts_and_resource_metrics_export_to_otlp
       description: Prevented-halt recoveries across all five sources increment the ah.prevented_halts.count OTel counter by source kind and update ah.anti_halting.recoveries on the session span.
-      status: pending
+      status: passing
       file: crates/ah-analytics/src/prevented_halts.rs
       vacuity_guard: Replays one recovery from each of the five sources (`proxy_credential_rotation`, `proxy_rate_limit_absorb`, `anti_halting_resume`, `dispatcher_restart`, `manager_reply`) and asserts five distinct labeled counter increments in the OTLP metrics batch plus `ah.anti_halting.recoveries == 5`.
       negative_control: Duplicate retry events within the same episode deduplicate and do not increment the exported OTel counter a second time.
       falsifying_mutation: Bypassing the `PreventedHaltsDerivation` dedup key before OTel counter emission causes the retry negative control to fail.
       allowed_mocks: In-process OTLP metric collector.
 
+    - test_name: passthrough_recorder_exports_its_session_turn_and_command_spans_and_hands_off_turns
+      description: The headless passthrough recorder (execute_with_passthrough_api), run with AH_TRACEPARENT and an exporter, emits ah.session -> ah.turn -> ah.command_exec for its agent's direct child and hands each new turn to the request capture.
+      status: passing
+      file: crates/ah-tui/src/record.rs
+      vacuity_guard: Asserts the session span is the AH_TRACEPARENT context under the campaign span, turns 1 and 2 under it with their derived ids, the command parented under turn 2 with the agent as parent pid, and TurnContext frames for turns 1 and 2 on the notification connection.
+      negative_control: The command's GITHUB_TOKEN=ghp_secret123 argument reaches the collector as GITHUB_TOKEN=[REDACTED], and the secret's bytes appear nowhere in the export.
+      falsifying_mutation: Not attaching the bridge on the passthrough path (or dropping deliver_turns from forward_captured_llm_requests) fails the test.
+      allowed_mocks: In-process OTLP collector; the test plays the request capture and writes the shim's command-trace frames.
+
+    - test_name: snapshot_service_usage_reaches_the_command_span_over_recorder_ipc
+      description: A snapshot-service SnapshotTaken notification over the real recorder IPC socket stamps ah.snapshot.post_id (the provider's snapshot id) and ah.snapshot.reclaimable_bytes on the command span it closes.
+      status: passing
+      file: crates/ah-recorder/src/event_fusion.rs
+      vacuity_guard: Asserts pre_id, post_id and reclaimable_bytes == 8192 on the first command and pre/post ids on the second.
+      negative_control: A snapshot reported without usage leaves ah.snapshot.reclaimable_bytes absent rather than 0.
+      falsifying_mutation: Dropping the usage record in RecorderTelemetry::snapshot_taken fails the reclaimable_bytes assertion.
+      allowed_mocks: In-process OTLP collector.
+
 *** Implementation Details
-    (Populated when milestone work begins)
+    Implemented 2026-11-08; the headless passthrough recorder, the snapshot
+    service's usage report and the I/O direction completed 2026-11-09, after review.
+
+    - =crates/ah-otel=: OTLP metrics. =metrics.rs= holds static =Instrument=s
+      (counter → monotonic cumulative =Sum=, gauge, explicit-bucket histogram) and a
+      bounded =MetricStore= (at most =max_queue_size= series; a measurement that would
+      open another is dropped as =metrics= / =queue_full=). The export worker sends
+      every changed series each cycle over the existing OTLP/HTTP and OTLP/gRPC
+      transports, in requests of at most =max_export_batch_size= points; a refused
+      request counts its points as dropped and leaves its series pending, so the next
+      accepted export carries the cumulative value. =TelemetryEmitter::record_metric=
+      is the only way in and scrubs the attributes first (=scrub_metric_attributes=:
+      content keys removed, secrets and URL credentials replaced). =semconv.rs= holds
+      the provider-host → =gen_ai.system= mapping, now shared by the proxy's
+      =gen_ai_system= and the analytics bridge.
+    - =crates/ah-recorder/src/telemetry.rs=: =RecorderTelemetry=, the session's span
+      bridge (one short mutex; emitting never waits on I/O). =ah.session= (derived
+      session context, parented under the campaign span when the launcher supplies a
+      campaign key that derives the trace), =ah.turn= (Session-Analytics turn model
+      over the recorded lifecycle events; =ah.turn.index=; recovery events) and
+      =ah.command_exec= (the agent's direct children from the command trace).
+      =SessionAttributes= carries the common attributes: the recorder fills session
+      id, harness and snapshot provider (=--fs-snapshots=); the launcher supplies the
+      rest with the emitter (=RecordArgs::otel= / =RecorderOtelSetup=).
+      =recorder_telemetry_shield= runs =find_assigned_secret_spans=, its own
+      environment-assignment match and the URL stripper (below).
+    - =crates/ah-recorder/src/command_exec.rs=: =CommandExecution= (from a trace
+      =CommandStart= / =CommandEnd=, or a remote =SpawnRequest=, which keeps env
+      names only) and its =ah.command_exec= span (=process.*= attributes, argv as
+      =process.command_args= content, error status on non-zero exit or signal).
+    - =crates/ah-recorder/src/event_fusion.rs=: =EventFusionBuffer::attach_telemetry=;
+      every registered snapshot (id ≠ 0) is reported to the bridge, which makes it the
+      post snapshot of the commands that ended since the last one (emitting them) and
+      the pre snapshot of later commands; =flush_timed_out= expires commands that got
+      no post snapshot. =RecordingSession= (=pty.rs=) attaches the bridge and reports
+      snapshots registered without a fusion buffer.
+      =crates/ah-recorder/src/snapshot_association.rs=: =CommandSnapshotAssociation=
+      stamps =ah.snapshot.pre_id= / =post_id= / =reclaimable_bytes= (the latter only
+      when the producer reported usage).
+    - Snapshot usage: =ah-snapshot-service= reports each snapshot to the recorder as
+      =ipc::Request::SnapshotTaken= (label, the provider's snapshot id, and
+      =SnapshotUsage::used_bytes= of a content-capturing snapshot), appended after
+      every earlier IPC variant so an older sender's =Snapshot= still parses; the
+      service falls back to the legacy =Snapshot= when the recorder cannot decode the
+      new variant. The foreground recorder's IPC handler hands it to
+      =RecorderTelemetry::snapshot_taken=: such snapshots are recorded pending (id 0),
+      so the bridge names them by the provider's snapshot id, and the reclaimable
+      bytes land on the commands they close. The headless passthrough recorder
+      declines snapshot-service notifications (its snapshots come from its own
+      snapshot-moment channel, which carries no usage), so its command spans never
+      carry =ah.snapshot.reclaimable_bytes=. Snapshot names in the bridge are now
+      strings (=CommandSnapshotAssociation= ids). Tests:
+      =event_fusion::otel_verification::snapshot_service_usage_reaches_the_command_span_over_recorder_ipc=,
+      =ipc::tests::snapshot_taken_carries_usage_and_legacy_snapshots_still_parse=,
+      =ah-snapshot-service= =reclaimable_bytes_reported_only_for_content_snapshots_with_known_usage=.
+    - =crates/ah-analytics=: =prevented_halts.rs= splits the derivation into
+      =episode_of= / =first_sighting= (the one dedup rule for both the store counter
+      and OTel), adds =PREVENTED_HALTS_COUNT=, =recovery_source= and
+      =PreventedHaltsExporter=. The OTel parts sit behind the new optional =otel=
+      feature (enabled by =ah-recorder=), as =ah-active-proxy='s did in M2, so the
+      platform workspace's analytics consumers keep their dependency graph and its
+      lock. =otel.rs=: =SessionMetricsBridge= exports
+      =ah.prevented_halts.count=, =gen_ai.client.token.usage= (histogram, GenAI
+      recommended buckets, token types from =processor::llm_request_tokens=, the split
+      =TokenAndModelDerivation= stores), =ah.llm.cost.usd= (built-in =PriceTable=),
+      =ah.session.cpu.utilization= and =ah.session.io.bytes= (over a window of two
+      cumulative =ResourceSample=s, bytes read and written apart under
+      =ah.io.direction=) and stamps =ah.anti_halting.recoveries= on the session span.
+      The recorder bridge feeds it every recorded event; =RecorderTelemetry::observe_resource_window=
+      forwards resource windows to it.
+    - Resource samples: no production component feeds resource windows, so
+      =ah.session.cpu.utilization= and =ah.session.io.bytes= are never exported
+      outside tests. No spec names the sampler: =specs/Session-Analytics.md= §
+      "CPU-time vs. I/O-wait ratio per process" points at the anti-halting progress
+      sampler ("no additional probing"), which samples only a command suspected of
+      stalling, and =ah_analytics::cpu_io= has no production caller either. Recorded,
+      with a proposal, for a human decision:
+      =issues/2026-11-09-no-component-samples-a-sessions-cpu-and-io-so-its-otel-resource-metrics-have-no-producer.org=.
+    - Command-line secrets: =recorder_telemetry_shield= adds its own match for
+      environment-variable assignments (an upper-case =NAME_TOKEN==, =NAME_SECRET==,
+      =NAME_API_KEY== … value; numbers, booleans and =$= expansions are not secrets)
+      to the shared =ah_credentials= detectors. The shared assignment detector is
+      unchanged: it also masks history, traffic and agent activity, where a
+      qualified key (=next_token==, =max_token:=) is ordinary text; its regression
+      test =qualified_names_that_are_not_secret_assignments_stay_unmasked= pins six
+      such inputs, and =telemetry::shield_tests= pins the recorder's positive and
+      negative cases.
+    - Turn hand-off (M1 amendment, item 2): =ah-core= =ExpectedEventResponse::TurnContext=
+      and =ExpectedEventsResponder= (the client's write half, usable while a read is
+      in flight); =ah_recorder::telemetry::deliver_turns= sends the current turn on
+      connect and on every new turn; =llm-api-proxy= reads client frames beside its
+      notification stream into a =RecorderTurn= that =ProxyTelemetry::parent_for=
+      consults after the =ah-traceparent= header and before the session context. All
+      three proxy entry points with a notification socket share the cell with their
+      telemetry. Test: =otel::recorder_turn_handoff::recorder_turn_reaches_the_proxy_and_parents_its_llm_spans=.
+    - Production wiring, foreground: =ah_tui::record::execute= builds the bridge
+      (=recorder_telemetry_for=), attaches it to the =RecordingSession=, feeds it
+      every event =write_session_event_record= records and the direct-child
+      =CommandStart= / =CommandEnd= events, delivers turns on its notification
+      connection and finishes it at session end.
+    - Production wiring, headless passthrough (=execute_with_passthrough_api=, every
+      REST-launched session): the same bridge (=recorder_telemetry_for=), in
+      =PassthroughRecorderConfig::telemetry= and attached at both
+      =RecordingSession::new= sites (spawned and remote); every typed event goes
+      through =PassthroughFeed= / =forward_passthrough_session_event= and every
+      session-info record through =PassthroughRecorder::write_session_info_record=,
+      both observed; the direct children of the agent (=PassthroughRecorder::child_pid=)
+      from the broadcast of the command-trace bridge the live Anti-Halting Monitor
+      brings (without the monitor this path has no command trace and no
+      =ah.command_exec= spans; the Windows piped backend reports no child pid);
+      =deliver_turns= after =attach_to_request_capture= in
+      =forward_captured_llm_requests=; =finish()= after the producers drain, and a
+      drop guard (=FinishTelemetryOnDrop=) on every other exit path. Test:
+      =ah_tui::record::passthrough_otel_tests::passthrough_recorder_exports_its_session_turn_and_command_spans_and_hands_off_turns=
+      (real recorder, PTY child, hook IPC and command-trace bridge; the test plays
+      the capture and the shim's frames).
+    - No launcher sets =RecordArgs::otel= yet (M4), so production recorders export
+      nothing and only hand the turn off.
+    - Falsifying mutations, performed once each and reverted: dropping the
+      =snapshot_registered= call in =EventFusionBuffer::register_snapshot_with_metadata=
+      fails the recorder test at =ah.snapshot.pre_id= (=None= ≠ ="101"=); counting
+      =PreventedHaltsDerivation::episode_of= instead of =first_sighting= in
+      =PreventedHaltsExporter::observe= fails the analytics test on the collector's
+      =anti_halting_resume= point (2 ≠ 1). Re-run 2026-11-09 with the review fixes,
+      each reverted byte-exactly (=cmp=): those two again; ignoring =TurnContext=
+      in the proxy fails =recorder_turn_reaches_the_proxy_and_parents_its_llm_spans=;
+      on the passthrough path, not observing events in
+      =forward_passthrough_session_event= or not spawning =deliver_turns= fails the
+      passthrough test waiting for turn 2's hand-off, and not feeding the command
+      trace fails it with no =ah.command_exec= span; dropping the usage record in
+      =RecorderTelemetry::snapshot_taken= fails the IPC usage test (=None= ≠
+      =Some(8192)=); collapsing =ah.io.direction= fails the analytics test (one
+      =read= series of 69632 ≠ =read= 65536 + =write= 4096); removing the recorder
+      shield's environment-assignment match fails its positive test; re-widening
+      the shared detector fails =qualified_names_that_are_not_secret_assignments_stay_unmasked=;
+      dropping the =captures_content= filter fails the snapshot service's
+      reclaimable-bytes test.
 
 *** Key Source Files
     - =crates/ah-recorder/src/event_fusion.rs= — turn, command, and snapshot span correlation
+    - =crates/ah-recorder/src/telemetry.rs= — =RecorderTelemetry= span bridge, recorder shield, turn hand-off
     - =crates/ah-recorder/src/command_exec.rs= — command execution span attributes
     - =crates/ah-recorder/src/snapshot_association.rs= — pre/post CoW snapshot span linking
     - =crates/ah-analytics/src/prevented_halts.rs= — OTel counter export for prevented halts and `ah.anti_halting.recoveries`
+    - =crates/ah-analytics/src/otel.rs= — token, cost, CPU and I/O metrics bridge
+    - =crates/ah-otel/src/metrics.rs= — OTLP metric instruments and bounded cumulative aggregation
+    - =crates/ah-otel/src/pipeline.rs= — metrics export on the shared worker
+    - =crates/llm-api-proxy/src/notification_socket.rs= — reading the recorder's =TurnContext= frames
+    - =crates/llm-api-proxy/src/otel.rs= — =RecorderTurn= and LLM span parentage
+    - =crates/ah-core/src/expected_events_client.rs= — =TurnContext= response and =ExpectedEventsResponder=
+    - =crates/ah-tui/src/record.rs= — foreground and headless passthrough recorder wiring
+    - =crates/ah-recorder/src/passthrough_recorder.rs= — the passthrough recorder's bridge attachment and agent pid
+    - =crates/ah-recorder/src/ipc.rs= — =SnapshotTaken= (snapshot usage over the recorder IPC)
+    - =crates/ah-snapshot-service/src/lib.rs= — reporting the reclaimable bytes to the recorder
 
 ** M4: Turnkey Vendor Presets (Langfuse, Datadog, Grafana Tempo, Honeycomb) & CLI Self-Test
    :PROPERTIES:
@@ -268,7 +433,7 @@
     - [ ] Implement turnkey preset resolvers for =langfuse=, =datadog=, =grafana=, and =honeycomb= in =crates/ah-config-types= and the OTel exporter, wiring canonical endpoints, authentication headers (=Authorization: Basic=, =dd-api-key=, =X-Scope-OrgID=, =x-honeycomb-team=), and vendor-specific attribute mappings (=langfuse.session.id=, =langfuse.cost.total=, =dd.llmobs.ml_app=, Tempo metric exemplars, and Honeycomb high-cardinality bubble-up tags).
     - [ ] Implement =ah telemetry status [--json]= and =ah telemetry test-export= in =crates/ah-cli= to inspect queue health, drop counters, and secret-shield redaction counts, and to send a synthetic canary-shielded trace to verify end-to-end vendor ingestion.
     - [ ] Add backpressure and fault-isolation tests proving that an unreachable, hanging, or HTTP-500 OTLP endpoint drops oldest items cleanly after =max_queue_size= and adds zero blocking latency to =llm-api-proxy= or =ah-recorder=.
-    - [ ] Load =[telemetry.otel]= from layered configuration (repo =.agents/config.toml=, org/team DB layers) in =ah-cli=, the =ah-server= daemon and the recorder (=ah agent record=); install and shut down (flushing) their own exporters; and export the resolved table as =AH_TELEMETRY_OTEL= to the =llm-api-proxy= processes they launch (=proxy=, =raw-tls-mitm=, =raw-tls-mitm-launch=), which install their exporters from it since M2. Until this lands, no production launcher sets =AH_TELEMETRY_OTEL=, so nothing exports outside tests.
+    - [ ] Load =[telemetry.otel]= from layered configuration (repo =.agents/config.toml=, org/team DB layers) in =ah-cli=, the =ah-server= daemon and the recorder (=ah agent record=); install and shut down (flushing) their own exporters; and export the resolved table as =AH_TELEMETRY_OTEL= to the =llm-api-proxy= processes they launch (=proxy=, =raw-tls-mitm=, =raw-tls-mitm-launch=), which install their exporters from it since M2. Until this lands, no production launcher sets =AH_TELEMETRY_OTEL=, so nothing exports outside tests. For the recorder this means setting =RecordArgs::otel= (=RecorderOtelSetup=: the emitter, built with =recorder_telemetry_shield=, and the launcher-known session attributes — org, team, campaign, milestone, role, parent session, sandbox type, campaign key) in the launchers of both the foreground and the headless passthrough recorder.
 
 *** Verification
     - test_name: test_otel_vendor_presets_langfuse_datadog_grafana_honeycomb_wire_format

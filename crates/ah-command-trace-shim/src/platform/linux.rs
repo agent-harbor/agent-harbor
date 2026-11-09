@@ -3,7 +3,7 @@
 
 //! Linux implementation using LD_PRELOAD with stackable-hooks
 
-use crate::core::{self, SHIM_STATE, ShimState};
+use crate::core::{self, ShimState};
 use crate::posix;
 use ctor::ctor;
 use stackable_hooks::{disable_auto_propagation, enable_auto_propagation};
@@ -143,7 +143,7 @@ fn initialize_shim() {
     } else {
         core::initialize_shim_state()
     };
-    let _ = SHIM_STATE.set(std::sync::Mutex::new(state.clone()));
+    core::install_shim_state(state.clone());
 
     // Always honour auto-propagation, including inside Node processes:
     // every subprocess Node spawns is a non-Node tool (shell, jq, …)

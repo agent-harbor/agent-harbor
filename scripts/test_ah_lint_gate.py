@@ -369,7 +369,13 @@ class AhLintGateTests(unittest.TestCase):
         result = self.s.run_hook("milestone-lint", ("x.milestones.org",), CARGO_TARGET_DIR=str(nested))
         self.assertEqual(result.returncode, 0, result.stderr)
         asked = self.s.df_log.read_text(encoding="utf-8").split()
-        self.assertEqual(Path(asked[-1]), Path(self._tmp.name))
+        # Both sides resolved: the guard asks df about an existing ancestor it
+        # found by walking up, so what it passes is a real path, while
+        # `TemporaryDirectory` hands back the unresolved one. On macOS that is
+        # the difference between `/private/tmp/...` and `/tmp/...` -- the same
+        # symlink that made a Nix GC root under TMPDIR unresolvable to the
+        # daemon (issues/2026-11-08-a-gc-root-in-a-private-tmp-is-no-root-at-all.org).
+        self.assertEqual(Path(asked[-1]).resolve(), Path(self._tmp.name).resolve())
 
     def test_an_unreadable_df_warns_and_lets_the_build_run(self) -> None:
         self.s.stage(crates__x__src__lib_rs="pub fn x() { 10; }\n")

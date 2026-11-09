@@ -94,6 +94,20 @@ pub const NATIVE_SESSION_TOOL_OUTPUT_MAX_CHARS: usize = 16 * 1024;
 /// of tool calls without results must not grow recorder memory without bound.
 const NATIVE_SESSION_PENDING_TOOL_LIMIT: usize = 4096;
 
+/// How often a running watcher refreshes the times of the ownership lease
+/// files it holds ([`NativeSessionOwnershipLease::refresh`]).
+///
+/// The lease directory is under a temporary directory whose cleaner removes
+/// files by age: `systemd-tmpfiles` ages `/tmp` at 10 days by default (and
+/// before systemd 254 it ignores a lock held on a file), and macOS's
+/// `dirhelper` removes `/tmp` and `/var/folders` entries older than 3 days
+/// (`CLEAN_FILES_OLDER_THAN_DAYS` in `com.apple.bsd.dirhelper.plist`). A
+/// removed lease file would let a second recorder lock a new file at the same
+/// path. Both cleaners keep a file any of whose times is recent, so an hourly
+/// refresh keeps a held lease well inside either limit.
+/// <https://www.freedesktop.org/software/systemd/man/latest/tmpfiles.d.html>
+const OWNERSHIP_LEASE_REFRESH_INTERVAL: Duration = Duration::from_secs(60 * 60);
+
 /// Files present before the recorded child starts.
 ///
 /// A recorder must not start one persistent watcher per historical session.
@@ -161,11 +175,13 @@ struct NativeSessionSharedStoreBaseline {
 #[derive(Debug)]
 pub struct NativeSessionWatchPlan {
     roots: Vec<PathBuf>,
-    root_identities: HashMap<PathBuf, NativeSessionFileIdentity>,
+    /// Each root's pinned identity; `None` for a root that did not exist when
+    /// its lease was taken, which discovery pins when it first appears.
+    root_identities: HashMap<PathBuf, Option<NativeSessionFileIdentity>>,
     baseline: NativeSessionWatchBaseline,
     expected_cwd: PathBuf,
     launch_started_at: SystemTime,
-    ownership_locks: Arc<Vec<File>>,
+    ownership_locks: Arc<Vec<NativeSessionOwnershipLease>>,
     /// The one pre-spawn transcript the launcher named as the session the
     /// child resumes ([`prepare_recorder_session_watcher_resuming`]).
     resumed: Option<ResumedNativeSource>,
@@ -1043,12 +1059,242 @@ fn canonical_workspace(path: &Path) -> io::Result<PathBuf> {
     })
 }
 
-fn ownership_lock_path(root: &Path, agent: &AgentType, expected_cwd: &Path) -> PathBuf {
+/// The directory every native-session ownership lease of this user lives in.
+///
+/// The lease belongs to Agent Harbor, so it is never written into the
+/// agent's own native home: with `--home-isolation host` that home is the
+/// caller's real `~/.claude`, `~/.codex`, …, into which Agent Harbor writes
+/// nothing (`specs/Credentials-Management.md` § "Stored accounts with the
+/// host HOME").
+///
+/// It must still be one place for every recorder of this user, whatever its
+/// build channel, `AH_HOME`, dev-mode workspace state directory, `TMPDIR` or
+/// `XDG_RUNTIME_DIR`: two recorders that resolved different Agent Harbor
+/// state roots can watch the same native home for the same workspace, and the
+/// lease exists to refuse exactly that (`specs/Public/AHR-Event-Fusion.md`,
+/// "Native Session Ownership Invariant", rule 3). So the location is derived
+/// from nothing in the environment:
+///
+/// * macOS: `ah-native-session-leases` in the per-user temporary directory
+///   `confstr(_CS_DARWIN_USER_TEMP_DIR)` names (`/var/folders/…/T/`). The
+///   system creates that directory for this user only, so no other account
+///   can occupy the path first, and `confstr` does not read `TMPDIR`.
+/// * Other Unix: `/tmp/ah-native-session-leases-<euid>`, per user because
+///   `/tmp` is shared, as the session socket fallback directory is
+///   (`ah_cli::session_cmd::local_session_socket_dir`). Another account can
+///   create it first; [`ensure_native_session_lease_dir`] then refuses it.
+///   No fallback is taken: every location this user could compute instead,
+///   that account could create first too, and a location only one recorder
+///   knows would not exclude the others.
+/// * Windows: `<FOLDERID_LocalAppData>\ah-native-session-leases`, which
+///   `dirs` resolves through the known-folder API rather than an environment
+///   variable.
+///
+/// The name carries no channel: the native home a lease guards is shared by
+/// every build channel, so a release and a dev build must contend on it
+/// (`specs/Local-State-Channels.md` § "State roots").
+fn native_session_lease_dir() -> io::Result<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        Ok(darwin_user_temp_dir()?.join("ah-native-session-leases"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        Ok(PathBuf::from(format!(
+            "/tmp/ah-native-session-leases-{uid}"
+        )))
+    }
+    #[cfg(not(unix))]
+    {
+        dirs::data_local_dir()
+            .map(|dir| dir.join("ah-native-session-leases"))
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "no local application data directory for native session leases",
+                )
+            })
+    }
+}
+
+/// This user's temporary directory as `confstr(_CS_DARWIN_USER_TEMP_DIR)`
+/// reports it, which ignores `TMPDIR`.
+///
+/// <https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/confstr.3.html>
+#[cfg(target_os = "macos")]
+fn darwin_user_temp_dir() -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let unavailable = || {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "confstr(_CS_DARWIN_USER_TEMP_DIR) gave no directory: {}",
+                io::Error::last_os_error()
+            ),
+        )
+    };
+    // SAFETY: a null buffer of length 0 only asks for the size the value
+    // needs, terminating NUL included.
+    let needed = unsafe { libc::confstr(libc::_CS_DARWIN_USER_TEMP_DIR, std::ptr::null_mut(), 0) };
+    if needed <= 1 {
+        return Err(unavailable());
+    }
+    let mut buffer = vec![0_u8; needed];
+    // SAFETY: `buffer` is writable for `buffer.len()` bytes.
+    let written = unsafe {
+        libc::confstr(
+            libc::_CS_DARWIN_USER_TEMP_DIR,
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+        )
+    };
+    if written <= 1 || written > buffer.len() {
+        return Err(unavailable());
+    }
+    buffer.truncate(written - 1);
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(buffer)))
+}
+
+/// Create the lease directory `dir` if needed, and refuse one this user does
+/// not control.
+///
+/// Under the shared `/tmp` another account could create the directory first;
+/// a lease file in a directory someone else controls could be removed and
+/// re-created by them, which would let a second recorder take the "same"
+/// lease. The directory is therefore required to be a real directory (not a
+/// symlink) owned by this user, and is made private.
+fn ensure_native_session_lease_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, PermissionsExt as _};
+
+        match std::fs::DirBuilder::new().mode(0o700).create(dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+        let metadata = std::fs::symlink_metadata(dir)?;
+        // SAFETY: `geteuid` has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        if !metadata.is_dir() || metadata.uid() != uid {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "native session lease directory {} is not a directory owned by this user \
+                     (uid {uid}); another account may have created it first, and recording \
+                     stays refused until it is removed",
+                    dir.display()
+                ),
+            ));
+        }
+        if metadata.mode() & 0o077 != 0 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(dir)
+    }
+}
+
+/// The lease file of the `(native session root, agent, canonical workspace)`
+/// tuple, in `lease_dir`.
+///
+/// `root` is the root's canonical path ([`prospective_canonical_root`]), so
+/// every spelling of one directory that canonicalization resolves (a symlinked
+/// home, say) contends on one lease. The path, not the directory's filesystem
+/// identity, is the key because a root may not exist yet when its lease is
+/// taken: a launch before the agent first creates it and a launch after must
+/// still exclude each other.
+fn ownership_lease_path(
+    lease_dir: &Path,
+    root: &Path,
+    agent: &AgentType,
+    expected_cwd: &Path,
+) -> PathBuf {
     let mut digest = Sha256::new();
     digest.update(format!("{agent:?}\0").as_bytes());
+    digest.update(root.as_os_str().as_encoded_bytes());
+    digest.update(b"\0");
     digest.update(expected_cwd.as_os_str().as_encoded_bytes());
     let digest = format!("{:x}", digest.finalize());
-    root.join(format!(".ah-recorder-workspace-{}.lock", &digest[..24]))
+    lease_dir.join(format!("recorder-workspace-{}.lock", &digest[..32]))
+}
+
+/// The canonical path `requested` has, or will have once it is created.
+///
+/// An existing root is canonicalized. A missing one is its deepest existing
+/// ancestor, canonicalized, joined with the components below it, which must be
+/// plain names: a `..` after a missing component could name anything once the
+/// components exist. Nothing is created.
+fn prospective_canonical_root(requested: &Path) -> io::Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut existing = requested;
+    loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                let (Some(parent), Some(name)) = (existing.parent(), existing.file_name()) else {
+                    return Err(error);
+                };
+                if !matches!(
+                    existing.components().next_back(),
+                    Some(std::path::Component::Normal(_))
+                ) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "{} has a component that is not a plain name below its missing part",
+                            requested.display()
+                        ),
+                    ));
+                }
+                missing.push(name.to_owned());
+                existing = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    let mut root = existing.canonicalize()?;
+    for name in missing.into_iter().rev() {
+        root.push(name);
+    }
+    Ok(root)
+}
+
+/// The filesystem identity of the native session root at canonical path
+/// `root`, or `None` while it does not exist.
+///
+/// A root that exists must be a real directory (never a symlink) still
+/// reached at `root` itself: an ancestor replaced by a symlink since `root`
+/// was canonicalized would make the same path name another directory.
+fn pinned_native_session_root_identity(
+    root: &Path,
+) -> io::Result<Option<NativeSessionFileIdentity>> {
+    match std::fs::symlink_metadata(root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+        Ok(_) => {}
+    }
+    let identity = native_session_root_identity(root)?;
+    if root.canonicalize()? != root {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "native session root {} is no longer at its canonical path",
+                root.display()
+            ),
+        ));
+    }
+    Ok(Some(identity))
 }
 
 /// Does `error` mean "another process already holds this lock" rather than a
@@ -1079,6 +1325,95 @@ fn is_lock_contention(error: &io::Error) -> bool {
         }
     }
     false
+}
+
+/// A held native-session ownership lease: the locked lease file and the path
+/// it was locked at.
+#[derive(Debug)]
+struct NativeSessionOwnershipLease {
+    path: PathBuf,
+    file: File,
+}
+
+impl NativeSessionOwnershipLease {
+    /// Lock the lease file at `path`. Contention is the lock's own error,
+    /// which [`is_lock_contention`] recognizes.
+    ///
+    /// A temporary-directory cleaner can remove an unheld lease file between
+    /// its open and its lock. The lock is then held on a file no other
+    /// recorder can reach, while the next one creates and locks a new file at
+    /// the path. So a lock is kept only while the path still names the locked
+    /// file, and otherwise taken again on the file now there.
+    fn acquire(path: &Path) -> io::Result<Self> {
+        const ATTEMPTS: usize = 3;
+        for _ in 0..ATTEMPTS {
+            let file = open_ownership_lock(path)?;
+            file.try_lock_exclusive()?;
+            let lease = Self {
+                path: path.to_path_buf(),
+                file,
+            };
+            match lease.refresh() {
+                Ok(()) => return Ok(lease),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "native session ownership lease {} was removed while it was being locked, \
+                 {ATTEMPTS} times",
+                path.display()
+            ),
+        ))
+    }
+
+    /// Set the lease file's access and modification times to now, so no
+    /// temporary-directory cleaner ages it out while it is held
+    /// ([`OWNERSHIP_LEASE_REFRESH_INTERVAL`]), then check that its path still
+    /// names it. An error of kind [`io::ErrorKind::NotFound`] means the lease
+    /// file was removed or replaced: the lock no longer excludes anyone.
+    fn refresh(&self) -> io::Result<()> {
+        let now = SystemTime::now();
+        self.file
+            .set_times(std::fs::FileTimes::new().set_accessed(now).set_modified(now))?;
+        if self.still_at_path()? {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!(
+                    "native session ownership lease {} was removed or replaced",
+                    self.path.display()
+                ),
+            ))
+        }
+    }
+
+    #[cfg(unix)]
+    fn still_at_path(&self) -> io::Result<bool> {
+        use std::os::unix::fs::MetadataExt as _;
+        let held = self.file.metadata()?;
+        match std::fs::symlink_metadata(&self.path) {
+            Ok(at_path) => Ok(held.dev() == at_path.dev() && held.ino() == at_path.ino()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Windows cannot remove a file another handle has open without delete
+    /// sharing having been granted by every holder, and no cleaner ages
+    /// `LocalAppData`, so the path keeps naming the locked file.
+    #[cfg(not(unix))]
+    fn still_at_path(&self) -> io::Result<bool> {
+        Ok(true)
+    }
+}
+
+/// Refresh every lease in `leases` ([`NativeSessionOwnershipLease::refresh`]).
+fn refresh_ownership_leases(leases: &[NativeSessionOwnershipLease]) -> io::Result<()> {
+    leases.iter().try_for_each(NativeSessionOwnershipLease::refresh)
 }
 
 fn open_ownership_lock(path: &Path) -> io::Result<File> {
@@ -1216,18 +1551,14 @@ pub fn prepare_recorder_session_watcher_resuming(
         ));
     }
 
+    // A root is never created here: with `--home-isolation host` it is under
+    // the caller's own HOME, where Agent Harbor writes nothing
+    // (`specs/Credentials-Management.md` § "Stored accounts with the host
+    // HOME"). The agent creates it when it writes its first session; until
+    // then it is watched at its prospective canonical path.
     let mut roots = Vec::with_capacity(requested_roots.len());
     for requested_root in requested_roots {
-        std::fs::create_dir_all(&requested_root).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "create native session root {}: {error}",
-                    requested_root.display()
-                ),
-            )
-        })?;
-        let root = requested_root.canonicalize().map_err(|error| {
+        let root = prospective_canonical_root(&requested_root).map_err(|error| {
             io::Error::new(
                 error.kind(),
                 format!(
@@ -1241,37 +1572,48 @@ pub fn prepare_recorder_session_watcher_resuming(
         }
     }
 
+    let lease_dir = native_session_lease_dir()?;
+    ensure_native_session_lease_dir(&lease_dir).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "prepare native session lease directory {}: {error}",
+                lease_dir.display()
+            ),
+        )
+    })?;
     let mut ownership_locks = Vec::with_capacity(roots.len());
     let mut root_identities = HashMap::with_capacity(roots.len());
     for root in &roots {
-        let identity_before_lock = native_session_root_identity(root)?;
-        let lock_path = ownership_lock_path(root, agent, &expected_cwd);
-        let lock = open_ownership_lock(&lock_path).map_err(|error| {
-            io::Error::new(
-                error.kind(),
-                format!(
-                    "open native session ownership lock {}: {error}",
-                    lock_path.display()
-                ),
-            )
-        })?;
-        lock.try_lock_exclusive().map_err(|error| {
-            let kind = if is_lock_contention(&error) {
-                io::ErrorKind::WouldBlock
+        let identity_before_lock = pinned_native_session_root_identity(root)?;
+        let lock_path = ownership_lease_path(&lease_dir, root, agent, &expected_cwd);
+        let lock = NativeSessionOwnershipLease::acquire(&lock_path).map_err(|error| {
+            if is_lock_contention(&error) {
+                io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    format!(
+                        "native session home {} is already being recorded for workspace {}: \
+                         {error}",
+                        root.display(),
+                        expected_cwd.display()
+                    ),
+                )
             } else {
-                error.kind()
-            };
-            io::Error::new(
-                kind,
-                format!(
-                    "native session home {} is already being recorded for workspace {}: {error}",
-                    root.display(),
-                    expected_cwd.display()
-                ),
-            )
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "take native session ownership lease {}: {error}",
+                        lock_path.display()
+                    ),
+                )
+            }
         })?;
-        let identity_after_lock = native_session_root_identity(root)?;
-        if identity_before_lock != identity_after_lock {
+        let identity_after_lock = pinned_native_session_root_identity(root)?;
+        // A root absent before the lease and present after it was created
+        // by someone else meanwhile; it is pinned when discovery first sees
+        // it, like any root created after launch. Every other change is a
+        // replacement.
+        if identity_before_lock.is_some() && identity_before_lock != identity_after_lock {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1280,11 +1622,19 @@ pub fn prepare_recorder_session_watcher_resuming(
                 ),
             ));
         }
-        root_identities.insert(root.clone(), identity_after_lock);
+        root_identities.insert(root.clone(), identity_before_lock);
         ownership_locks.push(lock);
     }
 
-    let baseline = capture_native_session_watch_baseline(agent, &roots)?;
+    // Only roots that existed when the lease was taken have a baseline: a
+    // root created since holds nothing from before the launch that an
+    // ownership proof (workspace, creation time, session ID) would accept.
+    let present_roots: Vec<PathBuf> = roots
+        .iter()
+        .filter(|root| root_identities.get(*root).is_some_and(Option::is_some))
+        .cloned()
+        .collect();
+    let baseline = capture_native_session_watch_baseline(agent, &present_roots)?;
     let resumed = resumed
         .map(|path| resumed_native_source(path, agent, &baseline, &expected_cwd))
         .transpose()?;
@@ -3209,6 +3559,9 @@ async fn run_watch_loop(
     let mut watched_sources: HashMap<PathBuf, NativeSessionSourceProof> = HashMap::new();
     let mut pending_sources: HashMap<PathBuf, NativeSessionSourceProof> = HashMap::new();
     let mut pinned_session_id: Option<String> = None;
+    // Roots absent at launch are pinned here when they first appear.
+    let mut root_identities = plan.root_identities.clone();
+    let mut leases_refreshed_at = tokio::time::Instant::now();
     let fail_closed = Arc::new(AtomicBool::new(false));
     let mut forwarders = Vec::new();
     let mut drain_discovery_started_at = None;
@@ -3292,13 +3645,39 @@ async fn run_watch_loop(
         if tx.is_closed() || fail_closed.load(Ordering::Relaxed) {
             break;
         }
+        if leases_refreshed_at.elapsed() >= OWNERSHIP_LEASE_REFRESH_INTERVAL {
+            leases_refreshed_at = tokio::time::Instant::now();
+            if let Err(error) = refresh_ownership_leases(&plan.ownership_locks) {
+                // A lease that no longer excludes a second recorder is a
+                // lost lease (rule 3): what this one would record next could
+                // be another launch's.
+                warn!(
+                    ?agent,
+                    %error,
+                    "recorder session watcher: native session ownership lease lost; failing closed"
+                );
+                fail_closed.store(true, Ordering::Relaxed);
+                stop.store(true, Ordering::Relaxed);
+                break 'discovery;
+            }
+        }
         let drain_requested = stop.load(Ordering::Relaxed);
 
         let mut found: Vec<PathBuf> = Vec::new();
         for root in &plan.roots {
-            let root_matches = plan.root_identities.get(root).is_some_and(|expected| {
-                native_session_root_identity(root).ok().as_ref() == Some(expected)
-            });
+            let current = pinned_native_session_root_identity(root);
+            let root_matches = match (root_identities.get_mut(root), current) {
+                // Not created yet: there is nothing to scan.
+                (Some(None), Ok(None)) => continue,
+                // Created since launch (by the agent, normally): pinned now,
+                // and held to that identity from here on.
+                (Some(pinned @ None), Ok(Some(identity))) => {
+                    *pinned = Some(identity);
+                    true
+                }
+                (Some(Some(expected)), Ok(Some(identity))) => *expected == identity,
+                _ => false,
+            };
             if !root_matches {
                 warn!(
                     ?agent,
@@ -3595,7 +3974,7 @@ struct NativeSessionForwardContext {
     expected_cwd: PathBuf,
     launch_started_at: SystemTime,
     source_proof: NativeSessionSourceProof,
-    ownership_locks: Arc<Vec<File>>,
+    ownership_locks: Arc<Vec<NativeSessionOwnershipLease>>,
     fail_closed: Arc<AtomicBool>,
 }
 
@@ -8053,6 +8432,326 @@ mod tests {
         Ok(())
     }
 
+    /// Every entry below `dir`, recursively.
+    fn tree_entries(dir: &Path) -> Result<Vec<PathBuf>> {
+        let mut entries = Vec::new();
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    pending.push(path.clone());
+                }
+                entries.push(path);
+            }
+        }
+        entries.sort();
+        Ok(entries)
+    }
+
+    /// Preparing a watcher writes nothing into the agent's native home: a
+    /// host-home launch's native home is the caller's own `~/.claude`, under
+    /// which Agent Harbor writes nothing (`specs/Credentials-Management.md`
+    /// § "Stored accounts with the host HOME"). The missing `projects` root is
+    /// not created, and the ownership lease is a file in the per-user lease
+    /// directory, held for the plan's lifetime and keyed by the root, the
+    /// agent and the workspace (`specs/AHR-Event-Fusion.md`, "Native Session
+    /// Ownership Invariant", rule 3).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn preparing_a_watcher_writes_nothing_into_the_native_home() -> Result<()> {
+        let log =
+            RecorderIngestTestLog::new("preparing-a-watcher-writes-nothing-into-the-native-home")?;
+        let temp = tempfile::TempDir::new().context("create lease location fixture")?;
+        let workspace = temp.path().join("workspace");
+        let other_workspace = temp.path().join("other-workspace");
+        std::fs::create_dir_all(&workspace).context("create lease workspace")?;
+        std::fs::create_dir_all(&other_workspace).context("create other lease workspace")?;
+        let home = temp.path().join("claude-home");
+        std::fs::create_dir_all(&home).context("create Claude home")?;
+        std::fs::write(home.join("settings.json"), "{}").context("write Claude settings")?;
+        let claude_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            home.to_str().context("UTF-8 Claude home")?,
+        )]);
+        let before = tree_entries(&home)?;
+
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &claude_env, &workspace)?;
+        let after = tree_entries(&home)?;
+        let lease_dir = native_session_lease_dir()?;
+        let root = plan.roots.first().context("plan has a native root")?.clone();
+        let lease = ownership_lease_path(
+            &lease_dir,
+            &root,
+            &AgentType::ClaudeCode,
+            &plan.expected_cwd,
+        );
+        let other_lease = ownership_lease_path(
+            &lease_dir,
+            &root,
+            &AgentType::ClaudeCode,
+            &other_workspace.canonicalize()?,
+        );
+        log.append(format!(
+            "root={} lease={} other_lease={} before={before:?} after={after:?}",
+            root.display(),
+            lease.display(),
+            other_lease.display()
+        ))?;
+        anyhow::ensure!(
+            before == after,
+            "preparing the watcher wrote into the native home: {before:?} -> {after:?}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            root == home.canonicalize()?.join("projects"),
+            "the missing root {} is not watched at its canonical path; {}",
+            root.display(),
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            lease.starts_with(&lease_dir) && !lease.starts_with(temp.path()),
+            "lease {} is not in the lease directory {}; {}",
+            lease.display(),
+            lease_dir.display(),
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            lease != other_lease,
+            "two workspaces share one lease; {}",
+            log.failure_hint()
+        );
+        let probe = open_ownership_lock(&lease)?;
+        let contended = probe.try_lock_exclusive().expect_err("the plan holds its lease");
+        anyhow::ensure!(
+            is_lock_contention(&contended),
+            "the lease is not held by the plan: {contended}; {}",
+            log.failure_hint()
+        );
+        drop(plan);
+        probe.try_lock_exclusive().context("the lease is released with the plan")?;
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// A launch before the agent creates its native root and a launch after
+    /// contend on one lease: the lease is keyed by the root's canonical path,
+    /// which the root has before it exists.
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_root_created_after_one_launch_still_excludes_the_next() -> Result<()> {
+        let log =
+            RecorderIngestTestLog::new("a-root-created-after-one-launch-still-excludes-the-next")?;
+        let temp = tempfile::TempDir::new().context("create late-root lease fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create late-root workspace")?;
+        let home = temp.path().join("claude-home");
+        let claude_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            home.to_str().context("UTF-8 Claude home")?,
+        )]);
+
+        let first =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &claude_env, &workspace)?;
+        anyhow::ensure!(
+            !home.exists(),
+            "preparing the watcher created the native home; {}",
+            log.failure_hint()
+        );
+        std::fs::create_dir_all(home.join("projects")).context("create Claude projects root")?;
+        let conflict =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &claude_env, &workspace)
+                .expect_err("the created root must not escape the first launch's lease");
+        log.append(format!("roots={:?} conflict={conflict}", first.roots))?;
+        anyhow::ensure!(
+            conflict.kind() == io::ErrorKind::WouldBlock,
+            "a launch after the root appeared did not contend: {conflict}; {}",
+            log.failure_hint()
+        );
+        drop(first);
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// A root the agent creates after launch is pinned when it first appears,
+    /// and its new session is recorded.
+    #[tokio::test]
+    #[serial_test::parallel(env)]
+    async fn a_root_created_after_launch_is_discovered() -> Result<()> {
+        let log = RecorderIngestTestLog::new("a-root-created-after-launch-is-discovered")?;
+        let temp = tempfile::TempDir::new().context("create late-root discovery fixture")?;
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir_all(&workspace).context("create late-root workspace")?;
+        let home = temp.path().join("claude-home");
+        let claude_env = env(&[(
+            "CLAUDE_CONFIG_DIR",
+            home.to_str().context("UTF-8 Claude home")?,
+        )]);
+        let plan =
+            prepare_recorder_session_watcher(&AgentType::ClaudeCode, &claude_env, &workspace)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut events = spawn_recorder_session_watcher(AgentType::ClaudeCode, plan, stop.clone())
+            .context("Claude recorder watcher unavailable")?;
+
+        // Polls see the root missing first, then present.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let project = home.join("projects").join("late");
+        std::fs::create_dir_all(&project).context("create late Claude project")?;
+        let session = project.join("late-session.jsonl");
+        std::fs::write(
+            &session,
+            claude_user_message(&workspace, "LATE_ROOT_PAYLOAD"),
+        )
+        .context("write late Claude session")?;
+
+        let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+            .await
+            .with_context(|| format!("wait for the late root's event; {}", log.failure_hint()))?
+            .with_context(|| {
+                format!(
+                    "watcher closed before the late root's event; {}",
+                    log.failure_hint()
+                )
+            })?;
+        log.append(format!(
+            "session={} event={:?}",
+            session.display(),
+            event.entry_type
+        ))?;
+        anyhow::ensure!(
+            matches!(
+                &event.entry_type,
+                SessionEntryType::UserMessage { content } if content == "LATE_ROOT_PAYLOAD"
+            ),
+            "the late root's session was not recorded: {:?}; {}",
+            event.entry_type,
+            log.failure_hint()
+        );
+        stop.store(true, Ordering::Relaxed);
+        drop(events);
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// A held lease's times are refreshed, so an age-based temporary-directory
+    /// cleaner keeps it, and a lease file removed while held is reported as
+    /// lost rather than trusted: a second recorder could lock a new file at
+    /// the same path (`OWNERSHIP_LEASE_REFRESH_INTERVAL`).
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_held_lease_is_kept_fresh_and_its_removal_is_detected() -> Result<()> {
+        let log =
+            RecorderIngestTestLog::new("a-held-lease-is-kept-fresh-and-its-removal-is-detected")?;
+        let temp = tempfile::TempDir::new().context("create lease refresh fixture")?;
+        let lease_dir = temp.path().join("leases");
+        ensure_native_session_lease_dir(&lease_dir)?;
+        let path = lease_dir.join("recorder-workspace-refresh.lock");
+        let lease = NativeSessionOwnershipLease::acquire(&path)?;
+
+        let month_ago = SystemTime::now() - Duration::from_secs(30 * 24 * 60 * 60);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .set_times(std::fs::FileTimes::new().set_accessed(month_ago).set_modified(month_ago))?;
+        refresh_ownership_leases(std::slice::from_ref(&lease))?;
+        let modified = std::fs::metadata(&path)?.modified()?;
+        let age = SystemTime::now().duration_since(modified).unwrap_or(Duration::ZERO);
+        log.append(format!("age_after_refresh={age:?}"))?;
+        anyhow::ensure!(
+            age < Duration::from_secs(60),
+            "refresh left the lease {age:?} old; {}",
+            log.failure_hint()
+        );
+
+        std::fs::remove_file(&path).context("remove the held lease file")?;
+        let lost = lease.refresh().expect_err("a removed lease file is not still held");
+        let second = NativeSessionOwnershipLease::acquire(&path)
+            .context("a removed lease file lets a second recorder lock the path")?;
+        log.append(format!("lost={lost}"))?;
+        anyhow::ensure!(
+            lost.kind() == io::ErrorKind::NotFound,
+            "a removed lease was not reported lost: {lost}; {}",
+            log.failure_hint()
+        );
+        drop(second);
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// A lease directory that is a symlink, as one planted in a shared
+    /// temporary directory would be, is refused wherever it points, and a
+    /// directory of this user's that others can enter is made private.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn a_lease_directory_this_user_does_not_control_is_refused() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
+
+        let log =
+            RecorderIngestTestLog::new("a-lease-directory-this-user-does-not-control-is-refused")?;
+        let temp = tempfile::TempDir::new().context("create lease directory fixture")?;
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target)?;
+        let planted = temp.path().join("planted");
+        symlink(&target, &planted)?;
+        let refused = ensure_native_session_lease_dir(&planted)
+            .expect_err("a symlinked lease directory is refused");
+
+        let open = temp.path().join("open");
+        std::fs::create_dir(&open)?;
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o755))?;
+        ensure_native_session_lease_dir(&open)?;
+        let mode = std::fs::metadata(&open)?.permissions().mode() & 0o777;
+        log.append(format!("refused={refused} mode={mode:o}"))?;
+        anyhow::ensure!(
+            refused.kind() == io::ErrorKind::PermissionDenied,
+            "a symlinked lease directory was not refused as foreign: {refused}; {}",
+            log.failure_hint()
+        );
+        anyhow::ensure!(
+            mode == 0o700,
+            "the lease directory was left mode {mode:o}; {}",
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
+    /// On macOS the lease directory is in the per-user temporary directory
+    /// the system reports, which `TMPDIR` does not move: recorders started
+    /// with different `TMPDIR`s still contend on one lease.
+    #[cfg(target_os = "macos")]
+    #[test]
+    #[serial_test::parallel(env)]
+    fn the_macos_lease_directory_ignores_tmpdir() -> Result<()> {
+        let log = RecorderIngestTestLog::new("the-macos-lease-directory-ignores-tmpdir")?;
+        let lease_dir = native_session_lease_dir()?;
+        let elsewhere = tempfile::TempDir::new().context("create alternative TMPDIR")?;
+        let output = std::process::Command::new("/usr/bin/getconf")
+            .arg("DARWIN_USER_TEMP_DIR")
+            .env("TMPDIR", elsewhere.path())
+            .output()
+            .context("run getconf DARWIN_USER_TEMP_DIR")?;
+        anyhow::ensure!(output.status.success(), "getconf failed: {output:?}");
+        let reported = PathBuf::from(String::from_utf8(output.stdout)?.trim_end());
+        log.append(format!(
+            "lease_dir={} reported={}",
+            lease_dir.display(),
+            reported.display()
+        ))?;
+        anyhow::ensure!(
+            lease_dir == reported.join("ah-native-session-leases")
+                && !lease_dir.starts_with(elsewhere.path()),
+            "the lease directory {} is not in the system's per-user temporary directory {}; {}",
+            lease_dir.display(),
+            reported.display(),
+            log.failure_hint()
+        );
+        log.append("result=ok")?;
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     #[serial_test::parallel(env)]
@@ -8067,7 +8766,9 @@ mod tests {
         let real_home = temp.path().join("real-claude-home");
         let alias_home = temp.path().join("alias-claude-home");
         std::fs::create_dir_all(&workspace).context("create symlink test workspace")?;
-        std::fs::create_dir_all(&real_home).context("create real Claude home")?;
+        // The native root exists, as in a home Claude Code has used: the
+        // recorder never creates it.
+        std::fs::create_dir_all(real_home.join("projects")).context("create real Claude home")?;
         symlink(&real_home, &alias_home).context("create Claude home alias")?;
         let real_env = env(&[(
             "CLAUDE_CONFIG_DIR",
@@ -8127,6 +8828,9 @@ mod tests {
         let workspace = temp.path().join("workspace");
         let claude_config = temp.path().join("claude-config");
         std::fs::create_dir_all(&workspace).context("create root replacement workspace")?;
+        // The leased root must exist to be pinned and then displaced.
+        std::fs::create_dir_all(claude_config.join("projects"))
+            .context("create leased native root")?;
         let watcher_env = env(&[(
             "CLAUDE_CONFIG_DIR",
             claude_config.to_str().context("UTF-8 Claude config")?,
@@ -8183,6 +8887,9 @@ mod tests {
         let workspace = temp.path().join("workspace");
         let claude_config = temp.path().join("claude-config");
         std::fs::create_dir_all(&workspace).context("create final-drain workspace")?;
+        // The recorder never creates the native root; a used home has it.
+        std::fs::create_dir_all(claude_config.join("projects"))
+            .context("create final-drain native root")?;
         let watcher_env = env(&[(
             "CLAUDE_CONFIG_DIR",
             claude_config.to_str().context("UTF-8 Claude config")?,
@@ -8252,6 +8959,9 @@ mod tests {
         let workspace = temp.path().join("workspace");
         let claude_config = temp.path().join("claude-config");
         std::fs::create_dir_all(&workspace).context("create held-record workspace")?;
+        // The recorder never creates the native root; a used home has it.
+        std::fs::create_dir_all(claude_config.join("projects"))
+            .context("create held-record native root")?;
         let watcher_env = env(&[(
             "CLAUDE_CONFIG_DIR",
             claude_config.to_str().context("UTF-8 Claude config")?,

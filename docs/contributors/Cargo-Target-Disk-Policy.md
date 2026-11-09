@@ -276,7 +276,11 @@ that state half a second later, holds everything. There were none on that
 host. The second look is needed because a process that is exiting or
 exec'ing shows an empty argv for an instant. Two such processes stopped a
 test run before the second look was added. Without `/proc` (macOS) nothing can be proved
-not held, so the sweep evicts nothing. The same holds inside a PID namespace (a
+not held, so the sweep evicts nothing, and it says so: on any host but Linux it
+refuses before locating the root or launching a worker, prints the reason and
+the sweeps that work there (the list in § 7), and exits 78. The dev shell's
+detached launch discards its output and ignores its status, so entering the
+shell is unaffected. The same holds inside a PID namespace (a
 container, `unshare -p`, a sandbox): its `/proc` lists none of the host's
 processes, so the sweep refuses to run anywhere but the initial PID namespace.
 
@@ -433,6 +437,18 @@ build that already holds it defers the profile to the next run. The holder
 scan runs after that lock is taken, just before deleting. One run per target
 dir (`<target>/.unit-prune/lock`, skipped when busy).
 
+**Linux only.** Held is read from `/proc`, so on macOS no unit can be proved
+not held and the spec puts it out of scope (CTL-AREQ3 wins over the cap). The
+script does not pretend otherwise: on any host but Linux it refuses before it
+writes anything (no stamp, record or state dir, no detached worker), prints
+the reason and the alternatives below, and exits 78. `run-test-suite.sh` does
+not call it there, and the dev shell's detached launch discards its output and
+ignores its status. On macOS, free target space with the tools that need no
+`/proc`, in this order: `just reap-orphan-test-binaries`,
+`just sweep-cargo-deps` (it reports) then `--apply`,
+`just sweep-cargo-target --free-floor-gb=N`, and as a last resort
+`just free-disk-space` (this checkout's target only).
+
 **Defaults, and the numbers behind them.**
 
 | knob                                  | default             | why                                                                                                                                                                                                                                                                                                                                                                                                                |
@@ -527,12 +543,14 @@ du -sh ~/.cache/ah/cargo-target/*
 just sweep-cargo-target --dry-run
 just sweep-cargo-target --free-floor-gb=100
 
-# Whole target dirs, LRU, under the cap (the dev shell runs this hourly)
+# Whole target dirs, LRU, under the cap (the dev shell runs this hourly).
+# Linux only: on macOS it exits 78 and names the sweeps that work there.
 just sweep-cargo-target-lru --dry-run
 cat ~/.cache/ah/cargo-target/.lru-sweep/sweep.log
 
 # Units inside this shell's target dir, LRU, under the per-profile cap
-# (run-test-suite.sh runs this around every suite)
+# (run-test-suite.sh runs this around every suite). Linux only: on macOS it
+# exits 78 and names the sweeps above and below that work there.
 just prune-cargo-target-units --dry-run
 cat "$CARGO_TARGET_DIR/.unit-prune/prune.log"
 

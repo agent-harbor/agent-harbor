@@ -305,6 +305,14 @@ in the data root and `state.db` in the state root, or the
 location an [explicit override](#explicit-overrides) names. A build never
 creates, opens for use, or falls back to any other file for that store.
 
+One AH-written location deliberately has no channel: the native-session
+ownership leases a recorder takes on an agent's native home
+([AHR-Event-Fusion.md § Native Session Ownership Invariant](AHR-Event-Fusion.md#native-session-ownership-invariant),
+rule 3). That home is the agent's, shared by every build, so a `release` and a
+`dev` recorder of the same home and workspace must contend on one lease; a
+per-channel lease would let both record the same native session. The lease
+directory holds only empty lock files and no state that DBISO-AREQ2 protects.
+
 `quarantine/` sits beside the store it holds; the reset, repair and import
 procedures write there ([Local-State-Recovery.md](Local-State-Recovery.md)):
 

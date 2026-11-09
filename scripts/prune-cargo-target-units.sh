@@ -103,6 +103,22 @@
 # filesystem entered), symlinked profile and category dirs are skipped, a unit
 # containing a symlink is kept, and removal is `rm --one-file-system`.
 #
+# LINUX ONLY, AND IT SAYS SO
+# --------------------------
+# "Held" is read from /proc (cwd, exe, fds, maps, environ and argv of every
+# process). macOS has no /proc, so no unit could be proved unheld there, and
+# CTL-AREQ3 (never remove what a live process uses) wins over the cap: the
+# spec puts hosts without /proc out of scope. On any host but Linux the script
+# therefore refuses before it reads or writes anything -- no use-stamp, no
+# record, no state dir, no detached worker -- says why and what reclaims space
+# there instead, and exits 78 (EX_CONFIG, this repo's "the host cannot supply
+# what this run needs"), so a caller that asked for pruning learns it did not
+# happen instead of seeing a quiet success. scripts/run-test-suite.sh does not
+# call it there, and the dev shell launches it with its output discarded and
+# its status ignored, so neither changes. On macOS, reclaim space with the
+# sweeps that need no /proc (ah_no_proc_alternatives in
+# scripts/lib/cargo-target-holders.sh; Cargo-Target-Disk-Policy.md § 7).
+#
 # Usage:
 #   scripts/prune-cargo-target-units.sh [options]
 #
@@ -110,6 +126,13 @@
 
 set -euo pipefail
 # No `< <(...)` anywhere in this script (see scripts/lib/cargo-target-holders.sh).
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
+# The holder detector, and the off-Linux refusal and alternatives that --help
+# prints, so sourced before the arguments are read.
+# shellcheck source=scripts/lib/cargo-target-holders.sh
+. "$script_dir/lib/cargo-target-holders.sh"
 
 target_arg=""
 cap_spec="${AH_CARGO_TARGET_PRUNE_CAP:-}"
@@ -133,7 +156,6 @@ DEFAULT_CAP=120G
 # Trim the log when it passes 1 MiB, keeping the last 256 KiB.
 LOG_MAX_BYTES=1048576
 LOG_KEEP_BYTES=262144
-
 usage() {
   cat <<'EOF'
 Prune whole Cargo units inside one target dir, least recently used first,
@@ -170,9 +192,15 @@ Usage: scripts/prune-cargo-target-units.sh [options]
   --dry-run             Report what would be pruned; write and delete nothing.
   -h, --help            Show this help.
 
+Linux only. Without /proc (macOS) nothing can be proved unheld, so there the
+script prunes and writes nothing and exits 78 (specs/Cargo-Target-Lifetime.md,
+"Out of scope").
+
 See the comment block at the top of this script and
 docs/contributors/Cargo-Target-Disk-Policy.md § 7.
+
 EOF
+  ah_no_proc_alternatives
 }
 
 for arg in "$@"; do
@@ -246,13 +274,20 @@ cap_kib="$(size_to_kib "${cap_spec:-$DEFAULT_CAP}")" || {
   exit 2
 }
 
+# ── Linux only ────────────────────────────────────────────────────────────
+# Before anything is located, created or launched. A use-stamp needs the
+# owner's start time from /proc and a prune needs the holder scan, so on
+# another host the script would either fail misleadingly ("not a live
+# process") or report a run that could never remove anything. A Linux host
+# whose /proc is unreadable or namespaced is different: it is refused later,
+# by ah_holders_unavailable, after the stamps and records, which stay useful
+# to the sessions that can prune.
+ah_refuse_off_linux prune-cargo-target-units unit \
+  "Nothing was pruned, stamped or recorded." || exit $?
+
 # ── Locate the target ─────────────────────────────────────────────────────
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
 # shellcheck source=scripts/lib/cargo-target-root.sh
 . "$script_dir/lib/cargo-target-root.sh"
-# shellcheck source=scripts/lib/cargo-target-holders.sh
-. "$script_dir/lib/cargo-target-holders.sh"
 
 target="${target_arg:-${CARGO_TARGET_DIR:-}}"
 if [[ -z "$target" ]]; then

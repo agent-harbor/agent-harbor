@@ -10,27 +10,44 @@ authors.workspace = true
 repository.workspace = true
 description = "Session-analytics foundation: typed metric store, generic event-stream metric processor, session activity model, and session/project/global rollups"
 
+[features]
+default = []
+# OpenTelemetry export (OpenTelemetry-Observability-Export M3): the
+# derivations' OTLP metrics and the session span's prevented-halts count,
+# through the shared scrubbing emitter (`src/otel.rs`). Optional, as
+# `ah-active-proxy`'s `otel` is, so consumers that only read the analytics
+# store (the commercial platform) do not take the exporter stack.
+otel = ["dep:ah-otel", "dep:tracing"]
+
 [dependencies]
 # EP14: cache-tier aggregation and the session cost report.
 ah-domain-types = { workspace = true }
 ah-hang-diag = { workspace = true }
 ah-llm-cost = { workspace = true }
+ah-otel = { workspace = true, optional = true }
 ah-rest-api-contract = { workspace = true }
 chrono = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
+# The OTel verification (`src/prevented_halts.rs`) needs the `otel` feature.
+ah-analytics = { path = ".", features = ["otel"] }
 # The badge-attribution verification drives the real executor-side producer
 # (start..end commit attribution over a real Git repository) into the
 # derivations.
 ah-badge-attribution = { workspace = true }
 ah-command-trace-server = { workspace = true }
+# The OTel verification configures its exporter from a `[telemetry.otel]`
+# table and inspects what an in-process collector received.
+ah-config-types = { workspace = true }
 # Badge M2: the cross-session deduplication verification replays real
 # sessions into the real per-user ledger (`ah_local_db::BadgeLedgerStore`) on
 # a migrated SQLite database. `ah-local-db` does not depend on this crate.
 ah-local-db = { workspace = true }
+ah-otel = { workspace = true, features = ["test-support"] }
 llm-api-proxy = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

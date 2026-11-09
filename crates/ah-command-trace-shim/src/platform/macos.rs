@@ -4,8 +4,7 @@
 //! macOS implementation using DYLD interposition with stackable-hooks
 
 use crate::core::{
-    self, ENV_DISABLE_AUTO_PROPAGATION, ENV_HIDE_PRELOAD, ENV_HIDE_PRELOAD_SKIP_COUNT, SHIM_STATE,
-    ShimState,
+    self, ENV_DISABLE_AUTO_PROPAGATION, ENV_HIDE_PRELOAD, ENV_HIDE_PRELOAD_SKIP_COUNT, ShimState,
 };
 
 use ctor::ctor;
@@ -118,7 +117,7 @@ fn initialize_shim() {
     let state = core::initialize_shim_state();
 
     // Store the state globally
-    let _ = SHIM_STATE.set(std::sync::Mutex::new(state.clone()));
+    core::install_shim_state(state.clone());
     // Latch the exec-time veto's configuration now, while this process is
     // the image the loader started: the first exec hook to ask may run in a
     // child forked from a multithreaded process, which must not initialise

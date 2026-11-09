@@ -1735,17 +1735,23 @@ mod tests {
             let _ = wait_for_executor_command(&mut cmd, "test executor", "/bin/sh").await;
         });
 
-        for _ in 0..100 {
-            if child_pid_file.exists() {
-                break;
+        // Wait for a pid, not for the file. The script writes it with
+        // `echo $! > file`, and the redirection creates the file before `echo`
+        // puts anything in it, so `exists()` goes true on an empty file and the
+        // parse below then fails with `ParseIntError { kind: Empty }`. The
+        // window is invisible on an idle host and wide on a loaded one.
+        let mut found = None;
+        for _ in 0..1000 {
+            if let Ok(text) = fs::read_to_string(&child_pid_file) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    found = Some(pid);
+                    break;
+                }
             }
             sleep(Duration::from_millis(10)).await;
         }
-        let grandchild_pid: i32 = fs::read_to_string(&child_pid_file)
-            .expect("grandchild pid file")
-            .trim()
-            .parse()
-            .expect("grandchild pid");
+        let grandchild_pid: i32 =
+            found.expect("the script never wrote a grandchild pid to its file");
 
         handle.abort();
         let _ = handle.await;

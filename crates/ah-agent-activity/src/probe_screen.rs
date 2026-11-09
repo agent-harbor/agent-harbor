@@ -8,22 +8,31 @@
 //! - a turn ends at the declaration's idle prompt, with the scripted reply on
 //!   the screen;
 //! - the agent quits (and prints how to resume the conversation);
-//! - a resume with that id shows the earlier reply and waits at the idle prompt.
+//! - a resume with that id shows the earlier reply and waits at the idle prompt;
+//! - with the mock's request log, one model request of the resumed agent holds
+//!   both the first turn's prompt and the next one typed (the history was sent
+//!   to the model, not only drawn).
 //!
-//! The hook, relay and mock checks (the turn-end report, the tool as a relay
-//! child, the mock having received the earlier turns) are the scenario driver's
-//! other half.
+//! - with a turn-end marker, the agent's own turn-end signal (its hook) fired.
+//!
+//! The relay check (the tool as a relay child) is the scenario driver's other
+//! half.
 
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::probe_mock::RequestLog;
 use crate::probe_tmux::PrivateTmux;
 use crate::record::Ui;
 use crate::screen::{PromptFrame, classify_screen};
 
-/// What the scenario types for the one turn the checks drive.
-const PROMPT_TEXT: &str = "say hi";
+/// What the scenario types for the first turn the checks drive. It is distinctive
+/// so that finding it in a later model request means the history was sent.
+pub const FIRST_PROMPT: &str = "probe turn one";
+
+/// What is typed after the resume, a turn that sends the history to the model.
+pub const SECOND_PROMPT: &str = "probe turn two";
 
 /// The pause between the text and its Enter: codex reads a burst of characters
 /// ending in Enter as a paste (`idle-prompts.md`).
@@ -41,6 +50,25 @@ const SETTLE: Duration = Duration::from_millis(1000);
 /// UUID or `ses_…` token, and a shorter word after the marker (`--resume to …`
 /// in a tip) is not one.
 const MIN_ID_LEN: usize = 8;
+
+/// The file a turn-end hook writes to, and what its line says when the agent's
+/// own turn-end signal fired (the hook is wired by `prepare_agent_lab`).
+#[derive(Clone, Debug)]
+pub struct TurnEndMarker {
+    pub path: PathBuf,
+    /// Text a line of the file holds when the turn ended: another edge's line
+    /// (a turn start) or another turn's (codex also notifies for its own title
+    /// request) does not hold it.
+    pub expect: String,
+}
+
+impl TurnEndMarker {
+    /// Whether the marker has a line that says the turn ended.
+    pub fn fired(&self) -> bool {
+        std::fs::read_to_string(&self.path)
+            .is_ok_and(|text| text.lines().any(|line| line.contains(&self.expect)))
+    }
+}
 
 /// What ends the agent at its idle prompt.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,6 +100,10 @@ pub struct LabSession {
     pub quit: QuitSteps,
     /// The text the scenario's answer puts on the screen.
     pub reply: String,
+    /// The mock's request log. `None` leaves the history check unmade.
+    pub request_log: Option<RequestLog>,
+    /// The turn-end hook's marker. `None` leaves that check unmade.
+    pub turn_end: Option<TurnEndMarker>,
     /// How long each wait for the screen (a first draw, a quit) may take.
     pub ready_timeout: Duration,
 }
@@ -87,6 +119,14 @@ pub struct ScreenObservation {
     pub quit_exits: bool,
     /// The resumed agent shows the reply of the first run at its idle prompt.
     pub resume_shows_reply: bool,
+    /// After the resume, one model request held the first turn's prompt and the
+    /// second prompt typed. `None` when the check was not made: the session has
+    /// no request log, or the resume did not show the first reply, so no second
+    /// prompt was typed.
+    pub resume_history_sent: Option<bool>,
+    /// The agent's own turn-end signal fired for the first turn. `None` when the
+    /// session has no marker (the agent's hook cannot be exercised on this lab).
+    pub turn_end_fired: Option<bool>,
 }
 
 /// Runs the screen-only checks. An `Err` is a host that could not run the
@@ -96,17 +136,29 @@ pub fn run_screen_checks(session: &LabSession) -> io::Result<ScreenObservation> 
         turn_ends_at_idle: false,
         quit_exits: false,
         resume_shows_reply: false,
+        resume_history_sent: None,
+        turn_end_fired: None,
     };
     let terminal = PrivateTmux::start(&session.cwd, &session.env, &session.launch)?;
     if !wait_for_screen(&terminal, session, |screen| is_idle(session, screen))? {
         return Ok(observed);
     }
-    terminal.send_text(PROMPT_TEXT)?;
+    terminal.send_text(FIRST_PROMPT)?;
     std::thread::sleep(ENTER_DELAY);
     terminal.send_key("Enter")?;
     observed.turn_ends_at_idle = wait_for_screen(&terminal, session, |screen| {
         screen.contains(&session.reply) && is_idle(session, screen)
     })?;
+    // The hook is a separate signal from the screen: it is read whether or not
+    // the screen reached the idle prompt, and waited for only when it did (a
+    // turn that never ended has no end to report).
+    if let Some(marker) = &session.turn_end {
+        observed.turn_end_fired = Some(if observed.turn_ends_at_idle {
+            wait_until(session.ready_timeout, || Ok(marker.fired()))?
+        } else {
+            marker.fired()
+        });
+    }
     if !observed.turn_ends_at_idle {
         return Ok(observed);
     }
@@ -140,11 +192,37 @@ pub fn run_screen_checks(session: &LabSession) -> io::Result<ScreenObservation> 
     };
     drop(terminal);
 
+    // What the mock logged up to here was the first run's: the resumed agent's
+    // requests are what comes after.
+    let mark = session.request_log.as_ref().map(RequestLog::mark);
     let resumed = PrivateTmux::start(&session.cwd, &session.env, &resume_argv(session, &id))?;
     observed.resume_shows_reply = wait_for_screen(&resumed, session, |screen| {
         screen.contains(&session.reply) && is_idle(session, screen)
     })?;
+    if let (Some(log), Some(mark), true) = (&session.request_log, mark, observed.resume_shows_reply)
+    {
+        observed.resume_history_sent = Some(history_reaches_model(&resumed, session, log, mark)?);
+    }
     Ok(observed)
+}
+
+/// Types the second prompt into the resumed agent and waits for the mock to log
+/// one request that holds both prompts. An agent that drew the earlier turn
+/// but starts a new conversation sends the second prompt alone.
+fn history_reaches_model(
+    terminal: &PrivateTmux,
+    session: &LabSession,
+    log: &RequestLog,
+    mark: u64,
+) -> io::Result<bool> {
+    terminal.send_text(SECOND_PROMPT)?;
+    std::thread::sleep(ENTER_DELAY);
+    terminal.send_key("Enter")?;
+    // The first prompt must be in the very request that carries the second: an
+    // agent that sent them apart did not send the history.
+    wait_until(session.ready_timeout, || {
+        log.mentions_since(mark, &[FIRST_PROMPT, SECOND_PROMPT])
+    })
 }
 
 /// Whether `screen` is the agent's measured idle prompt. The question

@@ -562,6 +562,16 @@ pub fn runner_manifest_file_name(session_id: &str) -> String {
     name
 }
 
+/// The file name of the manifest of `session_id`'s runner of `generation`
+/// (`{id}.{generation}.json`, the id encoded as in
+/// [`runner_manifest_file_name`]). A numeric part cannot be `agent`, so no
+/// generation's manifest is the session's agent file.
+pub fn runner_generation_manifest_file_name(session_id: &str, generation: u64) -> String {
+    let first = runner_manifest_file_name(session_id);
+    let stem = first.strip_suffix(".json").unwrap_or(&first);
+    format!("{stem}.{generation}.json")
+}
+
 /// `session_id`'s agent file: `{session_id}.agent.json` in
 /// [`runner_manifests_dir`], wherever its manifest is, so a daemon finds it
 /// by the session id alone (`specs/Live-Upgrades.md` § Detecting a pending

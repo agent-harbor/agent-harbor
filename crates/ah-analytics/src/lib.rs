@@ -31,6 +31,10 @@
 //! - [`feedback`] — human response time to feedback requests (per-request
 //!   latency + response rate, excluding Manager-resolved and non-responses).
 //!
+//! - `otel` (feature `otel`) — the OpenTelemetry bridge: the derivations above exported as
+//!   OTLP metrics (`ah.prevented_halts.count`, `gen_ai.client.token.usage`,
+//!   `ah.llm.cost.usd`, `ah.session.cpu.utilization`, `ah.session.io.bytes`)
+//!   and the session span's cumulative `ah.anti_halting.recoveries`.
 //! - [`pipeline`] — the recorder → store plumbing: it decodes the durable
 //!   `session_events` log rows back into typed events and replays them through
 //!   the processor and the activity model into the store.
@@ -51,6 +55,8 @@ pub mod badge;
 pub mod cost;
 pub mod cpu_io;
 pub mod feedback;
+#[cfg(feature = "otel")]
+pub mod otel;
 pub mod pipeline;
 pub mod prevented_halts;
 pub mod processor;
@@ -77,8 +83,12 @@ pub use cost::{
 };
 pub use cpu_io::{CpuIoRatio, IoBasis, ratio_between, ratio_from_delta};
 pub use feedback::{FeedbackRecord, FeedbackStatus, HumanResponseSummary, summarize};
+#[cfg(feature = "otel")]
+pub use otel::{ResourceSample, SessionMetricLabels, SessionMetricsBridge};
 pub use pipeline::{RecordedEvent, decode_events, ingest_recorded, ingest_session};
 pub use prevented_halts::PreventedHaltsDerivation;
+#[cfg(feature = "otel")]
+pub use prevented_halts::PreventedHaltsExporter;
 pub use processor::{Derivation, MetricProcessor, SessionContext};
 pub use rollup::{
     ActivityAverages, ActivityRollup, ProjectMembership, average_activity, roll_up,

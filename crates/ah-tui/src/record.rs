@@ -679,7 +679,7 @@ async fn forward_captured_llm_requests(
     socket_path: String,
     capture_sink: Option<CaptureNotificationSink>,
     session_id: Option<String>,
-    feed: mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    feed: PassthroughFeed,
     sink: Option<mpsc::Sender<SessionEvent>>,
     usage: mpsc::UnboundedSender<PassthroughUsageInput>,
     stop: Arc<AtomicBool>,
@@ -699,6 +699,15 @@ async fn forward_captured_llm_requests(
         }
         return;
     };
+    // OpenTelemetry (M3): tell the capture which `ah.turn` is current, now
+    // and whenever a turn opens, on this same connection — as the foreground
+    // recorder's notification listener does.
+    if let Some(telemetry) = feed.telemetry.as_ref() {
+        tokio::spawn(ah_recorder::telemetry::deliver_turns(
+            telemetry.subscribe_turns(),
+            client.responder(),
+        ));
+    }
     // The start profile could not claim a capture nobody had seen yet; now
     // one is attached, and the last capability event in the recording is the
     // authoritative one. The daemon gets it too, for the hub.
@@ -785,7 +794,7 @@ async fn forward_captured_request(
         ah_core::expected_events_client::ExpectedEventsClientError,
     >,
     session_id: Option<&str>,
-    feed: &mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    feed: &PassthroughFeed,
     sink: Option<&mpsc::Sender<SessionEvent>>,
     usage: &mpsc::UnboundedSender<PassthroughUsageInput>,
 ) -> std::ops::ControlFlow<()> {
@@ -1926,8 +1935,10 @@ mod session_metadata_tests {
     pub(super) fn minimal_record_args() -> RecordArgs {
         RecordArgs {
             before_teardown: None,
+            otel: None,
             anti_halting: None,
             command: "echo".to_string(),
+            adoption: Default::default(),
             args: Vec::new(),
             env_vars: Vec::new(),
             out_file: None,
@@ -2627,6 +2638,11 @@ fn write_session_event_record(
     event_idx: u32,
     event_kind_tag: u8,
 ) -> Result<()> {
+    // OpenTelemetry (M3): every recorded event drives the session's turn
+    // model and prevented-halts count (`ah_recorder::telemetry`).
+    if let Some(telemetry) = session.telemetry() {
+        telemetry.observe_session_event(event);
+    }
     let payload = serde_json::to_vec(event)?;
     session.append_record(ah_recorder::Record::AgentEvent(RecAgentEvent::new(
         ah_recorder::now_ns(),
@@ -4061,7 +4077,7 @@ enum PassthroughUsageInput {
 async fn run_passthrough_usage_feed(
     mut inputs: mpsc::UnboundedReceiver<PassthroughUsageInput>,
     mut remote: Option<mpsc::Receiver<ah_rest_api_contract::SessionLlmUsageEvent>>,
-    feed: mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    feed: PassthroughFeed,
     sink: Option<mpsc::Sender<SessionEvent>>,
     stop: Arc<AtomicBool>,
 ) {
@@ -5205,7 +5221,7 @@ mod request_capture_record_tests {
             scope.path().to_string_lossy().into_owned(),
             None,
             Some("drain-session".to_string()),
-            feed_tx,
+            PassthroughFeed::new(feed_tx, None),
             Some(sink_tx),
             usage_tx,
             Arc::clone(&stop),
@@ -5316,7 +5332,7 @@ mod request_capture_record_tests {
         let task = tokio::spawn(run_passthrough_usage_feed(
             input_rx,
             Some(remote_rx),
-            feed_tx,
+            PassthroughFeed::new(feed_tx, None),
             Some(sink_tx),
             Arc::clone(&stop),
         ));
@@ -5415,7 +5431,7 @@ mod request_capture_record_tests {
             scope.path().to_string_lossy().into_owned(),
             Some(capture_sink),
             Some("sandboxed-session".to_string()),
-            feed_tx,
+            PassthroughFeed::new(feed_tx, None),
             Some(sink_tx),
             mpsc::unbounded_channel().0,
             Arc::clone(&stop),
@@ -5644,7 +5660,7 @@ mod request_capture_record_tests {
             scope.path().to_string_lossy().into_owned(),
             None,
             Some("sources-session".to_string()),
-            feed_tx,
+            PassthroughFeed::new(feed_tx, None),
             Some(sink_tx),
             mpsc::unbounded_channel().0,
             Arc::clone(&stop),
@@ -5717,7 +5733,7 @@ mod request_capture_record_tests {
                 unbound.path().to_string_lossy().into_owned(),
                 None,
                 Some("sources-session".to_string()),
-                feed_tx,
+                PassthroughFeed::new(feed_tx, None),
                 Some(sink_tx),
                 mpsc::unbounded_channel().0,
                 stopped,
@@ -6609,6 +6625,63 @@ impl ShimSnapshotGate {
     }
 }
 
+/// The recording's OpenTelemetry span bridge (`specs/OpenTelemetry-Observability-Export.md`):
+/// the session context is `AH_TRACEPARENT` (a recorder handed an exporter
+/// without one starts its own trace), and the attributes are what the
+/// launcher supplied with the exporter ([`RecordArgs::otel`]) over what the
+/// recorder knows itself. `None` when there is neither a context to deliver
+/// to the capture nor an exporter.
+fn recorder_telemetry_for(args: &RecordArgs) -> Option<ah_recorder::RecorderTelemetry> {
+    use ah_recorder::telemetry::{RecorderTelemetry, SessionAttributes};
+    let own = SessionAttributes::from_recorder(
+        args.session_id.as_deref(),
+        args.agent_software.as_deref(),
+        args.fs_snapshots.as_deref(),
+    );
+    let (emitter, attributes) = match args.otel.clone() {
+        Some(setup) => (Some(setup.emitter), setup.attributes.or(own)),
+        None => (None, own),
+    };
+    let trace = ah_recorder::trace_context::SessionTrace::from_process_env().or_else(|| {
+        emitter.is_some().then(|| {
+            ah_recorder::trace_context::SessionTrace::new(
+                ah_recorder::trace_context::TraceContext::new_root(),
+            )
+        })
+    })?;
+    Some(RecorderTelemetry::new(emitter, trace, attributes))
+}
+
+/// Feed one command-trace event to the span bridge when it is about one of
+/// the agent's direct children (the commands the snapshots bracket, as the
+/// snapshot trigger below selects them). The shim can report the start of one
+/// process more than once (`traced`); only its first start is traced. Ends
+/// pass through: the bridge pairs them with the starts it traces.
+fn trace_direct_command(
+    telemetry: &ah_recorder::RecorderTelemetry,
+    event: &CoreSessionEvent,
+    agent_pid: Option<u32>,
+    traced: &mut HashSet<(String, u32)>,
+) {
+    match event {
+        CoreSessionEvent::CommandStart {
+            execution_id,
+            parent_pid,
+            pid,
+            ..
+        } => {
+            if agent_pid.is_some()
+                && *parent_pid == agent_pid
+                && traced.insert((execution_id.clone(), *pid))
+            {
+                telemetry.observe_command_event(event);
+            }
+        }
+        CoreSessionEvent::CommandEnd { .. } => telemetry.observe_command_event(event),
+        _ => {}
+    }
+}
+
 /// Pairs the agent's direct-child `CommandStart`s with their `CommandEnd`s.
 ///
 /// The shim names the process every message is about in its execution id
@@ -6860,6 +6933,14 @@ pub struct RecordArgs {
     /// Launcher-owned observation before recording teardown destroys process evidence.
     #[arg(skip)]
     pub before_teardown: Option<ah_recorder::passthrough_recorder::SessionExitObserver>,
+    /// OpenTelemetry export of this recording's `ah.session` / `ah.turn` /
+    /// `ah.command_exec` spans and session metrics: the exporter's emitter and
+    /// the session attributes only the launcher knows
+    /// (`specs/OpenTelemetry-Observability-Export.md`). `None` exports
+    /// nothing; the recorder still delivers its current turn to the request
+    /// capture. Setting it from layered configuration is milestone M4.
+    #[arg(skip)]
+    pub otel: Option<ah_recorder::telemetry::RecorderOtelSetup>,
     /// The session's live Anti-Halting Monitor (`[anti_halting]`, the
     /// session's notification channel), resolved by the launcher. `None`
     /// records without one; `--no-monitoring` disables it regardless. Boxed:
@@ -6868,8 +6949,13 @@ pub struct RecordArgs {
     #[arg(skip)]
     pub anti_halting: Option<Box<ah_agents::LiveAntiHaltingSetup>>,
     /// Command to execute
-    #[arg(required = true)]
+    #[arg(required_unless_present = "adopt", default_value = "")]
     pub command: String,
+
+    /// `--adopt <hand-off file>`: take over a session from the runner before
+    /// this one (`specs/Live-Upgrades.md` § Stop and resume).
+    #[command(flatten)]
+    pub adoption: crate::runner_adopt::AdoptArgs,
 
     /// Arguments to pass to the command
     #[arg(trailing_var_arg = true)]
@@ -7802,6 +7888,11 @@ pub fn settle_runner_files(args: &mut RecordArgs) -> Option<RunnerFilesGuard> {
     if args.runner_manifest.is_none() {
         placed.push(default_manifest.clone());
         args.runner_manifest = Some(default_manifest);
+    } else if args.adoption.adopted.is_some() {
+        // An adopting runner's generation manifest is this runner's own, at
+        // the default directory, and goes when it exits.
+        placed.extend(args.runner_manifest.clone());
+        placed.extend(args.adoption.adopted.as_ref().map(|adopted| adopted.claim.clone()));
     }
     // The claim the first launch in this runner's tree writes
     // ([`ah_agents::agent_record::record_this_launch`]); this runner writes
@@ -7909,6 +8000,16 @@ fn write_runner_manifest(args: &RecordArgs, pin_status: &RuntimeRootPinStatus) -
         "args": args.args,
         "task_manager_socket": args.task_manager_socket,
         "session_socket": args.session_socket,
+        // The runner's generation, and whether it is still writing: a
+        // replacement starts only once this one's manifest says `final`
+        // (`specs/Live-Upgrades.md` § Stop and resume, step 5).
+        "runner_generation": args.adoption.adopted.as_ref().map_or(1, |a| a.runner_generation),
+        "state": "running",
+        "adopted": args.adoption.adopted.as_ref().map(|adopted| serde_json::json!({
+            "predecessor_manifest": adopted.predecessor_manifest,
+            "resources": adopted.resources,
+            "last_emitted_frame_seq": adopted.last_emitted_frame_seq,
+        })),
         "runtime_root_pin": {
             "status": pin_status.as_manifest_status(),
             "reason": pin_status.manifest_reason(),
@@ -9429,15 +9530,24 @@ fn skip_ansi_escape_sequence(data: &[u8], start: usize) -> usize {
 ///
 /// Search order:
 /// 1. `AH_CMDTRACE_SHIM_PATH` env var (explicit override)
-/// 2. Next to the current executable
-/// 3. Current executable's deps/lib siblings
-/// 4. Workspace Cargo target directory (dev builds)
+/// 2. The shim already loaded into this process
+///    ([`ah_command_trace_proto::shim_artifact::loaded_in_process`]): a
+///    recorder started under a session's shim gives the recorded command that
+///    same file, which it would inherit by propagation anyway, so the command
+///    loads one copy (`specs/Command-Execution-Tracing.md`, "Several copies of
+///    the shim")
+/// 3. Next to the current executable
+/// 4. Current executable's deps/lib siblings
+/// 5. Workspace Cargo target directory (dev builds)
 fn find_command_trace_shim_lib() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("AH_CMDTRACE_SHIM_PATH") {
         let candidate = PathBuf::from(path);
         if candidate.is_file() {
             return Some(candidate);
         }
+    }
+    if let Some(loaded) = ah_command_trace_proto::shim_artifact::loaded_in_process() {
+        return Some(loaded);
     }
 
     let mut search_dirs = Vec::new();
@@ -10367,6 +10477,7 @@ fn with_takeover_transport(
 async fn start_passthrough_anti_halting(
     setup: ah_agents::LiveAntiHaltingSetup,
     events: mpsc::UnboundedSender<SessionEvent>,
+    trace_events: broadcast::Sender<CoreSessionEvent>,
     env_vars: &mut Vec<(String, String)>,
 ) -> Option<(
     ah_core::task_manager_wire::ScopedSocketPath,
@@ -10388,9 +10499,8 @@ async fn start_passthrough_anti_halting(
     if let Some(upstream) = env::var_os("AH_CMDTRACE_SOCKET").filter(|value| !value.is_empty()) {
         config = config.with_upstream(PathBuf::from(upstream));
     }
-    // Nothing on this path consumes the bridge's broadcast of trace events;
-    // the monitor is fed directly.
-    let (trace_events, _) = broadcast::channel::<CoreSessionEvent>(16);
+    // The monitor is fed directly; the bridge's broadcast of trace events
+    // (`trace_events`) feeds the session's command spans when it exports.
     match CommandTraceBridge::start(config, trace_events).await {
         Ok(bridge) => {
             env_vars.extend(command_trace_shim_env_vars(socket.path(), None));
@@ -10450,8 +10560,44 @@ fn deep_research_event(
     ))
 }
 
+/// The passthrough recording's typed event feed: the channel into the
+/// [`ah_recorder::passthrough_recorder::PassthroughRecorder`]'s fusion buffer,
+/// and the session's OpenTelemetry span bridge, which
+/// [`forward_passthrough_session_event`] shows every event it records and
+/// [`forward_captured_llm_requests`] hands the current turn to the capture
+/// through (`specs/OpenTelemetry-Observability-Export.md`).
+#[derive(Clone)]
+struct PassthroughFeed {
+    sender: mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    telemetry: Option<ah_recorder::RecorderTelemetry>,
+}
+
+impl PassthroughFeed {
+    fn new(
+        sender: mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+        telemetry: Option<ah_recorder::RecorderTelemetry>,
+    ) -> Self {
+        Self { sender, telemetry }
+    }
+}
+
+/// Ends the passthrough recording's span bridge however
+/// [`execute_with_passthrough_api`] returns — an error, an early return or a
+/// panic included — so its last turn and its session span are always emitted.
+/// [`ah_recorder::RecorderTelemetry::finish`] is idempotent, so the explicit
+/// call at session end comes first and this one does nothing then.
+struct FinishTelemetryOnDrop(Option<ah_recorder::RecorderTelemetry>);
+
+impl Drop for FinishTelemetryOnDrop {
+    fn drop(&mut self) {
+        if let Some(telemetry) = self.0.as_ref() {
+            telemetry.finish();
+        }
+    }
+}
+
 async fn forward_passthrough_activity(
-    feed: &mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    feed: &PassthroughFeed,
     events: Option<&mpsc::Sender<SessionEvent>>,
     event: SessionEvent,
 ) -> Result<()> {
@@ -10461,19 +10607,26 @@ async fn forward_passthrough_activity(
 /// Record `event` in the passthrough recording (under `event_kind_tag`) and
 /// send it to the session's event sink (the REST task-manager socket).
 async fn forward_passthrough_session_event(
-    feed: &mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    feed: &PassthroughFeed,
     events: Option<&mpsc::Sender<SessionEvent>>,
     event: SessionEvent,
     event_kind_tag: u8,
 ) -> Result<()> {
-    feed.send(ah_recorder::passthrough_recorder::SessionEventFeed {
-        tool_use_id: None,
-        event_kind_tag,
-        payload: serde_json::to_vec(&event)?,
-        expects_snapshot: false,
-    })
-    .await
-    .context("Passthrough activity feed closed")?;
+    // OpenTelemetry (M3): every event the passthrough recording records
+    // drives the session's turn model and prevented-halts count, as
+    // `write_session_event_record` does on the foreground path.
+    if let Some(telemetry) = feed.telemetry.as_ref() {
+        telemetry.observe_session_event(&event);
+    }
+    feed.sender
+        .send(ah_recorder::passthrough_recorder::SessionEventFeed {
+            tool_use_id: None,
+            event_kind_tag,
+            payload: serde_json::to_vec(&event)?,
+            expects_snapshot: false,
+        })
+        .await
+        .context("Passthrough activity feed closed")?;
     if let Some(events) = events {
         events.send(event).await.context("Passthrough daemon event feed closed")?;
     }
@@ -10481,6 +10634,7 @@ async fn forward_passthrough_session_event(
 }
 
 pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
+    crate::runner_adopt::apply(&mut args)?;
     // Where the manifest and the agent file go, before anything is written
     // or spawned; removed again when this runner exits.
     let _runner_files = settle_runner_files(&mut args);
@@ -10549,6 +10703,19 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     if let Some(trace) = ah_recorder::trace_context::SessionTrace::from_process_env() {
         env_vars.extend(trace.child_env());
     }
+    // OpenTelemetry export (M3): the session's span bridge, exactly as the
+    // foreground recorder builds it. Fed by the recorded events
+    // (`PassthroughFeed`), the agent's direct-child command trace and the
+    // recording's snapshots; its current turn is delivered to the request
+    // capture; it ends however this function returns.
+    let passthrough_telemetry = recorder_telemetry_for(&args);
+    let _finish_telemetry = FinishTelemetryOnDrop(passthrough_telemetry.clone());
+    // The command-trace bridge's broadcast (it exists when the live
+    // Anti-Halting Monitor brings one). Subscribed before the agent starts,
+    // so its first commands are not missed.
+    let (passthrough_trace_events, _) = broadcast::channel::<CoreSessionEvent>(256);
+    let passthrough_trace_rx =
+        passthrough_telemetry.as_ref().map(|_| passthrough_trace_events.subscribe());
     // The captured LLM requests reach the session as `LlmRequest` events
     // through this socket (forwarded below, once the event feed exists).
     let RecorderNotificationEndpoint {
@@ -10746,7 +10913,13 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                 None
             }
             None => {
-                start_passthrough_anti_halting(*setup, anti_halting_events_tx, &mut env_vars).await
+                start_passthrough_anti_halting(
+                    *setup,
+                    anti_halting_events_tx,
+                    passthrough_trace_events.clone(),
+                    &mut env_vars,
+                )
+                .await
             }
         },
         None => None,
@@ -10813,10 +10986,12 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
         pty_cols,
         pty_rows,
         out_file: args.out_file,
+        append_recording: args.adoption.adopted.is_some(),
         brotli_q: args.brotli_q,
         output_buffer: Some(std::sync::Arc::clone(&failure_capture)),
         link_resolver_root,
         non_interactive: recorded_session_non_interactive(args.non_interactive),
+        telemetry: passthrough_telemetry.clone(),
         ..Default::default()
     };
 
@@ -10857,6 +11032,32 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
             .await
             .context("Failed to start passthrough recorder")?,
     };
+
+    // OpenTelemetry (M3): the agent's direct children, from the command
+    // trace, become `ah.command_exec` spans (the foreground recorder's
+    // `trace_direct_command`). Without a command-trace bridge the broadcast
+    // closes at once and so does this task.
+    let passthrough_command_spans = match (passthrough_telemetry.clone(), passthrough_trace_rx) {
+        (Some(telemetry), Some(mut trace_rx)) if anti_halting_bridge.is_some() => {
+            let agent_pid = recorder.child_pid();
+            Some(tokio::spawn(async move {
+                let mut traced = HashSet::new();
+                loop {
+                    match trace_rx.recv().await {
+                        Ok(event) => {
+                            trace_direct_command(&telemetry, &event, agent_pid, &mut traced)
+                        }
+                        Err(broadcast::error::RecvError::Lagged(missed)) => {
+                            debug!(missed, "command spans missed trace events");
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }))
+        }
+        _ => None,
+    };
+    drop(passthrough_trace_events);
 
     // Orchestration metadata belongs to the host AHR regardless of where the
     // command executes. Remote semantic agent events arrive through the guest
@@ -10926,7 +11127,10 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // FM1 (passthrough): a local native watcher forwards parsed events into the
     // recorder's fusion buffer. The remote path never enters this branch.
     let session_watcher_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let feed_tx = recorder.session_event_feed_sender_with_source_stop(session_watcher_stop.clone());
+    let feed_tx = PassthroughFeed::new(
+        recorder.session_event_feed_sender_with_source_stop(session_watcher_stop.clone()),
+        passthrough_telemetry.clone(),
+    );
     // The start profile above claims no request capture, because none is
     // attached yet; the forwarder records the capturing profile once one is.
     let attached_capability = (!passthrough_no_monitoring).then(|| {
@@ -11290,7 +11494,7 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
                             payload,
                             expects_snapshot,
                         };
-                        if feed_tx.send(feed).await.is_err() {
+                        if feed_tx.sender.send(feed).await.is_err() {
                             // Recorder finished draining and dropped the receiver.
                             break;
                         }
@@ -11412,6 +11616,15 @@ pub async fn execute_with_passthrough_api(mut args: RecordArgs) -> Result<()> {
     // ... and every usage record (LRC-AREQ1): the feed ended its drain when
     // the recorder closed the recording, so this is only its last sends.
     let _ = tokio::time::timeout(Duration::from_secs(5), usage_feed_task).await;
+    // OpenTelemetry (M3): the last commands, the last turn and the session
+    // span end here, with the session's cumulative prevented-halts count.
+    // The command-trace bridge has shut down, so its broadcast is closed.
+    if let Some(task) = passthrough_command_spans {
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+    }
+    if let Some(telemetry) = passthrough_telemetry.as_ref() {
+        telemetry.finish();
+    }
 
     // Send a terminal status event reflecting the actual exit. Bug B in
     // the 2026-05-30 platform security campaign findings: the launcher
@@ -11989,6 +12202,9 @@ mod recv_until_closed_tests {
 
 /// Execute the record command
 pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> {
+    // A runner taking a session over settles its arguments from the hand-off
+    // file before anything is written or spawned.
+    crate::runner_adopt::apply(&mut args)?;
     // Where the manifest and the agent file go, before anything is written
     // or spawned; removed again when this runner exits.
     let _runner_files = settle_runner_files(&mut args);
@@ -12200,7 +12416,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // Create AHR writer (only if output file is specified)
     let writer = if let Some(ref path) = out_file {
         let writer_config = WriterConfig::default().with_brotli_quality(args.brotli_q);
-        Some(AhrWriter::create(path, writer_config).context("Failed to create AHR writer")?)
+        // A runner that adopted the session continues its recording.
+        Some(
+            AhrWriter::create_or_append(path, writer_config, args.adoption.adopted.is_some())
+                .context("Failed to open the AHR writer")?,
+        )
     } else {
         None
     };
@@ -12648,6 +12868,10 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     if let Some(trace) = ah_recorder::trace_context::SessionTrace::from_process_env() {
         pty_config.env_vars.extend(trace.child_env());
     }
+    // OpenTelemetry export (M3): the session's span bridge. Fed by the
+    // recorded events, the command trace and the snapshots below; its
+    // current turn is delivered to the request capture.
+    let recorder_telemetry = recorder_telemetry_for(&args);
 
     // M13b: SessionEvent traffic routes through a DaemonSessionClient
     // (constructed below) for daemon-mediated `events.ahr` aggregation
@@ -12823,11 +13047,21 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         let defer_tool_results_to_codex_tui_boundaries = codex_tui_tool_boundary_snapshots_enabled;
         let defer_tool_results_to_gemini_tui_boundaries =
             gemini_tui_tool_boundary_snapshots_enabled;
+        let listener_telemetry = recorder_telemetry.clone();
         notification_listener_task = Some(tokio::spawn(async move {
             // Retry connection with backoff — the proxy may not be ready yet
             // (or, sandboxed, it connects to the sink instead).
             let client =
                 attach_to_request_capture(&socket_path, capture_notification_sink, || false).await;
+            // OpenTelemetry (M3): tell the capture which `ah.turn` is current,
+            // now and whenever a turn opens, on this same connection.
+            if let (Some(telemetry), Some(client)) = (listener_telemetry.as_ref(), client.as_ref())
+            {
+                tokio::spawn(ah_recorder::telemetry::deliver_turns(
+                    telemetry.subscribe_turns(),
+                    client.responder(),
+                ));
+            }
             if client.is_some() {
                 notification_capture_attached.store(true, Ordering::SeqCst);
             } else {
@@ -13338,9 +13572,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
     // TODO: Add a has_changes check to skip snapshots when the workspace is
     // clean. AgentHarborFS can track dirty state internally (cheapest). Git needs
     // `git diff-index --quiet HEAD`. Benchmark in fs-snapshots E2E tests.
+    let cmdtrace_telemetry = recorder_telemetry.clone();
     tokio::spawn(async move {
         let mut direct_children = DirectChildTracker::default();
         let mut snapshot_gate = ShimSnapshotGate::default();
+        let mut traced_children = HashSet::new();
         // Trace log for debugging snapshot acceptance/rejection
         let trace_path = env::var("AH_SNAPSHOT_TRACE_LOG").ok();
         let write_trace = |msg: &str| {
@@ -13353,6 +13589,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
 
         loop {
             let received = cmdtrace_event_rx.recv().await;
+            if let (Some(telemetry), Ok(event)) = (cmdtrace_telemetry.as_ref(), received.as_ref()) {
+                trace_direct_command(telemetry, event, agent_pid, &mut traced_children);
+            }
             if !shim_snapshot_triggers && received.is_ok() {
                 // The shim runs only for the live Anti-Halting Monitor (which
                 // the bridge feeds directly); its events trigger no snapshots.
@@ -13651,6 +13890,9 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         Some(recording_terminal_state.clone()),
     );
     debug!("RecordingSession created");
+    if let Some(telemetry) = recorder_telemetry.as_ref() {
+        session.attach_telemetry(telemetry.clone());
+    }
     if let Err(error) = write_session_metadata_event(&session, &args) {
         warn!(%error, "Failed to write session metadata event to AHR");
     }
@@ -15911,8 +16153,14 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                             "the native recorder does not track sub-agents".to_string(),
                         ));
                     }
-                    Some(ah_recorder::ipc::IpcCommand::Snapshot { snapshot_id, label, tool_use_id, response_tx }) => {
+                    Some(ah_recorder::ipc::IpcCommand::Snapshot { snapshot_id, label, tool_use_id, provider_snapshot_id, reclaimable_bytes, response_tx }) => {
                         let ts_ns = ah_recorder::now_ns();
+                        // OpenTelemetry (M3): the snapshot service's usage
+                        // report, and the pending (id 0) snapshot it names,
+                        // reach the command spans this snapshot closes.
+                        if let Some(telemetry) = session.telemetry() {
+                            telemetry.snapshot_taken(snapshot_id, provider_snapshot_id.as_deref(), reclaimable_bytes);
+                        }
                         debug!("Processing snapshot notification: id={}, label={}, tool_use_id={:?}", snapshot_id, label, tool_use_id);
                         info!(snapshot_id, label = %label, tool_use_id = ?tool_use_id, "Processing snapshot notification");
 
@@ -16405,6 +16653,11 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
         if let Err(error) = session.flush_fusion_all() {
             warn!(%error, "Failed to flush fusion buffer at session end");
         }
+    }
+    // OpenTelemetry (M3): the last turn and the session span end here, with
+    // the session's cumulative prevented-halts count.
+    if let Some(telemetry) = recorder_telemetry.as_ref() {
+        telemetry.finish();
     }
 
     // Session end for the live Anti-Halting Monitor: every monitored command
@@ -20258,6 +20511,71 @@ mod headless_pane_filter_tests {
         );
     }
 
+    /// One 20x6 main screen of the cases where the vt100 fork follows tmux
+    /// and upstream vt100 does not (`specs/ah-agent-record.md` § 7.2, "Where
+    /// the parser follows xterm"): a cursor up after a last-column character,
+    /// a character with VS16, an emoji ZWJ sequence and an IND.
+    const FORK_CASES: &str = "\x1b[2;1Habcdefghijklmnopqrst\x1b[AX\
+        \x1b[3;1H\u{26a0}\u{fe0f}Y\
+        \x1b[4;1H\u{2764}\u{fe0f}\u{200d}\u{1f525}W\
+        \x1b[5;1Hp\x1bDq";
+
+    /// The cells tmux 3.6a lays [`FORK_CASES`] out in, as (row, column,
+    /// contents, two columns wide), measured in a detached 20x6 session
+    /// written with `stty -opost`; its cursor ends at row 5, column 2.
+    fn tmux_layout_of_fork_cases() -> Vec<(u16, u16, String, bool)> {
+        let mut cells = vec![(0, 19, "X".to_string(), false)];
+        cells.extend(('a'..='t').zip(0..).map(|(c, col)| (1, col, c.to_string(), false)));
+        cells.extend([
+            (2, 0, "\u{26a0}\u{fe0f}".to_string(), true),
+            (2, 2, "Y".to_string(), false),
+            (3, 0, "\u{2764}\u{fe0f}\u{200d}\u{1f525}".to_string(), true),
+            (3, 2, "W".to_string(), false),
+            (4, 0, "p".to_string(), false),
+            (5, 1, "q".to_string(), false),
+        ]);
+        cells
+    }
+
+    /// The headless mirror redraws the main screen it saved at a switch to
+    /// the alternate screen, from its own model of the pane, as tmux showed
+    /// it before the switch: the model is the fork's parser, with no filter
+    /// of its own. The pane is stood in for by a 20x6 vt100 screen fed the
+    /// mirror's whole output; the redraw positions every row and the cursor
+    /// absolutely, so what it shows after the leave is the redraw (fed to
+    /// tmux, the redraw gives the same layout). Fails with the fork at
+    /// 2a2fc6a: X wraps onto row 1, the VS16 character and the heart are
+    /// narrow cells, and `q` is printed on `p`'s row.
+    #[test]
+    fn headless_filter_redraws_the_main_screen_as_tmux_laid_it_out() {
+        let mut log = TestLog::new("headless_filter_redraws_the_main_screen_as_tmux_laid_it_out");
+        let mut f = HeadlessPaneFilter::new(6, 20);
+        let mut stream = FORK_CASES.as_bytes().to_vec();
+        stream.extend_from_slice(b"\x1b[?1049h\x1b[H\x1b[2J");
+        stream.extend_from_slice(BANNER.as_bytes());
+        stream.extend_from_slice(b"\x1b[?1049l");
+        let mut output = Vec::new();
+        f.filter_chunk(&stream, &mut output);
+        let _ = writeln!(log.file, "output={:?}", String::from_utf8_lossy(&output));
+        let mut pane = vt100::Parser::new(6, 20, 0);
+        pane.process(&output);
+        let screen = pane.screen();
+        let mut cells = Vec::new();
+        for row in 0..6 {
+            for col in 0..20 {
+                if let Some(cell) = screen.cell(row, col).filter(|cell| cell.has_contents()) {
+                    cells.push((row, col, cell.contents().to_string(), cell.is_wide()));
+                }
+            }
+        }
+        assert_eq!(
+            cells,
+            tmux_layout_of_fork_cases(),
+            "the pane's cells after the leave, as (row, column, contents, wide)"
+        );
+        assert_eq!(screen.cursor_position(), (5, 2), "the pane's cursor");
+    }
+
     /// The restore the headless teardown writes on a pane.
     const PANE_RESTORE: &[u8] = b"\x1b[?1049l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[r";
 
@@ -21045,6 +21363,332 @@ mod fm1_recorder_fusion_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod passthrough_otel_tests {
+    //! OpenTelemetry-Observability-Export M3 on the headless passthrough
+    //! recorder: `execute_with_passthrough_api` — the path every
+    //! REST-launched session records through — exports its `ah.session` →
+    //! `ah.turn` → `ah.command_exec` trace under `AH_TRACEPARENT` and hands
+    //! its current turn to the request capture.
+    //!
+    //! Stand-ins, and why:
+    //! - The OTLP collector is the in-process `OtlpHttpReceiver`: tests have
+    //!   no network or vendor account, and what it decodes is what the real
+    //!   exporter sent over a real socket.
+    //! - The request capture is the test itself, accepting the recorder's
+    //!   connection on the notification socket and reading the frames it
+    //!   writes there: a real `llm-api-proxy` would add a provider upstream
+    //!   and change nothing about the frames (the proxy's side of the
+    //!   hand-off is `llm-api-proxy`'s `recorder_turn_handoff` test).
+    //! - The command-trace shim is the test writing `CommandStart` /
+    //!   `CommandEnd` frames to the recorder's real command-trace bridge
+    //!   socket, exactly as the shim frames them: the shim's cdylib is not a
+    //!   dependency of this crate's tests, and a frame names the agent as
+    //!   its parent only if the agent really is that process.
+    //!
+    //! Everything else is the production path: the real recorder with a real
+    //! PTY child, its hook IPC socket, its live Anti-Halting Monitor's
+    //! command-trace bridge, and the scrubbing emitter and exporter.
+
+    use super::*;
+    use ah_otel::test_support::{
+        OtlpHttpReceiver, TestLog, span_attribute, span_int_attribute, span_string_attribute,
+    };
+    use ssz::{Decode as _, Encode as _};
+    use tokio::io::AsyncReadExt as _;
+
+    const PATIENCE: Duration = Duration::from_secs(30);
+    const SECRET: &str = "ghp_secret123";
+    /// The traced command's pid: no such process needs to exist, only its
+    /// parent must be the agent.
+    const COMMAND_PID: u32 = 3_999_999;
+
+    /// Restores an environment variable when the test ends (nextest runs
+    /// each test in its own process; this keeps a plain `cargo test` honest).
+    struct EnvRestore(&'static str, Option<std::ffi::OsString>);
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match self.1.take() {
+                Some(value) => std::env::set_var(self.0, value),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    fn emitter(receiver: &OtlpHttpReceiver) -> ah_otel::TelemetryEmitter {
+        let config: ah_config_types::telemetry::OtelConfig =
+            serde_json::from_value(serde_json::json!({
+                "enabled": true,
+                "endpoint": receiver.endpoint(),
+                "protocol": "otlp-http",
+                "scheduled_delay_ms": 50,
+                "export_timeout_ms": 5000,
+                "include_command_args": true,
+            }))
+            .expect("valid [telemetry.otel]");
+        let settings = ah_otel::ExporterSettings::from_config(&config, |_| None).expect("settings");
+        ah_otel::TelemetryEmitter::new(
+            ah_otel::ExportPipeline::start(settings).expect("pipeline"),
+            ah_recorder::telemetry::recorder_telemetry_shield(),
+            ah_otel::ContentPolicy::from_config(&config),
+        )
+    }
+
+    /// Read one length-prefixed SSZ frame the recorder wrote to the capture.
+    async fn read_turn_context(stream: &mut ah_ipc::BoxedIpcStream) -> String {
+        loop {
+            let mut len = [0u8; 4];
+            stream.read_exact(&mut len).await.expect("frame length");
+            let mut frame = vec![0u8; u32::from_le_bytes(len) as usize];
+            stream.read_exact(&mut frame).await.expect("frame");
+            match ah_core::expected_events_client::ExpectedEventResponse::from_ssz_bytes(&frame)
+                .expect("an ExpectedEventResponse frame")
+            {
+                ah_core::expected_events_client::ExpectedEventResponse::TurnContext(value) => {
+                    return String::from_utf8(value).expect("utf-8 traceparent");
+                }
+                _ => continue,
+            }
+        }
+    }
+
+    /// Send command-trace frames as the shim frames them.
+    async fn send_trace_frames(socket: &Path, requests: &[ah_command_trace_proto::Request]) {
+        let mut stream =
+            ah_ipc::connect(socket).await.expect("connect to the command-trace bridge");
+        for request in requests {
+            let body = request.as_ssz_bytes();
+            stream
+                .write_all(&u32::try_from(body.len()).expect("frame length").to_le_bytes())
+                .await
+                .expect("write frame length");
+            stream.write_all(&body).await.expect("write frame");
+        }
+        stream.flush().await.expect("flush");
+        // Let the bridge read everything before the connection closes.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn passthrough_recorder_exports_its_session_turn_and_command_spans_and_hands_off_turns() {
+        let mut log = TestLog::new("passthrough-recorder-otel");
+        let receiver = OtlpHttpReceiver::start().await;
+        let ids = ah_otel::SessionTraceIds::derive("root-pt", "sess-pt");
+        let trace = ah_recorder::trace_context::SessionTrace::new(ids.session.clone());
+        let _traceparent = EnvRestore("AH_TRACEPARENT", std::env::var_os("AH_TRACEPARENT"));
+        std::env::set_var("AH_TRACEPARENT", ids.session.to_traceparent());
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let info = tmp.path().join("agent-info");
+        let release = tmp.path().join("release.fifo");
+        let mkfifo =
+            std::process::Command::new("mkfifo").arg(&release).status().expect("run mkfifo");
+        assert!(mkfifo.success(), "mkfifo");
+        // The agent reports its pid and the sockets it was handed, then waits
+        // (a shell builtin read: it starts no command of its own) until the
+        // test releases it.
+        let script = format!(
+            r#"printf '%s\n%s\n%s\n' "$$" "$AH_CMDTRACE_SOCKET" "$AH_RECORDER_IPC_SOCKET" > '{info}.tmp' && mv '{info}.tmp' '{info}'; read _ < '{release}'"#,
+            info = info.display(),
+            release = release.display(),
+        );
+
+        // The capture's side of the notification socket.
+        let notify_scope =
+            allocate_scoped_recorder_socket("notify-otel-", "events.sock").expect("socket path");
+        let mut capture_listener =
+            ah_ipc::IpcListener::bind(notify_scope.path()).expect("bind the notification socket");
+
+        let telemetry_emitter = emitter(&receiver);
+        let mut args = super::session_metadata_tests::minimal_record_args();
+        args.command = "/bin/sh".to_string();
+        args.args = vec!["-c".to_string(), script];
+        args.headless = true;
+        args.passthrough = true;
+        args.out_file = Some(tmp.path().join("out.ahr"));
+        args.notification_socket = Some(notify_scope.path().to_string_lossy().into_owned());
+        args.anti_halting = Some(Box::new(ah_agents::LiveAntiHaltingSetup::new(
+            ah_command_trace_server::anti_halting::AntiHaltingConfig::default()
+                .with_evidence_dir(tmp.path().join("evidence")),
+            "sess-pt",
+        )));
+        args.otel = Some(ah_recorder::telemetry::RecorderOtelSetup {
+            emitter: telemetry_emitter.clone(),
+            attributes: ah_recorder::telemetry::SessionAttributes {
+                session_id: Some("sess-pt".into()),
+                role: Some("implementer".into()),
+                sandbox_type: Some("none".into()),
+                campaign_key: Some("root-pt".into()),
+                ..Default::default()
+            },
+        });
+        let recording = tokio::spawn(async move {
+            // The recorder is !Send; it runs on a thread of its own.
+            tokio::task::spawn_blocking(move || {
+                tokio::runtime::Handle::current().block_on(execute_with_passthrough_api(args))
+            })
+            .await
+            .expect("recorder thread")
+        });
+
+        // --- The agent is up; the capture attaches ------------------------
+        let deadline = tokio::time::Instant::now() + PATIENCE;
+        let agent_info = loop {
+            if let Ok(text) = std::fs::read_to_string(&info) {
+                break text;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the agent never reported"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let mut lines = agent_info.lines();
+        let agent_pid: u32 = lines.next().expect("pid").parse().expect("numeric pid");
+        let cmdtrace_socket = PathBuf::from(lines.next().expect("command-trace socket"));
+        let ipc_socket = PathBuf::from(lines.next().expect("recorder IPC socket"));
+        log.record("agent", (&agent_pid, &cmdtrace_socket, &ipc_socket));
+        assert!(
+            !cmdtrace_socket.as_os_str().is_empty(),
+            "the command-trace bridge runs"
+        );
+
+        let mut capture = tokio::time::timeout(PATIENCE, capture_listener.accept())
+            .await
+            .expect("the recorder attaches to the capture")
+            .expect("accept the recorder");
+        let first = tokio::time::timeout(PATIENCE, read_turn_context(&mut capture))
+            .await
+            .expect("the current turn is handed off on attach");
+        assert_eq!(first, trace.turn(1).to_traceparent());
+
+        // --- A person resumes a parked turn: turn 2 opens and is handed off
+        let hooks = ah_recorder::ipc::IpcClient::new(ipc_socket);
+        assert!(hooks.notify_activity(true).await.expect("park").is_success());
+        assert!(hooks.notify_activity(false).await.expect("resume").is_success());
+        let second = tokio::time::timeout(PATIENCE, read_turn_context(&mut capture))
+            .await
+            .expect("the new turn is handed off");
+        assert_eq!(second, trace.turn(2).to_traceparent());
+
+        // --- The agent runs a command in turn 2 ---------------------------
+        let execution = ah_command_trace_proto::command_id_for_pid(COMMAND_PID);
+        send_trace_frames(
+            &cmdtrace_socket,
+            &[
+                ah_command_trace_proto::Request::CommandStart(
+                    ah_command_trace_proto::CommandStart {
+                        command_id: execution,
+                        pid: COMMAND_PID,
+                        ppid: agent_pid,
+                        cwd: tmp.path().to_string_lossy().as_bytes().to_vec(),
+                        executable: b"/usr/bin/bash".to_vec(),
+                        args: vec![
+                            b"bash".to_vec(),
+                            b"-c".to_vec(),
+                            format!("GITHUB_TOKEN={SECRET} gh pr list").into_bytes(),
+                        ],
+                        env: vec![],
+                        start_time_ns: 0,
+                    },
+                ),
+                ah_command_trace_proto::Request::CommandEnd(ah_command_trace_proto::CommandEnd {
+                    command_id: execution,
+                    exit_code: 0,
+                    signal: 0,
+                    end_time_ns: 0,
+                }),
+            ],
+        )
+        .await;
+
+        // --- The agent exits; the recorder finishes the session -----------
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        std::fs::write(&release, b"\n").expect("release the agent");
+        let result = tokio::time::timeout(Duration::from_secs(120), recording)
+            .await
+            .expect("the recorder exits")
+            .expect("recorder task");
+        log.record("recorder result", &result);
+        result.expect("the passthrough recording succeeds");
+        assert!(
+            telemetry_emitter.pipeline().flush(Duration::from_secs(20)).await,
+            "flush"
+        );
+
+        // --- What the collector received ----------------------------------
+        let spans = receiver.spans();
+        log.record("spans", &spans);
+        let named = |name: &str| spans.iter().filter(|s| s.name == name).collect::<Vec<_>>();
+        let sessions = named("ah.session");
+        assert_eq!(sessions.len(), 1, "{spans:?}");
+        let session = sessions[0];
+        let turns = named("ah.turn");
+        let turn = |index: i64| {
+            turns
+                .iter()
+                .find(|t| span_int_attribute(t, "ah.turn.index") == Some(index))
+                .unwrap_or_else(|| panic!("turn {index}: {turns:?}"))
+        };
+        let commands: Vec<_> = named("ah.command_exec")
+            .into_iter()
+            .filter(|c| span_int_attribute(c, "process.pid") == Some(i64::from(COMMAND_PID)))
+            .collect();
+        assert_eq!(commands.len(), 1, "{spans:?}");
+        let command = commands[0];
+
+        // One trace, campaign → session → turn → command, under the
+        // session context `AH_TRACEPARENT` named.
+        let trace_id = ids.session.trace_id.to_bytes().to_vec();
+        assert!(spans.iter().all(|s| s.trace_id == trace_id), "{spans:?}");
+        assert_eq!(session.span_id, ids.session.span_id.to_bytes().to_vec());
+        assert_eq!(
+            session.parent_span_id,
+            ids.campaign.span_id.to_bytes().to_vec()
+        );
+        for index in [1, 2] {
+            assert_eq!(turn(index).parent_span_id, session.span_id);
+            assert_eq!(
+                turn(index).span_id,
+                trace.turn(index as u64).span_id.to_bytes().to_vec()
+            );
+        }
+        assert_eq!(
+            command.parent_span_id,
+            turn(2).span_id,
+            "the command ran in turn 2"
+        );
+        assert_eq!(span_int_attribute(command, "process.exit_code"), Some(0));
+        assert_eq!(
+            span_int_attribute(command, "process.parent_pid"),
+            Some(i64::from(agent_pid))
+        );
+        for span in [session, *turn(1), command] {
+            assert_eq!(
+                span_string_attribute(span, "ah.session_id"),
+                Some("sess-pt")
+            );
+            assert_eq!(span_string_attribute(span, "ah.role"), Some("implementer"));
+        }
+        // The command line's token was scrubbed before it was queued.
+        let Some(ah_otel::proto::tonic::common::v1::any_value::Value::ArrayValue(argv)) =
+            span_attribute(command, ah_otel::shield::ATTR_COMMAND_ARGS)
+        else {
+            panic!("argv exported as a string array: {command:?}");
+        };
+        let script = argv.values.get(2).and_then(|v| match &v.value {
+            Some(ah_otel::proto::tonic::common::v1::any_value::Value::StringValue(s)) => {
+                Some(s.as_str())
+            }
+            _ => None,
+        });
+        assert_eq!(script, Some("GITHUB_TOKEN=[REDACTED] gh pr list"));
+        let raw = receiver.raw_trace_bodies().concat();
+        assert!(!raw.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()));
+    }
+}
+
 #[cfg(test)]
 mod native_session_lease_tests {
     //! The native-session ownership lease degrades on contention instead of
@@ -21269,7 +21913,7 @@ impl SessionStateFeed {
 
 /// Forwards what the state feed emitted, in order (the passthrough recorder).
 async fn forward_state_feed_events(
-    feed: &mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    feed: &PassthroughFeed,
     events: Option<&mpsc::Sender<SessionEvent>>,
     emitted: Vec<SessionEvent>,
 ) {
@@ -21288,7 +21932,7 @@ async fn apply_activity_and_forward(
     activity: &std::sync::Mutex<ah_agent_activity::ActivityTracker>,
     signal: ah_agent_activity::Signal,
     snapshot: bool,
-    feed: &mpsc::Sender<ah_recorder::passthrough_recorder::SessionEventFeed>,
+    feed: &PassthroughFeed,
     events: Option<&mpsc::Sender<SessionEvent>>,
 ) {
     let (snapshot_json, discrepancies) = {

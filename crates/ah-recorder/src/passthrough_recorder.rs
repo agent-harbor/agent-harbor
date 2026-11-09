@@ -273,6 +273,10 @@ pub struct PassthroughRecorderConfig {
     /// Output file path for .ahr recording (optional)
     pub out_file: Option<PathBuf>,
 
+    /// Append to `out_file` instead of creating it: this recorder continues
+    /// a session another runner recorded.
+    pub append_recording: bool,
+
     /// Brotli compression quality (0-11)
     pub brotli_q: u32,
 
@@ -390,6 +394,15 @@ pub struct PassthroughRecorderConfig {
     /// performed and recordings stay byte-identical. See
     /// `specs/Click-To-Open-File.md`.
     pub link_resolver_root: Option<PathBuf>,
+
+    /// The session's OpenTelemetry span bridge
+    /// (`specs/OpenTelemetry-Observability-Export.md`), attached to the
+    /// recording session so the snapshots it registers bracket the traced
+    /// commands, and shown every session-info record
+    /// ([`PassthroughRecorder::write_session_info_record`]). The caller feeds
+    /// it the rest (its typed session events and command trace) and finishes
+    /// it. `None` records without one.
+    pub telemetry: Option<crate::telemetry::RecorderTelemetry>,
 }
 
 /// Sendable handle used to stop a running [`PassthroughRecorder`].
@@ -431,6 +444,7 @@ impl Default for PassthroughRecorderConfig {
             pty_cols: 120,
             pty_rows: 40,
             out_file: None,
+            append_recording: false,
             brotli_q: 4,
             session_socket_max_frames: 1_024,
             session_socket_max_bytes: 4 * 1024 * 1024, // 4 MiB
@@ -443,6 +457,7 @@ impl Default for PassthroughRecorderConfig {
             trace_shim_path: None,
             spawn_identity: SpawnIdentity::InheritCallerToken,
             link_resolver_root: None,
+            telemetry: None,
         }
     }
 }
@@ -1606,6 +1621,10 @@ pub struct PassthroughRecorder {
     snapshot_rx: Option<mpsc::UnboundedReceiver<RecorderSnapshotMoment>>,
     running: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
+    /// The pid of the command this recorder spawned (Unix PTY backend);
+    /// `None` for an external PTY, a remote command or the Windows piped
+    /// backend.
+    child_pid: Option<u32>,
 }
 
 impl PassthroughRecorder {
@@ -1673,7 +1692,10 @@ impl PassthroughRecorder {
         // Create AHR writer (only if output file is specified)
         let writer = if let Some(ref path) = config.out_file {
             let writer_config = WriterConfig::default().with_brotli_quality(config.brotli_q);
-            Some(AhrWriter::create(path, writer_config).context("Failed to create AHR writer")?)
+            Some(
+                AhrWriter::create_or_append(path, writer_config, config.append_recording)
+                    .context("Failed to open the AHR writer")?,
+            )
         } else {
             None
         };
@@ -1693,11 +1715,20 @@ impl PassthroughRecorder {
         // (the child's own output is captured verbatim, including any ANSI
         // sequences the child emits).
         #[cfg(not(windows))]
-        let (pty_writer, recorder_handle, child_killer, rx, residual_process_group, pty_control) =
-            Self::spawn_pty_backend(&config)?;
+        let (
+            pty_writer,
+            recorder_handle,
+            child_killer,
+            rx,
+            residual_process_group,
+            pty_control,
+            child_pid,
+        ) = Self::spawn_pty_backend(&config)?;
         #[cfg(windows)]
         let (pty_writer, recorder_handle, child_killer, rx, reader_threads) =
             Self::spawn_piped_backend(&config)?;
+        #[cfg(windows)]
+        let child_pid: Option<u32> = None;
 
         // Create recording session
         let mut recording_session = RecordingSession::new(
@@ -1730,6 +1761,11 @@ impl PassthroughRecorder {
             workspace_root,
             ..Default::default()
         });
+        // OpenTelemetry (M3): the snapshots this session registers bracket
+        // the traced commands' spans.
+        if let Some(telemetry) = &config.telemetry {
+            recording_session.attach_telemetry(telemetry.clone());
+        }
 
         // M4: install the executor-side eager file-link scanner when a workspace
         // root is configured. The workspace filename index is built once here
@@ -1766,6 +1802,7 @@ impl PassthroughRecorder {
             session_event_source_stop: None,
             running,
             shutdown_notify,
+            child_pid,
         })
     }
 
@@ -1839,6 +1876,14 @@ impl PassthroughRecorder {
             _ => None,
         };
         if let Some(session) = session {
+            // OpenTelemetry (M3): a recorded event drives the session's turn
+            // model and prevented-halts count, whichever way it is recorded.
+            if let Some(telemetry) = session.telemetry() {
+                match serde_json::from_slice::<ah_rest_api_contract::SessionEvent>(&payload) {
+                    Ok(event) => telemetry.observe_session_event(&event),
+                    Err(error) => debug!(%error, "session-info record is not a session event"),
+                }
+            }
             session.append_record(crate::Record::AgentEvent(
                 crate::format::RecAgentEvent::new(
                     crate::now_ns(),
@@ -1849,6 +1894,13 @@ impl PassthroughRecorder {
             ))?;
         }
         Ok(())
+    }
+
+    /// The pid of the command this recorder spawned, when it spawned one
+    /// locally through the PTY backend: the agent whose direct children are
+    /// the commands the session's `ah.command_exec` spans describe.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child_pid
     }
 
     /// Return a sendable handle that can stop this recorder from another task
@@ -1879,6 +1931,7 @@ impl PassthroughRecorder {
         mpsc::UnboundedReceiver<PtyEvent>,
         Option<crate::pty_utils::ResidualPtyProcessGroup>,
         crate::pty::PtyController,
+        Option<u32>,
     )> {
         // SC17: merge any MITM proxy env + trace-shim env on top of the
         // caller's baseline env before handing to portable-pty. The
@@ -1898,6 +1951,7 @@ impl PassthroughRecorder {
         let (mut recorder, rx) = PtyRecorder::spawn(&config.command, &config.args, pty_config)
             .context("Failed to spawn command in PTY")?;
         let residual_process_group = recorder.residual_process_group();
+        let child_pid = recorder.child_pid();
 
         info!("Command spawned in PTY");
 
@@ -1910,6 +1964,7 @@ impl PassthroughRecorder {
             rx,
             residual_process_group,
             pty_control,
+            child_pid,
         ))
     }
 
@@ -2197,6 +2252,7 @@ impl PassthroughRecorder {
             session_event_source_stop: None,
             running,
             shutdown_notify,
+            child_pid: None,
         })
     }
 
@@ -2259,7 +2315,10 @@ impl PassthroughRecorder {
         // AHR writer (parity with run_spawned: the remote path writes the .ahr).
         let writer = if let Some(ref path) = config.out_file {
             let writer_config = WriterConfig::default().with_brotli_quality(config.brotli_q);
-            Some(AhrWriter::create(path, writer_config).context("Failed to create AHR writer")?)
+            Some(
+                AhrWriter::create_or_append(path, writer_config, config.append_recording)
+                    .context("Failed to open the AHR writer")?,
+            )
         } else {
             None
         };
@@ -2341,6 +2400,11 @@ impl PassthroughRecorder {
             workspace_root,
             ..Default::default()
         });
+        // OpenTelemetry (M3): the snapshots this session registers bracket
+        // the traced commands' spans.
+        if let Some(telemetry) = &config.telemetry {
+            recording_session.attach_telemetry(telemetry.clone());
+        }
 
         // Background task: decode the remote TaskManagerMessage stream into
         // PtyEvents for the RecordingSession. Server -> client frames are
@@ -2404,6 +2468,7 @@ impl PassthroughRecorder {
             session_event_source_stop: None,
             running,
             shutdown_notify,
+            child_pid: None,
         })
     }
 
@@ -3897,6 +3962,86 @@ mod tests {
         );
     }
 
+    /// One 20x6 screen of the cases where the vt100 fork follows tmux and
+    /// upstream vt100 does not (`specs/ah-agent-record.md` § 7.2, "Where the
+    /// parser follows xterm"): a cursor up after a last-column character, a
+    /// character with VS16, an emoji ZWJ sequence and an IND.
+    const FORK_CASES: &str = "\x1b[2;1Habcdefghijklmnopqrst\x1b[AX\
+        \x1b[3;1H\u{26a0}\u{fe0f}Y\
+        \x1b[4;1H\u{2764}\u{fe0f}\u{200d}\u{1f525}W\
+        \x1b[5;1Hp\x1bDq";
+
+    /// The cells tmux 3.6a lays [`FORK_CASES`] out in, as (row, column,
+    /// contents, two columns wide), measured in a detached 20x6 session
+    /// written with `stty -opost`; its cursor ends at row 5, column 2.
+    fn tmux_layout_of_fork_cases() -> Vec<(u16, u16, String, bool)> {
+        let mut cells = vec![(0, 19, "X".to_string(), false)];
+        cells.extend(('a'..='t').zip(0..).map(|(c, col)| (1, col, c.to_string(), false)));
+        cells.extend([
+            (2, 0, "\u{26a0}\u{fe0f}".to_string(), true),
+            (2, 2, "Y".to_string(), false),
+            (3, 0, "\u{2764}\u{fe0f}\u{200d}\u{1f525}".to_string(), true),
+            (3, 2, "W".to_string(), false),
+            (4, 0, "p".to_string(), false),
+            (5, 1, "q".to_string(), false),
+        ]);
+        cells
+    }
+
+    /// A late screen follower is painted with the cells tmux shows for the
+    /// same bytes: the recorder's terminal model is the fork's parser, with no
+    /// filter of its own. The follower's terminal is stood in for by a 20x6
+    /// vt100 screen fed the snapshot it was sent (the snapshot positions
+    /// every row and the cursor absolutely; fed to tmux it gives the same
+    /// layout). Fails with the fork at 2a2fc6a: X wraps onto row 1, the VS16
+    /// character and the heart are narrow cells, and `q` is printed on `p`'s
+    /// row.
+    #[tokio::test]
+    async fn a_screen_follower_is_painted_as_tmux_lays_out_the_screen() {
+        use tokio::io::AsyncWriteExt as _;
+        let mut log = TestLog::new("a-screen-follower-is-painted-as-tmux-lays-out-the-screen");
+        let backlog = Arc::new(Mutex::new(SessionBacklog::with_screen(16, 1 << 20, 20, 6)));
+        let (tx, _) = broadcast::channel(16);
+        publish_follower_frame(
+            &backlog,
+            &tx,
+            &TaskManagerMessage::PtyData(FORK_CASES.as_bytes().to_vec()),
+        );
+        let (server, mut follower) = tokio::io::duplex(1 << 16);
+        let served = tokio::spawn(serve_follower(server, follower_hub(backlog)));
+        follower
+            .write_all(&FollowerToServer::RequestScreenBacklog.to_length_prefixed_bytes())
+            .await
+            .expect("write the request");
+        let frames = drain_frames(&mut follower, Duration::from_millis(300)).await;
+        served.abort();
+        let mut terminal = vt100::Parser::new(6, 20, 0);
+        for frame in &frames {
+            if let ServerToFollower::PtyData(bytes) = frame {
+                log.record(format!(
+                    "follower PtyData: {:?}",
+                    String::from_utf8_lossy(bytes)
+                ));
+                terminal.process(bytes);
+            }
+        }
+        let screen = terminal.screen();
+        let mut cells = Vec::new();
+        for row in 0..6 {
+            for col in 0..20 {
+                if let Some(cell) = screen.cell(row, col).filter(|cell| cell.has_contents()) {
+                    cells.push((row, col, cell.contents().to_string(), cell.is_wide()));
+                }
+            }
+        }
+        assert_eq!(
+            cells,
+            tmux_layout_of_fork_cases(),
+            "the follower's cells, as (row, column, contents, wide)"
+        );
+        assert_eq!(screen.cursor_position(), (5, 2), "the follower's cursor");
+    }
+
     /// EOF on the follower's input keeps live output streaming. Cancelling and
     /// joining the whole owner then closes BOTH stream halves, not only input.
     #[tokio::test]
@@ -5233,6 +5378,7 @@ mod tests {
             session_event_source_stop: None,
             running,
             shutdown_notify: Arc::new(Notify::new()),
+            child_pid: None,
         };
         let shutdown = recorder.shutdown_handle();
 

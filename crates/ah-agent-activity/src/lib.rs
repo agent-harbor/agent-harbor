@@ -73,25 +73,27 @@ pub use checkpoint_publisher::{
 pub use claude_ledger::{ClaudeTaskLedger, parse_rfc3339_ms};
 pub use declaration::declaration_for_software;
 pub use declaration::{
-    DECLARATIONS, LiveUpgradeDeclaration, Measured, ResumeBehavior, declaration_for,
+    DECLARATIONS, DraftSource, LiveUpgradeDeclaration, Measured, ResumeBehavior, declaration_for,
 };
 pub use discrepancy::{ActivityDiscrepancy, reconcile_running};
-pub use draft::{DraftStore, bracketed_paste, read_screen_draft};
+pub use draft::{DraftStore, bracketed_paste, read_draft, read_screen_draft};
 pub use probe::{
     ProbeCache, ProbeCheck, ProbeObservation, ProbeOutcome, ProbeRunner, ProbeUnavailable, evaluate,
 };
 #[cfg(unix)]
 pub use probe_agents::{LAB_REPLY, PreparedLab, prepare_agent_lab};
 #[cfg(unix)]
-pub use probe_driver::LabScreenDriver;
+pub use probe_driver::{LabScreenDriver, join_checks};
 pub use probe_exec::{
     ExecutableIdentity, ExecutableProbeRunner, ProbeStore, ScenarioDriver, ScenarioObservation,
     VersionError, run_version,
 };
 #[cfg(unix)]
-pub use probe_mock::{ScenarioMock, free_port};
+pub use probe_mock::{RequestLog, ScenarioMock, free_port, log_bodies_mention};
 #[cfg(unix)]
-pub use probe_screen::{LabSession, QuitSteps, ScreenObservation, run_screen_checks};
+pub use probe_screen::{
+    LabSession, QuitSteps, ScreenObservation, TurnEndMarker, run_screen_checks,
+};
 #[cfg(unix)]
 pub use probe_tmux::PrivateTmux;
 #[cfg(target_os = "linux")]

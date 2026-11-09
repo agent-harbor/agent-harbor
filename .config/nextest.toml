@@ -230,6 +230,68 @@ slow-timeout = { period = "120s", terminate-after = 10 }
 filter = 'package(=ah-tui) & binary(=account_limits_page_hub)'
 setup = 'build-ah-for-account-limits-tests'
 
+# ── other packages' binaries run by the command-trace e2e tests ─────────
+# `ah-command-trace-e2e-tests` runs `llm-api-proxy`, `ah` and `fake_agent_cli`
+# as the code under test, yet depends on their packages as libraries at most,
+# so `cargo nextest run -p ah-command-trace-e2e-tests` (and `just
+# test-rust-package-focused`) neither builds nor REBUILDS them: a test that
+# looked them up in the target directory ran whatever an earlier build left
+# there and judged old code (a reviewer's run of
+# `launcher_reuses_loaded_shim` did exactly that). Building one inside the
+# test with `cargo build -p llm-api-proxy` was no fix either: that package
+# alone resolves other features than the workspace build, recompiles most of
+# the graph, and outlived the test's timeout.
+#
+# Each binary has its own setup script, so a test pays only for what it runs
+# (an `ah` relink is far dearer than a proxy one). The script builds with
+# `just build-rust-test-binaries`' package selection, so it reuses that
+# build's artifacts (about 2s when nothing changed), and exports the path as
+# `AH_TEST_WORKSPACE_BIN_<name>`. The tests take the binary only from there
+# (`ah_test_paths::require_workspace_binary`), so a test binary missing from
+# these filters fails, naming the fix, instead of running a stale build.
+[scripts.setup.build-workspace-bin-llm-api-proxy]
+command = [
+  'bash',
+  'scripts/build-workspace-binaries-for-tests.sh',
+  'llm-api-proxy',
+]
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[scripts.setup.build-workspace-bin-ah]
+command = ['bash', 'scripts/build-workspace-binaries-for-tests.sh', 'ah']
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[scripts.setup.build-workspace-bin-fake-agent-cli]
+command = [
+  'bash',
+  'scripts/build-workspace-binaries-for-tests.sh',
+  'fake_agent_cli',
+]
+slow-timeout = { period = "120s", terminate-after = 10 }
+
+[[profile.default.scripts]]
+filter = 'package(=ah-command-trace-e2e-tests) & (binary(=codex_overload_prevented_halt) | binary(=connect_redirect_mitm) | binary(=cost_accounting) | binary(=host_home_credential_capture) | binary(=launcher_reuses_loaded_shim) | binary(=llm_traffic_capture_ahr) | binary(=secret_shield_matrix) | binary(=transparent_capture_ahr))'
+setup = 'build-workspace-bin-llm-api-proxy'
+
+[[profile.default.scripts]]
+filter = 'package(=ah-command-trace-e2e-tests) & (binary(=codex_overload_prevented_halt) | binary(=cost_accounting) | binary(=host_home_credential_capture) | binary(=llm_traffic_capture_ahr) | binary(=passthrough_follow_mode) | binary(=secret_shield_matrix) | binary(=transparent_capture_ahr))'
+setup = 'build-workspace-bin-ah'
+
+[[profile.default.scripts]]
+filter = 'package(=ah-command-trace-e2e-tests) & (binary(=host_home_credential_capture) | binary(=transparent_capture_ahr))'
+setup = 'build-workspace-bin-fake-agent-cli'
+
+# The command-trace shim is another package's artifact too, and nearly every
+# test of this package loads it, so the whole package gets the
+# `build-cmdtrace-shim` script; `ah_command_trace_e2e_tests::find_shim_path`
+# prefers the `AH_CMDTRACE_SHIM` it exports. Unix only: the script picks the
+# artifact out of Cargo's JSON by a Unix path, and the Windows tests keep
+# their target-directory search.
+[[profile.default.scripts]]
+platform = 'cfg(unix)'
+filter = 'package(=ah-command-trace-e2e-tests)'
+setup = 'build-cmdtrace-shim'
+
 [profile.default]
 fail-fast = false
 
@@ -490,6 +552,20 @@ threads-required = "num-test-threads"
 [[profile.default.overrides]]
 filter = 'package(=ah-source-snapshot) & test(/recursive/)'
 slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
+
+# ── the shim's fork-exec-window test ─────────────────────────────────────
+# `crates/ah-command-trace-shim/tests/fork_exec_window.rs` runs a 13-thread
+# program that forks 3600 children under the shim. It tells a hang by no
+# child finishing for 10s, and bounds the whole run itself at 300s so its
+# report (the program's process tree, whether a child still holds the
+# program's lock) is what a failure shows. Healthy runs took 3-5s on the idle
+# aarch64-linux builder VM and up to 150s when that VM's host was busy too,
+# far past the default 60s kill. 60s x 6 keeps nextest's kill (360s) beyond
+# the test's own bound. `--profile single` resolves this default override
+# too, which tightens its 600s.
+[[profile.default.overrides]]
+filter = 'package(=ah-command-trace-shim) & binary(=fork_exec_window)'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
 
 [[profile.default.overrides]]
 # Root and platform integration tests that install the signed-context

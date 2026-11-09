@@ -17,10 +17,9 @@
 //! timeout, and exports `CARGO_BIN_EXE_<name>` (`-` spelled `_`). [`workspace_bin`] keeps that
 //! exported path when there is one. Otherwise (a plain `cargo test`) it builds
 //! the binary with `cargo build -p <package> --bin <name>` into the profile
-//! directory the test executable runs from, the way
-//! `ah-command-trace-e2e-tests`' `workspace_binary_path` does. Cargo's own
-//! freshness check makes that a no-op when the binary is current and a
-//! rebuild when it is stale, so the test never runs an outdated binary.
+//! directory the test executable runs from. Cargo's own freshness check makes
+//! that a no-op when the binary is current and a rebuild when it is stale, so
+//! the test never runs an outdated binary.
 
 #![allow(dead_code)]
 

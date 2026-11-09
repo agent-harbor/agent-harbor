@@ -50,6 +50,7 @@ const TOGGLE_OFF_FRACTION = 0.5;
 const MIN_EXPIRY_MS = 2000;
 
 /** DECSET/DECRST: `?47`, `?1047` and `?1049` switch the alternate screen. */
+// eslint-disable-next-line no-control-regex -- the sequence this matches starts with ESC
 const ALT_SCREEN_RE = /\x1b\[\?([0-9;]*)([hl])/g;
 const ALT_SCREEN_PARAMS = new Set(['47', '1047', '1049']);
 /** Enough of the previous chunk to finish a sequence split across two chunks. */

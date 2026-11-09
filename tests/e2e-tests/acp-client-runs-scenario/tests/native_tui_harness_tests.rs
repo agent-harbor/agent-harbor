@@ -1767,42 +1767,21 @@ fn read_current_qwen_session_state(
     }
     let project_entries = std::fs::read_dir(&projects_dir)?.collect::<std::io::Result<Vec<_>>>()?;
     let mut project_directories = Vec::new();
-    let mut recorder_lease_files = Vec::new();
     for entry in project_entries {
         let path = entry.path();
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            project_directories.push(path);
-            continue;
-        }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        let digest = name
-            .strip_prefix(".ah-recorder-workspace-")
-            .and_then(|name| name.strip_suffix(".lock"));
+        // Only Qwen's own project directories: the recorder's ownership lease
+        // lives outside the native home (AHR-Event-Fusion.md, "Native Session
+        // Ownership Invariant", rule 3), so a lock file here is a regression.
         anyhow::ensure!(
-            file_type.is_file()
-                && !file_type.is_symlink()
-                && digest.is_some_and(|digest| {
-                    digest.len() == 24 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-                }),
+            entry.file_type()?.is_dir(),
             "Qwen projects root contained an unexpected entry: {}",
             path.display()
         );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt as _;
-            anyhow::ensure!(
-                entry.metadata()?.nlink() == 1,
-                "Qwen recorder lease was hard-linked"
-            );
-        }
-        recorder_lease_files.push(path);
+        project_directories.push(path);
     }
     anyhow::ensure!(
-        project_directories == vec![project_dir.clone()] && recorder_lease_files.len() <= 1,
-        "Qwen runtime contained an ambiguous project/lease set: projects={project_directories:?} \
-         leases={recorder_lease_files:?}"
+        project_directories == vec![project_dir.clone()],
+        "Qwen runtime contained an ambiguous project set: projects={project_directories:?}"
     );
 
     let path = chats_dir.join(format!("{expected_session_id}.jsonl"));

@@ -32,7 +32,8 @@ use vt100;
 /// `default_bg` is the theme background color used when a cell has `vt100::Color::Default`
 /// as its background. This prevents cells from falling back to `Color::Reset` (terminal
 /// native background, usually black) which would create dark patches in themed viewports.
-fn ansi_bytes_to_spans(bytes: &[u8], default_bg: Color) -> Vec<Span<'static>> {
+/// `row_cols` is the column count of the agent's terminal the line comes from.
+fn ansi_bytes_to_spans(bytes: &[u8], row_cols: u16, default_bg: Color) -> Vec<Span<'static>> {
     if bytes.is_empty() {
         return vec![Span::raw("")];
     }
@@ -41,14 +42,16 @@ fn ansi_bytes_to_spans(bytes: &[u8], default_bg: Color) -> Vec<Span<'static>> {
     let s = String::from_utf8_lossy(bytes).into_owned();
 
     // Use the existing manual ANSI parsing
-    ansi_content_to_spans(&s, default_bg)
+    ansi_content_to_spans(&s, row_cols, default_bg)
 }
 
 /// Convert VT100 ANSI content to Ratatui spans with proper styling.
 ///
 /// `default_bg` is substituted for `vt100::Color::Default` on background colors so that
 /// cells without an explicit background inherit the TUI theme rather than `Color::Reset`.
-fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>> {
+/// `row_cols` is the column count of the agent's terminal the line comes from: the
+/// line is parsed wider than that, so its last column is not the last one here.
+fn ansi_content_to_spans(content: &str, row_cols: u16, default_bg: Color) -> Vec<Span<'static>> {
     if content.is_empty() {
         return vec![Span::raw(String::new())];
     }
@@ -64,7 +67,6 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
 
     // Process each cell in the first row
     let (_rows, cols) = screen.size();
-    let mut covered = false;
     for col in 0..cols {
         if let Some(cell) = screen.cell(0, col) {
             // The second cell of a wide character (CJK, most emoji) holds
@@ -72,35 +74,46 @@ fn ansi_content_to_spans(content: &str, default_bg: Color) -> Vec<Span<'static>>
             // ratatui's buffer does. Drawing a space for it would push every
             // later cell of the line one column right of the agent's grid,
             // and of its cursor (`specs/ah-agent-record.md` §6.0.6).
-            if cell.is_wide_continuation() || std::mem::take(&mut covered) {
+            if cell.is_wide_continuation() {
                 continue;
             }
             let contents = cell.contents();
             let mut chars = contents.chars();
             let symbol = match chars.next() {
-                // A character with VARIATION SELECTOR-16 that the recorder
-                // made two columns wide (`specs/ah-agent-record.md` § 7.2,
-                // "Where the parser follows xterm") is drawn with its
-                // selector, which ratatui lays out two columns wide, over the
-                // cell the recorder gave it after it. In the last column it
-                // has no such cell, and is drawn one column wide without it.
-                // When the program has written over that cell since, tmux
-                // blanks the character, as it does any wide character whose
-                // second column is written over, and so does the viewer.
-                Some(c)
-                    if !cell.is_wide()
-                        && contents.ends_with('\u{fe0f}')
-                        && unicode_width::UnicodeWidthStr::width(contents) == 2 =>
-                {
-                    match screen.cell(0, col + 1).map(vt100::Cell::contents) {
-                        Some(next) if next.starts_with(' ') => {
-                            covered = true;
-                            contents
-                        }
-                        Some(next) if !next.is_empty() => " ",
-                        _ => &contents[..c.len_utf8()],
+                // A wide cell holding more than one character: a character
+                // the parser made wide with VARIATION SELECTOR-16, or an
+                // emoji cluster (a ZWJ sequence, a skin-tone modifier, a
+                // flag) it put in one cell (`specs/ah-agent-record.md` § 7.2,
+                // "Where the parser follows xterm"). It is drawn whole, which
+                // ratatui lays out as one grapheme two columns wide over the
+                // cell and its continuation. Its first character alone can be
+                // one column wide (`❤` of `❤️‍🔥`, a regional indicator), and
+                // the rest of the line would shift left. A ZWJ the cluster
+                // ends with is left out, so ratatui does not join the next
+                // cell's character to it. When the program writes over the
+                // continuation, the parser clears the cell, and it is drawn
+                // as a blank below. In the last column of the agent's row the
+                // recorder's parser kept the cell one column wide; this wider
+                // parser widened it again from the formatted line, so its
+                // first character is drawn there, one column wide, as it is
+                // there. So is a cell whose contents `unicode-width` does not
+                // measure two columns wide.
+                Some(c) if !c.is_control() && cell.is_wide() && contents.len() > c.len_utf8() => {
+                    let cluster = contents.trim_end_matches('\u{200d}');
+                    if col + 1 < row_cols && unicode_width::UnicodeWidthStr::width(cluster) == 2 {
+                        cluster
+                    } else {
+                        &contents[..c.len_utf8()]
                     }
                 }
+                // A narrow cell draws its first character, one column wide;
+                // a wide cell holding one character draws it over the cell
+                // and its continuation. A narrow cell can still hold a
+                // character with VS16 that `unicode-width` measures two
+                // columns wide only in this parser's last column, where it
+                // is drawn one column wide too: every other one this parser
+                // reads, the recorder's last-column one included, it has
+                // made a wide cell (`specs/ah-agent-record.md` § 7.2).
                 Some(c) if !c.is_control() => &contents[..c.len_utf8()],
                 _ => " ",
             };
@@ -509,7 +522,8 @@ fn render_terminal_lines_span(
 
             // Convert ANSI bytes to spans using manual ANSI parsing.
             // Pass theme.bg so cells with default background use the TUI theme color.
-            let spans = ansi_bytes_to_spans(&line_content_formatted, theme.bg);
+            let (_, row_cols) = recording_state.parser().screen().size();
+            let spans = ansi_bytes_to_spans(&line_content_formatted, row_cols, theme.bg);
             let mut line = Line::from(spans);
 
             // Dim lines after the branch point

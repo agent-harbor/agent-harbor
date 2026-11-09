@@ -17,7 +17,8 @@ import os
 
 
 def scrubbed_git_env() -> dict[str, str]:
-    """The ambient environment with every `GIT_*` variable removed.
+    """The ambient environment with every `GIT_*` variable, and prek's skip
+    lists, removed.
 
     Load-bearing, and the reason is two defects the hook suites caused rather
     than caught. Git exports `GIT_DIR`, `GIT_INDEX_FILE`, `GIT_PREFIX` and
@@ -52,6 +53,25 @@ def scrubbed_git_env() -> dict[str, str]:
     fixture spawns may call git in turn -- a build script, a release script, a
     future edit to a script already under test -- so every subprocess a hook
     suite starts should be handed this environment rather than the ambient one.
+
+    `SKIP` and `PREK_SKIP` go for the same reason one step further out: a hook
+    suite runs *inside* a prek run, and two of them (`test_clippy_scope.py`,
+    `test_clippy_push_gate.py`) start a prek of their own in a fixture
+    repository. CI lints the whole workspace separately, so its hook pass is
+    `SKIP=clippy prek run --all-files` (.github/workflows/ci.yml); inherited,
+    that variable deletes the hook the fixture's own prek is asked to run, and
+    prek reports `selector \`clippy\` did not match any hooks` -- a sentence
+    about the fixture's config, which is correct, naming a cause that is not
+    there. The suite passed locally and failed only in CI, which is the
+    signature of an inherited variable rather than a defect in what is tested.
+    A fixture's prek run is governed by the fixture, never by the outer run.
+
+    The name still says `git` because that is where the hazard was found; the
+    contract is the whole ambient environment a hook suite must not pass on.
     """
 
-    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("GIT_") and key not in ("SKIP", "PREK_SKIP")
+    }

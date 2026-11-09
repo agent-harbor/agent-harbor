@@ -969,7 +969,11 @@ pub async fn run_sandboxed_matrix_test(
         for mode in &config.working_copy_modes {
             for profile in &config.sandbox_profiles {
                 for exec_mode in &config.execution_modes {
-                    let cell = run_matrix_cell(
+                    // On the heap: a cell's future embeds a whole in-process
+                    // server (its `AppState` and boot futures), and a
+                    // `#[tokio::test]` body is pinned on the test thread's
+                    // stack, which this would otherwise outgrow.
+                    let cell = Box::pin(run_matrix_cell(
                         scenario_path,
                         *agent,
                         mode,
@@ -979,7 +983,7 @@ pub async fn run_sandboxed_matrix_test(
                         &caps,
                         &config.snapshot_preference,
                         run_log_dir.as_deref(),
-                    )
+                    ))
                     .await;
 
                     results.add_cell(cell);

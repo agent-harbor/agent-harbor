@@ -875,6 +875,7 @@ dependencies = [
 name = "ah-agent-activity"
 version = "0.6.17"
 dependencies = [
+ "ah-agents",
  "ah-credentials",
  "ah-scenario-format",
  "libc",
@@ -882,6 +883,8 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
+ "toml 0.8.2",
 ]
 
 [[package]]
@@ -1025,12 +1028,15 @@ dependencies = [
 name = "ah-analytics"
 version = "0.6.17"
 dependencies = [
+ "ah-analytics",
  "ah-badge-attribution",
  "ah-command-trace-server",
+ "ah-config-types",
  "ah-domain-types",
  "ah-hang-diag",
  "ah-llm-cost",
  "ah-local-db",
+ "ah-otel",
  "ah-rest-api-contract",
  "chrono",
  "llm-api-proxy",
@@ -1039,6 +1045,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -1723,6 +1730,7 @@ dependencies = [
  "ethereum_ssz",
  "ethereum_ssz_derive",
  "hex",
+ "libc",
  "shell-words",
  "tempfile",
 ]
@@ -3441,10 +3449,13 @@ dependencies = [
 name = "ah-recorder"
 version = "0.6.17"
 dependencies = [
+ "ah-analytics",
  "ah-command-trace-client",
  "ah-command-trace-proto",
  "ah-command-trace-server",
+ "ah-config-types",
  "ah-core",
+ "ah-credentials",
  "ah-domain-types",
  "ah-ipc",
  "ah-otel",
@@ -3475,7 +3486,6 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tui-textarea",
- "unicode-width 0.2.0",
  "vt100",
  "winapi",
 ]
@@ -4061,6 +4071,7 @@ version = "0.6.17"
 dependencies = [
  "ah-domain-types",
  "ah-local-db",
+ "ah-rest-api-contract",
  "ah-scheduled-tasks-parser",
  "async-trait",
  "chrono",
@@ -4462,6 +4473,7 @@ dependencies = [
  "ah-mux-ah",
  "ah-mux-core",
  "ah-notification-routing",
+ "ah-otel",
  "ah-plugin-protocol",
  "ah-proc-contain",
  "ah-recorder",
@@ -20032,9 +20044,10 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 [[package]]
 name = "vt100"
 version = "0.16.2"
-source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#2a2fc6a79f70900e9d2e3e2c2fee44cdf008b1ae"
+source = "git+https://github.com/blocksense-network/vt100-rust?branch=agent-harbor#449605dd24e8901fdc6dafa868c1ad9db0ae56ad"
 dependencies = [
  "itoa",
+ "unicode-segmentation",
  "unicode-width 0.2.0",
  "vte",
 ]

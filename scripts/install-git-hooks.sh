@@ -1050,8 +1050,18 @@ ah_hooks_cleanup() {
 }
 
 # Whether process $1 exists (see `ah_hooks_lock` for why ps(1) too).
+#
+# `ps -o pid= -p`, not a bare `ps -p`: on macOS the default output format
+# includes `time`, which now needs an entitlement the shell does not have, so
+# `ps -p <pid>` prints the row and still exits 1 -- for any pid, including the
+# caller's own. Reading EPERM from `kill -0` plus that exit as "the holder is
+# gone" is how this function came to declare pid 1 dead and take over a lock
+# held by another account's live installer, which is the one thing
+# `ah_hooks_lock` calls ps(1) to prevent. Naming a field keeps ps off the
+# entitled columns; the rest of this file already asks that way
+# (`-o args=`, `-o lstart=`).
 ah_hooks_process_exists() {
-  kill -0 "$1" 2>/dev/null || ps -p "$1" >/dev/null 2>&1
+  kill -0 "$1" 2>/dev/null || ps -o pid= -p "$1" >/dev/null 2>&1
 }
 
 # The record a lock holder writes on taking the lock: its pid, then since when

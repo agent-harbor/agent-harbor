@@ -33,6 +33,7 @@ pub mod passthrough_control_bridge;
 pub mod record;
 pub mod recorder_control_link;
 pub mod replay;
+pub mod runner_adopt;
 pub mod scheduled_tasks;
 /// The recorded session's safety machinery: its removal policy, its
 /// enforcement self-test, and the gate the question pipe asks before it

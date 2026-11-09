@@ -744,10 +744,20 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
   prompt is recognized by the composer's own edges (the rules around Claude
   Code's and agy's, grok's box, opencode's `╹▀` edge), so the rows of a
   multi-line draft are not mistaken for a dialog. codex draws its composer
-  with no edge and its footer is indented like a draft's rows, so a codex
-  draft whose extra rows and footer together exceed four rows reads as
-  unknown and blocks, and the capture reads only the first row of a shorter
-  one (an open item, LU-M5).
+  with no edge and keeps its draft only in memory (measured on 0.165.0: no
+  file, database row or app-server method holds it; `specs/evidence/live-upgrades-lu-m5/codex-draft-store.md`),
+  so the screen cannot show where the draft ends: the declaration's `draft`
+  is `EmptyOnly`, an empty composer (or its placeholder) is an empty draft,
+  and every other codex draft is not readable and is reported, never restored
+  truncated. A composer is empty only when nothing but the footer follows
+  its input row (a draft that starts with a newline has text on the rows
+  below an empty first row, which reads as a draft in every agent whose
+  composer has an edge to tell it by). The placeholder is matched whole: a
+  codex narrower than the placeholder truncates it and reads as a draft
+  (a spurious report, the safe side), and a person who types the placeholder
+  itself loses nothing but that sentence. Its footer, indented like a draft's rows, can still make a draft
+  of more than three extra rows read as unknown and block (an open item,
+  LU-M5).
 - **Restore.** After the resume is confirmed and before the runner sends
   `RunnerReplaced` (so before viewers flush the keystrokes they buffered,
   step 6 of § Stop and resume), the runner types the draft back into the
@@ -1104,6 +1114,23 @@ first ([OD-20](#od-20-upgrading-to-an-agent-version-no-declaration-covers)).
     runs for real, in a scratch home with the environment dropped and a
     timeout; a build that fails it fails the probe whether or not a driver
     exists.
+  - **Unavailable per check (amended in LU-M5, 2026-11-09, decided by the
+    manager).** A host with a driver can still be unable to exercise one
+    check for one agent: agy's hooks run none against the mock, so it has no
+    `turn_end_report` reading, and a declared signal that the scenario does
+    not exercise (`sub_agent_report`, `background_command`, `watcher_class`
+    for Claude Code) has no reading either. Such a check is
+    `ProbeUnavailable` **for that check**, and the driver gives the reason. It is
+    never `false` (the executable did not fail it) and never skipped (a
+    declared signal that nothing observed would otherwise pass). A version
+    whose required checks include an unavailable one is treated as
+    **untested**: the session stays on its version and shows the probe as
+    unavailable for that check, no live upgrade happens on it, and the answer
+    is not cached. A check that fails still names itself
+    first (`probe failed: <check>`), so one unavailable check does not hide
+    a failure of a later one. A `turn_end_report` reading counts only when
+    the turn reached the idle prompt; a hook that fires on a turn that
+    never ended is not a reading.
 - **Recoveries**, which must start some executable, use the current one only
   if it passed the probe, else the recorded one. If the current one failed
   and the recorded one was removed (§ When an old version may be
@@ -1340,9 +1367,17 @@ from, to }`. From this frame on, viewers draw the placeholder
    **adopt** (not provision again), the PTY size, the account selection, and
    the resume argv. The resume argv is the agent's resume command plus the
    launch's agent flags with **initial-prompt arguments removed** (a
-   positional prompt or `-p`), so nothing is submitted twice, and with the
-   identity flags Agent Harbor injected at launch removed (Claude Code's
-   `--session-id`), which would conflict with the resume command.
+   positional prompt or `-p`), so nothing is submitted twice. The runner's
+   command is usually an inner `ah <agent>` launch, which injects the
+   agent's identity flag itself (Claude Code's `--session-id`, pinned for the
+   proxy's session correlation), so the runner's argv never holds it. The
+   resume therefore passes the agent's own resume option to that launch
+   (`ah claude … -- --resume <id>`), and a launch that resumes the
+   conversation it pins adds neither `--session-id` nor `--fork-session`:
+   Claude Code continues the session under its own id, and the launch's
+   monitor bootstrap names that id. _Amendment (LU-M6 slice 2): the original
+   text had the runner remove the identity flag from its own argv, which does
+   not hold for the inner-launch shape._
 5. **Hand over the files.** The old runner flushes and closes the `.ahr`,
    writes its manifest's final state, and releases the session socket by
    closing its listener without unlinking the path (the

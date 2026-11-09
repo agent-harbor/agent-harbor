@@ -1035,8 +1035,17 @@ agy's signed-in session in the viewer (Host-Home Launch Composition HL19).
 run in, and the cell-diff renderers (Claude Code's fullscreen renderer
 writes only the cells that changed since its last frame) leave any cell the
 model places differently on the viewer's screen until that cell changes.
-Where the recorder's vt100 parser behaves differently from xterm and tmux,
-TerminalState corrects it:
+The recorder's vt100 parser (the `agent-harbor` branch of the
+blocksense-network/vt100-rust fork) follows xterm and tmux here, rather than
+upstream vt100, so TerminalState feeds it the program's bytes unchanged,
+and every other user of the fork follows them too. That includes each model
+that repaints a user's terminal: the headless mirror's model of the pane
+(its redraw at an alternate-screen leave), the terminal model a screen
+follower is painted from (`ScreenModel`: the session socket's and the REST
+server's) and the `ah session attach` viewer's model. None of them rewrites
+the bytes of the cases below before the parser or changes the cells' widths
+after it (the headless mirror strips only DEC private modes, its
+alternate-screen switches among them, before its model):
 
 - **A vertical move ends a pending wrap.** After a character in the last
   column, the cursor waits there for the next one. A cursor up or down
@@ -1046,18 +1055,78 @@ TerminalState corrects it:
   (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>, `CUU`, `CUD`).
 - **A character with VS16 is two columns wide.** VARIATION SELECTOR-16
   (U+FE0F) asks for an emoji presentation, and a character with it takes the
-  width the viewer lays out the line with (`unicode-width`): two columns for
-  an emoji base such as `⚠️`, `✔️` or `©️`, one for a character with no emoji
-  presentation. tmux and Claude Code also count the emoji bases two columns
-  wide. TerminalState gives the character its second column by printing a
-  blank there, with the character's attributes and over whatever the cell
-  held, and the viewer draws the character with its selector over both.
-  When the program later writes over that second column, the viewer blanks
-  the character, as tmux does with any wide character whose second column
-  is written over. A character in the last column has no second column: it
-  stays one column wide, drawn without its selector, and, as in tmux, the
-  cursor stays on it instead of waiting to wrap, so the next character is
-  printed over it.
+  width the viewer lays out the line with (`unicode-width`): two columns
+  when Unicode defines the pair as an emoji presentation sequence
+  (<https://www.unicode.org/Public/UCD/latest/ucd/emoji/emoji-variation-sequences.txt>),
+  as for `⚠️`, `✔️`, `©️`, `#️` or `™️`, and one column otherwise, as for
+  `a` U+FE0F. tmux and Claude Code also count `⚠️`, `✔️` and `©️` two
+  columns wide. tmux 3.6 makes `a` U+FE0F two columns wide too; the parser
+  deliberately keeps it one column, because the viewer draws the line with
+  ratatui, which measures it with `unicode-width` as one column, so a wide
+  cell there would put the rest of the viewer's line one column left of
+  where the agent drew it. When the selector makes the character two columns wide, the parser
+  makes its cell a real wide cell, as for any other wide character: the
+  next cell becomes its wide continuation, over whatever it held (the other
+  half of a wide character that started there is cleared), and the cursor
+  moves past it. Text taken from the screen has the character once, with no
+  blank after it, and the viewer draws it with its selector over both
+  columns. When the program later writes over the second column, the
+  parser clears the character, as it does any wide character whose second
+  column is written over and as tmux does, and the viewer draws a blank for
+  it. A character in the last column has no second column: it stays one
+  column wide, drawn without its selector, and, as in tmux, the cursor
+  stays on it instead of waiting to wrap, so the next character is printed
+  over it. A selector that reaches it from the first column of the row
+  below, after that row wrapped, leaves the cursor where it is.
+- **An emoji cluster is one cell.** An emoji ZWJ sequence (`❤️‍🔥`,
+  `👨‍👩‍👧`, `🏳️‍🌈`), an emoji with a skin-tone modifier (`👍🏽`) and a flag
+  (two regional indicators, `🇧🇬`) are each one extended grapheme cluster
+  (<https://www.unicode.org/reports/tr29/#Grapheme_Cluster_Boundaries>), and
+  `unicode-width` measures each as a whole, two columns wide, as tmux 3.6a
+  lays it out. Their later characters are not zero-width, but when one joins
+  the cluster in the cell before the cursor on the cursor's row (the
+  character after a ZWJ, an emoji modifier or a regional indicator), the
+  parser appends it to that cell instead of giving it a cell of its own. It
+  joins only when UAX #29 makes the result one grapheme that
+  `unicode-width` measures at most two columns wide; that holds for a ZWJ
+  between letters of other scripts too (a Devanagari conjunct with a ZWJ
+  becomes one cell, two columns wide, as ratatui lays it out). A character
+  that reaches column 0 of a row below a wrapped one is printed there, as in
+  tmux, and does not join the last cell of the row above. A cell the
+  cluster makes two columns wide becomes a wide cell as a character with
+  VS16 does, in the last column included. The viewer draws a wide cell
+  holding more than one character whole, without a ZWJ it ends with, which
+  ratatui lays out as one grapheme two columns wide; in the agent's last
+  column, or when `unicode-width` does not measure the contents two columns
+  wide, it draws the first character only.
+  Where tmux 3.6a differs from `unicode-width` and UAX #29, the parser keeps
+  to them, for the reason given for `a` U+FE0F: characters that UAX #29
+  does not join keep their cells (`a` ZWJ `b`, as in tmux; tmux joins `デ`
+  ZWJ `デ`, two columns there and four here), and so do the characters of a
+  cluster `unicode-width` measures wider than two columns, which ratatui
+  lays out that wide too (`❤` ZWJ `🔥` without VS16 is three columns, one in
+  tmux; a third regional indicator is a lone one, one more column, none in
+  tmux). A combining mark before VS16 (`⚠` U+0301 U+FE0F) leaves the
+  character one column wide, as `unicode-width` counts it; tmux makes it
+  two. A cell holds at most 21 bytes of UTF-8, so a longer cluster (a family
+  of four, 25 bytes) is split into two wide cells, four columns (two in
+  tmux), and the ZWJ between them, which the first cell has no room for, is
+  dropped. The join depends only on where the cursor is, as in tmux, so two
+  cells that would join but were written apart (the cursor moved between
+  them, or they sit on either side of a wrapped row's end) are joined when
+  the parser's formatted contents are replayed; that replay does not
+  reproduce such a screen exactly
+  (`issues/2026-11-09-a-replayed-screen-joins-emoji-cells-the-program-wrote-apart.org`).
+- **IND and NEL move down a row.** IND (`ESC D`) moves the cursor down one
+  row in its column and scrolls the scroll region at its bottom margin, as
+  LF does; NEL (`ESC E`) is a carriage return and an IND
+  (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>, `IND`,
+  `NEL`). After a character in the last column, IND keeps the cursor
+  waiting to wrap, as LF, `VPA` and RI do, so the next character wraps onto
+  the row below the one IND moved to; NEL's carriage return ends the wait.
+  tmux 3.6a does the same. `VPR` (`CSI Ps e`) and `HPR` (`CSI Ps a`) are
+  left ignored: xterm defines them, but tmux 3.6a ignores both, and the
+  parser follows tmux there.
 
 **Alternate screen in the headless mirror.** With `--no-viewer` the
 recorder mirrors the agent's output to its own terminal (normally a tmux

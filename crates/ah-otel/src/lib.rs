@@ -16,6 +16,10 @@
 //! - [`pipeline`]: the non-blocking OTLP/HTTP and OTLP/gRPC exporter with a
 //!   bounded drop-oldest queue and the `ah.otel.exporter.dropped_items`
 //!   counter;
+//! - [`metrics`]: OTLP metric instruments (counters, gauges, histograms)
+//!   aggregated cumulatively and exported by the same pipeline;
+//! - [`semconv`]: semantic-convention helpers shared by the exporting
+//!   components (`gen_ai.system` from a provider host);
 //! - [`TelemetryEmitter`]: the only way into the queue, scrubbing first.
 //!
 //! This crate deliberately carries no OpenTelemetry SDK: Agent Harbor's
@@ -23,7 +27,9 @@
 //! the scrubber sit in front of it and the drop counter carry reasons.
 
 pub mod emitter;
+pub mod metrics;
 pub mod pipeline;
+pub mod semconv;
 pub mod shield;
 pub mod span;
 #[cfg(feature = "test-support")]
@@ -31,6 +37,7 @@ pub mod test_support;
 pub mod trace_context;
 
 pub use emitter::TelemetryEmitter;
+pub use metrics::{Instrument, InstrumentKind, RecordOutcome, ValueType};
 pub use pipeline::{
     DropReason, ExportPipeline, ExporterSettings, PipelineStats, SettingsError, Signal,
 };

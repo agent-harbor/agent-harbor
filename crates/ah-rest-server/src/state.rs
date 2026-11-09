@@ -3161,6 +3161,14 @@ pub struct AppState {
     /// pick up the change on its next poll.
     pub scheduled_tasks_wakeup_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 
+    /// Scheduled Tasks: the clock the scheduled-task REST handlers and the
+    /// background Runner read "now" from, so `next_fire_at` written by a
+    /// `POST`, `PATCH` or `resume` and the Runner's due query agree.
+    /// [`ah_scheduled_tasks_runtime::SystemClock`] in production; a test
+    /// replaces it before [`crate::server::Server::with_state`] spawns the
+    /// Runner to drive both from an injected clock.
+    pub scheduled_tasks_clock: std::sync::Arc<dyn ah_scheduled_tasks_runtime::Clock>,
+
     /// Scheduled Tasks subsystem (Phase S.4): shutdown channel into
     /// the background [`ah_scheduled_tasks_runtime::Runner`].  When
     /// the server's [`crate::server::Server::shutdown`] method is

@@ -117,7 +117,7 @@ the operator's primary workspace, with no AMPA adapters involved.
 │                                                                       │
 │  Describes schedule in natural language.                              │
 │  Calls manager.scheduled_task.create / pause / trigger / show_runs.   │
-│  Or uses ah task --schedule on the CLI.                               │
+│  Or uses ah task create --schedule on the CLI.                        │
 └────────────────────────────┬────────────────────────────────────────┘
                              │
                              │   REST: /api/v1/scheduled-tasks
@@ -874,17 +874,17 @@ deleting old `scheduled_task_runs` rows. Run rows still in flight
 
 ## CLI surface
 
-`ah task --schedule <SPEC>` upgrades the regular `ah task create`
+`ah task create --schedule <SPEC>` upgrades the regular `ah task create`
 flow into a scheduled-task creation. See
 [CLI § Scheduled Tasks](CLI.md#scheduled-tasks) for the full surface.
 
 In summary:
 
 ```text
-ah task --schedule "0 * * * *" --schedule-timezone "UTC" --prompt "..."
-ah task --schedule "@daily" --schedule-timezone "Europe/Berlin" --prompt "..."
-ah task --schedule "every:7200" --schedule-jitter 60 --prompt "..."
-ah task --schedule "rrule:FREQ=WEEKLY;BYDAY=MO" --prompt "..."
+ah task create --schedule "0 * * * *" --schedule-timezone "UTC" --prompt "..."
+ah task create --schedule "@daily" --schedule-timezone "Europe/Berlin" --prompt "..."
+ah task create --schedule "every:7200" --schedule-jitter 60 --prompt "..."
+ah task create --schedule "rrule:FREQ=WEEKLY;BYDAY=MO" --prompt "..."
 ah scheduled-task list [--include-disabled] [--paused <true|false>]
 ah scheduled-task show <ID>
 ah scheduled-task pause <ID>
@@ -1109,7 +1109,7 @@ Berlin")` returns the cron `0 9 * * 1-5` with
 
 ### CLI integration
 
-23. `ah task --schedule "0 * * * *" --prompt "..."` creates a
+23. `ah task create --schedule "0 * * * *" --prompt "..."` creates a
     `ScheduledTask` (not a one-off `Task`); subsequent
     `ah scheduled-task list` shows it.
 24. `ah scheduled-task runs <id>` returns the persistent run history
@@ -1126,7 +1126,7 @@ Berlin")` returns the cron `0 9 * * 1-5` with
 
 ## Cross-references
 
-- [CLI](CLI.md) — `ah task --schedule`, `ah scheduled-task`
+- [CLI](CLI.md) — `ah task create --schedule`, `ah scheduled-task`
 - [REST Service / API](REST-Service/API.md) — task-creation endpoint
 - [Delegated-Agent-Layer](Delegated-Agent-Layer.md) — when a
   scheduled run targets a delegated agent

@@ -360,6 +360,32 @@ mod tests {
         );
     }
 
+    /// The shared assignment detector feeds history masking, traffic
+    /// redaction and agent activity, so a key that merely *contains* a
+    /// secret word after a qualifier is not an assignment to it: a token
+    /// budget, a pagination cursor, a boolean flag or a code expression must
+    /// survive verbatim. (The recorder's telemetry shield adds its own,
+    /// narrower match for `GITHUB_TOKEN=…`-shaped environment assignments;
+    /// see `ah_recorder::telemetry::recorder_telemetry_shield`.)
+    #[test]
+    fn qualified_names_that_are_not_secret_assignments_stay_unmasked() {
+        for text in [
+            "max_token: 4096",
+            "next_token=abcd1234",
+            "has_secret: true",
+            "is_password=false",
+            "use_api_key: false",
+            "let page_token = resp.next();",
+        ] {
+            let spans = find_assigned_secret_spans(text);
+            assert!(
+                spans.is_empty(),
+                "{text:?} masked as {:?}",
+                detected(text, &spans)
+            );
+        }
+    }
+
     #[test]
     fn hyphenated_phrases_are_not_masked_but_opaque_tokens_are() {
         let phrase = "SDS5-SENTINEL-the-archive-key-is-ochre-heron-42";

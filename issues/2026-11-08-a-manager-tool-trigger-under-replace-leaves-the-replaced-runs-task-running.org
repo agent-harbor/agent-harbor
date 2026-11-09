@@ -1,0 +1,59 @@
+#+TITLE: A manager-tool trigger under Replace leaves the replaced run's task running
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-08
+  :observed_in: agent-harbor @ 5dcf2949f2e with the EP5 part A scheduler fix (enabled-practices branch)
+  :area: crates/ah-scheduled-tasks-tools/src/lib.rs (ScheduledTaskTools::trigger)
+  :END:
+
+* Observed
+
+  =ScheduledTaskTools::trigger= (the =manager.scheduled_task.trigger= tool)
+  handles =ConcurrencyPolicy::Replace= by flipping every in-flight run to
+  =Replaced= (=mark_run_replaced=) and nothing else. Since EP5 part A a
+  =task= fire's run stays =Running= while its downstream task runs, so the
+  replaced run's task is still running when the tool returns, and once the
+  row is =Replaced= nothing cancels it: the Runner follows only =Running=
+  runs (=track_running_runs=), and the timeout watcher only in-flight ones.
+
+  The two other =Replace= paths cancel the task: the Runner's scheduled fire
+  (=Runner::replace_in_flight_runs= calls =FireDispatcher::cancel=) and the
+  REST trigger (=trigger_scheduled_task= calls =try_cancel_workspace_task=).
+  =ScheduledTaskTools= holds only a pool and a tenant, with no dispatcher or
+  task-cancel route, so it cannot do the same.
+
+  Latent today: =manager_shim::register_all= has no caller outside tests, so
+  no shipped binary exposes the tool.
+
+* Expected
+
+  =specs/Scheduled-Tasks.md= § Lifecycle controls: =trigger= is "Subject to
+  the same =concurrency_policy=", and under =Replace= the replaced runs'
+  downstream tasks "are cancelled through the task-cancel route"; § Run
+  history: while a =task= fire's run runs, =Replace= cancels its task.
+  § Verification points → Concurrency policy, point 14.
+
+* Evidence
+
+  Read from source: the =ConcurrencyPolicy::Replace= arm of
+  =ScheduledTaskTools::trigger= discards each run's =target_task_id=
+  (=for (old_run_id, _target_task_id) in &in_flight=).
+  =grep -rn register_all --include=*.rs crates= finds only the definition and
+  tests.
+
+* Suggested direction
+
+  Give =ScheduledTaskTools= a cancel hook (a =FireDispatcher= or a narrower
+  "cancel task" trait the server supplies when it registers the tools), or
+  have the tool insert the trigger's =Pending= run and leave =Replace= to the
+  Runner, which already cancels. Regression test: a manager-tool trigger on a
+  =Replace= task whose previous run's task is running cancels that task.
+  Fix it before the tools are registered in a server.
+
+* Related
+
+  =milestones/2026-10-06-Enabled-Practices.milestones.org= EP5 (the
+  scheduler-defects deliverable fixed the other two =Replace= paths).
+  [[file:2026-11-08-the-manager-scheduled-task-tools-accept-schedules-the-rest-surface-refuses.org]].

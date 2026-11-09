@@ -125,6 +125,42 @@ class RustfmtHookTests(unittest.TestCase):
             # rather than the reverse.
             self.assertEqual(command[-1], str(source.resolve()), self.context())
 
+    def test_one_unformattable_file_does_not_hide_the_rest(self) -> None:
+        """A failure is reported, and every later file is still formatted.
+
+        The loop used to return on the first non-zero rustfmt, so a single
+        unparsable file silently left every file selected after it
+        unformatted -- and the commit that followed, once the bad file was
+        fixed, was rejected by the same hook for the files it had skipped.
+        """
+        rustfmt = shutil.which("rustfmt")
+        self.assertIsNotNone(rustfmt, "rustfmt is required by the formatting hook")
+
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary)
+            (workspace / "Cargo.toml").write_text(
+                '[package]\nname = "batch-probe"\nversion = "0.0.0"\nedition = "2021"\n',
+                encoding="utf-8",
+            )
+            (workspace / "rustfmt.toml").write_text("max_width = 100\n", encoding="utf-8")
+            source_dir = workspace / "src"
+            source_dir.mkdir()
+            broken = source_dir / "broken.rs"
+            later = source_dir / "later.rs"
+            broken.write_text("pub fn broken( {\n", encoding="utf-8")
+            later.write_text("pub fn later( ){ }\n", encoding="utf-8")
+
+            result = run_rustfmt.main(
+                ["src/broken.rs", "src/later.rs"], workspace_root=workspace, rustfmt=rustfmt
+            )
+            self.record(f"result={result}")
+            self.record(f"later={later.read_text(encoding='utf-8')!r}")
+
+            self.assertNotEqual(result, 0, self.context())
+            self.assertEqual(
+                later.read_text(encoding="utf-8"), "pub fn later() {}\n", self.context()
+            )
+
     def test_hook_configuration_uses_the_isolated_wrapper(self) -> None:
         config = (ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
         self.record("loaded .pre-commit-config.yaml")

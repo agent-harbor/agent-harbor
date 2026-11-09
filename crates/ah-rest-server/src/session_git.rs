@@ -2470,8 +2470,14 @@ mod tests {
                 break;
             }
         }
+        // A backstop, not a budget. What this case proves is an ordering: the
+        // helper still holds the lock for the whole of `record_end`, because the
+        // release byte below is only written afterwards. If settlement really did
+        // wait on the agent's lock it would never return and this would trip; how
+        // long it takes otherwise is the host's business, not the lock's, and a
+        // 2s budget here failed on a contended runner while the property held.
         let result = tokio::time::timeout(
-            std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(120),
             record_end(&f.store, f.directory.path(), &f.session),
         )
         .await;

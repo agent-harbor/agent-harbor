@@ -1,4 +1,4 @@
-# UX-hunt queue: hand-off (2026-11-08)
+# UX-hunt queue: hand-off (2026-11-08, updated 2026-11-09)
 
 State of the UX-hunt queue when its session stopped at its context limit,
 for the session that picks it up. Each item is an open issue under
@@ -81,69 +81,67 @@ resume it with the result.
 ## Open issues from this queue
 
 - `issues/2026-11-06-the-live-viewer-shows-scattered-letters-and-shifted-wrapped-lines-after-claude-repaints-a-long-scrollback-pane.org`
-  (g37). The recorder's emulator part landed as 3bac70d89e. The cause of
-  the scattered letters is still unknown.
-  - It needs the pane bytes and the sender of the SIGTERM seen in
-    recording 003.
-  - That recording is another user's content: keep it out of the repo,
-    and use synthetic bytes in tests.
-- `issues/2026-11-07-the-recorders-terminal-emulator-still-differs-from-tmux-on-ind-emoji-clusters-and-the-headless-parsers.org`
-  (g37 follow-ups). These need decisions: a vt100 fork; non-emoji VS16;
-  IND; grapheme clusters; the headless parsers; the extra blank in text
-  output.
+  (g37). Two parts have landed: the emulator part (3bac70d89e) and the
+  redraw on every resize (7ed68b465). Keep it open: the fix fits the
+  symptom, but it is not confirmed as the cause of the fleet incident.
+  Recording 003 is another user's content; keep its bytes out of the repo.
+- `issues/2026-11-09-snapshot-indicator-tests-for-codex-tui-cursor-tui-and-goose-record-no-snapshots-on-unchanged-code.org`.
+- `issues/2026-11-09-a-replayed-screen-joins-emoji-cells-the-program-wrote-apart.org`
+  (a limit of the fork's cluster join, 449605d).
+- `issues/2026-11-09-the-session-viewer-widens-a-vs16-character-that-dch-moved-out-of-the-last-column.org`.
+- `issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`.
+- `issues/2026-11-09-the-plugin-compositor-draws-only-the-first-character-of-a-cell.org`
+  (no spec governs plugin frames yet).
 - `issues/2026-11-08-llm-api-proxy-commands-other-than-the-terminal-sharing-launch-log-to-their-own-stdout.org`.
   The ANSI codes in file logs stay as they are, by decision.
 - `issues/2026-11-08-on-macos-the-capture-wrapper-does-not-pass-stop-signals-on-to-the-agent.org`.
 - `issues/2026-10-21-on-macos-a-stop-signal-to-ah-agent-start-does-not-reach-the-agent.org`.
   Now narrowed to `ah agent start`.
 
-## Questions still waiting on the manager
+## The g37 follow-ups (decided 2026-11-09, all landed)
 
-A to F were decided on 2026-11-09 and landed (above). Waiting: the six g37
-follow-up decisions (the vt100 fork, non-emoji VS16, IND, grapheme
-clusters, the headless parsers, the extra blank), sent with one line each.
-The recommendation is to move the corrections into the vt100 fork (1),
-which makes 3, 5 and 6 cheap; keep VS16 at one column (2); and do grapheme
-clustering in the fork after 1 (4).
+Each landing went: issue, failing test, fix, separate reviewer, push. The
+vt100 fork is blocksense-network/vt100-rust, branch `agent-harbor`, and is
+pushed directly; it has no CI. To change it: commit in a clone, push, then
+`cargo update -p vt100 --precise <rev>` in agent-harbor, **and** update
+the vt100 entry of the cargo `outputHashes` in `nix/packages.nix` and its
+copy in `tests/cargo_registry_contract.py`. Landings 1, 3 and 4 missed
+that, and every Nix build of the CLI failed with a hash mismatch until
+48a07b0ca fixed it. While testing, use
+a temporary `[patch]` pointing at the clone, inside a script that restores
+the tree. The spec for all of this is `specs/ah-agent-record.md` §7.2,
+"Where the parser follows xterm".
 
-## In progress
+1. Corrections moved into the fork; VS16 makes a real wide cell. Fork
+   b6f1208, agent-harbor 7255edc55.
+2. A non-emoji VS16 keeps one column; the spec records the difference
+   from tmux. a8fa94b2b.
+3. IND and NEL. VPR and HPR stay ignored, as tmux does. Fork 3c3986d,
+   agent-harbor 963f6fe2e.
+4. Emoji ZWJ, modifier and flag clusters in one cell. Fork 449605d (it
+   adds `unicode-segmentation`, pinned at 1.12.0 for the fork's MSRV),
+   agent-harbor 8dfc372d3.
+5. The headless mirror, the follower snapshot and the attach repaint are
+   tested against tmux. cadb09e81.
+6. The viewer's dead narrow-VS16 heuristic is removed. ba4547a9a.
 
-g37: a synthetic mechanism was found. A pane bounced back to the same size
-(tmux 3.6a drops alternate-screen rows on a height bounce) is never cleared,
-because `record.rs` handles `Event::Resize` only with `autoresize()`. The fix
-(clear and redraw on every resize) and its test were being implemented when
-this note was written; see `git log` for the landing and the g37 issue for
-the evidence that would confirm it was the fleet incident's cause. Recording
-003's bytes stay out of the repo.
+The umbrella issue (2026-11-07) is closed. The dashboard has no
+same-size-resize bug: its full-area RGB background repaints every cell
+(recorded in the g37 issue).
 
-## State when ux-hunt2 stopped (2026-11-09 ~04:50, context limit)
+## Notes for the next session
 
-- Local commits, not yet pushed: 0a5f89862 (close the F issue) and ea52cc1ec plus
-  this note. They need a rebase onto `agents`, which needs a clean tree.
-- Uncommitted in the tree: the g37 fix, implemented and green but **not yet
-  reviewed**. It touches `crates/ah-tui/src/{terminal,record,agent_session_loop}.rs`,
-  `crates/ah-tui/src/llm_traffic/mod.rs`,
-  `crates/ah-tui/tests/live_recorder_repaint.rs`, `specs/ah-agent-record.md`
-  §6 and the g37 issue.
-  - The new `terminal::redraw_in_full_after_resize` clears and redraws on
-    every `Event::Resize`.
-  - Three synthetic tests (same-size resize on the primary screen and on the
-    alternate screen; a stalled loop) were red on the old handler and are
-    green; fmt and clippy are clean.
-  - The implementer's evidence logs are in the old session's scratchpad
-    (`g37-red-evidence.log`, `g37-final.log`, `g37-base*.log`).
-- Next steps:
-  1. An adversarial reviewer reproduces the red run and commits the fix.
-  2. `git rebase origin/agents`, then `git submodule update --init platform`.
-  3. Push from inside `nix develop`.
-  4. Keep the g37 issue open: the fix fits the symptom, but it is not
-     confirmed as the fleet incident's cause.
-- The `ah-tui` package run had 21 failures. All were there before the change:
-  - most are already filed (the native-question follow-ups; the model-defaults
-    drift; the transparent-capture snapshots);
-  - three snapshot_indicator tests (`codex_tui`, `cursor_tui`, `goose`) fail
-    on unchanged code and have **no issue yet**. File one.
-- `dashboard_loop.rs` probably has the same same-size-resize bug. It is not
-  changed, because it avoids clearing on purpose to prevent flicker. Ask the
-  manager.
-- The six g37 follow-up decisions are still waiting on the manager.
+- Most of the agent-harbor test run's time is spent in ah-cli. Its whole
+  package takes more than 3 hours, mostly on unrelated server tests that
+  each hit a 180 s readiness timeout. Use `-E` filters.
+- For the crates that use vt100, these fail on unchanged code: ah-recorder
+  `every_enumerated_settings_source_is_still_in_the_pinned_claude_code` and
+  `test_enforcement_self_test_reports_veto_live`; in ah-tui, the
+  model-default tests, `native_question_answer_followups` and the
+  snapshot_indicator tests.
+- Commit inside `nix develop` (`AH_GIT_HOOK_IN_DEV_SHELL=1 nix develop -c
+git commit ...`). Outside the dev shell the clippy hook fails with
+  "cargo-clippy is not on PATH". The hook runs clippy for about 5 minutes.
+- Pushes race with other agents on `agents`. On a rejection, rebase (no
+  conflicts so far) and amend the close commit's "fixed by" hash.
+- Next in the queue: the open issues above, in the order listed.

@@ -48,7 +48,7 @@ EXPECTED_GIT_HASHES = {
     "fuser-0.16.0": "sha256-zZplfN9wwBaxrwhrUmDR8RarW7fFpopvMdyv5GCowNY=",
     "sqlx-core-0.8.0": "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM=",
     "tui-textarea-0.7.0": "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=",
-    "vt100-0.16.2": "sha256-BjcSXGw2Xc1QTB1uU9a2IsWdpoQBSjGt2dJLkm4t2ZE=",
+    "vt100-0.16.2": "sha256-SEjOSqBX4CZ8Pvso1dQ+VQLjYuThuV9PKjhb76jumrQ=",
     "winfsp-sys-0.12.1+winfsp-2.1": "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=",
     # c56b25da90 (2026-10-24) vendored a patched `openssl-src` so the package
     # builds again. Reviewed into this inventory rather than exempted from it:
@@ -229,15 +229,27 @@ def validate_source_contract(sources: SourceFiles) -> None:
         and packages.count("outputHashes = gitDepHashes;") == 1,
         "workspace policy must preserve Cargo.lock and all git output hashes",
     )
-    git_hash_block = re.search(
-        r"gitDepHashes = \{(?P<body>.*?)\n\s*\};\n\n\s*# Keep all workspace",
+    # The hashes live in `gitDeps`, each one beside the revision it was
+    # computed for, and `gitDepHashes` projects them out after checking those
+    # revisions against Cargo.lock (nix/packages.nix). This parse requires the
+    # annotated form: a bare name-to-hash map is exactly what let a Cargo.lock
+    # bump leave a stale hash behind, which a fixed-output path already in a
+    # cache then hid behind a green build on the wrong source.
+    git_dep_block = re.search(
+        r"gitDeps = \{(?P<body>.*?)\n      \};\n",
         packages,
         re.DOTALL,
     )
-    require(git_hash_block is not None, "git dependency hash block is missing")
-    parsed_hashes = dict(
-        re.findall(r'"([^"]+)"\s*=\s*"([^"]+)";', git_hash_block.group("body"))
+    require(git_dep_block is not None, "git dependency block is missing")
+    parsed_deps = re.findall(
+        r'"([^"]+)" = \{\s*rev = "([0-9a-f]{40})";\s*hash = "([^"]+)";\s*\};',
+        git_dep_block.group("body"),
     )
+    require(
+        len(parsed_deps) == len(EXPECTED_GIT_HASHES),
+        "every git dependency must declare a revision beside its output hash",
+    )
+    parsed_hashes = {name: output_hash for name, _rev, output_hash in parsed_deps}
     require(
         parsed_hashes == EXPECTED_GIT_HASHES,
         "the exact eight workspace git output hashes changed",
@@ -397,9 +409,8 @@ def require_source_mutations_rejected(sources: SourceFiles) -> int:
                         **sources.__dict__,
                         "packages": replace_once(
                             sources.packages,
-                            f'"sqlx-core-0.8.0" = '
-                            f'"{EXPECTED_GIT_HASHES["sqlx-core-0.8.0"]}";',
-                            f'"sqlx-core-0.8.0" = "{old_hash}";',
+                            f'hash = "{EXPECTED_GIT_HASHES["sqlx-core-0.8.0"]}";',
+                            f'hash = "{old_hash}";',
                             f"superseded SQLx Nix hash {old_hash}",
                         ),
                     }

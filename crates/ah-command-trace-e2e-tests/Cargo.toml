@@ -60,6 +60,12 @@ path = "src/bin/elf_recording_stub.rs"
 name = "connect_probe"
 path = "src/bin/connect_probe.rs"
 
+# The command-trace shim files loaded into a launched child
+# (`tests/launcher_reuses_loaded_shim.rs`).
+[[bin]]
+name = "loaded_shims"
+path = "src/bin/loaded_shims.rs"
+
 [[bin]]
 name = "passthrough_controlled"
 path = "src/bin/passthrough_controlled.rs"
