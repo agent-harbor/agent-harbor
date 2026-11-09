@@ -1028,12 +1028,15 @@ dependencies = [
 name = "ah-analytics"
 version = "0.6.17"
 dependencies = [
+ "ah-analytics",
  "ah-badge-attribution",
  "ah-command-trace-server",
+ "ah-config-types",
  "ah-domain-types",
  "ah-hang-diag",
  "ah-llm-cost",
  "ah-local-db",
+ "ah-otel",
  "ah-rest-api-contract",
  "chrono",
  "llm-api-proxy",
@@ -1042,6 +1045,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -3444,10 +3448,13 @@ dependencies = [
 name = "ah-recorder"
 version = "0.6.17"
 dependencies = [
+ "ah-analytics",
  "ah-command-trace-client",
  "ah-command-trace-proto",
  "ah-command-trace-server",
+ "ah-config-types",
  "ah-core",
+ "ah-credentials",
  "ah-domain-types",
  "ah-ipc",
  "ah-otel",
@@ -4465,6 +4472,7 @@ dependencies = [
  "ah-mux-ah",
  "ah-mux-core",
  "ah-notification-routing",
+ "ah-otel",
  "ah-plugin-protocol",
  "ah-proc-contain",
  "ah-recorder",

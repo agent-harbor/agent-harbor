@@ -222,16 +222,47 @@ pub async fn take_snapshot(req: SnapshotRequest) -> Result<SnapshotResult> {
 
     if let Some(socket) = recorder_socket {
         let client = IpcClient::new(socket);
-        if let Err(err) = client
-            .notify_snapshot(0, label.clone().unwrap_or_else(|| snapshot.id.clone()))
-            .await
-        {
+        let label = label.clone().unwrap_or_else(|| snapshot.id.clone());
+        // The recorder stamps the reclaimable bytes on the command spans this
+        // snapshot closes (`ah.snapshot.reclaimable_bytes`,
+        // `specs/OpenTelemetry-Observability-Export.md`).
+        let sent = client
+            .notify_snapshot_taken(
+                label.clone(),
+                snapshot.id.clone(),
+                reclaimable_bytes(&usage),
+            )
+            .await;
+        let sent = match sent {
+            // A recorder that predates `SnapshotTaken` cannot decode it and
+            // closes the connection unanswered; it still takes the legacy
+            // notification, which it never received.
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::InvalidData
+                ) =>
+            {
+                client.notify_snapshot(0, label).await
+            }
+            other => other,
+        };
+        if let Err(err) = sent {
             // Recorder notification is best-effort; warn and continue.
             warn!(error = %err, "failed to notify recorder about snapshot");
         }
     }
 
     Ok(SnapshotResult { snapshot, usage })
+}
+
+/// The bytes deleting the snapshot would free, as the recorder reports them
+/// (`ah.snapshot.reclaimable_bytes`): the provider's exclusive bytes of a
+/// snapshot that captures content. A metadata-only snapshot reports none,
+/// since a byte count for it would be misleading
+/// (`ah_fs_snapshots::SnapshotUsage::captures_content`).
+fn reclaimable_bytes(usage: &ah_fs_snapshots::SnapshotUsage) -> Option<u64> {
+    usage.used_bytes.filter(|_| usage.captures_content)
 }
 
 /// Explicitly delete a snapshot through the provider's production lifecycle.
@@ -379,6 +410,23 @@ mod tests {
             )
         });
         log_path
+    }
+
+    /// What the recorder is told a snapshot would free: the provider's
+    /// exclusive bytes of a content-capturing snapshot, and nothing for a
+    /// metadata-only one or a provider that cannot tell (never a false 0).
+    #[test]
+    fn reclaimable_bytes_reported_only_for_content_snapshots_with_known_usage() {
+        let usage = |used_bytes, captures_content| ah_fs_snapshots::SnapshotUsage {
+            used_bytes,
+            referenced_bytes: None,
+            captures_content,
+            notes: None,
+        };
+        assert_eq!(reclaimable_bytes(&usage(Some(8192), true)), Some(8192));
+        assert_eq!(reclaimable_bytes(&usage(Some(0), true)), Some(0));
+        assert_eq!(reclaimable_bytes(&usage(None, true)), None);
+        assert_eq!(reclaimable_bytes(&usage(Some(8192), false)), None);
     }
 
     /// Source-state callers must opt in before ignored or untracked files can

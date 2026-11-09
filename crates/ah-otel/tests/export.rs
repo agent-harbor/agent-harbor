@@ -18,8 +18,8 @@ use std::time::Duration;
 use ah_config_types::telemetry::{OtelConfig, OtelProtocol};
 use ah_otel::test_support::{OtlpHttpReceiver, TestLog, span_string_attribute};
 use ah_otel::{
-    ContentPolicy, DropReason, ExportPipeline, ExporterSettings, Signal, SpanKind, SpanRecord,
-    TelemetryEmitter, TelemetryShield,
+    ContentPolicy, DropReason, ExportPipeline, ExporterSettings, Instrument, InstrumentKind,
+    Signal, SpanKind, SpanRecord, TelemetryEmitter, TelemetryShield, ValueType,
 };
 use opentelemetry_proto::tonic::collector::metrics::v1::metrics_service_server::{
     MetricsService, MetricsServiceServer,
@@ -164,6 +164,7 @@ type ReceivedTrace = (ExportTraceServiceRequest, Option<String>);
 #[derive(Default, Clone)]
 struct GrpcCollector {
     traces: Arc<Mutex<Vec<ReceivedTrace>>>,
+    metrics: Arc<Mutex<Vec<ExportMetricsServiceRequest>>>,
 }
 
 #[tonic::async_trait]
@@ -186,10 +187,120 @@ impl TraceService for GrpcCollector {
 impl MetricsService for GrpcCollector {
     async fn export(
         &self,
-        _request: tonic::Request<ExportMetricsServiceRequest>,
+        request: tonic::Request<ExportMetricsServiceRequest>,
     ) -> Result<tonic::Response<ExportMetricsServiceResponse>, tonic::Status> {
+        self.metrics.lock().unwrap().push(request.into_inner());
         Ok(tonic::Response::new(ExportMetricsServiceResponse::default()))
     }
+}
+
+const RECOVERIES: Instrument = Instrument {
+    name: "test.recoveries",
+    description: "recoveries",
+    unit: "{recovery}",
+    kind: InstrumentKind::Counter,
+    value_type: ValueType::Int,
+};
+const UTILIZATION: Instrument = Instrument {
+    name: "test.utilization",
+    description: "utilization",
+    unit: "1",
+    kind: InstrumentKind::Gauge,
+    value_type: ValueType::Double,
+};
+const TOKENS: Instrument = Instrument {
+    name: "test.tokens",
+    description: "tokens",
+    unit: "{token}",
+    kind: InstrumentKind::Histogram {
+        bounds: &[10.0, 100.0],
+    },
+    value_type: ValueType::Double,
+};
+
+fn record_sample_metrics(emitter: &TelemetryEmitter) {
+    let source = |s: &str| vec![ah_otel::Attribute::new("source", s)];
+    emitter.record_metric(&RECOVERIES, 1.0, source("a"));
+    emitter.record_metric(&RECOVERIES, 2.0, source("a"));
+    emitter.record_metric(&RECOVERIES, 1.0, source("b"));
+    emitter.record_metric(&UTILIZATION, 0.5, Vec::new());
+    emitter.record_metric(&TOKENS, 42.0, Vec::new());
+    // Credentials in a metric attribute are scrubbed like span strings, and
+    // content attributes never reach a metric.
+    emitter.record_metric(
+        &RECOVERIES,
+        1.0,
+        vec![
+            ah_otel::Attribute::new("source", "https://bot:hunter2hunter2@git.example/x"),
+            ah_otel::Attribute::new(ah_otel::shield::ATTR_COMMAND_ARGS, "rm -rf /"),
+        ],
+    );
+}
+
+#[tokio::test]
+async fn otlp_http_metrics_export_cumulative_points_and_survive_a_failed_export() {
+    let mut log = TestLog::new("otlp-http-metrics");
+    let receiver = OtlpHttpReceiver::start().await;
+    let settings =
+        ExporterSettings::from_config(&config(receiver.endpoint(), "otlp-http"), env).unwrap();
+    let emitter = emitter(settings);
+
+    record_sample_metrics(&emitter);
+    assert!(emitter.pipeline().flush(Duration::from_secs(10)).await);
+    let points = receiver.latest_points("test.recoveries");
+    log.record("recoveries", &points);
+    let value_of = |points: &[ah_otel::test_support::ReceivedPoint], source: &str| {
+        points
+            .iter()
+            .find(|p| p.attributes.get("source").map(String::as_str) == Some(source))
+            .map(|p| p.value)
+    };
+    assert_eq!(value_of(&points, "a"), Some(3.0));
+    assert_eq!(value_of(&points, "b"), Some(1.0));
+    assert_eq!(
+        value_of(&points, "https://[REDACTED]@git.example/x"),
+        Some(1.0)
+    );
+    assert!(points.iter().all(|p| p.kind == "sum" && p.monotonic && p.unit == "{recovery}"));
+    assert!(
+        points
+            .iter()
+            .all(|p| !p.attributes.contains_key(ah_otel::shield::ATTR_COMMAND_ARGS))
+    );
+    let bodies = receiver.raw_metric_bodies().concat();
+    assert!(!bodies.windows(8).any(|w| w == b"hunter2h"));
+    assert_eq!(receiver.latest_points("test.utilization")[0].value, 0.5);
+    let tokens = &receiver.latest_points("test.tokens")[0];
+    assert_eq!(
+        (tokens.kind, tokens.count, tokens.value),
+        ("histogram", Some(1), 42.0)
+    );
+    // The common span attribute is not stamped on metric points.
+    assert!(points.iter().all(|p| !p.attributes.contains_key("ah.session_id")));
+
+    // A refused export drops (and counts) its points; the series stay
+    // pending, so the next accepted export carries the cumulative total.
+    receiver.fail_with(Some(axum::http::StatusCode::SERVICE_UNAVAILABLE));
+    emitter.record_metric(
+        &RECOVERIES,
+        4.0,
+        vec![ah_otel::Attribute::new("source", "a")],
+    );
+    assert!(emitter.pipeline().flush(Duration::from_secs(10)).await);
+    let stats = emitter.pipeline().stats();
+    log.record("stats after failure", &stats);
+    // One point of the refused instrument export, and the refused export of
+    // the drop counter itself (which that drop changed).
+    assert_eq!(
+        stats.dropped.get(&(Signal::Metrics, DropReason::UpstreamError)),
+        Some(&2)
+    );
+    receiver.fail_with(None);
+    assert!(emitter.pipeline().flush(Duration::from_secs(10)).await);
+    assert_eq!(
+        value_of(&receiver.latest_points("test.recoveries"), "a"),
+        Some(7.0)
+    );
 }
 
 #[tokio::test]
@@ -220,4 +331,21 @@ async fn otlp_grpc_export_round_trip() {
     assert_eq!(traces[0].1.as_deref(), Some("collector-secret-key"));
     let span = &traces[0].0.resource_spans[0].scope_spans[0].spans[0];
     assert_eq!(span.name, "grpc-span");
+
+    // Metrics take the same transport.
+    record_sample_metrics(&emitter);
+    assert!(emitter.pipeline().flush(Duration::from_secs(10)).await);
+    let metrics = collector.metrics.lock().unwrap().clone();
+    log.record("metrics", &metrics);
+    let names: Vec<_> = metrics
+        .iter()
+        .flat_map(|r| &r.resource_metrics)
+        .flat_map(|r| &r.scope_metrics)
+        .flat_map(|s| &s.metrics)
+        .map(|m| m.name.as_str())
+        .collect();
+    for name in ["test.recoveries", "test.utilization", "test.tokens"] {
+        assert!(names.contains(&name), "{name} missing from {names:?}");
+    }
+    assert!(emitter.pipeline().stats().exported_metric_points >= 5);
 }

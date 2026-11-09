@@ -244,6 +244,54 @@ impl SnapshotEventAssociation {
     }
 }
 
+/// The CoW snapshots that bracket one traced command: the session's latest
+/// snapshot when the command started (`pre`) and the first snapshot taken
+/// after it ended (`post`), with the post snapshot's reclaimable bytes when
+/// its producer reported them (OpenTelemetry export, milestone M3).
+///
+/// Spec: `specs/OpenTelemetry-Observability-Export.md` § "Session, Campaign,
+/// Command, and Snapshot Spans". The association is made by the event fusion
+/// buffer, which sees every snapshot the recorder registers
+/// ([`crate::event_fusion::EventFusionBuffer`]); this type only carries it
+/// onto the `ah.command_exec` span.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandSnapshotAssociation {
+    /// The snapshot the command's filesystem started from (see
+    /// [`Self::apply_to_span`] for how a snapshot is named).
+    pub pre_id: Option<String>,
+    /// The snapshot that captured the command's effects.
+    pub post_id: Option<String>,
+    /// Bytes deleting the post snapshot would free
+    /// (`SnapshotUsage::used_bytes` of a provider that can attribute them).
+    pub reclaimable_bytes: Option<u64>,
+}
+
+/// `ah.command_exec` attribute: the pre-command snapshot id.
+pub const ATTR_SNAPSHOT_PRE_ID: &str = "ah.snapshot.pre_id";
+/// `ah.command_exec` attribute: the post-command snapshot id.
+pub const ATTR_SNAPSHOT_POST_ID: &str = "ah.snapshot.post_id";
+/// `ah.command_exec` attribute: reclaimable bytes of the post snapshot.
+pub const ATTR_SNAPSHOT_RECLAIMABLE_BYTES: &str = "ah.snapshot.reclaimable_bytes";
+
+impl CommandSnapshotAssociation {
+    /// Stamp the known snapshot attributes on `span`; an unknown one is
+    /// omitted, never reported as empty or zero. A snapshot the recorder
+    /// numbered is named by its `RecSnapshot::snapshot_id` in decimal; one it
+    /// records as pending (id 0, a snapshot-service snapshot) by the
+    /// provider's snapshot id the service reported with it.
+    pub fn apply_to_span(&self, span: &mut ah_otel::SpanRecord) {
+        if let Some(pre) = &self.pre_id {
+            span.set_attribute(ATTR_SNAPSHOT_PRE_ID, pre.as_str());
+        }
+        if let Some(post) = &self.post_id {
+            span.set_attribute(ATTR_SNAPSHOT_POST_ID, post.as_str());
+        }
+        if let Some(bytes) = self.reclaimable_bytes {
+            span.set_attribute(ATTR_SNAPSHOT_RECLAIMABLE_BYTES, bytes);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -502,38 +502,13 @@ pub fn miss_reason_attribute(reason: &MissReason) -> &'static str {
 /// the spec's attribute table (`anthropic`, `openai`, `gemini`, `xai`,
 /// `github_copilot`, `cursor`, `openrouter`).
 pub fn gen_ai_system(dialect: UsageDialect, provider_host: Option<&str>) -> Option<&'static str> {
-    let host = provider_host.map(|host| {
-        host.split(':')
-            .next()
-            .unwrap_or(host)
-            .trim_end_matches('.')
-            .to_ascii_lowercase()
-    });
-    let host_is = |domain: &str| {
-        host.as_deref()
-            .is_some_and(|host| host == domain || host.ends_with(&format!(".{domain}")))
-    };
-    if host_is("anthropic.com") {
-        Some("anthropic")
-    } else if host_is("openai.com") || host_is("chatgpt.com") {
-        Some("openai")
-    } else if host_is("googleapis.com") {
-        Some("gemini")
-    } else if host_is("x.ai") {
-        Some("xai")
-    } else if host_is("githubcopilot.com") {
-        Some("github_copilot")
-    } else if host_is("cursor.sh") || host_is("cursor.com") {
-        Some("cursor")
-    } else if host_is("openrouter.ai") {
-        Some("openrouter")
-    } else {
-        match dialect.provider()? {
-            "google" => Some("gemini"),
-            provider @ ("anthropic" | "openai") => Some(provider),
-            _ => None,
-        }
-    }
+    // The host and dialect mappings are shared with the analytics bridge's
+    // `gen_ai.*` metrics (`ah_otel::semconv`), so both name a provider alike.
+    provider_host.and_then(ah_otel::semconv::gen_ai_system_for_host).or_else(|| {
+        dialect
+            .provider()
+            .and_then(ah_otel::semconv::gen_ai_system_for_billing_provider)
+    })
 }
 
 /// Response identity read from a provider body: `gen_ai.response.id`,

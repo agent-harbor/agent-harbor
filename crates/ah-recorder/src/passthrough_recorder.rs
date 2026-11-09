@@ -390,6 +390,15 @@ pub struct PassthroughRecorderConfig {
     /// performed and recordings stay byte-identical. See
     /// `specs/Click-To-Open-File.md`.
     pub link_resolver_root: Option<PathBuf>,
+
+    /// The session's OpenTelemetry span bridge
+    /// (`specs/OpenTelemetry-Observability-Export.md`), attached to the
+    /// recording session so the snapshots it registers bracket the traced
+    /// commands, and shown every session-info record
+    /// ([`PassthroughRecorder::write_session_info_record`]). The caller feeds
+    /// it the rest (its typed session events and command trace) and finishes
+    /// it. `None` records without one.
+    pub telemetry: Option<crate::telemetry::RecorderTelemetry>,
 }
 
 /// Sendable handle used to stop a running [`PassthroughRecorder`].
@@ -443,6 +452,7 @@ impl Default for PassthroughRecorderConfig {
             trace_shim_path: None,
             spawn_identity: SpawnIdentity::InheritCallerToken,
             link_resolver_root: None,
+            telemetry: None,
         }
     }
 }
@@ -1606,6 +1616,10 @@ pub struct PassthroughRecorder {
     snapshot_rx: Option<mpsc::UnboundedReceiver<RecorderSnapshotMoment>>,
     running: Arc<AtomicBool>,
     shutdown_notify: Arc<Notify>,
+    /// The pid of the command this recorder spawned (Unix PTY backend);
+    /// `None` for an external PTY, a remote command or the Windows piped
+    /// backend.
+    child_pid: Option<u32>,
 }
 
 impl PassthroughRecorder {
@@ -1693,11 +1707,20 @@ impl PassthroughRecorder {
         // (the child's own output is captured verbatim, including any ANSI
         // sequences the child emits).
         #[cfg(not(windows))]
-        let (pty_writer, recorder_handle, child_killer, rx, residual_process_group, pty_control) =
-            Self::spawn_pty_backend(&config)?;
+        let (
+            pty_writer,
+            recorder_handle,
+            child_killer,
+            rx,
+            residual_process_group,
+            pty_control,
+            child_pid,
+        ) = Self::spawn_pty_backend(&config)?;
         #[cfg(windows)]
         let (pty_writer, recorder_handle, child_killer, rx, reader_threads) =
             Self::spawn_piped_backend(&config)?;
+        #[cfg(windows)]
+        let child_pid: Option<u32> = None;
 
         // Create recording session
         let mut recording_session = RecordingSession::new(
@@ -1730,6 +1753,11 @@ impl PassthroughRecorder {
             workspace_root,
             ..Default::default()
         });
+        // OpenTelemetry (M3): the snapshots this session registers bracket
+        // the traced commands' spans.
+        if let Some(telemetry) = &config.telemetry {
+            recording_session.attach_telemetry(telemetry.clone());
+        }
 
         // M4: install the executor-side eager file-link scanner when a workspace
         // root is configured. The workspace filename index is built once here
@@ -1766,6 +1794,7 @@ impl PassthroughRecorder {
             session_event_source_stop: None,
             running,
             shutdown_notify,
+            child_pid,
         })
     }
 
@@ -1839,6 +1868,14 @@ impl PassthroughRecorder {
             _ => None,
         };
         if let Some(session) = session {
+            // OpenTelemetry (M3): a recorded event drives the session's turn
+            // model and prevented-halts count, whichever way it is recorded.
+            if let Some(telemetry) = session.telemetry() {
+                match serde_json::from_slice::<ah_rest_api_contract::SessionEvent>(&payload) {
+                    Ok(event) => telemetry.observe_session_event(&event),
+                    Err(error) => debug!(%error, "session-info record is not a session event"),
+                }
+            }
             session.append_record(crate::Record::AgentEvent(
                 crate::format::RecAgentEvent::new(
                     crate::now_ns(),
@@ -1849,6 +1886,13 @@ impl PassthroughRecorder {
             ))?;
         }
         Ok(())
+    }
+
+    /// The pid of the command this recorder spawned, when it spawned one
+    /// locally through the PTY backend: the agent whose direct children are
+    /// the commands the session's `ah.command_exec` spans describe.
+    pub fn child_pid(&self) -> Option<u32> {
+        self.child_pid
     }
 
     /// Return a sendable handle that can stop this recorder from another task
@@ -1879,6 +1923,7 @@ impl PassthroughRecorder {
         mpsc::UnboundedReceiver<PtyEvent>,
         Option<crate::pty_utils::ResidualPtyProcessGroup>,
         crate::pty::PtyController,
+        Option<u32>,
     )> {
         // SC17: merge any MITM proxy env + trace-shim env on top of the
         // caller's baseline env before handing to portable-pty. The
@@ -1898,6 +1943,7 @@ impl PassthroughRecorder {
         let (mut recorder, rx) = PtyRecorder::spawn(&config.command, &config.args, pty_config)
             .context("Failed to spawn command in PTY")?;
         let residual_process_group = recorder.residual_process_group();
+        let child_pid = recorder.child_pid();
 
         info!("Command spawned in PTY");
 
@@ -1910,6 +1956,7 @@ impl PassthroughRecorder {
             rx,
             residual_process_group,
             pty_control,
+            child_pid,
         ))
     }
 
@@ -2197,6 +2244,7 @@ impl PassthroughRecorder {
             session_event_source_stop: None,
             running,
             shutdown_notify,
+            child_pid: None,
         })
     }
 
@@ -2341,6 +2389,11 @@ impl PassthroughRecorder {
             workspace_root,
             ..Default::default()
         });
+        // OpenTelemetry (M3): the snapshots this session registers bracket
+        // the traced commands' spans.
+        if let Some(telemetry) = &config.telemetry {
+            recording_session.attach_telemetry(telemetry.clone());
+        }
 
         // Background task: decode the remote TaskManagerMessage stream into
         // PtyEvents for the RecordingSession. Server -> client frames are
@@ -2404,6 +2457,7 @@ impl PassthroughRecorder {
             session_event_source_stop: None,
             running,
             shutdown_notify,
+            child_pid: None,
         })
     }
 
@@ -5233,6 +5287,7 @@ mod tests {
             session_event_source_stop: None,
             running,
             shutdown_notify: Arc::new(Notify::new()),
+            child_pid: None,
         };
         let shutdown = recorder.shutdown_handle();
 
