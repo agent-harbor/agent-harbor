@@ -185,13 +185,22 @@ fn f4() -> KeyEvent {
     KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE)
 }
 
-fn turn_complete(input_tokens: u64, output_tokens: u64) -> ah_core::SessionEvent {
-    ah_core::SessionEvent::TurnComplete {
-        stop_reason: "end_turn".to_string(),
-        input_tokens,
-        output_tokens,
-        ts: chrono::Utc::now(),
-    }
+/// A main request's usage record (LRC-AREQ1) of `tokens` uncached input
+/// tokens on a 200K-window model: the live feed `N% ctx` is built from.
+fn main_request(id: &str, tokens: u64) -> ah_rest_api_contract::SessionEvent {
+    ah_rest_api_contract::SessionEvent::LlmUsage(ah_rest_api_contract::SessionLlmUsageEvent {
+        request_id: id.as_bytes().to_vec(),
+        role: b"main".to_vec(),
+        model: b"claude-sonnet-4-5".to_vec(),
+        usage: Some(std::sync::Arc::new(ah_rest_api_contract::TokenUsage {
+            input_tokens: Some(tokens),
+            output_tokens: Some(0),
+            ..ah_rest_api_contract::TokenUsage::default()
+        })),
+        source: b"local-proxy".to_vec(),
+        completed_at_ms: 1,
+        ..Default::default()
+    })
 }
 
 fn rows_contain(rows: &[AgentActivityRow], needle: &str) -> bool {
@@ -784,7 +793,7 @@ fn footer_states_golden() {
 }
 
 /// The native SessionViewer footer and the Agent Activity footer render the
-/// IDENTICAL unified spine (session-health metrics + `Context: N%`) given the
+/// IDENTICAL unified spine (session-health metrics + `N% ctx`) given the
 /// same inputs; only the right-docked affordance slot differs. This pins the
 /// footer-redesign invariant that the bar is stable across a runtime UI switch.
 #[test]
@@ -794,9 +803,10 @@ fn native_and_activity_share_identical_footer_spine() {
 
     let mut session = make_session_with_native_view(ActiveUi::Native, true);
     session.set_agent_display_name(Some("Codex".to_string()));
-    // A TurnComplete drives the live token usage: 60K/200K → 30%. The native
-    // footer picks this up via the switchable session's context propagation.
-    session.feed_session_event(&turn_complete(50_000, 10_000));
+    // A main request's usage record drives `N% ctx`: 60K/200K → 30%
+    // (LRC-AREQ3). The native footer picks it up via the switchable
+    // session's context propagation.
+    session.feed_contract_session_event(main_request("req_main-1", 60_000));
 
     let native_footer = render_footer_row(&mut session, WIDTH, HEIGHT);
 
@@ -805,11 +815,11 @@ fn native_and_activity_share_identical_footer_spine() {
     assert!(session.active().is_activity());
     let activity_footer = render_footer_row(&mut session, WIDTH, HEIGHT);
 
-    // Both footers carry the identical health + Context spine segments.
+    // Both footers carry the identical health + `N% ctx` spine segments.
     for seg in [
         "\u{26E8} 0 halts prevented",
         "\u{25F3} 0 changes recorded \u{b7} 0 MB",
-        "Context: 30%",
+        "30% ctx",
     ] {
         assert!(
             native_footer.contains(seg),
@@ -1078,7 +1088,7 @@ fn live_record_session_status_row_names_the_leader() {
         let mut session = live_record_session(Settings::default());
         let row = render_footer_row(&mut session, width, 30);
         assert!(
-            row.ends_with("Ctrl+^ to execute AH commands") && row.contains("Context: "),
+            row.ends_with("Ctrl+^ to execute AH commands") && row.contains("% ctx"),
             "width {width}: the status row ends with the leader caption: {row:?}"
         );
         for gone in ["Switch to AH TUI", "AH TUI ", "F10 Close session"] {

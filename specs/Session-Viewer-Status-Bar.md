@@ -80,6 +80,36 @@ _Why_: the long label wasted width and the figure was not explorable.
 _Observed_: a remote-proxy Claude Code session shows a nonzero `N% ctx` that
 opens the breakdown.
 
+**As implemented (M3, 2026-11-09).** The usage source is the session's
+usage records (LLM-Request-Capture.md LRC-AREQ1), which reach every view as
+session events (`llm_usage`, bridged into the core session event
+`LlmUsage`) and feed one usage ledger per view:
+
+- the native live recorder attaches its feed from the first frame, so the
+  segment reads `0% ctx` until the first main request completes;
+- the native post-record viewer reads the records of the recording it just
+  finalized, and the `.ahr` replay viewer (`ah agent replay --viewer`, which
+  the dashboard opens for a finished session) those of the recording it
+  replays;
+- `ah session view` reads them from the session's event stream (its history,
+  then live), from the daemon or the hub.
+
+A view with no records (a recording made before the recorder wrote them, a
+structured-only ACP session, which runs outside the recorder) shows no
+segment. The `.ahr` replay viewer, which is not a switchable view, opens the
+same popup from its row's `N% ctx` cells and from `keys:toggle-context-sidebar`
+(`F2`, a bare key there), and closes it on `Esc` or a click outside.
+`ah session attach` draws its own one-line
+chrome (Live-Upgrades-M3-Snapshot-Attach-Design.md § The viewer), not this
+row; its `Ctrl+^ F4` opens the AH TUI.
+
+The follower is `keys:toggle-context-sidebar` (`F2`), the binding that
+Agent-Activity-TUI-PRD.md § Context Sidebar gives the same content, pending
+the operator's confirmation
+(issues/2026-11-09-svsb-areq3-does-not-name-the-key-that-follows-the-leader-to-open-the-context-breakdown.org).
+The command palette lists it as "Show the context breakdown". A click on the
+segment opens the popup in either view of the live recorder.
+
 <a id="svsb-areq4"></a>
 
 ### SVSB-AREQ4: No switch affordance in the native live recorder
@@ -368,6 +398,16 @@ labelled as estimates; the cache lifetime, expiry and cost if cold; and the
 session's compactions with occupancy before and after. The Agent Activity
 view's `F2` context sidebar shows the same content.
 
+Until the proxy reports the breakdown (LRC-AREQ4), the popup shows the
+occupancy against the window, the cached, written and uncached shares and
+the output from the request's usage, and the compactions; the prompt parts
+and the cache lifetime, expiry and cost if cold read "not reported" rather
+than a figure (LRC-AREQ4 names their contents but not their shape, carrier
+or tokenizer: issues/2026-11-09-lrc-areq4-names-the-breakdown-s-contents-but-not-its-shape-carrier-or-tokenizer.org,
+on `agents` at 2d6b1810e). A partial or estimated ledger (LLM-Request-Capture.md
+LRC-AREQ1) says so at the bottom. The sidebar puts the same rows above its
+list of context files.
+
 ### Account popup
 
 Serves: SVSB-AREQ7.
@@ -476,8 +516,12 @@ sanitized as the host sanitizes all plugin text (no control sequences).
 
 ## Implementation
 
-- `crates/ah-tui/src/view/status_bar.rs`: the shared renderer, `SpinePlan`
-  (degradation), `RightDock` (docked segments).
+- `crates/ah-tui/src/view/status_bar.rs`: the shared renderer (`StatusRow`,
+  `NARROWING_STEPS`).
+- `crates/ah-tui/src/view_model/context_breakdown.rs` and
+  `view/context_breakdown.rs`: the context breakdown's rows, the popup and the
+  sidebar's copy of them; `crates/ah-llm-cost/src/occupancy.rs`: the
+  occupancy and the windows.
 - `crates/ah-tui/src/view_model/session_indicators.rs`: indicator labels.
 - `crates/ah-tui/src/view/session_viewer.rs` (`live_status_dock`) and
   `view/agent_session_view.rs`: hit-zone registration.

@@ -24,25 +24,11 @@ use ah_domain_types::TokenUsage;
 use ah_rest_api_contract::SessionLlmUsageEvent;
 use serde_json::Value;
 
-/// The typed record of a wire event.
+/// The typed record of a wire event, through its in-process form
+/// ([`ah_domain_types::LlmUsageRecord`]), the one conversion every ledger is
+/// fed through.
 pub fn usage_record(event: &SessionLlmUsageEvent) -> UsageRecord {
-    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
-    UsageRecord {
-        request_id: text(&event.request_id),
-        role: RequestRole::from_wire(&text(&event.role)),
-        model: text(&event.model),
-        usage: event.usage.as_deref().map(TokenUsage::from),
-        estimated: event.estimated,
-        source: UsageSource::from_wire(&text(&event.source)),
-        account: event.account.as_deref().map(text),
-        window_headers: event
-            .window_headers
-            .as_deref()
-            .and_then(|json| serde_json::from_slice::<serde_json::Map<String, Value>>(json).ok()),
-        provider_host: event.provider_host.as_deref().map(text),
-        started_at_ms: event.started_at_ms,
-        completed_at_ms: event.completed_at_ms,
-    }
+    UsageRecord::from(&ah_domain_types::LlmUsageRecord::from(event))
 }
 
 /// [`UsageLedger::ingest`] for wire events.

@@ -480,6 +480,29 @@ pub struct UsageRecord {
     pub completed_at_ms: u64,
 }
 
+/// The typed record of an in-process usage record (the form session events
+/// carry): the one conversion every usage ledger is fed through.
+impl From<&ah_domain_types::LlmUsageRecord> for UsageRecord {
+    fn from(record: &ah_domain_types::LlmUsageRecord) -> Self {
+        Self {
+            request_id: record.request_id.clone(),
+            role: RequestRole::from_wire(&record.role),
+            model: record.model.clone(),
+            usage: record.usage.clone(),
+            estimated: record.estimated,
+            source: UsageSource::from_wire(&record.source),
+            account: record.account.clone(),
+            window_headers: record
+                .window_headers_json
+                .as_deref()
+                .and_then(|json| serde_json::from_str::<Map<String, Value>>(json).ok()),
+            provider_host: record.provider_host.clone(),
+            started_at_ms: record.started_at_ms,
+            completed_at_ms: record.completed_at_ms,
+        }
+    }
+}
+
 impl UsageRecord {
     /// The usage in disjoint billing categories (zero when none).
     pub fn breakdown(&self) -> UsageBreakdown {

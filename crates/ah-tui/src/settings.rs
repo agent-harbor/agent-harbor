@@ -194,7 +194,8 @@ pub enum KeyboardOperation {
     OpenBranchSwitcher,
 
     // Context Sidebar
-    /// Toggle the context files sidebar in the agent session view (F2)
+    /// Show the context breakdown (SVSB-AREQ3): the context sidebar in the
+    /// agent session view, the breakdown popup in the native view (F2)
     ToggleContextSidebar,
 
     /// Toggle between the native session viewer TUI and the Agent Activity UI
@@ -494,7 +495,7 @@ impl KeyboardOperation {
             KeyboardOperation::CloseSessionToDashboard => "Close session, return to dashboard",
             KeyboardOperation::OpenRepositorySwitcher => "Open repository switcher",
             KeyboardOperation::OpenBranchSwitcher => "Open branch switcher",
-            KeyboardOperation::ToggleContextSidebar => "Toggle context files sidebar",
+            KeyboardOperation::ToggleContextSidebar => "Show the context breakdown",
             KeyboardOperation::ToggleAgentActivityUi => {
                 "Switch between native and Agent Activity UI"
             }

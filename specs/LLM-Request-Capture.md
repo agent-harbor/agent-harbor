@@ -2275,6 +2275,25 @@ the size of the first request that follows. It replaces the sum of per-turn
 omits the cached prompt. _Observed_: a fixture where the turn sum and the last
 request differ shows the last request.
 
+**As implemented (M3 of the status-row campaign, 2026-11-09).**
+`ah_llm_cost::occupancy` reads it off the session's `UsageLedger`:
+
+- **The last main request** is the `main` record with the latest
+  `completedAtMs` (ties: the one seen later) that reported usage; a main
+  request whose response reported none (an error) does not replace it.
+- **The size** is every input token, cached, written or not, plus the output
+  (`UsageBreakdown::prompt` + `output`), in whole percent of the window,
+  rounded, at most 100.
+- **The window** is the price table's `context_window` column (filled for
+  every Anthropic row from the provider's "Context window sizes by model",
+  retrieved 2026-11-09), the price table being the model catalog the code
+  has; a model id ending in `[1m]` has 1M; any other model 200K. A record
+  names the model the request named, so a request that asked for the 1M
+  window by a beta header on a 200K model is measured against 200K
+  (issues/2026-11-09-the-usage-record-does-not-say-when-a-request-ran-with-a-1m-context-window.org).
+- **Compactions** are listed with the occupancy of the main request that
+  completed last before each and first after it.
+
 <a id="lrc-areq4"></a>
 
 #### LRC-AREQ4: The context breakdown is computed where the plaintext is

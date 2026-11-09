@@ -918,9 +918,13 @@ fn native_status_row(
     let inset = view_model.status_row_inset();
     let halts = Some(StatusWidget::halts(indicators, theme));
     let changes = StatusWidget::changes(indicators, theme);
-    let context = view_model
-        .footer_context_percent()
-        .map(|percent| StatusWidget::context(percent, theme));
+    let context = view_model.footer_context_percent().map(|percent| {
+        StatusWidget::context(
+            percent,
+            theme,
+            SessionViewerMouseAction::OpenContextBreakdown,
+        )
+    });
     match &view_model.live_status {
         Some(live) => {
             let inbox = live.inbox_count.map(|count| {

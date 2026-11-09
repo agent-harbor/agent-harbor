@@ -1924,7 +1924,7 @@ pub fn build_session_viewer_shortcuts(
     push(key_of(Op::FocusDashboard), "Dashboard", "Navigation");
     push(
         key_of(Op::ToggleContextSidebar),
-        "Toggle context files sidebar",
+        "Context breakdown and files",
         "Navigation",
     );
     push(

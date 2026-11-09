@@ -5148,6 +5148,52 @@ impl SessionLlmUsageEvent {
     }
 }
 
+/// The wire form of an in-process usage record (the reverse of the
+/// conversion below), for producers that hold the in-process event.
+impl From<&ah_domain_types::LlmUsageRecord> for SessionLlmUsageEvent {
+    fn from(record: &ah_domain_types::LlmUsageRecord) -> Self {
+        let bytes = |text: &str| text.as_bytes().to_vec();
+        Self {
+            request_id: bytes(&record.request_id),
+            role: bytes(&record.role),
+            model: bytes(&record.model),
+            usage: record.usage.as_ref().map(|usage| std::sync::Arc::new(TokenUsage::from(usage))),
+            estimated: record.estimated,
+            source: bytes(&record.source),
+            account: record.account.as_deref().map(bytes),
+            window_headers: record.window_headers_json.as_deref().map(bytes),
+            session_id: record.session_id.as_deref().map(bytes),
+            provider_host: record.provider_host.as_deref().map(bytes),
+            started_at_ms: record.started_at_ms,
+            completed_at_ms: record.completed_at_ms,
+            timestamp: record.completed_at_ms / 1000,
+        }
+    }
+}
+
+/// The in-process form of a usage record: what `ah_core`'s session events
+/// carry, and the one form every consumer's usage ledger reads
+/// (`ah_llm_cost::live_usage::UsageRecord` is built from it).
+impl From<&SessionLlmUsageEvent> for ah_domain_types::LlmUsageRecord {
+    fn from(event: &SessionLlmUsageEvent) -> Self {
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        Self {
+            request_id: text(&event.request_id),
+            role: text(&event.role),
+            model: text(&event.model),
+            usage: event.usage.as_deref().map(ah_domain_types::TokenUsage::from),
+            estimated: event.estimated,
+            source: text(&event.source),
+            account: event.account.as_deref().map(text),
+            window_headers_json: event.window_headers.as_deref().map(text),
+            session_id: event.session_id.as_deref().map(text),
+            provider_host: event.provider_host.as_deref().map(text),
+            started_at_ms: event.started_at_ms,
+            completed_at_ms: event.completed_at_ms,
+        }
+    }
+}
+
 /// The `part` of a [`SessionLlmTrafficEvent`] that carries a request.
 pub const LLM_TRAFFIC_PART_REQUEST: &str = "request";
 /// The `part` of a [`SessionLlmTrafficEvent`] that carries a response.

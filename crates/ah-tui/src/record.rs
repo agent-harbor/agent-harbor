@@ -2596,6 +2596,31 @@ mod session_metadata_tests {
     }
 }
 
+/// The usage records of the finalized recording at `path`, queued as the
+/// session events a viewer folds in (`crate::view_model::recorded_usage_events`);
+/// `None` when the recording cannot be read or holds none.
+pub fn recorded_usage_event_feed(
+    path: &std::path::Path,
+) -> Option<crossbeam_channel::Receiver<ah_core::SessionEvent>> {
+    let events = match ah_recorder::AhrReader::new(path).and_then(|mut r| r.read_all_events()) {
+        Ok(events) => events,
+        Err(error) => {
+            warn!(%error, path = %path.display(), "cannot read the recording's usage records");
+            return None;
+        }
+    };
+    let usage = crate::view_model::recorded_usage_events(&events);
+    if usage.is_empty() {
+        return None;
+    }
+    let (tx, rx) = crossbeam_channel::unbounded();
+    for event in usage {
+        // The receiver is held right here; a send cannot fail.
+        let _ = tx.send(event);
+    }
+    Some(rx)
+}
+
 fn write_session_event_record(
     session: &RecordingSession,
     event: &SessionEvent,
@@ -14975,7 +15000,7 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
                                 )),
                                 _ => None,
                             };
-                            // Also redraws the native footer's `Context: N%`.
+                            // Also redraws the native footer's `N% ctx`.
                             if switchable.feed_contract_session_event(event) {
                                 needs_redraw = true;
                                 // LRC-AREQ1: what the live view's usage ledger
@@ -16554,8 +16579,12 @@ pub async fn execute(deps: TuiDependencies, mut args: RecordArgs) -> Result<()> 
             earliest_buffered_byte: 0,
             backlog_floor_rx: None,
             follower_updates_rx: None,
-            // Post-record playback is not a joined shared session.
-            live_session_event_rx: None,
+            // The recording's usage records (LRC-AREQ1), read back from the
+            // finalized AHR, are the viewer's usage source: they reach the
+            // Agent Activity model the way every view's events do, so the
+            // status row shows `N% ctx` (`specs/Session-Viewer-Status-Bar.md`
+            // SVSB-AREQ3). Post-record playback is not a joined shared session.
+            live_session_event_rx: out_file.as_deref().and_then(recorded_usage_event_feed),
             shared_view_banner: None,
             has_native_view: true,
         };

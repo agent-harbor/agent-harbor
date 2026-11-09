@@ -18720,6 +18720,9 @@ fn task_event_to_session_event(
         CoreSessionEvent::PriorityChanged { from, to, by, ts } => Some(
             ApiSessionEvent::priority_changed(*from, *to, by, ts.timestamp_millis() as u64),
         ),
+        CoreSessionEvent::LlmUsage { record, .. } => Some(ApiSessionEvent::LlmUsage(
+            ah_rest_api_contract::SessionLlmUsageEvent::from(&**record),
+        )),
     }
 }
 

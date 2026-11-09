@@ -4947,6 +4947,11 @@ struct UsageSession {
     served: usize,
     /// The AH session the capture session was opened for.
     session_id: String,
+    /// Every event of the recording, read before its directory goes.
+    recording_events: Vec<ah_recorder::AhrEvent>,
+    /// What the post-record viewer reads from the recording
+    /// (`ah_tui::record::recorded_usage_event_feed`), read while it exists.
+    post_record_feed: Vec<ah_core::SessionEvent>,
 }
 
 /// `request_id role source` of each line the live view logged.
@@ -5017,6 +5022,19 @@ async fn usage_session(test: &str, scopes: &[&str], recorder: UsageRecorder) -> 
     );
     let served = provider.seen().len();
     let records = recorded_usage(&recording);
+    let recording_events = ah_recorder::AhrReader::new(&recording)
+        .and_then(|mut reader| reader.read_all_events())
+        .unwrap_or_default();
+    // The post-record viewer's own reading of the recording
+    // (`ah_tui::record::recorded_usage_event_feed`), while the file exists.
+    let post_record_feed: Vec<ah_core::SessionEvent> =
+        ah_tui::record::recorded_usage_event_feed(&recording)
+            .map(|feed| feed.try_iter().collect())
+            .unwrap_or_default();
+    log.line(format!(
+        "the post-record viewer's feed: {} usage events",
+        post_record_feed.len()
+    ));
     log.line(format!(
         "recorded usage records: {:?}",
         describe_usage(&records)
@@ -5064,6 +5082,8 @@ async fn usage_session(test: &str, scopes: &[&str], recorder: UsageRecorder) -> 
         live,
         served,
         session_id: ah_session_id,
+        recording_events,
+        post_record_feed,
     }
 }
 
@@ -5080,6 +5100,7 @@ async fn e2e_remote_proxy_usage_records_reach_the_live_view_through_the_hub_once
         live,
         served,
         session_id,
+        ..
     } = usage_session(
         "e2e_remote_proxy_usage_records_reach_the_live_view_through_the_hub_once_each",
         &[ah_local_db::LLM_USAGE_WRITE_SCOPE],
@@ -5249,6 +5270,145 @@ async fn e2e_remote_proxy_usage_records_reach_the_headless_passthrough_recording
         format!(
             "the passthrough recording has exactly the four records, each once, in order: {:?}",
             describe_usage(&recorded)
+        ),
+    );
+}
+
+/// The `N% ctx` the last main request of `recorded` makes on its 200K-window
+/// model (`claude-sonnet-4-5`), computed here from the record's usage fields
+/// alone (LRC-AREQ3: input + cache read + cache write + output over the
+/// window, whole percent rounded), independently of the viewers' code.
+fn expected_ctx(recorded: &[ah_rest_api_contract::SessionLlmUsageEvent]) -> u8 {
+    let last_main = recorded
+        .iter()
+        .filter(|record| record.role == b"main")
+        .max_by_key(|record| record.completed_at_ms)
+        .expect("a main request");
+    let usage = last_main.usage.as_deref().expect("its usage");
+    let tokens = usage.input_tokens.unwrap_or(0)
+        + usage.cache_read_input_tokens.unwrap_or(0)
+        + usage.cache_creation_input_tokens.unwrap_or(0)
+        + usage.output_tokens.unwrap_or(0);
+    ((tokens * 100 + 100_000) / 200_000) as u8
+}
+
+/// SVSB-AREQ3 ("shown whenever a usage source is attached") for the views
+/// that read a session's usage records from somewhere other than the live
+/// recorder's feed, against the real M2 recording and the real hub:
+///
+/// - the post-record viewer and the `.ahr` replay viewer (`ah agent replay
+///   --viewer`, which the dashboard opens for a finished session) read the
+///   recording's records;
+/// - `ah session view` folds the session's event stream
+///   (`ah_cli::session_cmd::feed_session_view_events`, here the hub's) into
+///   its Agent Activity model.
+///
+/// Each shows the last main request's `N% ctx`, not the subagent's or the
+/// compaction's that complete before it. Without the bridging of `llm_usage`
+/// into the core session events, neither the recording nor the stream
+/// reaches a usage ledger and no view shows a figure.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_remote_proxy_usage_reaches_the_post_record_replay_and_session_views() {
+    let UsageSession {
+        mut log,
+        server,
+        recorded,
+        session_id,
+        recording_events,
+        post_record_feed,
+        ..
+    } = usage_session(
+        "e2e_remote_proxy_usage_reaches_the_post_record_replay_and_session_views",
+        &[ah_local_db::LLM_USAGE_WRITE_SCOPE],
+        UsageRecorder::LiveView {
+            expect_counted: USAGE_TURNS.len(),
+        },
+    )
+    .await;
+    log.check(
+        recorded.len() == USAGE_TURNS.len(),
+        format!(
+            "precondition: the recording holds the four records: {}",
+            recorded.len()
+        ),
+    );
+    let expected = expected_ctx(&recorded);
+    log.line(format!("expected N% ctx: {expected}"));
+
+    // The post-record viewer: the recording's records through the path every
+    // view's events take.
+    let mut post_record = ah_tui::view_model::agent_session_model::AgentSessionViewModel::new(
+        "post-record",
+        Vec::new(),
+        20,
+        ah_tui::settings::Settings::default(),
+        None,
+        ah_tui::theme::Theme::default(),
+    );
+    let feed = post_record_feed;
+    for event in &feed {
+        post_record.handle_session_event(event);
+    }
+    log.check(
+        feed.len() == USAGE_TURNS.len() && post_record.context_percent_opt() == Some(expected),
+        format!(
+            "the post-record viewer reads the recording's {} records to {expected}% ctx: {:?}",
+            feed.len(),
+            post_record.context_percent_opt()
+        ),
+    );
+    // The `.ahr` replay viewer.
+    let replay = ah_tui::replay::recording_context_percent(&recording_events);
+    log.check(
+        replay == Some(expected),
+        format!("the replay viewer shows {expected}% ctx: {replay:?}"),
+    );
+
+    // `ah session view`: the session's event stream, from the hub.
+    let client = ah_rest_client::RestClient::from_url(
+        &server.url(),
+        ah_rest_client::AuthConfig::with_api_key(server.owner_key.clone()),
+    )
+    .expect("hub client");
+    let (tx, rx) = crossbeam_channel::unbounded::<ah_core::SessionEvent>();
+    let feeder = tokio::spawn(ah_cli::session_cmd::feed_session_view_events(
+        client,
+        session_id.clone(),
+        tx,
+    ));
+    let mut viewed = ah_tui::view_model::agent_session_model::AgentSessionViewModel::new(
+        "session-view",
+        Vec::new(),
+        20,
+        ah_tui::settings::Settings::default(),
+        None,
+        ah_tui::theme::Theme::default(),
+    );
+    let mut usage_events = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while usage_events < USAGE_TURNS.len() && std::time::Instant::now() < deadline {
+        let rx = rx.clone();
+        let next = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(2)))
+            .await
+            .expect("join");
+        match next {
+            Ok(event) => {
+                if matches!(event, ah_core::SessionEvent::LlmUsage { .. }) {
+                    usage_events += 1;
+                }
+                viewed.handle_session_event(&event);
+            }
+            Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    feeder.abort();
+    log.check(
+        usage_events == USAGE_TURNS.len() && viewed.context_percent_opt() == Some(expected),
+        format!(
+            "`ah session view`'s event stream brings the {usage_events} records to {expected}% \
+             ctx: {:?}",
+            viewed.context_percent_opt()
         ),
     );
 }

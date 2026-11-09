@@ -307,6 +307,44 @@ pub struct SessionAgentQuestionOption {
     pub recommended: Option<bool>,
 }
 
+/// One LLM request's usage record (`specs/LLM-Request-Capture.md` LRC-AREQ1),
+/// the in-process form of the wire `SessionLlmUsageEvent`: what the session
+/// viewer's usage ledger counts (the `N% ctx` figure, LRC-AREQ3). Text fields
+/// are the wire's UTF-8 bytes, decoded.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+pub struct LlmUsageRecord {
+    /// The provider's request id, the de-duplication key; empty when unknown.
+    pub request_id: String,
+    /// `main`, `subagent`, `compaction` or `auxiliary`.
+    pub role: String,
+    /// The model the request named.
+    pub model: String,
+    /// The provider's usage; `None` when none was reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TokenUsage>,
+    /// Whether the usage is partly estimated (a cut stream).
+    pub estimated: bool,
+    /// `local-proxy`, `remote-proxy`, `transcript` or `gap`.
+    pub source: String,
+    /// The credentials account that served it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// The response's usage-window headers, a JSON object.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_headers_json: Option<String>,
+    /// The Agent Harbor session that made the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// The provider host that served it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_host: Option<String>,
+    /// When it was sent and when it completed, Unix milliseconds (0 when
+    /// unknown).
+    pub started_at_ms: u64,
+    /// See [`Self::started_at_ms`].
+    pub completed_at_ms: u64,
+}
+
 /// Session event types corresponding to SSE events and in-process activity
 ///
 /// These events represent the activity of an agent session,
@@ -655,6 +693,15 @@ pub enum SessionEvent {
         /// through an authenticated request, otherwise the surface that made it
         /// (for example `user` for an unauthenticated local request).
         by: String,
+        ts: DateTime<Utc>,
+    },
+    /// One LLM request's usage record (`specs/LLM-Request-Capture.md`
+    /// LRC-AREQ1). Bridged 1:1 from the contract
+    /// `ah_rest_api_contract::SessionEvent::LlmUsage`, so every view that
+    /// reads a session's events (live, from the daemon or the hub, or from a
+    /// recording) feeds the same usage ledger. Not a timeline item.
+    LlmUsage {
+        record: Box<LlmUsageRecord>,
         ts: DateTime<Utc>,
     },
 }
