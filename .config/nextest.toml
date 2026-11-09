@@ -491,6 +491,20 @@ threads-required = "num-test-threads"
 filter = 'package(=ah-source-snapshot) & test(/recursive/)'
 slow-timeout = { period = "120s", terminate-after = 2, grace-period = "10s" }
 
+# ── the shim's fork-exec-window test ─────────────────────────────────────
+# `crates/ah-command-trace-shim/tests/fork_exec_window.rs` runs a 13-thread
+# program that forks 3600 children under the shim. It tells a hang by no
+# child finishing for 10s, and bounds the whole run itself at 300s so its
+# report (the program's process tree, whether a child still holds the
+# program's lock) is what a failure shows. Healthy runs took 3-5s on the idle
+# aarch64-linux builder VM and up to 150s when that VM's host was busy too,
+# far past the default 60s kill. 60s x 6 keeps nextest's kill (360s) beyond
+# the test's own bound. `--profile single` resolves this default override
+# too, which tightens its 600s.
+[[profile.default.overrides]]
+filter = 'package(=ah-command-trace-shim) & binary(=fork_exec_window)'
+slow-timeout = { period = "60s", terminate-after = 6, grace-period = "10s" }
+
 [[profile.default.overrides]]
 # Root and platform integration tests that install the signed-context
 # PostgreSQL layer all mutate the singleton `ah_crypto_executor` membership.

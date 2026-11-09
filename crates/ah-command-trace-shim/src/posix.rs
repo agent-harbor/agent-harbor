@@ -212,17 +212,12 @@ static SPAWNED_CHILDREN: ChildTable = ChildTable::new();
 /// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
 static PENDING_ENDS: PendingEnds = PendingEnds::new();
 
-/// Read `socket_path` from the shim state. Uses `try_lock` so a fork-
-/// inherited locked state on the shim-state mutex cannot stall us; returns
-/// `None` if the shim is not Ready or the lock cannot be acquired.
-fn shim_socket_path() -> Option<String> {
-    let state_mutex = crate::core::get_or_initialize_shim_state()?;
-    let state = state_mutex.try_lock().ok()?;
-    if let ShimState::Ready { socket_path, .. } = &*state {
-        Some(socket_path.clone())
-    } else {
-        None
-    }
+/// The recorder's socket path, or `None` if the shim is not Ready. Takes no
+/// lock (`core::ready_socket_path`), so neither a state mutex left locked in
+/// a forked child nor another thread's `fork` holding it keeps a thread from
+/// connecting.
+fn shim_socket_path() -> Option<&'static str> {
+    crate::core::ready_socket_path()
 }
 
 /// Look up the stream type (stdout/stderr) for an fd. Returns `None` when
@@ -326,20 +321,22 @@ where
                     Ok(c) => c,
                     Err(_) => return,
                 };
-            let mut client =
-                match CommandTraceClient::connect(Path::new(&socket_path), &config, make_shim_io())
-                {
-                    Ok(c) => c,
-                    Err(e) => {
-                        if let Some(state) = current_shim_state() {
-                            core::log_message(
-                                &state,
-                                &format!("Connection attempt failed (will retry): {}", e),
-                            );
-                        }
-                        return;
+            let mut client = match CommandTraceClient::connect(
+                Path::new(socket_path),
+                &config,
+                make_shim_io(),
+            ) {
+                Ok(c) => c,
+                Err(e) => {
+                    if let Some(state) = current_shim_state() {
+                        core::log_message(
+                            &state,
+                            &format!("Connection attempt failed (will retry): {}", e),
+                        );
                     }
-                };
+                    return;
+                }
+            };
 
             // Self-report exactly once per process. Loser of the CAS
             // observes its own pid and skips. After fork, the inherited
@@ -611,10 +608,10 @@ pub fn send_command_end(pid: libc::pid_t, status: libc::c_int) {
 /// `my_fork` holds the state across `fork`), so a hook never waits on a lock
 /// its own thread holds, and in a forked child before it execs, in case
 /// `my_fork` could not take the lock before forking ([`lock_for_fork`]).
-/// Otherwise tried, yielding, for [`FORK_LOCK_PATIENCE`], the same bound
-/// `my_fork` uses: `close`, `dup2` and `fcntl` are async-signal-safe, so this
-/// may run in a signal handler that interrupted a holder on its own thread,
-/// and a blocking `lock` would never return there.
+/// Otherwise tried, sleeping between tries, for [`FORK_LOCK_PATIENCE`], the
+/// same bound `my_fork` uses: `close`, `dup2` and `fcntl` are
+/// async-signal-safe, so this may run in a signal handler that interrupted a
+/// holder on its own thread, and a blocking `lock` would never return there.
 /// @spec specs/Command-Execution-Tracing.md § "8. Signal-context safety"
 fn lock_shim_state_for_update() -> Option<std::sync::MutexGuard<'static, ShimState>> {
     let state = crate::core::get_or_initialize_shim_state()?;
@@ -812,34 +809,61 @@ pub unsafe fn extract_command_info(
 // Common POSIX hooks using stackable-hooks
 
 /// How long [`lock_for_fork`] keeps trying for a lock another thread holds.
-/// The shim holds its locks for microseconds; waiting longer means this
-/// thread holds the lock itself.
+/// The hooks hold the state mutex for microseconds and `my_fork` for one
+/// `fork`; waiting longer means this thread holds the lock itself.
 const FORK_LOCK_PATIENCE: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// The first and the longest pause between two tries of [`lock_for_fork`].
+/// The pause doubles from the first to the longest, so a lock held for
+/// microseconds is had almost at once and one held across a `fork` costs a
+/// waiter a few dozen wake-ups, not a spin.
+const FORK_LOCK_FIRST_PAUSE: std::time::Duration = std::time::Duration::from_micros(10);
+const FORK_LOCK_LONGEST_PAUSE: std::time::Duration = std::time::Duration::from_millis(1);
 
 /// `mutex`, for [`my_fork`] to hold across the real `fork`.
 ///
 /// Not a blocking `lock`: it would wait forever when this thread already
 /// holds the lock, which happens when `fork` is called from a signal handler
 /// that interrupted a hook, or from inside the shim (`patient` is then
-/// `false` and the lock is tried once). Otherwise it is tried, yielding,
-/// for [`FORK_LOCK_PATIENCE`]. `None` (also for a poisoned lock) means the
-/// fork goes ahead without it, and the child's hooks only try it
-/// (`crate::fork_window::in_fork_window`).
+/// `false` and the lock is tried once). Otherwise it is tried, sleeping
+/// between tries, for [`FORK_LOCK_PATIENCE`]. `None` (also for a poisoned
+/// lock) means the fork goes ahead without it, and the child's hooks only try
+/// it (`crate::fork_window::in_fork_window`).
+///
+/// The waiter sleeps (`nanosleep`, async-signal-safe like the rest of this
+/// path) rather than `sched_yield`s. The holder may be `my_fork` in the real
+/// `fork`, which in a multithreaded process takes as long as copying its
+/// address space; every other thread that closes or duplicates a descriptor
+/// meanwhile waits here. Yielding kept each of them runnable, so on a host
+/// with no idle CPU they took CPU time from the forking thread and made every
+/// `fork` slower: a multithreaded program forking in a loop under the shim
+/// (`tests/fork_exec_window.rs`) took 18 to 20 s on a busy 8-CPU Linux VM
+/// with yielding waiters and 10 to 11 s with sleeping ones.
 fn lock_for_fork<T>(mutex: &Mutex<T>, patient: bool) -> Option<std::sync::MutexGuard<'_, T>> {
     let deadline = std::time::Instant::now() + FORK_LOCK_PATIENCE;
+    let mut pause = FORK_LOCK_FIRST_PAUSE;
     loop {
         match mutex.try_lock() {
             Ok(guard) => return Some(guard),
             Err(std::sync::TryLockError::Poisoned(_)) => return None,
             Err(std::sync::TryLockError::WouldBlock) => {}
         }
-        if !patient || std::time::Instant::now() >= deadline {
+        let now = std::time::Instant::now();
+        if !patient || now >= deadline {
             return None;
         }
-        // SAFETY: no preconditions.
+        let nap = pause.min(deadline - now);
+        let request = libc::timespec {
+            tv_sec: 0,
+            // Below a second (`FORK_LOCK_LONGEST_PAUSE`), so it fits.
+            tv_nsec: nap.subsec_nanos() as libc::c_long,
+        };
+        // SAFETY: `request` is a valid timespec and the remainder is not
+        // asked for. An early wake-up (a signal) only means an earlier try.
         unsafe {
-            libc::sched_yield();
+            libc::nanosleep(&request, std::ptr::null_mut());
         }
+        pause = (pause * 2).min(FORK_LOCK_LONGEST_PAUSE);
     }
 }
 
@@ -849,15 +873,10 @@ fn lock_for_fork<T>(mutex: &Mutex<T>, patient: bool) -> Option<std::sync::MutexG
 /// recorder cannot be reached; the child then reports nothing itself.
 fn connection_for_forked_child() -> Option<CommandTraceClient<ShimIO>> {
     let _guard = TraceGuard::try_enter()?;
-    // A patient lock, unlike `shim_socket_path`'s single `try_lock`: this
-    // runs in the parent, where the lock is only ever held briefly, and a
-    // `try_lock` that loses to another thread's write hook would leave the
-    // child without a way to report its exec.
-    let state = crate::core::get_or_initialize_shim_state()?;
-    let socket_path = match &*lock_for_fork(state, true)? {
-        ShimState::Ready { socket_path, .. } => socket_path.clone(),
-        _ => return None,
-    };
+    // No lock: another thread's `fork` holds the state mutex for as long as
+    // its `fork` takes, which on a loaded host outlasts any bounded wait, and
+    // a child without this connection cannot report its exec.
+    let socket_path = shim_socket_path()?;
     // Bounded, unlike the per-thread connection: the parent waits for this
     // handshake before every fork, and the child keeps the timeouts for the
     // one start it sends.
@@ -867,7 +886,7 @@ fn connection_for_forked_child() -> Option<CommandTraceClient<ShimIO>> {
         .write_timeout(FORKED_CHILD_CONNECTION_TIMEOUT)
         .build()
         .ok()?;
-    CommandTraceClient::connect(Path::new(&socket_path), &config, make_shim_io()).ok()
+    CommandTraceClient::connect(Path::new(socket_path), &config, make_shim_io()).ok()
 }
 
 /// How long the connection [`connection_for_forked_child`] opens may wait on

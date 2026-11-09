@@ -1,0 +1,79 @@
+#+TITLE: LRC-AREQ4 names the context breakdown's contents but fixes neither its data shape, its carrier nor its tokenizer
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-09
+  :observed_in: agent-harbor @ ffec61f40 (status-bar-q2, Status-Row-And-Cost-Meter M4)
+  :area: specs/LLM-Request-Capture.md (LRC-AREQ4), specs/Session-Viewer-Status-Bar.md (Context breakdown), crates/llm-api-proxy, crates/ah-rest-api-contract (SessionEvent)
+  :END:
+
+* Observed
+
+  LRC-AREQ4 says the proxy "computes a breakdown and emits it beside the usage
+  record, never the bodies", and lists what it holds. It does not say:
+
+  - **The shape.** No field names, units or nesting. Open: how a part is keyed
+    ("tool definitions per built-in set and per MCP server": what names a
+    built-in set, how is an MCP server named from a request body); whether a
+    part carries only a token count or also a label and kind; how "the largest
+    tool results and attachments" are bounded (how many, identified by what
+    without leaking body text); how "cached, written and uncached shares" relate
+    to the 5-minute/1-hour write split of =UsageBreakdown=; whether "cache
+    lifetime and its expiry at the current idle time" is an absolute time or a
+    remaining duration (the proxy does not see the viewer's clock); the price
+    basis and currency form of "cost of the next request if the cache went cold".
+  - **The carrier.** "Beside the usage record" does not say whether it is a new
+    =SessionEvent= variant, a field of =SessionLlmUsageEvent= (M2), or its own
+    hub endpoint. M2's record travels remote-proxy -> hub -> owner stream
+    (=POST /api/v1/llm-proxy/usage=) and local capture -> live view/.ahr/daemon;
+    each needs the same decision, and an SSZ union change is
+    fleet-compatibility-relevant (M2 appended its variant last for that reason).
+  - **The tokenizer.** "A local tokenizer" is not named. Claude and OpenAI
+    models tokenize differently and no tokenizer crate is a workspace
+    dependency; the choice (and a fallback for unknown models) decides the
+    per-part proportions that the scaling preserves.
+  - **The compaction list.** "The session's compactions are listed with the
+    occupancy before and after each" is a session-level history, but the
+    requirement is stated for "the last main request" at a per-request proxy.
+    It does not say which component owns the history (the proxy would need
+    per-session state; the M3 consumer could derive it from the usage records'
+    =compaction= role) or what "before" and "after" are measured on.
+  - **Which request.** "The last main request" is known only after the next
+    request; the proxy can compute for every main request or hold one back.
+
+  M3 (on another host) consumes this shape, so a shape invented by M4 would
+  become the contract by default.
+
+* Expected
+
+  Not specified. Proposed: LRC-AREQ4 (or a subsection "As implemented") fixes
+  the record's fields and types, its carrier, the tokenizer per provider
+  family, the owner of the compaction history, and whether the proxy emits one
+  breakdown per main request. LRC-AREQ4 itself is "Approved (operator,
+  2026-11-05)" together with the section, so the operator decides.
+
+* Evidence
+
+  - =grep -rniE "breakdown" specs/LLM-Request-Capture.md specs/Session-Viewer-Status-Bar.md=:
+    only the prose of LRC-AREQ4 and the "Context breakdown" section, which
+    repeats the same list.
+  - =grep -rni breakdown crates/llm-api-proxy crates/ah-rest-api-contract=: no
+    context-breakdown type exists; only =UsageBreakdown= (token categories).
+  - No tokenizer dependency in any =crates/*/Cargo.toml=.
+
+* Suggested direction
+
+  Ask the operator to approve a shape. One option: a =SessionLlmContextEvent=
+  appended last to =SessionEvent=, keyed by =requestId= of the usage record,
+  with parts =[{kind, label, tokens}]= scaled to the provider total, cache
+  fields from the usage, expiry as an absolute epoch-ms, cost-if-cold in
+  micro-dollars, and compactions derived by the consumer from the roles. The
+  alternative is a field on =SessionLlmUsageEvent=, which avoids a second event
+  but enlarges every record. Either way, M3 and M4 can proceed in parallel once
+  the shape is fixed.
+
+* Related
+
+  - milestones/2026-11-04-Status-Row-And-Cost-Meter.milestones.org (M3, M4)
+  - issues/2026-11-08-lrc-areq1-gives-no-way-to-tell-an-unlabelled-auxiliary-call-from-a-tool-less-main-turn.org
