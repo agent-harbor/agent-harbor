@@ -56,6 +56,14 @@
   Anti-Halting Monitor must be specified to sample every running command
   continuously and publish its samples. Either is a human decision.
 
+  Whichever producer is chosen, on Linux its write bytes must not come from
+  =linux::IoSampler= alone: =write_bytes= is never charged for a tmpfs or
+  ramfs file, so a session working in =/dev/shm= or a tmpfs =/tmp= would
+  report no writes. =progress::linux::TmpfsWriteTracker= (the progress
+  sampler's fix for the same blind spot, =specs/Agent-Anti-Halting.md= §
+  "Implementation: =HangDiagnosticEngine=", "Progress") supplies those bytes
+  per pid and is reusable as is; add its count to =ResourceSample::write_bytes=.
+
 * Evidence
 
   #+begin_src sh
