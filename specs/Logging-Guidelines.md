@@ -354,6 +354,18 @@ Specifies the directory for log files.
 - Used as the base directory when `--log-file` contains relative paths
 - Defaults to platform-specific log directory when file logging is enabled
 
+#### `AH_LOG_FILE` in a helper `ah` starts
+
+`AH_LOG_FILE` carries `ah`'s log file across `exec` boundaries to the
+processes `ah` starts. An agent's shell inside an `ah` session inherits it
+too, so a helper binary whose commands are also run by hand applies it only
+to the commands `ah` starts, and an explicit `--log-file` / `--log-dir` wins
+over it. `llm-api-proxy` takes the flags above on every command (global to
+its subcommands) and applies `AH_LOG_FILE` only to
+`raw-tls-mitm-launch --inherit-child-stdio`, the one command `ah` starts; a
+`proxy` or `serve-remote` run by hand logs to stdout unless a flag names a
+file ([LLM-Request-Capture.md § The wrapper's own log](LLM-Request-Capture.md#the-wrappers-own-log)).
+
 ### File Security and Retention
 
 File-backed logging is bounded and private by default:

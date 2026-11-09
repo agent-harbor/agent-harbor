@@ -362,15 +362,16 @@ The wrapper shares the agent's terminal: with `--inherit-child-stdio` its
 stdin, stdout and stderr are the ones it hands the agent, in a recorded launch
 the recorder's PTY on which the agent's TUI is drawn. So its log never goes to
 them. `raw-tls-mitm-launch --inherit-child-stdio`, local or device relay
-(`--remote-proxy`), logs to the file named by `AH_LOG_FILE` (`ah agent start`
+(`--remote-proxy`), logs to the file `--log-file` / `--log-dir` name, else to
+the file named by `AH_LOG_FILE` (`ah agent start`
 passes the file it logs to itself) and, when that is unset, to the standard
 `llm-api-proxy.log` beside Agent Harbor's own log, through the same bounded,
 owner-only, credential-redacting writer as `ah`
 (`ah_logging::init_to_file_with_filter`). This covers every in-process
 component of the wrapper (the MITM, the notification socket, the device
 relay, the limit recorder), at the wrapper's own filter
-`info,llm_api_proxy=debug`. The file ignores an inherited `RUST_LOG`: under a
-recorder that is `error`, the quiet default the recorder gives its child for
+`info,llm_api_proxy=debug` (or `--log-level`, below). The file ignores an
+inherited `RUST_LOG`: under a recorder that is `error`, the quiet default the recorder gives its child for
 the terminal (`ah_recorder::pty::apply_recorded_child_logging_defaults`), not a
 choice for the file. The file's filter is set instead by `AH_LLM_API_PROXY_LOG`,
 which the wrapper inherits like any variable of its caller's: an `EnvFilter`
@@ -388,7 +389,46 @@ quoted, so a key after a newline, which the quoting shows as `\n`, is
 caught as well. Whatever the filter, the
 credential-bearing targets stay
 capped. A launch that logs to its stdout or stderr still follows `RUST_LOG`
-and ignores `AH_LLM_API_PROXY_LOG`.
+and ignores `AH_LLM_API_PROXY_LOG`. An explicit `--log-level` wins over
+either variable (below).
+
+Every `llm-api-proxy` command also takes the logging flags of the CLI policy
+([Logging-Guidelines.md § Command-Line Interface Policy](Logging-Guidelines.md#command-line-interface-policy)):
+`--log-file`, `--log-dir`, `--log-level` and `--log-format`, before or after
+the subcommand (`ah_logging::CliLoggingArgs`, global to the subcommands).
+Where a command logs is decided in this order
+(`LogDestination::resolve` in `crates/llm-api-proxy/src/main.rs`):
+
+1. `--log-file` / `--log-dir`, for every command: the file they name
+   (`--log-dir` alone names `llm-api-proxy.log` in it). An explicit flag wins
+   over `AH_LOG_FILE`. An empty value names nothing.
+2. `AH_LOG_FILE`, only for a command `ah` starts. `ah` starts only
+   `raw-tls-mitm-launch --inherit-child-stdio`: the request-capture wrapper
+   of a local launch, the same in collection mode, and the device relay of a
+   remote-proxy launch; `ah agent start` sets `AH_LOG_FILE` on it to its own
+   log file. An agent's shell inside an `ah` session inherits `ah`'s
+   `AH_LOG_FILE`, so `proxy`, `serve-remote`, `raw-tls-mitm`,
+   `credential-broker-serve`, `account-cache-simulator`, `test-server` and a
+   launch without `--inherit-child-stdio` ignore it: run there by hand, they
+   do not log into `ah`'s file. A terminal-sharing launch run by hand in such
+   a shell cannot be told apart from `ah`'s, and logs into `AH_LOG_FILE` too.
+3. A launch sharing the agent's terminal (`--inherit-child-stdio`) never logs
+   to it: without either of the above it logs to the standard
+   `llm-api-proxy.log`.
+4. Otherwise the operator's terminal: stdout, except the device relay without
+   inherited stdio, which keeps stderr.
+
+The filter is, for every destination: `--log-level <LEVEL>` when given, which
+sets that level for every target and wins over the variables, as the CLI
+policy has it ([Logging-Guidelines.md § Environment Variable Integration](Logging-Guidelines.md#environment-variable-integration)):
+both are inherited, and an agent's shell in a recorded session carries the
+recorder's `RUST_LOG=error`, which must not silently overrule a flag typed
+there; else the destination's variable when set and it parses
+(`AH_LLM_API_PROXY_LOG` for a file, `RUST_LOG` for stdout or stderr); else the
+default `info,llm_api_proxy=debug`. The credential-bearing targets
+stay capped whatever the filter. `--log-format json` writes JSON records to
+the file or the terminal; plaintext is the default. A file log keeps the
+`fmt` layer's ANSI colour codes, as `ah`'s file logs do.
 
 While the agent runs, nothing of the wrapper's reaches stderr either. It
 reserves its stderr from the agent's start to its exit
