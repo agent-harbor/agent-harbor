@@ -2,7 +2,8 @@
 
 * Issue
   :PROPERTIES:
-  :status: FIXED -- proven red/green on the runner host; CI verdict pending
+  :status: FIXED in two steps -- the helper (bd4bd95419) and then the test's own
+           sandbox (see "The first fix was right and the test stayed blind")
   :recorded: 2026-11-08
   :observed_in: =lint= job 128803508750 on promotion sha ddca13f39a (gpu-server-001)
   :area: scripts/lib/nix-gc-roots.sh, tests/nix_gc_roots_test.py
@@ -138,6 +139,55 @@
     which was never informative: the helper sets that variable without
     =export=, so a child =nix= can never see it. It now prints the roots the
     client could see and names the private-/tmp cause.
+
+* The first fix was right and the test stayed blind
+
+  The helper fix went to CI and =lint= failed again, which the diagnostic in the
+  same change explained in one line (run 42508069873, job 128815734438, on
+  =agents-to-dev-2026-10-29= head a9e5c3362f, 2026-11-08 18:53Z):
+
+  #+begin_example
+  stub: --delete SUCCEEDED on /nix/store/50zj8a9rvxmawvca3f11kf1xdvid9wpi-ah-portable -- the caller's root did not hold
+  stub: roots this client could see: <none>
+  stub: a root the daemon cannot resolve is ignored without a word
+  stub: (private /tmp -- see the note in scripts/lib/nix-gc-roots.sh)
+  FAIL unrooted_path_is_deleted_rooted_path_is_kept
+  PASS roots_live_where_the_daemon_can_resolve_them
+  FAIL electron_stager_survives_collection
+  Nix GC roots FAILED
+  #+end_example
+
+  =<none>= is the tell. Not a root that failed to hold: *no root at all* in the
+  daemon's answer. And the new contract case passed beside the two failures,
+  which is the shape of an assertion that checks obedience rather than effect.
+
+  The sandbox is built by =tempfile.TemporaryDirectory()=, which follows TMPDIR,
+  and under =nix develop= TMPDIR is =/tmp/nix-shell.XXXXXX=:
+
+  #+begin_example
+  /tmp/nix-shell.dXqXIA/ah-nix-gc-roots-test-_yji0f7w/tree/scripts/lib/nix-gc-roots.sh
+  #+end_example
+
+  So =<tree>/target= was still inside the job's private /tmp. Inside that
+  sandbox no location is daemon-visible, so no choice the helper makes within it
+  can be right, and the two cases that exercise a real root could not pass
+  wherever the roots went.
+
+  Two changes followed. The sandbox now lives under the checkout's =target/= (a
+  real path on the host, gitignored), and
+  =roots_live_where_the_daemon_can_resolve_them= builds a fixture through the
+  helper and asserts =nix-store --query --roots= returns something for it --
+  the daemon's own answer, which is what the case claims to test.
+
+  The production fix never changed: both Linux stagers and the three
+  =build-*-darwin= recipes source the helper from the checkout, so their roots go
+  under the checkout's =target/=, which the daemon resolves. Verified on
+  aarch64-darwin: all six cases pass, including the new assertion.
+
+  The lesson is about the assertion, not the paths: "the helper put its roots
+  where I told it to" is cheap to satisfy and was satisfied while the mechanism
+  was still broken. "The daemon reports a root" cannot be satisfied by obedience
+  alone.
 
 * Note for the fleet
 
