@@ -115,3 +115,35 @@ because `record.rs` handles `Event::Resize` only with `autoresize()`. The fix
 this note was written; see `git log` for the landing and the g37 issue for
 the evidence that would confirm it was the fleet incident's cause. Recording
 003's bytes stay out of the repo.
+
+## State when ux-hunt2 stopped (2026-11-09 ~04:50, context limit)
+
+- Local commits, not yet pushed: 0a5f89862 (close the F issue) and ea52cc1ec plus
+  this note. They need a rebase onto `agents`, which needs a clean tree.
+- Uncommitted in the tree: the g37 fix, implemented and green but **not yet
+  reviewed**. It touches `crates/ah-tui/src/{terminal,record,agent_session_loop}.rs`,
+  `crates/ah-tui/src/llm_traffic/mod.rs`,
+  `crates/ah-tui/tests/live_recorder_repaint.rs`, `specs/ah-agent-record.md`
+  §6 and the g37 issue.
+  - The new `terminal::redraw_in_full_after_resize` clears and redraws on
+    every `Event::Resize`.
+  - Three synthetic tests (same-size resize on the primary screen and on the
+    alternate screen; a stalled loop) were red on the old handler and are
+    green; fmt and clippy are clean.
+  - The implementer's evidence logs are in the old session's scratchpad
+    (`g37-red-evidence.log`, `g37-final.log`, `g37-base*.log`).
+- Next steps:
+  1. An adversarial reviewer reproduces the red run and commits the fix.
+  2. `git rebase origin/agents`, then `git submodule update --init platform`.
+  3. Push from inside `nix develop`.
+  4. Keep the g37 issue open: the fix fits the symptom, but it is not
+     confirmed as the fleet incident's cause.
+- The `ah-tui` package run had 21 failures. All were there before the change:
+  - most are already filed (the native-question follow-ups; the model-defaults
+    drift; the transparent-capture snapshots);
+  - three snapshot_indicator tests (`codex_tui`, `cursor_tui`, `goose`) fail
+    on unchanged code and have **no issue yet**. File one.
+- `dashboard_loop.rs` probably has the same same-size-resize bug. It is not
+  changed, because it avoids clearing on purpose to prevent flicker. Ask the
+  manager.
+- The six g37 follow-up decisions are still waiting on the manager.
