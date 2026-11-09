@@ -31,23 +31,32 @@ if [ -z "${NAGLE_INNER:-}" ]; then
 fi
 WORK=$(mktemp -d)
 ip link set lo up
-unshare -n sh -c 'ip link set lo up; exec sleep 3000' & CLIENT=$!
+unshare -n sh -c 'ip link set lo up; exec sleep 3000' &
+CLIENT=$!
 trap 'touch "$WORK/hold.json.stop"; sleep 5; kill "$CLIENT" 2>/dev/null || true; rm -rf "$WORK"' EXIT
 sleep 1
 ip link add vA type veth peer name vB netns "$CLIENT"
-ip addr add 10.9.0.1/24 dev vA; ip link set vA up
+ip addr add 10.9.0.1/24 dev vA
+ip link set vA up
 nsenter -t "$CLIENT" -n sh -c 'ip addr add 10.9.0.2/24 dev vB; ip link set vB up'
 tc qdisc replace dev vA root netem delay "${ONE_WAY_MS}ms"
 nsenter -t "$CLIENT" -n tc qdisc replace dev vB root netem delay "${ONE_WAY_MS}ms"
 # Autocorking holds small writes while an earlier segment still sits in a qdisc,
 # which netem makes last the whole delay; a real NIC frees it in microseconds.
-echo 0 > /proc/sys/net/ipv4/tcp_autocorking
+echo 0 >/proc/sys/net/ipv4/tcp_autocorking
 (cd "$HERE" && AH_BENCH_REST_HOST=0.0.0.0 TERMINAL_LATENCY_REMOTE_HOLD="$WORK/hold.json" \
   PLAYWRIGHT_CHROMIUM_EXECUTABLE="${PLAYWRIGHT_CHROMIUM_EXECUTABLE:-$(command -v chromium)}" \
   node ../../../node_modules/playwright/cli.js test bench_webui_terminal_latency.spec.ts -g hub \
-  > "$WORK/hub.log" 2>&1) &
-for _ in $(seq 120); do [ -f "$WORK/hold.json" ] && break; sleep 2; done
-[ -f "$WORK/hold.json" ] || { echo "the hub did not come up"; tail -20 "$WORK/hub.log"; exit 2; }
+  >"$WORK/hub.log" 2>&1) &
+for _ in $(seq 120); do
+  [ -f "$WORK/hold.json" ] && break
+  sleep 2
+done
+[ -f "$WORK/hold.json" ] || {
+  echo "the hub did not come up"
+  tail -20 "$WORK/hub.log"
+  exit 2
+}
 PORT=$(sed 's/.*"port":"\([0-9]*\)".*/\1/' "$WORK/hold.json")
 SESSION=$(sed 's/.*"sessionId":"\([^"]*\)".*/\1/' "$WORK/hold.json")
 AH_PROBE_API_KEY=$(sed 's/.*"apiKey":"\([^"]*\)".*/\1/' "$WORK/hold.json") export AH_PROBE_API_KEY
