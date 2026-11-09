@@ -1,0 +1,58 @@
+#+TITLE: The removal-policy table assumes =/etc/ssl/certs= is not a mount point
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-11-09
+  :observed_in: agent-harbor =agents= at d609ae67bec; Linux aarch64 (the nix-darwin linux-builder VM, 8 vCPUs); a lean nix shell with Rust 1.94.1 and cargo-nextest
+  :area: crates/ah-command-trace-server/src/exec_policy.rs (tests::test_removal_policy_table)
+  :END:
+
+* Observed
+
+  =ah-command-trace-server exec_policy::tests::test_removal_policy_table=
+  fails on the linux-builder VM with three rows that name =/etc/ssl/certs=
+  as "a path outside the paths this session may write":
+
+  #+begin_example
+  3 of 122 removal-policy rows disagreed with the policy:
+    find -exec rm outside it
+      argv:     ["find", "/etc/ssl/certs", "-type", "f", "-exec", "/bin/rm", "{}", ";"]
+      expected: Deny("outside the paths this session may write")
+      got:      Deny { reason: "find: /etc/ssl/certs resolves to /etc/ssl/certs — a mount point" }
+    a git clean pathspec outside the workspace
+      argv:     ["git", "clean", "-xdf", "--", "/etc/ssl/certs"]
+      got:      Deny { reason: "git clean: /etc/ssl/certs resolves to /etc/ssl/certs — a mount point" }
+    a git clean pathspec outside the workspace, with no --
+      argv:     ["git", "clean", "-xdf", "/etc/ssl/certs"]
+      got:      Deny { reason: "git clean: /etc/ssl/certs resolves to /etc/ssl/certs — a mount point" }
+  #+end_example
+
+  On that VM =/etc/ssl/certs= is a 9p share from the host
+  (=/proc/self/mountinfo=: =/etc/ssl/certs rw,relatime shared:2 - 9p certs=).
+  The policy reads the host's mount table (=host_mount_points=) and refuses
+  the removal for the more critical reason, which is correct; the rows'
+  expected reason is what is wrong for this host. The test passes on macOS
+  and on Linux hosts whose =/etc/ssl/certs= is an ordinary directory.
+
+  Four other failures of the package in the same lean shell were artifacts
+  of how it was run, not defects: the anti-halting tests need the
+  =ah-hang-diag-fixtures= binaries (=just build-rust-test-binaries=), and
+  with the source copied without =.git= =scripts/run-test-suite.sh= did not
+  move =TMPDIR= off =/tmp/nix-shell-*=, which lies under the always-writable
+  =/tmp= root. With the fixtures built and =TMPDIR= under =$HOME= only this
+  test failed (128 of 129 passed).
+
+* Expected
+
+  The table's verdicts hold on any host the suite runs on
+  (=specs/Agent-Safety-Prompts.md=, the destructive class): a row that
+  checks "outside the writable set" names a path that is neither a mount
+  point nor above one.
+
+* Possible directions
+
+  - Use a directory the test creates outside the workspace and the
+    writable roots (one with no canary under it) for these three rows.
+  - Or choose the row's path at run time from system directories that are
+    not in =host_mount_points()=.
