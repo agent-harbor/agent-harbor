@@ -156,7 +156,7 @@
 
 ** M4: Context breakdown computed at the proxy (LRC-AREQ4)
    :PROPERTIES:
-   :status: planned
+   :status: blocked
    :depends_on: M2
    :END:
 
