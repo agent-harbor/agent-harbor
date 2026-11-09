@@ -73,10 +73,10 @@ pub use checkpoint_publisher::{
 pub use claude_ledger::{ClaudeTaskLedger, parse_rfc3339_ms};
 pub use declaration::declaration_for_software;
 pub use declaration::{
-    DECLARATIONS, LiveUpgradeDeclaration, Measured, ResumeBehavior, declaration_for,
+    DECLARATIONS, DraftSource, LiveUpgradeDeclaration, Measured, ResumeBehavior, declaration_for,
 };
 pub use discrepancy::{ActivityDiscrepancy, reconcile_running};
-pub use draft::{DraftStore, bracketed_paste, read_screen_draft};
+pub use draft::{DraftStore, bracketed_paste, read_draft, read_screen_draft};
 pub use probe::{
     ProbeCache, ProbeCheck, ProbeObservation, ProbeOutcome, ProbeRunner, ProbeUnavailable, evaluate,
 };

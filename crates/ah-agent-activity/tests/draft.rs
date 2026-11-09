@@ -6,7 +6,10 @@
 //! 0600 file outside the capture, and typed back after the resume without
 //! being submitted.
 
-use ah_agent_activity::{Draft, DraftStore, PromptFrame, bracketed_paste, read_screen_draft};
+use ah_agent_activity::{
+    Draft, DraftSource, DraftStore, PromptFrame, bracketed_paste, declaration_for, read_draft,
+    read_screen_draft,
+};
 
 #[test]
 fn draft_is_read_from_the_input_line() {
@@ -141,4 +144,154 @@ fn draft_file_is_private_and_removed_after_restore() {
 
     store.remove("session-1").unwrap();
     assert!(!path.exists(), "deleted after a successful restore");
+}
+
+// codex keeps its composer draft only in the TUI's memory (measured on 0.165.0,
+// specs/evidence/live-upgrades-lu-m5/codex-draft-store.md): no file under its
+// home, no database row and no app-server method holds it, and it draws no edge
+// that shows where the composer ends. A non-empty codex draft is therefore not
+// readable whole, and nothing may restore a truncated one.
+
+fn rows(screen: &str) -> Vec<&str> {
+    screen.lines().collect()
+}
+
+#[test]
+fn only_codex_declares_that_its_draft_is_readable_when_empty_only() {
+    for declaration in ah_agent_activity::DECLARATIONS {
+        let expected = if declaration.agent == "codex" {
+            DraftSource::EmptyOnly {
+                placeholder: "Ask Codex to do anything",
+            }
+        } else {
+            DraftSource::Screen
+        };
+        assert_eq!(declaration.draft, expected, "{}", declaration.agent);
+    }
+}
+
+/// The real four-row draft of codex 0.165.0 (the fixture of the composer tests).
+#[test]
+fn a_codex_multi_row_draft_is_unreadable_not_truncated() {
+    let codex = declaration_for("codex").unwrap();
+    let screen = include_str!("fixtures/drafts/codex-draft4.screen");
+    assert_eq!(read_draft(codex, &rows(screen)), Draft::Unreadable);
+}
+
+/// A one-row draft is unreadable too: the screen cannot tell it from the first
+/// row of a longer one whose footer is indented like a continuation.
+#[test]
+fn a_codex_one_row_draft_is_unreadable() {
+    let codex = declaration_for("codex").unwrap();
+    let screen = ["› fix the flaky test", "", "  mock-model default · /work"];
+    assert_eq!(read_draft(codex, &screen), Draft::Unreadable);
+}
+
+/// The idle codex shows its placeholder in the composer (both real fixtures),
+/// and the terminal model gives its text like a typed draft's. Reading it as a
+/// draft would report an unsent input at every restart of an idle codex.
+#[test]
+fn the_codex_placeholder_and_the_bare_glyph_are_an_empty_draft() {
+    let codex = declaration_for("codex").unwrap();
+    for fixture in [
+        include_str!("fixtures/idle-prompts/codex-idle.screen"),
+        include_str!("fixtures/idle-prompts/codex-after-turn.screen"),
+    ] {
+        assert_eq!(read_draft(codex, &rows(fixture)), Draft::Empty);
+    }
+    let bare = ["›", "", "  mock-model default · /work"];
+    assert_eq!(read_draft(codex, &bare), Draft::Empty);
+}
+
+/// A draft that merely starts with the placeholder's words is a draft.
+#[test]
+fn text_that_only_begins_like_the_placeholder_is_an_unreadable_draft() {
+    let codex = declaration_for("codex").unwrap();
+    let screen = [
+        "› Ask Codex to do anything else",
+        "",
+        "  mock-model default · /work",
+    ];
+    assert_eq!(read_draft(codex, &screen), Draft::Unreadable);
+}
+
+#[test]
+fn a_codex_screen_with_no_prompt_is_unreadable() {
+    let codex = declaration_for("codex").unwrap();
+    assert_eq!(
+        read_draft(codex, &["a dialog", "  1. Yes"]),
+        Draft::Unreadable
+    );
+}
+
+/// The other agents keep reading a one-row draft from the screen.
+#[test]
+fn a_one_row_draft_of_a_screen_agent_is_still_read() {
+    let claude = declaration_for("claude-code").unwrap();
+    let screen = [RULE, "❯ fix the flaky test", RULE, "  ? for shortcuts"];
+    assert_eq!(
+        read_draft(claude, &screen),
+        Draft::Text("fix the flaky test".into())
+    );
+}
+
+// The composer can hold a draft whose first row is empty (Ctrl-J, or a paste
+// that starts with a newline). The input row is then the bare glyph, so it must
+// not read as an empty draft while rows of text follow it. Screens measured on
+// codex 0.165.0 (2026-11-09, lab; `codex-draft-store.md`): the idle composer is
+// the placeholder, a blank row and two footer rows; a draft's text is followed
+// by a blank row and one footer row.
+
+const CODEX_FOOTER: &str = "  mock-model default · /work";
+
+/// A draft that starts with a newline is a draft, not an empty composer.
+#[test]
+fn a_codex_draft_with_an_empty_first_row_is_unreadable() {
+    let codex = declaration_for("codex").unwrap();
+    for screen in [
+        vec!["›", "  hello", "", CODEX_FOOTER],
+        vec!["›", "", "  hello", "", CODEX_FOOTER],
+        vec!["›", "  hello", "  world", "", CODEX_FOOTER],
+    ] {
+        assert_eq!(read_draft(codex, &screen), Draft::Unreadable, "{screen:?}");
+    }
+}
+
+/// Newlines or spaces alone are no draft, and the idle composer with its two
+/// footer rows is empty.
+#[test]
+fn a_blank_codex_composer_is_an_empty_draft() {
+    let codex = declaration_for("codex").unwrap();
+    for screen in [
+        vec!["›", "", CODEX_FOOTER],
+        vec!["›", "", "", "", CODEX_FOOTER],
+        vec![
+            "› Ask Codex to do anything",
+            "",
+            CODEX_FOOTER,
+            "  ← for agents · ? for shortcuts",
+        ],
+        vec!["›"],
+    ] {
+        assert_eq!(read_draft(codex, &screen), Draft::Empty, "{screen:?}");
+    }
+}
+
+/// The same hole in a composer between rules: a bare glyph row with text below
+/// it, before the closing rule, is a draft.
+#[test]
+fn an_empty_first_row_with_rows_below_between_rules_is_an_unreadable_draft() {
+    for prompt in ["❯ ", "> "] {
+        let glyph = prompt.trim_end();
+        let screen = [RULE, glyph, "  hello", RULE, "  footer"];
+        assert_eq!(
+            read_screen_draft(&screen, prompt, PromptFrame::Ruled),
+            Draft::Unreadable
+        );
+        let empty = [RULE, glyph, RULE, "  footer"];
+        assert_eq!(
+            read_screen_draft(&empty, prompt, PromptFrame::Ruled),
+            Draft::Empty
+        );
+    }
 }

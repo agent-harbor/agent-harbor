@@ -744,10 +744,20 @@ carried across the restart ([OD-4](#od-4-a-half-typed-prompt-at-the-checkpoint))
   prompt is recognized by the composer's own edges (the rules around Claude
   Code's and agy's, grok's box, opencode's `╹▀` edge), so the rows of a
   multi-line draft are not mistaken for a dialog. codex draws its composer
-  with no edge and its footer is indented like a draft's rows, so a codex
-  draft whose extra rows and footer together exceed four rows reads as
-  unknown and blocks, and the capture reads only the first row of a shorter
-  one (an open item, LU-M5).
+  with no edge and keeps its draft only in memory (measured on 0.165.0: no
+  file, database row or app-server method holds it; `specs/evidence/live-upgrades-lu-m5/codex-draft-store.md`),
+  so the screen cannot show where the draft ends: the declaration's `draft`
+  is `EmptyOnly`, an empty composer (or its placeholder) is an empty draft,
+  and every other codex draft is not readable and is reported, never restored
+  truncated. A composer is empty only when nothing but the footer follows
+  its input row (a draft that starts with a newline has text on the rows
+  below an empty first row, which reads as a draft in every agent whose
+  composer has an edge to tell it by). The placeholder is matched whole: a
+  codex narrower than the placeholder truncates it and reads as a draft
+  (a spurious report, the safe side), and a person who types the placeholder
+  itself loses nothing but that sentence. Its footer, indented like a draft's rows, can still make a draft
+  of more than three extra rows read as unknown and block (an open item,
+  LU-M5).
 - **Restore.** After the resume is confirmed and before the runner sends
   `RunnerReplaced` (so before viewers flush the keystrokes they buffered,
   step 6 of § Stop and resume), the runner types the draft back into the

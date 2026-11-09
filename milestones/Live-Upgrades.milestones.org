@@ -529,18 +529,20 @@
         prompt": measured, none exist apart from drafts: Claude Code's and
         agy's, codex's and grok's slash popups, =@= completion, codex's queued
         messages all draw above the composer.
+      - [X] codex's draft (lu-m5e, 2026-11-09; manager chose the codex-store
+        option, else report unreadable): codex 0.165.0 keeps the draft only in
+        memory (=specs/evidence/live-upgrades-lu-m5/codex-draft-store.md=), so
+        =DraftSource::EmptyOnly= reads an empty composer or its placeholder as
+        empty and every other codex draft as unreadable, never truncated
+        (=read_draft=, tests in =tests/draft.rs= fail with it off). Ctrl-C
+        writes the whole draft to =history.jsonl=: noted as an option, not used.
       - [ ] Open: codex draws no edge and indents its footer like a draft's
         rows, so a codex draft of more than three extra rows still reads
-        unknown (blocks the checkpoint), and the capture reads only the first
-        row of a codex draft that still reads as idle. A dialog of four rows or
+        unknown (blocks the checkpoint). A dialog of four rows or
         fewer under a stale echo still reads idle in codex's unframed layout,
         and one of three rows or fewer under a stale echo with rules around
         it in the others; none captured. A pointer-row menu in a grok box
-        whose rows are not numbered or pointed reads like a draft. Product
-        decision pending for codex's draft: read the first row (today: a
-        multi-line draft is restored truncated), report every non-empty codex
-        draft as unreadable (a one-line draft is no longer restored), or read
-        codex's own draft store (unmeasured).
+        whose rows are not numbered or pointed reads like a draft.
       - Lab: =idle-prompt-lab.sh= takes =LAB_TOOL=1= (the first answer is a
         tool call or question, =LAB_DIALOG=cmd|write|question=), =LAB_ASK=1=
         (each agent set to ask), =LAB_NOTRUST=1=, =LAB_CMD=, =LAB_MOCK_VER=
