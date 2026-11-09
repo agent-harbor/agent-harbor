@@ -1071,6 +1071,15 @@ and every other user of the fork follows them too:
   stays on it instead of waiting to wrap, so the next character is printed
   over it. A selector that reaches it from the first column of the row
   below, after that row wrapped, leaves the cursor where it is.
+- **IND and NEL move down a row.** IND (`ESC D`) moves the cursor down one
+  row in its column and scrolls the scroll region at its bottom margin, as
+  LF does; NEL (`ESC E`) is a carriage return and an IND
+  (<https://invisible-island.net/xterm/ctlseqs/ctlseqs.html>, `IND`,
+  `NEL`). After a character in the last column, IND keeps the cursor
+  waiting to wrap, as LF, `VPA` and RI do, so the next character wraps onto
+  the row below the one IND moved to; NEL's carriage return ends the wait. tmux 3.6a does the same.
+  `VPR` (`CSI Ps e`) and `HPR` (`CSI Ps a`) are left ignored: xterm defines
+  them, but tmux 3.6a ignores both, and the parser follows tmux there.
 
 **Alternate screen in the headless mirror.** With `--no-viewer` the
 recorder mirrors the agent's output to its own terminal (normally a tmux

@@ -8241,6 +8241,58 @@ mod tests {
     }
 
     /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm":
+    /// IND (`ESC D`) moves the cursor down one row and keeps its column, and
+    /// NEL (`ESC E`) also returns it to column 1, as tmux 3.6a does with
+    /// these bytes on an 8x20 screen. After a character in the last column
+    /// IND, like LF, keeps the cursor waiting to wrap, so the next character
+    /// wraps one row further; NEL's carriage return ends the wait. The fork
+    /// ignored both, so the next character was printed on the same row, or
+    /// wrapped onto the row right below a last-column character.
+    #[test]
+    fn ind_and_nel_move_down_as_in_tmux() {
+        let mut log = TestLog::new("ind_and_nel_move_down_as_in_tmux");
+        let full = "abcdefghijklmnopqrst";
+        for (name, bytes, expected_rows, cursor) in [
+            (
+                "IND, middle",
+                "\x1b[3;5Hab\x1bDX".to_string(),
+                vec![(2, "    ab".to_string()), (3, "      X".to_string())],
+                (3u16, 7u16),
+            ),
+            (
+                "IND, after a last-column character",
+                format!("\x1b[3;1H{full}\x1bDX"),
+                vec![(2, full.to_string()), (4, "X".to_string())],
+                (4, 1),
+            ),
+            (
+                "NEL, middle",
+                "\x1b[3;5Hab\x1bEX".to_string(),
+                vec![(2, "    ab".to_string()), (3, "X".to_string())],
+                (3, 1),
+            ),
+            (
+                "NEL, after a last-column character",
+                format!("\x1b[3;1H{full}\x1bEX"),
+                vec![(2, full.to_string()), (3, "X".to_string())],
+                (3, 1),
+            ),
+        ] {
+            let mut state = TerminalState::new_with_scrollback(8, 20, 100);
+            state.process_data(bytes.as_bytes());
+            let rows = visible_rows(&state);
+            let position = state.parser().screen().cursor_position();
+            log.record(&format!("{name}: {rows:?}, cursor {position:?}"));
+            let mut expected = vec![String::new(); 8];
+            for (row, text) in expected_rows {
+                expected[row] = text;
+            }
+            assert_eq!(rows, expected, "{name}: the screen tmux shows");
+            assert_eq!(position, cursor, "{name}: the cursor where tmux has it");
+        }
+    }
+
+    /// `specs/ah-agent-record.md` § 7.2, "Where the parser follows xterm":
     /// an emoji base with VARIATION SELECTOR-16 is two columns wide, as in
     /// tmux 3.6, Claude Code and `unicode-width`: the text after it starts
     /// two columns on. The parser makes it a wide cell, so text taken from
