@@ -14,7 +14,7 @@ use crate::declaration::LiveUpgradeDeclaration;
 use crate::probe::{ProbeCheck, ProbeUnavailable};
 use crate::probe_agents::{end_leftovers, prepare_agent_lab};
 use crate::probe_exec::ScratchHome;
-use crate::probe_mock::{ScenarioMock, free_port};
+use crate::probe_mock::{RequestLog, ScenarioMock, free_port};
 use crate::probe_screen::{ScreenObservation, run_screen_checks};
 
 /// Runs executables through the scenario against the mock binary at
@@ -57,6 +57,7 @@ impl LabScreenDriver {
             lab.mock_agent_type,
             version,
             &root.path().join("mock.log"),
+            lab.session.request_log.as_ref().map(RequestLog::path),
         )
         .map_err(|error| unavailable(format!("could not start the scenario mock: {error}")))?;
         run_screen_checks(&lab.session)

@@ -54,7 +54,15 @@
 # how it treats a process whose /proc it cannot read, is shared with the
 # in-target pruning: scripts/lib/cargo-target-holders.sh.
 #
-# Without /proc (macOS) nothing can be proved unheld, so nothing is evicted.
+# Without /proc (macOS) nothing can be proved unheld, so nothing is evicted,
+# and the sweep says so rather than report a quiet success: on any host but
+# Linux it refuses before it locates or launches anything, prints why and the
+# sweeps that do work there, and exits 78 (EX_CONFIG, this repo's "the host
+# cannot supply what this run needs"; ah_refuse_off_linux in
+# scripts/lib/cargo-target-holders.sh). The dev shell launches it with its
+# output discarded and its status ignored, so shell entry is unaffected. A
+# Linux host whose /proc is unreadable or namespaced still exits 0 with
+# "nothing evicted": the sweep can run there, it just cannot see every holder.
 #
 # COST
 # ----
@@ -78,6 +86,13 @@ set -euo pipefail
 # fed by a process substitution runs external commands while the substituted
 # process is still alive -- `scan_flocks` and scripts/sweep-cargo-target.sh
 # both hit it. Command substitutions into here-strings do not.
+
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
+# The holder detector, and the off-Linux refusal and alternatives that --help
+# prints, so sourced before the arguments are read.
+# shellcheck source=scripts/lib/cargo-target-holders.sh
+. "$script_dir/lib/cargo-target-holders.sh"
 
 cap_spec=""
 cap_percent=40
@@ -140,9 +155,15 @@ Usage: scripts/sweep-cargo-target-lru.sh [options]
   --assume-free-gb=N    Use N GiB as the volume's free space. For tests.
   -h, --help            Show this help.
 
+Linux only. Without /proc (macOS) nothing can be proved unheld, so there the
+sweep evicts nothing and exits 78 (specs/Cargo-Target-Lifetime.md,
+"Out of scope").
+
 See the comment block at the top of this script and
 docs/contributors/Cargo-Target-Disk-Policy.md § 6.
+
 EOF
+  ah_no_proc_alternatives
 }
 
 for arg in "$@"; do
@@ -208,13 +229,16 @@ if [[ -n "$cap_spec" ]]; then
   }
 fi
 
+# ── Linux only ────────────────────────────────────────────────────────────
+# Before the root is located or a worker launched: without /proc no dir can be
+# proved unheld, and a run that could never evict anything must not look like
+# one that found nothing to evict.
+ah_refuse_off_linux sweep-cargo-target-lru "target dir" \
+  "Nothing was evicted." || exit $?
+
 # ── Locate the root ───────────────────────────────────────────────────────
-script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
-self="$script_dir/$(basename "${BASH_SOURCE[0]}")"
 # shellcheck source=scripts/lib/cargo-target-root.sh
 . "$script_dir/lib/cargo-target-root.sh"
-# shellcheck source=scripts/lib/cargo-target-holders.sh
-. "$script_dir/lib/cargo-target-holders.sh"
 target_root="$(ah_cargo_target_root "$root_override")"
 
 if [[ ! -d "$target_root" ]]; then
@@ -233,7 +257,8 @@ fi
 canonical_root="$(cd "$target_root" && pwd -P)"
 
 if unavailable="$(ah_holders_unavailable)"; then
-  # Quiet from the dev shell: this is the expected state on macOS.
+  # Only a Linux host gets here (macOS was refused above): /proc is
+  # unreadable or namespaced. Quiet from the dev shell.
   ((background)) || echo "sweep-cargo-target-lru: $unavailable; nothing evicted"
   exit 0
 fi

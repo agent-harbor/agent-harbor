@@ -616,11 +616,19 @@
           five agents pass in the lab
           (=crates/ah-agent-activity/tests/probe_lab_agents.rs=, ignored unless
           =AH_PROBE_LAB_MOCK= names the mock).
-        - [ ] The hook, relay and mock checks (=turn_end_report=,
-          =tool_is_relay_child=, the mock receiving the earlier turns after the
-          resume), and the =ScenarioDriver= impl that joins them to the screen
-          checks. Until then a version outside =tested_versions= reports
-          =probe unavailable=.
+        - [X] The mock check on resumed history (lu-m5e): after the resume a
+          second prompt is typed and the mock's request log
+          (=--request-log --log-body --minimize-logs=, =RequestLog=) must hold
+          one request with both prompts, so an agent that draws its history
+          but starts a new conversation fails (=ScreenObservation::resume_history_sent=;
+          =tests/probe_request_log.rs=, =probe_tmux.rs=, the real five agents
+          pass in the lab on 2026-11-09 with the two-step scenario; an agent that
+          resumes with a summary or a server-side thread id and not the turn's
+          text would fail it).
+        - [ ] The hook and relay checks (=turn_end_report=,
+          =tool_is_relay_child=), and the =ScenarioDriver= impl that joins them
+          to the screen and mock checks. Until then a version outside
+          =tested_versions= reports =probe unavailable=.
 
 *** Verification
     - =checkpoint_waits_for_running_tool=, =checkpoint_waits_for_open_menu=,

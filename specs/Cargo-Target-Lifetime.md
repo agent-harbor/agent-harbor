@@ -147,4 +147,7 @@ _Observed by:_ `a_root_not_named_cargo_target_is_refused` and
 - The Nix store, which has its own budget (infra `mcl.nixStoreBudgetGc`).
 - `target/` inside a worktree, which the dev shell no longer uses.
 - Hosts without `/proc`. macOS evicts nothing, because "held" cannot be
-  established there; CTL-AREQ3 wins over CTL-AREQ1.
+  established there; CTL-AREQ3 wins over CTL-AREQ1. Asked to sweep or prune
+  there anyway, the LRU sweep and the unit pruner refuse with a non-zero
+  status and name the sweeps that do work there, rather than report a run
+  that removed nothing.

@@ -24,7 +24,8 @@
 # outputs alike, so Cargo's freshness checks see the same order as before.
 #
 # The fixture target dir lives in a temporary `cargo-target` root; no real
-# target directory is read or written. Linux only: "held" reads /proc.
+# target directory is read or written. Linux only, but for case 0, which checks
+# that the pruner refuses every other host: "held" reads /proc.
 
 set -uo pipefail
 
@@ -51,9 +52,71 @@ check() {
   fi
 }
 
+# ── Case 0 (every host): off Linux the pruner refuses, and says so ─────────
+# The pruner is Linux only by design (specs/Cargo-Target-Lifetime.md, "Out of
+# scope": without /proc nothing can be proved unheld). What this pins is that
+# it refuses LOUDLY and touches nothing: exit 78 with the reason and the macOS
+# alternatives on stderr, and no target, state dir, use-stamp or detached
+# worker, in each of its three modes. A `uname` on PATH that answers Darwin
+# runs the same case on Linux; on macOS the real one already does. No Cargo is
+# needed, so this runs before the Linux-only skip below.
+off_linux_case() {
+  local scratch bin target checkout mode out status ok=yes detail=""
+  scratch="$(mktemp -d "${TMPDIR:-/tmp}/prune-cargo-target-units-test-host.XXXXXX")" || {
+    check "off_linux_the_pruner_refuses_and_writes_nothing" no "could not create a work directory"
+    return
+  }
+  bin="$scratch/bin"
+  target="$scratch/cargo-target/0000000000000000"
+  checkout="$scratch/checkout"
+  mkdir -p "$bin" "$scratch/cargo-target" "$checkout"
+  printf '#!/bin/sh\necho Darwin\n' >"$bin/uname"
+  chmod +x "$bin/uname"
+  for mode in prune suite-start background; do
+    local args=("--target=$target")
+    case "$mode" in
+    suite-start) args+=(--suite-start --run-id=off-linux "--checkout=$checkout" "--owner-pid=$$") ;;
+    background) args+=(--background) ;;
+    esac
+    out="$(PATH="$bin:$PATH" "$pruner" "${args[@]}" 2>&1 >/dev/null)"
+    status=$?
+    if ((status != 78)); then
+      ok=no
+      detail+="; $mode: exit $status, not 78"
+    fi
+    if [[ "$out" != *"Linux only"* || "$out" != *"just sweep-cargo-target"* ]]; then
+      ok=no
+      detail+="; $mode: stderr does not give the reason and the alternatives: $out"
+    fi
+    if [[ -e "$target" ]]; then
+      ok=no
+      detail+="; $mode: wrote $(find "$target" | head -5 | tr '\n' ' ')"
+      rm -rf "$target"
+    fi
+  done
+  # The refusal is not reached through bad arguments: the same suite-start on
+  # a target that exists is refused as well, and gains nothing under it.
+  mkdir -p "$target"
+  PATH="$bin:$PATH" "$pruner" "--target=$target" --suite-start --run-id=off-linux \
+    "--checkout=$checkout" "--owner-pid=$$" >/dev/null 2>&1
+  status=$?
+  if ((status != 78)) || [[ -n "$(find "$target" -mindepth 1 -maxdepth 1)" ]]; then
+    ok=no
+    detail+="; suite-start on an existing target: exit $status, contents: $(find "$target" -mindepth 1 -maxdepth 1 | tr '\n' ' ')"
+  fi
+  rm -rf "$scratch"
+  check "off_linux_the_pruner_refuses_and_writes_nothing" "$ok" "${detail#; }"
+}
+off_linux_case
+
 if [[ "$(uname -s)" != Linux ]]; then
-  echo "prune-cargo-target-units-test: skipped (Linux only: the held test reads /proc)"
-  exit 0
+  if ((failures == 0)); then
+    echo "prune-cargo-target-units-test: ${case_count} case(s) passed; the rest skipped (Linux only: the held test reads /proc)"
+    exit 0
+  fi
+  echo "prune-cargo-target-units-test: ${failures} of ${case_count} case(s) FAILED" >&2
+  grep '^FAIL ' "$log_file" >&2
+  exit 1
 fi
 for tool in cargo rustc python3 flock; do
   if ! command -v "$tool" >/dev/null 2>&1; then
