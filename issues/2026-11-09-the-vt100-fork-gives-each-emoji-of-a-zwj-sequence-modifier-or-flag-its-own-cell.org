@@ -1,0 +1,99 @@
+#+TITLE: The vt100 fork gives each emoji of a ZWJ sequence, modifier sequence or flag its own cell
+* Issue
+  :PROPERTIES:
+  :status: filed (UX hunt, 2026-11-09; g37 follow-up 4, decided (a) by the manager on 2026-11-09)
+  :recorded: 2026-11-09
+  :observed_in: agent-harbor 1aeb84d11, vt100 fork blocksense-network/vt100-rust agent-harbor 3c3986d, tmux 3.6a, unicode-width 0.2.0, ratatui 0.29.0
+  :area: the vt100 fork's Screen::text, crates/ah-recorder/src/terminal_state.rs, crates/ah-tui/src/view/session_viewer.rs (ansi_content_to_spans), specs/ah-agent-record.md §7.2
+  :related: issues/2026-11-07-the-recorders-terminal-emulator-still-differs-from-tmux-on-ind-emoji-clusters-and-the-headless-parsers.org
+  :END:
+
+* Observed
+
+  The fork's =Screen::text= appends a zero-width character to the cell
+  before the cursor and gives every other character a cell of its own. The
+  later characters of an emoji ZWJ sequence, of an emoji modifier sequence
+  and of a flag are not zero-width, so each emoji in them gets its own cell,
+  although =unicode-width= measures the whole cluster two columns wide and
+  tmux 3.6a lays it out in one two-column cell. The viewer
+  (=ansi_content_to_spans=) draws only the first character of a cell (or
+  the whole of a wide cell ending in U+FE0F), so for =❤️‍🔥=, =⚠️‍🔥=, =🏳️‍🌈= and
+  =👍🏽= the line it draws is also shifted against the fork's grid: ratatui
+  lays out fewer columns than the cells it covers.
+
+  Each case is followed by =X=; "X col" is the 0-based column of the =X=
+  on row 0. tmux 3.6a: a detached 20x6 session (=tmux -L landing4 -f
+  /dev/null new-session -d -x 20 -y 6=), bytes written with =stty -opost=,
+  read with =capture-pane -p= and =#{cursor_x},#{cursor_y}=, cell
+  boundaries checked by writing a =Y= with CUP into the second column.
+  uw: =unicode-width= 0.2.0 =UnicodeWidthStr::width= of the cluster (0.2.2
+  gives the same on every case). ratatui: ratatui 0.29 rendering the
+  cluster and =X= as one =Line= into a 20-wide buffer. "Viewer today": the
+  width ratatui gives what =ansi_content_to_spans= draws for the fork's
+  cells.
+
+  | case                                    | tmux 3.6a X col         | uw  | ratatui X col | fork 3c3986d                    | X col | viewer today |
+  |-----------------------------------------+-------------------------+-----+---------------+---------------------------------+-------+--------------|
+  | =❤= VS16 ZWJ =🔥=                         | 2                       | 2   | 2             | =[❤️‍]W [🔥]W=                     | 4     | 3            |
+  | =⚠= VS16 ZWJ =🔥=                         | 2                       | 2   | 2             | =[⚠️‍]W [🔥]W=                     | 4     | 3            |
+  | =👨= ZWJ =👩= ZWJ =👧=                     | 2                       | 2   | 2             | three wide cells                | 6     | 6            |
+  | =🏳= VS16 ZWJ =🌈=                        | 2                       | 2   | 2             | =[🏳️‍]W [🌈]W=                     | 4     | 3            |
+  | =👍= U+1F3FD                             | 2                       | 2   | 2             | =[👍]W [🏽]W=                     | 4     | 2            |
+  | =🇧= =🇬= (a flag)                          | 2                       | 2   | 2             | two narrow cells                | 2     | 2            |
+  | the first case cut after the ZWJ        | 2                       | 2   | 2             | as uncut                        | 4     | 3            |
+  | the family cut inside a ZWJ's UTF-8     | 2                       | 2   | 2             | as uncut                        | 6     | 6            |
+  | =❤️‍🔥= from col 18 of 20                   | fills 18-19, X wraps    | 2   |               | =🔥= wraps to the next row        | r1 c2 |              |
+  | =👨‍👩‍👧= from col 19 (last)                  | wraps whole, X r1 c2    | 2   |               | wraps, three cells              | r1 c6 |              |
+  | =🇧🇬= from col 19 (last)                    | one narrow cell, cursor stays on it, X over it | 2 | | =🇬= wraps to the next row    | r1 c1 |              |
+  | =a= ZWJ =b=                               | 2 (=a‍= and =b= apart)    | 2   | 2             | same                            | 2     | 2            |
+  | =⚠= U+0301 VS16                          | 2                       | 1   | 1             | one narrow cell                 | 1     | 1            |
+  | =❤= ZWJ =🔥= (no VS16)                     | 1 (one cell)            | 3   | 3             | =[❤‍] [🔥]W=                      | 3     | 3            |
+  | =🇧🇬🇧=                                    | 2 (one cell)            | 3   | 3             | three narrow cells              | 3     | 3            |
+  | =デ= ZWJ =デ=                              | 2 (one cell)            | 4   | 4             | two wide cells                  | 4     | 4            |
+  | =a= U+1F3FD                              | 3 (=a=, then =🏽= wide)   | 3   | 3             | same                            | 3     | 3            |
+  | =👨‍👩‍👧‍👦= (25 bytes)                         | 2                       | 2   | 2             | =[👨‍👩‍👧]W [👦]W= (the cell is full) | 4 | 4           |
+  | U+FE0F in column 0                      | 0 (dropped)             | 0   |               | dropped                         | 0     | 0            |
+  | U+FE0F after an empty cell (col 3)      | 5: the empty cell becomes wide | 1 |          | appended to the empty cell      | 4     | 4            |
+
+  Corrections to the umbrella issue's fourth question:
+
+  - It says =U+2764 U+FE0F U+200D U+1F525= is four columns in the recorder.
+    It is four in the fork at 3c3986d as well; the viewer draws it three.
+  - It says a U+FE0F with no character before it on the row takes a column
+    of its own in tmux. In column 0 tmux drops it. After an empty cell
+    tmux appends it to that cell and makes it two columns wide.
+
+* Expected
+
+  Where tmux 3.6a, =unicode-width= and ratatui agree (every emoji ZWJ
+  sequence, modifier sequence and flag above, cut or not, and at the end of
+  a row), the parser puts the cluster in one cell, wide as
+  =unicode-width= measures it, and the viewer draws the cell's contents
+  whole: parser, viewer and tmux then agree. The character after a ZWJ, an
+  emoji modifier and a regional indicator join the cell before the cursor
+  when UAX #29 makes them one extended grapheme cluster
+  (<https://www.unicode.org/reports/tr29/#Grapheme_Cluster_Boundaries>)
+  and =unicode-width= measures it at most two columns wide. A cluster made
+  two columns wide becomes a wide cell as a character with VS16 does,
+  last-column rule included.
+
+  Where tmux differs from =unicode-width= or UAX #29, the parser follows
+  them, because ratatui lays the viewer's line out with them (§7.2, as
+  landing 2 decided for =a= U+FE0F): =⚠= U+0301 VS16 stays one column,
+  =❤= ZWJ =🔥= without VS16 and =🇧🇬🇧= stay three, =デ= ZWJ =デ= four,
+  =a= ZWJ =b= two cells. A cell holds at most 21 bytes, so a family of four
+  stays two wide cells. A lone U+FE0F after an empty cell, a ZWJ sequence
+  that starts in the last column (tmux appends its rest to the blank cell
+  before it), and =a= U+FE0F in the last column are left as they are.
+
+* Tests
+
+  - In the fork: =tests/text.rs= =an_emoji_cluster_takes_one_wide_cell=
+    (each cluster over stale text, cut after every byte, and a third
+    regional indicator) and =an_emoji_cluster_at_the_end_of_a_row= (the
+    last two columns, a wide cluster from the last column, a flag in the
+    last column) fail on 3c3986d. =characters_outside_an_emoji_cluster_keep_their_cells=
+    pins the cases that are not joined; it passes on 3c3986d.
+  - In agent-harbor: =terminal_state= =an_emoji_cluster_takes_two_columns=
+    and =live_recorder_repaint= =the_viewer_draws_an_emoji_cluster_two_columns_wide=.
+    Both fail with the fork at 3c3986d and pass with the fork change.
