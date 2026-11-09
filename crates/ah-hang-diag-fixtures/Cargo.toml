@@ -59,3 +59,7 @@ path = "src/bin/progress_compile.rs"
 [[bin]]
 name = "progress_download"
 path = "src/bin/progress_download.rs"
+
+[[bin]]
+name = "progress_tmpfs_write"
+path = "src/bin/progress_tmpfs_write.rs"

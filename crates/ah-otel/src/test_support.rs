@@ -127,6 +127,121 @@ impl OtlpHttpReceiver {
     }
 }
 
+/// The latest cumulative state of one metric series, as received.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReceivedPoint {
+    /// The point's attributes, values rendered as strings (ints and doubles
+    /// in their `Display` form).
+    pub attributes: std::collections::BTreeMap<String, String>,
+    /// The value of a `Sum` or `Gauge` point; a histogram's `sum`.
+    pub value: f64,
+    /// A histogram point's observation count (`None` for sums and gauges).
+    pub count: Option<u64>,
+    /// The OTLP data kind: `sum`, `gauge` or `histogram`.
+    pub kind: &'static str,
+    /// For a `sum`: whether it is monotonic.
+    pub monotonic: bool,
+    /// The metric's unit.
+    pub unit: String,
+}
+
+fn render_any(value: &AnyValue) -> String {
+    match value.value.as_ref() {
+        Some(any_value::Value::StringValue(s)) => s.clone(),
+        Some(any_value::Value::IntValue(i)) => i.to_string(),
+        Some(any_value::Value::DoubleValue(d)) => d.to_string(),
+        Some(any_value::Value::BoolValue(b)) => b.to_string(),
+        other => format!("{other:?}"),
+    }
+}
+
+impl OtlpHttpReceiver {
+    /// Every accepted `/v1/metrics` body, byte for byte.
+    pub fn raw_metric_bodies(&self) -> Vec<Vec<u8>> {
+        self.state.lock().unwrap().metrics.clone()
+    }
+
+    /// The latest received point of every series of metric `name` (later
+    /// requests replace earlier points of the same attribute set, which is
+    /// what cumulative temporality means).
+    pub fn latest_points(&self, name: &str) -> Vec<ReceivedPoint> {
+        use opentelemetry_proto::tonic::metrics::v1::{metric, number_data_point};
+        let number = |value: &Option<number_data_point::Value>| match value {
+            Some(number_data_point::Value::AsInt(i)) => *i as f64,
+            Some(number_data_point::Value::AsDouble(d)) => *d,
+            None => f64::NAN,
+        };
+        let attrs = |kvs: &[opentelemetry_proto::tonic::common::v1::KeyValue]| {
+            kvs.iter()
+                .map(|kv| {
+                    (
+                        kv.key.clone(),
+                        kv.value.as_ref().map(render_any).unwrap_or_default(),
+                    )
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let mut latest: Vec<ReceivedPoint> = Vec::new();
+        let mut upsert = |point: ReceivedPoint| match latest
+            .iter_mut()
+            .find(|p| p.attributes == point.attributes)
+        {
+            Some(existing) => *existing = point,
+            None => latest.push(point),
+        };
+        for request in self.metrics_requests() {
+            for metric in request
+                .resource_metrics
+                .iter()
+                .flat_map(|r| &r.scope_metrics)
+                .flat_map(|s| &s.metrics)
+                .filter(|m| m.name == name)
+            {
+                match &metric.data {
+                    Some(metric::Data::Sum(sum)) => {
+                        for p in &sum.data_points {
+                            upsert(ReceivedPoint {
+                                attributes: attrs(&p.attributes),
+                                value: number(&p.value),
+                                count: None,
+                                kind: "sum",
+                                monotonic: sum.is_monotonic,
+                                unit: metric.unit.clone(),
+                            });
+                        }
+                    }
+                    Some(metric::Data::Gauge(gauge)) => {
+                        for p in &gauge.data_points {
+                            upsert(ReceivedPoint {
+                                attributes: attrs(&p.attributes),
+                                value: number(&p.value),
+                                count: None,
+                                kind: "gauge",
+                                monotonic: false,
+                                unit: metric.unit.clone(),
+                            });
+                        }
+                    }
+                    Some(metric::Data::Histogram(histogram)) => {
+                        for p in &histogram.data_points {
+                            upsert(ReceivedPoint {
+                                attributes: attrs(&p.attributes),
+                                value: p.sum.unwrap_or(f64::NAN),
+                                count: Some(p.count),
+                                kind: "histogram",
+                                monotonic: false,
+                                unit: metric.unit.clone(),
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        latest
+    }
+}
+
 /// The value of attribute `key` on `span`.
 pub fn span_attribute<'a>(span: &'a Span, key: &str) -> Option<&'a any_value::Value> {
     span.attributes

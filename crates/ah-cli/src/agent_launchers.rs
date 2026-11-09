@@ -3467,6 +3467,8 @@ impl AgentLaunch {
         // launch's setup to answer in.
         let agent_version = version_probe.await.ok().flatten();
         let mut record_args = ah_tui::record::RecordArgs {
+            // OpenTelemetry export from layered configuration lands in M4.
+            otel: None,
             before_teardown: crate::session_report::launch_reports_dir().map(|context| {
                 ah_recorder::passthrough_recorder::SessionExitObserver {
                     context,

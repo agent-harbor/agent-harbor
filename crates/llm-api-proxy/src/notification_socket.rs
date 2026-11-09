@@ -63,7 +63,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, error, info, warn};
@@ -669,6 +669,15 @@ pub enum ExpectedEventResponse {
     ///
     /// The payload is the error message (UTF-8 encoded).
     Error(Vec<u8>),
+    /// The recorder's current `ah.turn` context, as a W3C `traceparent`
+    /// value (UTF-8): what an `ah-traceparent` request header would carry
+    /// (`specs/OpenTelemetry-Observability-Export.md` § "W3C Trace Context
+    /// Propagation Across Process Boundaries", item 2). Stored in the
+    /// server's [`crate::otel::RecorderTurn`], under which the proxy parents
+    /// the `gen_ai.*` span of a request that names no `ah-traceparent`.
+    /// Appended last so the SSZ union indices of the earlier variants are
+    /// unchanged.
+    TurnContext(Vec<u8>),
 }
 
 /// Signature type constants for `ExpectedEventData::signature_type`.
@@ -837,6 +846,9 @@ pub struct NotificationSocketServer {
     /// Sent first on every connection, before any broadcast event
     /// ([`Self::set_greeting`]).
     greeting: Option<ExpectedEventRequest>,
+    /// Where a connected recorder's [`ExpectedEventResponse::TurnContext`]
+    /// frames land ([`Self::set_recorder_turn`]).
+    recorder_turn: crate::otel::RecorderTurn,
     /// Path to the socket file (for Unix cleanup)
     #[cfg(unix)]
     socket_path: std::path::PathBuf,
@@ -890,6 +902,7 @@ impl NotificationSocketServer {
             shutdown,
             client_tracker: TaskTracker::new(),
             greeting: None,
+            recorder_turn: crate::otel::RecorderTurn::default(),
             #[cfg(unix)]
             socket_path: socket_path.to_path_buf(),
         })
@@ -920,6 +933,19 @@ impl NotificationSocketServer {
     /// broadcast sent before a consumer subscribes is not delivered to it.
     pub fn set_greeting(&mut self, greeting: ExpectedEventRequest) {
         self.greeting = Some(greeting);
+    }
+
+    /// Store the `ah.turn` contexts connected recorders report
+    /// ([`ExpectedEventResponse::TurnContext`]) in `turn`, the cell the
+    /// process's [`crate::otel::ProxyTelemetry`] parents LLM spans under.
+    /// Applies to connections made from now on.
+    pub fn set_recorder_turn(&mut self, turn: crate::otel::RecorderTurn) {
+        self.recorder_turn = turn;
+    }
+
+    /// The cell recorder turn contexts are stored in.
+    pub fn recorder_turn(&self) -> crate::otel::RecorderTurn {
+        self.recorder_turn.clone()
     }
 
     /// Deliver this server's notifications over a connection to `sink`, a
@@ -957,8 +983,11 @@ impl NotificationSocketServer {
         let event_rx = self.event_tx.subscribe();
         let greeting = self.greeting.clone();
         let shutdown = self.shutdown.clone();
+        let turn = self.recorder_turn.clone();
         self.client_tracker.spawn(async move {
-            if let Err(e) = handle_client_connection(stream, greeting, event_rx, shutdown).await {
+            if let Err(e) =
+                handle_client_connection(stream, greeting, event_rx, shutdown, turn).await
+            {
                 if is_client_disconnect(&e) {
                     debug!("The notification sink disconnected: {}", e);
                 } else {
@@ -1006,9 +1035,10 @@ impl NotificationSocketServer {
                             let event_rx = self.event_tx.subscribe();
                             let greeting = self.greeting.clone();
                             let shutdown = self.shutdown.clone();
+                            let turn = self.recorder_turn.clone();
 
                             self.client_tracker.spawn(async move {
-                                if let Err(e) = handle_client_connection(stream, greeting, event_rx, shutdown).await {
+                                if let Err(e) = handle_client_connection(stream, greeting, event_rx, shutdown, turn).await {
                                     if is_client_disconnect(&e) {
                                         debug!("Notification client disconnected: {}", e);
                                     } else {
@@ -1082,15 +1112,24 @@ pub(crate) fn is_client_disconnect(error: &io::Error) -> bool {
 /// in-flight MITM handler would be lost when the tokio runtime is dropped.
 ///
 /// The server's `greeting`, when it has one, is sent first.
+///
+/// The client's own frames are read concurrently by
+/// [`read_client_responses`], which stores the recorder's turn contexts in
+/// `turn`; the write loop never waits on them.
 async fn handle_client_connection(
     stream: ah_ipc::BoxedIpcStream,
     greeting: Option<ExpectedEventRequest>,
     mut event_rx: broadcast::Receiver<ExpectedEventRequest>,
     shutdown: Arc<AtomicBool>,
+    turn: crate::otel::RecorderTurn,
 ) -> io::Result<()> {
-    let mut reader = BufReader::new(stream);
+    let (read_half, write_half) = tokio::io::split(stream);
+    let responses = tokio::spawn(read_client_responses(read_half, turn));
+    // Abort the reader when this connection's writer ends, however it ends.
+    let _responses = AbortOnDrop(responses);
+    let mut writer = write_half;
 
-    let send_request = async |stream: &mut ah_ipc::BoxedIpcStream,
+    let send_request = async |stream: &mut tokio::io::WriteHalf<ah_ipc::BoxedIpcStream>,
                               request: ExpectedEventRequest|
            -> io::Result<()> {
         let request_bytes = request.as_ssz_bytes();
@@ -1102,7 +1141,7 @@ async fn handle_client_connection(
     };
 
     if let Some(greeting) = greeting {
-        send_request(reader.get_mut(), greeting).await?;
+        send_request(&mut writer, greeting).await?;
     }
 
     loop {
@@ -1132,7 +1171,7 @@ async fn handle_client_connection(
             },
         };
 
-        send_request(reader.get_mut(), request).await?;
+        send_request(&mut writer, request).await?;
 
         // Optionally read acknowledgment (non-blocking with timeout)
         // For now, we use fire-and-forget semantics for performance
@@ -1145,7 +1184,7 @@ async fn handle_client_connection(
     loop {
         match event_rx.try_recv() {
             Ok(request) => {
-                if let Err(e) = send_request(reader.get_mut(), request).await {
+                if let Err(e) = send_request(&mut writer, request).await {
                     if is_client_disconnect(&e) {
                         debug!(
                             "Notification client disconnected before the shutdown flush: {}",
@@ -1170,6 +1209,68 @@ async fn handle_client_connection(
     }
 
     Ok(())
+}
+
+/// The largest client frame read: a `TurnContext` is ~60 bytes, and an
+/// `Error` message has no business being larger.
+const MAX_CLIENT_FRAME: usize = 4096;
+
+/// Aborts a spawned task when dropped.
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Read the length-prefixed SSZ [`ExpectedEventResponse`] frames a client
+/// sends, until it closes the connection. A [`ExpectedEventResponse::TurnContext`]
+/// carrying a valid W3C `traceparent` becomes the current recorder turn; an
+/// invalid one is logged and ignored (never adopted as a parent). An
+/// oversized or undecodable frame ends the reading (the stream can no longer
+/// be framed) but not the connection's notifications.
+async fn read_client_responses(
+    mut read: tokio::io::ReadHalf<ah_ipc::BoxedIpcStream>,
+    turn: crate::otel::RecorderTurn,
+) {
+    use tokio::io::AsyncReadExt;
+    loop {
+        let mut len = [0u8; 4];
+        if read.read_exact(&mut len).await.is_err() {
+            return;
+        }
+        let len = u32::from_le_bytes(len) as usize;
+        if len > MAX_CLIENT_FRAME {
+            warn!(
+                len,
+                "oversized notification client frame; ignoring the client's frames"
+            );
+            return;
+        }
+        let mut frame = vec![0u8; len];
+        if read.read_exact(&mut frame).await.is_err() {
+            return;
+        }
+        match <ExpectedEventResponse as ssz::Decode>::from_ssz_bytes(&frame) {
+            Ok(ExpectedEventResponse::TurnContext(value)) => {
+                match std::str::from_utf8(&value).map_err(|e| e.to_string()).and_then(|value| {
+                    ah_otel::TraceContext::parse(value, None).map_err(|e| e.to_string())
+                }) {
+                    Ok(context) => turn.set(context),
+                    Err(error) => debug!(%error, "ignoring an invalid recorder turn context"),
+                }
+            }
+            Ok(_) => {}
+            Err(error) => {
+                warn!(
+                    ?error,
+                    "undecodable notification client frame; ignoring the client's frames"
+                );
+                return;
+            }
+        }
+    }
 }
 
 /// Boxed broadcast send error for expected-event notifications.

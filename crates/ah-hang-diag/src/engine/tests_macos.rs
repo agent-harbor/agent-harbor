@@ -192,6 +192,39 @@ fn test_macos_engine_progress_download_is_not_hung() {
     );
 }
 
+/// The fixture the Linux tmpfs tests use: a steady writer into a file it
+/// holds open is progressing here too (`ri_logical_writes`), and the same
+/// writer into a pipe shows no file I/O, since logical writes count only
+/// writes through the file system — the parity
+/// `specs/Agent-Anti-Halting.md` § "Implementation: `HangDiagnosticEngine`"
+/// asks of the Linux signal.
+#[test]
+fn test_macos_engine_progress_tmpfs_write_is_not_hung() {
+    assert_progressing(
+        "test_macos_engine_progress_tmpfs_write_is_not_hung",
+        "progress_tmpfs_write",
+    );
+}
+
+#[test]
+fn test_macos_engine_a_pipe_writer_shows_no_file_io() {
+    let mut log = TestLog::new("test_macos_engine_a_pipe_writer_shows_no_file_io");
+    let process = ah_hang_diag_fixtures::FixtureCommand::new("progress_tmpfs_write")
+        .arg("--pipe")
+        .spawn_ready(std::time::Duration::from_secs(10))
+        .unwrap_or_else(|error| panic!("progress_tmpfs_write --pipe: {error}"));
+    let request = DiagnosisRequest::new(process.pid()).with_command("progress_tmpfs_write");
+    let outcome = macos_engine()
+        .diagnose(&request, &|_| {}, &AtomicBool::new(false))
+        .unwrap_or_else(|error| panic!("diagnose: {error}"));
+    log.line(format!(
+        "{:?}\n{:#?}",
+        outcome.verdict, outcome.bundle.progress
+    ));
+    let progress = outcome.bundle.progress.expect("progress evidence");
+    assert!(progress.io_bytes < 4 * 4096, "{log}");
+}
+
 /// Without `sample(1)` L2 is degraded, the bundle says so, and the
 /// classification rests on L0/L1 with the lower confidence they support.
 #[test]

@@ -38,6 +38,11 @@ fn declared_executable(name: &str, agent: &str) -> Option<(PathBuf, String)> {
     said.ok().map(|_| (executable, version))
 }
 
+/// agy loads its hooks and runs none against the mock, so it has no check.
+fn expected_turn_end(agent: &str) -> Option<bool> {
+    (agent != "agy").then_some(true)
+}
+
 fn check(name: &str, agent: &str) {
     let mock = std::env::var_os("AH_PROBE_LAB_MOCK")
         .expect("AH_PROBE_LAB_MOCK names the llm-api-proxy binary");
@@ -55,6 +60,7 @@ fn check(name: &str, agent: &str) {
             quit_exits: true,
             resume_shows_reply: true,
             resume_history_sent: Some(true),
+            turn_end_fired: expected_turn_end(agent),
         },
         "{agent} {version}"
     );

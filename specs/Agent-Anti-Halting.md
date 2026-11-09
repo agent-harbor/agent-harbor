@@ -612,6 +612,16 @@ stacks, `sock_diag`), and on other platforms one that answers `UnsupportedPlatfo
     (`sleep 600`'s `wchan` alone reads as a confident `WaitingForEvent` on Linux, and so does
     any command between two pieces of work). L1 is where the second sample is taken — the
     level the table above calls the one "a progressing command ends at".
+  - **The second sample is taken no earlier than the progress window after the first**
+    (`EngineConfig::progress_window`, 400 ms — macOS's L1 snapshot interval), clamped to L1's
+    budget. A rate over a window shorter than the command's own rhythm of work reads zero for a
+    command that is working: a download writing a chunk every 50 ms shows no growth in a 20 ms
+    slice between two chunks, and on Linux, where L1 is a single `/proc` read and L2 returns at
+    once when kernel stacks are unreadable, the levels alone spanned 25–45 ms. When the budget
+    cannot fit the window the bundle is marked degraded with how long the observation was, and
+    for the reason a progress-aware diagnosis never stops at L0 it does not stop at L1 on
+    confidence either: it goes on to L2, whose sample spans more, unless the incident's hard cap
+    is spent.
 - **Progress**: the engine samples the **whole tree's** CPU time, system calls and file I/O
   (accumulated per pid, so an exiting child is not negative progress) plus the command's
   output byte counter, and feeds them to the EWMA scorer (§ "Progress-Aware Timeouts"). Those
@@ -624,6 +634,28 @@ stacks, `sock_diag`), and on other platforms one that answers `UnsupportedPlatfo
   the request is progress-aware and the scorer says the command is progressing — or L1/L2 see
   it executing (CPU with system calls; varying stacks at high CPU) — the verdict is
   `Verdict::Progressing` and the monitor extends the deadline instead of concluding.
+- **File I/O is file-system I/O only.** Bytes a process moves through pipes, terminals and
+  sockets are not file I/O and must not be counted as it: terminal output is the `output_bytes`
+  signal, weak on purpose so that a spinner alone does not pass for work, and network traffic
+  has no counter (above). macOS's `ri_logical_writes` already measures exactly this — it rises
+  for a regular file and stays at 0 for writes to a pipe, a socket, a pty or `/dev/null`
+  (measured) — so the macOS signal is disk reads (`ri_diskio_bytesread`) plus logical writes.
+  Linux matches it rather than using `wchar`/`rchar`, which count every `write(2)` and `read(2)`
+  whatever the descriptor: the signal is the `read_bytes` and `write_bytes` of `/proc/<pid>/io`,
+  plus the writes `write_bytes` misses. The kernel charges `write_bytes` when a page-cache page
+  is dirtied in a file system that accounts writeback, which tmpfs and ramfs do not, so a
+  command writing into `/dev/shm` or a tmpfs `/tmp` would show no file I/O however much it
+  wrote. For every descriptor open for writing on a regular file on tmpfs or ramfs, the sampler
+  therefore adds how far the descriptor's position (`/proc/<pid>/fdinfo/<fd>`) advanced since
+  the last sample (`progress::linux::TmpfsWriteTracker`). That sees a command writing steadily
+  into a file it holds open; it misses a tmpfs file opened, written and closed between two
+  samples, and `pwrite(2)` and shared-mapping writes, which leave the position where it was. A
+  descriptor counts from where it is first seen, never from 0: a position is where the open file
+  is, not what this process wrote, and a child inheriting `> /tmp/build.log` at 10 MB must not
+  pass for 10 MB of work each time a stuck loop spawns one. The file system is identified from
+  the descriptor's `mnt_id` and `/proc/<pid>/mountinfo`, never by `stat` or `statfs` on the file,
+  which on a FUSE or NFS file wait for its server and would hang the sampler on the very hang it
+  is diagnosing.
 - **Prompts**: an interactive reading is corroborated (+0.05) when the command's last output
   matches an interactive prompt pattern.
 - **Runtime probes** run at L2 only when they apply to a process of the tree **and** are
@@ -2908,7 +2940,11 @@ On macOS the per-process signals are `PROC_PIDTASKALLINFO` CPU time and system-c
 (real counts, not sampled) and `proc_pid_rusage` disk-read plus logical-write bytes
 (`MacosProgressSampler`); there is no public per-process network byte counter, so network
 progress shows only when the data is written somewhere, and file changes are measured through
-the writes themselves rather than a directory watcher. The engine sums the signals over the
+the writes themselves rather than a directory watcher. On Linux the I/O signal is the
+`read_bytes` and `write_bytes` of `/proc/<pid>/io` plus the position growth of writable tmpfs
+file descriptors, which `write_bytes` does not charge (`LinuxProgressSampler`); on both
+platforms it is file-system I/O only, never pipe, terminal or socket traffic (§
+"Implementation: `HangDiagnosticEngine`", "Progress"). The engine sums the signals over the
 command's whole process tree.
 
 **Negative Progress Signals (Stuck Indicators):**
@@ -3663,18 +3699,19 @@ The progress scoring model MUST be calibrated against **known hang fixtures** be
 
 Implement small binaries that deterministically reproduce each stuck state:
 
-| Fixture                | Behavior                                 | Expected Classification       | Expected Confidence |
-| ---------------------- | ---------------------------------------- | ----------------------------- | ------------------- |
-| `hang_stdin_block`     | Block on `read(0, ...)` with TTY stdin   | `Interactive`                 | ≥0.9                |
-| `hang_deadlock`        | Two threads mutex deadlock               | `DeadlockOrContention`        | ≥0.85               |
-| `hang_busyloop_cpu`    | `while(true) {}` with high CPU           | `BusyLoop`                    | ≥0.9                |
-| `hang_busyloop_sleep`  | `while(true) { sleep(1ms) }`             | `BusyLoop` (lower confidence) | ≥0.7                |
-| `hang_network_connect` | `connect()` to non-routable IP           | `Network`                     | ≥0.85               |
-| `hang_network_recv`    | `recv()` on established socket, no data  | `Network`                     | ≥0.8                |
-| `hang_pipe_read`       | `read()` on pipe with no writer          | `WaitingForEvent`             | ≥0.8                |
-| `hang_futex_wait`      | `futex_wait` on never-signaled futex     | `DeadlockOrContention`        | ≥0.85               |
-| `progress_compile`     | Long-running compile with file output    | Timeout extended              | -                   |
-| `progress_download`    | Network transfer with bytes/sec progress | Timeout extended              | -                   |
+| Fixture                | Behavior                                                              | Expected Classification                 | Expected Confidence |
+| ---------------------- | --------------------------------------------------------------------- | --------------------------------------- | ------------------- |
+| `hang_stdin_block`     | Block on `read(0, ...)` with TTY stdin                                | `Interactive`                           | ≥0.9                |
+| `hang_deadlock`        | Two threads mutex deadlock                                            | `DeadlockOrContention`                  | ≥0.85               |
+| `hang_busyloop_cpu`    | `while(true) {}` with high CPU                                        | `BusyLoop`                              | ≥0.9                |
+| `hang_busyloop_sleep`  | `while(true) { sleep(1ms) }`                                          | `BusyLoop` (lower confidence)           | ≥0.7                |
+| `hang_network_connect` | `connect()` to non-routable IP                                        | `Network`                               | ≥0.85               |
+| `hang_network_recv`    | `recv()` on established socket, no data                               | `Network`                               | ≥0.8                |
+| `hang_pipe_read`       | `read()` on pipe with no writer                                       | `WaitingForEvent`                       | ≥0.8                |
+| `hang_futex_wait`      | `futex_wait` on never-signaled futex                                  | `DeadlockOrContention`                  | ≥0.85               |
+| `progress_compile`     | Long-running compile with file output                                 | Timeout extended                        | -                   |
+| `progress_download`    | Network transfer with bytes/sec progress                              | Timeout extended                        | -                   |
+| `progress_tmpfs_write` | 4 KiB every 50 ms into an open `/dev/shm` file; `--pipe`: into a pipe | Timeout extended; `--pipe`: no file I/O | -                   |
 
 #### Calibration Test Protocol
 

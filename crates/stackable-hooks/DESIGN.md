@@ -312,7 +312,17 @@ same shared registry as macOS:
   themselves (the second older copy's hook calls the first one's
   dispatcher), and a copy older than v0.6.16 is not counted at all (it
   exports no `__STACKABLE_PROPAGATION_REGISTRY`). Only code in the older
-  copies could change either.
+  copies could change either. A current copy could pre-seed the cached real
+  function in the shared registry (its layout is shared, and an older
+  `call_real` resolves only while it is null), which would stop the
+  recursion, but it would not make the process run: two copies older than
+  0d108c7e86 also link the shared propagation registry into a cycle in
+  their own `execve` code (measured on aarch64 NixOS, 2026-11-09: two such
+  copies with a current one loaded last die of `SIGSEGV`, and with the
+  current one between them a child's first `execve` exhausts a 1 GiB
+  address space), while two copies that carry 0d108c7e86 do not recurse
+  with each other. Only a pre-0d108c7e86 copy followed by a 0d108c7e86 one
+  would gain, so this is not done.
 - A caller that looks a hooked symbol up in a later copy's own handle
   (`dlsym(handle, …)`) reaches the real function without the hooks.
 - A copy loaded later with `dlopen` is not counted.

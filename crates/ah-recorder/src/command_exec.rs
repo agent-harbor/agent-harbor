@@ -30,7 +30,10 @@
 //! and the daemon's relay nearly identical to the local passthrough path; only
 //! the [`SpawnRequest`]/[`SpawnAck`] handshake is new.
 
+use ah_otel::{SpanKind, SpanRecord, SpanStatus, TraceContext};
 use ssz::{Decode, Encode};
+
+use crate::snapshot_association::CommandSnapshotAssociation;
 use ssz_derive::{Decode as SszDecode, Encode as SszEncode};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -220,6 +223,170 @@ impl SpawnAck {
     /// Read an ack from an async reader.
     pub async fn read_from<R: AsyncReadExt + Unpin>(reader: &mut R) -> std::io::Result<Self> {
         read_framed(reader).await
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The `ah.command_exec` span (OpenTelemetry export, milestone M3)
+// ---------------------------------------------------------------------------
+
+/// Span name of a traced command execution.
+pub const COMMAND_EXEC_SPAN: &str = "ah.command_exec";
+
+/// One traced command execution, as the recorder observes it: started by a
+/// command-trace `CommandStart` (or a remote [`SpawnRequest`]), ended by its
+/// `CommandEnd`, and bracketed by CoW snapshots.
+///
+/// Spec: `specs/OpenTelemetry-Observability-Export.md` § "Session, Campaign,
+/// Command, and Snapshot Spans" and § "Outbound Secret Shielding Guarantee".
+/// [`Self::to_span`] produces the `ah.command_exec` span; everything in it
+/// is scrubbed by the session's telemetry shield when it is emitted, and the
+/// argv is content (`process.command_args`), exported only under
+/// `include_command_args`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandExecution {
+    /// The trace's execution id (`command_id_for_pid`; `"0"` unattributed).
+    pub execution_id: String,
+    /// The executable path.
+    pub executable: String,
+    /// The argv as traced.
+    pub args: Vec<String>,
+    /// Process id, when known.
+    pub pid: Option<u32>,
+    /// Parent process id, when known.
+    pub parent_pid: Option<u32>,
+    /// Working directory, when known.
+    pub cwd: Option<String>,
+    /// Names of the environment variables the command was given (values are
+    /// never exported). Empty when the source reports no environment.
+    pub env_keys: Vec<String>,
+    /// Start time.
+    pub start_unix_nanos: u64,
+    /// End time, once ended.
+    pub end_unix_nanos: Option<u64>,
+    /// Exit code, once exited normally.
+    pub exit_code: Option<i32>,
+    /// Terminating signal, when killed by one.
+    pub signal: Option<i32>,
+    /// The bracketing snapshots.
+    pub snapshots: CommandSnapshotAssociation,
+}
+
+fn unix_nanos(ts: &chrono::DateTime<chrono::Utc>) -> u64 {
+    ts.timestamp_nanos_opt().and_then(|n| u64::try_from(n).ok()).unwrap_or(0)
+}
+
+impl CommandExecution {
+    /// The execution a command-trace `CommandStart` event begins; `None` for
+    /// any other event.
+    pub fn from_command_start(event: &ah_domain_types::SessionEvent) -> Option<Self> {
+        let ah_domain_types::SessionEvent::CommandStart {
+            execution_id,
+            executable,
+            args,
+            pid,
+            parent_pid,
+            cwd,
+            ts,
+        } = event
+        else {
+            return None;
+        };
+        Some(Self {
+            execution_id: execution_id.clone(),
+            executable: executable.clone(),
+            args: args.clone(),
+            pid: Some(*pid),
+            parent_pid: *parent_pid,
+            cwd: cwd.clone(),
+            env_keys: Vec::new(),
+            start_unix_nanos: unix_nanos(ts),
+            end_unix_nanos: None,
+            exit_code: None,
+            signal: None,
+            snapshots: CommandSnapshotAssociation::default(),
+        })
+    }
+
+    /// The execution a remote [`SpawnRequest`] begins (the SSH command-exec
+    /// channel), launched as `pid` at `start_unix_nanos`. Only the names of
+    /// the request's environment variables are kept.
+    pub fn from_spawn_request(request: &SpawnRequest, pid: u32, start_unix_nanos: u64) -> Self {
+        Self {
+            execution_id: ah_command_trace_proto::command_id_for_pid(pid).to_string(),
+            executable: request.program(),
+            args: std::iter::once(request.program()).chain(request.args()).collect(),
+            pid: Some(pid),
+            parent_pid: None,
+            cwd: request.cwd_str(),
+            env_keys: request.env_pairs().into_iter().map(|(key, _)| key).collect(),
+            start_unix_nanos,
+            end_unix_nanos: None,
+            exit_code: None,
+            signal: None,
+            snapshots: CommandSnapshotAssociation::default(),
+        }
+    }
+
+    /// Record the end a command-trace `CommandEnd` reports.
+    pub fn finish(&mut self, exit_code: Option<i32>, signal: Option<i32>, end_unix_nanos: u64) {
+        self.exit_code = exit_code;
+        self.signal = signal;
+        self.end_unix_nanos = Some(end_unix_nanos.max(self.start_unix_nanos));
+    }
+
+    /// The `ah.command_exec` span of this execution, a child of `parent`
+    /// (the `ah.turn` it ran in), with process attributes from the
+    /// OpenTelemetry process conventions
+    /// (<https://opentelemetry.io/docs/specs/semconv/registry/attributes/process/>).
+    /// A command still running is ended now. A non-zero exit or a signal sets
+    /// an error status.
+    pub fn to_span(&self, parent: &TraceContext) -> SpanRecord {
+        let mut span = SpanRecord::child_of(parent, COMMAND_EXEC_SPAN, SpanKind::Internal);
+        span.start_unix_nanos = self.start_unix_nanos;
+        if let Some(end) = self.end_unix_nanos {
+            span.end_unix_nanos = end;
+        }
+        let name = std::path::Path::new(&self.executable)
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.executable.clone());
+        span.set_attribute("process.executable.name", name);
+        span.set_attribute("process.executable.path", self.executable.as_str());
+        span.set_attribute("ah.command.execution_id", self.execution_id.as_str());
+        if let Some(pid) = self.pid {
+            span.set_attribute("process.pid", i64::from(pid));
+        }
+        if let Some(ppid) = self.parent_pid {
+            span.set_attribute("process.parent_pid", i64::from(ppid));
+        }
+        if let Some(cwd) = &self.cwd {
+            span.set_attribute("process.working_directory", cwd.as_str());
+        }
+        if !self.args.is_empty() {
+            // Content: removed by the scrubber unless `include_command_args`.
+            span.set_attribute(ah_otel::shield::ATTR_COMMAND_ARGS, self.args.clone());
+        }
+        if !self.env_keys.is_empty() {
+            span.set_attribute("ah.command.env_keys", self.env_keys.clone());
+        }
+        if let Some(code) = self.exit_code {
+            span.set_attribute("process.exit_code", i64::from(code));
+        }
+        if let Some(signal) = self.signal {
+            span.set_attribute("ah.command.signal", i64::from(signal));
+        }
+        self.snapshots.apply_to_span(&mut span);
+        match (self.exit_code, self.signal) {
+            (_, Some(signal)) => {
+                span.status = SpanStatus::Error(format!("killed by signal {signal}"))
+            }
+            (Some(code), None) if code != 0 => {
+                span.status = SpanStatus::Error(format!("exited with code {code}"))
+            }
+            _ => {}
+        }
+        span
     }
 }
 
