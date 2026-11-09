@@ -1127,6 +1127,22 @@ alternate-screen switches among them, before its model):
   tmux 3.6a does the same. `VPR` (`CSI Ps e`) and `HPR` (`CSI Ps a`) are
   left ignored: xterm defines them, but tmux 3.6a ignores both, and the
   parser follows tmux there.
+- **A screen one row high wraps into its scrollback.** A character that
+  wraps past the last column of a screen one row high (a pane shrunk to one
+  row) scrolls that row into the scrollback and is printed in the first
+  column, as tmux 3.6a does: in a 10x1 pane, `abcdefghijKLMNOPQRSTuv`
+  leaves `uv` on the screen and two rows of history that `capture-pane -J`
+  joins into the whole line. The row in the scrollback is marked as wrapped
+  when the character wrapped it, as on a taller screen. A wide character
+  that does not fit after an empty last column moves to the next row
+  without wrapping the row it left, as upstream vt100 does at any height;
+  tmux joins those two rows (`abcdefghi` then `中` comes back from
+  `capture-pane -J` as one line). Upstream vt100 panics on the wrap in a
+  screen one row high, in release builds too. The viewer parses
+  each line again in a parser one row high, at least as wide as the line
+  was formatted at, so a line never wraps in it: a line of the frame
+  scrollback keeps the width the agent's terminal had when it was captured
+  (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
 
 **Alternate screen in the headless mirror.** With `--no-viewer` the
 recorder mirrors the agent's output to its own terminal (normally a tmux

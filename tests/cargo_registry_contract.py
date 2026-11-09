@@ -48,7 +48,7 @@ EXPECTED_GIT_HASHES = {
     "fuser-0.16.0": "sha256-zZplfN9wwBaxrwhrUmDR8RarW7fFpopvMdyv5GCowNY=",
     "sqlx-core-0.8.0": "sha256-DmsUTGfKKF4rSQEJwfGQriKRT+0Lh8vlS6w/hGBJlcM=",
     "tui-textarea-0.7.0": "sha256-2FQHtQ35Mgw8tMTUNq8rEBgPzIUYLhxx6wZGG0zjvdc=",
-    "vt100-0.16.2": "sha256-SEjOSqBX4CZ8Pvso1dQ+VQLjYuThuV9PKjhb76jumrQ=",
+    "vt100-0.16.2": "sha256-LrfogmXihmcVGjeD+6OhQjIwHDpgScVHLlRWU2hMLGc=",
     "winfsp-sys-0.12.1+winfsp-2.1": "sha256-VOLbODev2ccxklcip7uWycs9Uaqr7D/tXl45ipUliH0=",
     # c56b25da90 (2026-10-24) vendored a patched `openssl-src` so the package
     # builds again. Reviewed into this inventory rather than exempted from it:

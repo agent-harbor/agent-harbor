@@ -775,6 +775,64 @@ fn the_viewer_draws_an_emoji_cluster_two_columns_wide() {
     );
 }
 
+/// The viewer draws a line of any width the agent's terminal has. It
+/// re-parses each formatted line in a parser one row high, which was 1000
+/// columns wide whatever the agent's width: a line past column 999 wrapped
+/// in it, and the wrap panicked, in release builds too
+/// (`issues/2026-11-09-the-session-viewers-line-parser-panics-on-a-row-wider-than-1000-columns.org`).
+#[test]
+fn the_viewer_draws_a_line_wider_than_1000_columns() {
+    let mut rig = Rig::new(
+        "the_viewer_draws_a_line_wider_than_1000_columns",
+        1200,
+        4,
+        100,
+    );
+    let line: String = (0..1150).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    rig.agent_writes(format!("\x1b[H{line}\r\nnext").as_bytes());
+    rig.assert_pane_shows_agent_screen("a line 1150 columns wide");
+    let tail: Vec<String> = line[1100..1105].chars().map(String::from).collect();
+    assert_eq!(
+        rig.buffer_symbols(0, 1100, 5),
+        tail,
+        "the line's columns past 1000 are drawn where the agent wrote them"
+    );
+}
+
+/// A line of the frame scrollback keeps the width the agent's terminal had
+/// when it was captured, and the viewer draws it from its start after the
+/// terminal has narrowed. A full reset (`ESC c`) keeps the screen's lines
+/// above the new one, formatted 1500 columns wide; after a resize to 1200
+/// columns, a parser as wide as the terminal (and no narrower than 1000)
+/// wrapped the 1400-column line and drew its last 200 columns from column 0.
+#[test]
+fn the_viewer_draws_a_frame_scrollback_line_wider_than_the_terminal_now() {
+    let mut rig = Rig::new(
+        "the_viewer_draws_a_frame_scrollback_line_wider_than_the_terminal_now",
+        1500,
+        4,
+        100,
+    );
+    let line: String = (0..1400).map(|i| char::from(b'a' + (i % 26) as u8)).collect();
+    rig.agent_writes(format!("\x1b[H{line}\x1bc").as_bytes());
+    let (cols, rows) = rig.outer_resized(1200, 4);
+    rig.pty_resized(cols, rows);
+    rig.session.native_mut().scroll_up(100);
+    rig.frame();
+    let start: Vec<String> = line[..5].chars().map(String::from).collect();
+    assert_eq!(
+        rig.buffer_symbols(0, 0, 5),
+        start,
+        "the line is drawn from its start"
+    );
+    let end: Vec<String> = line[1195..1200].chars().map(String::from).collect();
+    assert_eq!(
+        rig.buffer_symbols(0, 1195, 5),
+        end,
+        "the line's columns up to the viewer's width are where the agent wrote them"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // A resize that ends at the size it started from
 // ---------------------------------------------------------------------------
