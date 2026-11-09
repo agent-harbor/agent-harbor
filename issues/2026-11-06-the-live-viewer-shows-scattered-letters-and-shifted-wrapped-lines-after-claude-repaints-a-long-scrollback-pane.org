@@ -247,3 +247,34 @@
 
   The issue stays open until one of these confirms the mechanism on the
   fleet host, or the incident recurs with the fix in place.
+
+* The dashboard is not affected (checked 2026-11-09)
+
+  =crates/ah-tui/src/dashboard_loop.rs= also handles =Event::Resize= with
+  =Terminal::autoresize=, and its full redraw on a resize swaps ratatui's
+  buffers instead of clearing the screen (=swap_buffers=, on purpose, to
+  avoid a flash). That redraw writes only the cells that differ from the
+  default cell, so it would not repair a damaged pane cell that should be
+  blank. But every dashboard frame first fills the whole area with the
+  theme's background (=view::render=,
+  =crates/ah-tui/src/view/dashboard_view.rs=, =Clear= and then a block
+  styled =theme.bg=). Both themes set that to an RGB colour, so no cell in a
+  frame is the default cell, and the redraw after any resize writes every
+  cell.
+
+  A test drove a real dashboard =ViewModel= (three task cards, 80x30, the
+  alternate screen) through the loop's own redraw and resize code, moved
+  into a function without changing behaviour, into a vt100 pane. tmux's
+  30 -> 12 -> 30 bounce was written into the pane, followed by a same-size
+  =Resize=:
+
+  - with the task entry focused, the cursor is on row 3, and the bounce
+    blanks the rows below it;
+  - with a task card focused (no cursor shown, so it is left below row 12),
+    the bounce moves rows up into rows the frame keeps blank.
+
+  In both cases the pane matched ratatui's frame after the resize, with no
+  fix. =dashboard_loop.rs= is left as it is. This holds only while every
+  dashboard screen paints a non-default background over the whole area. A
+  screen or theme that leaves default cells would make the bug reachable
+  there.
