@@ -1204,6 +1204,10 @@ impl Bench {
     }
 }
 
+/// Write `contents` to `path` as an executable file. Only the static-image
+/// rows use it, and they run on x86_64 only, the one machine
+/// [`minimal_static_elf`] builds a header for.
+#[cfg(target_arch = "x86_64")]
 fn write_executable(path: &Path, contents: &[u8]) {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::write(path, contents).expect("write the file");
