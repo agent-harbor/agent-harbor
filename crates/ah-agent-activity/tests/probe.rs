@@ -10,7 +10,7 @@ use std::path::Path;
 
 use ah_agent_activity::{
     LiveUpgradeDeclaration, ProbeCache, ProbeCheck, ProbeObservation, ProbeOutcome, ProbeRunner,
-    declaration_for, evaluate,
+    ProbeUnavailable, declaration_for, evaluate,
 };
 
 fn claude() -> &'static LiveUpgradeDeclaration {
@@ -28,7 +28,17 @@ fn healthy() -> ProbeObservation {
         watcher_seen: true,
         quit_exits: true,
         resume_restores_history: true,
+        unavailable: Vec::new(),
     }
+}
+
+/// `observation` with `check` marked as one the driver could not exercise.
+fn unavailable(mut observation: ProbeObservation, check: ProbeCheck) -> ProbeObservation {
+    observation.unavailable.push(ProbeUnavailable {
+        check,
+        reason: "the lab cannot exercise it".into(),
+    });
+    observation
 }
 
 /// The tested version passes, and an untested one that passes every declared
@@ -139,4 +149,100 @@ fn an_unmeasured_declared_sub_agent_report_fails() {
             check: ProbeCheck::SubAgentReport
         }
     );
+}
+
+/// A check the driver could not exercise is unavailable for that check: not
+/// `false` (the build did not fail it) and not skipped (a declared signal that
+/// nothing observed must not pass). The reading the observation holds for it is
+/// not looked at (Live-Upgrades.md § Versions no declaration covers,
+/// "Unavailable per check").
+#[test]
+fn an_unavailable_check_is_neither_failed_nor_passed() {
+    for reading in [true, false] {
+        let mut observation = unavailable(healthy(), ProbeCheck::TurnEndReport);
+        observation.turn_end_fired = reading;
+        assert_eq!(
+            evaluate(claude(), "2.1.400", &observation),
+            ProbeOutcome::Unavailable {
+                check: ProbeCheck::TurnEndReport
+            },
+            "reading {reading}"
+        );
+    }
+    // The tested version too: the declaration's own list does not excuse a
+    // check nothing exercised.
+    assert_eq!(
+        evaluate(
+            claude(),
+            "2.1.312",
+            &unavailable(healthy(), ProbeCheck::WatcherClass)
+        ),
+        ProbeOutcome::Unavailable {
+            check: ProbeCheck::WatcherClass
+        }
+    );
+}
+
+/// The first unavailable check in the spec's order is named.
+#[test]
+fn the_first_unavailable_check_is_named() {
+    let observation = unavailable(
+        unavailable(healthy(), ProbeCheck::WatcherClass),
+        ProbeCheck::ToolRelayChild,
+    );
+    assert_eq!(
+        evaluate(claude(), "2.1.400", &observation),
+        ProbeOutcome::Unavailable {
+            check: ProbeCheck::ToolRelayChild
+        }
+    );
+}
+
+/// One unavailable check does not hide a failure of a later one: the session
+/// must not be told "unavailable" about a build that is known to be broken.
+#[test]
+fn an_unavailable_check_does_not_hide_a_later_failure() {
+    let mut observation = unavailable(healthy(), ProbeCheck::TurnEndReport);
+    observation.quit_exits = false;
+    assert_eq!(
+        evaluate(claude(), "2.1.400", &observation),
+        ProbeOutcome::Failed {
+            check: ProbeCheck::QuitExits
+        }
+    );
+}
+
+/// A check the declaration does not declare is not required, so a driver that
+/// cannot exercise it does not make the probe unavailable.
+#[test]
+fn an_unavailable_check_nobody_requires_is_ignored() {
+    let codex = declaration_for("codex").expect("codex is declared");
+    let observation = unavailable(healthy(), ProbeCheck::WatcherClass);
+    assert_eq!(
+        evaluate(codex, "0.166.0", &observation),
+        ProbeOutcome::Probed
+    );
+}
+
+/// An unavailable answer is no verdict: it is not remembered, in memory or in
+/// the store, so a host that gains the reading probes again.
+#[test]
+fn a_per_check_unavailable_answer_is_not_cached() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = ah_agent_activity::ProbeStore::open(&dir.path().join("results.json"));
+    let runner = CountingRunner {
+        calls: Cell::new(0),
+        observation: unavailable(healthy(), ProbeCheck::SubAgentReport),
+    };
+    let mut cache = ProbeCache::with_store(store);
+    let path = Path::new("/nix/store/claude-2.1.400/bin/claude");
+    for _ in 0..2 {
+        assert_eq!(
+            cache.outcome("sha256:abc", path, claude(), "2.1.400", &runner),
+            ProbeOutcome::Unavailable {
+                check: ProbeCheck::SubAgentReport
+            }
+        );
+    }
+    assert_eq!(runner.calls.get(), 2, "probed again, not served from cache");
 }

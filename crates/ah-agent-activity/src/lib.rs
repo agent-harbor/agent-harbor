@@ -83,7 +83,7 @@ pub use probe::{
 #[cfg(unix)]
 pub use probe_agents::{LAB_REPLY, PreparedLab, prepare_agent_lab};
 #[cfg(unix)]
-pub use probe_driver::LabScreenDriver;
+pub use probe_driver::{LabScreenDriver, join_checks};
 pub use probe_exec::{
     ExecutableIdentity, ExecutableProbeRunner, ProbeStore, ScenarioDriver, ScenarioObservation,
     VersionError, run_version,

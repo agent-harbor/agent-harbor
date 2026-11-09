@@ -121,6 +121,7 @@ fn session(fixture: &Fixture, mode: &str) -> LabSession {
                 "REQUEST_LOG".into(),
                 request_log(fixture).display().to_string(),
             ),
+            ("TURN_MARKER".into(), marker(fixture).display().to_string()),
             ("PATH".into(), std::env::var("PATH").unwrap_or_default()),
         ],
         cwd: fixture.dir.path().join("work"),
