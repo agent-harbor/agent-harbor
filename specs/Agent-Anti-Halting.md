@@ -2071,9 +2071,13 @@ relays every trace notification to it, so no bridge shadows another.
   the recorder into the recorded command, nor by the ACP client into its agent, nor by
   `stackable-hooks` into anything the agent's processes execute (`exec_image_compat`;
   [Command-Execution-Tracing.md](Command-Execution-Tracing.md) § 7): an `arm64e` image the kernel
-  runs with pointer authentication enabled (`/usr/bin/env`, `git`, `/bin/ls`, `/bin/dash`, …; the
-  shells and plugin hosts run with it disabled and are traced), an `arm64e` image whose decision
-  could not be observed, a foreign-architecture image, a Node.js single executable application.
+  runs with pointer authentication enabled (`/usr/bin/env`, `git`, `/bin/ls`, `/bin/dash`, …;
+  before macOS 26.5.1 the shells and plugin hosts ran with it disabled and were traced, while on
+  26.5.1 `/bin/sh`, `/bin/bash`, `/bin/zsh` and `perl` run with it enabled too, so a command a
+  system shell executes is not traced, and an agent recorded as a system shell gets no shim, so
+  the live monitor cannot observe its commands, with a warning saying so), an `arm64e` image whose
+  decision could not be observed, a foreign-architecture image, a Node.js single executable
+  application.
   Such a process runs untraced instead of being killed; its start and end still come from its
   parent's spawn and wait hooks. The decision is observed on the image started suspended, inside
   the process about to execute it, so it never blocks that process: the kill is re-sent and the
