@@ -980,6 +980,37 @@
       description: The daemon's recheck marks the pending session, runs nothing, keeps its judgement for 10 minutes, and judges again once the interval passes or the installed version changes.
       status: passing (2026-11-06)
 
+*** LU-M6 hand-off (2026-11-09, session lu-m6, stopped before any landing)
+    - Daemon policy reader, kept out of this commit (tests pass: =just test-rust-package-focused
+      ah-cli upgrade_cmd=, 13 of 13): =UpgradePolicies= and
+      =AgentRecheck::eager_pending= in =crates/ah-cli/src/upgrade_cmd.rs=, with
+      the test =the_daemon_reads_the_upgrades_policy_for_pending_sessions=
+      (revert-checked). Clippy refuses it alone (dead code: nothing consumes
+      it yet), so it lands with the slice whose caller uses it (manager decision 2026-11-09: three slices — (1) hand-off file and =--adopt=; (2) =PrepareUpgrade=, the fence, native-file copy, claude resume argv, driven by =eager_pending=; (3) =version_transition= events, epochs, rollback, =eager_upgrade_resumes_conversation_claude=; no spec amendment, no in-process respawn). Adversarial
+      review of the first form found the policy key must come from the
+      daemon's session row, not the agent file (fixed), and that
+      =load_config= ignores an invalid user layer (noted above the driver
+      must read strictly).
+    - Code map (nothing of the transition exists yet): runner =crates/ah-tui/src/record.rs=
+      (=execute= 12147, =write_runner_manifest= 7933, =claim_session_socket= 8706,
+      exit path 15495-15530); wire =ah-core/src/task_manager_wire.rs=
+      (=TaskManagerMessage= appends only; add =PrepareUpgrade=,
+      =RunnerReplacing=, =RunnerReplaced=); =AhrWriter::open_append= exists
+      (=ah-recorder/src/writer.rs:99=); =RestartCapture::at_stop= has no
+      caller; =LiveUpgradeDeclaration= lacks =quit=; no native-session-id
+      finder, resume-argv builder or initial-prompt stripper (only
+      =session_forker.rs= =to_cli_args= and =resumed_session.rs= carry
+      helpers); harness to copy: =tests/live_upgrades_m3.rs=,
+      =tests/common/foreground_launch.rs=, whose stand-in claude must record
+      its =--resume <id>= argv.
+    - Plan: one landing for claude end to end, spec-faithful (a separate new
+      runner via =--adopt=, not an in-process respawn, which the spec does not
+      allow without an approved amendment): wire types and manifest
+      generation/final state; hand-off file and =--adopt=; claude argv
+      builder and prompt stripping; native-file copy; =RunnerReplacing= fence
+      and input rule; socket and =.ahr= hand-over; =eager_upgrade_resumes_conversation_claude=.
+      Then rollback, events and epochs, the other agents, then step 3.
+
 ** LU-M7: `ah upgrade` and the fleet procedure
    :PROPERTIES:
    :status: in_progress
